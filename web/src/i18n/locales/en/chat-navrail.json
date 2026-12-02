@@ -63,5 +63,7 @@
   "important_turns_empty": "No important turns in this chat yet.",
   "important_turns_filter_empty": "No turns match this filter.",
   "important_turns_show_all": "Show all important",
-  "important_turns_turn": "Turn {index}"
+  "important_turns_turn": "Turn {index}",
+  "star_turn": "Star turn",
+  "unstar_turn": "Remove star"
 }

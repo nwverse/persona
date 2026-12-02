@@ -2676,7 +2676,10 @@ micro-dots while guaranteeing 1:1 slots for all important, active, and recent tu
 badges when important turns exceed viewport capacity, and an inline toggle back to all ticks). Collapsed-by-default
 hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a rail-only category
 filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the chat `⋯` menu (with
-a subtle non-blocking status line while recent turns of an older conversation are being backfilled). Turning
+a subtle non-blocking status line while recent turns of an older conversation are being backfilled). When the hub allows
+writable stars, the hover preview card and **Important turns** drawer rows include a quiet one-click Star / Unstar
+button that gives immediate local-first feedback, records optional `seq` for cold non-persisted node sessions (#19893),
+and reuses the reversible Undo toast on unstar. Turning
 `timeline_highlights` off restores the exact baseline rail with zero impact on first-screen bundle size and stops all
 background model calls immediately.
 

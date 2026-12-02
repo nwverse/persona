@@ -434,15 +434,15 @@ export function connect(prog: Program, write: Write) {
       }
       if (!initialized) {
         const init: Init = { ...params, info: params.extension ?? params.plugin ?? { id: "", version: "" } };
-        initializing ??= Promise.resolve(initializeProgram(prog, init, hub, rawFrame)).then((c) => {
+        const attempt = initializing ??= Promise.resolve(initializeProgram(prog, init, hub, rawFrame)).then((c) => {
           // An empty map says nothing, as in the Go SDK: the answer leaves contributes out (all of it).
           contributes = c && Object.keys(c).length > 0 ? c : undefined;
           initialized = true;
         });
         try {
-          await initializing;
+          await attempt;
         } catch (e) {
-          initializing = undefined;
+          if (initializing === attempt) initializing = undefined;
           throw e;
         }
       }
@@ -459,7 +459,10 @@ export function connect(prog: Program, write: Write) {
     if (!initialized) throw new ExtError("not initialized", "not_initialized");
     if (method === "ping") return {};
     if (method === "ui.page.supported") return { contributions: ownEntries(prog.ui).filter(([, page]) => isComponentPage(page)).map(([id]) => id) };
-    if (method.startsWith("ui.page.")) return pageBridge.call(method.slice(8), params ?? {}, signal);
+    if (method.startsWith("ui.page.")) {
+      if (signal?.aborted) throw new Error("page operation canceled");
+      return pageBridge.call(method.slice(8), params ?? {}, signal);
+    }
     const dot = method.indexOf(".");
     if (dot < 0) throw unknownMethod(method);
     const ns = method.slice(0, dot);
@@ -596,7 +599,8 @@ export function connect(prog: Program, write: Write) {
           (err) => write(answer(id, { error: wireError(err) })),
         );
       inflight.add(done);
-      done.finally(() => { inflight.delete(done); if (id && pageCalls.get(id) === controller) pageCalls.delete(id); });
+      const cleanup = () => { inflight.delete(done); if (id && pageCalls.get(id) === controller) pageCalls.delete(id); };
+      done.then(cleanup, cleanup);
     } else if (f.event === "rpc.cancel") {
       const id = (f.params as { id?: unknown } | undefined)?.id;
       if (typeof id === "string") pageCalls.get(id)?.abort();
@@ -609,19 +613,25 @@ export function connect(prog: Program, write: Write) {
     }
   }
 
+  const abortPageCalls = () => {
+    for (const controller of pageCalls.values()) controller.abort();
+    pageCalls.clear();
+  };
+
   return {
     hub,
     line,
     /** Waits for the answers to the requests already read, without closing the hub or stopping input. */
     drain: () => Promise.all([...inflight]),
     /** Closes outbound hub calls/events and UI work; accepted service requests can still answer. */
-    close: () => { pageBridge.close(); hub.close(); },
+    close: () => { abortPageCalls(); pageBridge.close(); hub.close(); },
     /** After the final input frame, stops input and UI work, closes outbound calls, then drains accepted answers.
      * Repeated calls return the same promise. Keep the writer open until it settles, then flush/close it yourself.
      * Arbitrary service handlers and event work still require an external deadline. */
     shutdown: () => {
       if (!shuttingDown) {
         accepting = false;
+        abortPageCalls();
         pageBridge.close();
         hub.close();
         shuttingDown = Promise.all([...inflight]);

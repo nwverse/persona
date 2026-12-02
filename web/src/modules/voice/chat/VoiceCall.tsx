@@ -55,6 +55,26 @@ export function VoiceUnavailableDialog({ open, why, onClose }: { open: boolean; 
   );
 }
 
+/** A call is live with another conversation and this one's call button was clicked: end that one and call here, or not
+ *  (the iPhone's question). The confirm starts the call inside its own click. */
+export function VoiceReplaceDialog({ open, other, name, onConfirm, onClose }: { open: boolean; other: string; name: string; onConfirm: () => void; onClose: () => void }) {
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      width={400}
+      footer={
+        <>
+          <Button tone="quiet" onClick={onClose}>{t("voice.cancel")}</Button>
+          <Button tone="primary" onClick={onConfirm}>{t("voice.replace_confirm")}</Button>
+        </>
+      }
+    >
+      <p data-testid="voice-replace" className="text-meta leading-relaxed text-ink">{t("voice.replace_question", { other, name })}</p>
+    </Dialog>
+  );
+}
+
 /** The call's captions at the end of the thread: temporary rows, in this tab only, not saved (docs/assistant/voice.md 1.2
  *  C): the last few, in the order they were said; ⋯ › All captions has them all. Not a live region: a screen reader
  *  would read them over the voice itself. */

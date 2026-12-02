@@ -2069,7 +2069,8 @@ internal fun AssistantDrawer(
             onInbox = onInbox, inboxCount = inboxCount, showTodos = showTodos, onTodos = onTodos, todoCount = todoCount,
             showSchedule = showSchedule, showKnowledge = merged?.showKnowledge != false, onHealth = onHealth,
             onInfo = onInfo, pages = pages, onPage = onPage, shadedPlace = shadedPlace, onSettings = onSettings,
-            settingsCount = settingsCount, settingsDot = settingsDot || settingsBadge != null,
+            settingsCount = if (narrowDrawer) settingsCount else 0,
+            settingsDot = narrowDrawer && (settingsDot || settingsBadge != null),
         )
         val pageRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             if (narrowDrawer) {

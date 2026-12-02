@@ -2413,10 +2413,10 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original\"}'"}`)
 
 		for _, tc := range []struct {
-			name        string
-			editedText  string
-			badRetry    json.RawMessage
-			goodRetry   json.RawMessage
+			name       string
+			editedText string
+			badRetry   json.RawMessage
+			goodRetry  json.RawMessage
 		}{
 			{
 				name:       "zsh_plus_expansion_in_double_quotes",

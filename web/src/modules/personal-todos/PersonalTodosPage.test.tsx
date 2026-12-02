@@ -394,7 +394,7 @@ describe("PersonalTodosPage", () => {
     expect(card.getAttribute("data-task-id")).toBe("todo_task42");
     const link = card.querySelector<HTMLAnchorElement>('[data-testid="personal-todo-open-task"]')!;
     expect(link.getAttribute("href")).toBe(href(delegatedTaskRoute("todo_task42", "alpha")));
-    expect(link.getAttribute("href")).toBe("/todos?id=todo_task42&manager=alpha");
+    expect(link.getAttribute("href")).toBe("/tasks/todo_task42?manager=alpha");
 
     // Remount preserves the linked card from localStorage without calling delegate again
     act(() => root.render(<PersonalTodosPage key="remount" path={[]} />));

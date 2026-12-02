@@ -248,28 +248,63 @@ func (s *Service) overlayTimelineHighlights(ctx context.Context, machine, sessio
 		index.Inputs[idx].Marks = proto.MergeHighlightMarks(index.Inputs[idx].Marks, mark)
 	}
 
-	// 1. Starred messages (manual zero-noise layer): exact ID match or durable conversation_items seq mapping.
+	// 1. Starred messages (manual zero-noise layer): exact ID match, durable conversation_items
+	// seq mapping, or additive star.Seq mapping for cold non-persisted node sessions.
 	if len(stars) > 0 {
 		byID := make(map[string]int, len(index.Inputs))
 		for i, pos := range index.Inputs {
 			byID[pos.ID] = i
 		}
 		for _, star := range stars {
-			if idx, ok := byID[star.Item]; ok {
-				if proto.PositionalItemID(star.Item) {
-					m, hasMeta := meta[star.Item]
-					if !hasMeta || m.SourceFingerprint == "" || star.SourceFingerprint != m.SourceFingerprint {
+			positional := proto.PositionalItemID(star.Item)
+			m, hasMeta := meta[star.Item]
+			if positional {
+				// Positional IDs require SourceFingerprint proof (non-empty enforced by loadSessionStars).
+				// When durable metadata exists for this item, verify its fingerprint and never fall back
+				// to star.Seq on mismatch.
+				if hasMeta {
+					if m.SourceFingerprint == "" || star.SourceFingerprint != m.SourceFingerprint {
 						continue
 					}
+					if idx, ok := byID[star.Item]; ok {
+						addMark(idx, proto.MarkStarred)
+					} else if m.Seq > 0 {
+						addMark(turnIndexForSeq(m.Seq), proto.MarkStarred)
+					}
+					continue
 				}
+				// Cold non-persisted node session (no durable row for this turn in conversation_items):
+				// map via additive star.Seq only when the target turn is not backed by durable metadata.
+				if star.Seq > 0 {
+					if turnIdx := turnIndexForSeq(star.Seq); turnIdx >= 0 {
+						if _, turnInDB := meta[index.Inputs[turnIdx].ID]; !turnInDB {
+							addMark(turnIdx, proto.MarkStarred)
+						}
+					}
+				}
+				continue
+			}
+			if idx, ok := byID[star.Item]; ok {
 				addMark(idx, proto.MarkStarred)
 				continue
 			}
-			if m, ok := meta[star.Item]; ok && m.Seq > 0 {
-				if proto.PositionalItemID(star.Item) && (m.SourceFingerprint == "" || star.SourceFingerprint != m.SourceFingerprint) {
-					continue
-				}
+			if hasMeta && m.Seq > 0 {
 				addMark(turnIndexForSeq(m.Seq), proto.MarkStarred)
+				continue
+			}
+			if star.Seq > 0 {
+				if turnIdx := turnIndexForSeq(star.Seq); turnIdx >= 0 {
+					_, turnInDB := meta[index.Inputs[turnIdx].ID]
+					nextInDB := false
+					if turnIdx+1 < len(index.Inputs) {
+						_, nextInDB = meta[index.Inputs[turnIdx+1].ID]
+					}
+					// Use additive star.Seq for cold non-persisted node turns, page boundaries, and live tails;
+					// skip when both boundaries of the turn are durably persisted and star.Item is absent.
+					if !turnInDB || !nextInDB {
+						addMark(turnIdx, proto.MarkStarred)
+					}
+				}
 			}
 		}
 	}

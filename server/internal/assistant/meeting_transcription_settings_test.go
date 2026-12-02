@@ -357,7 +357,7 @@ func TestMeetingTranscriptionDefaultSettingsTool(t *testing.T) {
 			cancel()
 			return
 		}
-		if q.Summary != change.card(s.lang(ctx)) || q.ToolName != "persona_settings" || q.Kind != proto.IxPermission {
+		if cardChange(q.Summary) != change.card(s.lang(ctx)) || q.ToolName != "persona_settings" || q.Kind != proto.IxPermission {
 			t.Errorf("unexpected card: %+v", q)
 		}
 		if got := meetingTranscriptionDefaultOf(s.settings(ctx)); got != "device" {
