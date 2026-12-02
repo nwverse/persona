@@ -425,6 +425,31 @@ describe("Settings category navigation", () => {
     expect(host.querySelector('[data-configuration="features"]')).toBeNull();
   });
 
+  it("keeps the main chat return choice in General and persists it in this browser", async () => {
+    const selection = () => host.querySelector<HTMLSelectElement>('[data-settings-row="main-chat-return-position"] select')!;
+    const choose = (value: string) => act(() => {
+      selection().value = value;
+      selection().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    await mount("/settings?tab=general");
+    expect(selection().getAttribute("aria-label")).toBe(t("settings.main_chat_return_position"));
+    expect(selection().value).toBe("latest");
+    choose("restore");
+    expect(selection().value).toBe("restore");
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    await mount("/settings?tab=general");
+    expect(selection().value).toBe("restore");
+    choose("latest");
+    expect(selection().value).toBe("latest");
+    expect(localStorage.getItem("persona.main-chat-return-position")).toBeNull();
+
+    await act(async () => navigate("/settings?tab=labs"));
+    expect(selection()).toBeNull();
+  });
+
   it("switches a module off and back on from General and reflects another tab's choice", async () => {
     forgetModuleSwitches();
     registerModule({
