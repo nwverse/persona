@@ -106,6 +106,7 @@ DOMAINS = [
     "mesh_pair_mock",  # mesh center health and member-to-center forwarding for #19592: MOCK_MESH_CENTER, MOCK_MESH_FORWARD
     "feishu_chat_mock",  # Feishu chat page, topic group, and Moments fixtures (MOCK_LARK, MOCK_LARK_TOPIC, MOCK_LARK_RICH)
     "add_computer_mock",  # Adding a computer from a signed-in device (#287), MOCK_ADD_COMPUTER
+    "reply_translation_mock",  # a reply translated block by block, POST /api/v1/translate/message (#20662), MOCK_REPLY_TRANSLATE
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
