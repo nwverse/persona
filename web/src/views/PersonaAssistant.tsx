@@ -20,6 +20,7 @@ import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from
 import { Button, cx, EASE, IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { ChatView, Header } from "./chat/ChatView";
+import { MainRotationNotice } from "./assistant/MainRotationNotice";
 import { MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
 import { UserBubble } from "./chat/SegmentView";
 import { Composer, type Outgoing } from "./chat/Composer";
@@ -256,7 +257,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const slow = useSlowStart(Boolean(sending));
   // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
   // way, and in place of the main conversation just cleared, so nothing moves when it empties or when it starts again
-  const docked = Boolean(sending) || Boolean(main && cleared);
+  const docked = Boolean(sending) || Boolean(main && (cleared || assistant?.main_rotated_from));
   // /clear on the main conversation's page while there is none: nothing to clear, and never its first message
   const clearable = useStore((s) => Boolean(main) && hubHas(s.features, CLEAR_MAIN_FEATURE));
   const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
@@ -393,6 +394,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       </header>
       )}
       <MainRuntimeSlot starting={Boolean(main && sending)} />
+      {main && <MainRotationNotice manager={manager} />}
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
         <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>
           {sending ? (
@@ -412,8 +414,8 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
               </div>
             </div>
           ) : docked ? (
-            // the cleared main conversation: an empty chat, as Cindy's /clear leaves it
-            <div className="min-h-0 flex-1" data-main-cleared />
+            // The main conversation's empty layout after a clear or an automatic rotation.
+            <div className="min-h-0 flex-1" data-main-cleared={cleared || undefined} />
           ) : (
           <div className="mb-6 flex flex-col items-center text-center">
             <PersonaAvatar

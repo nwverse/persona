@@ -9,13 +9,15 @@ import type { WebPushState, WebPushSupport } from "../../lib/web-push";
 
 type Pending = { method: string; json?: unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void };
 const pending: Pending[] = [];
+// Urgent calls › Ring computers too reads the manager's settings on its own (#20818): kept apart too, never answered here
+const urgentCall: Pending[] = [];
 // The hub-wide push grading switch at the end of the page reads the legacy route (#8157, LowDistractionSettings.test.tsx):
 // kept apart, so pending is this device's prefs as before.
 const lnMode: Pending[] = [];
 vi.mock("../../lib/api", async (original) => ({
   ...(await original<typeof import("../../lib/api")>()),
   api: (path: string, init?: { method?: string; json?: unknown }) =>
-    new Promise((resolve, reject) => (path === "/push/ln-mode" ? lnMode : pending).push({ method: init?.method ?? "GET", json: init?.json, resolve, reject })),
+    new Promise((resolve, reject) => (path === "/push/ln-mode" ? lnMode : path === "/assistant/urgent-call" ? urgentCall : pending).push({ method: init?.method ?? "GET", json: init?.json, resolve, reject })),
   enc: encodeURIComponent,
   errorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));

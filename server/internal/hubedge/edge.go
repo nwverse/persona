@@ -37,6 +37,9 @@ type Options struct {
 	// now; ok false when no such update is under way (confirmed, or rolled back meanwhile).
 	// A restoration error is fatal: never fall back to a path whose files may be mixed.
 	RestoreUpdate func(build int64, cause error) (binary string, ok bool, err error)
+	// Admission checks the install journal before starting a program or accepting a switch.
+	AdmitStart  func(binary string) error
+	AdmitSwitch func(Msg) error
 
 	// Budgets (zero: the defaults), for the tests.
 	HoldMax, StandbyWait, ReleaseWait, ActivateWait, ConfirmWait time.Duration
@@ -90,7 +93,9 @@ func Run(ctx context.Context, o Options) error {
 	if err := os.MkdirAll(o.RunDir, 0o700); err != nil {
 		return err
 	}
-	e := &edge{o: o, ctx: ctx, gate: make(chan struct{}), held: true, reqs: make(chan switchReq)}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	e := &edge{o: o, ctx: runCtx, gate: make(chan struct{}), held: true, reqs: make(chan switchReq)}
 	e.logf("hub edge %s: holding %d port(s), starting the hub (%s)", o.Version, len(o.Listeners), o.Binary)
 	p, err := e.startActive(o.Binary)
 	if err != nil {
@@ -106,7 +111,9 @@ func Run(ctx context.Context, o Options) error {
 	} else {
 		defer ctl.Close()
 	}
-	return e.supervise()
+	err = e.supervise()
+	cancel()
+	return err
 }
 
 func orDefault(d *time.Duration, def time.Duration) {

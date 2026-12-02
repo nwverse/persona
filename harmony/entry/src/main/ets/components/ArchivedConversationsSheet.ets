@@ -13,6 +13,7 @@ import { segment } from '../models/HubRepository';
 import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 type ArchivedTab = 'chats' | 'agents';
 
@@ -34,7 +35,11 @@ export struct ArchivedConversationsSheet {
   @Local private loadingAgents: boolean = false;
   @Local private agentsError: string = '';
   @Local private agentsLoaded: boolean = false;
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private paneWidth: number = 0;
   private agentsRevision: number = 0;
+
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   aboutToAppear(): void {
     this.tab = this.initialTab;
@@ -271,8 +276,10 @@ export struct ArchivedConversationsSheet {
         .fontColor([Colors.secondary])
       TextInput({ text: this.query, placeholder: tr('archived_search_placeholder') })
         .layoutWeight(1)
-        .height(Tokens.controlCompact)
-        .fontSize(Tokens.typeSecondary)
+        .constraintSize({ minHeight: Tokens.controlCompact })
+        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.secondary)
         .backgroundColor(Color.Transparent)
@@ -318,16 +325,18 @@ export struct ArchivedConversationsSheet {
       .backgroundColor(Colors.control)
 
       Text(title)
-        .fontSize(Tokens.typeHeading)
-        .maxFontScale(Tokens.interfaceFontMaxScale)
+        .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .fontWeight(600)
         .fontColor(Colors.ink)
         .textAlign(TextAlign.Center)
 
       if (subtitle) {
         Text(subtitle)
-          .fontSize(Tokens.typeSecondary)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+          .fontSize(Tokens.typeSize('secondary', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .textAlign(TextAlign.Center)
           .constraintSize({ maxWidth: 320 })
@@ -344,9 +353,10 @@ export struct ArchivedConversationsSheet {
     Row({ space: Tokens.spaceXs }) {
       Button(tr('assistant_search_scope_chats'), { type: ButtonType.Capsule })
         .layoutWeight(1)
-        .height(Tokens.controlBar)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
         .fontWeight(this.tab === 'chats' ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.tab === 'chats' ? Colors.ink : Colors.secondary)
         .backgroundColor(this.tab === 'chats' ? Colors.sheetCard : Color.Transparent)
@@ -356,9 +366,10 @@ export struct ArchivedConversationsSheet {
 
       Button(tr('agents'), { type: ButtonType.Capsule })
         .layoutWeight(1)
-        .height(Tokens.controlBar)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
         .fontWeight(this.tab === 'agents' ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.tab === 'agents' ? Colors.ink : Colors.secondary)
         .backgroundColor(this.tab === 'agents' ? Colors.sheetCard : Color.Transparent)
@@ -411,16 +422,19 @@ export struct ArchivedConversationsSheet {
                   Row({ space: Tokens.spaceM }) {
                     Column({ space: Tokens.spaceXxs }) {
                       Text(sidebarConversationTitle(row, tr))
-                        .fontSize(Tokens.typeBody)
-                        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+                        .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('bodyUi'))
+                        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Colors.ink)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if (this.formattedUpdatedAt(row)) {
                         Text(this.formattedUpdatedAt(row))
-                          .fontSize(Tokens.typeCaption)
-                          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                          .fontSize(Tokens.typeSize('caption', this.isCompact))
+                          .minFontScale(Tokens.typeMinScale('caption'))
+                          .maxFontScale(Tokens.typeMaxScale('caption'))
+                          .fontFeature(Tokens.tabularNumerals)
                           .fontColor(Colors.secondary)
                           .maxLines(1)
                       }
@@ -442,13 +456,15 @@ export struct ArchivedConversationsSheet {
                             .fontColor([Colors.link])
                         }
                         Text(tr('unarchive'))
-                          .fontSize(Tokens.typeCaption)
+                          .fontSize(Tokens.typeSize('caption', this.isCompact))
+                          .minFontScale(Tokens.typeMinScale('caption'))
+                          .maxFontScale(Tokens.typeMaxScale('caption'))
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Colors.link)
                           .maxLines(1)
                       }
                     }
-                    .height(Tokens.controlBar)
+                    .constraintSize({ minHeight: Tokens.controlBar })
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
                     .backgroundColor(Colors.needsWash)
@@ -492,12 +508,16 @@ export struct ArchivedConversationsSheet {
           } else if (this.agentsError && !this.agentsLoaded) {
             Column({ space: Tokens.spaceS }) {
               Text(this.agentsError)
-                .fontSize(Tokens.typeSecondary)
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.danger)
                 .textAlign(TextAlign.Center)
               Button(tr('retry'), { type: ButtonType.Capsule })
                 .constraintSize({ minWidth: 96, minHeight: Tokens.controlBar })
-                .fontSize(Tokens.typeSecondary)
+                .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .fontColor(Colors.link)
                 .backgroundColor(Colors.needsWash)
                 .onClick(() => { void this.loadArchivedAgents(); })
@@ -519,16 +539,19 @@ export struct ArchivedConversationsSheet {
                   Row({ space: Tokens.spaceM }) {
                     Column({ space: Tokens.spaceXxs }) {
                       Text(row.title || tr('agent_untitled'))
-                        .fontSize(Tokens.typeBody)
-                        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+                        .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('bodyUi'))
+                        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Colors.ink)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if (this.agentSubtitle(row)) {
                         Text(this.agentSubtitle(row))
-                          .fontSize(Tokens.typeCaption)
-                          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                          .fontSize(Tokens.typeSize('caption', this.isCompact))
+                          .minFontScale(Tokens.typeMinScale('caption'))
+                          .maxFontScale(Tokens.typeMaxScale('caption'))
+                          .fontFeature(Tokens.tabularNumerals)
                           .fontColor(Colors.secondary)
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -551,13 +574,15 @@ export struct ArchivedConversationsSheet {
                             .fontColor([Colors.link])
                         }
                         Text(tr('unarchive'))
-                          .fontSize(Tokens.typeCaption)
+                          .fontSize(Tokens.typeSize('caption', this.isCompact))
+                          .minFontScale(Tokens.typeMinScale('caption'))
+                          .maxFontScale(Tokens.typeMaxScale('caption'))
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Colors.link)
                           .maxLines(1)
                       }
                     }
-                    .height(Tokens.controlBar)
+                    .constraintSize({ minHeight: Tokens.controlBar })
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
                     .backgroundColor(Colors.needsWash)
@@ -594,6 +619,10 @@ export struct ArchivedConversationsSheet {
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .onAreaChange((_old: Area, area: Area) => {
+      const w = Number(area.width);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+    })
     .id('archived.sheet')
   }
 }

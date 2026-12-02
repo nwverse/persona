@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { herdrTabName } from '../entry/src/main/ets/core/SessionNaming.ts';
+import { sessionNeedsYouTime } from '../entry/src/main/ets/core/NeedsYouTime.ts';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -70,12 +71,12 @@ const BoundAgentRow = new Function('AgentRowPresentation', 'return ' + stripType
 const BoundAgentGroup = new Function('return ' + stripTypeScriptTypes(classCode('BoundAgentGroup')) + ';')();
 
 function pageClass(wire, translate) {
-  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'Wire', 'tr', 'Colors', 'reconcileBoundRows',
+  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'sessionNeedsYouTime',
     'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'displayView', 'viewPhase', 'viewReason', 'viewStatusKey',
     stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowPlace', 'rowTitle']
       .map(methodCode).join('\n') + '\n}\n') + '\nreturn Page;')(
         BoundAgentRow, AgentRowPresentation, BoundAgentGroup, wire, translate,
-        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows,
+        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows, sessionNeedsYouTime,
         agentRowPreview, agentRowTone, runningSubagents, herdrTabName, displayView, viewPhase, viewReason, viewStatusKey);
 }
 
@@ -488,7 +489,7 @@ test('choosing an Agents filter fades its fill and reveals the actual chip by th
   assert.equal((chips.match(/\.animation\(/g) || []).length, 1, 'only the selection fill animates');
   assert.match(chips, /\.backgroundColor\(this\.workspace\.quickFilter === key \? Colors\.selection : this\.compactRoot \? Colors\.surface : Colors\.control\)/);
   assert.match(chips, /\.animation\(this\.workspace\.quickFilter === key \? Motion\.press\(this\.environment\.reduceMotion\) : undefined\)/);
-  assert.match(chips, /\.fontFeature\('tnum 1'\)/);
+  assert.match(chips, /\.fontFeature\(Tokens\.tabularNumerals\)/);
 });
 
 

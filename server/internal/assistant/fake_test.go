@@ -53,12 +53,15 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	afterList        map[string]func()
-	sendHangs        bool
-	hello            Hello
-	settings         *Settings
-	launcherList     []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
-	zshrc            map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
+	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
+	// with no fake lock held.
+	beforeSessionGetCall func(machine, sessionID string)
+	afterList            map[string]func()
+	sendHangs            bool
+	hello                Hello
+	settings             *Settings
+	launcherList         []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
+	zshrc                map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
 	// hostLaunchers: a machine's launchers.list for a start in its engine host (the call names a host), answered as an
 	// engine that runs only its own launchers would (host_runtime, #8140).
 	hostLaunchers       map[string][]proto.Launcher
@@ -344,9 +347,17 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		f.mu.Lock()
 		hook := f.beforeSessionGet
 		f.beforeSessionGet = nil
+		onGet := f.beforeSessionGetCall
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if onGet != nil {
+			var args struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(p.Params, &args)
+			onGet(p.Device, args.SessionID)
 		}
 	}
 	if p.Device == DeviceAll && p.Method == DeviceDevicesList {
@@ -802,14 +813,14 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			return nil, f.retireErr
 		}
 		f.retired = append(f.retired, a["session_id"].(string))
-		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"]})
+		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"], "after_exit": a["after_exit"]})
 		return json.RawMessage(`{"closed":true}`), nil
 	case deviceSessionRetireGuarded:
 		if f.retireErr != nil {
 			return nil, f.retireErr
 		}
 		f.retired = append(f.retired, a["session_id"].(string))
-		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"]})
+		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"], "after_exit": a["after_exit"]})
 		return json.RawMessage(`{"closed":true,"guard_verified":true}`), nil
 	case deviceSessionStop, nodeproto.StopIfIdle:
 		if f.retireErr != nil {
@@ -1584,11 +1595,17 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	// And they start the main conversation's plans from their cards: that a supervisor's plan starts at once is
 	// plan_owner_step_test.go's, which turns this off.
 	s.mainPlansWait = true
+	// And about one start attempt (with its one quick retry after a dropped link): the hub's own automatic retries of a
+	// passing failure are stuck_watch_test.go's, which turns them on.
+	s.startAutoRetry = []time.Duration{}
 	// And about what a supervisor does with its tasks, told to the main conversation: the background supervisor that
 	// takes them by default is supervise_background_test.go's, which turns this off.
 	s.noBackground = true
 	// And with each report told at once, not held for its Agent's stop (reportStopHold): supervise_slim_test.go's.
 	s.noReportHold = true
+	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
+	// execution_discovered_test.go turns this off to exercise production opt-in directly.
+	s.discoveredAllowAll = true
 	// And with no information tagging (info_tag.go), as before it: its tests turn it on (f.infoTagModel).
 	s.noInfoTag = !f.infoTagModel
 	if f.settings != nil {

@@ -757,16 +757,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// `work` under a background task: iOS may have launched the app in the background just for a notification's
     /// button, and suspends it the moment `done` is called.
     static func inBackground(_ name: String, done: @escaping () -> Void, _ work: @escaping () async -> Void) {
-        let app = UIApplication.shared
-        var task = UIBackgroundTaskIdentifier.invalid
-        task = app.beginBackgroundTask(withName: name) {
-            app.endBackgroundTask(task)
-            task = .invalid
-        }
+        let lease = BackgroundTaskLease.begin(named: name)
         Task {
             await work()
             done()
-            if task != .invalid { app.endBackgroundTask(task) }
+            lease.end()
         }
     }
 

@@ -36,17 +36,17 @@ export struct ToolDetailContent {
 
   @Builder line(line: ToolDetailLine) {
     if (line.kind === 'file' || line.kind === 'hunk') {
-      Text(line.text).fontSize(Tokens.toolMeta).fontFamily('monospace').fontColor(line.kind === 'hunk' ? Colors.codeKeyword : Colors.ink)
+      Text(line.text).fontSize(Tokens.toolMeta).minFontScale(Tokens.typeMinScaleFor(Tokens.toolMeta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolMeta)).fontFamily('monospace').fontColor(line.kind === 'hunk' ? Colors.codeKeyword : Colors.ink)
         .fontWeight(line.kind === 'file' ? FontWeight.Medium : FontWeight.Normal).lineHeight('19fp')
         .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
         .width(this.wrap ? '100%' : undefined).padding({ left: 10, right: 10, top: 5, bottom: 5 })
         .backgroundColor(Colors.grouped)
     } else {
       Row({ space: 6 }) {
-        if (this.numbers) Text(line.number).fontFamily('monospace').fontSize(Tokens.toolMeta).fontColor(Colors.activity)
+        if (this.numbers) Text(line.number).fontFamily('monospace').fontSize(Tokens.toolMeta).minFontScale(Tokens.typeMinScaleFor(Tokens.toolMeta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolMeta)).fontColor(Colors.activity)
           .lineHeight('20fp').constraintSize({ minWidth: 26 }).textAlign(TextAlign.End)
         if (this.field.style === 'diff') Text(line.kind === 'add' ? '+' : line.kind === 'remove' ? '−' : '')
-          .width(10).fontFamily('monospace').fontSize(Tokens.toolLabel).lineHeight('20fp')
+          .width(10).fontFamily('monospace').fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).lineHeight('20fp')
           .fontColor(line.kind === 'add' ? Colors.positive : Colors.danger)
         if (this.wrap) {
           ConversationCodeText({ code: line.text || ' ', language: this.language, compact: true }).layoutWeight(1)
@@ -61,16 +61,16 @@ export struct ToolDetailContent {
     if (this.rows.length) {
       Column() {
         ForEach(this.rows, (line: ToolDetailLine) => { this.line(line) },
-          (line: ToolDetailLine, i: number) => JSON.stringify([i, line.kind, line.number, line.text]))
+          (line: ToolDetailLine, i: number) => String(i) + ':' + line.kind + ':' + String(line.number) + ':' + line.text)
       }.width(this.wrap ? '100%' : undefined).alignItems(HorizontalAlign.Start)
     } else if (this.command) {
       Row({ space: 7 }) {
-        Text('$').fontSize(Tokens.toolLabel).fontFamily('monospace').lineHeight('20fp').fontColor(Colors.activity)
+        Text('$').fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontFamily('monospace').lineHeight('20fp').fontColor(Colors.activity)
         if (this.wrap) ConversationCodeText({ code: this.value, language: 'sh', compact: true }).layoutWeight(1)
         else ConversationCodeText({ code: this.value, language: 'sh', compact: true, wrap: false })
       }.width(this.wrap ? '100%' : undefined).alignItems(VerticalAlign.Top).padding(10)
     } else if (this.field.style === 'text') {
-      Text(this.value).fontSize(Tokens.meta).lineHeight('21fp').fontColor(Colors.ink).wordBreak(WordBreak.BREAK_WORD)
+      Text(this.value).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).lineHeight('21fp').fontColor(Colors.ink).wordBreak(WordBreak.BREAK_WORD)
         .width('100%').copyOption(CopyOptions.LocalDevice)
     } else {
       ConversationCodeText({ code: this.value, language: this.language, compact: true, wrap: this.wrap })
@@ -79,7 +79,7 @@ export struct ToolDetailContent {
   }
   build() {
     Column({ space: 7 }) {
-      if (this.caption) Text(this.caption).fontSize(Tokens.toolMeta).fontWeight(FontWeight.Medium)
+      if (this.caption) Text(this.caption).fontSize(Tokens.toolMeta).minFontScale(Tokens.typeMinScaleFor(Tokens.toolMeta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolMeta)).fontWeight(FontWeight.Medium)
         .fontColor(this.failure && this.field.key === 'work_output' ? Colors.danger : Colors.secondary)
       Column() {
         if (this.wrap || this.field.style === 'text') { this.contents() }
@@ -88,7 +88,7 @@ export struct ToolDetailContent {
         .backgroundColor(this.command || this.field.key === 'work_arguments' ? Colors.grouped : Colors.canvas)
         .border({ width: this.rows.length ? 0.5 : 0, color: Colors.divider, radius: 7 }).borderRadius(7).clip(true)
       if (this.value.length < this.field.text.length) Button(tr('tool_inspect_more'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-        .fontSize(Tokens.toolLabel).fontColor(Colors.link).constraintSize({ minHeight: 36 }).onClick(() => { this.pages++; })
+        .fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).fontColor(Colors.link).constraintSize({ minHeight: 36 }).onClick(() => { this.pages++; })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

@@ -234,7 +234,7 @@
       "shown_on": "HarmonyOS's Agents group headers",
       "count": ["agents_needs_you"],
       "scope": "list",
-      "code": [{"file": "native/app-core/crates/persona-core/src/sort/mod.rs", "symbol": "counts"}],
+      "code": [{"file": "native/app-core/crates/persona-core/src/sort/mod.rs", "symbol": "project_impl"}],
       "tests": [{"file": "native/app-core/crates/persona-core/tests/sort_projection.rs", "symbol": "agents_list_projection_replays_every_fixture"}],
       "status": "differs",
       "decisions": ["D6", "D11"],

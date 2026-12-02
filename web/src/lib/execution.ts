@@ -5,10 +5,12 @@
 import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, enc } from "./api";
+import { executionProviderId } from "./execution-id";
 import { modelName } from "./launcher-models";
 import type { LauncherHealthRecord } from "./machine-alerts";
 import type { PanelProvider } from "./model-panel";
 import type { ModelPick, Session } from "./types";
+export { EXECUTION_PROVIDER_PREFIX, executionProviderId, isExecutionProviderId, parseExecutionProviderId } from "./execution-id";
 
 // ── wire types (server/internal/proto/execspec.go) ───────────────────────────
 
@@ -187,6 +189,60 @@ export interface LastGoodSpec {
   at: string;
 }
 
+export type DiscoveredSourceKind = "runtime_socket" | "shell_path" | "desktop_app";
+
+export interface DiscoveredOptInEntry {
+  key?: string;
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  updated_at?: string;
+}
+
+export interface DiscoveredToolView {
+  key: string;
+  machine: string;
+  machine_name?: string;
+  online: boolean;
+  launcher: string;
+  display_name?: string;
+  agent?: string;
+  source: string;
+  source_kind: DiscoveredSourceKind;
+  enabled: boolean;
+  hidden?: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  references?: string[];
+  updated_at?: string;
+}
+
+export interface DiscoveredMachineView {
+  machine: string;
+  name?: string;
+  online: boolean;
+  tools: DiscoveredToolView[];
+}
+
+export interface DiscoveredToolsResponse {
+  ok?: boolean;
+  version: number;
+  tools: DiscoveredToolView[];
+  machines: DiscoveredMachineView[];
+  entries: DiscoveredOptInEntry[];
+}
+
+export interface DiscoveredOptInUpdate {
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  reason?: string;
+}
+
 /** A ModelPick with the two dimensions the hub takes besides the launcher (#17368). */
 export type SpecPick = ModelPick & { runtime?: string; channel?: string };
 
@@ -330,6 +386,18 @@ export const rollbackExecutionChannels = (revision?: number) => {
   return api<{ ok: boolean; revision: number }>("/execution/channels/rollback", { method: "POST", json: revision !== undefined ? { revision } : {} });
 };
 
+/** GET /execution/discovered: auto-scanned external local tools per computer and their opt-in state. */
+export const executionDiscovered = (machine?: string) =>
+  api<DiscoveredToolsResponse>("/execution/discovered", machine ? { query: { machine } } : {});
+
+/** PUT /execution/discovered: toggle one or more discovered external tools and refresh the execution catalog. */
+export const saveExecutionDiscovered = (
+  payload: DiscoveredOptInUpdate | { updates: DiscoveredOptInUpdate[] } | { enabled: DiscoveredOptInEntry[] },
+) => {
+  clearExecutionCatalogCache();
+  return api<DiscoveredToolsResponse>("/execution/discovered", { method: "PUT", json: payload });
+};
+
 const conversationPath = (s: Pick<Session, "session_id">) => `/assistant/conversations/${enc(s.session_id)}/model`;
 
 /** GET …/model/last-good: the setup the chat last finished a turn on without an error; null when none. */
@@ -430,7 +498,7 @@ export const channelAllowsModelID = (channel: ChannelSupply | undefined): boolea
 export function passthroughModelProviders(catalog: ExecutionCatalog | null | undefined, machine?: string): PanelProvider[] {
   return channelOptions(catalog, machine, undefined).filter((c) => c.kind === "managed" && channelAllowsModelID(c)).flatMap((c) =>
     (c.runtimes ?? []).map((runtime): PanelProvider => ({
-      id: `execution:${encodeURIComponent(c.name)}:${encodeURIComponent(runtime)}`,
+      id: executionProviderId(c.name, runtime),
       name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
       engine: runtime,
       runtime,

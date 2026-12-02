@@ -457,6 +457,12 @@ func (s *Service) load(ctx context.Context) (syncState, error) {
 // change reads the settings, lets fn change them and writes back the keys it changed. fn returning an error
 // writes nothing. It returns the state as written.
 func (s *Service) change(ctx context.Context, fn func(st *syncState) error) (syncState, error) {
+	return s.changeAnd(ctx, fn, nil)
+}
+
+// changeAnd is change that runs after (still holding s.mu, never across I/O) only once every changed setting has been
+// persisted, so in-memory runtime transitions stay atomic with settings updates.
+func (s *Service) changeAnd(ctx context.Context, fn func(st *syncState) error, after func()) (syncState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, err := s.loadLocked(ctx)
@@ -469,6 +475,9 @@ func (s *Service) change(ctx context.Context, fn func(st *syncState) error) (syn
 	}
 	if !s.host.HasSettings() {
 		s.last, s.haveLast = st.clone(), true
+		if after != nil {
+			after()
+		}
 		return st, nil
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -489,6 +498,9 @@ func (s *Service) change(ctx context.Context, fn func(st *syncState) error) (syn
 		}
 	}
 	s.last, s.haveLast = st.clone(), true
+	if after != nil {
+		after()
+	}
 	return st, nil
 }
 

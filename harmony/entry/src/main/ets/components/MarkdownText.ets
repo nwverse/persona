@@ -1,3 +1,19 @@
+import {
+  LengthMetrics,
+  SelectionContainer,
+  SelectionContainerAttribute,
+  SelectionContainerController,
+  SelectionContainerEditMenuOptions,
+  SelectionContainerInstance,
+  Theme
+} from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { tr } from '../design/Strings';
+import { IconActions } from '../design/IconActions';
+import { Symbols } from '../design/Symbols';
+import { PhoneStyle } from '../design/PhoneStyle';
+import { Motion } from '../design/Motion';
+import { MotionTokens } from '../core/MotionTokens';
 import { StreamTailCaret } from './StatusMotionMarks';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
@@ -5,18 +21,16 @@ import {
   IncrementalMarkdownCache,
   KeyedMarkdownBlock,
   countCodeLines,
+  fastTextHash,
   formatCodeLanguageBadge,
   formatCodeLineCount,
+  inlineNodeContentKey,
+  isMarkdownMessageReplacement,
+  markdownBlockContentKey,
+  markdownTableCellKey,
+  markdownTableRowKey,
   trimCodeForCopy
 } from '../core/StreamMarkdown';
-import { MotionTokens } from '../core/MotionTokens';
-import { Motion } from '../design/Motion';
-import { PhoneStyle } from '../design/PhoneStyle';
-import { Symbols } from '../design/Symbols';
-import { LengthMetrics, Theme } from '@kit.ArkUI';
-import { pasteboard } from '@kit.BasicServicesKit';
-import { tr } from '../design/Strings';
-import { IconActions } from '../design/IconActions';
 import { ClientModel } from '../models/ClientModel';
 import { ConversationCode } from './ConversationCode';
 import { TranscriptImage } from './TranscriptImage';
@@ -27,6 +41,73 @@ import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
+
+interface CodeBlockMetrics {
+  readonly trimmed: string;
+  readonly lineCount: number;
+}
+
+interface TableFitPlan {
+  readonly widths: number[];
+  readonly overflows: boolean;
+}
+
+const NOOP_SELECTION_ACTION: (text: string) => void = (_text: string): void => {};
+
+function inlinePlainText(nodes: MarkdownInline[]): string {
+  let out = '';
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.children && node.children.length > 0) out += inlinePlainText(node.children);
+    else out += node.text;
+  }
+  return out;
+}
+
+function isCjkCodePoint(cp: number): boolean {
+  return (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x20000 && cp <= 0x323af) ||
+    (cp >= 0xff01 && cp <= 0xff60);
+}
+
+function estimateTextWidthVp(text: string, fontSize: number, bold: boolean): number {
+  if (!text) return 0;
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 32;
+    if (isCjkCodePoint(cp)) width += fontSize * 1.02;
+    else if (cp === 32 || cp === 9) width += fontSize * 0.34;
+    else if ('!.,:;\'"()[]{}|/\\-_`'.includes(ch)) width += fontSize * 0.42;
+    else if ((cp >= 65 && cp <= 90) || (cp >= 48 && cp <= 57)) width += fontSize * 0.64;
+    else width += fontSize * 0.54;
+  }
+  return width * (bold ? 1.05 : 1.0);
+}
+
+function longestUnbrokenTokenWidthVp(text: string, fontSize: number, bold: boolean): number {
+  if (!text) return 0;
+  let maxToken = 0;
+  const parts = text.split(/\s+/);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    let run = '';
+    for (const ch of part) {
+      const cp = ch.codePointAt(0) ?? 32;
+      if (isCjkCodePoint(cp)) {
+        if (run) {
+          maxToken = Math.max(maxToken, estimateTextWidthVp(run, fontSize, bold));
+          run = '';
+        }
+        maxToken = Math.max(maxToken, fontSize * 1.02 * (bold ? 1.05 : 1.0));
+      } else {
+        run += ch;
+      }
+    }
+    if (run) maxToken = Math.max(maxToken, estimateTextWidthVp(run, fontSize, bold));
+  }
+  return maxToken;
+}
 
 function referenceMark(url: string): Resource | undefined {
   switch (markdownLinkProvider(url)) {
@@ -113,17 +194,17 @@ struct UserPassage {
   build() {
     Column({ space: 3 }) {
       if (this.overflow && !this.open) {
-        Text(this.preview).width('100%').fontSize(this.proseSize).fontColor(this.ink)
+        Text(this.preview).width('100%').fontSize(this.proseSize).minFontScale(Tokens.typeMinScaleFor(this.proseSize)).maxFontScale(Tokens.interfaceScaleFor(this.proseSize)).fontColor(this.ink)
           .lineHeight(String(Math.round(this.proseSize * Tokens.replyBodyLeading)) + 'fp').wordBreak(WordBreak.BREAK_WORD)
           .maxLines(this.limit).textOverflow({overflow:TextOverflow.Ellipsis}).copyOption(CopyOptions.LocalDevice).onClick(this.onBodyTap)
       } else { this.full() }
       if (this.overflow) {
         Button({type:ButtonType.Normal,buttonStyle:ButtonStyleMode.TEXTUAL}) {
           Row({space:4}) {
-            Text(tr(this.open ? 'user_passage_less' : 'user_passage_more')).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.actionInk)
-            SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([this.actionInk]).rotate({angle:this.open ? 180 : 0})
+            Text(tr(this.open ? 'user_passage_less' : 'user_passage_more')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).fontColor(this.actionInk)
+            SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([this.actionInk]).rotate({angle:this.open ? 180 : 0})
           }
-        }.height(34).padding(0).backgroundColor(Color.Transparent)
+        }.constraintSize({ minHeight: 34 }).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText(tr(this.open ? 'user_passage_less' : 'user_passage_more'))
           .accessibilityStateDescription(tr(this.open ? 'work_expanded' : 'work_collapsed'))
           .onClick(() => this.hold(() => { this.open = !this.open; if (this.open) this.onReveal(); })).id('chat.passage.toggle.' + this.identity)
@@ -141,6 +222,7 @@ export struct MarkdownText {
   @Param fixedType: boolean = false;
   @Param agentPrompt: boolean = false;
   @Param chatReply: boolean = false;
+  @Param compactHeadings: boolean = false;
   @Param agentReply: boolean = false;
   @Param agentFontScale: number = 1;
   @Param recapReading: boolean = false;
@@ -162,7 +244,11 @@ export struct MarkdownText {
   @Local pending: boolean = false;
   @Local unavailable: boolean = false;
   @Param forceTheme: 'auto' | 'light' | 'dark' = 'auto';
+  @Event onQuoteSelection: (text: string) => void = NOOP_SELECTION_ACTION;
+  @Event onCreateTodoSelection: (text: string) => void = NOOP_SELECTION_ACTION;
+  @Event onReadAloudSelection: (text: string) => void = NOOP_SELECTION_ACTION;
   private cache: IncrementalMarkdownCache = new IncrementalMarkdownCache();
+  private selectionController: SelectionContainerController = new SelectionContainerController();
   @Local private environment: NativeEnvironment = nativeEnvironment;
   @Local private containerWidth: number = 0;
   @Local private copiedCodeKey: string = '';
@@ -186,6 +272,8 @@ export struct MarkdownText {
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
   @Local blocks: BoundRow<MarkdownBlock>[] = [];
+  private prevText: string = '';
+  private codeMetricsCache: Map<string, CodeBlockMetrics> = new Map();
   @Local foreground: ResourceColor = $r('sys.color.font_primary');
   @Local secondary: ResourceColor = $r('sys.color.font_secondary');
   @Local emphasize: ResourceColor = $r('sys.color.font_emphasize');
@@ -195,18 +283,37 @@ export struct MarkdownText {
     this.emphasize = theme.colors.fontEmphasize; this.codeFill = theme.colors.compBackgroundTertiary;
   }
 
-  aboutToAppear(): void { this.disposed = false; this.parseBlocks(); }
+  aboutToAppear(): void { this.disposed = false;
+    this.prevText = this.text; this.parseBlocks(); }
   aboutToDisappear(): void {
     this.disposed = true; this.readSequence++; this.pending = false;
+    this.clearSelectionSafely();
+    this.prevText = '';
     this.wrappedCodeKeys = [];
+    this.copiedCodeKey = '';
+    this.pressedCodeKey = '';
+    this.codeMetricsCache.clear();
     if (this.copyResetTimer !== -1) {
       clearTimeout(this.copyResetTimer);
       this.copyResetTimer = -1;
     }
   }
   @Monitor('text', 'messageId') textChanged(): void {
+    const nextText = this.text;
+    const replaced = isMarkdownMessageReplacement(this.prevText, nextText);
+    this.prevText = nextText;
+    if (replaced) { this.clearSelectionSafely(); this.cache.reset(); }
     this.readSequence++; this.original = ''; this.pending = false; this.unavailable = false;
     this.parseBlocks();
+  }
+  private codeMetrics(text: string): CodeBlockMetrics {
+    const cached = this.codeMetricsCache.get(text);
+    if (cached) return cached;
+    const trimmed = trimCodeForCopy(text);
+    const metrics: CodeBlockMetrics = { trimmed: trimmed, lineCount: countCodeLines(trimmed) };
+    if (this.codeMetricsCache.size >= 64) this.codeMetricsCache.clear();
+    this.codeMetricsCache.set(text, metrics);
+    return metrics;
   }
   @Computed get scaleAgentProse(): boolean { return Math.abs(this.agentFontScale - 1) > 0.001; }
   @Computed get recapProse(): boolean { return this.recapReading && this.chatReply && !this.dockPlan; }
@@ -418,18 +525,126 @@ export struct MarkdownText {
   }
 
   private headingSize(level: number): number {
+    const compact = this.environment.isCompactSlab;
+    if (this.fixedType && !this.agentReply && !this.agentPrompt) {
+      if (level <= 1) return 19;
+      if (level === 2) return 17;
+      if (level === 3) return 16;
+      return 15;
+    }
     if (this.transcript) {
       if (level <= 1) return Tokens.replyHeading1;
       if (level === 2) return Tokens.replyHeading2;
       if (level === 3) return Tokens.title;
       return level === 4 ? Tokens.replyHeading4 : Tokens.body;
     }
-    if (level <= 1) return Tokens.markdownHeading1;
-    if (level === 2) return Tokens.markdownHeading2;
-    if (level === 3) return Tokens.markdownHeading3;
-    if (level === 4) return Tokens.markdownHeading4;
-    if (level === 5) return Tokens.markdownHeading5;
-    return Tokens.body;
+    if (this.chatReply || this.compactHeadings) {
+      if (level <= 1) return compact ? 20 : 22;
+      if (level === 2) return compact ? 17.5 : 19;
+      if (level === 3) return compact ? 16 : 17;
+      return compact ? 15 : 15.5;
+    }
+    if (level <= 1) return Tokens.typeSize('largeTitle', compact);
+    if (level === 2) return Tokens.typeSize('display', compact);
+    if (level === 3) return Tokens.typeSize('pageTitle', compact);
+    if (level === 4) return Tokens.typeSize('cardTitle', compact);
+    if (level === 5) return Tokens.typeSize('bodyUi', compact);
+    return Tokens.typeSize('secondary', compact);
+  }
+
+  private scaledLineHeightVp(base: number, ratio: number, minScale: number, maxScale: number): string {
+    const raw = this.environment.fontScale;
+    const scale = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    const clamped = Math.max(minScale, Math.min(maxScale, scale));
+    return String(Math.round(base * clamped * ratio * 10) / 10) + 'vp';
+  }
+
+  private inlineCodeFontSize(): number | string {
+    if (this.fixedType && !this.agentReply && !this.agentPrompt) return '13.5vp';
+    const base = this.environment.isCompactSlab ? 14 : 14.5;
+    if (this.recapReading) return this.readingFont(base);
+    const raw = this.environment.fontScale;
+    const scale = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    const clamped = Math.max(Tokens.typeMinScale('inlineCode'), Math.min(Tokens.typeMaxScale('inlineCode'), scale));
+    return String(Math.round(base * clamped * 10) / 10) + 'vp';
+  }
+
+  private textRoleFontSize(size: number, readingBody: boolean, promptBody: boolean, headingLevel: number, isTableCell: boolean): number | string {
+    if (promptBody) return String(this.promptBodyVp) + 'vp';
+    if (readingBody && (this.scaleAgentProse || (this.fixedType && this.agentReply))) return String(this.agentBodyVp) + 'vp';
+    if (this.recapReading) return this.readingFont(size);
+    if (this.fixedType) {
+      if (headingLevel > 0) return String(this.headingSize(headingLevel)) + 'vp';
+      if (isTableCell) return '13.5vp';
+      return Tokens.cappedFontVp('secondary', 1, false);
+    }
+    if (headingLevel > 0) return this.headingSize(headingLevel);
+    if (isTableCell) return this.environment.isCompactSlab ? 14 : 14.5;
+    return Tokens.typeSize('bodyReading', this.environment.isCompactSlab);
+  }
+
+  private textRoleMinScale(headingLevel: number, isTableCell: boolean): number {
+    if (this.recapReading || this.fixedType) return 1;
+    if (headingLevel > 0) {
+      if (this.chatReply || this.compactHeadings) {
+        if (headingLevel <= 1) return Tokens.typeMinScale('pageTitle');
+        if (headingLevel === 2) return 0.88;
+        if (headingLevel === 3) return Tokens.typeMinScale('cardTitle');
+        return 0.90;
+      }
+      return Tokens.typeMinScaleFor(this.headingSize(headingLevel));
+    }
+    if (isTableCell) return Tokens.typeMinScale('secondary');
+    return Tokens.typeMinScale('bodyReading');
+  }
+
+  private textRoleMaxScale(headingLevel: number, isTableCell: boolean): number {
+    if (this.recapReading || this.fixedType) return 1;
+    if (headingLevel > 0) {
+      if (this.chatReply || this.compactHeadings) {
+        if (headingLevel <= 1) return Tokens.typeMaxScale('pageTitle');
+        if (headingLevel === 2) return 1.30;
+        if (headingLevel === 3) return Tokens.typeMaxScale('cardTitle');
+        return 1.35;
+      }
+      if (headingLevel <= 1) return Tokens.typeMaxScale('largeTitle');
+      if (headingLevel === 2) return Tokens.typeMaxScale('display');
+      if (headingLevel === 3) return Tokens.typeMaxScale('pageTitle');
+      return Tokens.typeMaxScale('cardTitle');
+    }
+    if (isTableCell) return Tokens.typeMaxScale('secondary');
+    return Tokens.typeMaxScale('bodyReading');
+  }
+
+  private textRoleLineHeight(size: number, readingBody: boolean, spacingEm: number, nodes: MarkdownInline[], promptBody: boolean,
+    headingLevel: number, isTableCell: boolean): string | undefined {
+    if (promptBody || this.recapReading || (readingBody && (this.scaleAgentProse || (this.fixedType && (this.agentReply || this.agentPrompt))))) {
+      if (readingBody && this.fixedType && !this.scaleAgentProse && !promptBody && !this.recapReading) {
+        return String(Math.round(this.agentBodyVp * 1.45 * 10) / 10) + 'vp';
+      }
+      return this.inlineLineHeight(size, readingBody, spacingEm, nodes, promptBody);
+    }
+    const compact = this.environment.isCompactSlab;
+    const scale = this.environment.fontScale;
+    if (this.fixedType) {
+      if (headingLevel > 0) return String(Math.round(this.headingSize(headingLevel) * 1.28 * 10) / 10) + 'vp';
+      if (isTableCell) return '19vp';
+      return Tokens.typeLineHeightVp('secondary', 1, false);
+    }
+    if (headingLevel > 0) {
+      if (this.chatReply || this.compactHeadings) {
+        if (headingLevel <= 1) return Tokens.typeLineHeightVp('pageTitle', scale, compact);
+        if (headingLevel === 2) return this.scaledLineHeightVp(compact ? 17.5 : 19, 1.28, 0.88, 1.30);
+        if (headingLevel === 3) return Tokens.typeLineHeightVp('cardTitle', scale, compact);
+        return this.scaledLineHeightVp(compact ? 15 : 15.5, 1.35, 0.90, 1.35);
+      }
+      const hSize = this.headingSize(headingLevel);
+      return this.scaledLineHeightVp(hSize, 1.24, Tokens.typeMinScaleFor(hSize), this.textRoleMaxScale(headingLevel, false));
+    }
+    if (isTableCell) {
+      return this.scaledLineHeightVp(compact ? 14 : 14.5, 1.38, Tokens.typeMinScale('secondary'), Tokens.typeMaxScale('secondary'));
+    }
+    return this.chatReply ? Tokens.typeLineHeightVp('bodyReading', scale, compact) : undefined;
   }
 
   /** Inline code keeps the ink of words drawn in an ink of their own (a quote, quiet agent words, a bubble), else a step quieter than the body. */
@@ -474,24 +689,116 @@ export struct MarkdownText {
     return Math.max(1, table.rows.reduce((max: number, row: MarkdownTableRow) => Math.max(max, row.cells.length), 0));
   }
 
-  private tableCellWidth(table: MarkdownBlock): number {
-    if (this.fitContent) return Tokens.markdownTableCell;
+  private tableEffectiveCellFontVp(): number {
+    const base = this.fixedType ? 13.5 : (this.environment.isCompactSlab ? 14 : 14.5);
+    if (this.fixedType) return base;
+    const raw = this.environment.fontScale;
+    const scale = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    return base * Math.max(Tokens.typeMinScale('secondary'), Math.min(Tokens.typeMaxScale('secondary'), scale));
+  }
+
+  private tableFit(table: MarkdownBlock): TableFitPlan {
     const cols = this.tableColumnCount(table);
-    if (cols <= 3) {
-      if (this.containerWidth > 0) {
-        return Math.max(88, Math.floor((this.containerWidth - 2) / cols));
+    const fontVp = this.tableEffectiveCellFontVp();
+    const minWidths: number[] = [];
+    const idealWidths: number[] = [];
+    for (let c = 0; c < cols; c++) {
+      let minW = 56;
+      let idealW = 68;
+      for (let r = 0; r < table.rows.length; r++) {
+        const row = table.rows[r];
+        if (c >= row.cells.length) continue;
+        const txt = inlinePlainText(row.cells[c]);
+        const nat = estimateTextWidthVp(txt, fontVp, row.header) + Tokens.spaceM * 2;
+        const tok = longestUnbrokenTokenWidthVp(txt, fontVp, row.header) + Tokens.spaceM * 2;
+        idealW = Math.max(idealW, Math.min(260, Math.ceil(nat)));
+        minW = Math.max(minW, Math.min(132, Math.ceil(tok)));
       }
-      return cols === 3 ? 104 : Tokens.markdownTableCell;
+      minWidths.push(minW);
+      idealWidths.push(Math.max(minW, idealW));
     }
-    return Tokens.markdownTableCell;
+
+    if (this.fitContent) {
+      return {
+        widths: idealWidths.map((w: number) => Math.min(Tokens.markdownTableCell, Math.max(64, w))),
+        overflows: cols >= 4
+      };
+    }
+
+    const avail = this.containerWidth > 0 ? Math.max(120, Math.floor(this.containerWidth - 2)) : (cols <= 2 ? 320 : 340);
+    let totalMin = 0;
+    let totalIdeal = 0;
+    for (let c = 0; c < cols; c++) {
+      totalMin += minWidths[c];
+      totalIdeal += idealWidths[c];
+    }
+
+    if (totalMin > avail) {
+      return {
+        widths: idealWidths.map((w: number, c: number) => Math.max(minWidths[c], Math.min(w, 210))),
+        overflows: true
+      };
+    }
+
+    const floatWidths: number[] = [];
+    if (totalIdeal <= avail) {
+      const extra = avail - totalIdeal;
+      const denom = Math.max(1, totalIdeal);
+      for (let c = 0; c < cols; c++) {
+        floatWidths.push(idealWidths[c] + extra * (idealWidths[c] / denom));
+      }
+    } else {
+      for (let c = 0; c < cols; c++) floatWidths.push(minWidths[c]);
+      let remaining = avail - totalMin;
+      for (let iter = 0; iter < cols && remaining > 0.1; iter++) {
+        let deficitSum = 0;
+        for (let c = 0; c < cols; c++) {
+          if (floatWidths[c] < idealWidths[c]) deficitSum += idealWidths[c] - floatWidths[c];
+        }
+        if (deficitSum <= 0.1) break;
+        const ratio = Math.min(1, remaining / deficitSum);
+        let used = 0;
+        for (let c = 0; c < cols; c++) {
+          if (floatWidths[c] < idealWidths[c]) {
+            const delta = (idealWidths[c] - floatWidths[c]) * ratio;
+            floatWidths[c] += delta;
+            used += delta;
+          }
+        }
+        remaining -= used;
+      }
+    }
+
+    const widths: number[] = [];
+    let sum = 0;
+    let widestIdx = 0;
+    for (let c = 0; c < cols; c++) {
+      const rounded = Math.max(minWidths[c], Math.floor(floatWidths[c]));
+      widths.push(rounded);
+      sum += rounded;
+      if (floatWidths[c] > floatWidths[widestIdx]) widestIdx = c;
+    }
+    if (sum < avail && cols > 0) {
+      widths[widestIdx] += avail - sum;
+    }
+    return { widths, overflows: false };
+  }
+
+  private tableCellWidth(table: MarkdownBlock, column: number = 0): number {
+    if (this.fitContent) return Tokens.markdownTableCell;
+    const fit = this.tableFit(table);
+    return fit.widths[column] ?? Tokens.markdownTableCell;
   }
 
   private tableOverflows(table: MarkdownBlock): boolean {
     if (this.fitContent) return this.tableColumnCount(table) >= 4;
-    const cols = this.tableColumnCount(table);
-    if (cols >= 4) return true;
-    if (this.containerWidth <= 0) return false;
-    return cols * this.tableCellWidth(table) > this.containerWidth - 2;
+    if (this.containerWidth <= 0) return this.tableColumnCount(table) >= 4;
+    return this.tableFit(table).overflows;
+  }
+
+  private cellNeedsBreakAll(cell: MarkdownInline[], colWidth: number, bold: boolean): boolean {
+    const contentWidth = Math.max(24, colWidth - Tokens.spaceM * 2);
+    return longestUnbrokenTokenWidthVp(inlinePlainText(cell), this.tableEffectiveCellFontVp(), bold) > contentWidth;
   }
 
   private showStreamCaret(): boolean {
@@ -516,12 +823,17 @@ export struct MarkdownText {
   }
 
   @Builder codeBlockCard(block: MarkdownBlock, blockKey: string) {
+    this.codeBlockCardWithMetrics(block, blockKey, this.codeMetrics(block.text))
+  }
+
+  @Builder codeBlockCardWithMetrics(block: MarkdownBlock, blockKey: string, metrics: CodeBlockMetrics) {
     Column({ space: 0 }) {
       Row({ space: 8 }) {
         Text(formatCodeLanguageBadge(block.language))
           .fontFamily('monospace')
-          .fontSize(11)
-          .maxFontScale(Tokens.interfaceScaleFor(11))
+          .fontSize(this.fixedType ? Tokens.cappedFontVp('badge', 1, false) : Tokens.typeSize('badge', this.environment.isCompactSlab))
+          .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('badge'))
+          .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('badge'))
           .fontWeight(FontWeight.Bold)
           .letterSpacing(0.6)
           .fontColor(this.effectiveLink())
@@ -531,11 +843,13 @@ export struct MarkdownText {
           .backgroundColor(this.effectivePressOverlay())
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.effectiveCardBorder(), radius: Tokens.radiusBadge })
           .borderRadius(Tokens.radiusBadge)
-        if (countCodeLines(block.text) > 0) {
-          Text(formatCodeLineCount(countCodeLines(block.text)))
+        if (metrics.lineCount > 0) {
+          Text(formatCodeLineCount(metrics.lineCount))
             .fontFamily('monospace')
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(this.fixedType ? Tokens.cappedFontVp('label', 1, false) : Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('label'))
+            .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(this.effectiveSecondary())
             .maxLines(1)
         }
@@ -546,15 +860,16 @@ export struct MarkdownText {
               .fontSize('12vp')
               .fontColor([this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveSecondary()])
             Text(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(this.fixedType ? Tokens.cappedFontVp('label', 1, false) : Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('label'))
+              .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('label'))
               .fontWeight(FontWeight.Medium)
               .fontColor(this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveSecondary())
               .maxLines(1)
           }
         }
-          .height(26)
-          .padding({ left: 9, right: 9 })
+          .constraintSize({ minHeight: 26 })
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
           .backgroundColor(this.isCodeWrapped(blockKey)
             ? this.effectiveSelection()
             : this.effectivePressOverlay())
@@ -573,16 +888,18 @@ export struct MarkdownText {
             SymbolGlyph(this.copiedCodeKey === blockKey ? Symbols.check : IconActions.symbol('copy'))
               .fontSize('12.5vp')
               .fontColor([this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary()])
+              .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE, ReplaceEffectType.CROSS_FADE), !this.environment.reduceMotion && this.copiedCodeKey === blockKey ? 1 : 0)
             Text(this.copiedCodeKey === blockKey ? tr('copied') : tr('copy'))
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(this.fixedType ? Tokens.cappedFontVp('label', 1, false) : Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('label'))
+              .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('label'))
               .fontWeight(FontWeight.Medium)
               .fontColor(this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary())
               .maxLines(1)
           }
         }
-          .height(26)
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: 26 })
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .backgroundColor(this.copiedCodeKey === blockKey
             ? this.effectiveUnreadWash()
             : this.effectivePressOverlay())
@@ -607,7 +924,7 @@ export struct MarkdownText {
           })
           .accessibilityText(tr('copy') + (block.language ? ' ' + block.language : ''))
           .bindTips(tr('copy'))
-          .onClick(() => this.copyCode(block.text, blockKey))
+          .onClick(() => this.copyCode(metrics.trimmed, blockKey))
           .id('markdown.code.copy')
       }
         .width('100%')
@@ -616,25 +933,33 @@ export struct MarkdownText {
         .alignItems(VerticalAlign.Center)
       Divider().strokeWidth(Tokens.divider).color(this.effectiveDivider())
       if (this.isCodeWrapped(blockKey)) {
-        Text(trimCodeForCopy(block.text))
+        Text(metrics.trimmed)
           .fontFamily('monospace')
-          .fontSize(this.chatReply ? 13.5 : Tokens.meta)
-          .lineHeight(this.chatReply ? '21fp' : '20fp')
+          .fontSize(this.fixedType ? '12.5vp' : Tokens.typeSize('codeBlock', this.environment.isCompactSlab))
+          .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('codeBlock'))
+          .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('codeBlock'))
+          .lineHeight(this.fixedType ? '18vp' : Tokens.typeLineHeightVp('codeBlock', this.environment.fontScale, this.environment.isCompactSlab))
           .fontColor(this.effectiveInk())
           .wordBreak(WordBreak.BREAK_WORD)
-          .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None)
-          .onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
+          .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+          .onTextSelectionChange((start: number, end: number) => {
+            if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+          })
           .padding({ left: 14, right: 14, top: 12, bottom: 12 })
           .width('100%')
       } else {
         Scroll() {
-          Text(trimCodeForCopy(block.text))
+          Text(metrics.trimmed)
             .fontFamily('monospace')
-            .fontSize(this.chatReply ? 13.5 : Tokens.meta)
-            .lineHeight(this.chatReply ? '21fp' : '20fp')
+            .fontSize(this.fixedType ? '12.5vp' : Tokens.typeSize('codeBlock', this.environment.isCompactSlab))
+            .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('codeBlock'))
+            .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('codeBlock'))
+            .lineHeight(this.fixedType ? '18vp' : Tokens.typeLineHeightVp('codeBlock', this.environment.fontScale, this.environment.isCompactSlab))
             .fontColor(this.effectiveInk())
-            .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None)
-            .onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
+            .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+            .onTextSelectionChange((start: number, end: number) => {
+              if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+            })
             .padding({ left: 14, right: 20, top: 12, bottom: 12 })
         }
           .scrollable(ScrollDirection.Horizontal)
@@ -718,7 +1043,7 @@ export struct MarkdownText {
     Text() {
       ForEach(nodes, (node: MarkdownInline) => this.inlineNode(node, bold, false, false, '', size), (node: MarkdownInline, index: number) => String(index))
     }
-      .fontSize(size).fontColor(this.foreground).fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
+      .fontSize(size).minFontScale(Tokens.typeMinScaleFor(size)).maxFontScale(Tokens.interfaceScaleFor(size)).fontColor(this.foreground).fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
       .lineHeight(this.transcript ? String(Math.round(size * (size > Tokens.body ? Tokens.replyHeadingLeading : this.replyProse && size === Tokens.body ? 1.52 : Tokens.replyBodyLeading))) + 'fp' : undefined)
       .textAlign(alignment).wordBreak(WordBreak.BREAK_WORD)
       .lineBreakStrategy(this.ownMessage && this.fitContent && this.text.length < 200 && !this.longUserMessage ? LineBreakStrategy.BALANCED :
@@ -801,8 +1126,9 @@ export struct MarkdownText {
     } else if (block.kind === 'code') {
       this.codeBlockCard(block, path || 'code')
     } else if (block.kind === 'raw') {
-      Text(block.text).fontSize(Tokens.body).fontColor(this.foreground).wordBreak(WordBreak.BREAK_WORD)
-        .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None).onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start)).onClick(this.onBodyTap).width('100%')
+      Text(block.text).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(this.foreground).wordBreak(WordBreak.BREAK_WORD)
+        .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+      .onTextSelectionChange((start: number, end: number) => { if (!this.usesSelectionContainer()) this.onSelectionChange(end > start); }).onClick(this.onBodyTap).width('100%')
     } else if (block.kind === 'rule') {
       Divider().strokeWidth(Tokens.hairline).color(this.transcript ? Colors.divider : this.secondary).width('100%')
         .margin({ top: Tokens.gap, bottom: Tokens.gap })
@@ -834,7 +1160,7 @@ export struct MarkdownText {
 
   @Builder listItem(item: MarkdownBlock, path: string) {
     Row({ space: this.replyProse ? 6 : Tokens.inset }) {
-      Text(item.marker).fontSize(this.proseSize).fontColor(this.secondary)
+      Text(item.marker).fontSize(this.proseSize).minFontScale(Tokens.typeMinScaleFor(this.proseSize)).maxFontScale(Tokens.interfaceScaleFor(this.proseSize)).fontColor(this.secondary)
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, i: number) => this.blockView(child, path + '.i' + i),
           (child: MarkdownBlock, index: number) => 'item.' + String(index))
@@ -855,36 +1181,40 @@ export struct MarkdownText {
     if (alignment === 'end') return TextAlign.End;
     return TextAlign.Start;
   }
-  @Builder systemInlineText(nodes: MarkdownInline[], lineSpacingEm: number, size: number = Tokens.body, weight: FontWeight = FontWeight.Normal,
+  @Builder systemInlineText(nodes: MarkdownInline[], lineSpacingEm: number, size: number = Tokens.body, weight: FontWeight | number = FontWeight.Normal,
     alignment: TextAlign = TextAlign.Start, breakAll: boolean = false, quiet: boolean = false, readingBody: boolean = false,
-    promptBody: boolean = false, italicDefault: boolean = false) {
+    promptBody: boolean = false, italicDefault: boolean = false, headingLevel: number = 0, isTableCell: boolean = false) {
     Text() {
       ForEach(nodes, (node: MarkdownInline) => this.systemInlineNode(node, weight, italicDefault, '', quiet, readingBody),
-        (node: MarkdownInline, index: number) => String(index))
+        (node: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(node))
     }
-      .fontSize(promptBody ? String(this.promptBodyVp) + 'vp' :
-        readingBody && (this.scaleAgentProse || this.fixedType) ? String(this.agentBodyVp) + 'vp' : this.readingFont(size))
+      .fontSize(this.textRoleFontSize(size, readingBody, promptBody, headingLevel, isTableCell))
+      .minFontScale(this.textRoleMinScale(headingLevel, isTableCell))
+      .maxFontScale(this.textRoleMaxScale(headingLevel, isTableCell))
       .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
-      .lineHeight(this.inlineLineHeight(size, readingBody, lineSpacingEm, nodes, promptBody))
+      .lineHeight(this.textRoleLineHeight(size, readingBody, lineSpacingEm, nodes, promptBody, headingLevel, isTableCell))
       .lineSpacing(LengthMetrics.vp(this.inlineSpacing(size, lineSpacingEm, readingBody)), { onlyBetweenLines: true })
       .textAlign(alignment).wordBreak(breakAll ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD)
-      .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None).onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
+      .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+      .onTextSelectionChange((start: number, end: number) => {
+        if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+      })
       .width(this.fitContent ? undefined : '100%')
   }
-  @Builder systemInlineNode(node: MarkdownInline, weight: FontWeight, italic: boolean, url: string, quiet: boolean, readingBody: boolean) {
+  @Builder systemInlineNode(node: MarkdownInline, weight: FontWeight | number, italic: boolean, url: string, quiet: boolean, readingBody: boolean) {
     if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'link') {
       ForEach(node.children, (child: MarkdownInline) => this.systemInlineNode(child,
-        node.kind === 'bold' ? (this.chatReply ? FontWeight.Medium : FontWeight.Bold) : weight,
+        node.kind === 'bold' ? (this.chatReply || this.compactHeadings ? 600 : FontWeight.Bold) : weight,
         italic || node.kind === 'italic', node.kind === 'link' ? node.url : url, quiet, readingBody),
-        (child: MarkdownInline, index: number) => String(index))
+        (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
-        .fontSize(node.kind === 'code' ? this.readingFont(this.chatReply ? 16 : Tokens.meta) : undefined)
+        .fontSize(node.kind === 'code' ? this.inlineCodeFontSize() : undefined)
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
         .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
     } else if (node.kind === 'code') {
-      Span(node.text).fontFamily('monospace').fontSize(this.readingFont(this.chatReply ? 15.5 : Tokens.typeCode))
+      Span(node.text).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(this.effectiveInlineCodeInk())
         .textBackgroundStyle({
@@ -895,7 +1225,7 @@ export struct MarkdownText {
       ForEach(markdownProseRuns(node.text), (run: MarkdownProseRun) => {
         Span(run.text).fontSize(this.proseFont(run.han))
           .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
-      }, (run: MarkdownProseRun, index: number) => String(index))
+      }, (run: MarkdownProseRun, index: number) => String(index) + ':' + (run.han ? 'h:' : 'l:') + fastTextHash(run.text))
     } else {
       Span(node.text).fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
@@ -908,16 +1238,24 @@ export struct MarkdownText {
     } else if (block.kind === 'heading') {
       Column() {
         this.systemInlineText(block.inlines, 0.26, this.headingSize(block.level),
-          this.chatReply && block.level > 1 ? FontWeight.Medium : FontWeight.Bold,
-          TextAlign.Start, false, quoted || this.chatReply && block.level >= 4, false, false, quoted)
+          (this.chatReply || this.compactHeadings) ? (block.level <= 2 ? FontWeight.Bold : 600) : FontWeight.Bold,
+          TextAlign.Start, false, quoted || ((this.chatReply || this.compactHeadings) && block.level >= 4), false, false, quoted, block.level)
       }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
-        .padding({ top: this.chatReply && !first ? (block.level === 1 ? 8 : 4) : 0 })
+        .padding({ top: (this.chatReply || this.compactHeadings) && !first ? (block.level === 1 ? 8 : 4) : 0 })
     } else if (block.kind === 'code') {
       this.codeBlockCard(block, blockKey || 'code')
     } else if (block.kind === 'raw') {
-      Text(block.text).fontSize(Tokens.body).fontColor(quoted ? this.effectiveSecondary() : this.effectiveInk()).wordBreak(WordBreak.BREAK_WORD)
+      Text(block.text)
+        .fontSize(this.fixedType ? Tokens.cappedFontVp('secondary', 1, false) : Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('bodyReading'))
+        .lineHeight(this.fixedType ? Tokens.typeLineHeightVp('secondary', 1, false) : Tokens.typeLineHeightVp('bodyReading', this.environment.fontScale, this.environment.isCompactSlab))
+        .fontColor(quoted ? this.effectiveSecondary() : this.effectiveInk()).wordBreak(WordBreak.BREAK_WORD)
         .fontStyle(quoted ? FontStyle.Italic : FontStyle.Normal)
-        .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None).onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start)).width('100%')
+        .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+        .onTextSelectionChange((start: number, end: number) => {
+          if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+        }).width('100%')
     } else if (block.kind === 'rule') {
       Divider().strokeWidth(0.5).color(this.effectiveDivider()).width('100%')
         .margin({ top: Tokens.gap, bottom: Tokens.gap })
@@ -925,7 +1263,7 @@ export struct MarkdownText {
       Column() {
         Column({ space: Tokens.gap }) {
           ForEach(block.children, (child: MarkdownBlock, index: number) => this.systemBlockView(child, index === 0, blockKey + '.q' + String(index), true),
-            (_child: MarkdownBlock, index: number) => 'quote.' + String(index))
+            (child: MarkdownBlock, index: number) => 'quote.' + String(index) + '.' + markdownBlockContentKey(child))
         }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -941,7 +1279,7 @@ export struct MarkdownText {
     } else if (block.kind === 'list') {
       Column({ space: this.dockPlan ? this.readingPoints(Tokens.body)*0.2 : Tokens.gap }) {
         ForEach(block.items, (item: MarkdownBlock, index: number) => this.systemListItem(item, blockKey + '.l' + String(index), quoted),
-          (_item: MarkdownBlock, index: number) => 'list.' + String(index))
+          (item: MarkdownBlock, index: number) => 'list.' + String(index) + '.' + markdownBlockContentKey(item))
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({top:this.dockPlan && !first ? Math.max(0,this.readingPoints(Tokens.body)*0.2-6) : 0})
     } else if (block.kind === 'table') {
@@ -949,7 +1287,7 @@ export struct MarkdownText {
         Scroll() {
           Column({ space: 0 }) {
             ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.systemTableRow(row, block, rowIndex),
-              (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
+              (row: MarkdownTableRow, index: number) => 'row.' + String(index) + '.' + markdownTableRowKey(row))
           }
             .backgroundColor(this.effectiveTableSurface())
             .borderRadius(12)
@@ -966,7 +1304,7 @@ export struct MarkdownText {
       } else {
         Column({ space: 0 }) {
           ForEach(block.rows, (row: MarkdownTableRow, rowIndex: number) => this.systemTableRow(row, block, rowIndex),
-            (_row: MarkdownTableRow, index: number) => 'row.' + String(index))
+            (row: MarkdownTableRow, index: number) => 'row.' + String(index) + '.' + markdownTableRowKey(row))
         }
           .width(this.fitContent ? undefined : '100%')
           .backgroundColor(this.effectiveTableSurface())
@@ -982,10 +1320,15 @@ export struct MarkdownText {
   }
   @Builder systemListItem(item: MarkdownBlock, itemKey: string = '', quoted: boolean = false) {
     Row({ space: this.dockPlan ? 10 : Tokens.inset }) {
-      Text(item.marker).fontSize(this.dockPlan ? this.readingFont(Tokens.body) : Tokens.body).fontColor(this.effectiveSecondary())
+      Text(item.marker)
+        .fontSize(this.dockPlan ? this.readingFont(Tokens.body) : this.fixedType ? Tokens.cappedFontVp('secondary', 1, false) : Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(this.dockPlan || this.fixedType ? 1 : Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(this.dockPlan || this.fixedType ? 1 : Tokens.typeMaxScale('bodyReading'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(this.effectiveSecondary())
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, index: number) => this.systemBlockView(child, index === 0, itemKey + '.i' + String(index), quoted),
-          (_child: MarkdownBlock, index: number) => 'item.' + String(index))
+          (child: MarkdownBlock, index: number) => 'item.' + String(index) + '.' + markdownBlockContentKey(child))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(VerticalAlign.Top).padding({left:this.dockPlan ? this.readingPoints(Tokens.body)*0.65 : 0})
   }
@@ -998,7 +1341,7 @@ export struct MarkdownText {
       }
       Row() {
         ForEach(row.cells, (cell: MarkdownInline[], index: number) => this.systemTableCell(cell, table, index, row.header),
-          (_cell: MarkdownInline[], index: number) => 'cell.' + String(index))
+          (cell: MarkdownInline[], index: number) => 'cell.' + String(index) + '.' + markdownTableCellKey(cell))
       }
         .alignItems(VerticalAlign.Top)
         .backgroundColor(row.header
@@ -1010,13 +1353,89 @@ export struct MarkdownText {
   }
   @Builder systemTableCell(cell: MarkdownInline[], table: MarkdownBlock, index: number, header: boolean) {
     Column() {
-      this.systemInlineText(cell, 0.22, this.chatReply ? 14.5 : Tokens.meta, header ? FontWeight.Bold : FontWeight.Normal, this.systemTableTextAlign(table, index), true)
+      this.systemInlineText(cell, 0.22, this.chatReply ? 14.5 : Tokens.meta, header ? 600 : FontWeight.Normal,
+        this.systemTableTextAlign(table, index),
+        this.cellNeedsBreakAll(cell, this.tableCellWidth(table, index), header),
+        false, false, false, false, 0, true)
     }
-      .width(this.tableCellWidth(table))
+      .width(this.tableCellWidth(table, index))
       .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 9, bottom: 9 })
       .alignItems(HorizontalAlign.Start)
       .border(index > 0 ? { width: { left: Tokens.divider }, color: this.effectiveDivider() } : { width: 0 })
   }
+
+  private hasQuoteSelection(): boolean {
+    return typeof this.onQuoteSelection === 'function' && this.onQuoteSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasCreateTodoSelection(): boolean {
+    return typeof this.onCreateTodoSelection === 'function' && this.onCreateTodoSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasReadAloudSelection(): boolean {
+    return typeof this.onReadAloudSelection === 'function' && this.onReadAloudSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasCustomSelectionActions(): boolean {
+    return this.hasQuoteSelection() || this.hasCreateTodoSelection() || this.hasReadAloudSelection();
+  }
+
+  private usesSelectionContainer(): boolean {
+    return this.nativeTextSelection && this.chatReply && this.forceTheme === 'auto';
+  }
+
+  private clearSelectionSafely(): void {
+    try {
+      this.selectionController.clearTextSelection();
+    } catch (_) {}
+    this.onSelectionChange(false);
+  }
+
+  private selectionMenuOptions(): SelectionContainerEditMenuOptions {
+    return {
+      onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
+        const customItems: Array<TextMenuItem> = [];
+        if (this.hasQuoteSelection()) {
+          customItems.push({ content: tr('chat_lift_quote'), id: TextMenuItemId.of('persona.quote') });
+        }
+        if (this.hasCreateTodoSelection()) {
+          customItems.push({ content: tr('create_todo'), id: TextMenuItemId.of('persona.todo') });
+        }
+        if (this.hasReadAloudSelection()) {
+          customItems.push({ content: tr('read_aloud'), id: TextMenuItemId.of('persona.read_aloud') });
+        }
+        if (customItems.length === 0) return menuItems;
+        const next: Array<TextMenuItem> = menuItems.slice();
+        for (let i = 0; i < customItems.length; i++) {
+          const item = customItems[i];
+          if (!next.some((existing: TextMenuItem) => existing.id.equals(item.id))) {
+            next.push(item);
+          }
+        }
+        return next;
+      },
+      onMenuItemClick: (menuItem: TextMenuItem, value: string): boolean => {
+        const selected = (value || '').trim();
+        if (this.hasQuoteSelection() && menuItem.id.equals(TextMenuItemId.of('persona.quote'))) {
+          if (selected) this.onQuoteSelection(selected);
+          this.clearSelectionSafely();
+          return true;
+        }
+        if (this.hasCreateTodoSelection() && menuItem.id.equals(TextMenuItemId.of('persona.todo'))) {
+          if (selected) this.onCreateTodoSelection(selected);
+          this.clearSelectionSafely();
+          return true;
+        }
+        if (this.hasReadAloudSelection() && menuItem.id.equals(TextMenuItemId.of('persona.read_aloud'))) {
+          if (selected) this.onReadAloudSelection(selected);
+          this.clearSelectionSafely();
+          return true;
+        }
+        return false;
+      }
+    };
+  }
+
   @Builder systemReading() {
     Column({ space: this.dockPlan ? 6 : Tokens.gap }) {
       ForEach(this.blocks, (entry: BoundRow<MarkdownBlock>, index: number) => {
@@ -1045,19 +1464,31 @@ export struct MarkdownText {
       })
   }
   build() {
-    if (this.recapProse || this.dockPlan || this.profileDisplayProse) { this.systemReading() } else {
+    if (this.recapProse || this.dockPlan || this.profileDisplayProse) { this.systemReading() }
+    else if (this.usesSelectionContainer()) {
+      SelectionContainer({ controller: this.selectionController }) { this.readingColumn() }
+        .width(this.longUserMessage ? this.ownWidth : this.fitContent ? undefined : '100%')
+        .copyOption(CopyOptions.LocalDevice)
+        .enableHapticFeedback(true)
+        .onTextSelectionChange((selected: Array<string>) => {
+          this.onSelectionChange(selected.some((part: string) => part.length > 0));
+        })
+        .editMenuOptions(this.hasCustomSelectionActions() ? this.selectionMenuOptions() : undefined)
+    } else { this.readingColumn() }
+  }
+
+  @Builder readingColumn() {
     Column({ space:Tokens.fine }) {
       if (this.longUserMessage) {
         UserPassage({ preview:this.userPreview, limit:6, overflow:true, ink:this.primaryInk, actionInk:this.primaryInk,
           proseSize:Tokens.userBody, identity:this.messageId + '.body', hold:this.hold, onBodyTap:this.onBodyTap, onReveal:() => { void this.loadOriginal(); } }) { this.contents() }
       } else { this.contents() }
-      if (this.pending) Text(tr('loading')).fontSize(Tokens.caption).fontColor(this.quotedInk)
+      if (this.pending) Text(tr('loading')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(this.quotedInk)
       if (this.unavailable) {
         Button(tr('retry'), { type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL })
-          .fontSize(Tokens.meta).fontColor(this.primaryInk).backgroundColor(Color.Transparent)
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(this.primaryInk).backgroundColor(Color.Transparent)
           .onClick(() => { void this.loadOriginal(); })
       }
     }.width(this.longUserMessage ? this.ownWidth : this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
-    }
   }
 }

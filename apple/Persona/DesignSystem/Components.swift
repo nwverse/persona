@@ -460,19 +460,6 @@ struct CountBadge: View {
     }
 }
 
-struct StatusLabel: View {
-    var state: AgentState
-
-    var body: some View {
-        HStack(spacing: Theme.Space.sm) {
-            StatusDot(state: state, size: 7)
-            Text(state.label)
-                .font(Theme.Font.labelStrong)
-                .foregroundStyle(state.tone.text)
-        }
-    }
-}
-
 /// A few options side by side, one chosen: the system's segmented control; in the BeautifulUI style its segmented switch.
 struct SegmentedChoice<Value: Hashable>: View {
     var title: String

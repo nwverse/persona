@@ -4,6 +4,7 @@ import { image } from '@kit.ImageKit';
 import { sameMessageImageSource } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, MessageImageGalleryEntry } from '../core/MessageImageGallery';
 import { Tokens } from '../design/Tokens';
+import { Colors } from '../design/Colors';
 import { tr } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
 import { loadMessageImage } from '../models/MessageImage';
@@ -135,8 +136,8 @@ export struct ConversationPhotoViewer {
       ))
   }
   @Builder icon(glyph: Resource, name: string, enabled: boolean, action: () => void) {
-    Button({type:ButtonType.Circle}) { SymbolGlyph(glyph).fontSize(19).fontColor([Color.White]) }
-      .width(44).height(44).padding(0).backgroundColor('#442A2D33').enabled(enabled).opacity(enabled ? 1 : 0.36)
+    Button({type:ButtonType.Circle}) { SymbolGlyph(glyph).fontSize('19vp').fontColor([Color.White]) }
+      .width(44).height(44).padding(0).backgroundColor(Colors.photoViewerControl).enabled(enabled).opacity(enabled ? 1 : 0.36)
       .accessibilityText(tr(name)).onClick(action).id('chat.photo.' + name)
   }
   build() {
@@ -147,16 +148,16 @@ export struct ConversationPhotoViewer {
       }.width('100%').padding({left:Tokens.inset,right:Tokens.inset,top:Tokens.gap})
       this.stage()
       if (this.failed || (!this.model.connected && !this.full)) {
-        if (this.model.connected) Button(tr('retry'), {buttonStyle:ButtonStyleMode.TEXTUAL}).fontColor(Color.White).onClick(() => { void this.load(); })
-        else Text(tr('chat_photo_offline')).fontSize(Tokens.caption).fontColor(Color.White)
+        if (this.model.connected) Button(tr('retry'), {buttonStyle:ButtonStyleMode.TEXTUAL}).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Color.White).onClick(() => { void this.load(); })
+        else Text(tr('chat_photo_offline')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Color.White)
       }
       if (this.request.gallery.entries.length > 1) {
         Row({space:Tokens.page}) {
           this.icon($r('sys.symbol.chevron_left'), 'chat_photo_previous', this.index > 0, () => this.select(this.index - 1))
-          Text(String(this.index + 1) + ' / ' + this.request.gallery.entries.length).fontSize(Tokens.meta).fontColor(Color.White)
+          Text(String(this.index + 1) + ' / ' + this.request.gallery.entries.length).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Color.White)
           this.icon($r('sys.symbol.chevron_right'), 'chat_photo_next', this.index + 1 < this.request.gallery.entries.length, () => this.select(this.index + 1))
         }.justifyContent(FlexAlign.Center).width('100%')
       }
-    }.width('100%').height('100%').padding({bottom:Tokens.inset}).backgroundColor('#EC111317').id('chat.photo.viewer')
+    }.width('100%').height('100%').padding({bottom:Tokens.inset}).backgroundColor(Colors.photoViewerBackdrop).id('chat.photo.viewer')
   }
 }

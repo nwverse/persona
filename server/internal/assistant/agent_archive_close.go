@@ -99,20 +99,21 @@ type retireActivityGuard struct {
 type sessionRetireParams struct {
 	Session           wireids.SessionID `json:"session_id"`
 	CloseTerminal     bool              `json:"close_terminal,omitempty"`
+	AfterExit         bool              `json:"after_exit,omitempty"`
 	ExpectedRev       int64             `json:"expected_rev,omitempty"`
 	HasExpectedRev    bool              `json:"has_expected_rev,omitempty"`
 	ExpectedUpdatedAt time.Time         `json:"expected_updated_at,omitzero"`
 	ExpectedPane      string            `json:"expected_pane_id,omitempty"`
 }
 
-func isUnknownRetireMethod(err error, method string) bool {
+func isUnknownNodeMethod(err error, method string) bool {
 	if err == nil {
 		return false
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		msg := strings.ToLower(re.Message)
-		if re.Code == "unknown_method" || strings.Contains(msg, "unknown method") || strings.Contains(msg, "method_not_found") {
+		if re.Code == "unknown_method" || re.Code == "method_not_found" || strings.Contains(msg, "unknown method") || strings.Contains(msg, "method_not_found") {
 			return true
 		}
 	}
@@ -149,9 +150,12 @@ func (svc *Service) retireArchived(ctx context.Context, row proto.Session, guard
 		method = "session.close"
 	}
 	// close_terminal: the user asked to close it (a node before #4754 closes it anyway).
+	// For an explicit Archive and close (unguarded, terminal-backed), also pass after_exit so a pane whose Agent
+	// exited between list and retire is still reclaimed instead of left stranded at its shell.
 	params := sessionRetireParams{
 		Session:       wireids.SessionID(row.SessionID),
 		CloseTerminal: !runtimeClose,
+		AfterExit:     !guarded && !runtimeClose,
 	}
 	if guarded {
 		g := guards[0]
@@ -179,7 +183,7 @@ func (svc *Service) retireArchived(ctx context.Context, row proto.Session, guard
 		return agentArchiveCloseResult{Outcome: archiveCloseRefused, ReasonKey: retireRefusalKey(why), Detail: why}
 	case errors.Is(err, ErrNoDevice) || apierr.NodeCode(err) == "node_unreachable":
 		return agentArchiveCloseResult{Outcome: archiveCloseOffline, ReasonKey: "hub-agent_archives.close_offline"}
-	case isUnknownRetireMethod(err, method):
+	case isUnknownNodeMethod(err, method):
 		detail := err.Error()
 		if errors.As(err, &re) && strings.TrimSpace(re.Message) != "" {
 			detail = re.Message
@@ -262,7 +266,8 @@ func (svc *Service) retryNativeArchiveClosed(ctx context.Context, s proto.Sessio
 // archiveAndCloseHTTP is POST /api/v1/sessions/{mid}/{sid}/archive?close=1: 200 once archived, with what the close
 // did; refusals and storage failures are answered as a plain archive answers them.
 func (svc *Service) archiveAndCloseHTTP(w http.ResponseWriter, r *http.Request, mid string) {
-	res, err := svc.archiveAndCloseAgentSession(r.Context(), mid, r.PathValue("sid"))
+	ctx := withArchiveSource(r.Context(), requestArchiveSource(r, proto.ArchiveSourceUser, proto.ArchiveActionArchiveClose))
+	res, err := svc.archiveAndCloseAgentSession(ctx, mid, r.PathValue("sid"))
 	if err != nil {
 		svc.writeAgentArchiveError(w, err)
 		return

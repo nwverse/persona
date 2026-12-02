@@ -327,6 +327,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
       state: value => island.setState(value, page),
     },
     notifications: new DesktopNotifications(route => {
+      if (current.isDestroyed()) return;
       current.show();
       current.focus();
       routes.open(route);

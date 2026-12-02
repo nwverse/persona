@@ -5,6 +5,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -74,7 +75,7 @@ func (r *runner) Day(ctx context.Context, now time.Time, loc *time.Location) *mo
 			to = rec.CoverageTo
 			for _, g := range rec.Gaps {
 				// A later part holds the day's coverage as the earlier one did (the parts share started_at).
-				x := dayGap{at(g.From), at(g.To), g.Reason}
+				x := dayGap{at(g.From), at(g.To), normGapReason(g.Reason)}
 				if k := (gapKey{x.from.UnixNano(), x.to.UnixNano(), x.reason}); !seen[k] {
 					seen[k] = true
 					gaps = append(gaps, x)
@@ -144,6 +145,10 @@ type dayGap struct {
 	reason   string
 }
 
+func normGapReason(reason string) string {
+	return cmp.Or(strings.TrimSpace(reason), "?")
+}
+
 // dayGaps are gaps by reason (in the order the reasons first come in the day): how many, how long in all, and the
 // longest DayRanges of them, by time.
 func dayGaps(gaps []dayGap, clock func(time.Time) string) []modapi.BriefDayGap {
@@ -151,12 +156,13 @@ func dayGaps(gaps []dayGap, clock func(time.Time) string) []modapi.BriefDayGap {
 	var order []string
 	by := map[string][]dayGap{}
 	for _, g := range gaps {
+		g.reason = normGapReason(g.reason)
 		if _, ok := by[g.reason]; !ok {
 			order = append(order, g.reason)
 		}
 		by[g.reason] = append(by[g.reason], g)
 	}
-	length := func(g dayGap) time.Duration { return g.to.Sub(g.from) }
+	length := func(g dayGap) time.Duration { return max(0, g.to.Sub(g.from)) }
 	var out []modapi.BriefDayGap
 	for _, reason := range order {
 		list := by[reason]

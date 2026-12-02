@@ -93,6 +93,13 @@ class NativeColors {
   readonly toastSurface: ResourceColor = $r('app.color.persona_toast_surface');
   readonly codeSurface: ResourceColor = $r('app.color.persona_code_surface');
   readonly subtleScrim: ResourceColor = $r('app.color.persona_subtle_scrim');
+  // The chat photo viewer's dark backdrop and its translucent controls, the same in light and dark.
+  readonly photoViewerBackdrop: ResourceColor = $r('app.color.persona_photo_viewer_backdrop');
+  readonly photoViewerControl: ResourceColor = $r('app.color.persona_photo_viewer_control');
+  // The badge marking an image thumbnail in a chat, over the picture itself.
+  readonly mediaBadge: ResourceColor = $r('app.color.persona_media_badge');
+  // Translucent control fill over the black full-screen remote desktop, the same in light and dark.
+  readonly viewerControl: ResourceColor = $r('app.color.persona_viewer_control');
   readonly floatingShadow: ResourceColor = $r('app.color.persona_floating_shadow');
   readonly healthRose: ResourceColor = $r('app.color.persona_health_rose');
   readonly healthRoseWash: ResourceColor = $r('app.color.persona_health_rose_wash');
@@ -149,6 +156,37 @@ class NativeColors {
   readonly exportCardDarkSelection: ResourceColor = $r('app.color.export_card_dark_selection');
   readonly exportCardDarkPositive: ResourceColor = $r('app.color.export_card_dark_positive');
   readonly exportCardDarkPositiveWash: ResourceColor = $r('app.color.export_card_dark_positive_wash');
+  readonly messageSurfaceOwn: ResourceColor = $r('app.color.persona_message_surface_own');
+  readonly beautifulRoundInk: ResourceColor = $r('app.color.persona_beautiful_round_ink');
+  readonly composerRoundInk: ResourceColor = $r('app.color.persona_composer_round_ink');
+  readonly beautifulRoundSymbol: ResourceColor = $r('app.color.persona_beautiful_round_symbol');
+  readonly composerRoundSymbol: ResourceColor = $r('app.color.persona_composer_round_symbol');
+  readonly beautifulToolInk: ResourceColor = $r('app.color.persona_beautiful_tool_ink');
+  readonly composerToolInk: ResourceColor = $r('app.color.persona_composer_tool_ink');
+  readonly beautifulSurface: ResourceColor = $r('app.color.persona_beautiful_surface');
+  readonly beautifulComposerRim: ResourceColor = $r('app.color.persona_beautiful_composer_rim');
+  readonly beautifulControl: ResourceColor = $r('app.color.persona_beautiful_control');
+  readonly beautifulSegmentSurface: ResourceColor = $r('app.color.persona_beautiful_segment_surface');
+  readonly beautifulSegmentRim: ResourceColor = $r('app.color.persona_beautiful_segment_rim');
+  readonly peerActionShadow: ResourceColor = $r('app.color.persona_peer_action_shadow');
+  readonly avatarHue0: ResourceColor = $r('app.color.persona_avatar_hue_0');
+  readonly avatarHue1: ResourceColor = $r('app.color.persona_avatar_hue_1');
+  readonly avatarHue2: ResourceColor = $r('app.color.persona_avatar_hue_2');
+  readonly avatarHue3: ResourceColor = $r('app.color.persona_avatar_hue_3');
+  readonly avatarHue4: ResourceColor = $r('app.color.persona_avatar_hue_4');
+  readonly switcherOffline: ResourceColor = $r('app.color.persona_switcher_offline');
+  readonly drawerShadow: ResourceColor = $r('app.color.persona_drawer_shadow');
+  readonly decisionTopRim: ResourceColor = $r('app.color.persona_decision_top_rim');
+  readonly spaceTabNeedsBorder: ResourceColor = $r('app.color.persona_space_tab_needs_border');
+  readonly spaceTabWorkingBorder: ResourceColor = $r('app.color.persona_space_tab_working_border');
+  readonly spaceTabUnreadBorder: ResourceColor = $r('app.color.persona_space_tab_unread_border');
+  readonly patchAddedFill: ResourceColor = $r('app.color.persona_patch_added_fill');
+  readonly patchRemovedFill: ResourceColor = $r('app.color.persona_patch_removed_fill');
+  readonly buttonPrimaryShadow: ResourceColor = $r('app.color.persona_button_primary_shadow');
+  readonly readinessShadow: ResourceColor = $r('app.color.persona_readiness_shadow');
+  readonly swipeDangerBg: ResourceColor = $r('app.color.persona_swipe_danger_bg');
+  readonly swipeWarningBg: ResourceColor = $r('app.color.persona_swipe_warning_bg');
+  readonly swipePositiveBg: ResourceColor = $r('app.color.persona_swipe_positive_bg');
 }
 
 export const Colors: NativeColors = new NativeColors();

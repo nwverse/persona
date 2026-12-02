@@ -46,7 +46,7 @@ registerHooks({
   load(url, context, next) {
     if (url.startsWith('client-boundary:')) return {format: 'module', shortCircuit: true, source: `
       export const hilog={info(){}};
-      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false) { super('synthetic failure'); this.status=status; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
+      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
       export class HubTransport {async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
       export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
       export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
@@ -69,6 +69,8 @@ registerHooks({
       export function decodeContinuationState(){return undefined;}
       export async function clearWidgetSnapshot(){}
       export function scheduleWidgetSnapshotSync(){}
+      export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
+      export function parseReplyTokenUsage(){ return undefined; }
     `};
     if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
     return next(url, context);
@@ -2319,4 +2321,102 @@ test('a manual refresh arriving during a directory-only read still verifies chat
  assert.deepEqual(modes,[true]);
  gate.resolve();await Promise.all([passive,another,manual]);
  assert.deepEqual(modes,[true,false]);
+});
+
+test('InboxWorkspace.retryInboxItem separates 409 inbox_retry_stale notice from disabled/policy error', async () => {
+  const { model } = fixture();
+  model.generation = 1;
+  let nextFailure = null;
+  model.repository = {
+    async call(path) {
+      if (path.includes('/retry') && nextFailure) throw nextFailure;
+      if (path.includes('/api/v1/inbox/item-1')) {
+        return {
+          id: 'item-1',
+          source: 'lark',
+          state: 'open',
+          handling: { state: 'failed', error: 'timeout' },
+          agent: { state: 'failed', error: 'timeout' }
+        };
+      }
+      return { items: [{ id: 'item-1', source: 'lark', state: 'open', handling: { state: 'failed', error: 'timeout' } }] };
+    }
+  };
+  const workspace = createInboxWorkspace();
+  await workspace.open(model);
+  await workspace.openRow(ResourceRow.from({
+    id: 'item-1',
+    manager: 'personal',
+    source: 'lark',
+    state: 'open',
+    handling: { state: 'failed', error: 'timeout' }
+  }, 'inbox'));
+  assert.equal(workspace.canRetryHandling(), true);
+
+  nextFailure = new HttpFailure(409, 'inbox_retry_stale', false, false, 'Already updated');
+  assert.equal(await workspace.retryInboxItem(), false);
+  assert.equal(workspace.retryNotice, 'Already updated');
+  assert.equal(workspace.retryError, '');
+
+  nextFailure = new HttpFailure(409, 'inbox_retry_disabled', false, false, '');
+  assert.equal(await workspace.retryInboxItem(), false);
+  assert.equal(workspace.retryNotice, '');
+  assert.equal(workspace.retryError, 'inbox_retry_disabled');
+
+  nextFailure = new HttpFailure(409, 'inbox_reply_policy_blocked', false, false, 'Blocked by reply policy');
+  assert.equal(await workspace.retryInboxItem(), false);
+  assert.equal(workspace.retryNotice, '');
+  assert.equal(workspace.retryError, 'Blocked by reply policy');
+});
+
+test('opening an unseen session marks it seen optimistically via WS seen frame with HTTP fallback (#12583)', async () => {
+  const { model } = fixture();
+  const wsFrames = [];
+  const httpCalls = [];
+  let wsSendResult = true;
+  model.repository.transport = {
+    send(payload) { wsFrames.push(JSON.parse(payload)); return wsSendResult; },
+    hello() { return true; },
+  };
+  model.repository.call = async (path, method = 'GET', body = {}) => {
+    httpCalls.push({ path, method, body });
+    return { ok: true };
+  };
+  model.loadChat = async () => {};
+
+  const unread = ResourceRow.from({
+    machine_id: 'm1',
+    session_id: 's-ws',
+    manager: 'personal',
+    title: 'WS Seen',
+    state: 'unread',
+    status: 'done',
+    updated_at: '2026-12-01T00:00:00Z',
+  }, 'session');
+  unread.group = model.profile.id;
+  model.sessions = [unread];
+  await model.select(unread);
+  assert.equal(model.sessions[0].state, 'idle', 'optimistic local update clears unread immediately');
+  assert.equal(unread.state, 'unread', 'caller row remains immutable');
+  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws' }]);
+  assert.equal(httpCalls.length, 0, 'WS send avoids immediate duplicate HTTP POST');
+
+  // When WS send returns false, falls back immediately to POST /api/v1/sessions/{machine}/{session}/seen.
+  wsSendResult = false;
+  const jf = ResourceRow.from({
+    machine_id: 'm1',
+    session_id: 's-http',
+    manager: 'personal',
+    title: 'HTTP Fallback Seen',
+    state: 'idle',
+    status: 'done',
+    work: { phase: 'done', just_finished: true },
+    updated_at: '2026-12-01T00:00:00Z',
+  }, 'session');
+  jf.group = model.profile.id;
+  model.sessions = [jf];
+  await model.select(jf);
+  assert.equal(model.sessions[0].data().work.just_finished, false, 'optimistic update clears just_finished');
+  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: {} }]);
+  model.clearPendingSeen();
 });

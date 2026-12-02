@@ -102,6 +102,10 @@ type Pending struct {
 	Backup      *DevelopmentBackup    `json:"backup,omitempty"`
 	Web         string                `json:"web,omitempty"`
 	WebPrev     string                `json:"web_prev,omitempty"`
+	// ControlledAttempt binds rollback to the install journal that this switch prepared.
+	ControlledAttempt string `json:"controlled_attempt,omitempty"`
+	// ControlledReady means all candidate programs are in place and may be admitted as a standby.
+	ControlledReady bool `json:"controlled_ready,omitempty"`
 	// RecoveryReady means every program preimage was saved before any live replacement.
 	RecoveryReady bool `json:"recovery_ready,omitempty"`
 	// Programs are the programs swapped with the hub (persona-hub and persona-manager): going back puts them back too.

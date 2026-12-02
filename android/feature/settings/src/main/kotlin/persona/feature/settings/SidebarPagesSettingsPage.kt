@@ -54,7 +54,7 @@ import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.rememberToastState
 import persona.core.domain.navigation.SIDEBAR_EXTENSION_CAP
-import persona.core.domain.navigation.SIDEBAR_LOCKED_PAGE
+import persona.core.domain.navigation.SIDEBAR_SETTINGS_PAGE
 import persona.core.domain.navigation.arrangeSidebarSections
 import persona.core.domain.navigation.inSidebarList
 import persona.core.domain.navigation.orderedSidebarPages
@@ -105,16 +105,17 @@ internal fun SidebarPagesSettingsPage(
     val settingsLabel = stringResource(R.string.settings_title)
     val defaultGroupTitle = stringResource(R.string.settings_sidebar_pages_default_group)
     val allPages = remember(availablePages, settingsLabel) {
-        if (availablePages.any { it.key == SIDEBAR_LOCKED_PAGE }) availablePages
+        if (availablePages.any { it.key == SIDEBAR_SETTINGS_PAGE }) availablePages
         else availablePages + SidebarOrganizerPage(
-            key = SIDEBAR_LOCKED_PAGE,
+            key = SIDEBAR_SETTINGS_PAGE,
             label = settingsLabel,
             icon = PersonaIcons.settings,
-            locked = true,
         )
     }
+    val byKey = remember(allPages) { allPages.associateBy { it.key } }
     val orderedKeys = remember(allPages, prefs.order) { orderedSidebarPages(allPages.map { it.key }, prefs.order) }
-    val listed = remember(orderedKeys, prefs) { inSidebarList(orderedKeys, prefs) }
+    val orderedPages = remember(orderedKeys, byKey) { orderedKeys.mapNotNull { byKey[it] } }
+    val listed = remember(orderedPages, prefs) { inSidebarList(orderedPages, prefs, { it.key }, { it.group }) }
     val groups = remember(allPages, prefs) { sidebarPageGroups(allPages, prefs) { it.group } }
     val groupIds = remember(groups) { groups.map { it.id } }
     val arranged = remember(allPages, prefs, orderedKeys) {
@@ -235,7 +236,7 @@ internal fun SidebarPagesSettingsPage(
                                     readOnly = readOnly,
                                     canMoveUp = pageIndex > 0,
                                     canMoveDown = pageIndex < section.pages.lastIndex,
-                                    canAssignGroup = groups.size > 1 && !page.locked && page.key != SIDEBAR_LOCKED_PAGE,
+                                    canAssignGroup = groups.size > 1,
                                     onMoveUp = { applyPrefs(prefs.withSidebarPageMovedInGroup(orderedKeys, groupKeys, page.key, -1)) },
                                     onMoveDown = { applyPrefs(prefs.withSidebarPageMovedInGroup(orderedKeys, groupKeys, page.key, 1)) },
                                     onPickGroup = { pickingGroupFor = page },
@@ -384,12 +385,10 @@ private fun SidebarOrganizerPageRow(
     onPickGroup: () -> Unit,
     onToggleShown: (Boolean) -> Unit,
 ) {
-    val locked = page.locked || page.key == SIDEBAR_LOCKED_PAGE
-    val statusText = when {
-        locked -> stringResource(R.string.settings_sidebar_pages_locked)
-        shownInList -> stringResource(R.string.settings_sidebar_pages_in_list)
-        else -> stringResource(R.string.settings_sidebar_pages_in_more)
-    }
+    val statusText = stringResource(
+        if (shownInList) R.string.settings_sidebar_pages_in_list
+        else R.string.settings_sidebar_pages_in_more,
+    )
     JRow(
         title = page.label,
         subtitle = statusText,
@@ -429,9 +428,9 @@ private fun SidebarOrganizerPageRow(
                     )
                 }
                 JSwitch(
-                    checked = locked || shownInList,
+                    checked = shownInList,
                     onCheckedChange = onToggleShown,
-                    enabled = !locked && !readOnly,
+                    enabled = !readOnly,
                     modifier = Modifier.testTag("sidebar-organizer-toggle-${page.key}"),
                 )
             }

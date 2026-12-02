@@ -1,6 +1,7 @@
 package imessage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,13 +53,22 @@ func serveLocalConnector(ctx context.Context, r *Reader, mac bool, method string
 		Days   int    `json:"days"` // connector.changes: where the first page starts; connector.search: how far back
 		Keep   string `json:"keep"` // contacts (default) | all
 	}
-	_ = json.Unmarshal(params, &p)
+	if raw := bytes.TrimSpace(params); len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, &rpc.Error{Message: "invalid parameters"}
+		}
+	}
 	if method == "connector.list" {
 		list := []localConnectorStatus{}
 		if mac {
 			list = append(list, localConnectorStatus{ID: ID, Status: r.Status(ctx)})
 		}
 		return map[string]any{"connectors": list}, nil
+	}
+	switch method {
+	case "connector.chats", "connector.older", "connector.changes", "connector.search":
+	default:
+		return nil, &rpc.Error{Message: "unknown method " + method}
 	}
 	if p.ID != ID || !mac {
 		return nil, &rpc.Error{Message: "no connector " + p.ID + " on this machine"}
@@ -68,6 +78,8 @@ func serveLocalConnector(ctx context.Context, r *Reader, mac bool, method string
 		if method == "connector.search" {
 			p.Days = 365
 		}
+	} else if p.Days > 36500 {
+		p.Days = 36500
 	}
 	since := time.Now().AddDate(0, 0, -p.Days)
 	var res any
