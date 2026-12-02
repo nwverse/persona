@@ -86,7 +86,7 @@ export struct AssistantWelcome {
     if (id === 'today' || id === 'agenda') return Symbols.calendar;
     if (id === 'connect_mail' || id === 'mail') return Symbols.inbox;
     if (id === 'largest_folders') return Symbols.folder;
-    if (id === 'agents') return Symbols.device;
+    if (id === 'agents') return Symbols.machine;
     if (id === 'how_to_connect_model') return Symbols.gear;
     if (id === 'what_can_you_do') return $r('sys.symbol.questionmark_circle');
     return Symbols.persona;
@@ -113,10 +113,14 @@ export struct AssistantWelcome {
           Blank().layoutWeight(1)
           SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
         }.width('100%').alignItems(VerticalAlign.Top)
-        Text(item.title).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-          .lineHeight(Tokens.lineHeightSecondary).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+        Text(item.title)
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
           .width('100%').textAlign(TextAlign.Start).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
-      }.width('100%').constraintSize({ minHeight: 106 }).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.SpaceBetween).padding(14)
+      }.width('100%').constraintSize({ minHeight: this.environment.isCompactSlab ? 96 : 106 }).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.SpaceBetween).padding(14)
     }.width('100%').padding(0)
       .backgroundColor(Colors.styleCard || Colors.codeSurface)
       .borderRadius(Tokens.radiusCard)
@@ -164,34 +168,45 @@ export struct AssistantWelcome {
   @Builder helpSheet() {
     Column({ space: Tokens.page }) {
       Text(tr(this.help?.id === 'how_to_connect_model' ? 'phone_chat_help_model' : 'phone_chat_help_skills'))
-        .fontSize(Tokens.body).fontColor(Colors.ink).width('100%')
+        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.environment.fontScale, this.environment.isCompactSlab))
+        .fontColor(Colors.ink).width('100%')
       if (this.help?.id === 'how_to_connect_model') {
-        Button(tr('open_settings')).onClick(() => {
-          if (this.ownerKey !== this.targetKey()) return;
-          this.helpShown = false; this.onPlace('settings');
-        }).id('welcome.help.settings')
+        Button(tr('open_settings'))
+          .constraintSize({ minHeight: Tokens.touch })
+          .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .onClick(() => {
+            if (this.ownerKey !== this.targetKey()) return;
+            this.helpShown = false; this.onPlace('settings');
+          }).id('welcome.help.settings')
       }
     }.width('100%').padding({ left: 20, right: 20, top: 14, bottom: 32 }).alignItems(HorizontalAlign.Start).id('welcome.help')
   }
   build() {
-    Column({space:20}) {
+    Column({space: this.environment.isCompactSlab ? 16 : 20}) {
       Column({space:12}) {
-        Stack({ alignContent: Alignment.Center }) {
-          Image(this.environment.dark ? $r('app.media.welcome_app_icon_dark') : $r('app.media.welcome_app_icon'))
-            .width(52).height(52).borderRadius(14).objectFit(ImageFit.Cover)
-        }
-          .width(56)
-          .height(56)
-          .borderRadius(16)
-          .backgroundColor(Colors.surface)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: PhoneStyle.cardBorder(this.environment.dark), radius: 16 })
+        Image(this.environment.dark ? $r('app.media.welcome_app_icon_dark') : $r('app.media.welcome_app_icon'))
+          .width(52).height(52).borderRadius(14).objectFit(ImageFit.Cover)
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
           .accessibilityLevel('no')
         Column({space:Tokens.spaceSm}) {
-          Text(this.greeting()).fontSize(Tokens.typeDisplay).maxFontScale(Tokens.chromeFontMaxScale).lineHeight(Tokens.lineHeightDisplay).fontWeight(FontWeight.Bold).letterSpacing(-0.4).fontColor(Colors.ink).width('100%')
-          Text(tr(this.mainConversation() ? 'phone_chat_intro_main' : 'phone_chat_intro_side')).fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-            .lineHeight(Tokens.lineHeightSecondary).fontColor(Colors.secondary).width('100%')
+          Text(this.greeting())
+            .fontSize(Tokens.typeSize('display', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('display'))
+            .maxFontScale(Tokens.typeMaxScale('display'))
+            .lineHeight(Tokens.typeLineHeightVp('display', this.environment.fontScale, this.environment.isCompactSlab))
+            .fontWeight(FontWeight.Bold).letterSpacing(-0.4).fontColor(Colors.ink).width('100%')
+          Text(tr(this.mainConversation() ? 'phone_chat_intro_main' : 'phone_chat_intro_side'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
+            .fontColor(Colors.secondary).width('100%')
         }.width('100%').alignItems(HorizontalAlign.Start)
       }.width('100%').alignItems(HorizontalAlign.Start)
       if (this.suggestions.length) {
@@ -201,13 +216,17 @@ export struct AssistantWelcome {
           }, (item: WelcomeSuggestion) => item.id)
         }.width('100%')
       }
-      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
         ForEach(['projects','inbox','todo'], (key: string) => {
           Button({type:ButtonType.Capsule}) {
             Row({space:Tokens.spaceSm}) {
               SymbolGlyph(key === 'projects' ? Symbols.folder : key === 'inbox' ? Symbols.inbox : Symbols.check)
                 .fontSize('14vp').fontColor([this.placeTint(key)])
-              Text(tr(key === 'todo' ? 'todos' : key)).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              Text(tr(key === 'todo' ? 'todos' : key))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                 .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
             }
           }.padding({left:Tokens.spaceM,right:14,top:Tokens.spaceS,bottom:Tokens.spaceS}).constraintSize({minHeight:Tokens.controlBar})
@@ -228,7 +247,7 @@ export struct AssistantWelcome {
             .onClick(() => { Haptics.tap(); this.onPlace(key); }).id('welcome.' + key)
         }, (key: string) => key)
       }.width('100%')
-    }.alignItems(HorizontalAlign.Start).width('100%').padding({left:Tokens.page,right:Tokens.page,top:24,bottom:14})
+    }.alignItems(HorizontalAlign.Start).width('100%').padding({left:Tokens.page,right:Tokens.page,top:this.environment.isCompactSlab ? 16 : 24,bottom:14})
       .onAreaChange((_old: Area, area: Area) => { const width = Number(area.width); if (width > 0) this.contentWidth = width; })
       .bindSheet($$this.helpShown, this.helpSheet(), { title: { title: this.help?.title || '' }, height: SheetSize.FIT_CONTENT, showClose: true })
       .id('chat.welcome')

@@ -49,49 +49,70 @@ export struct ConversationTopicsHeaderBadge {
     void conversationTopicsStore.load(this.model, this.conversationId, true);
   }
 
+  private badgeDiameter(): number {
+    return this.env.isCompactSlab ? 38 : Tokens.controlBar;
+  }
+
   build() {
     if (this.cell.badge.shown) {
-      Button({ type: ButtonType.Capsule }) {
-        Row({ space: Tokens.spaceXs }) {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.list_bullet'))
-            .fontSize('13vp')
+            .fontSize('17vp')
             .fontColor([this.cell.badge.needsAction > 0 ? Colors.needs : Colors.link])
-          if (this.cell.badge.needsAction > 0) {
-            Text(String(this.cell.badge.needsAction))
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
-              .fontWeight(FontWeight.Bold)
-              .fontColor(Colors.needs)
-              .maxLines(1)
-          } else {
-            Circle()
-              .width(6)
-              .height(6)
-              .fill(Colors.unread)
-              .accessibilityLevel('no')
-          }
+        }
+        .width(this.badgeDiameter())
+        .height(this.badgeDiameter())
+        .padding(0)
+        .responseRegion(ButtonStyles.touchRegion(this.badgeDiameter()))
+        .backgroundColor(Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface)
+        .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+        .border({
+          width: PhoneStyle.surfaceEdgeWidth(0.5),
+          color: PhoneStyle.floatingBorder(this.env.dark),
+          radius: this.badgeDiameter() / 2
+        })
+        .shadow(PhoneStyle.floatingElevation(this.env.dark))
+        .accessibilityText(
+          this.cell.badge.needsAction > 0
+            ? tr('topics_badge_needs_action').replace('{count}', String(this.cell.badge.needsAction))
+            : tr('topics_title')
+        )
+        .onClick(() => {
+          Haptics.tap();
+          this.onOpen();
+        })
+        .id('chat.topics.badge')
+        if (this.cell.badge.needsAction > 0) {
+          Text(this.cell.badge.needsAction > 99 ? '99+' : String(this.cell.badge.needsAction))
+            .fontSize(this.env.isCompactSlab ? 10 : 11)
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(Colors.onAction)
+            .textAlign(TextAlign.Center)
+            .maxLines(1)
+            .constraintSize({ minWidth: 16, minHeight: 16 })
+            .padding({ left: 4, right: 4 })
+            .borderRadius(9)
+            .backgroundColor(Colors.needs)
+            .border({ width: 1.5, color: Colors.canvas, radius: 9 })
+            .offset({ x: 2, y: -2 })
+            .hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no')
+        } else {
+          Circle()
+            .width(8)
+            .height(8)
+            .fill(Colors.unread)
+            .stroke(Colors.canvas)
+            .strokeWidth(1.5)
+            .hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no')
         }
       }
-      .height(32)
-      .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
-      .backgroundColor(this.cell.badge.needsAction > 0 ? Colors.needsWash : Colors.elevatedGlass)
-      .border({
-        width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: this.cell.badge.needsAction > 0 ? Colors.needs : (Colors.styleEdge || Colors.hairlineGlass),
-        radius: Tokens.radiusCapsule
-      })
-      .shadow(PhoneStyle.floatingElevation(this.env.dark))
-      .accessibilityText(
-        this.cell.badge.needsAction > 0
-          ? tr('topics_badge_needs_action').replace('{count}', String(this.cell.badge.needsAction))
-          : tr('topics_title')
-      )
-      .onClick(() => {
-        Haptics.tap();
-        this.onOpen();
-      })
-      .id('chat.topics.badge')
+      .flexShrink(0)
     }
   }
 }
@@ -272,8 +293,9 @@ export struct ConversationTopicsSection {
 
       Column({ space: Tokens.spaceXs }) {
         Text(topic.title)
-          .fontSize(Tokens.typeSecondary)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontWeight(topic.status === 'needs_action' ? FontWeight.Bold : FontWeight.Medium)
           .fontColor(topic.status === 'resolved' ? Colors.secondary : Colors.ink)
           .maxLines(3)
@@ -282,8 +304,9 @@ export struct ConversationTopicsSection {
 
         if (topic.resolution) {
           Text(topic.resolution)
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -301,14 +324,15 @@ export struct ConversationTopicsSection {
             if (topic.todoId) {
               Button({ type: ButtonType.Capsule }) {
                 Text(this.todoBadgeLabel(topic))
-                  .fontSize(Tokens.typeLabel)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Colors.link)
                   .maxLines(1)
               }
-              .height(28)
-              .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+              .constraintSize({ minHeight: 28 })
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
               .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
               .backgroundColor(Colors.selection)
               .onClick(() => {
@@ -320,14 +344,15 @@ export struct ConversationTopicsSection {
             if (canJumpTopicSource(topic)) {
               Button({ type: ButtonType.Capsule }) {
                 Text(tr('topics_view_message'))
-                  .fontSize(Tokens.typeLabel)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
                   .fontWeight(FontWeight.Medium)
                   .fontColor(Colors.ink)
                   .maxLines(1)
               }
-              .height(28)
-              .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+              .constraintSize({ minHeight: 28 })
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
               .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
               .backgroundColor(Colors.control)
               .onClick(() => {
@@ -397,20 +422,31 @@ export struct ConversationTopicsSection {
       })
       Column({ space: Tokens.spaceM }) {
         TextInput({ text: this.addTitle, placeholder: tr('topics_add_placeholder') })
-          .height(Tokens.controlTouch)
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .constraintSize({ minHeight: Tokens.controlTouch })
           .onChange((v: string) => this.addTitle = v)
           .id('overview.topics.add.title')
 
         Row({ space: Tokens.spaceS }) {
           Button(tr('topics_needs_action'), { type: ButtonType.Capsule })
-            .height(Tokens.controlBar)
+            .constraintSize({ minHeight: Tokens.controlBar })
             .layoutWeight(1)
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontColor(!this.addResolved ? Colors.onAction : Colors.ink)
             .backgroundColor(!this.addResolved ? Colors.action : Colors.control)
             .onClick(() => { this.addResolved = false; })
           Button(tr('topics_resolved'), { type: ButtonType.Capsule })
-            .height(Tokens.controlBar)
+            .constraintSize({ minHeight: Tokens.controlBar })
             .layoutWeight(1)
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontColor(this.addResolved ? Colors.onAction : Colors.ink)
             .backgroundColor(this.addResolved ? Colors.action : Colors.control)
             .onClick(() => { this.addResolved = true; })
@@ -419,7 +455,10 @@ export struct ConversationTopicsSection {
 
         if (this.addResolved) {
           TextInput({ text: this.addResolution, placeholder: tr('topics_outcome_placeholder') })
-            .height(Tokens.controlTouch)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .constraintSize({ minHeight: Tokens.controlTouch })
             .onChange((v: string) => this.addResolution = v)
             .id('overview.topics.add.outcome')
         }
@@ -458,21 +497,31 @@ export struct ConversationTopicsSection {
       Column({ space: Tokens.spaceM }) {
         if (this.resolvingTopic) {
           Text(this.resolvingTopic.title)
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .width('100%')
         }
         Row({ space: Tokens.spaceS }) {
           Button(tr('topics_outcome_completed'), { type: ButtonType.Capsule })
-            .height(Tokens.controlBar)
+            .constraintSize({ minHeight: Tokens.controlBar })
             .layoutWeight(1)
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontColor(Colors.ink)
             .backgroundColor(Colors.control)
             .onClick(() => { this.resolveResolution = tr('topics_outcome_completed'); })
           Button(tr('topics_outcome_declined'), { type: ButtonType.Capsule })
-            .height(Tokens.controlBar)
+            .constraintSize({ minHeight: Tokens.controlBar })
             .layoutWeight(1)
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontColor(Colors.ink)
             .backgroundColor(Colors.control)
             .onClick(() => { this.resolveResolution = tr('topics_outcome_declined'); })
@@ -480,7 +529,10 @@ export struct ConversationTopicsSection {
         .width('100%')
 
         TextInput({ text: this.resolveResolution, placeholder: tr('topics_outcome_placeholder') })
-          .height(Tokens.controlTouch)
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .constraintSize({ minHeight: Tokens.controlTouch })
           .onChange((v: string) => this.resolveResolution = v)
           .id('overview.topics.resolve.outcome')
 
@@ -525,18 +577,26 @@ export struct ConversationTopicsSection {
         .padding(Tokens.spaceL)
       } else if (this.cell.state === 'unavailable') {
         Text(this.cell.actionError || tr('topics_unavailable'))
-          .fontSize(Tokens.typeCaption)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.secondary)
           .padding(Tokens.spaceL)
           .id('overview.topics.unavailable')
       } else if (this.cell.state === 'unknown') {
         Row({ space: Tokens.spaceS }) {
           Text(trError(this.cell.actionError || 'topics_unknown'))
-            .fontSize(Tokens.typeCaption)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .layoutWeight(1)
           Button(tr('retry'), { type: ButtonType.Capsule })
-            .height(Tokens.controlBar)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontColor(Colors.link)
             .backgroundColor(Colors.control)
             .onClick(() => { void conversationTopicsStore.load(this.model, this.conversationId, false); })
@@ -551,16 +611,19 @@ export struct ConversationTopicsSection {
               Column({ space: Tokens.spaceXs }) {
                 if (this.cell.board.goal) {
                   Text(this.cell.board.goal)
-                    .fontSize(Tokens.typeSecondary)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.ink)
                     .width('100%')
                 }
                 if (this.summaryLine(this.cell.board, this.cell.labels)) {
                   Text(this.summaryLine(this.cell.board, this.cell.labels))
-                    .fontSize(Tokens.typeCaption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontFeature(Tokens.tabularNumerals)
                     .fontColor(this.cell.board.counts.needsAction > 0 ? Colors.needs : Colors.secondary)
                     .width('100%')
                     .id('overview.topics.summary')
@@ -606,12 +669,18 @@ export struct ConversationTopicsSection {
             if (this.freshnessBanner(this.cell.board, this.cell.labels)) {
               Row({ space: Tokens.spaceS }) {
                 Text(this.freshnessBanner(this.cell.board, this.cell.labels))
-                  .fontSize(Tokens.typeCaption)
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(this.cell.board.freshness === 'error' ? Colors.danger : Colors.working)
                   .layoutWeight(1)
                 if (this.cell.board.freshness !== 'unavailable' && !this.cell.refreshing) {
                   Button(tr('refresh'), { type: ButtonType.Capsule })
-                    .height(Tokens.controlBar)
+                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .fontColor(Colors.link)
                     .backgroundColor(Colors.control)
                     .onClick(() => { void conversationTopicsStore.refresh(this.model, this.conversationId); })
@@ -627,11 +696,17 @@ export struct ConversationTopicsSection {
             if (this.cell.actionError) {
               Row({ space: Tokens.spaceS }) {
                 Text(trError(this.cell.actionError))
-                  .fontSize(Tokens.typeCaption)
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.danger)
                   .layoutWeight(1)
                 Button(tr('close'), { type: ButtonType.Capsule })
-                  .height(Tokens.controlBar)
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .fontColor(Colors.ink)
                   .backgroundColor(Colors.control)
                   .onClick(() => { conversationTopicsStore.dismissError(this.groupId(), this.conversationId); })
@@ -673,21 +748,27 @@ export struct ConversationTopicsSection {
         Column({ space: Tokens.spaceM }) {
           if (this.cell.board?.goal) {
             Text(this.cell.board.goal)
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink)
               .width('100%')
           }
           Text(tr('topics_empty'))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
             .width('100%')
           Row({ space: Tokens.spaceS }) {
             Button(tr('refresh'), { type: ButtonType.Capsule })
-              .height(Tokens.controlBar)
+              .constraintSize({ minHeight: Tokens.controlBar })
               .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .fontColor(Colors.link)
               .backgroundColor(Colors.control)
               .enabled(!this.cell.refreshing && !this.cell.mutating)
@@ -702,8 +783,12 @@ export struct ConversationTopicsSection {
               .id('overview.topics.empty.refresh')
             if (this.cell.currentVersion() !== null) {
               Button(tr('topics_add_title'), { type: ButtonType.Capsule })
-                .height(Tokens.controlBar)
+                .constraintSize({ minHeight: Tokens.controlBar })
                 .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .fontColor(Colors.onAction)
                 .backgroundColor(Colors.action)
                 .enabled(!this.cell.mutating)

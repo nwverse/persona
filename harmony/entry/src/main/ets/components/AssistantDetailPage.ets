@@ -8,6 +8,7 @@ import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct AssistantDetailPage {
@@ -19,6 +20,7 @@ export struct AssistantDetailPage {
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Local feed: AssistantFeedModel = new AssistantFeedModel();
+  @Local private env: NativeEnvironment = nativeEnvironment;
   private capturedIdentity: string = '';
   private capturedSource: ResourceRow | undefined;
   private attempt: number = 0;
@@ -149,7 +151,10 @@ export struct AssistantDetailPage {
       else {
         Text(tr(this.feed.itemLookupStatus === 'missing' || this.feed.itemLookupStatus === 'mismatch' ?
           'assistant_detail_not_found' : this.feed.error || 'failed'))
-          .fontSize(Tokens.body).fontColor(Colors.secondary).width('100%')
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.secondary).width('100%')
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.retryLookup()).id('assistant.detail.retry')
       }
     }.width('100%').alignItems(HorizontalAlign.Center).padding(Tokens.page)

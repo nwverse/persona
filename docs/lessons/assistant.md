@@ -7,6 +7,11 @@
   so the relay waits without spending confirmation retries (#19292). When confirmation is exhausted, keep the notice
   with `keepRelayLater` for `nonOwnerCardTarget`. Do not push it; `relay_refusal` is none of the six card kinds.
 
+- A one-session absence check must not synchronously rebuild every host and historical directory (#20251).
+  `sessions.exists` reads only a fresh inventory already completed by the node and shares `proto.SessionNamesID` with
+  the manager, so runtime/host aliases and ambiguous forks keep exactly the `sessions.list` meaning. Missing or stale
+  inventory is an error, not absence; only an unsupported-method answer falls back to the old full-list probe.
+
 - A completed Agent can leave the live session inventory before its read-only result is accepted (#19860). Absence alone
   never proves settlement: require a known current-connection list, a fresh node probe that omits both the session id
   and every alias (any alias fork fails closed), no pending interaction, and a persisted closed turn or an exact
@@ -111,6 +116,8 @@
 
 - Prove a reported PR's ownership before asking its repository provider (#9725). A provider-specific address is eligible when a successful native creation record names that exact plain URL; an unstructured CLI URL is not equivalent proof. Recheck the original address's report turn and active Agent after asynchronous resolution, even when the provider canonicalizes an alias. Share only provider metadata across pending reports, never their authorization.
 - A reply can name a dependency's merged or deployed PR (#9725). Use the same ownership proof or the task's recorded PR for progress, delivery judgment, and the receipt's PR field. If a reply describes several PRs, its merge or deploy words cannot establish the task PR's state. A separate check of the task PR can still establish delivery.
+- On admission retries, reserve a compatible destination before changing placement (#20989). Use the previous refusal and the current one to detect sustained resource pressure. Key the supervision notice to the saved queue episode so fluctuating readings and restarts cannot repeat it.
+- Keep a scheduler block from an otherwise compatible admission alternative until the ranked search ends (#21057). If no alternative can take the task, use the scheduler enforcer to return its coded refusal and write one audit entry. A temporary admission refusal would queue the task and lose the scheduler reason.
 - Deterministic task admission must use saved repository links, not advisory duplicate hints (#9725). Check the original title, goal and prompt before clipping, and recheck waiting cards before Start. Read associations without importing legacy metadata; a store failure is not proof that no match exists. A distinct-work override must identify every conflicting to-do and preserve its reason in the brief. Validate original URLs before discarding query parameters: canonicalization must not hide credentials from the repository parser or echo them in an error.
 - Saving an Agent's PR association is only half the feedback path (#9725). Inbox routing must read the same saved links, not only the legacy current PR or transcript preview, and its repository-scope check must retain that exact association. Import explicit work artifacts only for the session's current open task and a turn at or after its Agent link; reuse report receipts so retries cannot resurrect links the user removed. A final closeout's PR artifacts outrank incidental background links in the reply.
 - Inbox handoffs may continue an existing Agent without making a plan (#9725). Apply the same persisted-source inference to `agent_send` and `task_scope`; refuse ambiguity before sending or logging scope. Record the task backlink and Agent chain link, not the coding Agent as the item's processing conversation, and preserve the task's original Inbox source. After delivery or a queued receipt, save the association with a fresh bounded context independent of the send deadline and caller cancellation. Report a real association-save failure as partial success so it cannot cause a blind duplicate send.
@@ -1308,6 +1315,17 @@ which its failure logs promise never to show (#7337), and its two tests went red
 shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
 gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
 
+## A busy pause is seconds: a request someone waits for sits it out (#20110)
+
+Clicking Translate answered 502 with the gate's raw "busy, retry in 5 seconds" text, worded by every client as its
+generic "try again later". A busy answer holds the connection for five seconds the first time (`ai/limit.go`), and
+an account shared with the Inbox's background work reaches its concurrency limit several times a day, so a person ran
+into a pause they would hardly have noticed. Background work is right to take a `PausedError` as "not now" and move
+on; a request someone is waiting for is not: the translate routes sit out a busy pause of up to ten seconds inside the
+request's deadline and send once more (`translateWaitingOut`), and a pause that remains is 429 `model_busy` with
+`Retry-After`, which the web's button waits out once more on its own. A used-up quota is never waited for
+(`server/internal/assistant/translate_busy_test.go`).
+
 ## A status read for a handover is not a routing fact (#18782)
 
 `sideConversationStatus` says a side conversation is "gone" when the machine's session list is complete and does
@@ -1324,3 +1342,10 @@ catches what a focused set cannot.
 One of the eight was the fixture gap of "A node's own session rows never carry the assistant mark" above: its side
 conversations had no `Cwd`, so the manager's own device layer read them as listed but not assistant conversations,
 which the hold rightly waits on. Give such sessions `fleetMachine.assistantCwd`.
+
+## Workspace paths are local to a computer (#20990)
+
+Compare paths together with their computer. A destination with the same absolute path can hold a separate
+checkout. Ask the original Node to attest its checkout and require every prior use to be stopped and released.
+Compare the attested head's revision when reserving the destination so a newer use blocks replacement. Keep
+the original checkout and operation available.

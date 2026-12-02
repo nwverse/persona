@@ -334,4 +334,6 @@
     <string name="assistant_sidebar_more_pages">More</string>
     <string name="assistant_sidebar_more_expand">Show more pages</string>
     <string name="assistant_sidebar_more_collapse">Hide more pages</string>
+    <string name="assistant_recent_about">About Recent</string>
+    <string name="assistant_recent_help">Chats you used most recently, except the main chat, pinned and archived chats, and chats for scheduled tasks and background work.</string>
 </resources>

@@ -905,7 +905,7 @@ test('the repository tree keeps matching workspace paths with no sessions and pr
 test('active project search follows the same fixed navigation field and separate scalable filter controls as compact Agents', () => {
   const source=readFileSync(new URL('../entry/src/main/ets/components/ProjectsPage.ets',import.meta.url),'utf8');
   const search=source.split('@Builder searchAndFilter()')[1].split('@Builder projectMenu(')[0];
-  assert.match(search,/\.height\(this\.compact \? 44 :/);
+  assert.match(search,/\.constraintSize\(\{minHeight:this\.compact \? 44 :/);
   assert.match(search,/\.margin\(this\.compact \? 0 :/);
   assert.match(search,/Row\(\{space:this\.searchMode \? 11 : 8\}\)/);
   assert.match(search,/\.width\(44\)\.height\(44\).*\n[^\n]*\.accessibilityText\(tr\('cancel'\)\)/);
@@ -949,4 +949,22 @@ test('worktrees pinned in Orca come first in the server pin order, their reposit
   assert.deepEqual(projects[0].roots.map(t => t.sourceId), ['first', 'second', 'main', 'plain', 'zero']);
   assert.deepEqual(projects[0].roots.map(t => t.pinnedAt > 0), [true, true, false, false, false]);
   assert.ok(projects[1].roots[0].pinnedAt > 0);
+});
+
+test('split-pane width drives outline density and worktree headers outrank subordinate agent titles', () => {
+  const source = readFileSync(new URL('../entry/src/main/ets/components/ProjectsPage.ets', import.meta.url), 'utf8');
+  const methods = source.slice(source.indexOf('  private narrowOutline()'), source.indexOf('  private treeInset('));
+  const environment = { windowWidthPx: 2200, fontScale: 1 };
+  const Page = new Function('nativeEnvironment', 'PhoneStyle', 'return ' + stripTypeScriptTypes('class Page {' + methods + '}'))(environment, { page: 16 });
+  const page = new Page();
+  page.getUIContext = () => ({ px2vp: px => px / 3, vp2px: vp => vp * 3 });
+  page.paneWidthVp = 240;
+  assert.equal(page.narrowOutline(), true);
+  page.paneWidthVp = 340;
+  assert.equal(page.narrowOutline(), false);
+  assert.ok(page.spaceCardScale() >= 0.88 && page.spaceCardScale() < 1);
+  const treeBlock = source.slice(source.indexOf('  @Builder treeLine('), source.indexOf('  @Builder subsidiaryLine('));
+  assert.match(treeBlock, /Tokens\.typeSize\('secondary'/);
+  assert.match(treeBlock, /\.fontWeight\(FontWeight\.Medium\)/);
+  assert.match(source, /AgentDirectoryRowContent\(\{[\s\S]*subordinate:\s*true/);
 });

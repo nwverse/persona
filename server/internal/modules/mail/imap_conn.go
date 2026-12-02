@@ -10,6 +10,8 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+
+	"github.com/nwverse/persona/server/internal/mailwire"
 )
 
 // conn is a cached, logged-in IMAP client.
@@ -95,7 +97,7 @@ func (s *Service) getConn(ctx context.Context, a *MailAccount) (*imapclient.Clie
 	}
 	ch := make(chan result, 1)
 	go func() {
-		c, err := s.dialIMAP(context.Background(), a)
+		c, err := s.dialIMAP(ctx, a)
 		ch <- result{c, err}
 	}()
 	var c *imapclient.Client
@@ -170,6 +172,13 @@ func (s *Service) withConnAt(ctx context.Context, a *MailAccount, op string, fn 
 // withConnAtRetry lets a write prevent the operation from being replayed once its first command may have reached
 // the server. A broken connection is still discarded even when the operation cannot be retried.
 func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string, fn func(c *imapclient.Client, deadline time.Time) error, canRetry func() bool) error {
+	return s.withConnTimeoutRetry(ctx, a, op, networkTimeout, fn, canRetry)
+}
+
+func (s *Service) withConnTimeoutRetry(ctx context.Context, a *MailAccount, op string, timeout time.Duration, fn func(c *imapclient.Client, deadline time.Time) error, canRetry func() bool) error {
+	if timeout <= 0 {
+		timeout = networkTimeout
+	}
 	// IMAP is stateful (SELECT), so a cached connection can only serve one
 	// command sequence at a time. The wait for the turn is the caller's ctx's:
 	// a caller that gave up leaves the queue (#2344).
@@ -181,7 +190,7 @@ func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string
 
 	// The operation's own time starts once the account is free, on purpose: a
 	// slow mailbox ahead in the queue must not eat it.
-	opCtx, cancel := context.WithTimeout(ctx, networkTimeout)
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	deadline, _ := opCtx.Deadline()
 	timeoutError := func() error {
@@ -242,10 +251,17 @@ func (s *Service) withConnAtRetry(ctx context.Context, a *MailAccount, op string
 			continue
 		case lost:
 			return &UnreachableError{Account: a.ID.String(), err: err}
+		case step == "connect" && loginRefused(err):
+			return loginRefusal{err}
 		}
 		return err
 	}
 }
+
+type loginRefusal struct{ error }
+
+func (e loginRefusal) Unwrap() error        { return e.error }
+func (e loginRefusal) Is(target error) bool { return target == mailwire.ErrLoginRefused }
 
 // logTry writes one line for a failed try: the account, the operation, the step that failed (the stepError in err,
 // or connecting), what happens next, the raw error, and why the connection had ended when it had.

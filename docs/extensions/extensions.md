@@ -136,7 +136,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
 | `shortcuts` (version 1) | `shortcut.` | `id`, `title` (1–40 characters), `description?` (≤ 200 characters), `params?` (≤ 8 `{name, title, kind: text / number / toggle / choice, choices?, required?}`), `ui?` (a full page from the same extension) | Process speaks the protocol | Actions in Shortcuts and Siri (iPhone, Mac, Apple Watch), see "System-level placements" below |
-| `skills` (version 1) | — | `id`, `title?` (≤ 40 characters, for the contribution switch), `dir` (a directory in the package with `SKILL.md`), `source?` (`package` / `data`: with `data`, `dir` is in the extension's data directory and holds one skill per subdirectory) | Declarative is enough | The assistant's skills, delivered the same way as `assistant.skills`, see "Declarative contributions" and "Assistant content from the data directory" below |
+| `skills` (version 1) | — | `id`, `title?` (≤ 40 characters, for the contribution switch), `dir` (a directory in the package with `SKILL.md`), `source?` (`package` / `data`: with `data`, `dir` is in the extension's data directory and holds one skill per subdirectory), `programs?` (program name → one package path per `darwin-*` / `linux-*` / `windows-*`; at most 2, not with `source: data`), `agents?` (`true`: the Agents Persona starts on every computer get the skill too; not with `source: data`; only a package from the official market or one under `personad extension dev`) | Declarative is enough | The assistant's skills, delivered the same way as `assistant.skills`, and with `agents` the Agents' plugin on every computer, see "Declarative contributions", "Programs in a skill", "Skills for Agents on every computer" and "Assistant content from the data directory" below |
 | `prompts` (version 1) | — | `id`, `kind`: `instructions` (`file`: an `.md` in the package, or in the data directory with `source: "data"`) / `quick` (`title`, `text`) / `project_context` (`dir` in the data directory) / `inbox_context` (`file` in the data directory, `never_quote?`); `source?` (`package` / `data`, not for `quick`; the two context kinds are always `data`) | Declarative is enough | Instructions appended to the assistant's CLAUDE.md; quick prompts in the App's input box; a new Agent's project background; the Inbox's triage and draft prompts; see "Declarative contributions" and "Assistant content from the data directory" |
 | `themes` (version 1) | — | `id`, `name`, `light` / `dark`: `#RRGGBB` for the role colors `accent` (required), `positive`, `caution`, `danger`, `ai` | Declarative is enough | One more option in **Settings › Appearance › Theme Color**, see "Declarative contributions" |
 | `looks` (version 1) | — | `id` (`^[a-z0-9][a-z0-9-]{0,31}$`), `name`, `names?`, `subtitle?`, `subtitles?`, `avatar` (`sizes`: PNG, `svg?`, `safe?`, `dark?`), `colors?`, `dot?`, `app_icon_fallback` (id of a built-in avatar) | Declarative is enough; the package has the images it names | One more **Avatar** in settings: Persona's name, picture, colors and status dot, plus the App icon where it can be changed; see "Avatars" below |
@@ -153,6 +153,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `memory_sources` (version 1, #13532, #13586) | `memory.` | `id`, `name` (1–80 characters, not only spaces, no control characters: what settings call the source); one per extension | Process speaks the protocol | The extension's memory, entry by entry: the manager reads it with `memory.entries` (`schema/extension/memory.schema.json`) and grades each entry by scene itself, and stops delivering the extension's own text outlets directly; the install page says so, the permission digest does not change; see "Memory sources" below |
 | `disk_offload` (version 1, #14576) | `offload.` | `id`, `name` (1–40 characters: the disk map offers "Offload to <name>"), `kinds?` (1–3 of `file`, `dir`, `app`, each once; omitted means `file`, `dir`), `restore?` (items can be brought back) | Process speaks the protocol | A provider for a computer's disk usage map: the map lists the enabled contributions, draws what the provider already holds of that computer beside the local map (`offload.inventory`), and, after the user confirmed and the computer's own protection rules agreed to every path, starts an offload or restore (`offload.run`, followed with `offload.job`, the optional `offload.cancel`; `schema/extension/offload.schema.json`). Asked by the manager only, each answer held to the schema; see "Disk offload" below |
 | `cloud_hosts` (version 1) | `cloud.` | `id`, `name` (1–40 characters: what the apps call the provider), `vendor` (a short lowercase id the apps draw as text), `custom_actions?` (at most 8, each id once: `id`, `title` (1–40 characters), `safety` (`read`, `confirm` or `destructive`), `confirm` (the confirmation's sentence, required unless `safety` is `read`)) | Process speaks the protocol; a sandboxed program reaches the vendor's API only through `permissions.network` | A provider for rented computers: the manager lists the instances of the user's accounts (`cloud.instances`, `cloud.instance`), binds a computer to its instance at the user's word, and, after the hub's safety gate passed, asks for an action (`cloud.action`: start, stop, reboot, hard reset, force stop, read the addresses back, snapshot, console, or a declared custom action; the optional `cloud.snapshots`; `schema/extension/cloud.schema.json`). Asked by the manager only, each answer held to the schema and re-checked; see "Cloud hosts" below |
+| `code_intelligence` (version 1) | `code_intel.` | `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name?` (1–80 characters), `capabilities` (at least one, each once: `definition`, `implementation`, `references`, `hover`, `symbols`; `workspace_symbols` and `call_hierarchy` are reserved and not asked yet), `languages?` (Language Server Protocol ids, each once, at most 64) | Process speaks the protocol | Code intelligence for the built-in file viewer: where a name is defined or implemented, where it is used, what it is, and a file's outline (`code_intel.status`, `code_intel.definition`, `code_intel.implementation`, `code_intel.references`, `code_intel.hover`, `code_intel.symbols`; `schema/extension/code_intelligence.schema.json`); see "Code intelligence for the file viewer" below |
 | `track_kinds` (version 1, #14574) | `track_kinds.` | `id`, `title`, `config` (`schema: 1`, the declarative `assistantwire.TrackKindConfig`: template, context, categories, rhythms, attention, supervision, usage, assembly, capture target, channels and sidebar) | Declarative only; the manager validates every field and option | The headless assistant track registry and execution policy. The optional `space-conversations` extension contributes the `space` kind. An extension-provided kind is read-only through the custom-kind API; disabling its provider hides its surface but preserves existing records and conversations. |
 | `web_shells` (version 1, #15396) | — | `id` (`a-z0-9_-`, not `builtin` / `default`), `name` (1–40 characters), `description?` (≤ 200 characters), `dir` (a directory in the package containing `index.html`) | Declarative is enough; every file stays inside `dir` (no symlinks or hidden files, ≤ 512 files, ≤ 8 MiB per file, ≤ 16 MiB total) | Opt-in custom Web/Desktop frontend shells served on the hub origin (**Settings › Advanced › Appearance**, `GET /api/v1/extensions/-/web-shells`), with a guaranteed `?shell=builtin` escape hatch and `/pake/*` fallback to the built-in OPAQUE assets; see "Web shells" below |
 
@@ -176,6 +177,57 @@ The apps do not call the program. They call the manager, and any of the user's d
 | DELETE | `/api/v1/text-lookup/words/{word}` | — | `{saved}` |
 
 The hub lists the feature `text_lookup`. When the dictionary comes or goes (the extension is installed, removed, enabled or disabled, or its contribution is switched) and when a save or remove succeeds, the manager sends `text_lookup_changed` with no fields; clients then read `GET /api/v1/text-lookup` again.
+
+### Code intelligence for the file viewer
+
+A `code_intelligence` contribution answers questions the built-in file viewer (the web's file view and the iPhone's
+file viewer) asks about a computer's source files: where a name is defined or implemented, where it is used, what it
+is, and the file's outline. The manager picks the first enabled, compatible extension with an enabled contribution
+whose program is running, by extension id then contribution id. When that extension also has a program on the
+computers, it is asked only about a computer its program runs on (`not_on_machine`) and only while that computer is
+connected (`machine_offline`). The manager calls the extension's program on the hub; reaching the computer (through
+`nodes.call` to its program there) is the provider's business.
+
+Every call carries `contribution` and `machine` (the computer's id). A position is a 1-based `line` and a 1-based
+`col` counted in Unicode code points, never UTF-16 units or bytes. `revision` is the viewer's `FileContent.revision`:
+a provider whose file changed since answers `stale` with the current revision in the error's `data`, and an empty
+revision is not checked. The provider decides which paths it reads (its repositories, never secrets) and answers
+`forbidden` for the rest; the manager only checks that a path is absolute, has no NUL and is at most 4096 bytes.
+
+- `code_intel.status` `{contribution, machine, ui_lang?}` → `{available, languages?: [{lang, status: ok|missing|disabled, binary?}], roots?}` (5 seconds).
+- `code_intel.definition`, `code_intel.implementation`, `code_intel.references` `{contribution, machine, path, repo?, line, col, revision?, ui_lang?}` → `{locations: [{path, repo?, rel?, line, col, preview?}], word?, no_server?, warming?}` (30 seconds).
+- `code_intel.hover` (the same parameters) → `{text, markdown?, word?, no_server?, warming?}`.
+- `code_intel.symbols` `{contribution, machine, path, repo?, revision?, ui_lang?}` → `{symbols: [{name, kind, detail?, container?, line, col, depth}], no_server?, warming?}`.
+
+`repo` names the repository a file belongs to when the provider cannot tell from the path (a toolchain's file an
+earlier answer pointed at: the viewer sends that answer's `repo` back). `no_server` names the language whose server is
+not installed: not an error, the viewer offers to install it. `warming` says the language's server just started and
+may not know the answer yet; the viewer asks once more a moment later. A program fails a call with one of the codes
+`invalid`, `not_found`, `forbidden`, `unsupported`, `stale`, `machine_offline` or `unavailable` (`CodeIntelErrorCode`).
+The manager keeps at most 200 locations with previews of at most 300 characters, 500 symbols and 16 000 characters of
+hover text.
+
+The apps do not call the program. They call the manager, and only a device with full credentials may (an answer-only
+device gets 403; no extension scope opens these routes):
+
+| Method | Path | Body | Answer |
+| --- | --- | --- | --- |
+| GET | `/api/v1/machines/{mid}/code-intel/status` | — | `{available, reason?, extension?, contribution?, name?, capabilities?, languages?, roots?}` (`CodeIntelState`). `available: false` is still 200, with `reason` `no_provider`, `not_on_machine`, `offline` or `failed` |
+| POST | `/api/v1/machines/{mid}/code-intel/definition` | `{path, line, col, repo?, revision?}` | the locations |
+| POST | `/api/v1/machines/{mid}/code-intel/implementation` | the same | the locations |
+| POST | `/api/v1/machines/{mid}/code-intel/references` | the same | the locations |
+| POST | `/api/v1/machines/{mid}/code-intel/hover` | the same | the hover |
+| POST | `/api/v1/machines/{mid}/code-intel/symbols` | `{path, repo?, revision?}` | the symbols |
+
+Errors are `{message, code, revision?}` (`CodeIntelError`): `400` `invalid` (a malformed body, a relative path, a line or
+column under 1), `404` `code_intel_unavailable` (no provider is on or running) or `code_intel_not_on_machine`, `409`
+`code_intel_machine_offline`, `403` `code_intel_forbidden` (the viewer quietly offers nothing), `404`
+`code_intel_not_found`, `422` `code_intel_unsupported` (also for a capability the manifest does not declare), `409`
+`code_intel_stale` with `revision`, `504` `code_intel_timeout`, `502` `code_intel_failed`. An unknown `{mid}` is 404.
+
+The hub lists the feature `code_intelligence`. When a provider comes or goes (its extension is installed, removed,
+enabled or disabled, or its contribution switched) or its settings are saved (the computers it runs on may have
+changed), the manager sends `code_intelligence_changed` with no fields; the viewer then reads the status again.
 
 ## Manifest `persona-extension.json`
 
@@ -435,6 +487,7 @@ Following Chrome: declared explicitly, shown in full at install time, and an upg
 | `error_reports` | `true` | Receives the error and crash reports of the hub and the user's devices (#5533); needed by `contributes.error_reports` | Given only to extensions that asked for it and were approved at install; reports are scrubbed by the manager before any extension sees them, see "Error reports" below |
 | `auth_relay` | `true` | Completes sign-in links for your Agents (#5644); needed by `contributes.auth_relay` | Given only links its contributions name, from your own computers, printed by the Agent's own command in its last turn; the contribution still starts off until you turn it on, see [auth-relay.md](../operations/auth-relay.md) |
 | Sends messages as you (implied by `contributes.connectors[].sends_as_user`) | — | A connector of this extension sends messages in your name on its own, without the hub's confirmation card (#5278); shown with the connector's name | Not written in `permissions`; shown on install, and an upgrade that makes another connector send as you needs your consent again (it is part of the digest you agree to). It lets the connector report its sends with `sent.record`; it does not check the sends themselves |
+| Give skills to the Agents on all your computers (implied by `contributes.skills[].agents`) | — | The Agents Persona starts on each of your computers get these skills beside Persona's own (listing each skill's title) | Not written in `permissions`; shown on install, and an upgrade that gives the Agents another skill needs your consent again (it is part of the digest you agree to). Takes effect only for a package from the official market or one under `personad extension dev`, see "Skills for Agents on every computer" |
 | Take back messages it sent in your name (implied by `contributes.connectors[].capabilities` having `recall`) | — | A connector of this extension can take back a message it sent in your name, when you ask for that in the App and confirm (#5278); shown with the connector's name | Not written in `permissions`; **shown on install and in its details, but not asked for**: it is not in the digest you agree to and an upgrade that adds it does not ask again, because the hub asks the program only after you asked for that recall, and it gives the program nothing it can start itself. See "Taking back what it sent: `recall`" below |
 | Shown in the App (implied by `ui` with `nav_page` / `overview_card` / `machine_section` / `inbox_item`) | — | Shows its own UI in the main navigation, the overview, machine details and Inbox item details (listing each place's title) | Like events, not written in `permissions`; counted per contribution into the "It can" list and permission summary shown before install; an upgrade that adds a place needs consent again, see "UI slots", "Permissions" |
 | Secrets (implied by `secrets`) | — | Uses the secrets you fill in | Each extension gets only its own |
@@ -582,8 +635,9 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | Scope | Wording on the install page | Routes opened |
 | --- | --- | --- |
 | `sent.read` | Identify messages Persona sent as you in the knowledge base | No HTTP route: adds provenance to `kb.day`; also requires `kb.read` |
+| `kb.import_status` | Read progress for the selected Knowledge import | No HTTP route: the `kb.import_checkpoint` and (with `sent.read`) `kb.sent_markers` RPCs, for the one installation `kb.import_provider` binds ([knowledge.md](../assistant/knowledge.md) "Reading a selected import from an extension"). Granted by name only, not by the legacy `hub_api` or every-scope grant |
 | `kb.read` | Read the knowledge base | `GET /api/v1/kb/…`, `GET /api/v1/kb-search` |
-| `kb.write` | Change entries in the knowledge base | `PUT /api/v1/kb/{kind}/{id}`, not with terminal control characters (see below) |
+| `kb.write` | Change entries in the knowledge base | `PUT /api/v1/kb/{kind}/{id}`, not with terminal control characters (see below); with kind `agent-projects` it places an Agent session in projects ([knowledge.md](../assistant/knowledge.md), "Placing Agent sessions in projects") |
 | `inbox.read` | Read the Inbox | `GET /api/v1/inbox`, `/inbox/{id}`, `/inbox/mutes`, `/inbox/policies` |
 | `inbox.write` | Handle the Inbox | Mark as handled, draft, reply (text only: replies with `changes` or `/agent` still require full access), document status, mute, set policies, refresh |
 | `agents.read` | See the Agents and chats on your computers | `GET /api/v1/sessions…` (list, info, items, images, screen), `/interactions`, `/interactions/history` (paged by time, see "Question history"), `/agents…` (personal Agents), `/workspaces`, `/workspace-board`, `GET /api/v1/agents/triage` (the triage's switches, read-only: the PUT stays with full credentials, and a scoped device's `agents.read` does not open it); never the health space's chats or a private card (see "Never shown to extensions") |
@@ -685,7 +739,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
 - **Compatibility**: old extensions with `hub_api: true` still get the hub's full token (only in env vars), with an extra warning on install and upgrade, "hub_api is the legacy form"; extensions in manager.json still get the full token. On a manager other than the built-in one, both get a token of every scope instead (none of the routes open to full credentials only): that manager has no token of the hub's to hand on. Every other extension's token there opens the scopes it asked for and no more.
   An attached package ("Attaching an installed package") granted `hub_api` gets a token of every scope too, on any manager, in `initialize` only: its program is not the manager's child, so it never gets the hub's own token.
   One installed from `remote:` and granted `hub_api` gets no hub token (one granted scopes gets a token of those).
-  A token of every scope (`agents.attention` included) has every scope but `agents.archive_idle`, `agents.permission_mode`, `assistant.start_defaults`, `bots.feishu.handoff`, `decisions.raise`, `dispatch.guard`, `health.archive.read`, `lark.messages.read`, `push.grading`, `tasks.schedule` and `market.refresh_own`, which an extension gets only by naming them in `permissions.hub` (`extension.EveryScope`). A manifest that names any scope gets a token of exactly the named scopes, even with `hub_api` set (`Permissions.FullHub`), so an extension that needs one of them lists every scope it uses.
+  A token of every scope (`agents.attention` included) has every scope but `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own`, which an extension gets only by naming them in `permissions.hub` (`extension.EveryScope`). A manifest that names any scope gets a token of exactly the named scopes, even with `hub_api` set (`Permissions.FullHub`), so an extension that needs one of them lists every scope it uses.
   The `hub_api` grant covers every scope but those named-only scopes: upgrading from `hub_api` to a new version that asks for only a few scopes needs no new consent, unless one of them is one of those named-only scopes (which `added_permissions` then lists); the reverse does.
 - The permission summary includes the scopes (normalized: sorted, deduplicated); for extensions without `hub` the summary is the same as before. An upgrade that adds scopes needs consent again, and `added_permissions` shows "Use more of the hub's features".
 
@@ -693,7 +747,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
 
 ### Knowledge base RPC (#1908)
 
-An extension's program can call the eight methods below directly, without passing a token over HTTP. Permissions are still declared only in `permissions.hub`; the hub checks against the permissions actually granted,
+An extension's program can call the methods below directly, without passing a token over HTTP. Permissions are still declared only in `permissions.hub`; the hub checks against the permissions actually granted,
 not the ones requested in the manifest. `kb.write` does not imply `kb.read`. The legacy `hub_api` full access stays compatible. Every call is forwarded by the hub to the manager's knowledge base,
 so the extension does not need to read the hub's or the manager's data directory.
 
@@ -708,8 +762,10 @@ so the extension does not need to read the hub's or the manager's data directory
 | `kb.owner` | `{}` | `{name,aliases,handles:[{kind,value}]}` | `kb.read` |
 | `kb.put_recording` | `{id,started_at,title?,ended_at?,language?,minutes?,transcript?,projects?,meeting?}` | `{id,revision,created?,unchanged?,minutes_version?}`: the extension's own recording ("Writing recordings and minutes" below) | `kb.write` |
 | `kb.put_doc` | `{id,title,body,summary?,category?,tags?,sensitive?,at?,projects?,expected_revision?}` | `{id,revision,created?,unchanged?,sensitive?,category?,modified_at?}`: the extension's own controlled document under `docs/` | `kb.write` |
+| `kb.import_checkpoint` | `{}` | `{state,approval,read,written}`: the progress of the one chat import `kb.import_provider` binds to this installation ([knowledge.md](../assistant/knowledge.md) "Reading a selected import from an extension"); `permission_denied` for any other installation, and without the knowledge-ui module's importer | `kb.import_status` |
+| `kb.sent_markers` | `{day,approval,after?}` | `{markers:[{n,sent_by,recalled_at?}],next_after?}`: up to 100 marked line numbers of that chat's day, with no message text | `kb.import_status` and `sent.read` |
 
-The params, answers, error codes and events are described in `schema/extension/kb.schema.json`; the Go SDK has them as `ext.Hub`'s `KBList`, `KBRecent`, `KBGet`, `KBDay`, `KBSearch`, `KBUpdate`, `KBPutRecording`, `KBPutDoc` and `KBOwner`.
+The params, answers, error codes and events are described in `schema/extension/kb.schema.json`; the Go SDK has them as `ext.Hub`'s `KBList`, `KBRecent`, `KBGet`, `KBDay`, `KBSearch`, `KBUpdate`, `KBPutRecording`, `KBPutDoc`, `KBOwner`, `KBImportCheckpoint` and `KBSentMarkers`.
 
 kind is `projects`, `chats`, `people`, `docs`, `meetings`, `events`, `recordings` or `topics` (knowledge points by subject; `kb.get` adds `points`, `docs/assistant/knowledge.md` "Topics"). list returns 30 by default, at most 200, with offset starting at 0;
 if not finished, continue with next_offset. Paging is not a snapshot when things change between requests, so extensions should deduplicate and re-read when needed. search searches messages by default, 40 by default, at most 200;
@@ -727,7 +783,7 @@ Every `kb.day` response includes `sent_origin`:
 
 - `available`: ledger matching completed. Only matched lines have `sent_by: "assistant"` and `sent_ledger_id`; a matched recalled send also has `recalled_at` (RFC 3339). Recall does not turn archived assistant words into the user's words.
 - `missing_scope`: `kb.read` was granted but `sent.read` was not. All per-line origin fields are absent.
-- `unavailable`: this service cannot provide the marks, including an older assistant during a rolling upgrade. Older hosts may omit `sent_origin`; treat that absence as unavailable too. A database or archive read error fails the call instead of pretending that matching found nothing.
+- `unavailable`: this service cannot provide the marks, including an older assistant during a rolling upgrade (before #16266 also a manager without the knowledge-ui module; the marks are the core's now). Older hosts may omit `sent_origin`; treat that absence as unavailable too. A database or archive read error fails the call instead of pretending that matching found nothing.
 
 Matching is deliberately conservative. New live archive ingestion retains a receipt binding the provider's message ID, original time and owner flag to the rendered speaker/body hash. It resolves that receipt only when both the receipt and archive line are unique at that minute. Matching first uses an exact provider reference within the connector; GitHub's comment/review resource types remain distinct. Generic connectors also need an exact destination. Without a reference on one side, fallback requires the connector, an exact chat destination, the owner's archive speaker, the entire normalized text, and a timestamp within two minutes of the archived minute (ledger time in `[minute - 2m, minute + 3m)`). Normalization removes whitespace like echo matching, but keeps case and punctuation and never accepts a truncated prefix. Destination fields recognized as scalar source IDs are `chat`, `thread`, `channel`, `conversation`, `recipient`, `to` and `ref`; display names, subjects and recipient arrays are insufficient.
 
@@ -1674,7 +1730,7 @@ only the proxy's port is reachable, direct connections to the internet fail, and
 
 **API**: the `ExtensionView` of installed extensions (list and details) has an extra `sandbox`: `{enabled, default, chosen, active, why?, trusted?, egress: {allowed, denied, last_denied?, denied_at?, recent_denied?}, owner_allowed?}` (`owner_allowed`: `[{host, port?, at}]`, see "Egress").
 
-**Permission summary**: the sha256 of `permissions` (normalized) plus "whether it runs a program"; with `node`, also its systems, node-side permissions and the names of secrets sent to computers (for extensions without `node` the summary is the same as before, so installed ones need no new consent). Installing must send back the summary given by the preview; so must an upgrade with more permissions (if they didn't grow, no new consent is needed, but the upgrade still has to be carried out explicitly).
+**Permission summary**: the sha256 of `permissions` (normalized) plus "whether it runs a program"; with `node`, also its systems, node-side permissions and the names of secrets sent to computers (for extensions without `node` the summary is the same as before, so installed ones need no new consent); with skills marked `agents`, their sorted ids (none marked: the summary is the same as before). Installing must send back the summary given by the preview; so must an upgrade with more permissions (if they didn't grow, no new consent is needed, but the upgrade still has to be carried out explicitly).
 The accepted one is stored in `plugins.granted`.
 
 ## Install, upgrade, roll back, uninstall
@@ -2426,7 +2482,7 @@ An extension installed from a package (a marketplace, `file:`, `dir:`, …) can 
   `data_dir` in the details (`personad extension show <id>`) says where that data directory is, so a program run on its own on the same machine can keep using it in place.
 - **What is checked**: the sockets must be the ones the package's runtime uses (`rpc` for one that speaks the protocol, `http` when it serves HTTP), and the program on them must answer `manifest` (`GET /manifest` for an HTTP-only one) with the package's id and version, so attaching grants nothing the package did not have. Each connection asks again before `initialize` ("Refused" above), so a program swapped for another one or version later gets nothing either.
   A package with no program, or a source runtime one, cannot be attached; one installed from `remote:` has no package and is attached already.
-- **Its program**: `initialize` gives it no path on the hub machine (`extension.dir` and `extension.data_dir` are empty). It gets its settings and secrets as usual, and a hub token of its granted scopes, or of every scope except the named-only `agents.archive_idle`, `agents.permission_mode`, `assistant.start_defaults`, `bots.feishu.handoff`, `decisions.raise`, `dispatch.guard`, `health.archive.read`, `lark.messages.read`, `push.grading`, `tasks.schedule` and `market.refresh_own` when it was granted `hub_api`: never the hub's own token ("Hub API: scopes").
+- **Its program**: `initialize` gives it no path on the hub machine (`extension.dir` and `extension.data_dir` are empty). It gets its settings and secrets as usual, and a hub token of its granted scopes, or of every scope except the named-only `agents.archive_idle`, `agents.permission_mode`, `assistant.entries.write`, `assistant.start_defaults`, `bots.feishu.handoff`, `browser.run`, `decisions.raise`, `dispatch.guard`, `health.archive.read`, `kb.import_status`, `lark.messages.read`, `machines.pair`, `push.grading`, `spaces`, `tasks.schedule` and `market.refresh_own` when it was granted `hub_api`: never the hub's own token ("Hub API: scopes").
 - **No upgrade or rollback while attached**: both are refused, and it never upgrades itself. Detach it, upgrade the package, and attach the new version's program.
 - **Audit**: `attach` (version and sockets) and `detach` (version) go to the extension's audit log, and the manager switches the extension's connection at once.
 
@@ -2745,6 +2801,9 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
 
 - `skills`: skill directories in the package (each with a `SKILL.md`). The hub brings them in `assistant.prepare` to the computer that runs the assistant (each skill's files only once per computer, after that only a digest;
   those the node reports as "missing" are brought again next time). The assistant's check of its directories every minute compares the skills' digests as well as the CLAUDE.md, so a skill that an upgrade changes reaches that computer within a minute even when the CLAUDE.md stays the same (#4256). The node puts them in `~/.persona/plugin-skills/<name>` and copies them into the assistant directory like built-in skills; the user's own skill with the same name takes precedence; they are removed from the assistant directory when the extension is disabled or uninstalled.
+  A skill named like a built-in that does not give way to extensions (`persona-office`) is not sent, with one exception: the
+  official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
+  user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
 - `instructions`: a markdown file in the package, appended after the assistant's CLAUDE.md (starting with `<!-- plugin <id> -->`).
 - `gate`: a JSON file in the package, a **command gate** (#1468): a command in the extension's skills that calls an HTTP API as the user (`<command> METHOD PATH [BODY] [curl args]`; the command carries its own credentials).
@@ -2780,6 +2839,123 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   - **Space** (#6003): every assistant process has `PERSONA_SPACE` in its environment: `health` in the health space (`docs/assistant/health.md`), `main` everywhere else, decided by the conversation's directory when the node starts the process (`assistantSpace` in `node/larkgate_env.go`). An extension's skills and commands reach every space; a command meant for one space checks this rather than its working directory, which a `cd` in front of the command changes without a confirmation. Overriding it takes `PERSONA_SPACE=… <command>`, which the gate does not let through unless the gate lists the variable in `allowed_env`, so it goes to the normal permission prompt. Next to it, `PERSONA_TRACK_KIND` names the kind of the conversation's track (#13472, `docs/assistant/health.md` "Tracks and kinds"): `orchestration` in the main space, `space` in the health space and a domain space, a user's kind in a track of that kind; a command may serve some kinds only. It is missing when the node was not told the kind (an older node or manager, or a process resumed before its directory was prepared since the node started), which such a command takes as unknown. Beside both, `PERSONA_CATEGORIES` carries the conversation's sorted comma-separated information categories (#13246, `docs/assistant/health.md` "Information categories"): empty (`PERSONA_CATEGORIES=`) for general, `health` in the health space, or comma-separated names such as `emotion,finance`. It is omitted when unknown (an older node or manager, a directory not prepared since the node started, a turn waiting to be tagged, or an unreadable store), which a command treats as sensitive. Agents never inherit `PERSONA_TRACK_KIND` or `PERSONA_CATEGORIES`.
   - The gate file is read in strict mode and checked at install time (the script must be inside a skill); credentials cannot start with `PERSONA_` / `PERSONA_` or be `PATH`.
 
+### Programs in a skill (#16265)
+
+A package skill (`contributes.skills[]`) may carry up to two programs it runs, each built per platform. `programs` maps a
+program name (`a-z0-9-`, starting with a letter, at most 32 characters, not a Windows device name such as `con` or `nul`)
+to one package path per `darwin-<arch>`, `linux-<arch>` or `windows-<arch>`, the per-platform form of a program path
+used elsewhere in the manifest (a single path for every platform is refused). A skill from the data directory
+(`source: data`) cannot have programs.
+
+```json
+"skills": [{"id": "docs", "dir": "skills/docs", "programs": {"docs": {
+  "linux-amd64": "bin/docs-linux-amd64", "darwin-arm64": "bin/docs-darwin-arm64",
+  "windows-amd64": "bin/docs-windows-amd64.exe"}}}]
+```
+
+- **Where they go**: only to the computer that runs the assistant, on the same `assistant.prepare` path as the skill's
+  scripts, so the trust is the same as for any script in an extension's skill. That computer gets only its own
+  platform's build, at `bin/<name>` in the skill (`bin/<name>.exe` on Windows), executable; no other platform's build
+  goes with it, even when it is inside the skill's directory. A skill one of whose programs has no build for that
+  platform (or whose platform the hub does not know yet) does not go there at all; the extension's other skills do.
+- **Size**: the 8 MB an extension's skills may weigh are counted as that computer gets them, after the platform filter.
+  A skill that does not fit is left out and does not count against the others.
+- **Digest first**: the hub sends a skill with programs as its digest only. The node answers `plugin_skills_need` when
+  its copy has another digest, and the files come with the next prepare, once per version and platform rather than with
+  every message. The hub keeps each build's digest per (extension, version, platform) and reads the build again only for
+  another version, another platform, a reinstall of the same version or a development reload; a build that changed
+  under the hub since is not sent with the old digest. After a hub restart the digests are compared again and no
+  bytes are sent when the node has them.
+- **Checked before use**: a skill with programs has a digest of its own, `p2-` and the SHA-256 of its files encoded
+  without ambiguity (the number of files, then in name order each name's length, the name, the contents' length and
+  the contents). The node keeps such a skill only when its files hash to that digest and every program is at its place;
+  otherwise it leaves its copy as it was, logs why, and applies the extension's other skills as usual. Skills without
+  programs keep the digest they always had, which only tells a changed skill from the one kept and is not a check of
+  the bytes: two different sets of files can share it.
+- **Rolling upgrades**: a hub from before refuses the manifest (unknown field), so a package that needs programs does not
+  install there. A node from before ignores the `programs` field of `assistant.prepare`, keeps the files without the
+  digest check (`bin/` is executable there too), and compares the `p2-` digest as an opaque stamp, so it is not sent
+  the files again. A node from now on refuses a skill with programs whose digest is not a `p2-` one. Skills without
+  programs, and their digests, go exactly as before.
+- These skills reach the assistant only. With `agents: true` the Agents Persona starts on every computer get them too,
+  each with its own platform's build: see "Skills for Agents on every computer" below.
+
+### Skills for Agents on every computer
+
+For extension authors whose skill helps the coding Agents Persona starts (Claude Code in herdr or Orca), not only the
+assistant. The owner sees one more line before install, "Give skills to the Agents on all your computers", naming the
+skills; nothing else changes for them.
+
+```json
+"skills": [{"id": "docs", "title": "Docs", "dir": "skills/docs", "agents": true}]
+```
+
+- **What `agents: true` does**: the skill still goes to the assistant as before, and the Agents Persona starts on every
+  computer also get it, in the plugin that holds the built-in skills (`agent-plugin/<version>/skills/<name>`, see
+  `docs/assistant/office.md`). Without it, only the assistant gets the skill. A skill from the data directory
+  (`source: data`) cannot set it; the manifest is refused.
+- **Who may**: only a package from the official market (installed from a market whose address is the official one and
+  verified with the official signing key or a retired one, the rule module providers use too) or one under
+  `personad extension dev`. Any other package's skill marked `agents` still reaches the assistant's computer, and
+  nowhere else; the manager logs why. This is the default until a maintainer confirms it in #16265; it can be widened
+  later without breaking anyone. Removing the official market takes its packages' skills off the Agents.
+- **Consent**: the ids of the skills marked `agents` are part of the digest the owner agrees to (manifests without any
+  are digested as before), and an upgrade that gives the Agents another skill is listed as added and asks again.
+- **Which Agents**: only Claude Code 2.1 and later started by Persona in herdr or Orca, the same as the built-in plugin.
+  Codex, pi, opencode and Paseo Agents get none, nor do sessions the user opens themselves. The skills are not in the
+  session skill catalog (`session.skills`), which reads only the Agent's own skill directories.
+- **Names**: a skill named like a built-in skill that does not give way to extensions (for example `persona-office`)
+  is left out, so the built-in keeps its name and its no-ask rule. Between extensions, the first in the registry's
+  order keeps a name and the others' skill of that name is left out (logged). An extension's skill never gets a no-ask
+  rule: its commands ask like any other. The one exception is a built-in's place the host's own table grants
+  (`assistantskills` `builtinRules`, not the manifest): the official office package's `persona-office`, with its
+  program `office`, takes the built-in's place (sent with `granted`), and that program runs without a card at the path
+  the node wrote it to; every other skill of the name is left out
+  (`docs/assistant/office.md` "From the office extension").
+- **Delivery**: the manager sends each computer the whole set with `agent.skills.apply`
+  (`docs/protocol/protocol.md`), first every skill's digest only, then, one skill per call, the files of each skill the
+  node says it lacks. Every skill's digest is its `p2-` digest ("Programs in a skill", "Checked before use") over the
+  files as that computer gets them, with or without programs. The node keeps a skill only when its files hash to it,
+  checks it again when it builds a plugin version from it, and leaves out one that no longer does. The node keeps them
+  in `agent-plugin/extension-skills` (a real directory: a link there is removed, never written through).
+- **A round changes the Agents all at once**: the files of a round wait aside (`agent-plugin/extension-skills.incoming`)
+  and the store keeps the set it had until a call leaves the node lacking nothing; then the waiting copies replace the
+  store's, the skills no longer listed leave it, and the node writes one plugin version. A round that stops halfway (a
+  call that failed, files the manager could not read, no answer in time) leaves the Agents on the set they had, with
+  what came waiting, and is tried again after a minute, twice as long after each round in a row that did not finish
+  (up to 30 minutes); the round tried again does not send what waits. A skill whose files a computer refuses three
+  rounds in a row is left out of its set (logged), so it does not hold back the others. Everything that
+  writes `agent-plugin` holds the lock file `agent-plugin/.persona-plugin-lock`, so a `personad node doctor --fix`
+  beside the node cannot prune what the node just wrote, and builds only from the store, never from half a round.
+- **A skill a computer will not take**: a skill whose files that computer would refuse (a path it cannot write, two
+  names that differ only by case), or that it did not keep, is left out of that computer's set and logged; the round
+  ends by sending the set without it, digests only, so the node has all of it and writes the version. The other skills
+  go all the same.
+- **When**: when a computer connects, after the extensions are loaded, after any change to them (install, upgrade,
+  switch, a contribution switched off, rollback, removal, `extension dev`), and when a market is added, removed or
+  moved. A computer whose set did not change since the last one it took completely is not called again until it
+  reconnects. An extension switched off, or the skill's contribution switched off, takes the skill off the Agents.
+- **Not yet**: a computer waiting for the owner to confirm it gets nothing until it is confirmed, then it gets its set.
+  While the markets cannot be read nothing is sent, since an official package would count as any other and every
+  computer would drop its skills; the round is tried again after a minute, as it is when the manager cannot tell which
+  computers are waiting.
+- **Running sessions**: each new set makes a new plugin version beside the old one; a running session keeps the version
+  it started with and the next start or resume takes the new one. Three versions are kept.
+- **Size and programs**: an extension's skills for Agents weigh at most 8 MB, counted per platform as that computer
+  gets them; a skill that does not fit is left out. Programs go per platform as in "Programs in a skill": a computer gets
+  only its own platform's build at `bin/<name>`, and a skill one of whose programs has no build for it is left out
+  there. Files under `scripts/` or `bin/`, and `*.sh`, are executable.
+- **A manager that could not read every extension at start** sends nothing to any computer until it restarts, so no
+  computer drops the skills of an extension it failed to read.
+- **Rolling upgrades** (the manifest is read by the manager):
+
+  | Manager | Node | What happens |
+  | --- | --- | --- |
+  | Before | Any | The manager refuses the manifest (unknown field `agents`), so the package does not install there. Set `engines.persona` to a build that knows it |
+  | Now | Before (no `agent_skills_v1`) | Nothing is sent; that computer's Agents keep the built-in skills only. The assistant gets the skill as before |
+  | Now | Now | The Agents get the skill |
+  | Rolled back to before | Now | The node keeps the last set it got; nothing changes it until a manager that knows `agent.skills.apply` sends one. Switching the extension off on the old manager does not reach the Agents |
+
 ### Assistant content from the data directory (#5770)
 
 Package files are fixed at install, but an extension that learns from the user's work produces its content at run time. It writes
@@ -2797,7 +2973,7 @@ writing the file is the whole interface.
 | | Instructions (`prompts`, `kind: instructions`) | Skills (`skills`) |
 | --- | --- | --- |
 | Where | `file`, an `.md` relative to the data directory | `dir` relative to the data directory; each subdirectory named `^[a-z0-9][a-z0-9_-]{0,63}$` with a `SKILL.md` is one skill, its name the subdirectory's |
-| Goes to | The assistant's CLAUDE.md / AGENTS.md after the package instructions, under `<!-- plugin <id> (data) -->`; never the health space's | The computer running the assistant, like package skills (`assistant.prepare`); in the skill list their source is `plugin` |
+| Goes to | The assistant's CLAUDE.md / AGENTS.md after the package instructions, under `<!-- plugin <id> (data) -->`; never the health space's | The computer running the assistant, like package skills (`assistant.prepare`); in the skill list their source is `plugin`. Not to the Agents: `agents` cannot be set with `source: data` |
 | Limit | 6 KB per file; a larger file is **not adopted** (the text adopted before stays) and the status says `too_large` | 256 KB and 32 skills per extension, Markdown files only (anything else in the directory is left out); past a limit that contribution sends none |
 | Checked | Valid UTF-8 (else `invalid`); control characters except tab and newline, byte order marks, bidirectional embedding / isolate marks and line / paragraph separators removed; every `<!--` removed, so no part can pose as another extension's header | Valid UTF-8; a name another extension's skill has already is left out |
 | When it changes | Adopted **at most once every 24 hours** per contribution (below) | Read on every render (every minute): a skill change restarts nothing |
@@ -3976,7 +4152,16 @@ Android draws the supplied points and routes on its own map canvas. An inline vi
 
 **An older app, native streams, or `unsupported: ["map"]`** (`downgrade12`, `server/internal/extension/ui_v12.go`): replaces the `map` component with version 11 primitives: an optional `text` summary (`title` / `caption`), a `row` per route (showing travel mode label, duration/distance or `summary`, and a localized badge when `selected`), a `row` per marker (carrying `label`, `subtitle`, `detail`, `icon`, `icon_color` and `action`), and a `link` item per external link (or `alt` as `text` when empty). In compact slots (`overview_card`, `capsule_card`, `inbox_item`), output stays bounded by `CompactItems`.
 
-**The web** (#14998) draws `map` in its own lazy chunk (`web/src/views/extensions/ViewBody12.tsx`) and inline chat `tool_views` in `web/src/views/chat/ToolViews.tsx` (collected via `web/src/lib/turn-tool-views.ts`). REST headers and WebSocket `client_hello` (`web/src/lib/api.ts`) declare `tool_views`, while `renderContext` (`web/src/lib/extension-ui.ts`) declares `ui_version: 13` (since UI version 13) without a `scene` downgrade because the web also renders UI version 11 scenes. An extension page draws an interactive cosine-corrected vector canvas (`320–900 px`) with graticule, metric scale bar, coordinate readout, route tabs, stop list, marker details and actions, verified HTTPS links and Full screen mode; compact cards and chat `tool_views` draw a `200 px` still preview that opens Full screen when clicked (unless `static: true`), preserving per-`(owner, key)` camera and selection state. `web/e2e/extension-map.mjs` verifies extension page, Full screen, overview card, chat inline `tool_views`, and downgrade fallback against `MOCK_EXTENSIONS=1 MOCK_EXTENSION_MAP=1`.
+**The web** (#14998) draws `map` in its own lazy chunk (`web/src/views/extensions/ViewBody12.tsx`) and inline chat `tool_views` in `web/src/views/chat/ToolViews.tsx` (collected via `web/src/lib/turn-tool-views.ts`). REST headers and WebSocket `client_hello` (`web/src/lib/api.ts`) declare `tool_views`, while `renderContext` (`web/src/lib/extension-ui.ts`) declares `ui_version: 13` (since UI version 13) without a `scene` downgrade because the web also renders UI version 11 scenes. An extension page draws an interactive Web Mercator canvas (`320–900 px`) over the hub's base map (see "Base map" below; a graticule without one), with a metric scale bar, coordinate readout, route tabs, stop list, marker details and actions, verified HTTPS links and Full screen mode; compact cards and chat `tool_views` draw a `200 px` still preview that opens Full screen when clicked (unless `static: true`), preserving per-`(owner, key)` camera and selection state. `web/e2e/extension-map.mjs` verifies extension page, base map tiles, Full screen, overview card, chat inline `tool_views`, and downgrade fallback against `MOCK_EXTENSIONS=1 MOCK_EXTENSION_MAP=1`.
+
+### Base map
+
+Who it serves: everyone reading a route or a place on a map, who needs the roads and names around it. iOS has one from MapKit. The web (#20774) draws the hub's raster tiles under the component: `GET /api/v1/map-tiles` names them (`extwire.MapTiles`, `schema/wire/map-tiles.schema.json`), and the extension manager fetches and keeps each one, so the browser only talks to its hub (`docs/protocol/protocol.md` "Map tiles (#20774)"). The source is the hub's (`manager.json` `map_tiles`, `docs/operations/config.md`): AMap's public tiles by default, another `https` XYZ source, or none. An extension does nothing for it and cannot choose it.
+
+- **Projection**: the web canvas is Web Mercator scaled to metres at the map's own latitude, so the camera, fitting and the scale bar keep their units and the tiles line up with the drawing.
+- **Coordinates**: the component stays WGS-84. On `gcj02` tiles (AMap's) the web shifts its points as AMap does inside mainland China, Hong Kong, Macau and Taiwan (`web/src/lib/gcj02.ts`, the same boxes and formula as the AMap extension's conversion, pinned by `spec/fixtures/map-tiles/gcj02.json`); the coordinate readout is shifted back to WGS-84.
+- **What it shows**: the tiles for the view's zoom (rounded, within the source's zooms; none farther out than `min_zoom`, enlarged past `max_zoom`), the attribution in a corner while there are any, and no grid. Dark appearance dims the tiles. A tile that does not load leaves its square empty; the routes and pins are drawn at once, before any tile.
+- **Without one** (an older hub, `map_tiles.url: ""`, or the answer not in yet): the map draws as before, on its grid.
 
 ## UI version 13: go to definition
 

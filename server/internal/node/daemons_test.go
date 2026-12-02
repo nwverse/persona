@@ -183,7 +183,7 @@ func daemonHost(t *testing.T, daemons ...map[string]any) (*RuntimeHost, *syncBuf
 	logs := &syncBuffer{}
 	rh.logger = log.New(logs, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	t.Cleanup(func() { cancel(); rh.waitDone() })
 	if err := rh.Listen(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestDaemonIsARuntimeUnderTheConfigNames(t *testing.T) {
 		t.Fatalf("a daemon ran the assistant, or chose its own instance: %+v", hello)
 	}
 	res, _, _ := d.hellod()
-	if f, _ := json.Marshal(res["features"]); string(f) != `["prefer_running","start_params","usage"]` {
+	if f, _ := json.Marshal(res["features"]); string(f) != `["prefer_running","start_params","usage","session_live"]` {
 		t.Fatalf("features told to the daemon: %s", f)
 	}
 

@@ -60,6 +60,12 @@ export class PhoneStyle {
     const progress = Math.max(0, Math.min(1, (scale - 1) / (Tokens.interfaceFontMaxScale - 1)));
     return regular + (largest - regular) * progress;
   }
+  static scaledMetric(regular: number, largest: number, scale: number): number {
+    if (scale < 1) {
+      return regular * Math.max(0.88, scale);
+    }
+    return PhoneStyle.formSize(regular, largest, scale);
+  }
   // The example form uses the native body and footnote line boxes while preserving the chosen text size.
   static settingsExampleLineHeight(regular: number, largest: number, scale: number): string {
     return String(PhoneStyle.formSize(regular,largest,scale)*Math.min(scale,1))+'vp';
@@ -130,11 +136,17 @@ export struct PhoneIconButton {
 export struct PhoneSectionTitle {
   @Require @Param text: string;
   @Param trailing: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
   build() {
-    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
-      Text(this.text).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium)
+    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+      Text(this.text)
+        .fontSize(Tokens.typeSize('sectionHeader', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .lineHeight(Tokens.typeLineHeightVp('sectionHeader', this.env.fontScale, this.env.isCompactSlab))
+        .fontWeight(600)
         .fontColor(Colors.secondary).flexGrow(1).margin({right:6})
-      if (this.trailing) Text(this.trailing).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+      if (this.trailing) Text(this.trailing).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
     }.width('100%').padding({ left: 6, right: 6, top: 14, bottom: 7 })
   }
 }
@@ -164,10 +176,14 @@ export struct PhoneSettingsRow {
           SymbolGlyph(this.symbol).fontSize(String(24*this.symbolScale)+'vp').fontColor([this.tint])
             .width(40*this.symbolScale).height(28*this.symbolScale).accessibilityLevel('no')
         }
-        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
-          Text(this.label).fontSize(Tokens.body).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
+        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+          Text(this.label)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
             .flexGrow(1).margin({right:4})
-          if (this.detail) Text(this.detail).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary)
+          if (this.detail) Text(this.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         }.layoutWeight(1)
         if (this.insetGrouped) {
           PhoneOutlineIcon({name:'forward',color:Colors.tertiary})

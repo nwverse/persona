@@ -577,6 +577,7 @@ type guestFake struct {
 	starts   []guestStart
 	sends    []guestSend
 	startErr error
+	onStart  func(group string) (string, string, error)
 	gone     bool
 }
 
@@ -600,8 +601,12 @@ func (s *Service) StartGroupGuest(_ context.Context, group, text, launcher strin
 	f := s.guests()
 	f.mu.Lock()
 	f.starts = append(f.starts, guestStart{group, text, launcher, append([]string(nil), tools...)})
+	onStart := f.onStart
 	err := f.startErr
 	f.mu.Unlock()
+	if onStart != nil {
+		return onStart(group)
+	}
 	if err != nil {
 		return "", "", err
 	}

@@ -109,6 +109,13 @@ func ParseInjected(text string) *proto.Injected {
 		return nil
 	case strings.HasPrefix(head, "<persona-inbox"):
 		return parseInboxMarker(head, rest)
+	case strings.HasPrefix(head, "<persona-approval-result"):
+		if meta, ok := parseApprovalResultMarker(head, rest); ok && !hasSrcMeta {
+			return approvalResultInjected(meta.state(), meta.Summary, rest)
+		}
+		return nil
+	case !hasSrcMeta && (strings.HasPrefix(head, "Approval ") || strings.HasPrefix(head, "Question ")):
+		return parseLegacyApprovalResult(text)
 	case head == "<persona-answer-again />" && strings.TrimSpace(rest) != "":
 		return &proto.Injected{Kind: proto.InjectedSystem, State: "answer_again", Line: "Persona 正在补问"}
 	case strings.HasPrefix(head, "<persona-wake"):

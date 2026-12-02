@@ -9,6 +9,7 @@ import { previewDocument } from '../platform/NativePreview';
 import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct RemoteDocumentPage {
@@ -43,7 +44,7 @@ export struct RemoteDocumentPage {
   build() {
     Column({ space: Tokens.gap }) {
       if (this.loading) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-      if (this.error) { Text(tr(this.error)).fontSize(Tokens.meta); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.load()) }
+      if (this.error) { Text(tr(this.error)).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.load()) }
       if (this.document) {
         if (this.document.text) Scroll() { MarkdownText({ text: this.document.text, onLink: (address: string) => this.onLink(address) }) }.layoutWeight(1).width('100%')
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('session_tools_preview_file')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_preview_file', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('session_tools_preview_file')).bindTips(tr('session_tools_preview_file')).enabled(!this.opening).onClick(() => this.preview()).id('document.preview')

@@ -68,7 +68,7 @@ func (t Task) continuesSource() bool {
 func taskExecutionNeedsOwnChat(t Task, override ModelBinding) bool {
 	// Legacy launcher/effort fields were inert when continuing a source conversation.
 	// New changes to those fields are refused at save time; unchanged old records may still continue it.
-	return t.continuesSource() && (t.ExecutionMachineID != "" || t.Cwd != "" || override.Model != "" || override.ConfigDir != "")
+	return t.continuesSource() && (t.ExecutionMachineID != "" || t.Cwd != "" || t.Tier != "" || override.Model != "" || override.ConfigDir != "")
 }
 
 // Schedule tools cannot clear the user's execution choices when restoring a task's source conversation.
@@ -144,7 +144,7 @@ func (s *Service) taskExecution(ctx context.Context, t Task, validate bool, bind
 		b = binding[0]
 	} else {
 		var err error
-		b, err = s.resolveModel(ctx, "task."+t.ID)
+		b, err = s.taskBinding(ctx, t, machine)
 		if err != nil {
 			return ex, err
 		}
@@ -243,6 +243,11 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 	if err := checkTaskExecutionSpace(*t); err != nil {
 		return nil, err
 	}
+	tierChanged, err := patchTaskTier(t, raw)
+	if err != nil {
+		return nil, err
+	}
+	changed = changed || tierChanged
 	patch := modelPatch{}
 	for key, dst := range map[string]*json.RawMessage{"launcher": &patch.Provider, "model": &patch.Model, "effort": &patch.Effort} {
 		if v, ok := raw[key]; ok {
@@ -287,7 +292,10 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 				b = old.Binding
 			}
 		}
-		changed = b != old.Binding
+		changed = tierChanged || b != old.Binding
+	}
+	if t.Tier != "" {
+		b = ModelBinding{} // the tier decides the launcher, model and effort (schedule_tier.go)
 	}
 	source := t.continuesSource()
 	if taskExecutionNeedsOwnChat(*t, b) || source && b != (ModelBinding{}) && (wasFresh || b != old.Binding) {
@@ -295,7 +303,7 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 	}
 	// Echoing the stored execution fields with a selected prompt leaves its
 	// destination and model unchanged, even if the computer is offline.
-	if !changed || (t.PromptSelections && !destinationChanged && b == old.Binding) {
+	if !changed || (t.PromptSelections && !destinationChanged && !tierChanged && b == old.Binding) {
 		return nil, nil
 	}
 	if source {
@@ -315,6 +323,12 @@ func (s *Service) patchTaskExecution(ctx context.Context, t *Task, raw map[strin
 		b.Provider = base.Provider
 	}
 	effective := mergeModel(base, b)
+	if t.Tier != "" {
+		// Checked as its next run would resolve it: on this computer, in the profile in use now.
+		if effective, err = s.taskTierBinding(ctx, t.Tier, p.MachineID); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkModelID(effective.Model); err != nil {
 		return nil, err
 	}
@@ -561,8 +575,19 @@ type taskRunModel struct {
 	override  ModelBinding
 }
 
-// taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order.
+// taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
+// on a tier resolves it after the locks are released: a tier with several candidates asks the computer which one can
+// start (tier_pick.go), and the tier's pick stands as the run's own choice.
 func (s *Service) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
+	t, model, err := s.taskRecordSnapshot(ctx, t)
+	if err != nil || t.Tier == "" {
+		return t, model, err
+	}
+	b, err := s.taskTierBinding(ctx, t.Tier, s.taskMachine(ctx, t))
+	return t, taskRunModel{effective: b, override: b}, err
+}
+
+func (s *Service) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
 	sc, err := s.lockedSchedule(ctx)
@@ -582,6 +607,10 @@ func (s *Service) taskRunSnapshot(ctx context.Context, t Task) (Task, taskRunMod
 	}
 	if taskExecutionNeedsOwnChat(t, r.Binding) {
 		return t, taskRunModel{}, i18n.Err("assistant-schedule.execution_own_chat")
+	}
+	if t.Tier != "" {
+		t.runGrantBasis = t.grantBasis() // a grant given under the tier, which grantBasis names
+		return t, taskRunModel{}, nil
 	}
 	b, err := s.resolveModelRecord(ctx, "task."+t.ID, &r)
 	t.runGrantBasis = t.grantBasis()

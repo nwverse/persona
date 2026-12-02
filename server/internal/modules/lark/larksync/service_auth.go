@@ -414,14 +414,19 @@ func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app la
 	if err != nil {
 		return "", err
 	}
-	// The binding's refresh lock: a run's refresh must not write the old pair over the new one.
-	rt := s.runtime(key)
+	// The binding's refresh and commit locks: a run's refresh must not write the old pair over the new one, and any
+	// pending cursor deletion from a prior removal finishes before the new binding is published.
+	rt, release := s.acquireRefreshRuntime(key)
+	defer release()
 	rt.refreshMu.Lock()
 	defer rt.refreshMu.Unlock()
+	rt.commitMu.Lock()
+	defer rt.commitMu.Unlock()
+	s.flushPendingCursorDelete(ctx, key, rt)
 	rt.unsaved = nil
 	now := s.clock()
 	label := ""
-	_, err = s.change(ctx, func(st *syncState) error {
+	_, err = s.changeAnd(ctx, func(st *syncState) error {
 		a := st.account(accID)
 		if a == nil {
 			n := len(st.accounts) + 1
@@ -447,10 +452,15 @@ func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app la
 		b.TokenExpiresAt, b.RefreshExpiresAt = tok.ExpiresAt, tok.RefreshExpiresAt
 		b.AuthorizedAt, b.GrantedScopes = now, slices.Clone(tok.Scopes)
 		b.Health, b.LastError, b.Failures, b.RemindedDays, b.SkippedScopes = larksyncwire.HealthOK, "", 0, nil, nil
+		// A new grant ends the prior authentication incident. Its first successful read is still due.
+		b.FullSync = b.FullSync.AfterReconnect()
+		b.IncrementalSync = b.IncrementalSync.AfterReconnect()
 		b.NextRunAt = now
 		b.NextIMRunAt = now
 		st.clearDegradedIfVerified(botID)
 		return nil
+	}, func() {
+		rt.clearRevoked()
 	})
 	if err != nil {
 		return "", err

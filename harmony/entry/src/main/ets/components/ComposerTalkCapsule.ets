@@ -16,7 +16,7 @@ import {
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { DictationListener, NativeDictation } from '../platform/NativeDictation';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct ComposerTalkModeButton {
@@ -58,6 +58,7 @@ export struct ComposerTalkFloatingBubble {
   @Param heard: string = '';
   @Param transcribing: boolean = false;
   @Param pulseStep: number = 0;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   private readonly waveHeights: number[] = [8, 16, 22, 14, 10];
 
@@ -108,8 +109,9 @@ export struct ComposerTalkFloatingBubble {
 
           if (this.heard.trim()) {
             Text(this.heard.trim())
-              .fontSize(Tokens.typeBody)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
               .fontColor(Colors.ink)
               .maxLines(TALK_PREVIEW_MAX_LINES)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -117,10 +119,12 @@ export struct ComposerTalkFloatingBubble {
               .id('composer.talk.preview')
           } else {
             Text(tr(this.transcribing ? 'talk_capsule_transcribing' : 'talk_capsule_speak_now'))
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
               .id('composer.talk.preview')
           }
@@ -132,20 +136,21 @@ export struct ComposerTalkFloatingBubble {
         .borderRadius(Tokens.radiusSheetCard)
         .border({
           width: PhoneStyle.surfaceEdgeWidth(0.75),
-          color: PhoneStyle.floatingBorder(nativeEnvironment.dark),
+          color: PhoneStyle.floatingBorder(this.env.dark),
           radius: Tokens.radiusSheetCard
         })
-        .shadow(PhoneStyle.heroElevation(nativeEnvironment.dark))
+        .shadow(PhoneStyle.heroElevation(this.env.dark))
 
         if (!this.transcribing) {
           Row({ space: Tokens.spaceM }) {
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph($r('sys.symbol.xmark'))
-                .fontSize('12vp')
+                .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
                 .fontColor([this.pillInk('slide-up-cancel')])
               Text(tr(this.zone === 'slide-up-cancel' ? 'talk_capsule_release_cancel' : 'talk_capsule_slide_cancel'))
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.pillInk('slide-up-cancel'))
                 .maxLines(1)
@@ -155,21 +160,22 @@ export struct ComposerTalkFloatingBubble {
             .borderRadius(Tokens.radiusCapsule)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.75), color: this.pillBorder('slide-up-cancel'), radius: Tokens.radiusCapsule })
             .scale({
-              x: this.zone === 'slide-up-cancel' && !nativeEnvironment.reduceMotion ? 1.06 : 1,
-              y: this.zone === 'slide-up-cancel' && !nativeEnvironment.reduceMotion ? 1.06 : 1
+              x: this.zone === 'slide-up-cancel' && !this.env.reduceMotion ? 1.06 : 1,
+              y: this.zone === 'slide-up-cancel' && !this.env.reduceMotion ? 1.06 : 1
             })
-            .animation(Motion.state(nativeEnvironment.reduceMotion))
+            .animation(Motion.state(this.env.reduceMotion))
             .id('composer.talk.target.cancel')
 
             Blank().layoutWeight(1)
 
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph(Symbols.edit)
-                .fontSize('12vp')
+                .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
                 .fontColor([this.pillInk('slide-up-right-edit')])
               Text(tr(this.zone === 'slide-up-right-edit' ? 'talk_capsule_release_edit' : 'talk_capsule_slide_edit'))
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.pillInk('slide-up-right-edit'))
                 .maxLines(1)
@@ -225,6 +231,7 @@ export struct ComposerTalkCapsuleButton {
   @Local private heard: string = '';
   @Local private transcribing: boolean = false;
   @Local private pulseStep: number = 0;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   private readonly machine: TalkCapsuleStateMachine = new TalkCapsuleStateMachine();
   private dictation: NativeDictation | undefined;
@@ -481,12 +488,13 @@ export struct ComposerTalkCapsuleButton {
         : this.zone === 'slide-up-right-edit' && this.machine.isActive()
           ? Symbols.edit
           : $r('sys.symbol.mic'))
-        .fontSize('17vp')
+        .fontSize(this.env.isCompactSlab ? '16vp' : '17vp')
         .fontColor([this.capsuleInk()])
       Text(this.capsuleTitle())
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-        .fontWeight(FontWeight.Medium)
+        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontWeight(600)
         .fontColor(this.capsuleInk())
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -494,7 +502,9 @@ export struct ComposerTalkCapsuleButton {
         .textAlign(TextAlign.Center)
     }
     .width('100%')
-    .constraintSize({ minHeight: Math.max(Tokens.controlBar, this.minHeight) })
+    .constraintSize({ minWidth: 160, minHeight: Tokens.controlCompact })
+    .margin({ top: 3, bottom: 3 })
+    .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -502,8 +512,8 @@ export struct ComposerTalkCapsuleButton {
     .backgroundColor(this.capsuleFill())
     .borderRadius(Tokens.radiusCapsule)
     .border({
-      width: PhoneStyle.surfaceEdgeWidth(this.machine.isActive() ? 1 : 0.5),
-      color: this.machine.isActive() ? this.capsuleInk() : Colors.hairlineGlass,
+      width: this.machine.isActive() ? PhoneStyle.surfaceEdgeWidth(1) : 0,
+      color: this.machine.isActive() ? this.capsuleInk() : Color.Transparent,
       radius: Tokens.radiusCapsule
     })
     .accessibilityText(this.capsuleTitle())

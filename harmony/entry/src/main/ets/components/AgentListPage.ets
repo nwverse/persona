@@ -158,6 +158,12 @@ export struct AgentListPage {
   @Local railBindings: BoundAgentRow[] = [];
   @Local mixedMachines: boolean = false;
   @Local listWidth:number=0;
+  @Local private quickViewportWidth: number = 0;
+  @Local private quickContentWidth: number = 0;
+  @Local private quickScrollX: number = 0;
+  private canFadeQuickStart(): boolean { return this.quickScrollX > 1; }
+  private canFadeQuickEnd(): boolean { return this.quickContentWidth - this.quickViewportWidth - this.quickScrollX > 1; }
+  @Computed get isCompact(): boolean { return this.environment.isCompactSlab || Tokens.isCompactWidth(this.listWidth); }
   private narrowRow():boolean { return this.listWidth>0 && this.listWidth<252*Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(15)); }
   @Param decisions: AgentDecisionQueue = new AgentDecisionQueue();
   private stopDecisionEvents: (()=>void) | undefined;
@@ -705,31 +711,31 @@ export struct AgentListPage {
   @Builder activityMark(group:AgentWorkspaceGroup) {
     if (group.id === 'app/desktop/claude code') Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
     else if (group.id === 'app/desktop/codex') Image($r('app.media.project_agent_openai')).width(18).height(18).objectFit(ImageFit.Contain).fillColor(Colors.ink)
-    else if (group.id.startsWith('app/desktop/') && group.presentation!=='app-project') Text(group.machineName.slice(0,1).toUpperCase()).fontSize(15).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+    else if (group.id.startsWith('app/desktop/') && group.presentation!=='app-project') Text(group.machineName.slice(0,1).toUpperCase()).fontSize('15vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
     else if (group.presentation === 'app-project') SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary])
     else if (group.id === 'app/other') SymbolGlyph(Symbols.agents).fontSize('16vp').fontColor([Colors.secondary])
-    else Text('›_').fontSize('11vp').fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+    else Text('›_').fontSize('11vp').minFontScale(1).maxFontScale(1).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
       .width(18).height(14).textAlign(TextAlign.Center).border({width:1,color:Colors.secondary,radius:3}).accessibilityLevel('no')
   }
   @Builder needsYouHeader(binding:BoundAgentGroup) {
     Button({type:ButtonType.Normal}) {
       Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('sectionHeader', this.isCompact)).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
           .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_section_ink') : Colors.secondary)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         if (binding.value.totalRowCount>0) {
-          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(13)
-            .maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
+          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
             .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_ink') : Colors.needs)
-            .padding({left:6,right:6}).height(PhoneStyle.formSize(18.33,25.67,this.environment.fontScale))
-            .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale)})
+            .padding({left:6,right:6,top:2,bottom:2})
+            .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale),minHeight:PhoneStyle.formSize(18.33,25.67,this.environment.fontScale)})
             .backgroundColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_fill') : Colors.control)
             .borderRadius(Tokens.radiusCapsule)
         }
         Blank().layoutWeight(1)
         if (binding.value.folded) SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontColor([Colors.tertiary])
       }.width('100%').padding({left:20,right:20})
-    }.width('100%').height(PhoneStyle.formSize(40.33,47.67,this.environment.fontScale)).padding(0).backgroundColor(Color.Transparent)
+    }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.33,47.67,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(this.groupTitle(binding.value)+' · '+String(binding.value.totalRowCount)+' · '+tr(binding.value.folded?'agent_expand':'agent_collapse'))
       .responseRegion([{x:0,y:-2,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
       .onClick(()=>this.workspace.toggleFold(binding.value.id)).id('agents.group.toggle.'+binding.value.id)
@@ -738,22 +744,23 @@ export struct AgentListPage {
   @Builder groupHeader(binding: BoundAgentGroup) {
     if (binding.value.presentation) Column() {
       if (binding.value.presentation === 'recent') Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(600).fontColor(Colors.secondary)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.secondary)
         this.activityTotal(binding.value.totalRowCount)
       }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.3,48,this.environment.fontScale)})
         .padding({left:20,right:20}).accessibilityGroup(true).id('agents.recent.heading')
       else Button({type:ButtonType.Normal}) {
         Row({space:6}) {
           this.activityMark(binding.value)
-          Text(this.groupTitle(binding.value)).fontSize(binding.value.presentation==='app-project' ? 15 : 13)
-            .maxFontScale(Tokens.interfaceScaleFor(binding.value.presentation==='app-project' ? 15 : 13))
+          Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader', this.isCompact))
+            .minFontScale(Tokens.typeMinScale(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader'))
+            .maxFontScale(Tokens.typeMaxScale(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader'))
             .fontWeight(600).fontColor(Colors.secondary).flexShrink(1).maxLines(2)
-          if (binding.value.subtitle) Text(binding.value.subtitle).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.tertiary).maxLines(1)
+          if (binding.value.subtitle) Text(binding.value.subtitle).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.tertiary).maxLines(1)
           Blank().layoutWeight(1)
           ForEach(this.appCountKeys(binding.value),(key:string)=>{
             Row({space:4}) {
               Circle().width(6).height(6).fill(this.appCountColor(key))
-              Text(String(Wire.number(binding.value.stateCounts,key))).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(600).fontColor(Colors.secondary)
+              Text(String(Wire.number(binding.value.stateCounts,key))).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.secondary)
             }.accessibilityGroup(true).accessibilityText(this.appCountLabel(binding.value,key)).id('agents.app.count.'+key)
           },(key:string)=>key)
           this.activityTotal(binding.value.totalRowCount)
@@ -776,13 +783,13 @@ export struct AgentListPage {
     }.width('100%').padding({left:this.floatingStatusCards?16:4,right:this.floatingStatusCards?16:4,top:20})
     else Column({ space: 4 }) {
       if (binding.value.parent === 'quiet') {
-        Text(tr('agent_group_quiet_spaces')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+        Text(tr('agent_group_quiet_spaces')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
       }
       Button({ type: ButtonType.Normal }) {
         Row({ space: 6 }) {
           Text(this.groupTitle(binding.value))
-            .fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
-          Text(String(this.groupHeaderCount(binding.value))).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
+          Text(String(this.groupHeaderCount(binding.value))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
           Blank().layoutWeight(1)
           SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
             .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
@@ -799,7 +806,7 @@ export struct AgentListPage {
     return Math.max(0, group.totalRowCount - held);
   }
   @Builder activityTotal(value:number) {
-    Text(String(value)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(Colors.secondary)
+    Text(String(value)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.secondary)
       .padding({left:6,right:6,top:1,bottom:1}).backgroundColor(Colors.control).borderRadius(Tokens.radiusBadge)
   }
 
@@ -833,7 +840,7 @@ export struct AgentListPage {
     Column() {
       if (this.model.profiles.length > 1 || this.workspace.currentHubOnly) {
         Row({ space: Tokens.page }) {
-          Text(tr('phone_agents_current_hub')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+          Text(tr('phone_agents_current_hub')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.workspace.currentHubOnly })
             .accessibilityText(tr('phone_agents_current_hub')).id('agents.current_hub')
             .onChange((value: boolean) => this.workspace.setCurrentHubOnly(value))
@@ -841,7 +848,7 @@ export struct AgentListPage {
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       }
       Row({ space: Tokens.page }) {
-        Text(tr('agent_filter_machine')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+        Text(tr('agent_filter_machine')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         Select(this.machineSelectOptions()).selected(this.machineIndex()).value(this.machineLabel())
           .attributeModifier(SelectStyles.inline).constraintSize({ minHeight: Tokens.touch, maxWidth: '68%' })
           .onSelect((index: number) => this.selectMachine(index)).id('agents.machine_filter')
@@ -849,7 +856,7 @@ export struct AgentListPage {
       Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       if (this.workspace.historySupported()) {
         Row({ space: Tokens.page }) {
-          Text(tr('agent_history')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+          Text(tr('agent_history')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.workspace.history })
             .onChange((value: boolean) => this.workspace.setHistory(value))
             .accessibilityText(tr('agent_history')).id('agents.history')
@@ -857,7 +864,7 @@ export struct AgentListPage {
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       }
       Row({ space: Tokens.page }) {
-        Text(tr('grouping')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+        Text(tr('grouping')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         Select(this.availableGroupings.map((key:string) => ({ value: tr(agentGroupingLabels[key]) } as SelectOption)))
           .selected(this.groupingIndex()).value(tr(agentGroupingLabels[this.workspace.groupingMode]))
           .attributeModifier(SelectStyles.inline).constraintSize({ minHeight: Tokens.touch, maxWidth: '68%' })
@@ -914,16 +921,18 @@ export struct AgentListPage {
           Button({type:ButtonType.Capsule}) {
             Row({space:6}) {
               Text(this.choiceLabel(card,choice)).fontSize(String(PhoneStyle.formSize(15,20.33,this.environment.fontScale))+'vp')
+                .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .maxLines(1).fontWeight(FontWeight.Medium).fontColor(card.request.kind==='permission' && choice==='allow' ? Colors.onAction :
                   Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_quick_ink') : Colors.link)
               if (this.choiceRecommended(card,choice)) {
-                Text(tr('phone_agent_recommended')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+                Text(tr('phone_agent_recommended')).fontSize(Tokens.typeSize('label', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                   .lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale)).maxLines(1)
                   .fontWeight(FontWeight.Medium).fontColor($r('app.color.phone_agent_recommended_ink'))
                   .padding({left:8,right:8,top:2.5,bottom:2.5}).backgroundColor($r('app.color.phone_agent_recommended_fill')).borderRadius(Tokens.capsule)
               }
             }
-          }.height(this.choiceHeight(card,choice)).padding({left:card.request.kind==='permission'?10:10.5,right:card.request.kind==='permission'?10:10.5}).flexShrink(0)
+          }.constraintSize({minHeight:this.choiceHeight(card,choice)}).padding({left:card.request.kind==='permission'?10:10.5,right:card.request.kind==='permission'?10:10.5}).flexShrink(0)
             .backgroundColor(card.request.kind==='permission' && choice==='allow' ? Colors.action :
               Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_quick_fill') : Colors.surface)
             .linearGradient(this.choiceMaterial(card.request.kind==='permission' && choice==='allow'))
@@ -964,16 +973,18 @@ export struct AgentListPage {
               Button({type:ButtonType.Normal}) {
                 Row({space:8}) {
                   AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
-                  Column({space:2}) {
-                    Text(this.cardTitle(card,binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+                  Column({space:3}) {
+                    Text(this.cardTitle(card,binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
                       .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
                     if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
-                      .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale))
+                      .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', this.environment.fontScale, this.isCompact))
                       .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
                     if (this.cardWaitLine(card, binding.presentation).text) {
                       Text(this.cardWaitLine(card, binding.presentation).text)
-                        .fontSize(12)
-                        .maxFontScale(Tokens.interfaceScaleFor(12))
+                        .fontSize(Tokens.typeSize('label', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('label'))
+                        .maxFontScale(Tokens.typeMaxScale('label'))
+                        .fontFeature(Tokens.tabularNumerals)
                         .fontColor(this.waitTint(this.cardWaitLine(card, binding.presentation).tone))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -985,9 +996,12 @@ export struct AgentListPage {
               }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
                 .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
                 .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
-              if (card.preview) Text(this.decisionPreview(card)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.ink)
-                .lineSpacing(LengthMetrics.vp(PhoneStyle.sidebarMetric(17*(1.45-1.19),this.environment.fontScale)),{onlyBetweenLines:true})
-                .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(3).textAlign(TextAlign.Start)
+              if (card.preview) Text(this.decisionPreview(card))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.isCompact))
+                .fontColor(Colors.ink).maxLines(3).textAlign(TextAlign.Start)
                 .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
               if (card.quickOptions().length) this.decisionChoices(card,binding)
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
@@ -1082,7 +1096,7 @@ export struct AgentListPage {
         SymbolGlyph(this.workspace.canMarkSeen(row) ? Symbols.check : Symbols.expand)
           .fontSize('18vp').fontColor([this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction])
         Text(tr(this.workspace.canMarkSeen(row) ? 'agent_mark_seen' : 'open'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction)
+          .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
     .backgroundColor(this.workspace.canMarkSeen(row) ? Colors.swipePositiveBg : Colors.action)
@@ -1105,7 +1119,7 @@ export struct AgentListPage {
         SymbolGlyph($r(this.workspace.isMuted(row) ? 'sys.symbol.bell' : 'sys.symbol.bell_slash'))
           .fontSize('18vp').fontColor([Color.White])
         Text(tr(this.workspace.isMuted(row) ? 'unmute' : 'mute'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+          .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
     .backgroundColor(Colors.swipeWarningBg)
@@ -1129,7 +1143,7 @@ export struct AgentListPage {
               } else if (binding.presentation.brand === 'claude') {
                 Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
               } else if (binding.presentation.provider) {
-                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
               } else SymbolGlyph(Symbols.agent).fontSize('17vp').fontColor([this.rowStatusColor(binding.presentation)])
             }.width(36).height(36).backgroundColor(Colors.subtle).borderRadius(Tokens.radiusCapsule)
             if (binding.presentation.tone === 'needs_you') {
@@ -1143,39 +1157,41 @@ export struct AgentListPage {
           }.width(36).height(36)
           Column({ space: 3 }) {
             Row({ space: 6 }) {
-              Text(this.rowTitle(binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale)
+              Text(this.rowTitle(binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
                 .fontWeight(binding.presentation.status === 'agent_group_unread' ? FontWeight.Bold : 600)
                 .fontColor(Colors.ink).layoutWeight(1).maxLines(this.narrowRow() ? 4 : 1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               if (!this.narrowRow() && this.rowTime(binding.presentation)) {
-                Text(this.rowTime(binding.presentation)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+                Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
               }
             }.width('100%').alignItems(VerticalAlign.Center)
             if (binding.presentation.recentContent) {
               Row({ space: 6 }) {
-                Text(binding.presentation.recentContent).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).layoutWeight(1)
+                Text(binding.presentation.recentContent).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
                   .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
                 if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
-                  Text(tr('needs_you')).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
+                  Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                     .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
                 }
               }.width('100%').alignItems(VerticalAlign.Top)
             } else if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
-              Text(tr('needs_you')).fontSize(11).maxFontScale(Tokens.interfaceScaleFor(11)).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
+              Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
             }
             this.rowContext(this.rowPlace(binding.presentation), this.needsStatusLabel(groupId) ? this.rowStatus(binding.presentation) : '',
               this.rowStatusColor(binding.presentation))
             if (this.rowWaitLine(binding.presentation).text) {
               Text(this.rowWaitLine(binding.presentation).text)
-                .fontSize(12)
-                .maxFontScale(Tokens.interfaceScaleFor(12))
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
                 .fontColor(this.waitTint(this.rowWaitLine(binding.presentation).tone))
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             if (this.narrowRow() && this.rowTime(binding.presentation)) {
-              Text(this.rowTime(binding.presentation)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+              Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
@@ -1243,13 +1259,13 @@ export struct AgentListPage {
   @Builder rowContext(place: string, status: string, color: ResourceColor) {
     if ((place || status) && this.narrowRow()) {
       Column({ space: 3 }) {
-        if (status) Text(status).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(color)
-        if (place) Text(place).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(3).textOverflow({overflow:TextOverflow.Ellipsis})
+        if (status) Text(status).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(color)
+        if (place) Text(place).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(3).textOverflow({overflow:TextOverflow.Ellipsis})
       }.width('100%').alignItems(HorizontalAlign.Start)
     } else if (place || status) {
       Row({ space: 5 }) {
-        if (status) Text(status).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(color).maxLines(1)
-        if (place) Text(place).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).layoutWeight(1).maxLines(1)
+        if (status) Text(status).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(color).maxLines(1)
+        if (place) Text(place).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).layoutWeight(1).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.width('100%')
     }
@@ -1359,8 +1375,9 @@ export struct AgentListPage {
           .flexShrink(0)
 
           Text(tr('personal_agents'))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
@@ -1443,7 +1460,7 @@ export struct AgentListPage {
 
   @Builder searchControl() {
     Search({value:this.workspace.search,placeholder:tr('agents_search_prompt'),controller:this.searchField})
-      .maxFontScale(Tokens.interfaceFontMaxScale).height(44).margin(0)
+      .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({ minHeight: 44 }).margin(0)
       .cancelButton({style:this.workspace.search ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE})
       .textFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).caretStyle({color:Colors.action})
       .onFocus(() => { if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
@@ -1528,17 +1545,17 @@ export struct AgentListPage {
             Button({ type: ButtonType.Normal }) {
               Row({ space: 10 }) {
                 SymbolGlyph(Symbols.filter).fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale)).fontColor([Colors.secondary])
-                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_shown' : 'agents_agent_introduced_unread_hidden').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_hide' : 'agents_agent_introduced_unread_show')).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
+                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_shown' : 'agents_agent_introduced_unread_hidden').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_hide' : 'agents_agent_introduced_unread_show')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
               }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: 44 })
             }.width('100%').padding(0).backgroundColor(Color.Transparent).onClick(() => { Haptics.tap(); this.workspace.toggleRevealAgentIntroducedUnread(); }).id('agents.unread.agent_introduced_filter')
           } else {
             Column({ space: 6 }) {
               Row({ space: 8 }) {
-                Text(tr(this.workspace.agentIntroducedUnreadCount === 1 ? 'agents_agent_introduced_unread_hint_one' : 'agents_agent_introduced_unread_hint').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).layoutWeight(1)
-                Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('12vp').fontColor([Colors.tertiary]) }.width(28).height(28).backgroundColor(Color.Transparent).accessibilityText(tr('agents_agent_introduced_unread_dismiss')).onClick(() => { Haptics.tap(); this.model.dismissAgentIntroducedUnreadHint(); }).id('agents.unread.agent_introduced_dismiss')
+                Text(tr(this.workspace.agentIntroducedUnreadCount === 1 ? 'agents_agent_introduced_unread_hint_one' : 'agents_agent_introduced_unread_hint').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).layoutWeight(1)
+                Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('12vp').fontColor([Colors.tertiary]) }.width(28).height(28).responseRegion(ButtonStyles.touchRegion(28)).backgroundColor(Color.Transparent).accessibilityText(tr('agents_agent_introduced_unread_dismiss')).onClick(() => { Haptics.tap(); this.model.dismissAgentIntroducedUnreadHint(); }).id('agents.unread.agent_introduced_dismiss')
               }.width('100%').alignItems(VerticalAlign.Top)
-              Button({ type: ButtonType.Normal }) { Text(tr('agents_agent_introduced_unread_enable')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium).fontColor(Colors.link) }.padding({ left: 10, right: 10, top: 4, bottom: 4 }).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl).enabled(!this.model.hideAgentIntroducedUnreadSaving).onClick(() => { Haptics.tap(); this.model.setHideAgentIntroducedUnread(true).then(() => this.workspace.rebuild()); }).id('agents.unread.agent_introduced_enable')
+              Button({ type: ButtonType.Normal }) { Text(tr('agents_agent_introduced_unread_enable')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Colors.link) }.constraintSize({ minHeight: 36 }).padding({ left: 10, right: 10, top: 4, bottom: 4 }).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl).enabled(!this.model.hideAgentIntroducedUnreadSaving).onClick(() => { Haptics.tap(); this.model.setHideAgentIntroducedUnread(true).then(() => this.workspace.rebuild()); }).id('agents.unread.agent_introduced_enable')
             }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 14, right: 14, top: 10, bottom: 10 }).id('agents.unread.agent_introduced_hint')
           }
         }.width('100%').backgroundColor(Colors.surface).border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard }).shadow(PhoneStyle.cardElevation(this.environment.dark)).borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
@@ -1554,16 +1571,19 @@ export struct AgentListPage {
             .fontSize(Tokens.interfaceFontVp(16, this.environment.fontScale))
             .fontColor([Colors.link])
           Text(tr('agent_mark_all_seen'))
-            .fontSize(15)
-            .maxFontScale(Tokens.interfaceScaleFor(15))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.link)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
           Text(String(this.workspace.unreadShownRows.length))
-            .fontSize(13)
-            .maxFontScale(Tokens.interfaceScaleFor(13))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(Colors.secondary)
             .maxLines(1)
         }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: 44 })
@@ -1590,8 +1610,10 @@ export struct AgentListPage {
             .fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale))
             .fontColor([Colors.secondary])
           Text(tr('agents_clear_seen').replace('{count}', String(this.workspace.clearSeenCount())))
-            .fontSize(15)
-            .maxFontScale(Tokens.interfaceScaleFor(15))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
@@ -1626,7 +1648,9 @@ export struct AgentListPage {
       } else if (this.closeSpaceError) {
         Column({ space: Tokens.spaceM }) {
           Text(trError(this.closeSpaceError))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.danger)
             .width('100%')
           Button(tr('retry'), { type: ButtonType.Capsule })
@@ -1643,11 +1667,15 @@ export struct AgentListPage {
                   if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
                   Column({ space: Tokens.spaceXxs }) {
                     Text(agent.title || tr('agent_untitled'))
-                      .fontSize(Tokens.typeBody)
+                      .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                       .fontColor(Colors.ink)
                       .maxLines(2)
                     Text(this.closeSpaceAgentOutcomeLabel(agent))
-                      .fontSize(Tokens.typeCaption)
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontColor(agent.outcome === 'blocked' ? Colors.working : Colors.secondary)
                   }
                   .width('100%')
@@ -1670,12 +1698,17 @@ export struct AgentListPage {
                     ? tr('close_space_workspace_closes')
                     : (this.closeSpacePreview.workspace.reason || tr('close_space_workspace_stays'))
                 )
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.ink)
                   .width('100%')
                 if (this.closeSpacePreview.workspace.action === 'close' && this.closeSpacePreview.workspace.dirty > 0) {
                   Text(tr('close_space_dirty').replace('{count}', String(this.closeSpacePreview.workspace.dirty)))
-                    .fontSize(Tokens.typeSecondary)
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontFeature(Tokens.tabularNumerals)
                     .fontColor(Colors.working)
                     .width('100%')
                     .id('closeSpace.dirty')
@@ -1688,12 +1721,17 @@ export struct AgentListPage {
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
             }
             Text(tr(this.closeSpacePreview.ready ? 'close_space_footer' : 'close_space_blocked'))
-              .fontSize(Tokens.typeCaption)
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
               .width('100%')
             Button(tr('close_space_confirm'), { type: ButtonType.Capsule })
-              .height(Tokens.controlTouch)
+              .constraintSize({ minHeight: Tokens.controlTouch })
               .width('100%')
+              .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
               .fontColor(this.closeSpacePreview.ready ? Color.White : Colors.secondary)
               .backgroundColor(this.closeSpacePreview.ready ? Colors.danger : Colors.control)
               .enabled(this.closeSpacePreview.ready && !this.closeSpaceClosing)
@@ -1726,24 +1764,29 @@ export struct AgentListPage {
         else this.searchControl()
       }
       Row({ space: this.compactRoot ? 0 : 6 }) {
-        Stack({ alignContent: Alignment.End }) {
+        Stack({ alignContent: Alignment.Center }) {
           Scroll(this.quickScroller) {
             Row({ space: this.compactRoot ? 2 : 4 }) {
               ForEach(this.shownQuickFilters, (key: string) => {
                 Button({ type: ButtonType.Capsule }) {
-                  Row({space: this.compactRoot ? 3 : 4}) {
-                    if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(5).height(5)
+                  Row({space: 4}) {
+                    if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(6).height(6)
                       .fill(key === 'needsYou' ? Colors.needs : key === 'unread' ? Colors.unread : key === 'working' ? Colors.working : Colors.secondary)
                     Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale))
-                      .fontWeight(this.workspace.quickFilter === key ? FontWeight.Bold : FontWeight.Normal)
+                      .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
                       .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
                     if (key !== 'all' && this.workspace.filterCounts[key] !== undefined) Text(String(Wire.number(this.workspace.filterCounts,key)))
-                      .fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
-                  }.padding({left:this.compactRoot ? 6 : 8,right:this.compactRoot ? 6 : 8,top:4,bottom:4}).borderRadius(Tokens.radiusCapsule)
+                      .fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale))
+                      .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontFeature(Tokens.tabularNumerals)
+                      .fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
+                      .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.secondary)
+                  }.padding({left:this.compactRoot ? 7 : 8,right:this.compactRoot ? 7 : 8,top:4,bottom:4}).borderRadius(Tokens.radiusCapsule)
                     .backgroundColor(this.compactRoot && this.workspace.quickFilter === key ? Colors.selection : Color.Transparent)
                     .animation(Motion.state(this.environment.reduceMotion))
                 }
-                  .height(this.quickHeight()).constraintSize({minWidth:this.compactRoot ? 36 : this.quickHeight()}).padding(0)
+                  .constraintSize({minWidth:this.compactRoot ? 36 : this.quickHeight(),minHeight:this.quickHeight()}).padding(0)
                   .backgroundColor(this.compactRoot ? Color.Transparent : this.workspace.quickFilter === key ? Colors.selection : Colors.control)
                   .animation(Motion.state(this.environment.reduceMotion))
                   .accessibilityText(tr(QUICK_LABELS[key]))
@@ -1758,24 +1801,57 @@ export struct AgentListPage {
                     this.revealQuickFilter(key);
                   }).id('agents.quick.' + key)
               }, (key: string) => key)
-            }.padding({left:4,right:this.compactRoot ? 14 : 18})
+            }.padding({left:4,right:8})
+              .onAreaChange((_old: Area, area: Area) => {
+                const w = Number(area.width);
+                if (Number.isFinite(w) && w > 0 && Math.abs(w - this.quickContentWidth) > 0.5) this.quickContentWidth = w;
+              })
           }.width('100%').height(this.quickHeight()).align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-            .id('agents.quick')
-          Row()
-            .width(24)
-            .height(this.quickHeight())
-            .linearGradient({
-              direction: GradientDirection.Right,
-              colors: this.compactRoot ? [
-                [Colors.surfaceTransparent, 0],
-                [Colors.surface, 1]
-              ] : [
-                [Colors.groupedTransparent, 0],
-                [Colors.grouped, 1]
-              ]
+            .onDidScroll(() => { this.quickScrollX = this.quickScroller.currentOffset().xOffset; })
+            .onAreaChange((_old: Area, area: Area) => {
+              const w = Number(area.width);
+              if (Number.isFinite(w) && w > 0 && Math.abs(w - this.quickViewportWidth) > 0.5) this.quickViewportWidth = w;
             })
+            .id('agents.quick')
+          if (this.canFadeQuickStart() || this.canFadeQuickEnd()) {
+            Row() {
+              if (this.canFadeQuickStart()) {
+                Row()
+                  .width(14)
+                  .height(this.quickHeight())
+                  .linearGradient({
+                    direction: GradientDirection.Right,
+                    colors: this.compactRoot ? [
+                      [Colors.surface, 0],
+                      [Colors.surfaceTransparent, 1]
+                    ] : [
+                      [Colors.grouped, 0],
+                      [Colors.groupedTransparent, 1]
+                    ]
+                  })
+              }
+              Blank().layoutWeight(1)
+              if (this.canFadeQuickEnd()) {
+                Row()
+                  .width(14)
+                  .height(this.quickHeight())
+                  .linearGradient({
+                    direction: GradientDirection.Right,
+                    colors: this.compactRoot ? [
+                      [Colors.surfaceTransparent, 0],
+                      [Colors.surface, 1]
+                    ] : [
+                      [Colors.groupedTransparent, 0],
+                      [Colors.grouped, 1]
+                    ]
+                  })
+              }
+            }
+            .width('100%')
+            .height(this.quickHeight())
             .hitTestBehavior(HitTestMode.None)
             .accessibilityLevel('no')
+          }
         }.layoutWeight(1).height(this.quickHeight())
         if (this.compactRoot) Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
         this.filterControl()
@@ -1787,7 +1863,7 @@ export struct AgentListPage {
         Button({ type: ButtonType.Capsule }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.xmark')).fontSize('11vp').fontColor([Colors.link])
-            Text(this.machineLabel()).fontSize(13).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.link).flexShrink(1).maxLines(2)
+            Text(this.machineLabel()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.link).flexShrink(1).maxLines(2)
           }
         }.constraintSize({minHeight:44,maxWidth:'100%'}).padding({ left: 10, right: 10, top:3, bottom:3 }).backgroundColor(Colors.surface)
           .accessibilityText(this.machineLabel() + ' · ' + tr('clear')).onClick(() => this.selectMachine(0)).id('agents.machine.clear')
@@ -1798,14 +1874,18 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')
       Row({ space: Tokens.gap }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!this.workspace.busy)
           .onClick(() => this.saveRename()).id('agents.rename_save')
       }.width('100%').justifyContent(FlexAlign.End)
-      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).width('100%')
     }.padding(Tokens.page).width('100%')
   }
@@ -1821,7 +1901,7 @@ export struct AgentListPage {
               Image($r('app.media.project_agent_openai')).width(20).height(20).objectFit(ImageFit.Contain).fillColor(Colors.ink)
             } else if (this.rowTitle(binding) || binding.presentation.provider) {
               Text((this.rowTitle(binding) || binding.presentation.provider).trim().slice(0, 1).toUpperCase())
-                .fontSize('15vp').fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1)
+                .fontSize('15vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1)
             } else {
               SymbolGlyph(Symbols.agent).fontSize('18vp').fontColor([Colors.secondary])
             }
@@ -1904,7 +1984,7 @@ export struct AgentListPage {
                   Text(binding.value.capped ? (binding.value.rows.length === binding.value.totalRowCount ? tr('agent_collapse') :
                     tr('agent_show_all_count').replace('{count}',String(binding.value.totalRowCount))) :
                     String(binding.value.totalRowCount-binding.value.rows.length)+' '+tr('agent_group_more_idle'))
-                    .fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link).layoutWeight(1)
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.link).layoutWeight(1)
                   SymbolGlyph(Symbols.down).fontSize(Tokens.symbolFont).fontColor([Colors.link])
                 }.width('100%').padding(Tokens.page).constraintSize({ minHeight: Tokens.touch })
               }.type(ButtonType.Normal).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%')
@@ -1923,7 +2003,7 @@ export struct AgentListPage {
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
           }).key((section:AgentTaskSection)=>section.key)
         } else if (!this.workspace.hasRows() && !this.workspace.loading) ListItem() {
-          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).padding(Tokens.page).width('100%')
+          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).padding(Tokens.page).width('100%')
         }.id('agents.empty')
       }.cachedCount(5).width('100%').height('100%').onAreaChange((_:Area,area:Area)=>{this.listWidth=Number(area.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
@@ -1933,9 +2013,9 @@ export struct AgentListPage {
   build() {
     Column() {
       if (!this.externalSearchControls) this.filters()
-      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
-      if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
-      if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       if (this.externalSearchControls || this.rail) {
         Column() {

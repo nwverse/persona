@@ -109,6 +109,9 @@ const (
 	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
 	// of a chat's display name for outbound approval cards.
 	InboxChatTitle = "inbox.chat_title"
+	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
+	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
+	InboxThreadPage = "inbox.thread_page"
 	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
 	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
 	InboxOutboundPrepare = "inbox.outbound_prepare"
@@ -186,10 +189,19 @@ type InboxChatTitleResult struct {
 	Title string `json:"title,omitempty"`
 }
 
+// InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
+// key them. Limit is at most connectorwire.ThreadMost; 0 asks for that many.
+type InboxThreadPageParams struct {
+	Source string `json:"source"`
+	Thread string `json:"thread"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 // InboxOutboundPrepareParams asks the extension manager to prepare outbound
 // sender options across enabled CapOutboundSend connectors before showing an
 // outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
 	Text            string                          `json:"text"`
@@ -221,9 +233,16 @@ type InboxOutboundOption struct {
 }
 
 // InboxOutboundPrepareResult is the deterministically ordered list of sender
-// options aggregated across enabled CapOutboundSend connectors.
+// options aggregated across enabled CapOutboundSend connectors, plus an
+// optional sanitized preview of the replied-to message verified in phase 1,
+// all phase-1 sanitized canonical target aliases (so visibility checks remain
+// fail-closed even when phase 2 is skipped or fails), and whether any enabled
+// connector declared CapOutboundSend for the prepare request.
 type InboxOutboundPrepareResult struct {
-	Options []InboxOutboundOption `json:"options,omitempty"`
+	Options            []InboxOutboundOption `json:"options,omitempty"`
+	ReplyPreview       string                `json:"reply_preview,omitempty"`
+	CanonicalTargets   []string              `json:"canonical_targets,omitempty"`
+	HasCapOutboundSend bool                  `json:"has_cap_outbound_send,omitempty"`
 }
 
 // InboxSendersResponse is the strongly-typed response for
@@ -332,6 +351,8 @@ type InboxRound struct {
 	Sources []InboxSource `json:"sources"`
 	// Mail is the mail accounts read (nil: mail was not read this round, or the accounts could not be listed).
 	Mail *InboxMailRead `json:"mail,omitempty"`
+	// MailReadError is a failed account inventory, independent of any held pages.
+	MailReadError connectorwire.SyncReadCode `json:"mail_read_error,omitempty"`
 	// Names are the connectors the extension manager has now, by id (a source that is gone keeps no held-back count;
 	// mutes are listed with these names).
 	Names map[string]string `json:"names,omitempty"`
@@ -396,7 +417,17 @@ type InboxMailFailed struct {
 	ID        string `json:"id"`
 	Email     string `json:"email"`
 	ReadError string `json:"read_error"`
+	// Notice is the durable grace-round result. Absent when sent by an older manager.
+	Notice MailReadNotice `json:"notice,omitempty"`
 }
+
+// MailReadNotice is whether a failed account has passed the Inbox read-error grace rounds.
+type MailReadNotice string
+
+const (
+	MailReadPending MailReadNotice = "pending"
+	MailReadVisible MailReadNotice = "visible"
+)
 
 // InboxMailAccount is one mail account and its latest messages.
 type InboxMailAccount struct {

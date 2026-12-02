@@ -54,37 +54,78 @@ export struct InteractionDecisionForm {
     const markdownPoints = agentReplyBodySize(scale);
     return body.line + markdownPoints * 0.26 * (lines - 1) / lines;
   }
+  private dockPlanPreviewLineHeight(lines: number): number {
+    const scale = Math.min(1.65, nativeEnvironment.fontScale);
+    const body = composerReadingSize(scale);
+    const markdownPoints = agentReplyBodySize(scale);
+    return body.line + markdownPoints * 0.26 * (lines - 1) / lines;
+  }
   private dockPlanShownHeight():number {
     const full=this.planNaturalHeight;
     if (!full) return 0;
     const maximum = this.model.style === 'beautiful' ? 6 : 8;
     const line = this.dockPlanLineHeight(maximum), cap=this.dockBodyLimit(), toggle=this.agentFontSize(13)*1.2+4;
     const lines=Math.max(2,Math.min(maximum,Math.floor((cap-toggle+0.5)/line)));
-    const shown=Math.min(full,lines*line);
-    return this.dockPlanPreview.length===this.taskPlanSource().length && full-shown<2.5*line ? full : shown;
+    const snapped=lines*line;
+    if (this.dockPlanPreview.length===this.taskPlanSource().length && full<=cap && (full<=snapped || full-snapped<2.5*line)) return full;
+    return Math.min(full,snapped);
+  }
+  private dockPlanPreviewHeight():number {
+    const full=this.planNaturalHeight;
+    if (!full) return 0;
+    const maximum = this.model.style === 'beautiful' ? 6 : 8;
+    const line = this.dockPlanPreviewLineHeight(maximum), cap=this.dockBodyLimit();
+    const lines=Math.max(2,Math.min(maximum,Math.floor((cap+0.5)/line)));
+    const snapped=lines*line;
+    if (full<=cap && full<=snapped) return full;
+    return Math.min(full,snapped);
+  }
+  private isDockPlanClipped():boolean {
+    return this.dockPlanPreview.length<this.taskPlanSource().length ||
+      (this.planNaturalHeight>0 && this.planNaturalHeight>this.dockPlanPreviewHeight()+1);
+  }
+  @Builder dockPlanExpandButton() {
+    Button({type:ButtonType.Normal}) {
+      Row({space:4}) {
+        Text(tr('phone_decision_full_text')).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(FontWeight.Medium).fontColor(Colors.link)
+        SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,nativeEnvironment.fontScale)).fontColor([Colors.link])
+      }
+    }.padding(0).backgroundColor(Color.Transparent).constraintSize({minHeight:this.agentFontSize(13)*1.2})
+      .responseRegion({x:0,y:-6,width:'100%',height:36}).accessibilityText(tr('phone_decision_full_text'))
+      .onClick(() => { if (this.admission()) this.fullPlan=true; }).id('interaction.task.plan.expand')
   }
   @Builder dockPlanWords() {
     Column({space:4}) {
       if (this.model.style==='beautiful') {
-        Text(tr('style_plan_question')).fontSize(17).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+        Text(tr('style_plan_question')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
           .width('100%').textAlign(TextAlign.Start).margin({bottom:6})
       }
-      Scroll() {
-        Column() {
-          MarkdownText({text:this.dockPlanPreview,chatReply:true,recapReading:true,dockPlan:true,onLink:this.onLink})
-        }.width('100%').onAreaChange((_before:Area,area:Area):void => {
-          const h=Number(area.height);if (h>0 && Math.abs(h-this.planNaturalHeight)>0.5) this.planNaturalHeight=h;
-        })
-      }.width('100%').height(this.planNaturalHeight ? this.dockPlanShownHeight() : undefined)
-        .scrollBar(BarState.Off).enableScrollInteraction(false).align(Alignment.TopStart)
-      if (this.dockPlanPreview.length<this.taskPlanSource().length || this.planNaturalHeight>this.dockPlanShownHeight()+1) Button({type:ButtonType.Normal}) {
-        Row({space:4}) {
-          Text(tr('phone_decision_full_text')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium).fontColor(Colors.link)
-          SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,nativeEnvironment.fontScale)).fontColor([Colors.link])
+      Stack({alignContent:Alignment.Bottom}) {
+        Scroll() {
+          Column() {
+            MarkdownText({text:this.dockPlanPreview,chatReply:true,recapReading:true,dockPlan:true,onLink:this.onLink})
+          }.width('100%').onAreaChange((_before:Area,area:Area):void => {
+            const h=Number(area.height);if (h>0 && Math.abs(h-this.planNaturalHeight)>0.5) this.planNaturalHeight=h;
+          })
+        }.width('100%').height(this.planNaturalHeight ? this.dockPlanPreviewHeight() : undefined)
+          .scrollBar(this.planNaturalHeight>this.dockBodyLimit() ? BarState.Auto : BarState.Off)
+          .enableScrollInteraction(this.planNaturalHeight>this.dockBodyLimit())
+          .align(Alignment.TopStart)
+        if (this.isDockPlanClipped()) {
+          Row()
+            .width('100%')
+            .height(22)
+            .linearGradient({
+              direction:GradientDirection.Bottom,
+              colors:[
+                [Colors.surfaceTransparent,0],
+                [this.panelSurface(),1]
+              ]
+            })
+            .hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no')
         }
-      }.padding(0).backgroundColor(Color.Transparent).height(this.agentFontSize(13)*1.2)
-        .responseRegion({x:0,y:-6,width:'100%',height:36}).accessibilityText(tr('phone_decision_full_text'))
-        .onClick(() => { if (this.admission()) this.fullPlan=true; }).id('interaction.task.plan.expand')
+      }.width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Param agentCard: boolean = false;
@@ -406,7 +447,11 @@ export struct InteractionDecisionForm {
 
   @Builder actionChoice(label: string, value: string) {
     Row({ space: Tokens.inset }) {
-      Text(label).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1)
+      Text(label)
+        .fontSize(Tokens.typeSize('bodyUi', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontColor(Colors.ink).layoutWeight(1)
       Radio({ value: value, group: 'persona-interaction-action-' + this.request.id })
         .checked(this.selected === value)
         .radioStyle({ checkedBackgroundColor: Colors.action, uncheckedBorderColor: Colors.secondary, indicatorColor: Colors.onAction })
@@ -420,8 +465,16 @@ export struct InteractionDecisionForm {
   @Builder questionChoice(field: DecisionField, choice: InteractionChoice) {
     Row({ space: Tokens.inset }) {
       Column({ space: Tokens.fine }) {
-        Text(choice.label).fontSize(Tokens.body).fontColor(Colors.ink).width('100%')
-        if (choice.detail) Text(choice.detail).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+        Text(choice.label)
+          .fontSize(Tokens.typeSize('bodyUi', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.ink).width('100%')
+        if (choice.detail) Text(choice.detail)
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
       }.layoutWeight(1).alignItems(HorizontalAlign.Start).onClick(() => {
         if (this.canRespond()) this.pickQuestion(field, choice);
       })
@@ -442,8 +495,16 @@ export struct InteractionDecisionForm {
   @Builder screenChoice(choice: InteractionChoice) {
     Row({ space: Tokens.inset }) {
       Column({ space: Tokens.fine }) {
-        Text(choice.label).fontSize(Tokens.body).fontColor(Colors.ink).width('100%')
-        if (choice.detail) Text(choice.detail).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+        Text(choice.label)
+          .fontSize(Tokens.typeSize('bodyUi', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.ink).width('100%')
+        if (choice.detail) Text(choice.detail)
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
       }.layoutWeight(1).alignItems(HorizontalAlign.Start).onClick(() => {
         if (!this.canRespond()) return;
         if (interactionScreenMulti(this.request) && choice.kind === 'plain') this.toggleScreenOption(choice);
@@ -467,7 +528,11 @@ export struct InteractionDecisionForm {
 
   @Builder schemaChoice(field: InteractionSchemaField, index: number) {
     Row({ space: Tokens.inset }) {
-      Text(field.choiceLabels[index]).fontSize(Tokens.body).fontColor(Colors.ink).layoutWeight(1).onClick(() => {
+      Text(field.choiceLabels[index])
+        .fontSize(Tokens.typeSize('bodyUi', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontColor(Colors.ink).layoutWeight(1).onClick(() => {
         if (!this.canRespond()) return;
         if (field.type === 'array') this.toggleSchemaChoice(field, index, !this.schemaPicked(field, index));
         else this.setValue(field.key, field.choices[index]);
@@ -498,22 +563,28 @@ export struct InteractionDecisionForm {
 
   @Builder questionField(field: DecisionField) {
     Column({ space: Tokens.gap }) {
-      Text(field.title).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
+      Text(field.title).fontSize(Tokens.body).minFontScale(Tokens.typeMinScale('bodyReading')).fontWeight(FontWeight.Medium).width('100%')
       ForEach(this.questionChoices(field), (choice: InteractionChoice) => this.questionChoice(field, choice), (choice: InteractionChoice) => choice.label)
       TextInput({ text: this.textValues[field.key + ':other'] || '', placeholder: tr('other') })
         .width('100%').constraintSize({ minHeight: Tokens.touch }).fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-        .fontSize(Tokens.body).placeholderFont({ size: Tokens.body })
+        .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
         .enabled(this.canRespond()).onChange((value: string) => this.setText(field.key + ':other', value)).id('interaction.question.' + field.key + '.other')
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder permissionField(field: DecisionField) {
     Column({ space: Tokens.gap }) {
-      Text(field.title).fontSize(Tokens.body).fontWeight(FontWeight.Medium).width('100%')
+      Text(field.title).fontSize(Tokens.body).minFontScale(Tokens.typeMinScale('bodyReading')).fontWeight(FontWeight.Medium).width('100%')
       TextInput({ text: this.textValues[field.key] || '', placeholder: interactionPermissionFieldPlaceholder(this.request, field.key) })
         .type(field.kind === 'secret' ? InputType.Password : InputType.Normal).showPasswordIcon(false)
         .width('100%').constraintSize({ minHeight: Tokens.touch }).fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-        .fontSize(Tokens.body).placeholderFont({ size: Tokens.body })
+        .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
         .enabled(this.canRespond()).onChange((value: string) => this.setText(field.key, value)).id('interaction.field.' + field.key)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -521,10 +592,18 @@ export struct InteractionDecisionForm {
   @Builder elicitationField(field: InteractionSchemaField) {
     Column({ space: Tokens.gap }) {
       Row({ space: Tokens.gap }) {
-        Text(field.title).fontSize(Tokens.body).fontWeight(FontWeight.Medium).layoutWeight(1)
-        if (field.required) Text(tr('required')).fontSize(Tokens.meta).fontColor(Colors.secondary)
+        Text(field.title).fontSize(Tokens.body).minFontScale(Tokens.typeMinScale('bodyReading')).fontWeight(FontWeight.Medium).layoutWeight(1)
+        if (field.required) Text(tr('required'))
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
       }.width('100%')
-      if (field.description) Text(field.description).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+      if (field.description) Text(field.description)
+        .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
       if (field.type === 'boolean') {
         Toggle({ type: ToggleType.Switch, isOn: this.formValues[field.key] === true })
           .selectedColor(Colors.action).enabled(this.canRespond()).onChange((checked: boolean) => this.setValue(field.key, checked)).id('interaction.field.' + field.key)
@@ -533,10 +612,16 @@ export struct InteractionDecisionForm {
       } else {
         TextInput({ text: this.schemaText(field), placeholder: field.title }).type(this.inputType(field)).showPasswordIcon(false)
           .width('100%').constraintSize({ minHeight: Tokens.touch }).fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-          .fontSize(Tokens.body).placeholderFont({ size: Tokens.body })
+          .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
           .enabled(this.canRespond()).onChange((value: string) => this.setValue(field.key, value || undefined)).id('interaction.field.' + field.key)
       }
-      if (this.schemaValidation().errors[field.key]) Text(tr(this.schemaValidation().errors[field.key] === 'required' ? 'required' : 'failed')).fontSize(Tokens.meta)
+      if (this.schemaValidation().errors[field.key]) Text(tr(this.schemaValidation().errors[field.key] === 'required' ? 'required' : 'failed'))
+        .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.needs).width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -545,7 +630,11 @@ export struct InteractionDecisionForm {
     if (interactionElicitationSupported(this.request)) {
       ForEach(this.schemaFields(), (field: InteractionSchemaField) => this.elicitationField(field), (field: InteractionSchemaField) => field.key)
     } else {
-      Text(tr('unknown_field')).fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+      Text(tr('unknown_field'))
+        .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).width('100%')
     }
   }
 
@@ -556,7 +645,11 @@ export struct InteractionDecisionForm {
       this.actionChoice(tr('approve'), 'approve')
       this.actionChoice(tr('deny'), 'deny')
       if (this.selected === 'deny') TextArea({ text: this.textValues['feedback'] || '', placeholder: tr('feedback') })
-        .width('100%').constraintSize({ minHeight: Tokens.touch }).fontSize(Tokens.body).lineHeight(Tokens.lineHeight)
+        .width('100%').constraintSize({ minHeight: Tokens.touch })
+        .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
         .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
         .enabled(this.canRespond()).onChange((value: string) => this.setText('feedback', value))
     } else if (this.request.kind === 'permission') {
@@ -566,18 +659,34 @@ export struct InteractionDecisionForm {
     } else if (this.request.kind === 'screen') {
       ForEach(interactionScreenOptions(this.request), (choice: InteractionChoice) => this.screenChoice(choice), (choice: InteractionChoice) => choice.key)
       if (interactionScreenMulti(this.request) && this.screenFreeText()) TextInput({ text: this.screenText, placeholder: tr('other') })
-        .width('100%').constraintSize({ minHeight: Tokens.touch }).fontSize(Tokens.body).placeholderFont({ size: Tokens.body })
+        .width('100%').constraintSize({ minHeight: Tokens.touch })
+        .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
         .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
         .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other')
       else if (!interactionScreenMulti(this.request) && this.selectedScreenChoice()?.kind === 'type_something') TextInput({ text: this.screenText, placeholder: tr('other') })
-        .width('100%').constraintSize({ minHeight: Tokens.touch }).fontSize(Tokens.body).placeholderFont({ size: Tokens.body })
+        .width('100%').constraintSize({ minHeight: Tokens.touch })
+        .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
         .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
         .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other')
     } else if (this.request.kind === 'elicitation') {
       if (interactionElicitationMode(this.request) === 'url' && interactionElicitationUrl(this.request)) {
-        Text(interactionElicitationUrl(this.request)).fontSize(Tokens.meta).width('100%')
+        Text(interactionElicitationUrl(this.request))
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .width('100%')
       } else if (interactionElicitationMode(this.request) === 'url') {
-        Text(tr('unsafe_endpoint')).fontSize(Tokens.meta).fontColor(Colors.needs).width('100%')
+        Text(tr('unsafe_endpoint'))
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.needs).width('100%')
       } else {
         this.elicitationForm()
       }
@@ -594,8 +703,16 @@ export struct InteractionDecisionForm {
   @Builder headerContent() {
     Column({ space: Tokens.gap }) {
       if (this.request.status !== 'open' || this.readOnly || this.deferred) Row({ space: Tokens.gap }) {
-        Text(this.deferred ? tr('interaction_question_later') : this.statusLabel()).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).layoutWeight(1)
-        if (this.readOnly) Text(tr('read_only')).fontSize(Tokens.meta).fontColor(Colors.secondary)
+        Text(this.deferred ? tr('interaction_question_later') : this.statusLabel())
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(FontWeight.Medium).layoutWeight(1)
+        if (this.readOnly) Text(tr('read_only'))
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
       }.width('100%')
       if (this.request.kind === 'plan' && this.taskPlanSource()) {
         Column() {
@@ -608,7 +725,11 @@ export struct InteractionDecisionForm {
           .borderRadius(Tokens.radiusCard - 2)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.headerEnvironment.dark), radius: Tokens.radiusCard - 2 })
       } else if (this.headerPrompt()) {
-        Text(this.headerPrompt()).fontSize(Tokens.title).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
+        Text(this.headerPrompt())
+          .fontSize(Tokens.typeSize('cardTitle', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
 
@@ -651,7 +772,7 @@ export struct InteractionDecisionForm {
       Row() {
         Button({type:ButtonType.Circle}) { SymbolGlyph(IconActions.symbol('close')).fontSize('19vp').fontColor([Colors.ink]) }
           .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('close')).onClick(() => this.fullPlan=false).id('interaction.task.reader.close')
-        Text(interactionPlanTitle(this.taskPlanSource(),tr('plan'))).layoutWeight(1).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17))
+        Text(interactionPlanTitle(this.taskPlanSource(),tr('plan'))).layoutWeight(1).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading))
           .fontWeight(FontWeight.Medium).fontColor(Colors.ink).textAlign(TextAlign.Center).maxLines(1)
           .textOverflow({overflow:TextOverflow.Ellipsis}).id('interaction.task.reader.title')
         Blank().width(Tokens.touch).accessibilityLevel('no')
@@ -697,10 +818,18 @@ export struct InteractionDecisionForm {
   }
   @Builder supervisorNote() {
     Row({space:8}) {
-      SymbolGlyph($r('sys.symbol.eye')).fontSize(13).fontColor([Colors.secondary]).accessibilityLevel('no')
+      SymbolGlyph($r('sys.symbol.eye')).fontSize(Tokens.cappedFontVp('caption', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)).fontColor([Colors.secondary]).accessibilityLevel('no')
       Column({space:3}) {
-        Text(tr('interaction_supervisor_handling')).fontSize(13).fontWeight(600).fontColor(Colors.ink)
-        Text(tr('interaction_supervisor_escalation')).fontSize(13).fontColor(Colors.secondary)
+        Text(tr('interaction_supervisor_handling'))
+          .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(600).fontColor(Colors.ink)
+        Text(tr('interaction_supervisor_escalation'))
+          .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').padding(12).alignItems(VerticalAlign.Top).backgroundColor(Colors.control).borderRadius(12)
       .accessibilityGroup(true).id('interaction.supervisor-held')
@@ -750,16 +879,16 @@ export struct InteractionDecisionForm {
               SymbolGlyph(this.request.kind==='plan' ? Symbols.document : this.request.kind==='question' ? $r('sys.symbol.ellipsis_bubble') : $r('sys.symbol.hand_raised_fingers_spread'))
                 .fontSize(this.agentCard || this.docked ? Tokens.interfaceFontVp(13,this.headerEnvironment.fontScale) : '13vp').fontColor([this.headerSemanticColor()])
             }
-            Text(this.cardHeading()).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600)
+            Text(this.cardHeading()).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600)
               .fontColor(this.headerTitleColor()).maxLines(1)
               .layoutWeight(this.docked && !this.cardFolded ? 1 : 0).textOverflow({overflow:TextOverflow.Ellipsis})
-            if (this.cardFolded && this.foldPreview()) Text(this.foldPreview()).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+            if (this.cardFolded && this.foldPreview()) Text(this.foldPreview()).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
               .fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
           }.align(Alignment.Start).width('100%').padding({right:this.docked ? 4 : 0}).clip(this.docked)
-        }.layoutWeight(1).height(this.headerControlSide()).backgroundColor(Color.Transparent).padding(0)
+        }.layoutWeight(1).constraintSize({minHeight:this.headerControlSide()}).backgroundColor(Color.Transparent).padding(0)
           .onClick(() => this.toggleCard()).accessibilityText(this.cardHeading()).accessibilityDescription(tr(this.cardFolded ? 'control_collapsed' : 'control_expanded'))
         if (!this.docked && !this.supervisorHeld && this.agentCard && interactionScreenCanCancel(this.request)) Button(tr('decision_skip'),{type:ButtonType.Normal})
-          .height(this.headerControlSide()).padding({left:3,right:3}).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.link)
+          .constraintSize({minHeight:this.headerControlSide()}).padding({left:3,right:3}).fontSize(Tokens.typeLabel).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor(Colors.link)
           .backgroundColor(Color.Transparent).enabled(this.canRespond()).onClick(() => this.submit('cancel')).id('interaction.task.skip')
         if (!this.cardFolded && this.request.kind==='plan') Button({type:ButtonType.Circle}) {
           if (this.docked) {
@@ -796,12 +925,12 @@ export struct InteractionDecisionForm {
       if (this.docked && !this.cardFolded && (this.taskAgent || (!this.supervisorHeld && (interactionScreenCanCancel(this.request) || !!interactionSkipReason(this.request))))) {
         Row({space:Tokens.spaceM}) {
           if (this.taskAgent) Button(tr('decision_view_in_chat'),{type:ButtonType.Normal})
-            .height(this.headerControlSide()).padding({left:0,right:6}).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+            .constraintSize({minHeight:this.headerControlSide()}).padding({left:0,right:6}).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
             .fontColor(this.systemDockHeader ? Colors.needsMark : Colors.link)
             .responseRegion({x:-6,y:-5,width:'100%',height:Math.max(44,this.headerControlSide())}).backgroundColor(Color.Transparent)
             .onClick(() => { if (this.admission()) this.onViewTask(); }).id('interaction.task.source')
           if (!this.supervisorHeld && interactionScreenCanCancel(this.request)) Button(tr('decision_skip'),{type:ButtonType.Normal})
-            .height(this.headerControlSide()).padding({left:3,right:3}).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.link)
+            .constraintSize({minHeight:this.headerControlSide()}).padding({left:3,right:3}).fontSize(Tokens.typeLabel).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor(Colors.link)
             .responseRegion({x:0,y:-5,width:'100%',height:Math.max(44,this.headerControlSide())})
             .backgroundColor(Color.Transparent).enabled(this.canRespond()).onClick(() => this.submit('cancel')).id('interaction.task.skip')
           else if (!this.supervisorHeld && interactionSkipReason(this.request)) Button({type:ButtonType.Circle}) {
@@ -838,12 +967,12 @@ export struct InteractionDecisionForm {
   private dockActionInk(): ResourceColor {
     return Colors.onAction;
   }
-  @Builder dockSecondary(label:string,id:string,edits:boolean) {
-    Button(tr(label),{type:ButtonType.Capsule}).layoutWeight(1)
+  @Builder dockSecondary(label:string,id:string,edits:boolean,stacked:boolean=false) {
+    Button(tr(label),{type:ButtonType.Capsule}).layoutWeight(stacked ? 0 : 1).width(stacked ? '100%' : undefined)
       .constraintSize({minHeight:Math.max(Tokens.controlBar,this.dockActionSize(false))})
-      .padding({left:Tokens.spaceM,right:Tokens.spaceM,top:Tokens.spaceXs,bottom:Tokens.spaceXs})
-      .fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium)
-      .labelStyle({maxLines:2,minFontSize:12,maxFontSize:Tokens.typeSecondary,overflow:TextOverflow.Ellipsis,textAlign:TextAlign.Center})
+      .padding({left:Tokens.spaceS,right:Tokens.spaceS,top:8,bottom:8})
+      .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).fontWeight(FontWeight.Medium)
+      .labelStyle({maxLines:1,minFontSize:11.5,maxFontSize:Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab),overflow:TextOverflow.Ellipsis,textAlign:TextAlign.Center})
       .fontColor(this.secondaryButtonInk())
       .backgroundColor(this.secondaryButtonFill())
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.secondaryButtonBorder(),radius:Tokens.radiusCapsule})
@@ -865,8 +994,16 @@ export struct InteractionDecisionForm {
       Row({space:10}) {
         Circle().width(16).height(16).fill(Color.Transparent).stroke(Colors.secondary).strokeWidth(1)
         Column({space:2}) {
-          Text(label).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.ink)
-          Text(detail).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+          Text(label)
+            .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.ink)
+          Text(detail)
+            .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.width('100%').constraintSize({minHeight:49}).padding({top:4,bottom:4})
     }.width('100%').padding(0).borderRadius(0).backgroundColor(Color.Transparent)
@@ -881,7 +1018,10 @@ export struct InteractionDecisionForm {
         this.beautifulPlanChoice(tr('style_plan_edits'),tr('style_plan_edits_detail'),'acceptEdits','interaction.task.edits')
       }
       TextInput({text:this.textValues['feedback'] || '',placeholder:tr('style_plan_return_hint')})
-        .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).height(32).padding({left:10,right:8,top:4,bottom:4})
+        .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .constraintSize({minHeight:32}).padding({left:10,right:8,top:4,bottom:4})
         .backgroundColor(Color.Transparent).enabled(this.canRespond()).enterKeyType(EnterKeyType.Send)
         .onSubmit(()=>{if((this.textValues['feedback'] || '').trim()) this.submit('deny');})
         .onChange((value:string)=>{this.selected=value.trim() ? 'deny' : '';this.setText('feedback',value);}).id('interaction.task.feedback')
@@ -890,9 +1030,12 @@ export struct InteractionDecisionForm {
   @Builder beautifulPlanSubmit() {
     Row() {
       Blank().layoutWeight(1)
-      Button(tr('send'),{type:ButtonType.Capsule}).constraintSize({minWidth:56,minHeight:28}).height(28).padding({left:12,right:12})
+      Button(tr('send'),{type:ButtonType.Capsule}).constraintSize({minWidth:56,minHeight:28}).padding({left:12,right:12,top:4,bottom:4})
         .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
-        .fontSize(14).fontColor(Color.White).backgroundColor(Colors.action)
+        .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontColor(Color.White).backgroundColor(Colors.action)
         .enabled(this.canRespond() && !!(this.textValues['feedback'] || '').trim())
         .onClick(()=>this.submit('deny')).id('interaction.task.return')
     }.width('100%').padding({top:6,bottom:6})
@@ -908,20 +1051,37 @@ export struct InteractionDecisionForm {
         this.beautifulPlanChoices()
         this.beautifulPlanSubmit()
       } else if (this.selected==='deny') {
-        TextArea({text:this.textValues['feedback'] || '',placeholder:tr('feedback')}).height(48)
+        TextArea({text:this.textValues['feedback'] || '',placeholder:tr('feedback')})
+          .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .constraintSize({minHeight:48})
           .onChange((value:string) => this.setText('feedback',value)).id('interaction.task.feedback')
         Row({space:6}) {
-          Button(tr('cancel')).layoutWeight(1).fontSize(13).onClick(() => this.selected='')
-          Button(tr('session_task_return')).layoutWeight(1).fontSize(13).enabled(this.canRespond()).onClick(() => this.submit('deny'))
+          Button(tr('cancel')).layoutWeight(1).constraintSize({minHeight:Tokens.controlBar})
+            .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+            .onClick(() => this.selected='')
+          Button(tr('session_task_return')).layoutWeight(1).constraintSize({minHeight:Tokens.controlBar})
+            .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+            .enabled(this.canRespond()).onClick(() => this.submit('deny'))
         }.width('100%')
       } else if (this.docked) {
         Button({type:ButtonType.Capsule}) {
           Row({space:6}) {
-            if (!recordedPlanMode(this.request)) SymbolGlyph($r('sys.symbol.play_fill')).fontSize(Tokens.interfaceFontVp(14,nativeEnvironment.fontScale)).fontColor([this.dockActionInk()])
-            Text(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run')).fontSize(17).maxFontScale(21/17)
-              .fontColor(this.dockActionInk()).fontWeight(FontWeight.Medium).maxLines(1)
+            if (!recordedPlanMode(this.request)) SymbolGlyph($r('sys.symbol.play_fill')).fontSize(Tokens.cappedFontVp('buttonPrimary', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)).fontColor([this.dockActionInk()])
+            Text(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run'))
+              .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .fontColor(this.dockActionInk()).fontWeight(FontWeight.Medium).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
           }
-        }.width('100%').height(this.dockActionSize(true)).padding({left:8,right:8}).backgroundColor(Colors.action)
+        }.width('100%').constraintSize({minHeight:Math.max(Tokens.controlBar,this.dockActionSize(true))}).padding({left:8,right:8}).backgroundColor(Colors.action)
           .scale({x:this.pressedButton==='plan_approve' ? MotionTokens.pressScale : 1,y:this.pressedButton==='plan_approve' ? MotionTokens.pressScale : 1})
           .animation(Motion.release(this.headerEnvironment.reduceMotion))
           .onTouch((event:TouchEvent) => {
@@ -930,17 +1090,29 @@ export struct InteractionDecisionForm {
           })
           .accessibilityText(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run')).enabled(this.canRespond())
           .onClick(() => this.approveTaskPlan(recordedPlanMode(this.request) || 'bypassPermissions')).id('interaction.task.approve')
-        Row({space:8}) {
-          if (!recordedPlanMode(this.request)) this.dockSecondary('session_task_auto_edits','interaction.task.edits',true)
-          this.dockSecondary('session_task_return','interaction.task.return',false)
-        }.width('100%')
+        if (this.headerEnvironment.fontScale >= 1.35) {
+          Column({space:8}) {
+            if (!recordedPlanMode(this.request)) this.dockSecondary('session_task_auto_edits','interaction.task.edits',true,true)
+            this.dockSecondary('session_task_return','interaction.task.return',false,true)
+          }.width('100%')
+        } else {
+          Row({space:8}) {
+            if (!recordedPlanMode(this.request)) this.dockSecondary('session_task_auto_edits','interaction.task.edits',true)
+            this.dockSecondary('session_task_return','interaction.task.return',false)
+          }.width('100%')
+        }
       } else {
         Button({type:ButtonType.Capsule}) {
           Row({space:6}) {
-            SymbolGlyph($r('sys.symbol.play_fill')).fontSize('14vp').fontColor([Colors.onAction])
-            Text(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+            SymbolGlyph($r('sys.symbol.play_fill')).fontSize(Tokens.cappedFontVp('buttonPrimary', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)).fontColor([Colors.onAction])
+            Text(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run'))
+              .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+              .fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
           }
-        }.width('100%').constraintSize({minHeight:44}).accessibilityText(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run'))
+        }.width('100%').constraintSize({minHeight:Tokens.controlBar}).accessibilityText(tr(recordedPlanMode(this.request) ? 'approve' : 'session_task_approve_run'))
           .backgroundColor(Colors.action).enabled(this.canRespond())
           .scale({x:this.pressedButton==='plan_approve' ? MotionTokens.pressScale : 1,y:this.pressedButton==='plan_approve' ? MotionTokens.pressScale : 1})
           .animation(Motion.release(this.headerEnvironment.reduceMotion))
@@ -951,10 +1123,12 @@ export struct InteractionDecisionForm {
           .onClick(() => this.approveTaskPlan(recordedPlanMode(this.request) || 'bypassPermissions')).id('interaction.task.approve')
         Row({space:Tokens.spaceS}) {
           if (!recordedPlanMode(this.request)) Button(tr('session_task_auto_edits'),{type:ButtonType.Capsule}).layoutWeight(1)
-            .fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
             .fontWeight(FontWeight.Medium).constraintSize({minHeight:Tokens.controlBar})
             .padding({left:Tokens.spaceM,right:Tokens.spaceM,top:Tokens.spaceXs,bottom:Tokens.spaceXs})
-            .labelStyle({maxLines:2,minFontSize:12,maxFontSize:Tokens.typeSecondary,overflow:TextOverflow.Ellipsis,textAlign:TextAlign.Center})
+            .labelStyle({maxLines:this.headerEnvironment.fontScale<=1.05?1:2,minFontSize:12,maxFontSize:Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab),overflow:TextOverflow.Ellipsis,textAlign:TextAlign.Center})
             .backgroundColor(this.secondaryButtonFill()).fontColor(this.secondaryButtonInk())
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.secondaryButtonBorder(),radius:Tokens.radiusCapsule})
             .scale({x:this.pressedButton==='plan_edits' ? MotionTokens.pressScale : 1,y:this.pressedButton==='plan_edits' ? MotionTokens.pressScale : 1})
@@ -966,10 +1140,12 @@ export struct InteractionDecisionForm {
             .enabled(this.canRespond())
             .onClick(() => this.approveTaskPlan('acceptEdits')).id('interaction.task.edits')
           Button(tr('session_task_return'),{type:ButtonType.Capsule}).layoutWeight(1)
-            .fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
             .fontWeight(FontWeight.Medium).constraintSize({minHeight:Tokens.controlBar})
             .padding({left:Tokens.spaceM,right:Tokens.spaceM,top:Tokens.spaceXs,bottom:Tokens.spaceXs})
-            .labelStyle({maxLines:2,minFontSize:12,maxFontSize:Tokens.typeSecondary,overflow:TextOverflow.Ellipsis,textAlign:TextAlign.Center})
+            .labelStyle({maxLines:this.headerEnvironment.fontScale<=1.05?1:2,minFontSize:12,maxFontSize:Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab),overflow:TextOverflow.Ellipsis,textAlign:TextAlign.Center})
             .backgroundColor(this.secondaryButtonFill()).fontColor(this.secondaryButtonInk())
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.secondaryButtonBorder(),radius:Tokens.radiusCapsule})
             .scale({x:this.pressedButton==='plan_return' ? MotionTokens.pressScale : 1,y:this.pressedButton==='plan_return' ? MotionTokens.pressScale : 1})
@@ -981,7 +1157,11 @@ export struct InteractionDecisionForm {
             .enabled(this.canRespond()).onClick(() => { Haptics.tap(); this.selected='deny'; }).id('interaction.task.return')
         }.width('100%')
       }
-      if (this.taskQueue?.error) Text(tr(this.taskQueue.error)).fontSize(12).fontColor(Colors.danger)
+      if (this.taskQueue?.error) Text(tr(this.taskQueue.error))
+        .fontSize(Tokens.typeSize('label', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontColor(Colors.danger)
     }.width('100%')
   }
 
@@ -1016,19 +1196,29 @@ export struct InteractionDecisionForm {
   @Builder agentPermissionBody() {
     Column({space:12}) {
       Row({space:8}) {
-        if (interactionToolName(this.request)==='Bash') Text('>_').fontFamily('monospace').fontSize(Tokens.interfaceFontVp(12,nativeEnvironment.fontScale)).fontWeight(600)
+        if (interactionToolName(this.request)==='Bash') Text('>_').fontFamily('monospace')
+          .fontSize(Tokens.cappedFontVp('label', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)).fontWeight(600)
           .fontColor(Colors.link).padding({left:2,right:2}).border({width:1,color:Colors.link,radius:3}).accessibilityLevel('no')
         else SymbolGlyph(Symbols.document).fontSize('17vp').fontColor([Colors.link])
-        Text(interactionPermissionTool(this.request) || tr('tool')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15))
+        Text(interactionPermissionTool(this.request) || tr('tool'))
+          .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontWeight(600).fontColor(Colors.ink).id('interaction.permission.tool')
       }.width('100%')
       if (this.permissionSubject) Text(this.permissionSubject).fontFamily('monospace')
-        .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.ink)
-        .letterSpacing(String(this.agentFontSize(13)/80)+'vp').lineHeight(String(this.agentFontSize(13)*1.2)+'vp')
+        .fontSize(Tokens.typeSize('codeBlock', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('codeBlock'))
+        .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+        .fontColor(Colors.ink)
+        .letterSpacing(String(this.agentFontSize(13)/80)+'vp').lineHeight(Tokens.typeLineHeightVp('codeBlock', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
         .maxLines(this.commandExpanded || !this.longPermissionCommand() ? undefined : 5).textOverflow({overflow:TextOverflow.Ellipsis})
         .width('100%').padding(12).backgroundColor(Colors.subtle).borderRadius(10).id('interaction.permission.command')
       if (this.longPermissionCommand()) Button(tr(this.commandExpanded ? 'agent_collapse' : 'agent_expand'),{buttonStyle:ButtonStyleMode.TEXTUAL})
-        .fontSize(13).fontColor(Colors.link).onClick(() => {
+        .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.link).onClick(() => {
           Haptics.tap();
           Motion.run(this.getUIContext(), Motion.state(this.headerEnvironment.reduceMotion), () => {
             this.commandExpanded=!this.commandExpanded;
@@ -1040,8 +1230,12 @@ export struct InteractionDecisionForm {
   @Builder agentPermissionActions() {
     Column({space:12}) {
       Row({space:8}) {
-        Button(tr('deny'),{type:ButtonType.Capsule}).layoutWeight(1).height(this.agentActionHeight()).constraintSize({minHeight:this.agentActionHeight()}).fontSize(17)
-          .maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(FontWeight.Medium)
+        Button(tr('deny'),{type:ButtonType.Capsule}).layoutWeight(1).height(this.agentActionHeight()).constraintSize({minHeight:Math.max(Tokens.controlBar,this.agentActionHeight())})
+          .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+          .fontWeight(FontWeight.Medium)
           .backgroundColor(this.secondaryButtonFill()).fontColor(this.secondaryButtonInk())
           .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.secondaryButtonBorder(),radius:this.agentActionHeight()/2})
           .enabled(this.canRespond())
@@ -1052,8 +1246,12 @@ export struct InteractionDecisionForm {
             else if (event.type===TouchType.Up || event.type===TouchType.Cancel) { if (this.pressedButton==='deny') this.pressedButton=''; }
           })
           .onClick(() => { Haptics.tap(); this.sendPermission('deny'); }).id('interaction.permission.deny')
-        Button(tr('allow'),{type:ButtonType.Capsule}).layoutWeight(1).height(this.agentActionHeight()).constraintSize({minHeight:this.agentActionHeight()}).fontSize(17)
-          .maxFontScale(Tokens.interfaceScaleFor(17)).backgroundColor(Colors.action).fontColor(Colors.onAction).enabled(this.permissionAllowed())
+        Button(tr('allow'),{type:ButtonType.Capsule}).layoutWeight(1).height(this.agentActionHeight()).constraintSize({minHeight:Math.max(Tokens.controlBar,this.agentActionHeight())})
+          .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+          .backgroundColor(Colors.action).fontColor(Colors.onAction).enabled(this.permissionAllowed())
           .scale({x:this.pressedButton==='allow'?MotionTokens.pressScale:1,y:this.pressedButton==='allow'?MotionTokens.pressScale:1})
           .animation(Motion.release(this.headerEnvironment.reduceMotion))
           .onTouch((event:TouchEvent) => {
@@ -1064,12 +1262,20 @@ export struct InteractionDecisionForm {
       }.width('100%')
       if (interactionSessionAllowance(this.request)) {
         Row() {
-          Text(tr('decision_allow_session')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).lineHeight(String(this.agentFontSize(13)*1.2)+'vp').fontColor(Colors.ink)
+          Text(tr('decision_allow_session'))
+            .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)).fontColor(Colors.ink)
             .accessibilityRole(AccessibilityRoleType.BUTTON).enabled(this.permissionAllowed())
             .responseRegion({x:0,y:-6,width:'100%',height:'160%'})
             .onClick(() => this.sendPermission('allow_session')).id('interaction.permission.allow_session')
         }.width('100%').justifyContent(FlexAlign.Center)
-        if (this.permissionScope()) Text(this.permissionScope()).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).lineHeight(String(this.agentFontSize(13)*1.2)+'vp').fontColor(Colors.secondary)
+        if (this.permissionScope()) Text(this.permissionScope())
+          .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)).fontColor(Colors.secondary)
           .width('100%').id('interaction.permission.scope')
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1079,17 +1285,38 @@ export struct InteractionDecisionForm {
     Column({space:12}) {
       if (interactionQuestionHeader(this.request,field.key) || this.request.fields.length>1)
         Text([interactionQuestionHeader(this.request,field.key),this.request.fields.length>1 ? String(this.questionPage+1)+'/'+String(this.request.fields.length) : '']
-          .filter((item:string) => !!item).join(' · ')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+          .filter((item:string) => !!item).join(' · '))
+          .fontSize(Tokens.typeSize('label', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontFeature(Tokens.tabularNumerals)
           .fontWeight(600).fontColor(Colors.secondary).width('100%')
-      Text(field.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(600).fontColor(Colors.ink)
+      Text(field.title)
+        .fontSize(Tokens.typeSize('cardTitle', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(600).fontColor(Colors.ink)
         .width('100%').id('interaction.question.title')
       Column() {
         ForEach(this.questionChoices(field),(choice:InteractionChoice,i:number) => {
           Row({space:12}) {
-            Text(String(i+1)).width(28).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).textAlign(TextAlign.Center).fontColor(Colors.secondary)
+            Text(String(i+1)).width(28)
+              .fontSize(Tokens.typeSize('label', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .textAlign(TextAlign.Center).fontColor(Colors.secondary)
             Column({space:4}) {
-              Text(choice.label).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(500).fontColor(Colors.ink)
-              if (choice.detail) Text(choice.detail).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+              Text(choice.label)
+                .fontSize(Tokens.typeSize('bodyUi', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(500).fontColor(Colors.ink)
+              if (choice.detail) Text(choice.detail)
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             if (this.pickedQuestion(field,choice.label)) SymbolGlyph(Symbols.check).fontSize('16vp').fontColor([Colors.link])
           }.width('100%').padding(12).constraintSize({minHeight:choice.detail ? 64 : 48}).enabled(this.canRespond())
@@ -1104,12 +1331,21 @@ export struct InteractionDecisionForm {
         },(choice:InteractionChoice) => choice.label)
         if (!this.questionChoices(field).length || this.otherQuestion===field.key || this.textValues[field.key+':other']) {
           TextInput({text:this.textValues[field.key+':other'] || '',placeholder:tr('decision_other_choice')})
-            .width('100%').constraintSize({minHeight:48}).fontSize(16).enabled(this.canRespond())
+            .width('100%').constraintSize({minHeight:48})
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .placeholderFont({size:Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab)})
+            .enabled(this.canRespond())
             .onChange((v:string) => this.setText(field.key+':other',v)).id('interaction.question.'+field.key+'.other')
         } else Button({type:ButtonType.Normal}) {
           Row({space:12}) {
             SymbolGlyph(Symbols.edit).width(28).fontSize('14vp').fontColor([Colors.secondary])
-            Text(tr('decision_other_choice')).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.secondary)
+            Text(tr('decision_other_choice'))
+              .fontSize(Tokens.typeSize('bodyUi', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.secondary)
           }.width('100%').padding(12)
         }.width('100%').constraintSize({minHeight:48}).backgroundColor(Color.Transparent).padding(0).enabled(this.canRespond())
           .onClick(() => this.otherQuestion=field.key).id('interaction.question.other')
@@ -1118,10 +1354,14 @@ export struct InteractionDecisionForm {
   }
   @Builder agentQuestionActions() {
     Row({space:8}) {
-      if (this.questionPage>0 || this.reviewingQuestions) Button(tr('decision_previous'),{type:ButtonType.Capsule}).layoutWeight(1).fontSize(15)
-        .fontWeight(FontWeight.Medium).constraintSize({minHeight:42})
+      if (this.questionPage>0 || this.reviewingQuestions) Button(tr('decision_previous'),{type:ButtonType.Capsule}).layoutWeight(1)
+        .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+        .fontWeight(FontWeight.Medium).constraintSize({minHeight:Tokens.controlBar})
         .backgroundColor(this.secondaryButtonFill()).fontColor(this.secondaryButtonInk())
-        .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.secondaryButtonBorder(),radius:21})
+        .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.secondaryButtonBorder(),radius:Tokens.radiusCapsule})
         .scale({x:this.pressedButton==='q_prev'?MotionTokens.pressScale:1,y:this.pressedButton==='q_prev'?MotionTokens.pressScale:1})
         .animation(Motion.release(this.headerEnvironment.reduceMotion))
         .onTouch((event:TouchEvent) => {
@@ -1134,7 +1374,12 @@ export struct InteractionDecisionForm {
           else this.questionPage--;
         }).id('interaction.question.previous')
       if (this.reviewingQuestions || this.request.fields.length===1)
-        Button(tr('answer'),{type:ButtonType.Capsule}).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Medium).constraintSize({minHeight:42})
+        Button(tr('answer'),{type:ButtonType.Capsule}).layoutWeight(1)
+          .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+          .fontWeight(FontWeight.Medium).constraintSize({minHeight:Tokens.controlBar})
           .backgroundColor(Colors.action).fontColor(Colors.onAction)
           .scale({x:this.pressedButton==='q_submit'?MotionTokens.pressScale:1,y:this.pressedButton==='q_submit'?MotionTokens.pressScale:1})
           .animation(Motion.release(this.headerEnvironment.reduceMotion))
@@ -1144,7 +1389,12 @@ export struct InteractionDecisionForm {
           })
           .enabled(this.canSubmit()).onClick(() => { Haptics.tap(); this.submit('answer'); }).id('interaction.submit')
       else if (this.request.fields.length>0) Button(tr(this.questionPage+1<this.request.fields.length ? 'decision_next' : 'review'),{type:ButtonType.Capsule})
-        .layoutWeight(1).fontSize(15).fontWeight(FontWeight.Medium).constraintSize({minHeight:42})
+        .layoutWeight(1)
+        .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .labelStyle({maxLines:1,overflow:TextOverflow.Ellipsis})
+        .fontWeight(FontWeight.Medium).constraintSize({minHeight:Tokens.controlBar})
         .backgroundColor(Colors.action).fontColor(Colors.onAction)
         .scale({x:this.pressedButton==='q_next'?MotionTokens.pressScale:1,y:this.pressedButton==='q_next'?MotionTokens.pressScale:1})
         .animation(Motion.release(this.headerEnvironment.reduceMotion))
@@ -1164,8 +1414,16 @@ export struct InteractionDecisionForm {
     else if (this.request.kind==='question' && this.request.fields.length) {
       if (this.reviewingQuestions) Column({space:8}) {
         ForEach(this.request.fields,(field:DecisionField) => {
-          Text(field.title).fontSize(15).fontWeight(600).fontColor(Colors.ink).width('100%')
-          Text(this.pickedAnswer(field)).fontSize(15).fontColor(Colors.secondary).width('100%')
+          Text(field.title)
+            .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(600).fontColor(Colors.ink).width('100%')
+          Text(this.pickedAnswer(field))
+            .fontSize(Tokens.typeSize('secondary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary).width('100%')
         },(field:DecisionField) => field.key)
       }.width('100%').alignItems(HorizontalAlign.Start)
       else this.agentQuestion(this.request.fields[this.questionPage])
@@ -1182,7 +1440,11 @@ export struct InteractionDecisionForm {
     else if (this.request.kind==='plan') this.taskPlanActions()
     else if (this.request.kind==='question') this.agentQuestionActions()
     else this.responseFooter()
-    if (this.model.error && ['permission','plan','question'].includes(this.request.kind)) Text(tr(this.model.error)).fontSize(13).fontColor(Colors.danger)
+    if (this.model.error && ['permission','plan','question'].includes(this.request.kind)) Text(tr(this.model.error))
+      .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontColor(Colors.danger)
   }
   @Builder agentDecisionCard() {
     Column({space:12}) {
@@ -1220,11 +1482,11 @@ export struct InteractionDecisionForm {
   }
 
   @Builder responseFooter() {
-    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
       if (this.deferred && !this.readOnly) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('interaction_question_reopen')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('interaction_question_reopen', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('interaction_question_reopen')).bindTips(tr('interaction_question_reopen'))
         .onClick(() => this.deferred = false).id('interaction.reopen')
       else if (!this.readOnly && this.request.kind === 'question') {
-        if (this.pinFooter || this.fillAvailable) Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(0), cross: LengthMetrics.vp(Tokens.gap) } }) {
+        if (this.pinFooter || this.fillAvailable) Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(0), cross: LengthMetrics.vp(Tokens.gap) } }) {
           if (this.pinFooter || this.canDefer()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('interaction_question_later')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('interaction_question_later', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('interaction_question_later')).bindTips(tr('interaction_question_later')).flexShrink(0).margin({ end: LengthMetrics.vp(Tokens.gap) }).enabled(this.canDefer())
             .onClick(() => { this.deferred = true; this.onLater(); }).id('interaction.later')
           if (interactionScreenCanCancel(this.request) && !this.pinFooter && !this.docked) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).flexShrink(0).margin({ end: LengthMetrics.vp(Tokens.gap) })
@@ -1232,8 +1494,13 @@ export struct InteractionDecisionForm {
           if (interactionScreenCanCancel(this.request) && this.pinFooter) Button({ type: ButtonType.Circle }) { this.moreDotsGlyph(Colors.ink) }
             .attributeModifier(ButtonStyles.chrome).enabled(this.canRespond()).accessibilityText(tr('more'))
             .margin({ end: LengthMetrics.vp(Tokens.gap) }).bindMenu([{ value: tr('interaction_question_cancel'), action: () => this.submit('cancel') }]).flexShrink(0).id('interaction.more')
-          Button(tr('answer'), { type: ButtonType.Capsule }).fontSize(16).fontWeight(FontWeight.Medium)
-            .height(Tokens.controlBar).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
+          Button(tr('answer'), { type: ButtonType.Capsule })
+            .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontWeight(FontWeight.Medium)
+            .constraintSize({ minHeight: Tokens.controlBar }).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
             .accessibilityText(tr('answer')).enabled(this.canSubmit())
             .onClick(() => this.submit('answer')).id('interaction.submit')
         }.width('100%')
@@ -1242,8 +1509,13 @@ export struct InteractionDecisionForm {
             .onClick(() => { this.deferred = true; this.onLater(); }).id('interaction.later')
           if (interactionScreenCanCancel(this.request)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel'))
             .enabled(this.canRespond()).onClick(() => this.submit('cancel')).id('interaction.cancel')
-          Button(tr('answer'), { type: ButtonType.Capsule }).fontSize(16).fontWeight(FontWeight.Medium)
-            .height(Tokens.controlBar).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
+          Button(tr('answer'), { type: ButtonType.Capsule })
+            .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontWeight(FontWeight.Medium)
+            .constraintSize({ minHeight: Tokens.controlBar }).padding({ left: 16, right: 16 }).backgroundColor(Colors.action).fontColor(Colors.onAction)
             .accessibilityText(tr('answer')).enabled(this.canSubmit())
             .onClick(() => this.submit('answer')).id('interaction.submit')
         }
@@ -1266,7 +1538,9 @@ export struct InteractionDecisionForm {
           .onClick(() => this.submit(this.submitButtonOption())).id('interaction.submit')
       }
       if (this.taskQueue ? this.taskQueue.error : this.model.error)
-        Text(tr(this.taskQueue ? this.taskQueue.error : this.model.error)).fontSize(Tokens.meta).fontColor(Colors.needs).width('100%')
+        Text(tr(this.taskQueue ? this.taskQueue.error : this.model.error))
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.needs).width('100%')
     }.width('100%').padding({ top: Tokens.gap })
 
   }
@@ -1274,7 +1548,9 @@ export struct InteractionDecisionForm {
   @Builder formBody() {
     this.headerContent()
     if (this.readOnly) {
-      if (this.historySummary()) Text(this.historySummary()).fontSize(Tokens.body).fontColor(Colors.ink).width('100%')
+      if (this.historySummary()) Text(this.historySummary())
+        .fontSize(Tokens.body).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .fontColor(Colors.ink).width('100%')
     } else if (!this.deferred) this.bodyContent()
   }
 
@@ -1330,7 +1606,9 @@ export struct InteractionDecisionForm {
   }
   private dockBodyLimit():number {
     const header=this.dockHeadingAway() ? 0 : this.dockTitleHeight || this.headerControlSide();
-    return Math.max(44,this.heightLimit-header-this.inlineFooterHeight-(this.resizeDock ? 16 : 12)-16-(header>0 ? 12 : 0)-12);
+    const headerGap=header>0 ? 12 : 0;
+    const minBody=Math.max(76,Math.ceil(this.dockPlanLineHeight(2)*2.2)+headerGap);
+    return Math.max(minBody,this.heightLimit-header-this.inlineFooterHeight-(this.resizeDock ? 16 : 12)-16-headerGap-12);
   }
   @Builder dockBacklight() {
     if (Colors.styleID === 'clay') {
@@ -1356,41 +1634,44 @@ export struct InteractionDecisionForm {
       if (this.resizeDock && !this.cardFolded) this.dockGrip()
       if (!this.dockHeadingAway()) Column({space:2}) {
         this.taskHeader()
-        if (!this.cardFolded && this.dockSource) Text(this.dockSource).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+        if (!this.cardFolded && this.dockSource) Text(this.dockSource).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
           .lineHeight(this.dockPlanCaptionLine()).fontColor(Colors.secondary).maxLines(2).width('100%').id('interaction.task.origin')
         if (!this.cardFolded && this.skipReasonOpen && interactionSkipReason(this.request)) Text(tr(interactionSkipReason(this.request)))
-          .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).lineHeight(this.dockPlanCaptionLine())
+          .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).lineHeight(this.dockPlanCaptionLine())
           .fontColor($r('app.color.persona_dock_warning')).width('100%').id('interaction.task.skip_reason')
       }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before:Area,area:Area):void => {
         const h=Number(area.height);if (h>0 && Math.abs(h-this.dockTitleHeight)>0.5) this.dockTitleHeight=h;
       })
       if (!this.cardFolded) Column({space:12}) {
         Scroll() {
-          Column() {
+          Column({space:8}) {
             if (this.taskQueue && this.request.kind==='plan') {
               this.dockPlanWords()
               if (this.model.style==='beautiful') this.beautifulPlanChoices()
             }
             else this.formBody()
+            if (Object.keys(this.ruleSuggestionObject()).length > 0) {
+              RuleSuggestionBar({
+                model: this.model,
+                rawSuggestion: this.ruleSuggestionObject(),
+                cardKey: 'card|' + this.request.id,
+                manager: this.ruleSuggestionManager(),
+                onSettled: () => { this.model.refresh().catch(() => undefined); }
+              })
+            }
           }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before:Area,area:Area):void => {
             const h=Number(area.height);if (h>0 && Math.abs(h-this.inlineBodyHeight)>0.5) this.inlineBodyHeight=h;
           })
         }.width('100%').height(Math.min(this.inlineBodyHeight || this.dockBodyLimit(),this.dockBodyLimit()))
           .scrollBar(BarState.Auto).align(Alignment.TopStart).id('interaction.body')
-        Column() {
+        Column({space:8}) {
+          if (this.taskQueue && this.request.kind==='plan' && this.isDockPlanClipped()) {
+            this.dockPlanExpandButton()
+          }
           if (this.taskQueue && this.request.kind==='plan' && this.model.style==='beautiful') this.beautifulPlanSubmit()
           else if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
           else this.responseFooter()
-          if (Object.keys(this.ruleSuggestionObject()).length > 0) {
-            RuleSuggestionBar({
-              model: this.model,
-              rawSuggestion: this.ruleSuggestionObject(),
-              cardKey: 'card|' + this.request.id,
-              manager: this.ruleSuggestionManager(),
-              onSettled: () => { this.model.refresh().catch(() => undefined); }
-            })
-          }
-        }.width('100%').onAreaChange((_before:Area,area:Area):void => {
+        }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before:Area,area:Area):void => {
           const h=Number(area.height);if (h>=0 && Math.abs(h-this.inlineFooterHeight)>0.5) this.inlineFooterHeight=h;
         })
       }.width('100%').padding({top:this.dockHeadingAway() ? 0 : 12})
@@ -1423,14 +1704,14 @@ export struct InteractionDecisionForm {
       if (this.docked || this.taskQueue) this.taskHeader()
       if (!this.cardFolded) Scroll() {
         Column({space: Tokens.gap}) {
-          if (this.docked && this.dockSource) Text(this.dockSource).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+          if (this.docked && this.dockSource) Text(this.dockSource).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
             .fontColor(Colors.secondary).maxLines(2).width('100%').id('interaction.task.origin')
           if (this.docked && this.skipReasonOpen && interactionSkipReason(this.request)) Text(tr(interactionSkipReason(this.request)))
-            .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).width('100%').id('interaction.task.skip_reason')
+            .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(Colors.secondary).width('100%').id('interaction.task.skip_reason')
           if (!this.docked && !this.taskQueue) Row({space: 6}) {
             Circle().width(7).height(7).fill(this.headerSemanticColor())
             Text(this.cardHeading())
-              .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600).fontColor(this.headerTitleColor())
+              .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(this.headerTitleColor())
           }
           if (this.taskQueue && this.request.kind==='plan') MarkdownText({text:this.taskPlanSource(),chatReply:true,onLink:this.onLink})
           else this.formBody()

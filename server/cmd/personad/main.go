@@ -114,7 +114,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, named(usageText()))
 		os.Exit(2)
 	}
-	if nodecmd.IsHelpArg(os.Args[1]) || os.Args[1] == "help" { // asked for: stdout and exit 0, as persona-hub and persona-manager
+	if isHelpArg(os.Args[1]) { // asked for: stdout and exit 0, as persona-hub and persona-manager
+		if len(os.Args) > 2 {
+			fmt.Fprintln(os.Stderr, named(usageText()))
+			os.Exit(2)
+		}
 		fmt.Println(named(usageText()))
 		return
 	}

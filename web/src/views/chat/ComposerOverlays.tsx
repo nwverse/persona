@@ -266,14 +266,7 @@ function ConfirmDialog({ confirm, onClose }: ConfirmOverlayProps) {
           <Button tone="quiet" onClick={onClose}>
             {t("chat-composer.confirm_cancel")}
           </Button>
-          <Button
-            tone="danger"
-            onClick={() => {
-              const fn = confirm.onConfirm;
-              onClose();
-              fn();
-            }}
-          >
+          <Button tone="danger" onClick={confirm.onConfirm}>
             {t("chat-composer.confirm_ok")}
           </Button>
         </>

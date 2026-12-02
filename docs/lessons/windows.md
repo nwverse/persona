@@ -17,6 +17,12 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
   Paths such as `~/.persona/node-attach.sock` are fine; do not put test sockets deep inside temporary directories (Claude Code's scratchpad exceeded the limit).
 - **`/tmp` is not the temporary directory**: On Windows, `os.MkdirTemp("/tmp", …)` means `\tmp` on the current drive, which usually does not exist. Tests that need short paths should use platform-specific files (`listen_*.go` in `orcarttest`).
 - **Windows Python has no `fcntl`**: a repository script that locks with `fcntl.flock` fails with `ModuleNotFoundError` under Git Bash. One that must run on a Windows dev machine locks with `msvcrt.locking` there (`LK_NBLCK` on the first byte, trying again while it raises `PermissionError`), as `scripts/hooks/merge-pr.sh` and `scripts/operations/pr_watch_merge.py` do; two programs sharing a lock file must lock the same byte (seek to 0 first: `open("a+")` starts at the end). Its `subprocess.run(["bash", …])` also searches System32 before PATH, where `bash.exe` is WSL's: take `shutil.which("bash")`.
+- **Git Bash converts an MSYS path only in a program's arguments**: a `/tmp/…` path spliced into a `python3 -c '…'`
+  string reaches Windows Python as it is, and `open()` cannot find it. `scripts/hooks/merge-pr.sh` read the PR title
+  that way, and a failed `$(…)` inside `[[ … ]]` does not trip `set -e`, so the empty title skipped the release merge
+  gate on Windows (#20658). Hand paths over as arguments (`python3 - "$dir" <<'PY'` and `sys.argv`), open JSON with
+  `encoding="utf-8"` (Windows Python's default is the ANSI code page), and read a value a gate depends on in a step
+  whose failure stops the script, never inside a test.
 
 ## Processes and shells
 

@@ -74,10 +74,11 @@ var readOnlyAllowedRoutes = map[string]bool{
 	"GET /api/v1/todos/{id}/decisions": true,
 	"GET /api/v1/todos/{id}/timeline":  true,
 
-	assistantwire.RouteTaskList:     true,
-	assistantwire.RouteTaskDetail:   true,
-	assistantwire.RouteTaskRevision: true,
-	assistantwire.RouteTaskTimeline: true,
+	assistantwire.RouteTaskList:          true,
+	assistantwire.RouteTaskDetail:        true,
+	assistantwire.RouteTaskRevision:      true,
+	assistantwire.RouteTaskTimeline:      true,
+	assistantwire.RouteTaskListDecisions: true,
 
 	// B. Core views — inbox
 	"GET /api/v1/inbox":         true,
@@ -177,7 +178,17 @@ func writeReadOnlyError(w http.ResponseWriter, status int, code, message, scope 
 }
 
 func (h *Hub) readOnlySessionsAllowed() bool {
+	h.readOnlyMu.RLock()
+	defer h.readOnlyMu.RUnlock()
 	return h.cfg != nil && h.cfg.Security.AllowReadOnlySessions
+}
+
+func (h *Hub) setAllowReadOnlySessions(allow bool) {
+	h.readOnlyMu.Lock()
+	defer h.readOnlyMu.Unlock()
+	if h.cfg != nil {
+		h.cfg.Security.AllowReadOnlySessions = allow
+	}
 }
 
 // readOnlyPrincipalAllowed reports whether a roleReadOnly credential of the given kind may currently

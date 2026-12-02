@@ -390,3 +390,31 @@ func TestMaskingKeepsPaths(t *testing.T) {
 		t.Errorf("escaped JSON: %q", got)
 	}
 }
+
+// The list says where a launcher script is (from ~) and what a shell launcher is, function or alias, for the hand-off
+// card that names what starts (#20563).
+func TestLauncherListSaysWhereAndWhatEachLauncherIs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeScript(t, filepath.Join(home, "bin", "claude-demo"), demoScript, 0o755)
+	defs := `export PATH="$HOME/bin:$PATH"
+_claude_launchers() { printf '%-26s%-40s%s\n' cfn https://gw.example.com glm-5; printf '%-26s%-40s%s\n' cboth https://gw.example.com glm-5; }
+cfn() { claude "$@"; }
+alias cal="ANTHROPIC_BASE_URL=https://gw.example.com claude --model m-1"
+alias cboth="ANTHROPIC_BASE_URL=https://gw.example.com claude --model m-1"
+`
+	list, _, _, _ := mergeLaunchers(asNodeIn(t, home, defs, launcherScript))
+	got := map[string]proto.Launcher{}
+	for _, l := range withoutInstalledWorkAgents(list) {
+		got[l.Name] = l
+	}
+	if l := got["claude-demo"]; l.Source != "path" || l.Path != "~/bin/claude-demo" || l.ShellKind != "" {
+		t.Errorf("script: %+v", l)
+	}
+	for name, want := range map[string]proto.LauncherShellKind{"cfn": proto.LauncherShellFunction, "cal": proto.LauncherShellAlias,
+		"cboth": proto.LauncherShellAlias} {
+		if l := got[name]; l.ShellKind != want || l.Path != "" {
+			t.Errorf("%s: %+v, want %s", name, l, want)
+		}
+	}
+}

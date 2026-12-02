@@ -169,6 +169,7 @@ struct MessageSurface {
 struct ChatSendStatus {
   @Require @Param phase: string;
   @Require @Param reduced: boolean;
+  @Local private env: NativeEnvironment = nativeEnvironment;
   @Local lit: boolean = false;
   build() {
     Row({space:12}) {
@@ -179,7 +180,11 @@ struct ChatSendStatus {
             .animation(this.reduced ? undefined : { duration:600, delay:index*110, curve:Curve.EaseInOut, iterations:-1, playMode:PlayMode.Alternate })
         }, (index:number) => String(index))
       }
-      Text(tr('chat_feedback_'+this.phase)).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary)
+      Text(tr('chat_feedback_'+this.phase))
+        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary)
     }.width('100%').padding({left:Tokens.page,right:Tokens.page,top:2,bottom:3})
       .accessibilityGroup(true).accessibilityText(tr('chat_feedback_'+this.phase)).id('chat.sendFeedback.'+this.phase)
       .onAppear(() => { this.lit = true; })
@@ -190,6 +195,7 @@ struct ChatSendStatus {
 struct RunningTurnLabel {
   @Require @Param start: number;
   @Require @Param active: boolean;
+  @Local private env: NativeEnvironment = nativeEnvironment;
   @Local now: number = Date.now();
   private visible: boolean = false;
   private timer: number = -1;
@@ -201,7 +207,12 @@ struct RunningTurnLabel {
   }
   aboutToDisappear(): void { this.visible = false; this.syncClock(); }
   build() {
-    Text(workingTurnLabel(this.start, this.now, tr)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+    Text(workingTurnLabel(this.start, this.now, tr))
+      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontFeature(Tokens.tabularNumerals)
+      .fontColor(Colors.secondary)
       .onVisibleAreaChange([0,1], (shown: boolean, ratio: number) => {
         const visible = shown && ratio > 0;
         if (this.visible !== visible) { this.visible = visible; this.syncClock(); }
@@ -944,14 +955,19 @@ export struct Conversation {
   @Local attachmentInset: number = 0;
   private attachmentNodeId: string = 'chat.attachment.' + util.generateRandomUUID();
   private attachmentLayoutReady: boolean = false;
-  @Computed get restingSize(): ComposerSize { return restingComposerSize(this.environment.fontScale); }
+  @Computed get restingSize(): ComposerSize { return restingComposerSize(this.environment.fontScale, this.environment.isCompactSlab); }
   private composerActionSize(): number { return this.composerAvailable() ? this.restingSize.target : Tokens.touch; }
   private inlineKeyboardAction(): boolean { return this.fieldFocused || this.environment.keyboardHeightPx > 0; }
   private leftActionWidth(size: number): number { return !this.model.demo || this.showContextMenu ? size : 0; }
   private hasComposerAction(): boolean {
     return this.primaryStop() || this.sending || !!this.model.draft.trim() || this.attachments.attachments.length > 0 || !!this.model.sourceContext;
   }
-  private trailingActionWidth(size: number): number { return size + (this.hasComposerAction() ? Tokens.touch : 0); }
+  private trailingActionWidth(size: number): number {
+    const explicitlyExpanded = this.fieldFocused || this.modeMenuOpen || this.model.draft.length > 0 ||
+      this.attachments.attachments.length > 0 || !!this.model.sourceContext;
+    const micWidth = this.talkMode && !explicitlyExpanded && this.composerAvailable() ? 0 : size;
+    return micWidth + (this.hasComposerAction() ? Tokens.touch : 0);
+  }
   private expandedComposer(): boolean {
     const candidate = this.environment.keyboardHeightPx === 0 && this.composerAvailable() ? this.restingSize.target : Tokens.touch;
     const leading = this.leftActionWidth(candidate);
@@ -1024,8 +1040,10 @@ export struct Conversation {
   private composerColumns(): number { return Math.max(1, Math.round(this.getUIContext().vp2px(this.composerWidth))); }
   private sendColumns(): number {
     const size = this.composerActionSize();
+    const trailing = this.trailingActionWidth(size);
+    if (!this.expandedComposer() && trailing <= 0) return 0;
     const width = this.expandedComposer() ? Tokens.fine + size + (this.hasComposerAction() ? Tokens.fine + size : 0) :
-      this.trailingActionWidth(size) + Tokens.gap;
+      trailing + Tokens.gap;
     return Math.ceil(width * this.composerColumns() / this.composerWidth);
   }
   private leftColumns(): number {
@@ -1271,8 +1289,12 @@ export struct Conversation {
       ForEach(this.chooserItems, (choice: ComposerChoice, index: number) => {
         ListItem() {
           Row({ space: Tokens.inset }) {
-            if (choice.symbol) SymbolGlyph(choice.symbol).fontSize(Tokens.symbolFont).fontColor([Colors.link]).width(Tokens.symbol)
-            Text(choice.title).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+            if (choice.symbol) SymbolGlyph(choice.symbol).fontSize(Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.link]).width(Tokens.symbol)
+            Text(choice.title)
+              .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).layoutWeight(1)
           }.constraintSize({ minHeight: Tokens.input }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap }).width('100%')
             .onAreaChange((_old: Area, area: Area) => this.recordChooserHeight(choice, index, Number(area.height)))
         }.enabled(this.itemEnabled(choice)).onClick(() => this.chooseItem(choice)).attributeModifier(choice)
@@ -2212,7 +2234,7 @@ export struct Conversation {
     Stack() {
       Circle().width(22).height(22).fill(picked || brought ? Colors.interfaceAccent : Color.Transparent)
         .stroke(picked || brought ? Colors.interfaceAccent : Colors.secondary).strokeWidth(1)
-      if (picked || brought) SymbolGlyph($r('sys.symbol.checkmark')).fontSize(13).fontColor([Color.White])
+      if (picked || brought) SymbolGlyph($r('sys.symbol.checkmark')).fontSize(Tokens.cappedFontVp('caption', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Color.White])
     }.width(24).height(32).margin({left:Tokens.page,top:3}).opacity(brought ? .33 : 1)
   }
   @Builder message(entry: RepeatItem<ConversationLine>) {
@@ -2311,8 +2333,10 @@ export struct Conversation {
         .maxLength(Tokens.maxMessage)
         .width('100%')
         .constraintSize({ minHeight: Tokens.controlTouch })
-        .fontSize(Tokens.typeBody)
-        .lineHeight(Tokens.lineHeightBody)
+        .fontSize(Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.environment.fontScale, this.environment.isCompactSlab))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.tertiary)
         .caretColor(Colors.link)
@@ -2325,52 +2349,61 @@ export struct Conversation {
       if (this.revisions.editBranchChanged) {
         Row({ space: Tokens.spaceS }) {
           Text(tr('edit_branch_changed_notice'))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.working)
             .layoutWeight(1)
           Button(tr('edit_review_again'), { type: ButtonType.Capsule })
-            .fontSize(Tokens.typeLabel)
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.link)
             .backgroundColor(Colors.control)
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeLabel, overflow: TextOverflow.Ellipsis })
+            .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeSize('label', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
             .onClick(() => { this.revisions.acknowledgeEditBranchChange(); })
             .id('chat.inline_edit.review_again')
         }.width('100%').alignItems(VerticalAlign.Center)
       } else if (this.revisions.editError) {
         Text(trError(this.revisions.editError))
-          .fontSize(Tokens.typeCaption)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.danger)
           .width('100%')
           .id('chat.inline_edit.error')
       }
       Text(this.inlineEditNoticeText())
-        .fontSize(Tokens.typeCaption)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
         .fontColor(Colors.secondary)
         .width('100%')
         .id('chat.inline_edit.notice')
       Row({ space: Tokens.spaceS }) {
         Blank().layoutWeight(1)
         Button(tr('cancel'), { type: ButtonType.Capsule })
-          .fontSize(Tokens.typeSecondary)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .fontColor(Colors.ink)
           .backgroundColor(Colors.control)
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-          .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSecondary, overflow: TextOverflow.Ellipsis })
+          .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
           .onClick(() => { Haptics.tap(); this.revisions.cancelEdit(); })
           .id('chat.inline_edit.cancel')
         Button(tr('send'), { type: ButtonType.Capsule })
-          .fontSize(Tokens.typeSecondary)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .fontColor(Colors.onAction)
           .backgroundColor(Colors.action)
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-          .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSecondary, overflow: TextOverflow.Ellipsis })
+          .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
           .enabled(this.revisions.canSubmitEdit())
           .onClick(() => { Haptics.tap(); void this.submitInPlaceEdit(); })
           .id('chat.inline_edit.send')
@@ -2402,8 +2435,10 @@ export struct Conversation {
       .id('chat.branch.prev.' + itemId)
 
       Text(String(switcher.current_index) + '/' + String(switcher.total))
-        .fontSize(Tokens.typeLabel)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+        .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontFeature(Tokens.tabularNumerals)
         .fontWeight(FontWeight.Medium)
         .fontColor(Colors.secondary)
         .maxLines(1)
@@ -2444,8 +2479,10 @@ export struct Conversation {
               .replace('{current}', String(this.branchBanner!.version_index))
               .replace('{total}', String(this.branchBanner!.total))
           )
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(2)
@@ -2457,19 +2494,22 @@ export struct Conversation {
               .replace('{total}', String(this.branchBanner!.total)),
             { type: ButtonType.Capsule }
           )
-            .fontSize(Tokens.typeLabel)
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.onAction)
             .backgroundColor(Colors.action)
             .constraintSize({ minHeight: Tokens.controlCompact })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-            .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeLabel, overflow: TextOverflow.Ellipsis })
+            .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeSize('label', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
             .onClick(() => { Haptics.tap(); this.revisions.returnToCurrentBranch(); })
             .id('chat.branch.return')
         }.width('100%').alignItems(VerticalAlign.Center)
         if (this.branchPartial) {
           Text(tr('branch_partial_notice'))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
             .width('100%')
         }
@@ -2485,19 +2525,22 @@ export struct Conversation {
   @Builder branchReadOnlyComposer() {
     Row({ space: Tokens.spaceM }) {
       Text(tr('branch_composer_readonly'))
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.secondary)
         .maxLines(2)
         .layoutWeight(1)
         .id('chat.branch.composer_readonly.text')
       Button(tr('branch_return_current_short'), { type: ButtonType.Capsule })
-        .fontSize(Tokens.typeSecondary)
+        .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
         .fontColor(Colors.onAction)
         .backgroundColor(Colors.action)
         .constraintSize({ minHeight: Tokens.controlCompact })
         .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-        .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSecondary, overflow: TextOverflow.Ellipsis })
+        .labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
         .onClick(() => { Haptics.tap(); this.revisions.returnToCurrentBranch(); })
         .id('chat.branch.composer_return')
     }
@@ -2517,7 +2560,10 @@ export struct Conversation {
           WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
           if (this.workNowText(entry.item.message!)) {
             Text(this.workNowText(entry.item.message!))
-              .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           }
           RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
@@ -2526,20 +2572,37 @@ export struct Conversation {
         Button({ type: ButtonType.Normal }) {
           Row({ space: 7 }) {
             if (entry.item.message!.running) WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
-            else SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(15).fontColor([Colors.secondary])
+            else SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.secondary])
             if (entry.item.message!.running && this.workNowText(entry.item.message!)) {
               Text(this.workNowText(entry.item.message!))
-                .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
               RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
             } else if (entry.item.message!.running) {
               RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
             } else {
-              Text(tr('work_summary')).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+              Text(tr('work_summary'))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
             }
-            if (entry.item.message!.toolCount > 0) Text(tr('tool') + ' ' + String(entry.item.message!.toolCount)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
-            if (entry.item.message!.thoughtCount > 0) Text(tr('phone_chat_thoughts') + ' ' + String(entry.item.message!.thoughtCount)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
-            SymbolGlyph(Symbols.down).fontSize(12).fontColor([Colors.secondary])
+            if (entry.item.message!.toolCount > 0) Text(tr('tool') + ' ' + String(entry.item.message!.toolCount))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.secondary)
+            if (entry.item.message!.thoughtCount > 0) Text(tr('phone_chat_thoughts') + ' ' + String(entry.item.message!.thoughtCount))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.secondary)
+            SymbolGlyph(Symbols.down).fontSize(Tokens.cappedFontVp('label', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.secondary])
               .rotate({ angle: this.expanded.includes(entry.item.message!.id) ? 0 : -90 })
               .animation(Motion.state(this.environment.reduceMotion))
           }.constraintSize({ minHeight: 32, maxWidth: '100%' })
@@ -2570,12 +2633,21 @@ export struct Conversation {
           })
         }
       }
-      if (entry.item.message!.localImageCount > 0) Text(tr('photos') + ' · ' + entry.item.message!.localImageCount).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
+      if (entry.item.message!.localImageCount > 0) Text(tr('photos') + ' · ' + entry.item.message!.localImageCount)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor($r('sys.color.font_secondary'))
       if (entry.item.message!.source) {
         if (this.model.sentForwards(entry.item.message!).length) PhoneForwardSentCard({model:this.model,message:entry.item.message!,
           onOpen:(row:ResourceRow,item:string):void => this.onForwardOrigin(row,item)})
         if (this.model.sentOtherSourceTitle(entry.item.message!))
-          Text(this.model.sentOtherSourceTitle(entry.item.message!)).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+          Text(this.model.sentOtherSourceTitle(entry.item.message!))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary')).width('100%')
       }
       if (entry.item.message!.ownerTarget === this.model.target()) ForEach(entry.item.message!.imagePaths, (path: string, index: number) => {
         TranscriptImage({ model: this.model, remotePath: path, active: this.active,
@@ -2585,7 +2657,14 @@ export struct Conversation {
           onQuoteText: (text: string) => this.quoteTextFromImage(text),
           onCreateTodoText: (text: string): Promise<void> => this.createTodoFromSelection(text) })
       }, (path: string, index: number) => this.imageKey(entry.item.message!, 'path', path, index))
-      ForEach(entry.item.message!.filePaths, (path: string) => { Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL }).height(Tokens.touch).onClick(() => this.onOpenFile(path)) }, (path: string) => path)
+      ForEach(entry.item.message!.filePaths, (path: string) => {
+        Button(path.split('/').pop() || path, { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .constraintSize({ minHeight: Tokens.touch })
+          .onClick(() => this.onOpenFile(path))
+      }, (path: string) => path)
       if (entry.item.message!.imageId && entry.item.message!.ownerTarget === this.model.target()) TranscriptImage({ model: this.model, itemId: entry.item.message!.imageId, active: this.active,
         sourceKey: this.imageKey(entry.item.message!, 'item', entry.item.message!.imageId), galleryEntries: this.imageGallery,
         galleryIndex: this.imageIndex(entry.item.message!, 'item', entry.item.message!.imageId), onEdit: (image: LoadedMessageImage) => this.editReceivedImage(image),
@@ -2629,7 +2708,7 @@ export struct Conversation {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: 4 }) {
                   Text(tr(this.unfoldedBubbles.includes(entry.item.message!.id) ? 'bubble_show_less' : 'bubble_show_more'))
-                    .fontSize(Tokens.interfaceFontVp(13, this.environment.fontScale))
+                    .fontSize(Tokens.cappedFontVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.link)
                   SymbolGlyph(Symbols.down)
@@ -2655,8 +2734,9 @@ export struct Conversation {
         Row({ space: Tokens.spaceXs }) {
           LoadingProgress().width(14).height(14).color(Colors.secondary)
           Text(tr('edit_updating'))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(1)
         }.alignItems(VerticalAlign.Center).id('chat.inline_edit.updating')
@@ -2665,27 +2745,32 @@ export struct Conversation {
         entry.item.message!.itemId === this.revisions.editItemId && this.revisions.editState === 'send_failed') {
         Column({ space: Tokens.spaceXs }) {
           Text(trError(this.revisions.editError || 'failed'))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.danger)
             .id('chat.inline_edit.send_failed.error')
           Row({ space: Tokens.spaceS }) {
             Button(tr('cancel'), { type: ButtonType.Capsule })
-              .fontSize(Tokens.typeLabel)
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.ink)
               .backgroundColor(Colors.control)
               .constraintSize({ minHeight: Tokens.controlCompact })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeLabel, overflow: TextOverflow.Ellipsis })
+              .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeSize('label', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
               .onClick(() => { Haptics.tap(); this.revisions.cancelEdit(); })
               .id('chat.inline_edit.send_failed.cancel')
             Button(tr('edit_retry_send'), { type: ButtonType.Capsule })
-              .fontSize(Tokens.typeLabel)
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.onAction)
               .backgroundColor(Colors.action)
               .constraintSize({ minHeight: Tokens.controlCompact })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeLabel, overflow: TextOverflow.Ellipsis })
+              .labelStyle({ maxLines: 1, minFontSize: 10, maxFontSize: Tokens.typeSize('label', this.environment.isCompactSlab), overflow: TextOverflow.Ellipsis })
               .onClick(() => { Haptics.tap(); void this.retryInPlaceEditSend(); })
               .id('chat.inline_edit.retry_send')
           }.alignItems(VerticalAlign.Center)
@@ -2701,8 +2786,9 @@ export struct Conversation {
             .fontSize('11vp')
             .fontColor([Colors.working])
           Text(tr('starred_badge'))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('badge', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.working)
             .maxLines(1)
@@ -2715,8 +2801,10 @@ export struct Conversation {
       }
       if (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null) {
         Text(entry.item.message!.replyUsage!.compactLabel)
-          .fontSize(Tokens.typeLabel)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontFeature(Tokens.tabularNumerals)
           .fontColor(Colors.secondary)
           .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
           .backgroundColor(Colors.control)
@@ -2726,8 +2814,15 @@ export struct Conversation {
       }
       if (entry.item.message!.held) this.heldStatus(entry.item.message!)
       if (entry.item.message!.deliveryState && entry.item.message!.deliveryState !== 'done' && !entry.item.message!.failed &&
-        !(entry.item.message!.deliveryState === 'pending' && this.model.isSendingMessage(entry.item.message!.localOperation))) Text(tr(entry.item.message!.deliveryState === 'unknown' ? 'result_unknown' : entry.item.message!.deliveryState)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
-      if (entry.item.message!.failed) Text(tr('failed')).fontColor($r('app.color.persona_danger')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+        !(entry.item.message!.deliveryState === 'pending' && this.model.isSendingMessage(entry.item.message!.localOperation))) Text(tr(entry.item.message!.deliveryState === 'unknown' ? 'result_unknown' : entry.item.message!.deliveryState))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
+      if (entry.item.message!.failed) Text(tr('failed')).fontColor($r('app.color.persona_danger'))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
       if (entry.item.message!.localOperation && this.model.canCheckLocalMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => this.confirmChecked(entry.item.message!.localOperation))
       if (entry.item.message!.localOperation && this.model.canRestoreMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('restore_draft')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('restore_draft', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('restore_draft')).bindTips(tr('restore_draft')).onClick(() => this.restoreDraft(entry.item.message!))
     }.width('100%').alignItems(entry.item.message!.role === 'user' ? HorizontalAlign.End : HorizontalAlign.Start)
@@ -2754,15 +2849,27 @@ export struct Conversation {
   @Builder heldStatus(message: ChatMessage) {
     Column({ space: Tokens.fine }) {
       Text(message.held!.line || tr(message.held!.state === 'failed' ? 'agent_delivery_failed' : 'agent_delivery_waiting').replace('{computer}', () => message.held!.computer))
-        .fontSize(Tokens.meta).fontColor(message.held!.state === 'failed' ? Colors.danger : Colors.working)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(message.held!.state === 'failed' ? Colors.danger : Colors.working)
         .constraintSize({ maxWidth: '100%' }).id('chat.held.status.' + message.held!.id)
       if (this.model.heldRetryPending(message)) Text(tr('agent_delivery_updating'))
-        .fontSize(Tokens.meta).fontColor(Colors.secondary).constraintSize({ maxWidth: '100%' }).id('chat.held.update.' + message.held!.id)
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary).constraintSize({ maxWidth: '100%' }).id('chat.held.update.' + message.held!.id)
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End }) {
         if (this.model.offersHeldAction(message, true)) Button(tr('retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .constraintSize({ minHeight: Tokens.touch, minWidth: Tokens.touch }).enabled(this.model.canActOnHeld(message, true))
           .onClick(() => this.model.actOnHeld(message, true, () => this.sendCurrent())).id('chat.held.retry.' + message.held!.id)
         if (this.model.offersHeldAction(message, false)) Button(tr('cancel')).buttonStyle(ButtonStyleMode.TEXTUAL)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .constraintSize({ minHeight: Tokens.touch, minWidth: Tokens.touch }).enabled(this.model.canActOnHeld(message, false))
           .onClick(() => this.confirmHeldDelete(message)).id('chat.held.cancel.' + message.held!.id)
       }.width('100%')
@@ -2832,8 +2939,9 @@ export struct Conversation {
     Row({ space: Tokens.spaceS }) {
       Divider().strokeWidth(Tokens.divider).color(Colors.link).layoutWeight(1)
       Text(tr('chat_unread_separator'))
-        .fontSize(Tokens.typeLabel)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+        .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
         .fontWeight(FontWeight.Medium)
         .fontColor(Colors.link)
         .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
@@ -2853,8 +2961,10 @@ export struct Conversation {
       Row({ space: Tokens.spaceS }) {
         if (this.sessionDiagnostics !== null) {
           Text(this.sessionDiagnostics!.compactLabel)
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(
               this.sessionDiagnostics!.tier === 'danger'
@@ -2914,19 +3024,39 @@ export struct Conversation {
       this.branchHistoryBanner()
       this.readingDiagnosticsStrip()
       if (this.revisions.branchLoading) LoadingProgress().width(Tokens.controlCompact).height(Tokens.controlCompact)
-      if (this.revisions.branchError) Text(trError(this.revisions.branchError)).fontSize(Tokens.meta).fontColor(Colors.danger).padding(Tokens.inset).width('100%').id('chat.branch.error')
+      if (this.revisions.branchError) Text(trError(this.revisions.branchError))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.danger).padding(Tokens.inset).width('100%').id('chat.branch.error')
       if (this.revisions.forkState === 'branching' || (this.revisions.rewindState === 'rewinding' && this.revisions.editState === 'idle')) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-      if (this.revisionResult || this.revisions.forkError || (this.revisions.rewindError && this.revisions.editState === 'idle')) Text(trError(this.revisions.forkError || (this.revisions.editState === 'idle' ? this.revisions.rewindError : '') || this.revisionResult)).fontSize(Tokens.meta).padding(Tokens.inset).width('100%')
-      if (this.revisionCacheError) Text(tr(this.revisionCacheError)).fontSize(Tokens.meta).fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
+      if (this.revisionResult || this.revisions.forkError || (this.revisions.rewindError && this.revisions.editState === 'idle')) Text(trError(this.revisions.forkError || (this.revisions.editState === 'idle' ? this.revisions.rewindError : '') || this.revisionResult))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .padding(Tokens.inset).width('100%')
+      if (this.revisionCacheError) Text(tr(this.revisionCacheError))
+        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       if (this.model.error) {
         Row() {
-          Text(tr(this.model.error)).fontSize(Tokens.meta).layoutWeight(1)
+          Text(tr(this.model.error))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .layoutWeight(1)
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.model.refresh())
         }.padding(Tokens.inset)
       }
       if (this.model.unresolvedWrites.length) {
         Row({ space: Tokens.gap }) {
-          Text(tr('result_unknown')).layoutWeight(1)
+          Text(tr('result_unknown'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .layoutWeight(1)
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => this.model.reconcileWrites())
           if (this.model.unresolvedWrites.some((record) => record.state === 'unknown' && !record.requiresReceipt))
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => { const record = this.model.unresolvedWrites.find((item) => item.state === 'unknown' && !item.requiresReceipt); if (record) this.confirmChecked(record.id); })
@@ -2987,7 +3117,14 @@ export struct Conversation {
     List({ scroller: this.scroller, space: Tokens.gap }) {
       if (this.readingFailed) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.retryReading()) }
       if (this.feed.error && this.feed.error !== this.model.error) ListItem() {
-        Row({ space: Tokens.gap }) { Text(tr(this.feed.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).layoutWeight(1); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.feed.refresh()) }.padding(Tokens.inset)
+        Row({ space: Tokens.gap }) {
+          Text(tr(this.feed.error))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .layoutWeight(1)
+          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.feed.refresh())
+        }.padding(Tokens.inset)
       }
       if (this.showWelcome()) ListItem() {
           AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string) => this.onPlace(name), onAsk: (prompt: string) => {
@@ -3022,8 +3159,10 @@ export struct Conversation {
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph(IconActions.symbol('back')).fontSize('13vp').fontColor([Colors.secondary])
               Text(tr('branch_rewound_tail').replace('{count}', String(this.tailDisclosure!.count)))
-                .fontSize(Tokens.typeCaption)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
                 .fontColor(Colors.secondary)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3078,7 +3217,11 @@ export struct Conversation {
   }
   @Builder questionCard(entry: RepeatItem<ConversationLine>) {
     if (['open', 'pending', 'unknown'].includes(entry.item.decision!.status)) Row({ space: Tokens.inset }) {
-      Text(questionPrompt(entry.item.decision!) || tr('question')).fontSize(Tokens.title).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+      Text(questionPrompt(entry.item.decision!) || tr('question'))
+        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
       Button({ type: ButtonType.Circle }) { if (IconActions.busy(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).bindTips(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending'))
         .enabled(this.active && this.model.canApprove() && entry.item.decision!.status === 'open').onClick(() => this.openQuestion(entry.item.decision!)).id('interaction.open.' + entry.item.decision!.id)
     }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center).backgroundColor(Colors.question).borderRadius(Tokens.card)
@@ -3265,7 +3408,11 @@ export struct Conversation {
           if (this.draftEditorFocused || this.environment.keyboardHeightPx > 0) this.hideKeyboard(true)
         }.width('100%').height(this.pageToolbarSize()).padding({left:Tokens.page,right:Tokens.page})
         Column({space:8}) {
-          if (this.model.sourceContext) Text(this.model.contextTitle()).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
+          if (this.model.sourceContext) Text(this.model.contextTitle())
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
             .maxLines(this.environment.keyboardHeightPx > 0 ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis}).width('100%')
           TextArea({text:this.model.draft,placeholder:this.composerPlaceholder(),controller:this.pageField})
             .keyboardAppearance(this.environment.dark ? KeyboardAppearance.DARK_IMMERSIVE : KeyboardAppearance.LIGHT_IMMERSIVE)
@@ -3361,25 +3508,28 @@ export struct Conversation {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.spaceS }) {
                   SymbolGlyph($r('sys.symbol.wand_and_stars'))
-                    .fontSize('14vp')
+                    .fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
                     .fontColor([Colors.ai])
                   Text(chip.text)
-                    .fontSize(Tokens.typeSecondary)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                    .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.ink)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: 220 })
+                    .constraintSize({ maxWidth: Math.min(300, Math.max(220, Math.round(this.availableWidth * 0.68))) })
                   Text(tr('suggestion_use'))
-                    .fontSize(Tokens.typeLabel)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.link)
                     .maxLines(1)
                 }
                 .alignItems(VerticalAlign.Center)
               }
-              .constraintSize({ minHeight: Tokens.controlBar })
+              .constraintSize({ minHeight: Tokens.controlCompact })
+              .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
               .backgroundColor(Colors.aiWash)
               .border({
@@ -3403,7 +3553,7 @@ export struct Conversation {
 
         Row()
           .width(24)
-          .height(Tokens.controlBar)
+          .height(Tokens.controlCompact)
           .linearGradient({
             direction: GradientDirection.Right,
             colors: [
@@ -3639,8 +3789,15 @@ export struct Conversation {
           Rect().width(3).height(28).fill(Colors.ai).borderRadius(Tokens.radiusCapsule)
           Column({space:2}) {
             Text(tr(Wire.text(ref,'part')==='selection' ? 'chat_lift_quote_part' : 'chat_lift_quote_whole').replace('{author}',Wire.text(ref,'title')))
-              .fontSize(Tokens.caption).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).maxLines(1)
-            Text(Wire.text(ref,'text')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.ink)
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary).maxLines(1)
+            Text(Wire.text(ref,'text'))
+              .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.ink)
               .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).id('chat.context.quote.text')
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           Button({type:ButtonType.Normal}) {
@@ -3654,7 +3811,11 @@ export struct Conversation {
           .borderRadius(Tokens.inset).id('chat.context.quote')
       },(ref:Record<string,Object>, index:number) => Wire.text(ref,'msg',Wire.text(ref,'item_id'))+':'+String(index))
       if (this.model.otherContextTitle()) Row({ space: Tokens.gap }) {
-        Text(this.model.otherContextTitle()).fontSize(Tokens.meta).fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        Text(this.model.otherContextTitle())
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).enabled(!this.sending).onClick(() => this.model.removeOtherContexts())
       }.width('100%')
       GridRow({ columns: this.composerColumns(), gutter: { x: 0, y: 0 } }) {
@@ -3728,6 +3889,8 @@ export struct Conversation {
                 .keyboardAppearance(this.environment.dark ? KeyboardAppearance.DARK_IMMERSIVE : KeyboardAppearance.LIGHT_IMMERSIVE)
                 .maxLength(Tokens.maxMessage).width('100%')
                 .fontSize(this.expandedComposer() ? String(this.readingSize.points) + 'vp' : Tokens.body)
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
                 .placeholderFont({size:String(this.restingSize.promptPoints) + 'vp'})
                 .fontColor(Colors.ink).placeholderColor(Color.Transparent).caretColor(Colors.action).backgroundColor(Color.Transparent)
                 .lineHeight(this.expandedComposer() ? String(this.readingSize.advance) + 'vp' : String(Tokens.lineHeight) + 'fp')
@@ -3792,22 +3955,24 @@ export struct Conversation {
             SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
           }.width('100%').constraintSize({ minHeight: this.composerActionSize() })
         }
-        GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
+        if (!(this.talkMode && !this.expandedComposer() && this.composerAvailable()) || this.hasComposerAction() || this.verticalActions()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
           Row({space:this.expandedComposer() ? Tokens.fine : 0}) {
           if (this.verticalActions()) SessionComposerModeChip({model:this.model,active:this.active && !this.draftEditorOpen,onMenu:(open:boolean) => this.modeMenuOpen=open}).layoutWeight(1)
-          PhoneDictationControl({owner: this.dictationOwner(),ink:this.toolInk(), target:this.composerActionSize(),
-            resting:this.composerAvailable(), symbolSize:this.restingSize.microphone,
-            active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading, language: this.model.language,
-            chooseLanguage: () => this.model.dictationLocaleForChat(), onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
-            allowed: (owner: string) => owner === this.dictationOwner() && this.sendCurrent() && this.composerAvailable(),
-            keyboard: () => this.requestFocusSafely('chat.input'),
-            insert: (text: string, owner: string): boolean => {
-              if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable() || this.model.draftLoading || this.sending) return false;
-              const draft = this.model.draft, separator = /[a-zA-Z0-9]$/.test(draft) ? ' ' : '';
-              if (draft.length + separator.length + text.length > Tokens.maxMessage) return false;
-              this.model.updateDraft(draft + separator + text);
-              return true;
-            }})
+          if (!this.talkMode || this.expandedComposer() || !this.composerAvailable()) {
+            PhoneDictationControl({owner: this.dictationOwner(),ink:this.toolInk(), target:this.composerActionSize(),
+              resting:this.composerAvailable(), symbolSize:this.restingSize.microphone,
+              active: this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading, language: this.model.language,
+              chooseLanguage: () => this.model.dictationLocaleForChat(), onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
+              allowed: (owner: string) => owner === this.dictationOwner() && this.sendCurrent() && this.composerAvailable(),
+              keyboard: () => this.requestFocusSafely('chat.input'),
+              insert: (text: string, owner: string): boolean => {
+                if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable() || this.model.draftLoading || this.sending) return false;
+                const draft = this.model.draft, separator = /[a-zA-Z0-9]$/.test(draft) ? ' ' : '';
+                if (draft.length + separator.length + text.length > Tokens.maxMessage) return false;
+                this.model.updateDraft(draft + separator + text);
+                return true;
+              }})
+          }
           if (this.hasComposerAction()) Button({ type: ButtonType.Circle }) {
             this.composerRound(this.expandedComposer() ? this.composerActionSize() : 44, this.expandedComposer())
           }.accessibilityText(tr(this.primaryActionKey())).buttonStyle(ButtonStyleMode.TEXTUAL).padding(0)
@@ -3902,7 +4067,11 @@ export struct Conversation {
           this.composer()
         } else if (!this.model.canSend()) {
           if (this.model.canAttach()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('attach_live')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('attach_live', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('attach_live')).bindTips(tr('attach_live')).onClick(() => this.model.attach())
-          Text(this.model.agentInputNotice() ? this.agentNotice() : tr('read_only')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).padding(Tokens.page)
+          Text(this.model.agentInputNotice() ? this.agentNotice() : tr('read_only'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .padding(Tokens.page)
         }
       }.width('100%').onAreaChange((_before:Area,area:Area):void => {
         if (this.model.selected.kind!=='conversation') return;

@@ -325,4 +325,6 @@
     <string name="assistant_sidebar_more_pages">更多</string>
     <string name="assistant_sidebar_more_expand">展开更多页面</string>
     <string name="assistant_sidebar_more_collapse">收起更多页面</string>
+    <string name="assistant_recent_about">关于最近</string>
+    <string name="assistant_recent_help">按最近活跃时间排列。主对话、常驻对话、已归档对话，以及定时任务与后台工作产生的对话不在此处显示。</string>
 </resources>

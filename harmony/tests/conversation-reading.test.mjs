@@ -371,3 +371,100 @@ test('the last briefing keeps its reading room above the phone decision dock', (
   page.model.selected.kind='session';assert.equal(page.transcriptEndInset(),44);
   page.lines=[];assert.equal(page.transcriptEndInset(),0);
 });
+
+test('talkMode unmounts trailing dictation control and releases full composer width', () => {
+  assert.match(source, /restingComposerSize\(this\.environment\.fontScale,\s*this\.environment\.isCompactSlab\)/);
+  assert.match(source, /if\s*\(!this\.talkMode\s*\|\|\s*this\.expandedComposer\(\)\s*\|\|\s*!this\.composerAvailable\(\)\)\s*\{\s*PhoneDictationControl\(/);
+  assert.match(source, /const micWidth = this\.talkMode && !explicitlyExpanded && this\.composerAvailable\(\) \? 0 : size;/);
+  assert.match(source, /if\s*\(!this\.expandedComposer\(\)\s*&&\s*trailing\s*<=\s*0\)\s*return\s*0;/);
+  assert.match(source, /constraintSize\(\{\s*minHeight:\s*Tokens\.controlCompact\s*\}\)/);
+});
+
+test('MarkdownText uses water-fill table column widths, word-boundary wrapping, and crisp chatReply/compactHeadings typography', () => {
+  const md = readFileSync(new URL('../entry/src/main/ets/components/MarkdownText.ets', import.meta.url), 'utf8');
+  assert.match(md, /@Param compactHeadings:\s*boolean\s*=\s*false/);
+  assert.match(md, /this\.chatReply\s*\|\|\s*this\.compactHeadings/);
+
+  const tokensSrc = readFileSync(new URL('../entry/src/main/ets/design/Tokens.ets', import.meta.url), 'utf8');
+  const Tokens = new Function('return ' + stripTypeScriptTypes(tokensSrc.slice(tokensSrc.indexOf('export class Tokens')).replace('export class ', 'class ')))();
+
+  const helperSlice = md.slice(md.indexOf('function inlinePlainText'), md.indexOf('@ComponentV2'));
+  const mdMethods = ['headingSize', 'scaledLineHeightVp', 'inlineCodeFontSize', 'textRoleFontSize', 'textRoleMaxScale', 'textRoleLineHeight', 'inlineLineHeight', 'readingPoints', 'tableColumnCount', 'tableEffectiveCellFontVp', 'tableFit', 'tableCellWidth', 'tableOverflows', 'cellNeedsBreakAll']
+    .map(name => {
+      const m = new RegExp('  private ' + name + '\\(').exec(md);
+      assert.ok(m, name);
+      const start = m.index, body = md.indexOf('{', start);
+      let depth = 1, i = body + 1;
+      for (; i < md.length && depth; i++) {
+        if (md[i] === '{') depth++;
+        else if (md[i] === '}') depth--;
+      }
+      return md.slice(start, i);
+    }).join('\n');
+
+  const TableView = new Function('Tokens', 'nativeEnvironment', 'hasHanProse', stripTypeScriptTypes(
+    helperSlice + '\nclass TableView {\n' + mdMethods + '\n}'
+  ) + '\nreturn TableView;')(Tokens, { fontScale: 3.2 }, () => false);
+
+  const view = Object.assign(new TableView(), {
+    fitContent: false,
+    fixedType: false,
+    chatReply: true,
+    compactHeadings: false,
+    agentReply: false,
+    agentPrompt: false,
+    recapReading: false,
+    scaleAgentProse: false,
+    agentBodyVp: 17,
+    promptBodyVp: 17,
+    containerWidth: 340,
+    environment: { fontScale: 1, isCompactSlab: false }
+  });
+
+  // Under fixedType + agentReply + chatReply (PhoneMessageLift), non-readingBody blocks (headings, table cells, lists)
+  // must stay deterministic 'vp' and never mix 'vp' fontSize with 'fp' lineHeight.
+  const liftView = Object.assign(new TableView(), {
+    fitContent: false,
+    fixedType: true,
+    chatReply: true,
+    compactHeadings: false,
+    agentReply: true,
+    agentPrompt: false,
+    recapReading: false,
+    scaleAgentProse: true,
+    agentBodyVp: 48,
+    promptBodyVp: 53,
+    containerWidth: 340,
+    environment: { fontScale: 3.2, isCompactSlab: false }
+  });
+  assert.match(String(liftView.textRoleFontSize(22, false, false, 1, false)), /^\d+(\.\d+)?vp$/);
+  assert.match(String(liftView.textRoleLineHeight(22, false, 0.26, [], false, 1, false)), /^\d+(\.\d+)?vp$/);
+  assert.match(String(liftView.textRoleLineHeight(14.5, false, 0.22, [], false, 0, true)), /^\d+(\.\d+)?vp$/);
+  assert.match(String(liftView.textRoleLineHeight(17, false, 0.26, [], false, 0, false)), /^\d+(\.\d+)?vp$/);
+
+  // Headings in chatReply mode: H1 22/20, H2 19/17.5, H3 17/16, H4+ 15.5/15
+  assert.deepEqual([1, 2, 3, 4].map(l => view.headingSize(l)), [22, 19, 17, 15.5]);
+  view.environment.isCompactSlab = true;
+  assert.deepEqual([1, 2, 3, 4].map(l => view.headingSize(l)), [20, 17.5, 16, 15]);
+  assert.equal(view.inlineCodeFontSize(), '14vp');
+  view.environment.isCompactSlab = false;
+  assert.equal(view.inlineCodeFontSize(), '14.5vp');
+
+  // Water-fill table: narrow "Status" column doesn't steal equal 1/3 width from wide "Notes" column,
+  // and ordinary words ("suites", "plan") never trigger BREAK_ALL mid-word splits.
+  const cell = text => [{ kind: 'text', text, children: [] }];
+  const table = {
+    alignments: ['start', 'start', 'start'],
+    rows: [
+      { header: true, cells: [cell('Area'), cell('Status'), cell('Notes')] },
+      { header: false, cells: [cell('Host suites'), cell('Pass'), cell('42/42 plan checks green across all targets')] }
+    ]
+  };
+  const fit = view.tableFit(table);
+  assert.equal(fit.overflows, false);
+  assert.equal(fit.widths.reduce((a, b) => a + b, 0), 338);
+  assert.ok(fit.widths[2] > fit.widths[1], `Notes col (${fit.widths[2]}) > Status col (${fit.widths[1]})`);
+  assert.equal(view.cellNeedsBreakAll(cell('Host suites'), fit.widths[0], false), false);
+  assert.equal(view.cellNeedsBreakAll(cell('plan'), fit.widths[2], false), false);
+  assert.equal(view.cellNeedsBreakAll(cell('https://example.com/very/long/unbroken/path/to/artifact/bundle.zip'), 110, false), true);
+});

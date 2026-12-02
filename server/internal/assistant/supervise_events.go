@@ -21,6 +21,16 @@ func (s *Service) taskNotice(ctx context.Context, t Todo, machine, state, ask, t
 	s.taskNoticeOf(ctx, t, machine, state, ask, text, 0, nil)
 }
 
+// A rate-limit stop with a launcher recovery path calls for a decision even
+// during an outage. Other interrupted notices keep their usual outage hold.
+func (s *Service) taskInterruptedNotice(ctx context.Context, t Todo, machine string, body receiptBody, launcherRecovery bool) {
+	if !launcherRecovery {
+		s.taskNotice(ctx, t, machine, "interrupted", "", body.Error)
+		return
+	}
+	s.taskNoticeOfStart(ctx, t, machine, "interrupted", "", strings.TrimSpace(body.Summary+" "+body.Error), 0, nil, nil, true)
+}
+
 // taskStartFailed is taskNotice for task t's start that failed (reason) after start's retries (nil: none). Each
 // attempt's failure is news of its own, even with the error the one before had: task_retry promised the supervisor
 // how it ends (#6027).
@@ -29,7 +39,7 @@ func (s *Service) taskStartFailed(ctx context.Context, t Todo, machine string, s
 	if start != nil {
 		attempt = start.Attempt
 	}
-	s.taskNoticeOfStart(ctx, t, machine, "failed", "", reason, attempt, nil, start)
+	s.taskNoticeOfStart(ctx, t, machine, "failed", "", reason, attempt, nil, start, false)
 }
 
 // failedStartLauncher snapshots what actually failed, including a launcher selected by a tier or policy and recorded
@@ -51,11 +61,11 @@ func (s *Service) failedStartLauncher(ctx context.Context, t Todo) string {
 // taskNoticeOf is taskNotice; attempt is a failed start's retries so far, and files what a done turn handed over to
 // its conversation's computer (task_files.go, #10511), which a notice lists outside its text's clip.
 func (s *Service) taskNoticeOf(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile) {
-	s.taskNoticeOfStart(ctx, t, machine, state, ask, text, attempt, files, nil)
+	s.taskNoticeOfStart(ctx, t, machine, state, ask, text, attempt, files, nil, false)
 }
 
 // taskNoticeOfStart also carries the failed start's remedy state; every other task notice passes nil.
-func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile, start *StartRemedy) {
+func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state, ask, text string, attempt int, files []taskFile, start *StartRemedy, launcherRecovery bool) {
 	// A reporting conversation keeps its own quiet notice even though main now supervises the task (#5732). Main's own
 	// quiet tasks use only the supervision digest, so they are not told twice.
 	if t.Quiet && t.Origin != "" {
@@ -99,7 +109,11 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 		}
 	case "interrupted":
 		g.Kind, g.Key = sigInterrupted, time.Now().UTC().Format(time.RFC3339)
-		s.signalOutageAware(ctx, t, g, nil, s.isOutageCausedInterrupted(ctx, t, g))
+		if launcherRecovery {
+			s.signal(g)
+		} else {
+			s.signalOutageAware(ctx, t, g, nil, s.isOutageCausedInterrupted(ctx, t, g))
+		}
 		return
 	case "needs":
 		b := &s.supervise
@@ -383,7 +397,7 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 // (neither supervised nor quiet) could not start, so the user is informed with next steps (#5081).
 // Muted conversations send nothing; health conversations omit the task title.
 func (s *Service) notifyTaskFailed(ctx context.Context, t Todo, machine, reason string) {
-	here := s.settings(ctx).MachineID
+	here := s.directionMachine(ctx, s.settings(ctx), t.Origin)
 	if here == "" {
 		here = machine
 	}

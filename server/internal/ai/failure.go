@@ -53,6 +53,20 @@ func LogReason(err error) string {
 	return text
 }
 
+// HTTPStatus is the HTTP status of the gateway answer err failed on: a failed HTTP answer, or a Messages error event
+// after a 200 that carries one. 0 when err holds neither (a deadline, a dropped connection, a reply's own problem).
+func HTTPStatus(err error) int {
+	var h *httpError
+	if errors.As(err, &h) {
+		return h.status
+	}
+	var f *streamFailure
+	if errors.As(err, &f) {
+		return f.status
+	}
+	return 0
+}
+
 // errorIdentifier is s when it reads as a machine identifier (ASCII letters, digits, '_', '.' or '-', at most 64
 // characters), else "": a gateway may put free text in its error code.
 func errorIdentifier(s string) string {

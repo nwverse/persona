@@ -74,6 +74,10 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, h.forwardTaskRead)
 			continue
 		}
+		if slices.Contains(assistantwire.TaskWriteRoutes, pattern) {
+			api.HandleFunc(pattern, h.taskWriteRelay(pattern))
+			continue
+		}
 		if pattern == "GET /api/v1/sessions/archived" || pattern == "POST /api/v1/sessions/{mid}/{sid}/archive" || pattern == "POST /api/v1/sessions/{mid}/{sid}/unarchive" {
 			api.HandleFunc(pattern, h.forwardAgentArchives)
 			continue
@@ -84,6 +88,16 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/autoname" { // a full device, a capable owner (agent_autoname.go)
 			api.HandleFunc(pattern, h.forwardAgentAutoname)
+			continue
+		}
+		if pattern == assistantwire.RouteOutboundAdaptTone {
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+				if !userDeviceWrite(principalOf(r.Context())) {
+					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+					return
+				}
+				h.forwardOwned(w, r, h.byRequest)
+			})
 			continue
 		}
 		if pattern == todoRevisionRoute { // the pushed read's cheap validator, merged over every manager
@@ -151,6 +165,9 @@ var storedTerminalTexts = []string{
 	"POST /api/v1/todos",
 	"PATCH /api/v1/todos/{id}",
 	"POST /api/v1/todos/{id}/decisions",
+	assistantwire.RouteTaskCreate,
+	assistantwire.RouteTaskEdit,
+	assistantwire.RouteTaskRecordDecision,
 	"PUT /api/v1/kb/{kind}/{id}",
 	"PUT /api/v1/kb/docs/{id}/content",
 }

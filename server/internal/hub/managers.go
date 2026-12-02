@@ -106,6 +106,8 @@ type managerInfo struct {
 	IntegrationsProjectionV1 bool `json:"integrations_projection_v1,omitempty"`
 	// TasksContractsV1 is this manager's active Core Task contract.
 	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
+	// TasksWriteRoutesV1 is this manager's active Core Task command surface.
+	TasksWriteRoutesV1 bool `json:"tasks_write_routes_v1,omitempty"`
 	// ExtensionInfoAccessScoped signals support for per-Assistant extension trust on the live connection.
 	ExtensionInfoAccessScoped bool `json:"extension_info_access_scoped,omitempty"`
 }
@@ -175,6 +177,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.CountsView = slices.Contains(p.Capabilities, assistantwire.CapabilityCountsView)
 			m.IntegrationsProjectionV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityIntegrationsProjection)
 			m.TasksContractsV1 = p.offersTaskContracts()
+			m.TasksWriteRoutesV1 = p.offersTaskWrites()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
 		}
 		if m.Builtin {
@@ -506,6 +509,7 @@ func managerName(s string) (string, error) {
 // managerRoutes are the roster's endpoints for the apps (docs/protocol/protocol.md "Managers"). Reading is open to every
 // signed-in device; changing it needs a full device (allowed()).
 func (h *Hub) managerRoutes(api *http.ServeMux) {
+	api.HandleFunc("POST /api/v1/managers/{id}/restart", h.restartManager)
 	api.HandleFunc("GET /api/v1/managers", func(w http.ResponseWriter, r *http.Request) {
 		list, err := h.managerList(r.Context())
 		if err != nil {
