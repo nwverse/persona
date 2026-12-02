@@ -2110,3 +2110,8 @@ A hold timer can retain an owner turn's safety deadline after a missed completio
 refresh the session list even with that timer present; the actual drain still enforces owner and retry guards.
 A missed-turn-end regression that first removes the timer cannot catch this failure. Strict message ranks also
 need bounded aging, or repeated automatic messages can consume every idle boundary ahead of older input.
+
+A digest that restores a revalidation-only signal because its recipient has queued input must advance that input
+at an observed idle boundary before returning. Replacing a queued digest needs the same progress path. Waiting
+only for a later sweep can leave repeated signal checks making no progress; an idle recheck must also refresh the
+owner-turn gate. Test real digest attempts across busy/idle transitions, not only queue selection or a manual sweep.
