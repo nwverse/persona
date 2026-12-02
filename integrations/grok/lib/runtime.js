@@ -416,16 +416,25 @@ export function createGrokRuntime(options = {}) {
   async function send(params) {
     const s = await requireWritable(params.session_id)
     if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
-    if (params.client_msg_id && s.seen.has(params.client_msg_id)) return { queued: s.running || s.queued > 0 }
-    await loaded(s)
+    const msgId = params.client_msg_id
+    if (msgId && s.seen.has(msgId)) return { queued: s.running || s.queued > 0 }
+    if (msgId) {
+      s.seen.add(msgId)
+      while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
+    }
+    try {
+      await loaded(s)
+      if (s.closed) throw new RpcError('Grok conversation is closed', 'closed')
+    } catch (error) {
+      if (msgId) s.seen.delete(msgId)
+      throw error
+    }
     const wasBusy = s.running || s.queued > 0
-    if (params.client_msg_id) s.seen.add(params.client_msg_id)
-    while (s.seen.size > 1000) s.seen.delete(s.seen.values().next().value)
     const epoch = s.epoch
     s.queued++
     s.tail = s.tail.catch(() => {}).then(async () => {
       s.queued--
-      if (epoch !== s.epoch) { if (params.client_msg_id) s.seen.delete(params.client_msg_id); return }
+      if (epoch !== s.epoch || s.closed) { if (msgId) s.seen.delete(msgId); return }
       s.running = true
       s.abort = new AbortController()
       s.memoryDir = params.memory_dir
@@ -540,7 +549,7 @@ export function createGrokRuntime(options = {}) {
       const ownTool = name.startsWith('persona__') || name.startsWith('mcp__persona__')
       const allowed = readOnly || ownTool || memoryWrite || s.mode === 'bypassPermissions' ||
         (s.mode === 'acceptEdits' && WRITE_TOOLS.has(name)) || await ask(s, name, input, params.toolUseId || name)
-      if (allowed) { s.approved.add(params.toolUseId); return {} }
+      if (allowed) { if (params.toolUseId) s.approved.add(params.toolUseId); return {} }
       return deny
     }
     if (method === 'session/request_permission') {
@@ -567,7 +576,7 @@ export function createGrokRuntime(options = {}) {
         } catch { return { outcome: { outcome: 'cancelled' } } } finally { clearTimeout(timer); s.asks.delete(abort) }
       }
       const allow = options.find((o) => o.kind === 'allow_once')
-      const accepted = s.approved.has(call.toolCallId) || (s.mode === 'bypassPermissions') || await ask(s, call.title || 'Tool', call.rawInput || {}, call.toolCallId || 'permission')
+      const accepted = Boolean(call.toolCallId && s.approved.has(call.toolCallId)) || (s.mode === 'bypassPermissions') || await ask(s, call.title || 'Tool', call.rawInput || {}, call.toolCallId || 'permission')
       return accepted && allow ? { outcome: { outcome: 'selected', optionId: allow.optionId } } : { outcome: { outcome: 'cancelled' } }
     }
     throw new Error(`Unsupported Grok request: ${method}`)
