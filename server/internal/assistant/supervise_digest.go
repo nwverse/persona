@@ -548,6 +548,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	if len(entries) == 0 {
 		s.automaticParksTold(ctx, holds)
 		s.ackSupervisePending(ackable) // already covered by the deduplication history
+		s.retireDeliveredAgentSendReplyWakes(holds)
 		s.agentDecisionRepliesTold(ctx, holds)
 		s.handoffResultsTold(ctx, holds)
 		s.topicFollowupsTold(ctx, holds)
@@ -596,6 +597,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			s.rememberLegacyBackground(to, legacy)
 		}
 		s.ackSupervisePending(ackable)
+		s.retireDeliveredAgentSendReplyWakes(holds)
 		s.ackSupervisionDedupLocked(ctx, delivered, ackKeys)
 		s.parkedDueTold(ctx, kept) // told for good: not again after a restart (parked.go)
 		s.automaticParksTold(ctx, kept)
@@ -1083,10 +1085,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e, ok, _ := s.admissionWaitDigestEntry(ctx, g, web)
 		return e, ok
 	case sigAgentSendReplies:
-		if !triedQueued && !s.agentSendReplyWakeCurrent(g) {
-			return prompts.SuperviseEntry{}, false
-		}
-		return s.agentSendRepliesDigestEntry(ctx, g, web)
+		return s.agentSendRepliesDigestEntry(ctx, g, web, triedQueued)
 	case sigTopicFollowup:
 		e, ok, _ := s.topicFollowupDigestEntry(ctx, g, web)
 		return e, ok
@@ -1595,7 +1594,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	return e, true
 }
 
-func (s *Service) agentSendRepliesDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool) {
+func (s *Service) agentSendRepliesDigestEntry(ctx context.Context, g superviseSignal, web string, triedQueued bool) (prompts.SuperviseEntry, bool) {
+	g, ok := s.agentSendReplyStillValid(g, triedQueued)
+	if !ok {
+		return prompts.SuperviseEntry{}, false
+	}
 	e := prompts.SuperviseEntry{Title: "Agent follow-up replies", Kind: sigAgentSendReplies, Detail: g.Detail, AgentSendIncomplete: g.AgentSendIncomplete}
 	if g.Todo == "" {
 		return e, true
