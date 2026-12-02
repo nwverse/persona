@@ -46,14 +46,19 @@ type WorkspaceDecisionErrorCode string
 const (
 	WorkspaceDecisionFenceRequired WorkspaceDecisionErrorCode = "ask_fence_required"
 	WorkspaceDecisionAskStale      WorkspaceDecisionErrorCode = "ask_stale"
+	WorkspaceDecisionSendInDoubt   WorkspaceDecisionErrorCode = CodeSendInDoubt
 )
 
+type WorkspaceDecisionFailure struct {
+	Status  int                        `json:"status"`
+	Code    WorkspaceDecisionErrorCode `json:"code,omitempty"`
+	Message string                     `json:"message"`
+}
+
 type WorkspaceDecisionResult struct {
-	TaskID TaskID                     `json:"task_id"`
-	OK     bool                       `json:"ok"`
-	Status int                        `json:"status,omitempty"`
-	Code   WorkspaceDecisionErrorCode `json:"code,omitempty"`
-	Error  string                     `json:"error,omitempty"`
+	TaskID TaskID                    `json:"task_id"`
+	OK     bool                      `json:"ok"`
+	Error  *WorkspaceDecisionFailure `json:"error,omitempty"`
 }
 
 type WorkspaceDecisionReceipt struct {

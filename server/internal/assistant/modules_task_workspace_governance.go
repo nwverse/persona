@@ -2,8 +2,10 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -11,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -86,7 +89,7 @@ func (p workspaceGovernancePort) AnswerDecision(ctx context.Context, in modapi.W
 	})
 	out := modapi.WorkspaceDecisionResult{TaskID: assistantwire.TaskID(item.TodoID)}
 	reject := func(status int, code assistantwire.WorkspaceDecisionErrorCode, err error) modapi.WorkspaceDecisionResult {
-		out.Status, out.Code, out.Error = status, code, s.batchDecisionErrText(ctx, err)
+		out.Error = &assistantwire.WorkspaceDecisionFailure{Status: status, Code: code, Message: s.batchDecisionErrText(ctx, err)}
 		return out
 	}
 	if item.TodoID == "" {
@@ -105,6 +108,9 @@ func (p workspaceGovernancePort) AnswerDecision(ctx context.Context, in modapi.W
 	if err == nil {
 		out.OK = true
 		return out
+	}
+	if delivered := writeDelivered(err); delivered != "none" {
+		return reject(http.StatusBadGateway, assistantwire.WorkspaceDecisionSendInDoubt, i18n.ErrEnglish(answerInDoubtKeys[delivered]))
 	}
 	status := batchDecisionErrStatus(err)
 	var code assistantwire.WorkspaceDecisionErrorCode
@@ -183,4 +189,25 @@ func (p workspaceGovernancePort) TaskTimeline(ctx context.Context, id modapi.Wor
 		return modapi.WorkspaceTaskTimeline{}, false, errTodosUnavailable
 	}
 	return timeline, true, nil
+}
+
+func (p workspaceGovernancePort) ConfirmWrite(ctx context.Context, call modapi.ToolCall, tool string) error {
+	if call.Machine == "" || call.Session == "" {
+		return i18n.Err("assistant-tasks.workspace_write_conversation_required")
+	}
+	now := time.Now().UTC()
+	card := proto.Interaction{
+		ID: "ix_" + randomHex(6), MachineID: call.Machine.String(), SessionID: call.Session.String(),
+		Kind: proto.IxPermission, ToolName: tool, OwnerProposal: true, SessionTitle: "Persona",
+		Summary: i18n.T(p.s.lang(ctx), "assistant-tasks.workspace_write_confirm"), ToolInput: json.RawMessage(call.Args),
+		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+	}
+	answer, err := p.s.ask(ctx, card)
+	if err != nil {
+		return err
+	}
+	if !validInternalAnswer(card, answer) {
+		return i18n.Err("assistant-tasks.workspace_write_not_confirmed")
+	}
+	return nil
 }

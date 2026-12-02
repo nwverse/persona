@@ -51,6 +51,11 @@
     "workspace_split",
     "workspace_merge",
     "workspace_write_conflicts",
-    "workspace_merge_train"
+    "workspace_merge_train",
+    "workspace_decision_groups",
+    "workspace_decisions_batch",
+    "workspace_reorganize",
+    "workspace_retitle",
+    "workspace_task_trace"
   ]
 }

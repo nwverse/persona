@@ -31,8 +31,8 @@ func governanceRoutes(p modapi.WorkspaceGovernancePort) []workspaceRoute {
 }
 
 func submitDecisionBatch(ctx context.Context, p modapi.WorkspaceGovernancePort, in modapi.WorkspaceDecisionBatch) (modapi.WorkspaceDecisionReceipt, error) {
-	if len(in.Items) == 0 || len(in.Items) > modapi.WorkspaceDecisionBatchLimit {
-		return modapi.WorkspaceDecisionReceipt{}, modapi.ErrWorkspaceDecisionBatchSize
+	if err := checkDecisionBatchSize(in); err != nil {
+		return modapi.WorkspaceDecisionReceipt{}, err
 	}
 	out := modapi.WorkspaceDecisionReceipt{Results: make([]modapi.WorkspaceDecisionResult, 0, len(in.Items))}
 	for _, item := range in.Items {
@@ -45,4 +45,11 @@ func submitDecisionBatch(ctx context.Context, p modapi.WorkspaceGovernancePort, 
 		}
 	}
 	return out, nil
+}
+
+func checkDecisionBatchSize(in modapi.WorkspaceDecisionBatch) error {
+	if len(in.Items) == 0 || len(in.Items) > modapi.WorkspaceDecisionBatchLimit {
+		return modapi.ErrWorkspaceDecisionBatchSize
+	}
+	return nil
 }

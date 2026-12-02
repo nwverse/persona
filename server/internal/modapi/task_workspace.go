@@ -75,6 +75,8 @@ type WorkspaceGovernancePort interface {
 	Retitle(ctx context.Context, dryRun bool) (WorkspaceRetitleResult, error)
 	// TaskTimeline reads an owner's Core lifecycle events. Found is false for an unknown task.
 	TaskTimeline(context.Context, WorkspaceTaskID) (timeline WorkspaceTaskTimeline, found bool, err error)
+	// ConfirmWrite shows the tool's exact typed request through the manager's owner confirmation flow.
+	ConfirmWrite(ctx context.Context, call ToolCall, tool string) error
 }
 
 // WorkspaceOrchestrationPort exposes commands over the shared task ledger and projections over saved task facts.

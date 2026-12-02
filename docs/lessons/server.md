@@ -1295,6 +1295,13 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - A test that asserts the cleanup on disk first has to wait for the work in flight. A refused sync can still create a file and remove it a moment later, and a glob can catch it in between. Running a sync first does the waiting, because syncs share a lock per machine.
 - Keep a test that reaches the check that decides. An early check of the same condition outside the lock (here, before building the package) refused every stale snapshot first. With the locked check deleted, the test still passed 1,000 of 1,000. Without the early check, deleting the locked one fails the test 1,000 of 1,000. An optimisation for a rare race is not worth hiding the check that matters.
 
+## Batch answers bind to the question the owner saw (#19908)
+
+Copy both the ask ID and the time it was asked into each answer. A replacement question can offer the same options.
+Use the single-task answer path for each item so the round is checked under the existing action lock and against the
+durable ask. Exercise the gap between a persisted replacement and its publication to the Manager as well as callbacks
+with stale inputs.
+
 ## Shared bot identities across managers (2026-11-06, #5826)
 
 - Compare each manager's extension report before merging away ownership. Ignore repeated identities within one manager, empty identities, and managers removed from the roster. Offline reports describe the last known configuration, not confirmed live connections.

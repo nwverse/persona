@@ -85,9 +85,8 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 	}
 	reject := func(got assistantwire.WorkspaceDecisionResult, id string, status int, code assistantwire.WorkspaceDecisionErrorCode) {
 		t.Helper()
-		want := assistantwire.WorkspaceDecisionResult{TaskID: assistantwire.TaskID(id), Status: status, Code: code, Error: got.Error}
-		if got != want || got.Error == "" {
-			t.Fatalf("rejected decision = %+v, want %+v with a reason", got, want)
+		if got.TaskID.String() != id || got.OK || got.Error == nil || got.Error.Status != status || got.Error.Code != code || got.Error.Message == "" {
+			t.Fatalf("rejected decision = %+v, error %+v, want %s with status %d and code %q", got, got.Error, id, status, code)
 		}
 	}
 

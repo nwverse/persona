@@ -14,7 +14,7 @@ import (
 //go:embed module.json
 var manifest []byte
 
-// Module contributes the Task Workspace board, configuration, orchestration and probes.
+// Module contributes the Task Workspace board, configuration, orchestration, governance and probes.
 type Module struct{}
 
 func (Module) Info() modapi.Info {
@@ -75,6 +75,9 @@ func (m Module) Register(h modapi.Host) error {
 	}
 	if orchestration != nil {
 		tools = append(tools, orchestrationTools(orchestration, h.Prompts())...)
+	}
+	if governance != nil {
+		tools = append(tools, governanceTools(governance, h.Prompts())...)
 	}
 	for _, tool := range tools {
 		if err := h.AddMCPTool(tool); err != nil {
