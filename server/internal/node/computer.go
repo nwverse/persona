@@ -234,12 +234,18 @@ func computerCall(ctx context.Context, params json.RawMessage) (*proto.ComputerR
 		KeepAwake bool `json:"keep_awake"`
 		// The plugin's "Click sound": none, foreground or all (cua_extras.go).
 		ClickSound string `json:"click_sound"`
+		// Secrets are run_steps' fills, staged after the user approved them (computer_fill.go); a node without
+		// nodeproto.ComputerSecretFill is never sent them.
+		Secrets *proto.ComputerSecretFill `json:"secrets"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
 	if !computerTools[p.Tool] {
 		return nil, fmt.Errorf("computer.call: %q is not a tool the hub may call", p.Tool)
+	}
+	if p.Secrets != nil && (p.Tool != "run_steps" || p.Session == "") {
+		return nil, errors.New("computer.call: secrets go with run_steps under the conversation's session")
 	}
 	if p.KeepAwake {
 		awake.operated()
@@ -266,8 +272,32 @@ func computerCall(ctx context.Context, params json.RawMessage) (*proto.ComputerR
 	if _, ok := args["session"]; !ok && p.Session != "" {
 		args["session"] = p.Session
 	}
+	var input []byte
+	if p.Secrets != nil {
+		fill, err := startComputerFill(*p.Secrets)
+		if err != nil {
+			return nil, err
+		}
+		defer fill.stop()
+		nonce, err := randomHex(8)
+		if err != nil {
+			return nil, err
+		}
+		fills, err := fill.steps(args, nonce, time.Now())
+		if err != nil {
+			return nil, errors.New("Nothing was filled: " + err.Error())
+		}
+		// hidden from here on, in this call's answer and the conversation's next ones, failures included
+		computerFillMemory.remember(p.Session, fill.values...)
+		computerFillMemory.remember(p.Session, fill.used...)
+		if input, err = fillInput(args, nonce, fills); err != nil {
+			return nil, err
+		}
+		defer clear(input)
+	} else {
+		input, _ = json.Marshal(args)
+	}
 	playClicks(p.ClickSound, p.Tool, args)
-	input, _ := json.Marshal(args)
 	if out, _ := cuaRun(ctx, bin, "status"); !cuaDaemonRunning(out) {
 		startCua(ctx, bin)
 	}
@@ -276,6 +306,12 @@ func computerCall(ctx context.Context, params json.RawMessage) (*proto.ComputerR
 		start, _ := json.Marshal(map[string]any{"session": p.Session})
 		if _, serr := cuaInvoke(ctx, bin, "start_session", start); serr == nil {
 			res, err = cuaInvoke(ctx, bin, p.Tool, input)
+		}
+	}
+	if scrub := computerFillMemory.scrubber(p.Session); scrub != nil {
+		scrubComputer(scrub, res)
+		if err != nil {
+			err = errors.New(scrubText(scrub, err.Error()))
 		}
 	}
 	return res, err
