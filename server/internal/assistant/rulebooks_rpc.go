@@ -219,8 +219,8 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 		return assistantwire.EntriesWithdrawResult{}, errors.New("entries require the manager database")
 	}
 	id := strings.TrimSpace(string(p.ID))
-	p.Status, p.Reason = strings.TrimSpace(p.Status), strings.TrimSpace(p.Reason)
-	if id == "" || p.Reason == "" || !slices.Contains([]string{"superseded", "wrong"}, p.Status) {
+	p.Status, p.Reason = assistantwire.EntryWithdrawStatus(strings.TrimSpace(string(p.Status))), strings.TrimSpace(p.Reason)
+	if id == "" || p.Reason == "" || !p.Status.Valid() {
 		return assistantwire.EntriesWithdrawResult{}, conversationsInvalid(method, "id, reason and status superseded or wrong are required")
 	}
 	target, err := st.AssistantEntry(ctx, id)
@@ -244,7 +244,7 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 	rec.Rule = &rule
 	rec.ID = rulebookRecordID("withdraw", w.extension, p.IdempotencyKey)
 	rec.Supersedes = target.ID
-	rec.Status = p.Status
+	rec.Status = string(p.Status)
 	rec.At = time.Time{}
 	rec.ExpiresAt = nil
 	rec.ExtID = ""
@@ -260,7 +260,7 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 		return assistantwire.EntriesWithdrawResult{}, &rpc.Error{Code: assistantwire.CodeConflict, Message: method + ": idempotency_key was used for another entry"}
 	}
 	if !out.Deduplicated {
-		s.rulebookChanged(target.ID, out.Entry.ID, p.Status, cfg.Slug, out.Entry.Scope.Personal)
+		s.rulebookChanged(target.ID, out.Entry.ID, string(p.Status), cfg.Slug, out.Entry.Scope.Personal)
 	}
 	rid := assistantwire.LedgerEntryID(out.Entry.ID)
 	return assistantwire.EntriesWithdrawResult{Entry: out.Entry, ID: rid, HeadID: rid}, nil

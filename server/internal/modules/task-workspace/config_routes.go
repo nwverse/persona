@@ -1,18 +1,10 @@
 package taskworkspace
 
 import (
-	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/modapi"
 )
-
-type configRoute struct {
-	method, path string
-	handle       http.HandlerFunc
-}
 
 type directionsResponse struct {
 	Manager    modapi.WorkspaceManagerID   `json:"manager"`
@@ -46,13 +38,13 @@ type repositoryProvidersResponse struct {
 	Providers []modapi.WorkspaceRepositoryProvider `json:"providers"`
 }
 
-func configRoutes(p modapi.WorkspaceConfigPort) []configRoute {
-	return []configRoute{
-		{"GET", "/directions", serveConfig(p, func(r *http.Request) (directionsResponse, error) {
+func configRoutes(p modapi.WorkspaceConfigPort) []workspaceRoute {
+	return []workspaceRoute{
+		{"GET", "/directions", serveWorkspace(p, func(r *http.Request) (directionsResponse, error) {
 			list, err := p.Directions(r.Context())
 			return directionsResponse{p.Manager(), list}, err
 		})},
-		{"GET", "/directions/{id}", serveConfig(p, func(r *http.Request) (directionResponse, error) {
+		{"GET", "/directions/{id}", serveWorkspace(p, func(r *http.Request) (directionResponse, error) {
 			item, err := p.Direction(r.Context(), directionID(r))
 			return directionResponse{p.Manager(), item}, err
 		})},
@@ -78,18 +70,18 @@ func configRoutes(p modapi.WorkspaceConfigPort) []configRoute {
 			}
 			return p.EditDirectionNotes(r.Context(), directionID(r), modapi.WorkspaceDirectionNotes{Notes: *in.Notes, NotesAt: in.NotesAt})
 		})},
-		{"POST", "/directions/{id}/end", serveConfig(p, func(r *http.Request) (directionEndResponse, error) {
+		{"POST", "/directions/{id}/end", serveWorkspace(p, func(r *http.Request) (directionEndResponse, error) {
 			ended, err := p.EndDirection(r.Context(), directionID(r))
 			return directionEndResponse{Ended: ended}, err
 		})},
-		{"GET", "/repositories", serveConfig(p, func(r *http.Request) (modapi.WorkspaceRepositoryCatalog, error) {
+		{"GET", "/repositories", serveWorkspace(p, func(r *http.Request) (modapi.WorkspaceRepositoryCatalog, error) {
 			return p.Repositories(r.Context())
 		})},
-		{"GET", "/repositories/{id}", serveConfig(p, func(r *http.Request) (repositoryResponse, error) {
+		{"GET", "/repositories/{id}", serveWorkspace(p, func(r *http.Request) (repositoryResponse, error) {
 			item, err := p.Repository(r.Context(), repositoryID(r))
 			return repositoryResponse{p.Manager(), item}, err
 		})},
-		{"GET", "/repositories/providers", serveConfig(p, func(r *http.Request) (repositoryProvidersResponse, error) {
+		{"GET", "/repositories/providers", serveWorkspace(p, func(r *http.Request) (repositoryProvidersResponse, error) {
 			return repositoryProvidersResponse{p.Manager(), p.RepositoryProviders(r.Context())}, nil
 		})},
 		{"POST", "/repositories/preview", serveConfigBody(p, func(r *http.Request, in modapi.WorkspaceRepositorySave) (repositoryResponse, error) {
@@ -98,7 +90,7 @@ func configRoutes(p modapi.WorkspaceConfigPort) []configRoute {
 		})},
 		{"POST", "/repositories", saveRepository(p)},
 		{"PUT", "/repositories/{id}", saveRepository(p)},
-		{"DELETE", "/repositories/{id}", serveConfig(p, func(r *http.Request) (receiptBody, error) {
+		{"DELETE", "/repositories/{id}", serveWorkspace(p, func(r *http.Request) (receiptBody, error) {
 			receipt, err := p.RemoveRepository(r.Context(), repositoryID(r))
 			return receiptBody{receipt}, err
 		})},
@@ -106,13 +98,13 @@ func configRoutes(p modapi.WorkspaceConfigPort) []configRoute {
 			item, err := p.RestoreRepository(r.Context(), repositoryID(r), in.Receipt)
 			return repositoryResponse{p.Manager(), item}, err
 		})},
-		{"GET", "/workspace-profiles", serveConfig(p, func(r *http.Request) (modapi.WorkspaceProfile, error) {
+		{"GET", "/workspace-profiles", serveWorkspace(p, func(r *http.Request) (modapi.WorkspaceProfile, error) {
 			return p.Profile(r.Context())
 		})},
 		{"PUT", "/workspace-profiles", serveConfigBody(p, func(r *http.Request, in modapi.WorkspaceProfileEdit) (modapi.WorkspaceProfile, error) {
 			return p.EditProfile(r.Context(), in)
 		})},
-		{"GET", "/attention-prefs", serveConfig(p, func(r *http.Request) (modapi.WorkspaceAttentionPrefs, error) {
+		{"GET", "/attention-prefs", serveWorkspace(p, func(r *http.Request) (modapi.WorkspaceAttentionPrefs, error) {
 			return p.AttentionPrefs(r.Context())
 		})},
 		{"PUT", "/attention-prefs", serveConfigBody(p, func(r *http.Request, in attentionEdit) (modapi.WorkspaceAttentionPrefs, error) {
@@ -143,40 +135,6 @@ func saveRepository(p modapi.WorkspaceConfigPort) http.HandlerFunc {
 	})
 }
 
-func serveConfig[T any](p modapi.WorkspaceConfigPort, run func(*http.Request) (T, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		out, err := run(r)
-		writeConfig(w, p, out, err)
-	}
-}
-
 func serveConfigBody[I, O any](p modapi.WorkspaceConfigPort, run func(*http.Request, I) (O, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-		dec.DisallowUnknownFields()
-		var in *I
-		err := dec.Decode(&in)
-		if err == nil {
-			_, err = dec.Token()
-			if err == io.EOF && in != nil {
-				out, runErr := run(r, *in)
-				writeConfig(w, p, out, runErr)
-				return
-			}
-		}
-		status := http.StatusBadRequest
-		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
-			status = http.StatusRequestEntityTooLarge
-		}
-		http.Error(w, http.StatusText(status), status)
-	}
-}
-
-func writeConfig[T any](w http.ResponseWriter, p modapi.WorkspaceConfigPort, out T, err error) {
-	if err != nil {
-		p.WriteError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(out)
+	return serveWorkspaceBody(p, 64<<10, run)
 }

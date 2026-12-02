@@ -208,8 +208,11 @@ export function createManagedAgentsRuntime(o = {}) {
   function dropSession(key) {
     const s = sessions.get(key)
     if (!s) return
+    s.watched = false
     s.stream?.abort()
+    s.stream = undefined
     for (const a of s.asking.values()) a.abort()
+    s.asking.clear()
     sessions.delete(key)
   }
 
@@ -240,11 +243,12 @@ export function createManagedAgentsRuntime(o = {}) {
     } catch (err) {
       s.failed = err.message
       if (err instanceof ApiError && err.status === 404) {
-        if (!s.loaded) sessions.delete(s.key) // asked about a session that is not ours (the node asks every runtime)
+        if (!s.loaded) dropSession(s.key) // asked about a session that is not ours (the node asks every runtime)
         throw new RpcError(err.message, 'not_found')
       }
       throw err
     }
+    if (stopped || sessions.get(s.key) !== s) return
     s.failed = ''
     const fresh = res.events.filter((e) => e && typeof e.id === 'string' && !s.ids.has(e.id) && typeof e.type === 'string')
     const from = s.events.length
@@ -482,6 +486,20 @@ export function createManagedAgentsRuntime(o = {}) {
 
   // --- live text -------------------------------------------------------------------------------------------------
 
+  function sleepAbortable(ms, signal) {
+    if (signal?.aborted) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      signal?.addEventListener('abort', done, { once: true })
+    })
+  }
+
   function openStream(s) {
     const p = profiles.get(s.pid)?.profile
     if (!p?.stream || s.stream || stopped) return
@@ -501,7 +519,8 @@ export function createManagedAgentsRuntime(o = {}) {
           warnOnce(`streamerr:${s.key}`, `${s.key}: ${err.message}`)
           backoff = Math.min(backoff * 2, 30_000)
         }
-        await new Promise((r) => setTimeout(r, backoff))
+        if (!s.watched || ctl.signal.aborted || stopped) break
+        await sleepAbortable(backoff, ctl.signal)
       }
       if (s.stream === ctl) s.stream = undefined
     }

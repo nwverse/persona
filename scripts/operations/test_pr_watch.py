@@ -3009,6 +3009,129 @@ class WatcherTests(unittest.TestCase):
                 env = pr_watch_common.verification_env()
                 self.assertEqual(env["GOFLAGS"], expected)
 
+    def test_temporary_verification_env_cleans_up_home_with_readonly_files(self):
+        created = []
+        with pr_watch_common.temporary_verification_env() as env:
+            home = Path(env["HOME"])
+            created.append(home)
+            self.assertTrue(home.is_dir())
+            nested = home / ".npm" / "cache"
+            nested.mkdir(parents=True)
+            artifact = nested / "entry.bin"
+            artifact.write_text("cached\n", encoding="utf-8")
+            artifact.chmod(0o444)
+            nested.chmod(0o555)
+        self.assertFalse(created[0].exists())
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with pr_watch_common.temporary_verification_env() as env:
+                home = Path(env["HOME"])
+                created.append(home)
+                self.assertTrue(home.is_dir())
+                raise RuntimeError("boom")
+        self.assertFalse(created[1].exists())
+
+    def test_pr_watch_and_repair_clean_up_ephemeral_verification_home(self):
+        seen_homes = []
+
+        def fake_verify(repo, item, worktree, config, environ=None):
+            seen_homes.append(Path(environ["HOME"]))
+            self.assertTrue(Path(environ["HOME"]).is_dir())
+            return [{"name": "check", "command": ["true"], "ok": True, "summary": "", "stdout": "", "stderr": ""}]
+
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(pr_watch, "semantic_review", return_value=[]), \
+                patch.object(pr_watch, "verify", side_effect=fake_verify), \
+                patch.object(pr_watch, "generic_merge", return_value={"state": "MERGED"}), \
+                patch.object(self.watcher, "comment"):
+            self.watcher.process("example/one", 7)
+        self.assertEqual(len(seen_homes), 1)
+        self.assertFalse(seen_homes[0].exists())
+
+        repair_homes = []
+        worktree = self.root / "wt-clean"
+        worktree.mkdir()
+
+        def fake_run(argv, cwd=None, timeout=120, environ=None, input_text=None):
+            if argv[:2] == ["git", "worktree"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            repair_homes.append(Path(environ["HOME"]))
+            self.assertTrue(Path(environ["HOME"]).is_dir())
+            return subprocess.CompletedProcess(argv, 1, "", "FAIL: TestSample\n")
+
+        with patch.object(pr_watch_repair, "checked", return_value=""), \
+                patch.object(pr_watch_repair, "run", side_effect=fake_run):
+            pr_watch_repair.main_failure_comparison(
+                "example/one", pr(), str(worktree), "FAIL: TestSample",
+                git_root=str(self.root / "checkout"), command=["bash", "scripts/ci/scripts.sh"],
+            )
+        self.assertEqual(len(repair_homes), 1)
+        self.assertFalse(repair_homes[0].exists())
+
+    def test_stop_process_closes_pipes_kills_group_after_leader_exit_and_handles_eperm(self):
+        import signal
+
+        # 1. Real subprocess pipes must be closed when stop_process handles a timeout.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+        try:
+            pr_watch_common.stop_process(proc)
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(proc.stdin.closed)
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+
+        # 2. Even if the session leader exits promptly on SIGTERM, stop_process must still SIGKILL
+        #    the process group so detached descendants cannot linger, and close every pipe.
+        class FakeStream:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self.returncode = None
+                self.stdin = FakeStream()
+                self.stdout = FakeStream()
+                self.stderr = FakeStream()
+                self.waits = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                self.returncode = -signal.SIGTERM
+                return self.returncode
+
+        signals = []
+        fake = FakeProc(424242)
+        with patch.object(os, "killpg", side_effect=lambda pid, sig: signals.append((pid, sig))):
+            pr_watch_common.stop_process(fake)
+        self.assertEqual(signals, [(424242, signal.SIGTERM), (424242, signal.SIGKILL)])
+        self.assertTrue(fake.stdin.closed and fake.stdout.closed and fake.stderr.closed)
+
+        # 3. macOS raises PermissionError (EPERM) from killpg when all group members are zombies;
+        #    stop_process must still reap the process and close all pipes instead of crashing.
+        eperm_proc = FakeProc(515151)
+        with patch.object(os, "killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            pr_watch_common.stop_process(eperm_proc)
+        self.assertGreaterEqual(eperm_proc.waits, 1)
+        self.assertTrue(eperm_proc.stdin.closed and eperm_proc.stdout.closed and eperm_proc.stderr.closed)
+
     def test_go_vet_clears_unused_linker_flag(self):
         names = ["server/internal/agents/cache_test.go"]
         with tempfile.TemporaryDirectory() as directory:

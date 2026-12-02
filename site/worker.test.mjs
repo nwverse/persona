@@ -607,6 +607,83 @@ test("/extensions/icons/<id> returns 502 on mid-stream body failure and rejects 
   assert.equal(await chunkedLarge.text(), "icon too large");
 });
 
+test("/extensions/icons/<id> aborts oversized streamed icons early and catalog refresh cancels non-OK bodies", async () => {
+  edge();
+  let mode = "chunked-stream";
+  let pulled = 0;
+  let iconCancelled = 0;
+  let catalogCancelled = 0;
+  upstream((url) => {
+    if (url.endsWith("persona-extensions.json")) {
+      if (mode === "catalog-error") {
+        const body = new ReadableStream({
+          cancel() {
+            catalogCancelled++;
+          },
+        }, { highWaterMark: 0 });
+        return new Response(body, { status: 502 });
+      }
+      return Response.json(index([entry("github", "GitHub", { icon_url: "https://icons.example/gh.png" })]));
+    }
+    if (mode === "multi-chunk-ok") {
+      const parts = [new Uint8Array([0x89, 0x50, 0x4e, 0x47]), new Uint8Array([0x0d, 0x0a, 0x1a, 0x0a])];
+      let i = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (i < parts.length) controller.enqueue(parts[i++]);
+          else controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    }
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        pulled++;
+        sent++;
+        if (sent <= 10) controller.enqueue(new Uint8Array(200 * 1024));
+        else controller.close();
+      },
+      cancel() {
+        iconCancelled++;
+      },
+    }, { highWaterMark: 0 });
+    const headers = { "content-type": "image/png" };
+    if (mode === "lying-length") headers["content-length"] = "1024";
+    return new Response(body, { headers });
+  });
+  const icon = () => worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+
+  // Chunked icon without Content-Length: stops on chunk 3 (600 KiB > 512 KiB) instead of buffering all 10 chunks (2 MiB).
+  const chunked = await icon();
+  assert.equal(chunked.status, 502);
+  assert.equal(await chunked.text(), "icon too large");
+  assert.equal(pulled, 3, "must stop pulling chunks once cumulative size exceeds 512 KiB");
+  assert.equal(iconCancelled, 1, "oversized streamed icon body must be cancelled");
+
+  // Under-declared Content-Length still enforces the streaming byte cap and cancels upstream.
+  pulled = 0;
+  mode = "lying-length";
+  const lying = await icon();
+  assert.equal(lying.status, 502);
+  assert.equal(await lying.text(), "icon too large");
+  assert.equal(pulled, 3, "must stop pulling chunks even when Content-Length under-declares");
+  assert.equal(iconCancelled, 2);
+
+  // Valid multi-chunk icon is reassembled intact.
+  mode = "multi-chunk-ok";
+  const ok = await icon();
+  assert.equal(ok.status, 200);
+  assert.deepEqual(new Uint8Array(await ok.arrayBuffer()), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+  // Non-OK catalog response cancels its unread body.
+  edge();
+  mode = "catalog-error";
+  const unavailable = await catalog();
+  assert.equal(unavailable.status, 503);
+  assert.equal(catalogCancelled, 1, "non-OK catalog upstream body must be cancelled");
+});
+
 test("the page itself and other /extensions paths are static files", async () => {
   for (const p of ["/extensions/", "/extensions", "/extensions/icons/a/b", "/extensions/catalog.json.bak"]) {
     const r = await worker.fetch(new Request("https://site.example" + p), { ASSETS: assets }, {});
@@ -829,4 +906,55 @@ test("localized 404 subrequests ignore the missing URL's validators and ranges",
   } });
   assert.equal(unavailable.status, 404);
   assert.equal(await unavailable.text(), "original missing", "a non-200 error asset is never relabeled as a full 404");
+});
+
+test("localized 404 handling cancels discarded asset response bodies", async () => {
+  const trackedResponse = (text, status) => {
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { response: new Response(stream, { status }), isCancelled: () => cancelled };
+  };
+
+  // Path 1: localized 404 succeeds (200) -> original 404 body must be cancelled.
+  const orig1 = trackedResponse("default 404", 404);
+  const localized1 = trackedResponse("English 404", 200);
+  const res1 = await worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+    fetch: async (req) => new URL(req.url).pathname === "/en/404.html" ? localized1.response : orig1.response,
+  } });
+  assert.equal(res1.status, 404);
+  assert.equal(await res1.text(), "English 404");
+  assert.equal(orig1.isCancelled(), true, "original 404 body should be cancelled when replaced");
+  assert.equal(localized1.isCancelled(), false);
+
+  // Path 2: localized 404 returns non-200 -> discarded notFound body must be cancelled.
+  const orig2 = trackedResponse("original 404", 404);
+  const localized2 = trackedResponse("service error", 503);
+  const res2 = await worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+    fetch: async (req) => new URL(req.url).pathname === "/en/404.html" ? localized2.response : orig2.response,
+  } });
+  assert.equal(res2.status, 404);
+  assert.equal(await res2.text(), "original 404");
+  assert.equal(localized2.isCancelled(), true, "non-200 localized 404 body should be cancelled on fallback");
+  assert.equal(orig2.isCancelled(), false);
+
+  // Path 3: localized 404 fetch rejects -> original 404 body must still be cancelled.
+  const orig3 = trackedResponse("default 404", 404);
+  await assert.rejects(
+    worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+      fetch: async (req) => {
+        if (new URL(req.url).pathname === "/en/404.html") throw new Error("assets unavailable");
+        return orig3.response;
+      },
+    } }),
+    /assets unavailable/,
+  );
+  assert.equal(orig3.isCancelled(), true, "original 404 body should be cancelled when localized fetch throws");
 });

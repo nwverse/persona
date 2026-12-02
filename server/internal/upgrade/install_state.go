@@ -59,6 +59,7 @@ type InstallPhase struct{ name string }
 const (
 	noAttempt       = ""
 	prepared        = "prepared"
+	quiesced        = "quiesced"
 	rollingBack     = "rolling_back"
 	mayCommit       = "may_commit"
 	committed       = "committed"
@@ -69,6 +70,7 @@ const (
 
 func NoAttempt() InstallPhase         { return InstallPhase{noAttempt} }
 func Prepared() InstallPhase          { return InstallPhase{prepared} }
+func Quiesced() InstallPhase          { return InstallPhase{quiesced} }
 func RollingBack() InstallPhase       { return InstallPhase{rollingBack} }
 func MayCommit() InstallPhase         { return InstallPhase{mayCommit} }
 func Committed() InstallPhase         { return InstallPhase{committed} }
@@ -89,7 +91,7 @@ type SwitchIntent struct {
 }
 
 func NewSwitchIntent(candidate CandidateID, backup string, databases, previousPrograms []string) (SwitchIntent, error) {
-	m := installMaterial{candidate.id, backup, slices.Clone(databases), slices.Clone(previousPrograms)}
+	m := installMaterial{Candidate: candidate.id, Backup: backup, Databases: slices.Clone(databases), PreviousPrograms: slices.Clone(previousPrograms)}
 	if err := m.validate(); err != nil {
 		return SwitchIntent{}, err
 	}
@@ -98,16 +100,30 @@ func NewSwitchIntent(candidate CandidateID, backup string, databases, previousPr
 
 func (i SwitchIntent) CandidateID() CandidateID { return CandidateID{i.material.Candidate} }
 
+// WithCutover binds the old process's database selection to the one candidate that may carry it out.
+func (i SwitchIntent) WithCutover(plan CutoverPlan, build int64) SwitchIntent {
+	i.material.Changes, i.material.Build = slices.Clone(plan.changes), build
+	return i
+}
+
+func (i SwitchIntent) Cutover() CutoverPlan { return CutoverPlan{slices.Clone(i.material.Changes)} }
+
+func (i SwitchIntent) IsCutoverBuild(build int64) bool {
+	return i.material.Build > 0 && i.material.Build == build
+}
+
 // RecoveryMaterial is the local backup location, affected database labels and saved previous program paths.
 func (i SwitchIntent) RecoveryMaterial() (string, []string, []string) {
 	return i.material.Backup, slices.Clone(i.material.Databases), slices.Clone(i.material.PreviousPrograms)
 }
 
 type installMaterial struct {
-	Candidate        string   `json:"candidate_id"`
-	Backup           string   `json:"backup"`
-	Databases        []string `json:"databases"`
-	PreviousPrograms []string `json:"previous_programs"`
+	Candidate        string           `json:"candidate_id"`
+	Backup           string           `json:"backup"`
+	Databases        []string         `json:"databases"`
+	PreviousPrograms []string         `json:"previous_programs"`
+	Changes          []databaseChange `json:"cutover,omitempty"`
+	Build            int64            `json:"candidate_build,omitempty"`
 }
 
 func (m installMaterial) validate() error {
@@ -123,6 +139,9 @@ func (m installMaterial) validate() error {
 		if !filepath.IsAbs(path) {
 			return errors.New("switch intent requires absolute previous program paths")
 		}
+	}
+	if len(m.Changes) != 0 && m.Build <= 0 {
+		return errors.New("a database cutover must name the candidate build")
 	}
 	return nil
 }
@@ -194,8 +213,18 @@ func blockedInstallStatus() InstallStatus {
 	return InstallStatus{installRecord{Phase: recoveryBlocked}}
 }
 
-// Begin records the completed backup and intended switch before any candidate can acquire commit permission.
+// Begin records the intended switch before any candidate can acquire commit permission.
 func (s InstallState) Begin(intent SwitchIntent) (AttemptID, error) {
+	return s.begin(intent, nil)
+}
+
+// BeginCutover binds the supervisor's pending record before publishing the switch intent. The installer may
+// replace its programs only after this succeeds. A crash before the intent leaves the previous programs in place.
+func (s InstallState) BeginCutover(intent SwitchIntent, savePending func(AttemptID) error) (AttemptID, error) {
+	return s.begin(intent, savePending)
+}
+
+func (s InstallState) begin(intent SwitchIntent, savePending func(AttemptID) error) (AttemptID, error) {
 	if err := intent.material.validate(); err != nil {
 		return AttemptID{}, err
 	}
@@ -210,6 +239,11 @@ func (s InstallState) Begin(intent SwitchIntent) (AttemptID, error) {
 		return AttemptID{}, ErrInstallTransition
 	}
 	r := installRecord{installFormat, newInstallID(), prepared, intent.material}
+	if savePending != nil {
+		if err := savePending(AttemptID{r.AttemptID}); err != nil {
+			return AttemptID{}, err
+		}
+	}
 	// Keep the recovery material independently, so a damaged attempt still has a readable backup inventory.
 	if err := s.saveDiagnostic(r, ""); err != nil {
 		return AttemptID{}, err
@@ -223,13 +257,21 @@ func (s InstallState) Begin(intent SwitchIntent) (AttemptID, error) {
 // ClaimRollback durably excludes commit for this attempt before the caller restores the previous program.
 // Repeating the same claim resumes pre-commit rollback after a crash. A caller holding a stale ID gets no grant.
 func (s InstallState) ClaimRollback(expected AttemptID) (RollbackVerdict, error) {
+	return s.claimRollback(expected, nil)
+}
+
+func (s InstallState) claimRollback(expected AttemptID, restore func() error) (RollbackVerdict, error) {
 	unlock, err := s.lock(false)
 	if err != nil {
 		return RollbackBlocked(), err
 	}
 	var r installRecord
 	if unlock != nil {
-		defer unlock()
+		defer func() {
+			if unlock != nil {
+				unlock()
+			}
+		}()
 		if r, err = s.loadLocked(); err != nil {
 			return RollbackBlocked(), err
 		}
@@ -237,20 +279,35 @@ func (s InstallState) ClaimRollback(expected AttemptID) (RollbackVerdict, error)
 	if expected.id != r.AttemptID {
 		return RollbackBlocked(), ErrInstallTransition
 	}
+	var verdict RollbackVerdict
 	switch r.Phase {
 	case noAttempt:
-		return OrdinaryRollback(), nil
-	case prepared:
+		verdict = OrdinaryRollback()
+	case prepared, quiesced:
 		r.Phase = rollingBack
 		if err := s.saveAttempt(r); err != nil {
 			return RollbackBlocked(), err
 		}
-		return PreviousProgramRollback(), nil
+		verdict = PreviousProgramRollback()
 	case rollingBack:
-		return PreviousProgramRollback(), nil
+		verdict = PreviousProgramRollback()
 	default:
 		return RollbackBlocked(), nil
 	}
+	if restore == nil {
+		return verdict, nil
+	}
+	if verdict == OrdinaryRollback() && unlock != nil {
+		unlock()
+		unlock = nil
+	}
+	if err := restore(); err != nil {
+		return verdict, err
+	}
+	if verdict == PreviousProgramRollback() {
+		return verdict, s.savePhase(r, resolved)
+	}
+	return verdict, nil
 }
 
 // RollbackPrograms claims the rollback before replacing any program. A failed restore keeps the claim and
@@ -264,26 +321,28 @@ func (s InstallState) RollbackPrograms(expected string, restore func() error) er
 			return ErrInstallState
 		}
 	}
-	verdict, err := s.ClaimRollback(id)
-	if err != nil {
+	// Keep the claim locked until the programs have been restored. Concurrent supervisors can never rewrite
+	// the same program preimages or retire the same attempt underneath each other.
+	verdict, err := s.claimRollback(id, restore)
+	if verdict == RollbackBlocked() {
 		return errors.Join(ErrInstallState, err)
 	}
-	if verdict == RollbackBlocked() {
-		return ErrInstallState
-	}
-	if err := restore(); err != nil {
-		return err
-	}
-	if verdict == PreviousProgramRollback() {
-		return s.Resolve(id)
-	}
-	return nil
+	return err
 }
 
 // MarkMayCommit grants commit permission exactly once, after the marker and its recovery checklist are durable.
 // Every error means the caller must refrain from starting the database transaction.
 func (s InstallState) MarkMayCommit(id AttemptID) error {
 	return s.transition(id, mayCommit, prepared)
+}
+
+// MarkQuiesced records that the previous process finished its shutdown writes and closed its database.
+func (s InstallState) MarkQuiesced(id AttemptID) error {
+	return s.transition(id, quiesced, prepared)
+}
+
+func (s InstallState) markCutoverMayCommit(id AttemptID) error {
+	return s.transition(id, mayCommit, quiesced)
 }
 
 // RecordCommitted records proof that the controlled database work committed.
@@ -318,6 +377,13 @@ func (s InstallState) transition(id AttemptID, next string, allowed ...string) e
 	if id.id == "" || id.id != r.AttemptID || !slices.Contains(allowed, r.Phase) {
 		return ErrInstallTransition
 	}
+	if (next == quiesced && len(r.Changes) == 0) || (next == mayCommit && len(r.Changes) != 0 && r.Phase != quiesced) {
+		return ErrInstallTransition
+	}
+	return s.savePhase(r, next)
+}
+
+func (s InstallState) savePhase(r installRecord, next string) error {
 	r.Phase = next
 	if err := s.saveAttempt(r); err != nil {
 		return err
@@ -375,7 +441,7 @@ func (s InstallState) loadLocked() (installRecord, error) {
 			switch r.Phase {
 			case resolved:
 				return installRecord{}, nil
-			case prepared, rollingBack:
+			case prepared, quiesced, rollingBack:
 				return r, nil
 			case mayCommit, committed, commitUnknown:
 				// The process may have stopped after writing the authoritative phase and before updating the checklist.
