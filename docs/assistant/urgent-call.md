@@ -100,6 +100,11 @@ the owner's words) and used again for every call about the same review; its call
 When that conversation cannot start (the assistant's computer is offline), the call rings without one. An iPhone app
 from before #19127 shows the call as an urgent one and reads its title and conversation as it would any.
 
+On the iPhone (`UrgentCallCenter`, `UrgentCallSession`) a review call is named for the meeting, adds no "Missed urgent
+call" notice (the module's push says it), and, once answered, is handed to the weekly-review module, which walks the
+review with the session's voice ([weekly-review.md](weekly-review.md) "On the iPhone"); the session ends it at
+`max_seconds`. PushKit stays registered while a review meeting is booked, urgent calls on or off (`UrgentCallPush`).
+
 ### Voice approval
 
 On the call the owner may approve the call's own card, plans and tool permissions included, by voice: Persona reads the decision back and it counts only after the owner says "confirm". Every other card still needs a tap.
