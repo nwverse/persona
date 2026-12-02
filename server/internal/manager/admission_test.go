@@ -101,7 +101,10 @@ func TestJoinAcceptsAnAbsentDatabaseWithoutCreatingIt(t *testing.T) {
 	if base == "" {
 		t.Skip("requires a disposable PostgreSQL cluster")
 	}
-	url := dbtest.Scratch(base)
+	url, err := db.WithDatabase(base, dbtest.Scratch(base))
+	if err != nil {
+		t.Fatal(err)
+	}
 	j := &joinHub{}
 	srv := httptest.NewServer(j)
 	defer srv.Close()
