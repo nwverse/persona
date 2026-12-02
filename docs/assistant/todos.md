@@ -286,19 +286,33 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
 
-Counts describe all visible matches before pagination. `open` counts each
-nonterminal task, including deferred tasks. `closed` counts each done or
-cancelled task. `needs_you` counts open tasks in Needs you, excluding quiet
-tasks and decisions that can wait.
+Use the optional `filter` to select which tasks can appear on a page.
+
+- `active` includes all nonterminal tasks.
+- `needs_you` includes tasks whose Core phase is `needs_you`.
+- `closed` includes tasks whose Core phase is `done` or `cancelled`.
+
+Omit `filter` or leave it empty to page through all visible tasks together.
+Keep the same filter when following a cursor. An unsupported value returns
+`400 invalid_task_filter`.
+
+Every page includes totals across the full visible list. `open` counts the
+active tasks and `closed` counts done and cancelled tasks. `needs_you` counts
+all tasks whose Core phase is `needs_you`, including a decision that can wait
+or a quiet task whenever it has that phase.
 
 Use `X-Persona-Manager` or `?manager=` to choose one Manager. A detail, timeline
 or image read without a selector uses the default Manager. Unqualified device
-list and revision reads aggregate the participating Managers. If any
-participant lacks the contract, the Hub returns `409 tasks_contracts_unavailable`.
-A failed participant prevents the Hub from issuing a cursor for an incomplete
-page. A missing or hidden task returns `404 task_not_found`.
+list and revision reads aggregate the online Managers that offer the read
+contract. Each Manager applies the filter to its page and supplies its full
+visible totals. The Hub sums those totals and uses the same order and page limit
+to merge the pages. During a rolling upgrade, older Managers can return mixed
+pages because they ignore the filter. A failed participant prevents the Hub
+from issuing a cursor for an incomplete page. A missing or hidden task returns
+`404 task_not_found`.
 
-The list's `ETag` identifies one page. `X-Persona-Tasks-Revision`, when present,
+The list's `ETag` identifies the returned page, including its filtered rows.
+`X-Persona-Tasks-Revision`, when present,
 identifies the full snapshot and can be reused in `If-None-Match` on the revision
 route. The Hub includes the participant identities in the merged revision. An
 extension granted `todos.read` can list and read visible tasks and timeline

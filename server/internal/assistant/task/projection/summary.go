@@ -67,15 +67,14 @@ func waitOf(wait *assistantwire.TodoWait, gate bool) *assistantwire.CoreTaskWait
 	}
 }
 
-// Count adds one visible, flat row. Only terminal phases are closed. Quiet work
-// and decisions that can wait use the same attention rule as the existing view.
-func Count(c *assistantwire.TaskListCounts, phase assistantwire.CoreTaskPhase, view assistantwire.TodoSummary, quiet bool) {
-	if phase == assistantwire.CoreTaskPhaseDone || phase == assistantwire.CoreTaskPhaseCancelled {
+// Count adds one visible row using the phase reported by the Core list.
+func Count(c *assistantwire.TaskListCounts, phase assistantwire.CoreTaskPhase) {
+	if assistantwire.TaskListFilterClosed.Matches(phase) {
 		c.Closed++
 		return
 	}
 	c.Open++
-	if view.Section == assistantwire.TodoListSectionNeedsYou && !quiet {
+	if phase == assistantwire.CoreTaskPhaseNeedsYou {
 		c.NeedsYou++
 	}
 }

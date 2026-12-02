@@ -118,6 +118,7 @@ func (h *Hub) mergeTaskList(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusBadRequest, assistantwire.TaskPageErrorCode(err), err)
 		return
 	}
+	// Forward the original query so each Manager filters before paging and returns its full visible counts.
 	answers, merged := h.taskReadAnswers(w, r)
 	if !merged {
 		return
