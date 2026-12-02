@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -85,5 +87,91 @@ func TestOwnerPassWithMergedDeliveryAndOfflineAgent(t *testing.T) {
 	got := todoNow(s, todo.ID)
 	if got.DoneAt == nil || got.Supervision.State != reviewAccepted {
 		t.Fatalf("Pass did not close task: %+v", got)
+	}
+}
+
+// Multiple review rounds and an earlier criterion approval preserve the whole-task Pass.
+// An actual delivery revision change still requires a fresh supervisor review.
+func TestOwnerPassRepositoryBackedRound(t *testing.T) {
+	for _, scenario := range []string{"current proof", "repository metadata after review", "offset ask", "unmerged current delivery"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			store := repositorystore.New(todoTestDB(t))
+			s, f, todo, _, _ := conclusionServiceOn(t, store, false)
+			s.deploy.forge = &fakeForge{merged: true}
+			const pr = "https://github.com/example/app/pull/42"
+			if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: pr, Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
+				t.Fatal(err)
+			}
+			s.setTaskStage(ctx, todo.ID, "deploy", pr)
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				v.DoneWhen = []string{"The page works", "The regression passes", "The PR is merged", "The result is documented"}
+				return true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			waitsForReview(t, s, f, todo.ID, "Ready for owner verification")
+			f.judge = `{"changed":"Updated layout","link":"","how":"Inspect task"}`
+			for range 2 {
+				reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
+			}
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				at := time.Now().Add(-time.Hour).UTC()
+				v.Criteria[0].By = "user"
+				v.Criteria[0].At = &at
+				return true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "repository metadata after review" || scenario == "unmerged current delivery" {
+				saved, err := store.TodoRepositories(ctx, todo.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				updated, err := store.SetTodoRepositoryLinks(ctx, todo.ID, saved.Repositories[0].RepoID, repository.LinksInput{ExpectedRevision: &saved.Revision, Links: []repository.LinkInput{{URL: pr, Title: "Merged delivery", Role: repository.LinkRoleDelivery}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				proof := triageLatestReview(todoNow(s, todo.ID).Supervision).VerifiedDelivery
+				if proof == nil || proof.RepoRevision == nil || updated.Revision <= *proof.RepoRevision {
+					t.Fatal("fixture did not retain an older delivery snapshot")
+				}
+				t.Logf("deferred repository revision=%d; current revision=%d; first criterion approved by user", *proof.RepoRevision, updated.Revision)
+			}
+			if scenario == "offset ask" {
+				s.accept.mu.Lock()
+				a := s.accept.asks[todo.ID]
+				a.AskedAt = a.AskedAt.In(time.FixedZone("fixture", 8*60*60))
+				err := s.saveAcceptErrLocked(ctx)
+				s.accept.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "unmerged current delivery" {
+				s.deploy.forge = &fakeForge{}
+			}
+			f.setSessions("box")
+			ask := askOf(s, todo.ID)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+todo.ID+"/accept", strings.NewReader(`{"asked_at":"`+ask.AskedAt.Format(timeKeyLayout)+`"}`)))
+			if scenario == "unmerged current delivery" || scenario == "repository metadata after review" {
+				code := "todo_accept_delivery_changed"
+				if rec.Code != 422 || !strings.Contains(rec.Body.String(), code) {
+					t.Fatalf("unsafe Pass: %d %s", rec.Code, rec.Body.String())
+				}
+				if todoNow(s, todo.ID).DoneAt != nil || !askOf(s, todo.ID).AcceptedAt.IsZero() {
+					t.Fatal("refused Pass consumed the round")
+				}
+			} else {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("repository-backed owner Pass: %d %s", rec.Code, rec.Body.String())
+				}
+				got := todoNow(s, todo.ID)
+				if got.DoneAt == nil || got.Supervision.State != reviewAccepted || got.Supervision.Criteria[0].By != "user" {
+					t.Fatalf("Pass lost completion or the earlier criterion approval: %+v", got)
+				}
+			}
+		})
 	}
 }
