@@ -377,3 +377,7 @@ Apple builds, where a cold build costs the most:
   run the read-only `personad extension list` in that same environment and print and verify the home and address again
   (the list itself does not print them), as `scripts/ci/core-sample.py` does; the smoke scripts start their hubs with a
   clean environment for the same reason.
+
+- An explicitly reported delivery PR can originate from a child clone while the session keeps a non-Git cwd
+  (#21201). Resolve that URL and the authenticated author independently; automatic report discovery must still require
+  checkout/native-action proof, so deployment reports cannot adopt other tasks' PRs merely by mentioning them.
