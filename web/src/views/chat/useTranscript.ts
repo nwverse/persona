@@ -422,11 +422,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     let latest = cached?.items ?? [];
     let latestMore = cached?.hasMore ?? false;
     let prefixReplay: { through: number; nextFrom: number } | undefined;
-    let pendingItems: Item[] = []; // pushes after the HTTP request started win over its answer
-    let pendingContinuations: { toSeq?: number; items: Item[] }[] = [];
-    let pendingSpans: { from?: number; to?: number; first?: number; last?: number; more?: boolean }[] = [];
+    type PendingFrame = { items: Item[]; from?: number; to?: number; first?: number; last?: number; more?: boolean };
+    let pendingFrames: PendingFrame[] = []; // pushes after the HTTP request started win over its answer
     let pendingHistory = "";
-    let fullRewrite: { history: string; toSeq: number } | null = null;
     // The first read was refused as not_loaded (isNotLoaded): the chat keeps loading until the subscribe's items come,
     // instead of showing the refusal for the second or three the load takes (#8321). It shows the refusal, with Retry,
     // only when none came within a read's time (this timer): past the hub's own limits for a backlog (the watch's, then
@@ -454,9 +452,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     };
     const clearPending = (nextHistory = "") => {
       replacementReplay = undefined;
-      pendingItems = [];
-      pendingContinuations = [];
-      pendingSpans = [];
+      pendingFrames = [];
       pendingHistory = nextHistory;
       pendingDelta = undefined;
       pendingEnd = false;
@@ -502,9 +498,14 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     };
     const recordPending = (e: Pick<ItemsEvent, "items" | "from_seq" | "to_seq" | "more_after">) => {
       const b = e.items ?? [];
-      pendingItems = mergeItems(pendingItems, b);
       if (b.length || e.from_seq !== undefined || e.to_seq !== undefined || e.more_after) {
-        pendingSpans.push({ from: e.from_seq, to: e.to_seq, first: b[0]?.seq, last: b.at(-1)?.seq, more: e.more_after });
+        let first: number | undefined;
+        let last: number | undefined;
+        for (const item of b) {
+          if (first === undefined || item.seq < first) first = item.seq;
+          if (last === undefined || item.seq > last) last = item.seq;
+        }
+        pendingFrames.push({ items: b, from: e.from_seq, to: e.to_seq, first, last, more: e.more_after });
       }
     };
     const remember = (batch: Item[], gap = false) => {
@@ -522,7 +523,6 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       authoritative = false;
       ready = false;
       latest = [];
-      fullRewrite = null;
       prefixReplay = undefined;
       clearPending(nextHistory);
       void preloadReconcile();
@@ -741,7 +741,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       const known = replacing.current ? pendingHistory : history.current;
       if (e.history && known && e.history !== known) {
         if (e.fallback && itemsRef.current.length > 0) { markPartial(true); return; }
-        if (!replacing.current && e.has_more !== undefined && !e.fallback) {
+        if (!replacing.current && e.has_more !== undefined && !e.fallback && !e.more_after && !(e.from_seq === 0 && e.has_more)) {
           commitPage(e, true);
           endRefused();
           return;
@@ -757,28 +757,8 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         // chunk carries has_more while every chunk keeps backlog, so that flag drops the continuations too.
         // The replacement's own page or a replay carrying its token settles the history.
         if ((e.has_more !== undefined || e.backlog) && !e.history) return;
-        const eventHistory = e.history || pendingHistory || history.current;
-        if (e.has_more === undefined && !e.backlog && e.from_seq === 0) {
-          fullRewrite = { history: eventHistory, toSeq: e.to_seq ?? (e.items?.at(-1)?.seq ?? 0) };
-          return;
-        }
-        if (
-          e.has_more === undefined &&
-          !e.backlog &&
-          fullRewrite &&
-          eventHistory === fullRewrite.history &&
-          e.from_seq === fullRewrite.toSeq
-        ) {
-          fullRewrite.toSeq = e.to_seq ?? (e.items?.at(-1)?.seq ?? fullRewrite.toSeq);
-          const b = e.items ?? [];
-          if (b.length) pendingContinuations.push({ toSeq: e.to_seq, items: b });
-          if (b.length || e.from_seq !== undefined || e.to_seq !== undefined || e.more_after) {
-            pendingSpans.push({ from: e.from_seq, to: e.to_seq, first: b[0]?.seq, last: b.at(-1)?.seq, more: e.more_after });
-          }
-          return;
-        }
         recordPending(e);
-        if (e.has_more !== undefined && !e.fallback) replacementReplay = e;
+        if (e.has_more !== undefined && !e.fallback && !e.more_after && !(e.from_seq === 0 && e.has_more)) replacementReplay = e;
         if (ready && replacementReplay) {
           // A failed/refused GET may recover from the authoritative newest page on the socket.
           commitPage(replacementReplay, true);
@@ -786,43 +766,58 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         }
         return;
       }
-      if (!e.backlog && e.has_more === undefined && e.history && e.history === history.current) {
-        // Older nodes can replay the raw transcript from zero under the same history token. Keep the newest
-        // page's window and folds, including through consecutive frames of that replay, and accept any new tail.
-        const front = latest[0];
-        if (e.from_seq === 0) {
-          prefixReplay = front && e.items?.some((item) => item.seq < front.seq)
-            ? { through: covered.current || latest.at(-1)!.seq, nextFrom: 0 }
-            : undefined;
-        }
-        if (prefixReplay && e.from_seq === prefixReplay.nextFrom) {
-          const through = prefixReplay.through;
-          const items = (e.items ?? []).filter((item) => item.seq > through);
-          prefixReplay = e.to_seq !== undefined && e.to_seq > e.from_seq && e.to_seq < through
-            ? { through, nextFrom: e.to_seq }
-            : undefined;
-          e = { ...e, items };
+      if (e.has_more === undefined) {
+        // Older or un-upgraded nodes can replay the raw transcript from zero across many frames (either under the
+        // same history token or continuing a history-switch replay after the folded latest page committed). Keep the
+        // loaded partial window and folds contiguous, ignore gapped early replay frames, and accept any new tail.
+        const latestFirstSeq = latest[0]?.seq ?? itemsRef.current[0]?.seq;
+        const windowFirstSeq = itemsRef.current[0]?.seq ?? latest[0]?.seq;
+        const sameHistory = !e.history || !history.current || e.history === history.current;
+        if (sameHistory && windowFirstSeq !== undefined) {
+          const raw = e.items ?? [];
+          let rawMin: number | undefined;
+          let rawMax: number | undefined;
+          for (const item of raw) {
+            if (rawMin === undefined || item.seq < rawMin) rawMin = item.seq;
+            if (rawMax === undefined || item.seq > rawMax) rawMax = item.seq;
+          }
+          const throughBase = covered.current || latest.at(-1)?.seq || itemsRef.current.at(-1)?.seq || 0;
+          if (!e.backlog && e.from_seq === 0 && latestFirstSeq !== undefined) {
+            prefixReplay = rawMin !== undefined && rawMin < latestFirstSeq && throughBase > 0
+              ? { through: throughBase, nextFrom: 0 }
+              : undefined;
+          }
+          if (prefixReplay && e.from_seq === prefixReplay.nextFrom) {
+            const through = prefixReplay.through;
+            const tail = raw.filter((item) => item.seq > through);
+            prefixReplay = e.to_seq !== undefined && e.to_seq > e.from_seq && e.to_seq < through
+              ? { through, nextFrom: e.to_seq }
+              : undefined;
+            if (!tail.length && (e.to_seq === undefined || e.to_seq <= covered.current)) return;
+            e = { ...e, items: tail };
+          } else if (hasMoreRef.current) {
+            const frameEnd = rawMax ?? e.to_seq;
+            // While older history is unloaded (has_more=true), ignore early replay continuation frames that end
+            // strictly before the loaded window so they cannot create a middle gap or drag historyFrom backward.
+            if (frameEnd !== undefined && frameEnd < windowFirstSeq) {
+              if (e.to_seq !== undefined && e.to_seq < throughBase) {
+                prefixReplay = { through: throughBase, nextFrom: e.to_seq };
+              }
+              return;
+            }
+            if (rawMin !== undefined && rawMin < windowFirstSeq) {
+              const cutoff = e.from_seq !== undefined && e.from_seq < windowFirstSeq && throughBase > 0 ? throughBase : windowFirstSeq - 1;
+              const tail = raw.filter((item) => item.seq > cutoff);
+              if (e.to_seq !== undefined && e.to_seq < throughBase) {
+                prefixReplay = { through: throughBase, nextFrom: e.to_seq };
+              }
+              if (!tail.length && (e.to_seq === undefined || e.to_seq <= covered.current)) return;
+              e = { ...e, items: tail };
+            }
+          }
         }
       }
       const batch = e.items ?? [];
-      const eventHistory = e.history || history.current;
-      if (
-        e.has_more === undefined &&
-        !e.backlog &&
-        fullRewrite &&
-        eventHistory === fullRewrite.history &&
-        e.from_seq === fullRewrite.toSeq &&
-        (e.to_seq ?? Infinity) <= covered.current
-      ) {
-        fullRewrite.toSeq = e.to_seq ?? fullRewrite.toSeq;
-        return;
-      }
-      if (e.has_more === undefined && hasMoreRef.current && itemsRef.current.length > 0 && batch.some((i) => i.seq < itemsRef.current[0]!.seq)) {
-        return;
-      }
-      if (e.has_more === undefined && fullRewrite && (e.to_seq ?? 0) > covered.current) {
-        fullRewrite = null;
-      }
       if (e.fallback && itemsRef.current.length > 0 && e.has_more !== undefined && batch.length > 0 && batch[batch.length - 1].seq < itemsRef.current[0].seq) {
         markPartial(true);
         return;
@@ -936,32 +931,76 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       }
       const hadAuthoritativeHistory = authoritative || everAuthoritative;
       const active = authoritative && !replacing.current && !changed;
-      const skips = !hadAuthoritativeHistory && !active && skipsCached(batch);
+      const skips = !hadAuthoritativeHistory && !active && (skipsCached(batch) || (Boolean(p.has_more) && batch.length > 0 && latest.length > 0 && batch[0].seq > latest[latest.length - 1].seq));
       const replace = replacing.current || changed || (!batch.length && !isFallback) || skips;
-      if (replace) prefixReplay = undefined;
-      const keepPushes = !(changed && !replacing.current && pendingHistory !== p.history);
+      const nextHasMore = replace || !active ? Boolean(p.has_more) : hasMoreRef.current;
       const pageFirstSeq = batch[0]?.seq;
+      let windowFirstSeq = pageFirstSeq;
+      if (!replace) {
+        const existingFirst = itemsRef.current[0]?.seq ?? latest[0]?.seq;
+        if (existingFirst !== undefined && (windowFirstSeq === undefined || existingFirst < windowFirstSeq)) {
+          windowFirstSeq = existingFirst;
+        }
+      }
       const pageTo = p.to_seq ?? Math.max(0, ...batch.map((i) => i.seq));
-      const extraPushes = keepPushes
-        ? pendingContinuations
-            .filter((c) => (c.toSeq ?? Infinity) > pageTo)
-            .flatMap((c) => c.items)
-        : [];
-      const rawPushes = keepPushes ? (extraPushes.length ? mergeItems(pendingItems, extraPushes) : pendingItems) : [];
-      const tailPushes = pageFirstSeq !== undefined ? rawPushes.filter((i) => i.seq >= pageFirstSeq) : rawPushes;
-      const pushes = p.has_more ? tailPushes : rawPushes;
-      const spans = keepPushes ? pendingSpans : [];
+      const keepPushes = !(changed && !replacing.current && pendingHistory !== p.history);
+      let pushes: Item[] = [];
+      const spans: Omit<PendingFrame, "items">[] = [];
+      let pendingReplayNext: number | undefined;
+      if (keepPushes && pendingFrames.length) {
+        if (nextHasMore && windowFirstSeq !== undefined) {
+          // A partial newest page (has_more=true) cannot merge earlier pre-window replay chunks (e.g. a multi-frame
+          // from_seq=0 replay carrying the new history): merging them opens a middle gap and pulls historyFrom back.
+          let replayNext: number | undefined;
+          for (const frame of pendingFrames) {
+            const frameEnd = frame.to ?? frame.last;
+            const startsPrefix = frame.from === 0 && ((frame.first !== undefined && frame.first < windowFirstSeq) || (frameEnd !== undefined && frameEnd < windowFirstSeq));
+            const continuesPrefix = (replayNext !== undefined && frame.from === replayNext) || (frame.from !== undefined && frame.from < windowFirstSeq);
+            if (startsPrefix || continuesPrefix) {
+              const tail = frame.items.filter((i) => i.seq > pageTo);
+              if (tail.length) pushes = mergeItems(pushes, tail);
+              if (tail.length || (frame.to !== undefined && (frame.to > pageTo || (frame.to === pageTo && frame.more)))) {
+                spans.push({ from: pageTo, to: frame.to ?? tail.at(-1)?.seq, first: tail[0]?.seq, last: tail.at(-1)?.seq, more: frame.more });
+              }
+              replayNext = frame.to !== undefined && frame.to > (frame.from ?? -1) ? frame.to : undefined;
+              continue;
+            }
+            if (frameEnd !== undefined && frameEnd < windowFirstSeq) {
+              if (frame.to !== undefined) replayNext = frame.to;
+              continue;
+            }
+            const kept = frame.items.filter((i) => i.seq >= windowFirstSeq);
+            if (kept.length) pushes = mergeItems(pushes, kept);
+            if (kept.length || (frame.to !== undefined && frame.to >= windowFirstSeq) || (frame.from !== undefined && frame.from >= windowFirstSeq)) {
+              spans.push({
+                from: frame.from !== undefined ? Math.max(frame.from, windowFirstSeq) : undefined,
+                to: frame.to,
+                first: kept[0]?.seq,
+                last: kept.at(-1)?.seq,
+                more: frame.more,
+              });
+            }
+          }
+          pendingReplayNext = replayNext;
+        } else {
+          for (const frame of pendingFrames) {
+            if (frame.items.length) pushes = mergeItems(pushes, frame.items);
+            spans.push({ from: frame.from, to: frame.to, first: frame.first, last: frame.last, more: frame.more });
+          }
+        }
+      }
+      const tailPushes = pageFirstSeq !== undefined ? pushes.filter((i) => i.seq >= pageFirstSeq) : pushes;
       const omitCommittedFallback = fromWs || Boolean(p.history?.includes(":projected:"));
       const incomingCommitted = !isFallback
         ? (p.committed_to_seq ?? (!omitCommittedFallback && (batch.length || p.to_seq !== undefined) ? pageTo : undefined))
         : undefined;
 
-      const resolveSpans = (initialCovered: number, spans: typeof pendingSpans): { nextCovered: number; pendingGap: boolean } => {
+      const resolveSpans = (initialCovered: number, list: Omit<PendingFrame, "items">[]): { nextCovered: number; pendingGap: boolean } => {
         let nextCovered = initialCovered;
         let pendingGap = false;
-        if (!spans.length) return { nextCovered, pendingGap };
-        spans.sort((a, b) => (a.from ?? (a.first !== undefined ? a.first - 1 : 0)) - (b.from ?? (b.first !== undefined ? b.first - 1 : 0)));
-        for (const s of spans) {
+        if (!list.length) return { nextCovered, pendingGap };
+        list.sort((a, b) => (a.from ?? (a.first !== undefined ? a.first - 1 : 0)) - (b.from ?? (b.first !== undefined ? b.first - 1 : 0)));
+        for (const s of list) {
           if (s.from !== undefined) {
             if (s.from > nextCovered) { pendingGap = true; break; }
             if (s.to !== undefined) nextCovered = Math.max(nextCovered, s.to);
@@ -1026,6 +1065,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           clearPending();
           // Graduated exported sequences can be lower than temporary synthetic tail sequences.
           const { nextCovered, pendingGap } = resolveSpans(pageTo, spans);
+          prefixReplay = reconciled.nextHasMore && pendingReplayNext !== undefined && pendingReplayNext < nextCovered
+            ? { through: nextCovered, nextFrom: pendingReplayNext }
+            : undefined;
           if (pendingGap) {
             covered.current = nextCovered;
             cancelSave();
@@ -1045,7 +1087,6 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           return;
         }
       }
-
       const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
       const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
       if (replace) disownReads();
@@ -1084,6 +1125,13 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         ? resolveSpans(Math.max(replace ? 0 : covered.current, pageTo), spans)
         : { nextCovered: Math.max(replace ? 0 : covered.current, pageTo), pendingGap: false };
       let pendingGap = resolvedPendingGap;
+      if (replace) {
+        prefixReplay = pendingReplayNext !== undefined && pendingReplayNext < nextCovered
+          ? { through: nextCovered, nextFrom: pendingReplayNext }
+          : undefined;
+      } else if (pendingReplayNext !== undefined && pendingReplayNext < nextCovered) {
+        prefixReplay = { through: nextCovered, nextFrom: pendingReplayNext };
+      }
       if (!isFallback && !replace && !hadAuthoritativeHistory && !active && cached?.items.some((i) => i.seq <= nextCovered) && latest.some((i) => i.seq > nextCovered + 1)) pendingGap = true;
       if (isFallback) {
         setNotLive(true);

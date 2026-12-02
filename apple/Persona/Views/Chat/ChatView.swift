@@ -935,6 +935,7 @@ struct ChatView: View {
         // Frozen: the items up to the snapshot (they are in transcript order); what comes after waits.
         let cut = branchView != nil ? items.count : (frozen.map { f in Self.prefixCount(items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? items.count)
         let allFeed = branchView?.visibleFeed ?? (style == .assistant ? ChatLines.drawnFeed(TasksStore.shared.feed(shownKey.sessionID)) : [])
+        let feedEarliest = style == .assistant && branchView?.viewingHistory != true && store.hasMore ? ChatLines.loadedFrom(items.prefix(cut)) : nil
         let kids = model.childRows(shownKey)
         scratch.childRows = kids
         let modes = branchView?.viewingHistory == true ? [] : shownModes(until: frozen == nil ? nil : items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast)
@@ -942,7 +943,7 @@ struct ChatView: View {
         let branchStamp = "\(editBranches.selectedBranch?.branchID ?? "")|\(editBranches.activeEdit?.optimisticCutItemID ?? "")|\(branchView?.visibleItems.count ?? -1)|\(branchView?.visibleItems.last?.id ?? "")|\(store.branchOverlayVersion)"
         let key = ChatScratch.LinesKey(store: "\(shownKey.machineID)/\(shownKey.sessionID)", version: frozen == nil ? store.version : cut,
                                        first: items.first?.id, live: branchView?.viewingHistory == true ? nil : (frozen == nil ? liveTurnID : frozen?.live), open: openWork,
-                                       runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed),
+                                       runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
                                        streaming: branchView?.viewingHistory == true ? false : (drawsLive && (frozen.map { !$0.text.isEmpty } ?? liveShown)),
                                        quietAgents: quietSubagents, workflowCalls: workflowCalls,
                                        day: style == .assistant ? Calendar.current.startOfDay(for: .now) : nil,
@@ -995,11 +996,11 @@ struct ChatView: View {
         }
         if style == .assistant { // docs/assistant/unified-entry.md: the hub's items, quick results, a line for each day
             if backgroundActivity {
-                lines = ChatLines.quickResults(ChatLines.mergeActivityFeed(lines, feed))
+                lines = ChatLines.quickResults(ChatLines.mergeActivityFeed(lines, feed, earliest: feedEarliest))
             } else {
                 // Dispatch links have no instruction list. Keep Persona's hand-offs as their own folded lines instead
                 // of hiding them as though a full task card still rendered them (#3711).
-                lines = ChatLines.daySections(ChatLines.quickResults(ChatLines.mergeFeed(lines, feed)))
+                lines = ChatLines.daySections(ChatLines.quickResults(ChatLines.mergeFeed(lines, feed, earliest: feedEarliest)))
             }
         }
         lines = ChatLines.sourceRuns(lines)
@@ -2241,7 +2242,19 @@ struct ChatView: View {
         return ChatAwaitingTurn.deadline(pending: store.arriving + store.pending, last: store.blocks.last)
     }
 
-    private var lastPromptID: String? { store.items.last { $0.role == "user" && $0.kind == .text }?.id }
+    private var lastPromptID: String? { store.lastPromptID }
+
+    private var userInputIndexTrigger: ChatUserInputIndexLoader.Trigger {
+        ChatUserInputIndexLoader.Trigger(
+            key: shownKey,
+            enabled: layout.on,
+            resets: store.resets,
+            latestInputID: store.latestIndexedInputID,
+            history: store.history,
+            reloading: store.isReloadingHistory,
+            config: model.api(shownKey.group)?.config
+        )
+    }
 
     /// A swipe to the right goes from files or Git back to the chat. To the left there is none: on the chat a drag to
     /// the left quotes a message (#1058); files are behind the header's folder button. On the chat it is off: there it
@@ -2341,8 +2354,11 @@ struct ChatView: View {
                     // The navigator and the arrow keep to the part of the list over the footer.
                     .overlay { if layout.on { EdgeScrubOverlay(state: scrub).padding(.bottom, under) } }
                     .modifier(EdgeScrubbing(on: layout.on, band: scrubBand, changed: scrubbed))
-                    .tabActiveTask(id: "\(shownKey)|\(store.resets)|\(lastPromptID ?? "")") {
-                        await loadUserInputIndex()
+                    .onChange(of: userInputIndexTrigger, initial: true) { _, next in
+                        scratch.inputIndexLoader().note(next)
+                    }
+                    .tabActiveTask(id: shownKey) {
+                        await runUserInputIndexLoader()
                     }
                     // not `tabActiveTask`: the app coming back to the front asks nothing (#10297)
                     .task(id: "\(shownKey)|\(session?.permissionMode ?? "")|\(session?.bypassPending == true)") {
@@ -2492,25 +2508,24 @@ struct ChatView: View {
                                  lines: currentLines(), history: store.history, revealingOlder: userScrolled)
     }
 
-    private func loadUserInputIndex() async {
-        guard layout.on, let api = model.api(shownKey.group) else { return }
-        let key = shownKey, store = store
-        for attempt in 0..<4 {
-            do {
-                let index = try await api.userInputIndex(key)
-                guard !Task.isCancelled, shownKey == key, model.api(key.group)?.config == api.config else { return }
-                guard store.history == nil || index.history == store.history else {
-                    await model.reload(key, shouldApply: { !Task.isCancelled && shownKey == key })
-                    continue
-                }
-                userInputIndex = (key, index)
-                return
-            } catch {
-                // Older/offline hubs retain the loaded-only navigator; retry only while this page is visible.
-                guard !Task.isCancelled, shownKey == key, attempt < 3 else { return }
-                try? await Task.sleep(for: .seconds(3))
+    private func runUserInputIndexLoader() async {
+        let key = shownKey, store = store, loader = scratch.inputIndexLoader()
+        loader.note(userInputIndexTrigger)
+        await loader.run(
+            for: key,
+            fetch: { targetKey in
+                guard let api = model.api(targetKey.group) else { throw CancellationError() }
+                return try await api.userInputIndex(targetKey)
+            },
+            reload: { targetKey in
+                await model.reload(targetKey, shouldApply: { !Task.isCancelled && shownKey == targetKey })
+            },
+            currentHistory: { store.history },
+            apply: { result in
+                guard shownKey == result.key else { return }
+                userInputIndex = (result.key, result.index)
             }
-        }
+        )
     }
 
     /// An Agent's chat reads its permission mode changes when it opens and when its mode changes, nothing else: not on a
@@ -8520,6 +8535,8 @@ final class ChatScratch {
         var frozen: ChatView.Frozen?
         /// The assistant conversation's feed items (TasksStore): one more is a new line.
         var feed: [String] = []
+        /// Earliest loaded transcript timestamp while `hasMore` is true (clips historical feed cards).
+        var feedEarliest: Date? = nil
         /// The running turn's next words are streaming (`ChatLines.lines`).
         var streaming = false
         /// Subagent status affects the running summary even when all cards are folded.
@@ -8597,6 +8614,14 @@ final class ChatScratch {
     var lastActivity = Date.now
     var linesKey: LinesKey?
     var lines: [ChatLine] = []
+    /// Stable coalescing loader for `GET /items?user_inputs=1&meta_only=1` (lazily created on first use; P3).
+    var userInputIndexLoader: ChatUserInputIndexLoader?
+    @MainActor func inputIndexLoader() -> ChatUserInputIndexLoader {
+        if let existing = userInputIndexLoader { return existing }
+        let created = ChatUserInputIndexLoader()
+        userInputIndexLoader = created
+        return created
+    }
     /// Folded children of the open parent, read once while the lines are built and handed to the cards.
     var childRows: [Session] = []
     /// Where each open work line's header is on screen (global midY), and the list's frame: folding or opening from
