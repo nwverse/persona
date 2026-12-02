@@ -140,7 +140,7 @@ func (h *Manager) callComputerWithSecrets(ctx context.Context, m *Machine, sessi
 		facts = append(facts, f)
 	}
 	where := computerFillApp(app.BundleID)
-	card := proto.SecretHandoffInput{Agent: app.Name, MachineName: m.name(), App: app.Name, AppID: app.BundleID}
+	card := proto.SecretHandoffInput{Agent: app.Name, MachineName: m.name(), App: app.Name, AppID: proto.AppBundleID(app.BundleID)}
 	items := make([]string, 0, len(facts))
 	for _, f := range facts {
 		if it := fillItem(f.ref); !slices.Contains(items, it) {
@@ -201,7 +201,7 @@ func (h *Manager) callComputerWithSecrets(ctx context.Context, m *Machine, sessi
 	if err != nil {
 		return fail("the values could not be handed to %s: %v", m.name(), err)
 	}
-	sec := proto.ComputerSecretFill{Ticket: ticket, App: app.BundleID}
+	sec := proto.ComputerSecretFill{Ticket: ticket, App: proto.AppBundleID(app.BundleID)}
 	for _, f := range facts {
 		sec.Items = append(sec.Items, proto.BrowserSecretItem{Ref: f.ref, Kind: f.kind})
 	}

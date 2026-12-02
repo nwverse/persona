@@ -87,7 +87,7 @@ func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (
 			return nil, fmt.Errorf("a call that fills a secret runs steps in the one app approved: %q is not allowed (name targets by role and name)", k)
 		}
 	}
-	if app, _ := args["app"].(string); app == "" || app != f.sec.App {
+	if app, _ := args["app"].(string); app == "" || app != string(f.sec.App) {
 		return nil, errors.New("a call that fills a secret runs in the app the user approved, given as app")
 	}
 	steps, ok := args["steps"].([]any)

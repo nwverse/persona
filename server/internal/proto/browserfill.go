@@ -46,9 +46,12 @@ type BrowserSecretFill struct {
 // the order their values were staged. A node without nodeproto.ComputerSecretFill does not know it.
 type ComputerSecretFill struct {
 	Ticket string              `json:"ticket"`
-	App    string              `json:"app"`
+	App    AppBundleID         `json:"app"`
 	Items  []BrowserSecretItem `json:"items"`
 }
+
+// AppBundleID is a Mac app's bundle identifier (com.example.app), as Cua Driver lists it.
+type AppBundleID string
 
 // BrowserSecretItem is one reference a browser or computer call may fill, never its value.
 type BrowserSecretItem struct {

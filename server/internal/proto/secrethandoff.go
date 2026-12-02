@@ -41,8 +41,8 @@ type SecretHandoffInput struct {
 	// App and AppID are the app a computer_run fill puts the values into, its name and bundle id
 	// (docs/extensions/secret-providers.md "Filling an app"): set only on such a fill's card. Agent is then the app's
 	// name, for apps from before.
-	App   string `json:"app,omitempty"`
-	AppID string `json:"app_id,omitempty"`
+	App   string      `json:"app,omitempty"`
+	AppID AppBundleID `json:"app_id,omitempty"`
 }
 
 // HandoffLauncherKind is what a hand-off's Agent starts through.
