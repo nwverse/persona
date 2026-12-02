@@ -193,5 +193,6 @@
   "readonly_notice": "このアシスタントは現在、読み取り専用の Core タスクのみサポートしています。",
   "meta_updated": "{time} に更新",
   "meta_created": "{time} に作成",
-  "meta_manager": "アシスタント：{name}"
+  "meta_manager": "アシスタント：{name}",
+  "view_workspace": "ボード"
 }
