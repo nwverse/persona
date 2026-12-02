@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -111,13 +112,25 @@ func (p personalTodoPort) projectOne(ctx context.Context, t Todo) (modapi.Person
 
 func personalTodoItem(t Todo, scheduleOnly bool) modapi.PersonalTodo {
 	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), Title: t.Title, Notes: t.Notes,
-		CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: t.DoneAt, DueAt: t.DueAt, DueDate: t.DueDate,
-		RemindAt: t.RemindAt, RemindedAt: t.RemindedAt, Priority: t.Priority, SomedayUntil: t.SomedayUntil,
-		RestoredAt: t.RestoredAt, ScheduleOnly: scheduleOnly}
+		CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt),
+		DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
+		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority,
+		SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt),
+		ScheduleOnly: scheduleOnly}
+}
+
+// legacyTodoDate keeps omission distinct from explicit null when handing dates to the existing plan parser.
+func legacyTodoDate(input modapi.TodoDateInput) json.RawMessage {
+	if input.IsZero() {
+		return nil
+	}
+	raw, _ := input.MarshalJSON() // a string or null
+	return raw
 }
 
 func personalTodoPlan(plan modapi.PersonalTodoPlan, e *db.TodoEdit) error {
-	in := todoPlanIn{DueAt: plan.DueAt, DueDate: plan.DueDate, RemindAt: plan.RemindAt, Priority: plan.Priority}
+	in := todoPlanIn{DueAt: legacyTodoDate(plan.DueAt), DueDate: legacyTodoDate(plan.DueDate),
+		RemindAt: legacyTodoDate(plan.RemindAt), Priority: plan.Priority}
 	if err := in.edit(e); err != nil {
 		return fmt.Errorf("%w: %w", modapi.ErrPersonalTodoInvalid, err)
 	}
@@ -153,7 +166,13 @@ func (p personalTodoPort) Create(ctx context.Context, title, notes string, plan 
 }
 
 func (p personalTodoPort) Edit(ctx context.Context, id modapi.PersonalTodoID, in modapi.PersonalTodoEdit) (modapi.PersonalTodo, error) {
-	edit := db.TodoEdit{Notes: in.Notes, Done: in.Done}
+	edit := db.TodoEdit{Notes: in.Notes}
+	switch in.Done {
+	case modapi.PersonalTodoComplete:
+		edit.Done = new(true)
+	case modapi.PersonalTodoReopen:
+		edit.Done = new(false)
+	}
 	if in.Title != nil {
 		title := strings.TrimSpace(*in.Title)
 		if title == "" {
@@ -197,10 +216,10 @@ func (p personalTodoPort) Delete(ctx context.Context, id modapi.PersonalTodoID) 
 	return personalTodoError(err)
 }
 
-func (p personalTodoPort) Someday(ctx context.Context, id modapi.PersonalTodoID, until *time.Time) (modapi.PersonalTodo, error) {
+func (p personalTodoPort) Someday(ctx context.Context, id modapi.PersonalTodoID, until modapi.PersonalTodoTime) (modapi.PersonalTodo, error) {
 	at := db.SomedayNoDate
-	if until != nil {
-		at = until.UTC()
+	if !until.IsZero() {
+		at = until.Time().UTC()
 		if !at.After(time.Now()) || at.After(db.SomedayNoDate) {
 			return modapi.PersonalTodo{}, modapi.ErrPersonalTodoInvalid
 		}
@@ -237,11 +256,16 @@ func (p personalTodoPort) ImportReminders(ctx context.Context, items []modapi.Im
 	if err := p.load(ctx); err != nil {
 		return modapi.ReminderImportResult{}, err
 	}
-	out, err := p.s.importReminders(ctx, items)
+	imports := make([]importedReminder, len(items))
+	for i, item := range items {
+		imports[i] = importedReminder{ExternalID: string(item.ExternalID), Title: item.Title, Notes: item.Notes,
+			DueAt: legacyTodoDate(item.DueAt), DueDate: legacyTodoDate(item.DueDate)}
+	}
+	out, err := p.s.importReminders(ctx, imports)
 	if _, ok := errors.AsType[*badImport](err); ok {
 		err = fmt.Errorf("%w: %w", modapi.ErrPersonalTodoInvalid, err)
 	}
-	return out, err
+	return modapi.ReminderImportResult(out), err
 }
 
 func (p personalTodoPort) Location(ctx context.Context) *time.Location { return p.s.location(ctx) }

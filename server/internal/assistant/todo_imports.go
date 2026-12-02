@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 // To-dos imported from the iPhone's Reminders (#4009, docs/assistant/todos.md "Imported from Reminders"). One way only:
@@ -85,11 +84,23 @@ func (l todoImports) setFingerprint(ctx context.Context, source, id, fp string, 
 	return nil
 }
 
-type importedReminder = modapi.ImportedReminder
+// importedReminder is one reminder as the phone sends it.
+type importedReminder struct {
+	ExternalID string          `json:"external_id"`
+	Title      string          `json:"title"`
+	Notes      string          `json:"notes"`
+	DueAt      json.RawMessage `json:"due_at"`
+	DueDate    json.RawMessage `json:"due_date"`
+}
 
 // ImportResult says what a batch did: to-dos made, to-dos changed, items that matched what was last taken, items left
 // out (no title, or their to-do was deleted in Persona).
-type ImportResult = modapi.ReminderImportResult
+type ImportResult struct {
+	Created   int `json:"created"`
+	Updated   int `json:"updated"`
+	Unchanged int `json:"unchanged"`
+	Skipped   int `json:"skipped"`
+}
 
 // importFields is what a to-do takes from a reminder, and fingerprint the hashes it keeps of each.
 type importFields struct {
@@ -145,7 +156,7 @@ func (f importFields) changedSince(old string) (db.TodoEdit, bool) {
 // readReminder checks an item: its id and its fields as a to-do takes them. skip is true for one without a title
 // (Reminders allows them; a to-do needs one).
 func readReminder(in importedReminder) (id string, f importFields, skip bool, err error) {
-	id = strings.TrimSpace(string(in.ExternalID))
+	id = strings.TrimSpace(in.ExternalID)
 	if id == "" {
 		return "", f, false, errors.New("external_id cannot be empty")
 	}

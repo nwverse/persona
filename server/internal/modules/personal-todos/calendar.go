@@ -13,14 +13,14 @@ import (
 const dayLayout = "2006-01-02"
 
 type calendarEntry struct {
-	ID           modapi.PersonalTodoID `json:"id"`
-	Title        string                `json:"title"`
-	Day          string                `json:"day"`
-	DueAt        *time.Time            `json:"due_at,omitempty"`
-	AllDay       bool                  `json:"all_day"`
-	Done         bool                  `json:"done"`
-	Reminding    bool                  `json:"reminding"`
-	ScheduleOnly bool                  `json:"schedule_only,omitempty"`
+	ID           modapi.PersonalTodoID   `json:"id"`
+	Title        string                  `json:"title"`
+	Day          string                  `json:"day"`
+	DueAt        modapi.PersonalTodoTime `json:"due_at,omitzero"`
+	AllDay       bool                    `json:"all_day"`
+	Done         bool                    `json:"done"`
+	Reminding    bool                    `json:"reminding"`
+	ScheduleOnly bool                    `json:"schedule_only,omitempty"`
 }
 
 func (s service) calendar(w http.ResponseWriter, r *http.Request) {
@@ -60,19 +60,20 @@ func (s service) calendar(w http.ResponseWriter, r *http.Request) {
 func calendarEntries(items []modapi.PersonalTodo, loc *time.Location, from, to string, showDone bool) []calendarEntry {
 	out := []calendarEntry{}
 	for _, item := range items {
-		done := item.DoneAt != nil
+		done := !item.DoneAt.IsZero()
 		if done && !showDone {
 			continue
 		}
 		day := item.DueDate
-		if item.DueAt != nil {
-			day = item.DueAt.In(loc).Format(dayLayout)
+		allDay := item.DueAt.IsZero()
+		if !allDay {
+			day = item.DueAt.Time().In(loc).Format(dayLayout)
 		}
 		if day < from || day >= to {
 			continue
 		}
 		out = append(out, calendarEntry{ID: item.ID, Title: item.Title, Day: day, DueAt: item.DueAt,
-			AllDay: item.DueAt == nil, Done: done, Reminding: !done && item.RemindAt != nil && item.RemindedAt == nil,
+			AllDay: allDay, Done: done, Reminding: !done && !item.RemindAt.IsZero() && item.RemindedAt.IsZero(),
 			ScheduleOnly: item.ScheduleOnly})
 	}
 	slices.SortFunc(out, func(a, b calendarEntry) int {
@@ -86,7 +87,7 @@ func calendarEntries(items []modapi.PersonalTodo, loc *time.Location, from, to s
 			return 1
 		}
 		if !a.AllDay {
-			if byTime := a.DueAt.Compare(*b.DueAt); byTime != 0 {
+			if byTime := a.DueAt.Time().Compare(b.DueAt.Time()); byTime != 0 {
 				return byTime
 			}
 		}

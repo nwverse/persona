@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -90,7 +89,7 @@ func (s service) delete(w http.ResponseWriter, r *http.Request) {
 
 func (s service) someday(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Until *time.Time `json:"until"`
+		Until modapi.PersonalTodoTime `json:"until"`
 	}
 	if err := decodeBody(w, r, &in); err != nil && !errors.Is(err, io.EOF) {
 		writeDecodeError(w, err)

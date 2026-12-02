@@ -2,7 +2,6 @@ package modapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -33,7 +32,7 @@ type PersonalTodoPort interface {
 	Create(ctx context.Context, title, notes string, plan PersonalTodoPlan) (PersonalTodo, error)
 	Edit(ctx context.Context, id PersonalTodoID, edit PersonalTodoEdit) (PersonalTodo, error)
 	Delete(ctx context.Context, id PersonalTodoID) error
-	Someday(ctx context.Context, id PersonalTodoID, until *time.Time) (PersonalTodo, error)
+	Someday(ctx context.Context, id PersonalTodoID, until PersonalTodoTime) (PersonalTodo, error)
 	ClearSomeday(ctx context.Context, id PersonalTodoID) (PersonalTodo, error)
 	Restore(ctx context.Context, id PersonalTodoID) (PersonalTodo, error)
 	ImportReminders(ctx context.Context, items []ImportedReminder) (ReminderImportResult, error)
@@ -47,49 +46,49 @@ type PersonalTodoID = wireids.TodoID
 // PersonalTodo is the individual checklist item. A historical item with task work can be read here and edited for
 // scheduling, while its content and completion remain managed by the task.
 type PersonalTodo struct {
-	ID           PersonalTodoID `json:"id"`
-	Title        string         `json:"title"`
-	Notes        string         `json:"notes"`
-	CreatedAt    time.Time      `json:"created_at"`
-	UpdatedAt    time.Time      `json:"updated_at"`
-	DoneAt       *time.Time     `json:"done_at,omitempty"`
-	DueAt        *time.Time     `json:"due_at,omitempty"`
-	DueDate      string         `json:"due_date,omitempty"`
-	RemindAt     *time.Time     `json:"remind_at,omitempty"`
-	RemindedAt   *time.Time     `json:"reminded_at,omitempty"`
-	Priority     string         `json:"priority,omitempty"`
-	SomedayUntil *time.Time     `json:"someday_until,omitempty"`
-	RestoredAt   *time.Time     `json:"restored_at,omitempty"`
-	ScheduleOnly bool           `json:"schedule_only,omitempty"`
+	ID           PersonalTodoID   `json:"id"`
+	Title        string           `json:"title"`
+	Notes        string           `json:"notes"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
+	DoneAt       PersonalTodoTime `json:"done_at,omitzero"`
+	DueAt        PersonalTodoTime `json:"due_at,omitzero"`
+	DueDate      string           `json:"due_date,omitempty"`
+	RemindAt     PersonalTodoTime `json:"remind_at,omitzero"`
+	RemindedAt   PersonalTodoTime `json:"reminded_at,omitzero"`
+	Priority     string           `json:"priority,omitempty"`
+	SomedayUntil PersonalTodoTime `json:"someday_until,omitzero"`
+	RestoredAt   PersonalTodoTime `json:"restored_at,omitzero"`
+	ScheduleOnly bool             `json:"schedule_only,omitempty"`
 }
 
 // PersonalTodoPlan is the optional scheduling part of a write. Omitted fields keep their stored values. Null clears
 // the reminder, or the due date when supplied as due_at or due_date.
 type PersonalTodoPlan struct {
-	DueAt    json.RawMessage `json:"due_at"`
-	DueDate  json.RawMessage `json:"due_date"`
-	RemindAt json.RawMessage `json:"remind_at"`
-	Priority *string         `json:"priority"`
+	DueAt    TodoDateInput `json:"due_at,omitzero"`
+	DueDate  TodoDateInput `json:"due_date,omitzero"`
+	RemindAt TodoDateInput `json:"remind_at,omitzero"`
+	Priority *string       `json:"priority"`
 }
 
 // PersonalTodoEdit changes the supplied fields of one item.
 type PersonalTodoEdit struct {
 	PersonalTodoPlan
-	Title *string `json:"title"`
-	Notes *string `json:"notes"`
-	Done  *bool   `json:"done"`
+	Title *string                `json:"title"`
+	Notes *string                `json:"notes"`
+	Done  PersonalTodoCompletion `json:"done,omitzero"`
 }
 
 // ReminderExternalID is the identifier Apple Reminders gives an item.
 type ReminderExternalID string
 
-// ImportedReminder is the shared request item for both Apple Reminders import routes.
+// ImportedReminder is the module's request item in the Apple Reminders batch format.
 type ImportedReminder struct {
 	ExternalID ReminderExternalID `json:"external_id"`
 	Title      string             `json:"title"`
 	Notes      string             `json:"notes"`
-	DueAt      json.RawMessage    `json:"due_at"`
-	DueDate    json.RawMessage    `json:"due_date"`
+	DueAt      TodoDateInput      `json:"due_at,omitzero"`
+	DueDate    TodoDateInput      `json:"due_date,omitzero"`
 }
 
 // ReminderImportResult counts what happened to the items in one import batch.

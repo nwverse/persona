@@ -144,18 +144,24 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 		}
 	}
 	marked := personalRequest[personalItemResponse](t, on, "PUT", moduleURL+"/someday", "", 200).Item
-	if marked.SomedayUntil == nil {
+	if marked.SomedayUntil.IsZero() {
 		t.Fatal("Someday did not set a mark")
 	}
-	if got := personalRequest[personalItemResponse](t, on, "DELETE", moduleURL+"/someday", "", 200).Item; got.SomedayUntil != nil {
+	if got := personalRequest[personalItemResponse](t, on, "DELETE", moduleURL+"/someday", "", 200).Item; !got.SomedayUntil.IsZero() {
 		t.Fatal("Someday mark was not cleared")
 	}
-	if got := personalRequest[personalItemResponse](t, on, "PUT", moduleURL+"/restored", "", 200).Item; got.RestoredAt == nil {
+	if got := personalRequest[personalItemResponse](t, on, "PUT", moduleURL+"/restored", "", 200).Item; got.RestoredAt.IsZero() {
 		t.Fatal("restore did not set a mark")
 	}
 	personalRequest[personalItemResponse](t, on, "PATCH", moduleURL, `{"done":true}`, 200)
 	if got := on.get(string(fromModule.ID)); got.DoneAt == nil {
 		t.Fatal("legacy endpoint did not see the completion")
+	}
+	if got := personalRequest[personalItemResponse](t, on, "PATCH", moduleURL, `{"done":false}`, 200).Item; !got.DoneAt.IsZero() || got.DueDate != "2026-12-02" {
+		t.Fatalf("reopening should keep an omitted due date: %+v", got)
+	}
+	if got := personalRequest[personalItemResponse](t, on, "PATCH", moduleURL, `{"done":true,"due_date":null}`, 200).Item; got.DoneAt.IsZero() || got.DueDate != "" {
+		t.Fatalf("completing should clear an explicit null due date: %+v", got)
 	}
 
 	personalRequest[personalItemResponse](t, on, "PATCH", milkURL, `{"title":"Buy oat milk","notes":"Local note"}`, 200)

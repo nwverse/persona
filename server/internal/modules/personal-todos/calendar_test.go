@@ -17,13 +17,13 @@ func TestCalendarProjectsCivilDaysAndOrdersRepeatedHours(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := func(s string) *time.Time {
+	at := func(s string) modapi.PersonalTodoTime {
 		t.Helper()
 		v, err := time.Parse(time.RFC3339, s)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &v
+		return modapi.PersonalTodoTimeOf(&v)
 	}
 	first := at("2026-11-01T01:30:00-04:00")
 	second := at("2026-11-01T01:30:00-05:00")
@@ -47,7 +47,7 @@ func TestCalendarProjectsCivilDaysAndOrdersRepeatedHours(t *testing.T) {
 	if !slices.Equal(ids(got), []modapi.PersonalTodoID{"all-day", "first", "second"}) {
 		t.Fatalf("calendar entries: %+v", got)
 	}
-	if !got[0].AllDay || got[0].DueAt != nil || got[0].Day != "2026-11-01" ||
+	if !got[0].AllDay || !got[0].DueAt.IsZero() || got[0].Day != "2026-11-01" ||
 		got[1].AllDay || !got[1].Reminding || got[2].Reminding {
 		t.Fatalf("incorrect calendar shape: %+v", got)
 	}
@@ -70,7 +70,7 @@ func TestPersonalRequestBodiesRejectTrailingDataAndTaskFields(t *testing.T) {
 	}
 	r := httptest.NewRequest(http.MethodPatch, "/items/todo_example", strings.NewReader(`{"due_at":null}`))
 	var edit modapi.PersonalTodoEdit
-	if err := decodeBody(httptest.NewRecorder(), r, &edit); err != nil || string(edit.DueAt) != "null" || edit.RemindAt != nil {
+	if err := decodeBody(httptest.NewRecorder(), r, &edit); err != nil || edit.DueAt.IsZero() || !edit.RemindAt.IsZero() {
 		t.Fatalf("decode must preserve explicit null vs omission: %+v, %v", edit, err)
 	}
 }
