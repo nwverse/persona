@@ -94,8 +94,22 @@ func (s *Service) taskAgentsIn(ctx context.Context, t Todo, lists machineSession
 // agent registered on a machine the hub no longer knows cannot still be waiting, so it answers with an empty
 // list and reached true. Retrying it would spend the budget and wrongly keep a needs notice for a machine gone
 // for good.
+func (s *Service) reachBounds() (int, time.Duration, time.Duration) {
+	attempts, backoff, maxWait := s.tasks.reachAttempts, s.tasks.reachBackoff, s.tasks.reachMax
+	if attempts <= 0 {
+		attempts = agentReachAttempts
+	}
+	if backoff <= 0 {
+		backoff = agentReachBackoff
+	}
+	if maxWait <= 0 {
+		maxWait = agentReachMax
+	}
+	return attempts, backoff, maxWait
+}
+
 func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.Session, bool) {
-	backoff := agentReachBackoff
+	attempts, backoff, _ := s.reachBounds()
 	for attempt := 0; ; attempt++ {
 		list, err := s.sessions(ctx, machine)
 		if err == nil {
@@ -104,7 +118,7 @@ func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.
 		if errors.Is(err, ErrNoDevice) {
 			return nil, true // definite: the hub no longer knows this machine
 		}
-		if attempt+1 >= agentReachAttempts || ctx.Err() != nil {
+		if attempt+1 >= attempts || ctx.Err() != nil {
 			return nil, false
 		}
 		timer := time.NewTimer(backoff)
@@ -122,7 +136,8 @@ func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.
 // within one agentReachMax deadline so retries across machines cannot stack; reached is false when one stayed
 // unreachable, so callers keep "still waits" rather than read an unreachable node as an answer (ErrNoDevice: none).
 func (s *Service) taskAgentsReached(ctx context.Context, t Todo) (agents []proto.Session, reached bool) {
-	ctx, cancel := context.WithTimeout(ctx, agentReachMax)
+	_, _, maxWait := s.reachBounds()
+	ctx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	reached = true
 	lists, asked := map[string][]proto.Session{}, map[string]bool{}

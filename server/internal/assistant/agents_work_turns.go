@@ -121,10 +121,12 @@ func (s *Service) workStartedObserved(ctx context.Context, machine, sid string, 
 	s.work.init()
 	s.work.started[k] = now
 	delete(s.work.viewed, k)
-	if s.work.triaging[k] {
-		s.work.generation[k]++
-	}
+	s.work.generation[k]++
 	e, ok := s.work.entries[k]
+	if ok && e.Work.By == conversationReplyBy && e.InteractionID != "" {
+		s.work.mu.Unlock()
+		return // Background input is not the owner answering the inferred question.
+	}
 	if !ok || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt == nil || e.Work.RetiredAt != nil && !newTurn {
 		s.work.mu.Unlock()
 		return

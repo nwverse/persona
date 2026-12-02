@@ -167,7 +167,9 @@ import (
 // to the measured upstream total of 370,260 B (370,456 B after integration).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 370_456
+	// Antigravity subagent receipt tracking, report activity and stalled-worker recovery bring the total to 371,600 B (#21208).
+	// Targeted native quota refresh and readback status (#19387) add 203 B over main.
+	const budget = 371_600 + 203
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
