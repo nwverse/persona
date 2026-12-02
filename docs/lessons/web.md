@@ -1829,3 +1829,10 @@ when the local candidates change, even if the queue snapshot is unchanged. Compa
 at dispatch so an older equal message never settles a new send. Transcript reconciliation must also inspect every
 loaded user segment: background supervision can push a real message beyond an arbitrary tail window before React
 observes its echo. Preserve exact `client_msg_id` matches and one-copy-per-send matching for untagged transcripts.
+
+Optimistic reconciliation does not reconcile two transcript records for the same send. When an accepted input is
+replayed under a different record ID, render its latest `client_msg_id`-owned record once, keeping its full set of
+blocks and the earlier work. Keep the transport items unchanged for history coverage. Never deduplicate historical
+inputs by their visible text: two deliberate sends can contain the same quote and comment. A browser sample that
+only observes a pending bubble becoming one history row does not exercise transcript-to-transcript replay; record
+both transcript IDs and their client message IDs before attributing a reported duplicate to that path.

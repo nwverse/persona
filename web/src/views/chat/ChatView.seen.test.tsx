@@ -146,3 +146,32 @@ it("keeps immediate feedback when repeating the last untagged message before its
   await act(async () => render());
   expect(host.querySelectorAll("[data-user-bubble]:not([data-items])")).toHaveLength(0);
 });
+
+it.each([false, true])("renders a replayed quote-only input once, with or without a local send (local: %s)", async (local) => {
+  const text = withQuoteBlock([{ text: "A selected passage", comment: { body: "Review this passage" } }], "");
+  captured.session = { ...captured.session, state: "working", status: "working" };
+  const render = () => root.render(<StrictMode><ChatView mid="hub" sid="c1" assistant /></StrictMode>);
+  await act(async () => render());
+  let id = "sent-from-another-client";
+  if (local) {
+    await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+    const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/messages"));
+    id = JSON.parse(request![1]!.body as string).client_msg_id as string;
+  }
+  transcript.items = [
+    { id: "first-record#0", seq: 1, role: "user", kind: "text", text, queued: true, client_msg_id: id },
+    { id: "work#0", seq: 2, role: "assistant", kind: "thinking", text: "Reviewing the passage" },
+    { id: "replayed-record#0", seq: 3, role: "user", kind: "text", text, client_msg_id: id },
+  ];
+  await act(async () => render());
+  expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
+  expect(host.querySelector('[data-user-bubble][data-items="replayed-record#0"]')).not.toBeNull();
+  expect(host.textContent).not.toContain("未返回正文");
+
+  transcript.items = [...transcript.items, { id: "answer#0", seq: 4, role: "assistant", kind: "text", text: "Passage reviewed" }];
+  captured.session = { ...captured.session, state: "unread", status: "done" };
+  await act(async () => render());
+  expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
+  expect(host.textContent).toContain("Passage reviewed");
+  expect(host.textContent).not.toContain("未返回正文");
+});
