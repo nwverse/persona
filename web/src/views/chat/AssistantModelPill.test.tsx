@@ -828,3 +828,19 @@ it("shows the actual AGY engine and Gemini model on main chat under default Clau
   await flush();
   expect(agyCalls.slice(beforeReload).some((url) => url.includes("/launchers/agy/models") && url.includes("host=agy"))).toBe(true);
 });
+
+it("never fetches /launchers/execution:... models or quota when a session holds a spec-only model_pick", async () => {
+  await show(chat({
+    model_pick: { launcher: "", runtime: "claude", channel: "gw", model: "claude-sonnet-5-5" },
+  }));
+  expect(pill().textContent?.toLowerCase()).toContain("sonnet 5.5");
+  expect(pill().textContent).not.toContain("execution:");
+  await open();
+  expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+  await act(async () => {
+    panel.props!.onReload?.("execution:gw:claude");
+    panel.props!.onForget?.("execution:gw:claude", "custom/model");
+  });
+  await flush();
+  expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+});
