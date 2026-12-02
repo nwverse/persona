@@ -31,3 +31,25 @@ it("shows the manager notice and waits for its current preview without sending c
   vi.unstubAllGlobals();
  }
 });
+
+
+it("keeps non-API model controls loaded without requesting a preview", async () => {
+ const fetch = vi.fn();
+ vi.stubGlobal("fetch", fetch);
+ const host = document.createElement("div");
+ const root = createRoot(host);
+ function Preview() {
+  const risk = useClaudeAPIWarning(null);
+  return <>{risk.loaded && <input aria-label="Model" />}<button disabled={!risk.ready}>Test</button><ClaudeAPIWarning warning={risk.warning} /></>;
+ }
+ try {
+  await act(async () => root.render(<Preview />));
+  expect(host.querySelector("input")).not.toBeNull();
+  expect(host.querySelector("button")?.disabled).toBe(false);
+  expect(host.querySelector('[data-testid="claude-api-warning"]')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+ } finally {
+  await act(async () => root.unmount());
+  vi.unstubAllGlobals();
+ }
+});

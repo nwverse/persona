@@ -17,7 +17,7 @@ export function useClaudeAPIWarning(input: object | null, manager?: string) {
    .catch(() => { if (!controller.signal.aborted) setResult({ key, warning: t("settings-modelconfiguration.claude_api_preview_unavailable"), ready: true }); });
   return () => controller.abort();
  }, [key, manager]);
- return { ...(result.key === key ? result : { warning: "", ready: key === "null" }), loaded: result.ready };
+ return { ...(result.key === key ? result : { warning: "", ready: key === "null" }), loaded: key === "null" || result.ready };
 }
 
 export function ClaudeAPIWarning({ warning }: { warning?: string }) {
