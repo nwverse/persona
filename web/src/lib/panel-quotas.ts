@@ -21,16 +21,16 @@ export interface QuotaLauncher {
 /**
  * Launcher sources whose quota the core endpoint cannot infer a gateway+key for: runtime/bridge launchers (Orca's
  * orca-* synthesized by the Orca bridge), the built-in default Claude, external adapters and the desktop-app
- * launchers. The manager answers these 200 `{unsupported:true}` anyway; the rail skips the request entirely and uses
- * the local subscription-window fallback (localSubscriptionQuota) for plain claude/codex accounts. A launcher that
- * advertises a base_url is always queried: it has a gateway the node can read.
+ * launchers. The rail skips these requests and uses the local subscription-window fallback (localSubscriptionQuota).
+ * Plain `claude` is not skipped by name: a shell wrapper can supply a gateway even when the launcher list has no
+ * base_url, while the manager answers 200 `{unsupported:true}` when no gateway exists. A launcher that advertises a
+ * base_url is always queried: it has a gateway the node can read.
  */
 const GATEWAYLESS_QUOTA_SOURCES = new Set(["orca", "builtin", "external", "claude_desktop", "codex_app"]);
 
-/** True when the panel should not poll GET /launchers/{name}/quota for this provider: no gateway can be inferred. */
-export function quotaFetchSkipped(name: string, launcher?: QuotaLauncher | null): boolean {
+/** True when the panel should not poll GET /launchers/{name}/quota for this provider's known gatewayless source. */
+export function quotaFetchSkipped(_name: string, launcher?: QuotaLauncher | null): boolean {
   if (launcher?.base_url) return false;
-  if (name === "claude") return true; // the built-in/default Claude launcher (also when its list entry is not loaded yet)
   return !!launcher?.source && GATEWAYLESS_QUOTA_SOURCES.has(launcher.source);
 }
 
