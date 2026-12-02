@@ -47,7 +47,7 @@ private struct DirectionClearControls: ViewModifier {
                      announced: features.contains(DirectionClearAction.feature), hello: model.hubHellos)
     }
 
-    private struct Availability: Hashable, Sendable {
+    nonisolated private struct Availability: Hashable, Sendable {
         let config: ServerConfig?
         let manager: String?
         let isLeader: Bool

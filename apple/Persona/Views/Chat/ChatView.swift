@@ -1700,13 +1700,13 @@ struct ChatView: View {
     }
 
     #if os(iOS)
-    private struct EarlierFeedRead: Hashable, Sendable {
+    nonisolated private struct EarlierFeedRead: Hashable, Sendable {
         var showing: Bool
         var generation: Int
         var retry: Int
     }
 
-    private struct DirectionMessageLink: Identifiable {
+    nonisolated private struct DirectionMessageLink: Identifiable, Sendable {
         let id: String
         let rows: [ChatRow]
     }

@@ -36,7 +36,7 @@ import PersonaWire
 /// replays or rapid prompt bursts never cancel and restart in-flight HTTP requests (eliminating HTTP 499 storms),
 /// and tab returns skip redundant refetches when the settled index already covers the current state (P9).
 @MainActor final class ChatUserInputIndexLoader {
-    struct Trigger: Equatable, Sendable {
+    nonisolated struct Trigger: Equatable, Sendable {
         var key: SessionKey
         var enabled: Bool
         var resets: Int
@@ -47,7 +47,7 @@ import PersonaWire
         var includeBeforeClear = false
     }
 
-    struct Result: Equatable, Sendable {
+    nonisolated struct Result: Equatable, Sendable {
         var key: SessionKey
         var index: ChatUserInputIndex
     }

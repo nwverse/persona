@@ -7,7 +7,7 @@ import PersonaWire
 final class DirectionClearAction {
     static let feature = "assistant_direction_clear"
 
-    struct Confirmation: Equatable {
+    nonisolated struct Confirmation: Equatable, Sendable {
         let turnID: String
         let expiresAt: Date
         fileprivate let token: String
@@ -151,5 +151,5 @@ final class DirectionClearAction {
         expiredLocally = false
     }
 
-    private enum ClearResponseError: Error { case invalid }
+    nonisolated private enum ClearResponseError: Error { case invalid }
 }

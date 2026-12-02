@@ -310,7 +310,7 @@ final class TasksStore {
         throw EarlierFeedError.incomplete
     }
 
-    private enum EarlierFeedError: Error { case windowChanged, incomplete }
+    nonisolated private enum EarlierFeedError: Error { case windowChanged, incomplete }
 
     private func receiveSnapshot(_ res: APIClient.FeedResponse, conversation: String, group: String) {
         viewStore.receive(res.views ?? [:], conversation: conversation, group: group)
