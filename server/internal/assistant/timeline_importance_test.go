@@ -397,3 +397,69 @@ func TestTimelineImportanceRetriesDegradationAndRewindIsolation(t *testing.T) {
 		t.Fatalf("unexpected event type: %q", assistantwire.TimelineHighlightsChanged)
 	}
 }
+
+func TestTimelineImportanceOmittedMarksTreatedAsEmpty(t *testing.T) {
+	ctx := t.Context()
+
+	// Direct parsers: omitted "marks" must parse cleanly as empty marks, not invalid JSON.
+	marks, reason, err := parseTimelineSingleResponse(`{}`)
+	if err != nil {
+		t.Fatalf("parseTimelineSingleResponse({}): %v", err)
+	}
+	if len(marks) != 0 || reason != "" {
+		t.Fatalf("parseTimelineSingleResponse({}) = (%v, %q), want empty", marks, reason)
+	}
+
+	known := map[proto.UserInputItemID]bool{"t1": true, "t2": true}
+	parsed, err := parseTimelineBatchResponse(`{"results":[{"id":"t1"},{"id":"t2","marks":["decision"],"reason":"Locked scope"}]}`, known)
+	if err != nil {
+		t.Fatalf("parseTimelineBatchResponse omitted marks: %v", err)
+	}
+	if len(parsed) != 2 {
+		t.Fatalf("parsed batch entries = %d, want 2", len(parsed))
+	}
+	if len(filterModelImportanceMarks(parsed["t1"].Marks)) != 0 {
+		t.Fatalf("t1 marks = %v, want empty", parsed["t1"].Marks)
+	}
+	if !slices.Equal(filterModelImportanceMarks(parsed["t2"].Marks), []string{proto.MarkDecision}) {
+		t.Fatalf("t2 marks = %v, want [decision]", parsed["t2"].Marks)
+	}
+
+	// Production single & batch judges: omitted "marks" returns empty marks and caches both batch rows.
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, &highlightRichStore{memHistoryStore: newMemHistoryStore()})
+	s.timelineImportanceChat = &stubTimelineChatModel{
+		fn: func(_ int, req ai.Request) (ai.Reply, error) {
+			if strings.Contains(req.Messages[0].Content, `"turns":[`) {
+				return ai.Reply{Text: `{"results":[{"id":"t1"},{"id":"t2","marks":["decision"],"reason":"Locked scope"}]}`}, nil
+			}
+			return ai.Reply{Text: `{}`}, nil
+		},
+	}
+
+	turns := []timelineTurnMaterial{
+		{item: "t1", seq: 1, ask: "ok", answer: "continuing", hash: "h1"},
+		{item: "t2", seq: 3, ask: "Lock Postgres only.", answer: "Locked.", hash: "h2"},
+	}
+	sMarks, sReason, err := s.judgeTimelineTurnSingle(ctx, turns[0], nil)
+	if err != nil {
+		t.Fatalf("judgeTimelineTurnSingle omitted marks: %v", err)
+	}
+	if len(sMarks) != 0 || sReason != "" {
+		t.Fatalf("judgeTimelineTurnSingle omitted marks = (%v, %q), want empty", sMarks, sReason)
+	}
+
+	rows, err := s.judgeTimelineTurnsBatch(ctx, wireids.MachineID("m"), wireids.SessionID("s"), "hist", "fp", turns, []int{0, 1}, nil)
+	if err != nil {
+		t.Fatalf("judgeTimelineTurnsBatch omitted marks: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("judgeTimelineTurnsBatch rows = %d, want 2", len(rows))
+	}
+	if rows[0].ItemID != "t1" || len(rows[0].Marks) != 0 || rows[0].Reason != "" {
+		t.Fatalf("rows[0] = %+v, want t1 with empty marks/reason", rows[0])
+	}
+	if rows[1].ItemID != "t2" || !slices.Equal(rows[1].Marks, []string{proto.MarkDecision}) {
+		t.Fatalf("rows[1] = %+v, want t2 with [decision]", rows[1])
+	}
+}

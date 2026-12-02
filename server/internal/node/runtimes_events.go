@@ -551,7 +551,8 @@ var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节�
 // runtimeAssistantCommandGate runs a local assistant_environment runtime's Bash command through Persona's shared
 // Lark/command gate (larkCheck) before ordinary permission prompting: classified reads auto-allow, writes confirm on
 // the phone and issue one-use gateProxy grants, and configured or exfiltration rules deny. Truncated or empty commands
-// fail closed to ordinary confirmation. Non-gated commands auto-allow only for non-guest sessions in bypass mode.
+// fail closed to ordinary confirmation. Non-gated commands auto-allow only for non-guest sessions in bypass mode;
+// guest sessions still enforce gate deny rules and explicit card confirmations, but never auto-allow.
 func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interaction, session, sessionCwd, execCwd string, hasRow bool, s proto.Session, requestMode string) (any, bool, error) {
 	var bashIn struct {
 		Command string `json:"command"`
@@ -585,10 +586,14 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	if err != nil {
 		return nil, true, err
 	}
+	nonGuest := n.guestOf(session) == nil
 	switch out.decision {
 	case "allow":
 		if ix.ContinueApprovalID != "" && out.approvalID != string(ix.ContinueApprovalID) {
 			return proto.Resolution{Dismiss: true}, true, nil
+		}
+		if !nonGuest && out.card.Kind != proto.LarkThroughCard {
+			return nil, false, nil
 		}
 		if editable && out.editedText != "" && out.editedText != original {
 			card := out.card
@@ -626,7 +631,6 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	if !isInbox && requestMode != "" && (requestMode != proto.ModeBypass || mode == proto.ModeBypass) {
 		rowMode = requestMode
 	}
-	nonGuest := n.guestOf(session) == nil
 	nodeBypass := mode == proto.ModeBypass && (rowMode == "" || rowMode == proto.ModeBypass)
 	rowFallbackBypass := !isInbox && (mode == "" || mode == "auto") && rowMode == proto.ModeBypass
 	if nonGuest && (nodeBypass || rowFallbackBypass) {

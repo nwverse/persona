@@ -278,7 +278,10 @@ struct FittedTable: View {
 struct FittedTableCell: View {
     @Environment(\.tableColumnWidths) private var widths
     @Environment(\.tableColumnAlignments) private var alignments
+    @Environment(\.replyTranslationEntry) private var translation
     let config: TableCellConfiguration
+    /// Original and Translation (`personaBilingual`): the cell's translation under its words.
+    var translated = false
 
     var body: some View {
         let alignment = config.column < alignments.count ? alignments[config.column] : .leading
@@ -287,7 +290,7 @@ struct FittedTableCell: View {
         case .center: .center
         case .trailing: .trailing
         }
-        let label = config.label
+        let words = config.label
             .markdownTextStyle {
                 FontSize(.em(0.88))
                 FontDigitVariant(.monospaced)
@@ -295,6 +298,12 @@ struct FittedTableCell: View {
             }
             .relativeLineSpacing(.em(0.15))
             .multilineTextAlignment(alignment)
+        let horizontal: HorizontalAlignment = switch alignment {
+        case .leading: .leading
+        case .center: .center
+        case .trailing: .trailing
+        }
+        let label = TranslatedCell(words: words, translation: translated ? translation : nil, content: config.content, alignment: horizontal)
         Group {
             if config.column < widths.count {
                 label.frame(width: widths[config.column], alignment: place)
@@ -304,5 +313,26 @@ struct FittedTableCell: View {
         }
         .padding(.horizontal, FittedTable.cellPadding / 2)
         .padding(.vertical, Theme.Space.sm)
+    }
+}
+
+/// A table cell's words, and in Original and Translation its translation under them (`ReplyTranslationSlotView`), in
+/// the cell's own size and alignment.
+private struct TranslatedCell<Words: View>: View {
+    let words: Words
+    let translation: ReplyTranslationEntry?
+    let content: MarkdownContent
+    let alignment: HorizontalAlignment
+
+    var body: some View {
+        if let translation, let id = ReplyTranslationText.slotID(in: content.renderMarkdown()) {
+            VStack(alignment: alignment, spacing: Theme.Space.xxs) {
+                words
+                ReplyTranslationSlotView(entry: translation, id: id)
+                    .markdownTextStyle { FontSize(.em(0.88)) }
+            }
+        } else {
+            words
+        }
     }
 }

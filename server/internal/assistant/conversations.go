@@ -171,11 +171,15 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 		return false, err
 	}
 	if on {
-		_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
-		s.handOverArchivedSide(ctx, id)
+		s.afterConversationArchived(ctx, machine, id)
 	}
 	s.publish(ctx) // the apps get the list with the flag now
 	return true, nil
+}
+
+func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
+	_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
+	s.handOverArchivedSide(ctx, id)
 }
 
 // unarchiveOnSend brings an archived conversation back when something is sent to it (the user from the app,

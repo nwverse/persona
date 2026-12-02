@@ -1705,9 +1705,83 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(pr_watch_review.split_hunk_header(
             "@@ -100 +200 @@ function\n", 40, 80, 3, 2), "@@ -140,3 +280,2 @@ function\n")
         self.assertEqual(pr_watch_review.split_hunk_header(
-            "@@ -100,0 +200,1 @@\n", 0, 10, 0, 1), "@@ -99,0 +210,1 @@\n")
+            "@@ -100,0 +200,20 @@\n", 0, 10, 0, 1), "@@ -100,0 +210,1 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -0,0 +1,20000 @@\n", 0, 100, 0, 50), "@@ -0,0 +101,50 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -1,20000 +0,0 @@\n", 100, 0, 50, 0), "@@ -101,50 +0,0 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -101,20 +100,0 @@\n", 10, 0, 5, 0), "@@ -111,5 +100,0 @@\n")
         self.assertEqual(pr_watch_review.split_hunk_header(
             "@@ -100 +200 @@\n", 40, 0, 0, 2), "@@ -139,0 +200,2 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -100,50 +200,50 @@\n", 0, 0, 40, 0), "@@ -100,40 +199,0 @@\n")
+
+    def test_split_diff_preserves_zero_count_hunk_anchors_for_added_deleted_and_inserted_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+            def git(*args):
+                return subprocess.check_output(["git"] + list(args), cwd=root, env=env, text=True).strip()
+            git("init", "-q", "-b", "main")
+            (root / "deleted.txt").write_text("\n".join("gone-%05d" % i for i in range(1000)) + "\n")
+            (root / "inserted.txt").write_text("\n".join("base-%03d" % i for i in range(100)) + "\n")
+            git("add", "deleted.txt", "inserted.txt")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / "added.txt").write_text("\n".join("new-%05d" % i for i in range(1000)) + "\n")
+            (root / "deleted.txt").unlink()
+            (root / "inserted.txt").write_text(
+                "\n".join("base-%03d" % i for i in range(100)) + "\n"
+                + "\n".join("extra-%05d" % i for i in range(1000)) + "\n"
+            )
+            git("add", "-A")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD")
+            text = subprocess.check_output(
+                ["git", "diff", "--unified=0", "--no-renames", base + "..." + head], cwd=root, text=True)
+            chunks = pr_watch_review.split_diff(text, limit=3000, worktree=root, base=base, head=head)
+            def sections_for(name):
+                prefix = "diff --git a/%s b/%s\n" % (name, name)
+                return [section for chunk in chunks
+                        for section in re.split(r"(?m)^(?=diff --git )", chunk)
+                        if section.startswith(prefix)]
+
+            added_sections = sections_for("added.txt")
+            deleted_sections = sections_for("deleted.txt")
+            inserted_sections = sections_for("inserted.txt")
+            self.assertGreater(len(added_sections), 1)
+            self.assertGreater(len(deleted_sections), 1)
+            self.assertGreater(len(inserted_sections), 1)
+
+            next_new = 1
+            for section in added_sections:
+                header = re.search(r"(?m)^@@ -0,0 \+(\d+),(\d+) @@$", section)
+                self.assertIsNotNone(header, section[:200])
+                count = sum(line.startswith("+") and not line.startswith("+++") for line in section.splitlines())
+                self.assertEqual((int(header.group(1)), int(header.group(2))), (next_new, count))
+                next_new += count
+            self.assertEqual(next_new - 1, 1000)
+
+            next_old = 1
+            for section in deleted_sections:
+                header = re.search(r"(?m)^@@ -(\d+),(\d+) \+0,0 @@$", section)
+                self.assertIsNotNone(header, section[:200])
+                count = sum(line.startswith("-") and not line.startswith("---") for line in section.splitlines())
+                self.assertEqual((int(header.group(1)), int(header.group(2))), (next_old, count))
+                next_old += count
+            self.assertEqual(next_old - 1, 1000)
+
+            next_ins = 101
+            for section in inserted_sections:
+                header = re.search(r"(?m)^@@ -100,0 \+(\d+),(\d+) @@(?: .*)?$", section)
+                self.assertIsNotNone(header, section[:200])
+                count = sum(line.startswith("+") and not line.startswith("+++") for line in section.splitlines())
+                self.assertEqual((int(header.group(1)), int(header.group(2))), (next_ins, count))
+                next_ins += count
+            self.assertEqual(next_ins - 101, 1000)
 
     def test_large_single_diff_line_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:

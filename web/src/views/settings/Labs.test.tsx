@@ -592,6 +592,64 @@ describe("Settings › Labs", () => {
       act(() => chooseManager(null));
     }
   });
+
+  it("mounts subordinate task-workspace under tasks_kernel: greyed when off, restart hint until Manager loads it, and interactive toggle without touching todos_v2", async () => {
+    let tasksKernel = false;
+    connectModuleHub(getState, subscribe);
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE] });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { tasks_kernel?: boolean };
+        if (typeof body.tasks_kernel === "boolean") tasksKernel = body.tasks_kernel;
+      }
+      return Response.json({ manager: "example", todos_v2: true, tasks_kernel: tasksKernel });
+    });
+
+    chooseManager("example");
+    try {
+      await render();
+      // Existing todos_v2 remains default-on and untouched
+      const todosToggle = host.querySelector<HTMLButtonElement>('[data-configuration-field="todos_v2"] [role="switch"]')!;
+      expect(todosToggle.getAttribute("aria-checked")).toBe("true");
+
+      const kernelForm = host.querySelector<HTMLElement>('[data-configuration="assistant-tasks-kernel"]')!;
+      const kernelToggle = kernelForm.querySelector<HTMLButtonElement>('[data-configuration-field="tasks_kernel"] [role="switch"]')!;
+      const twRow = kernelForm.querySelector<HTMLElement>('[data-tasks-kernel-module="task-workspace"]')!;
+      expect(twRow.getAttribute("data-subordinate-disabled")).toBe("true");
+      const twSwitch = twRow.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(twSwitch.disabled).toBe(true);
+      expect(twRow.textContent).toContain(t("settings-labs.task_workspace_requires_kernel"));
+
+      // Turn tasks_kernel on -> explains Manager restart is required while hub lacks module.task-workspace
+      await click(kernelToggle);
+      expect(twRow.getAttribute("data-subordinate-disabled")).toBeNull();
+      expect(twRow.textContent).toContain(t("settings-labs.task_workspace_pending_restart"));
+      expect(twSwitch.disabled).toBe(true);
+
+      // Once hub advertises module.task-workspace, the subordinate switch becomes interactive
+      Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.task-workspace"] });
+      await render();
+      const activeTwRow = host.querySelector<HTMLElement>('[data-tasks-kernel-module="task-workspace"]')!;
+      const activeTwSwitch = activeTwRow.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(activeTwSwitch.disabled).toBe(false);
+      expect(activeTwSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(activeTwRow.textContent).toContain(t("settings-labs.task_workspace_restart_note"));
+
+      await click(activeTwSwitch);
+      expect(moduleSwitchedOff("task-workspace")).toBe(true);
+      expect(activeTwSwitch.getAttribute("aria-checked")).toBe("false");
+
+      await click(activeTwSwitch);
+      expect(moduleSwitchedOff("task-workspace")).toBe(false);
+      expect(activeTwSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(todosToggle.getAttribute("aria-checked")).toBe("true");
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
 });
 
 describe.each(["settings", "feature dialog"])("experiment guidance from %s", (entry) => {

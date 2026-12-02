@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -145,8 +146,9 @@ func historyIndexedNow(s *Service, data string) bool {
 }
 
 // With the knowledge-ui module absent (left out of the build or switched off) the kb_history_* tools are not offered
-// and answer as unknown, the selection page's chat list says the source has no history and asks nothing, and a
-// knowledge base day comes as it is, with no sent marks. With it, all of these are there.
+// and answer as unknown, the selection page's chat list says the source has no history and asks nothing, and an
+// installed provider's checkpoint and markers are refused (there is no importer to report on). With it, all of these
+// are there. The marks of what the owner sent from Persona on a knowledge base day are the core's: there either way.
 func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -155,14 +157,17 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 	}{{"build", nil, knowledgeuihost.InBuild(moduleswitch.Set{})}, {"switched off", []string{knowledgeuihost.ModuleID}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
-			f.hello.KB = &KBSettings{History: &assistantwire.KBHistory{Enabled: true}}
+			// An installed provider bound to the caller below: without the module only the missing importer refuses it.
+			f.hello.KB = &KBSettings{History: &assistantwire.KBHistory{Enabled: true}, ImportProvider: &assistantwire.KBImportProvider{
+				Extension: "knowledge-provider", StorageID: "install", InstalledAt: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC),
+				Connector: "chat", SourceID: "d1", FiledAs: "chat"}}
 			f.answerApp(AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) {
 				return assistantwire.Archives{Archives: []assistantwire.ArchiveSource{{ID: "chat", History: true}}}, nil
 			})
 			f.answerApp(AppConnectors, assistantwire.ConnectorsHistoryChats, func(json.RawMessage) (any, error) {
 				return assistantwire.HistoryChatsResult{Chats: []connectorwire.HistoryChat{{ID: "d1", Name: "Direct One", Kind: "dm"}}}, nil
 			})
-			st := newKBStore()
+			st := &kbSentLedgerStore{kbStore: newKBStore()}
 			s := New(Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, KB: &KBOptions{Dir: t.TempDir()}, ModulesOff: c.off})
 			t.Cleanup(s.kbEnd)
 			if (s.ui != nil) != c.on {
@@ -190,6 +195,25 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 			if n := len(f.appParams(AppConnectors, assistantwire.ConnectorsHistoryChats)); (n > 0) != c.on {
 				t.Errorf("asked the source %d times (module on: %v)", n, c.on)
 			}
+			if day := sentLedgerDay(t, s, st); day.SentOrigin != "available" || day.Messages[0].SentBy != "assistant" || day.Messages[1].SentBy != "" {
+				t.Errorf("sent marks (module on: %v): %+v", c.on, day)
+			}
+			if !c.on {
+				if _, _, ok := s.kbProviderBinding(context.Background(), assistantwire.KBProviderRequest{Extension: "knowledge-provider", StorageID: "install", InstalledAt: "2026-11-01T12:00:00Z"}); !ok {
+					t.Fatal("fixture: the binding does not match the caller")
+				}
+				for _, method := range []string{assistantwire.MethodKBProviderCheckpoint, assistantwire.MethodKBProviderSentMarkers} {
+					params := `{}`
+					if method == assistantwire.MethodKBProviderSentMarkers {
+						params = `{"day":"2026-11-01","approval":"any"}`
+					}
+					out, handled, err := s.kbRPCRequest(context.Background(), method, json.RawMessage(`{"extension":"knowledge-provider","storage_id":"install","installed_at":"2026-11-01T12:00:00Z","params":`+params+`}`))
+					if !handled {
+						t.Fatalf("unhandled %s", method)
+					}
+					requireKBProviderRPCError(t, out, err, "permission_denied", "knowledge import selection unavailable")
+				}
+			}
 		})
 	}
 }
@@ -212,5 +236,63 @@ func TestKnowledgeUIToolsFollowTheModuleSwitchBeforeTheLayerStarts(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// What an import wrote stays the knowledge base's: with the knowledge-ui module absent (built out or switched off,
+// s.ui nil) the imported lines read through kb.day as any other, the chat's import state is still there for an
+// importer to resume from, and a page written again adds nothing.
+func TestImportedHistoryStaysReadableWithoutTheModule(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+	s.ui = nil
+	y := time.Now().In(e.Store.Zone()).AddDate(0, 0, -1)
+	start := time.Date(y.Year(), y.Month(), y.Day(), 9, 0, 0, 0, e.Store.Zone())
+	page := make([]kb.SourceMessage, 6)
+	for i := range page {
+		page[i] = kb.SourceMessage{ID: "m" + strconv.Itoa(i), SenderID: "u1", SenderName: "Alice Example", Type: "TEXT",
+			Text: "synthetic imported line " + strconv.Itoa(i), At: start.Add(time.Duration(i) * time.Minute)}
+	}
+	chat := &kb.Chat{Source: "example", SourceID: "thread", Connector: "example", Kind: "dm", Name: "Example"}
+	write := func() int {
+		t.Helper()
+		added, err := e.WriteHistory(context.Background(), chat, page, kb.HistoryWrite{Mode: kb.HistoryFull})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added
+	}
+	if added := write(); added != len(page) {
+		t.Fatalf("first write added %d lines", added)
+	}
+	id := kb.ChatID("example", "thread")
+	if err := e.Store.PutHistoryState(id, kb.HistoryState{Connector: "example", SourceID: "thread", Source: "example",
+		Mode: kb.HistoryFull, Cursor: "m0", Read: 6, Written: 6, State: kb.HistoryRunning, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if added := write(); added != 0 {
+		t.Fatalf("a page read again added %d lines", added)
+	}
+	params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(id), Day: start.Format("2006-01-02")})
+	out, _, err := s.kbRequest(context.Background(), assistantwire.MethodKBDay, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := out.(assistantwire.KBDayResult)
+	got := 0
+	for _, m := range day.Messages {
+		if strings.Contains(m.Text, "synthetic imported line ") {
+			got++
+		}
+	}
+	if got != len(page) {
+		t.Fatalf("kb.day without the module read %d imported lines, want %d: %+v", got, len(page), day.Messages)
+	}
+	reopened, err := kb.NewStore(e.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok, err := reopened.HistoryState(id); err != nil || !ok || st.Cursor != "m0" || st.Written != 6 || st.State != kb.HistoryRunning {
+		t.Fatalf("import state after a restart: %+v, %v, %v", st, ok, err)
 	}
 }

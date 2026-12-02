@@ -188,3 +188,105 @@ func TestBackendWorkspaceLaunchAndRepositoryRouting(t *testing.T) {
 		})
 	}
 }
+
+func TestBackendWorkspaceSameUseRetryRecoversConfirmedStop(t *testing.T) {
+	n, f, home, _ := piHerdrNode(t)
+	home = resolved(t, home)
+	n.home, n.dir = home, filepath.Join(home, ".persona")
+	source := localWorkspaceSource(t, n, workspaceRemote(t, "trunk"), "")
+	plan := localWorkspacePlan(t, n, source, "")
+	req := taskworkspace.Request{WorkspaceID: "ws_retry", OperationID: "op_retry", UseID: "launch_slot", Plan: plan, TaskDispatch: true}
+	root := req.Plan.RootPath
+	if ready := workspaceCall(t, n, "prepare", req); ready.State != "ready" {
+		t.Fatal(ready.Error, ready.State)
+	}
+	if r := workspaceCall(t, n, "acquire", req); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w-task", "label": "Example"}, "tab": map[string]any{"tab_id": "w-task:t1"}, "root_pane": map[string]any{"pane_id": "w-task:p1"}})
+	startHerdr(f, "w-task:p1", proto.StatusIdle)
+	f.reply("agent.get", map[string]any{"agent": map[string]any{"agent": "claude", "agent_status": proto.StatusIdle, "pane_id": "w-task:p1", "tab_id": "w-task:t1", "workspace_id": "w-task", "cwd": root}})
+	f.setScreen("w-task:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"))
+
+	startWith := func(sessionID string) map[string]any {
+		t.Helper()
+		params := map[string]any{
+			"backend_workspace": req, "cwd": root, "session_id": sessionID,
+			"task_id": "todo_retry", "workspace_label": "Example retry",
+		}
+		out, err := request(t, n, devicewire.MethodStartBackendSession, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	first := startWith(startID)
+	session, ok := first["session"].(map[string]any)
+	if !ok || session["session_id"] != startID {
+		t.Fatalf("first launch failed: %v", first)
+	}
+
+	// While live, retrying the same use reconciles the existing session without launching a second one.
+	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(startID, proto.StatusIdle, "w-task:p1", "w-task:t1", "w-task", root, "Example")}, nil))
+	same := startWith("retry-second-session")
+	if got, _ := same["session"].(map[string]any); got["session_id"] != startID {
+		t.Fatalf("live same-use retry did not return existing session: %v", same)
+	}
+	if len(f.trace("workspace.create")) != 1 {
+		t.Fatalf("live same-use retry launched duplicate workspace: %v", f.trace("workspace.create"))
+	}
+
+	// Once the prior launch is positively confirmed stopped, retrying the same use clears the stale Launch
+	// receipt and launches a fresh session instead of looping on task_workspace_operation_unknown.
+	n.state.stopped(startID, proto.StopTaskCompleted)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w-task-2", "label": "Example 2"}, "tab": map[string]any{"tab_id": "w-task-2:t1"}, "root_pane": map[string]any{"pane_id": "w-task-2:p1"}})
+	startHerdr(f, "w-task-2:p1", proto.StatusIdle)
+	f.reply("agent.get", map[string]any{"agent": map[string]any{"agent": "claude", "agent_status": proto.StatusIdle, "pane_id": "w-task-2:p1", "tab_id": "w-task-2:t1", "workspace_id": "w-task-2", "cwd": root}})
+	f.setScreen("w-task-2:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"))
+
+	const retryID = "22222222-2222-4222-8222-222222222222"
+	second := startWith(retryID)
+	if got, ok := second["session"].(map[string]any); !ok || got["session_id"] != retryID {
+		t.Fatalf("same-use retry after confirmed stop failed: %v", second)
+	}
+
+	// Simulate an unconfirmed Launch receipt with only ExpectedSessionID (e.g. failure after beforeDispatch).
+	n.state.stopped(retryID, proto.StopTaskCompleted)
+	if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
+		t.Fatalf("release after stop: %+v", r)
+	}
+	if r := workspaceCall(t, n, "acquire", req); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	receiptPath := filepath.Join(n.dir, "task-workspaces", taskworkspace.Hash(req.WorkspaceID), "receipt.json")
+	raw, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journal workspaceJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		t.Fatal(err)
+	}
+	const expectedOnly = "33333333-3333-4333-8333-333333333333"
+	journal.Launch = &taskworkspace.Launch{UseID: req.UseID, ExpectedSessionID: expectedOnly, TaskDispatch: true}
+	if err := workspaceWrite(receiptPath, &journal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uncertain ExpectedSessionID must stay fail-closed on both start and release.
+	uncertain := startWith("44444444-4444-4444-8444-444444444444")
+	if errObj, _ := uncertain["error"].(map[string]any); errObj["code"] != "operation_unknown" {
+		t.Fatalf("uncertain ExpectedSessionID did not fail closed: %v", uncertain)
+	}
+	if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
+		t.Fatalf("uncertain ExpectedSessionID released early: %+v", r)
+	}
+
+	// Once ExpectedSessionID is positively confirmed stopped, release succeeds cleanly.
+	n.state.put(expectedOnly, sessionState{StopCause: proto.StopTaskCompleted})
+	if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
+		t.Fatalf("confirmed stopped ExpectedSessionID did not release: %+v", r)
+	}
+}

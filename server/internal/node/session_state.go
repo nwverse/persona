@@ -233,11 +233,15 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.Sessions[id] = v
 		} else {
 			cur.keepLaunchMetadata(v)
+			cur.SegmentOperation = cmp.Or(cur.SegmentOperation, v.SegmentOperation)
 			if len(v.SegmentInputs) > 0 {
 				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
 			}
 			if cur.LaunchTranscript == "" {
 				cur.LaunchTranscript = v.LaunchTranscript
+			}
+			if v.RuntimeAssistant && cur.Pane == "" {
+				cur.RuntimeAssistant = true
 			}
 			s.Sessions[id] = cur
 		}
@@ -690,6 +694,9 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		}
 		if old.RemoteAgent {
 			v.RemoteAgent = true // latch-only security posture: never cleared by later writes
+		}
+		if old.RuntimeAssistant && v.Pane == "" {
+			v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
 		}
 		if len(old.Guest) > 0 {
 			v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared by later writes
