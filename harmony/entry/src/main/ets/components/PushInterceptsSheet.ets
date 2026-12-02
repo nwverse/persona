@@ -237,15 +237,18 @@ export struct PushInterceptsSheet {
       Row({ space: Tokens.spaceS }) {
         Column({ space: Tokens.spaceXxs }) {
           Text(item.summaries[0] || tr('push_intercepts_no_summary'))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(3)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           ForEach(item.summaries.slice(1), (extra: string) => {
             Text(extra)
-              .fontSize(Tokens.typeCaption)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -255,7 +258,9 @@ export struct PushInterceptsSheet {
               .filter((part: string) => !!part)
               .join(' · ')
           )
-            .fontSize(Tokens.typeCaption)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .maxLines(2)
         }
@@ -263,8 +268,10 @@ export struct PushInterceptsSheet {
         .alignItems(HorizontalAlign.Start)
 
         Text(formatInterceptTime(item.timestampMs))
-          .fontSize(Tokens.typeCaption)
-          .fontFeature('tnum 1')
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
           .fontColor(Colors.secondary)
         if (this.destinationFor(item)) {
           SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).flexShrink(0)
@@ -321,13 +328,17 @@ export struct PushInterceptsSheet {
           .backgroundColor(Colors.control)
 
           Text(tr('push_intercepts_unsupported_title'))
-            .fontSize(Tokens.typeHeading)
+            .fontSize(Tokens.typeSize('navTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('navTitle'))
+            .maxFontScale(Tokens.typeMaxScale('navTitle'))
             .fontWeight(600)
             .fontColor(Colors.ink)
             .textAlign(TextAlign.Center)
 
           Text(tr('push_intercepts_unsupported_message'))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
             .textAlign(TextAlign.Center)
             .constraintSize({ maxWidth: 320 })
@@ -347,11 +358,15 @@ export struct PushInterceptsSheet {
                 Row({ space: Tokens.spaceM }) {
                   Column({ space: Tokens.spaceXxs }) {
                     Text(tr('push_ln_mode_title'))
-                      .fontSize(Tokens.typeBody)
+                      .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                       .fontWeight(FontWeight.Medium)
                       .fontColor(Colors.ink)
                     Text(tr('push_ln_mode_subtitle'))
-                      .fontSize(Tokens.typeCaption)
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontColor(Colors.secondary)
                   }
                   .layoutWeight(1)
@@ -380,12 +395,17 @@ export struct PushInterceptsSheet {
               if (this.failed) {
                 Row({ space: Tokens.spaceS }) {
                   Text(this.failureMessage || tr('push_intercepts_failed'))
-                    .fontSize(Tokens.typeCaption)
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontColor(Colors.danger)
                     .layoutWeight(1)
                   Button(tr('retry'), { type: ButtonType.Normal })
                     .buttonStyle(ButtonStyleMode.TEXTUAL)
                     .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                     .fontColor(Colors.link)
                     .onClick(() => { void this.refreshAll(); })
                     .id('push.intercepts.retry')
@@ -399,7 +419,9 @@ export struct PushInterceptsSheet {
 
               if (!this.lnModeEnabled) {
                 Text(tr('push_ln_mode_off_note'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
                   .width('100%')
                   .padding(Tokens.spaceM)
@@ -416,7 +438,9 @@ export struct PushInterceptsSheet {
                 Column({ space: Tokens.spaceS }) {
                   SymbolGlyph($r('sys.symbol.bell_slash')).fontSize('26vp').fontColor([Colors.secondary])
                   Text(tr('push_intercepts_empty'))
-                    .fontSize(Tokens.typeSecondary)
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.secondary)
                     .textAlign(TextAlign.Center)
                 }

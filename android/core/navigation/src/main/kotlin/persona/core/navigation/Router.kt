@@ -278,10 +278,11 @@ fun restoreSecondaryParents(stack: MutableList<NavKey>) {
 fun restoreConnectorParents(stack: MutableList<NavKey>) {
     var index = 0
     val parent = SettingsPageRoute(SettingsPage.Connectors)
+    val acceptedParents = setOf(parent, SettingsPageRoute(SettingsPage.Integrations))
     while (index < stack.size) {
         val key = stack[index]
         val child = key == SettingsPageRoute(SettingsPage.Sent)
-        if (child && (index == 0 || stack[index - 1] != parent)) {
+        if (child && (index == 0 || stack[index - 1] !in acceptedParents)) {
             stack.add(index, parent)
             index++
         }

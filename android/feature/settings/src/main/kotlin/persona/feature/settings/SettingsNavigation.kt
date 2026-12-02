@@ -44,6 +44,8 @@ fun SettingsPage.toInitialPage(): String = when (this) {
     SettingsPage.SidebarPages -> "sidebar-pages"
     SettingsPage.General -> "general"
     SettingsPage.Advanced -> "advanced"
+    SettingsPage.Integrations -> "integrations"
+    SettingsPage.Labs -> "labs"
 }
 
 /** The legacy ledger page opens at its new location; the root and unknown names have no destination. */
@@ -55,9 +57,10 @@ fun settingsPageFromInitialPage(initialPage: String): SettingsPage? =
  * The pages of Settings' first group, the current assistant's settings (docs/assistant/managers.md "Clients"), and the
  * pages they open: what a switch of assistant closes, so no page shows one assistant's settings once another is current.
  */
-private val assistantPages = setOf(SettingsPage.Providers, SettingsPage.ModelConfig, SettingsPage.Triage, SettingsPage.Connectors,
-    SettingsPage.Mail, SettingsPage.Feishu, SettingsPage.FeishuBot, SettingsPage.Sent, SettingsPage.Extensions, SettingsPage.Channels,
-    SettingsPage.ClaudeCode, SettingsPage.Codex, SettingsPage.Agy, SettingsPage.AgentSettings, SettingsPage.KnowledgeSelection, SettingsPage.StandingAuthorizations)
+private val assistantPages = setOf(SettingsPage.Providers, SettingsPage.ModelConfig, SettingsPage.Triage, SettingsPage.Integrations,
+    SettingsPage.Connectors, SettingsPage.Mail, SettingsPage.Feishu, SettingsPage.FeishuBot, SettingsPage.Sent, SettingsPage.Extensions,
+    SettingsPage.Channels, SettingsPage.ClaudeCode, SettingsPage.Codex, SettingsPage.Agy, SettingsPage.AgentSettings,
+    SettingsPage.KnowledgeSelection, SettingsPage.StandingAuthorizations)
 
 /** Whether [page] (an in-place page key, [SettingsPage.toInitialPage]) is one of the current assistant's settings pages. */
 internal fun isAssistantSettingsPage(page: String): Boolean =

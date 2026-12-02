@@ -1,4 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
@@ -50,6 +51,8 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
+import { clipMarkdownPreview } from '../core/StarredMessages';
 import { MarkdownText } from './MarkdownText';
 
 type SpacesMode = 'list' | 'home' | 'edit_md' | 'create';
@@ -132,6 +135,7 @@ export struct SpacesSheet {
   private archiveSeq: number = 0;
   private createSeq: number = 0;
   private lastScope: string = '';
+  private harmonyShareId: string = 'spaces:' + util.generateRandomUUID();
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -140,7 +144,25 @@ export struct SpacesSheet {
     this.createBusy = false;
     this.lastScope = this.model.scope();
     this.onCanStepBackChange(this.mode !== 'list');
+    this.registerHarmonyShare();
     void this.loadTracks();
+  }
+
+  private registerHarmonyShare(): void {
+    const winId = nativeHarmonyShare.resolveWindowId(this.getUIContext());
+    if (winId <= 0) return;
+    nativeHarmonyShare.register(this.harmonyShareId, winId, async () => {
+      const track = this.activeTrack;
+      if (!this.mounted || this.mode !== 'home' || !track) {
+        return { clarifyMessage: tr('harmony_share_select_space') };
+      }
+      const title = trackDisplayName(track);
+      const mdBody = this.spaceMd?.content ? spaceMarkdownBody(this.spaceMd.content, title) : '';
+      const summary = [title, track.description, mdBody].filter((s: string) => s.trim().length > 0).join('\n\n');
+      const data = buildTextSharedData(title, summary);
+      if (!data) return { clarifyMessage: tr('harmony_share_empty') };
+      return { data: data };
+    });
   }
 
   @Monitor('mode')
@@ -155,6 +177,7 @@ export struct SpacesSheet {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    nativeHarmonyShare.unregister(this.harmonyShareId);
     this.listRevision++;
     this.detailRevision++;
     this.editorRevision++;
@@ -615,16 +638,18 @@ export struct SpacesSheet {
       .backgroundColor(Colors.control)
 
       Text(title)
-        .fontSize(Tokens.typeHeading)
-        .maxFontScale(Tokens.interfaceFontMaxScale)
+        .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .fontWeight(600)
         .fontColor(Colors.ink)
         .textAlign(TextAlign.Center)
 
       if (message) {
         Text(message)
-          .fontSize(Tokens.typeSecondary)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .textAlign(TextAlign.Center)
           .constraintSize({ maxWidth: 320 })
@@ -633,7 +658,9 @@ export struct SpacesSheet {
       if (showRetry) {
         Button(tr('retry'), { type: ButtonType.Capsule })
           .constraintSize({ minWidth: 96, minHeight: Tokens.controlBar })
-          .fontSize(Tokens.typeSecondary)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.link)
           .backgroundColor(Colors.needsWash)
@@ -685,7 +712,9 @@ export struct SpacesSheet {
         Button(tr('space_new_title'), { type: ButtonType.Capsule })
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceXl, right: Tokens.spaceXl })
-          .fontSize(Tokens.typeSecondary)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.onAction)
           .backgroundColor(Colors.action)
@@ -715,16 +744,18 @@ export struct SpacesSheet {
 
                 Column({ space: Tokens.spaceXxs }) {
                   Text(trackDisplayName(track))
-                    .fontSize(Tokens.typeBody)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+                    .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('bodyUi'))
+                    .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.ink)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                   if (track.description) {
                     Text(track.description)
-                      .fontSize(Tokens.typeCaption)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontColor(Colors.secondary)
                       .maxLines(2)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -796,7 +827,11 @@ export struct SpacesSheet {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph($r('sys.symbol.archivebox')).fontSize('18vp').fontColor([Color.White])
-        Text(tr('space_archive_action')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+        Text(tr('space_archive_action'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
     .backgroundColor(Colors.swipeDangerBg)
@@ -826,16 +861,20 @@ export struct SpacesSheet {
             .backgroundColor(Colors.needsWash)
 
             Text(trackDisplayName(this.activeTrack))
-              .fontSize(Tokens.typeTitle)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeTitle))
-              .fontWeight(FontWeight.Bold)
+              .fontSize(Tokens.typeSize('pageTitle', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('pageTitle'))
+              .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+              .fontWeight(600)
               .fontColor(Colors.ink)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
 
             if (this.activeTrack.description) {
               Text(this.activeTrack.description)
-                .fontSize(Tokens.typeSecondary)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.secondary)
                 .textAlign(TextAlign.Center)
             }
@@ -860,13 +899,17 @@ export struct SpacesSheet {
                 .justifyContent(FlexAlign.Center)
               } else if (this.conversationsError && this.spaceConversations.length === 0) {
                 Text(this.conversationsError)
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.danger)
                   .width('100%')
                   .padding(Tokens.spaceL)
               } else if (this.spaceConversations.length === 0) {
                 Text(tr('spaces_conversations_empty'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
                   .width('100%')
                   .padding(Tokens.spaceL)
@@ -879,16 +922,18 @@ export struct SpacesSheet {
                     Row({ space: Tokens.spaceM }) {
                       Column({ space: Tokens.spaceXxs }) {
                         Text(Wire.text(conv, 'title') || tr('new_chat'))
-                          .fontSize(Tokens.typeBody)
-                          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+                          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                          .minFontScale(Tokens.typeMinScale('bodyUi'))
+                          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Colors.ink)
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
                         if (Wire.text(conv, 'last_text')) {
                           Text(Wire.text(conv, 'last_text'))
-                            .fontSize(Tokens.typeCaption)
-                            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                            .minFontScale(Tokens.typeMinScale('secondary'))
+                            .maxFontScale(Tokens.typeMaxScale('secondary'))
                             .fontColor(Colors.secondary)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -933,8 +978,10 @@ export struct SpacesSheet {
                   .buttonStyle(ButtonStyleMode.TEXTUAL)
                   .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
-                  .fontSize(Tokens.typeSecondary)
-                  .fontWeight(FontWeight.Medium)
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(600)
                   .fontColor(Colors.link)
                   .backgroundColor(Color.Transparent)
                   .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
@@ -948,28 +995,56 @@ export struct SpacesSheet {
             Column({ space: Tokens.spaceS }) {
               if (this.mdLoading) {
                 Text(tr('loading'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
               } else if (this.mdUnavailable || !this.spaceMd) {
                 Text(tr('space_md_unavailable'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
               } else {
                 if (!spaceMarkdownBody(this.spaceMd.content, trackDisplayName(this.activeTrack))) {
                   Text(tr('space_md_empty'))
-                    .fontSize(Tokens.typeSecondary)
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.secondary)
                 } else {
                   MarkdownText({
-                    text: spaceMarkdownBody(this.spaceMd.content, trackDisplayName(this.activeTrack)),
+                    text: this.mdExpanded
+                      ? spaceMarkdownBody(this.spaceMd.content, trackDisplayName(this.activeTrack))
+                      : clipMarkdownPreview(spaceMarkdownBody(this.spaceMd.content, trackDisplayName(this.activeTrack))).preview,
+                    chatReply: true,
                     fitContent: true
                   })
+                  if (clipMarkdownPreview(spaceMarkdownBody(this.spaceMd.content, trackDisplayName(this.activeTrack))).truncated) {
+                    Button(tr(this.mdExpanded ? 'bubble_show_less' : 'bubble_show_more'), { type: ButtonType.Normal })
+                      .buttonStyle(ButtonStyleMode.TEXTUAL)
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.link)
+                      .backgroundColor(Color.Transparent)
+                      .padding(0)
+                      .constraintSize({ minHeight: Tokens.controlBar })
+                      .onClick(() => {
+                        Haptics.tap();
+                        this.mdExpanded = !this.mdExpanded;
+                      })
+                      .id('spaces.md.toggle')
+                  }
                 }
                 if (this.spaceMd.state.trim()) {
                   Divider().strokeWidth(Tokens.divider).color(Colors.divider)
                   Text(tr('space_md_state_prefix').replace('{state}', this.spaceMd.state.trim()))
-                    .fontSize(Tokens.typeCaption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontFeature(Tokens.tabularNumerals)
                     .fontColor(Colors.secondary)
                     .width('100%')
                     .id('spaces.md.state')
@@ -995,7 +1070,7 @@ export struct SpacesSheet {
             PersonaSectionLabel({ text: tr('space_categories_title') })
             Column({ space: Tokens.spaceS }) {
               if (this.activeTrack.default_categories.length > 0) {
-                Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
                   ForEach(this.activeTrack.default_categories, (cat: string) => {
                     PersonaStatusPill({
                       tone: 'teal',
@@ -1006,7 +1081,9 @@ export struct SpacesSheet {
                 .width('100%')
               } else {
                 Text(tr('space_categories_none'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
               }
             }
@@ -1028,7 +1105,9 @@ export struct SpacesSheet {
             Button(tr('space_archive_action'), { type: ButtonType.Capsule })
               .width('100%')
               .constraintSize({ minHeight: Tokens.controlBar })
-              .fontSize(Tokens.typeSecondary)
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.danger)
               .backgroundColor(Colors.dangerWash)
@@ -1050,8 +1129,9 @@ export struct SpacesSheet {
     Scroll() {
       Column({ space: Tokens.spaceM }) {
         Text(tr('space_md_editor_hint'))
-          .fontSize(Tokens.typeCaption)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.secondary)
           .width('100%')
 
@@ -1065,10 +1145,15 @@ export struct SpacesSheet {
         } else if (this.editorReadError) {
           Column({ space: Tokens.spaceS }) {
             Text(this.editorReadError)
-              .fontSize(Tokens.typeSecondary)
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.danger)
             Button(tr('retry'), { type: ButtonType.Capsule })
               .constraintSize({ minWidth: 96, minHeight: Tokens.controlBar })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .fontColor(Colors.link)
               .backgroundColor(Colors.needsWash)
               .onClick(() => { void this.loadMdEditor(this.selectedSlug); })
@@ -1084,12 +1169,16 @@ export struct SpacesSheet {
                 Row({ space: Tokens.spaceXs }) {
                   SymbolGlyph($r('sys.symbol.lock_fill')).fontSize('12vp').fontColor([Colors.secondary])
                   Text(tr('space_md_managed_header'))
-                    .fontSize(Tokens.typeCaption)
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontWeight(FontWeight.Medium)
                     .fontColor(Colors.secondary)
                 }
                 Text(part.body.trim() || tr('space_md_managed_empty'))
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.secondary)
                   .width('100%')
               }
@@ -1105,7 +1194,9 @@ export struct SpacesSheet {
               })
                 .width('100%')
                 .constraintSize({ minHeight: 150 })
-                .fontSize(Tokens.typeBody)
+                .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
                 .fontColor(Colors.ink)
                 .backgroundColor(Colors.sheetCard)
                 .borderRadius(PhoneStyle.cardRadius)
@@ -1124,13 +1215,18 @@ export struct SpacesSheet {
                 ? this.editorSaveDetail
                 : tr(spaceMdErrorKey(this.editorSaveErrorKind as SpaceMdErrorKind))
             )
-              .fontSize(Tokens.typeCaption)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.danger)
               .width('100%')
               .id('spaces.md.error')
             if (this.editorSaveErrorKind === 'stale') {
               Button(tr('space_md_load_latest'), { type: ButtonType.Capsule })
                 .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .fontColor(Colors.link)
                 .backgroundColor(Colors.needsWash)
                 .onClick(() => { void this.loadMdEditor(this.selectedSlug); })
@@ -1147,7 +1243,9 @@ export struct SpacesSheet {
         Button(tr('save'), { type: ButtonType.Capsule })
           .width('100%')
           .constraintSize({ minHeight: Tokens.controlBar })
-          .fontSize(Tokens.typeBody)
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.onAction)
           .backgroundColor(this.isEditorChanged() && !this.editorSaving ? Colors.action : Colors.control)
@@ -1167,7 +1265,9 @@ export struct SpacesSheet {
     Scroll() {
       Column({ space: Tokens.spaceM }) {
         Text(tr('space_new_intro'))
-          .fontSize(Tokens.typeCaption)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.secondary)
           .width('100%')
 
@@ -1176,7 +1276,9 @@ export struct SpacesSheet {
           TextInput({ text: this.createTitle, placeholder: tr('space_new_name_placeholder') })
             .width('100%')
             .constraintSize({ minHeight: Tokens.controlBar })
-            .fontSize(Tokens.typeBody)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontColor(Colors.ink)
             .backgroundColor(Colors.sheetCard)
             .borderRadius(PhoneStyle.cardRadius)
@@ -1191,7 +1293,9 @@ export struct SpacesSheet {
           TextInput({ text: this.createAbout, placeholder: tr('space_new_about_placeholder') })
             .width('100%')
             .constraintSize({ minHeight: Tokens.controlBar })
-            .fontSize(Tokens.typeBody)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontColor(Colors.ink)
             .backgroundColor(Colors.sheetCard)
             .borderRadius(PhoneStyle.cardRadius)
@@ -1203,7 +1307,7 @@ export struct SpacesSheet {
 
         Column({ space: Tokens.spaceXs }) {
           PersonaSectionLabel({ text: tr('space_new_icon_label') })
-          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
             ForEach(SPACE_ICON_TOKENS.slice(), (token: string) => {
               Button({ type: ButtonType.Normal }) {
                 SymbolGlyph(spaceSymbol(token))
@@ -1234,7 +1338,9 @@ export struct SpacesSheet {
               if (idx > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
               Row({ space: Tokens.spaceM }) {
                 Text(tr(infoCategoryLabelKey(cat)))
-                  .fontSize(Tokens.typeBody)
+                  .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                   .fontColor(Colors.ink)
                   .layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.createCategories.includes(cat) })
@@ -1262,12 +1368,14 @@ export struct SpacesSheet {
         if (this.createKinds.length > 1) {
           Column({ space: Tokens.spaceXs }) {
             PersonaSectionLabel({ text: tr('space_new_kind_label') })
-            Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
               ForEach(this.createKinds, (k: AssistantTrackKind) => {
                 Button(k.slug === DEFAULT_SPACE_KIND ? tr('spaces_title') : (k.title || k.slug), { type: ButtonType.Capsule })
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-                  .fontSize(Tokens.typeSecondary)
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                   .fontColor(this.createKind === k.slug ? Colors.link : Colors.secondary)
                   .backgroundColor(this.createKind === k.slug ? Colors.needsWash : Colors.sheetCard)
                   .onClick(() => {
@@ -1282,7 +1390,9 @@ export struct SpacesSheet {
 
         if (this.createError) {
           Text(this.createError)
-            .fontSize(Tokens.typeCaption)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.danger)
             .width('100%')
             .padding(Tokens.spaceM)
@@ -1293,7 +1403,9 @@ export struct SpacesSheet {
         Button(this.createBusy ? tr('space_creating') : tr('space_create_action'), { type: ButtonType.Capsule })
           .width('100%')
           .constraintSize({ minHeight: Tokens.controlBar })
-          .fontSize(Tokens.typeBody)
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.onAction)
           .backgroundColor(this.createTitle.trim() && !this.createBusy ? Colors.action : Colors.control)

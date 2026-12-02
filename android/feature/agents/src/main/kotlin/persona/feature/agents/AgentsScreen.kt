@@ -666,6 +666,12 @@ internal fun AgentsScreen(
             if (!requestsInMenu && page.preferences.range != AgentRange.History) item("request-history") {
                 JRow(stringResource(R.string.agents_requests_history), onClick = { allRequests = true })
             }
+            if (page.settings.quick == AgentQuickFilter.Unread && page.list.agentIntroducedUnreadCount > 0) item("agent-introduced-unread") {
+                AgentIntroducedUnreadBanner(page.list.agentIntroducedUnreadCount, page.list.hiddenAgentIntroducedUnreadCount,
+                    page.preferences.agentIntroducedUnreadSupportedHubs.isNotEmpty(), page.preferences.agentIntroducedUnreadHintDismissed,
+                    page.settings.revealAgentIntroducedUnread, model::toggleRevealAgentIntroducedUnread, model::enableHideAgentIntroducedUnread,
+                    model::dismissAgentIntroducedUnreadHint)
+            }
             if (page.settings.quick == AgentQuickFilter.Unread && page.list.unreadShown.isNotEmpty()) item("mark-read") {
                 // The same set iOS counts and marks: the list's unread ids, whichever groups (or none) draw them.
                 val markAll = remember(page.list, page.sessions) {
@@ -1688,10 +1694,12 @@ private val AgentQuickFilter.label: String @Composable get() = stringResource(wh
 internal val AgentSort.label: String @Composable get() = stringResource(when (this) {
     AgentSort.State -> R.string.agents_sort_state
     AgentSort.Updated -> R.string.agents_sort_updated
+    AgentSort.Structural -> R.string.agents_sort_structural
 })
 internal val AgentSort.icon get() = when (this) {
     AgentSort.State -> PhIcons.FunnelSimple
     AgentSort.Updated -> PhIcons.Clock
+    AgentSort.Structural -> PersonaIcons.fixedOrder
 }
 internal val AgentRange.label: String @Composable get() = stringResource(when (this) {
     AgentRange.Running -> R.string.agents_range_running

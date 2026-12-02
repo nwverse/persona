@@ -40,7 +40,7 @@ var (
 	errReviewNotFound  = errors.New("no such review")
 	errMeetingNotReady = errors.New("the review is not ready")
 	errSlotGone        = errors.New("that time is no longer free")
-	errPickInvalid     = errors.New(`choice must be "slot" (with at), "document" or "skip"`)
+	errPickInvalid     = errors.New(`choice must be "slot" (with at), "document", "skip" or "call"`)
 )
 
 func meetingDuration() time.Duration { return meetingMinutes * time.Minute }
@@ -51,6 +51,10 @@ func meetingDuration() time.Duration { return meetingMinutes * time.Minute }
 // it booked. todos are the owner's to-dos now (nil: read).
 func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview, newest bool, todos []modapi.WeeklyReviewTodo) assistantwire.WeeklyReview {
 	if r.State != assistantwire.WeeklyReviewStateReady || (r.Meeting == nil && !newest) {
+		return r
+	}
+	if !newest && r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked {
+		r.Meeting = nil
 		return r
 	}
 	m := assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
@@ -211,6 +215,9 @@ func (s *service) usualHours(ctx context.Context, loc *time.Location) []int {
 // booked one; call rings now for the booked one (callNow). It answers the review as a client reads it.
 func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p assistantwire.WeeklyReviewMeetingPick) (assistantwire.WeeklyReview, error) {
 	if p.Choice == assistantwire.WeeklyReviewMeetingChoiceCall {
+		if p.At != "" {
+			return assistantwire.WeeklyReview{}, errPickInvalid
+		}
 		return s.pickCall(ctx, id)
 	}
 	s.mu.Lock()
@@ -229,7 +236,7 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	if err != nil {
 		return r, err
 	}
-	if !newest && r.Meeting == nil {
+	if !newest && (r.Meeting == nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked) {
 		return r, errMeetingNotReady // an older review offers no meeting
 	}
 	todos, err := s.port.Todos(ctx)
@@ -238,7 +245,12 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	}
 	var booked wireids.TodoID
 	if r.Meeting != nil && r.Meeting.State == assistantwire.WeeklyReviewMeetingStateBooked {
-		booked = r.Meeting.TodoID
+		if t, ok := todoOf(todos, r.Meeting.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
+			booked = r.Meeting.TodoID
+		}
+	}
+	if !newest && booked == "" {
+		return r, errMeetingNotReady
 	}
 	loc := s.port.Location(ctx)
 	l := s.lang(ctx)
@@ -270,10 +282,17 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 		r.Meeting = &assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateBooked, At: stamp(at, loc),
 			TodoID: todo, Minutes: meetingMinutes}
 	case assistantwire.WeeklyReviewMeetingChoiceDocument, assistantwire.WeeklyReviewMeetingChoiceSkip:
+		if p.At != "" {
+			return r, errPickInvalid
+		}
 		if booked != "" {
 			if err := s.port.CancelMeeting(ctx, booked); err != nil {
 				return r, err
 			}
+		}
+		if !newest {
+			r.Meeting = nil
+			break
 		}
 		state := assistantwire.WeeklyReviewMeetingStateDocument
 		if p.Choice == assistantwire.WeeklyReviewMeetingChoiceSkip {

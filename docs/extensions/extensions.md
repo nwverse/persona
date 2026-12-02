@@ -380,6 +380,13 @@ is checked against the schema (and, for the built-in Messages extension, its one
 and the field's `x-confirm` sentence when the change turns it on). Only once approved is it saved, through the same path as Settings › Extensions (the extension restarts); a field the card showed that changed meanwhile
 (on another device) is not overwritten: nothing is saved and the assistant is told to read it again. Secrets never pass through it; manager.json's extensions and development installs are not listed.
 
+**Switching an extension on or off in a conversation**: every extension the user can switch is also `extension.<id>.enabled` in `persona_settings`, with or without a form.
+`get` says whether it is on, which pack members it would take with it and which enabled extensions depend on it. `set` takes `true` / `false`, or `{"enabled": false, "cascade": true}`
+to switch the dependents off too (without `cascade` a disable with dependents is refused before any card). It is always a phone card (`before → after`, plus the members and dependents it also switches);
+the key is classed `irreversible` (`proto.SettingDecisionClass`) and is never in the reversible-settings auto-approval list. Once approved it runs the same serialized switch as
+`PUT /api/v1/admin/extensions/{id}/enabled` (`switchExtensionCore`, packs and cascades included), after checking that the state, members and dependents still match the card; if not, nothing changes
+and the assistant is told to read it again. Declining or leaving the card unanswered changes nothing. manager.json's extensions and development installs are not listed.
+
 Extensions that use the Inbox **must** have `triage_rules`; see "General rules for the Inbox" below.
 
 ### General rules for the Inbox (#1730)
@@ -603,6 +610,7 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | `assistant.read` | Read your Persona chats (your messages and its replies) | No HTTP route: the `assistant.conversations` / `assistant.messages` RPC (see "Assistant conversations"). `assistant.ask` does not include it |
 | `spaces` (#14574) | Manage domain-space metadata and SPACE.md, and list a space's chats (title and latest message) | List and create tracks, change a track and its `SPACE.md`, list a space's open conversations (`GET /api/v1/assistant/tracks/{slug}/conversations`, #15991: 404 for a space hidden from extensions, and each conversation the extension's information policy hides left out), read or change a visible conversation's categories, and read the latest words of one such open conversation or send the owner's message to it (`GET`/`POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages`, the same 404s); no custom-kind writes. Explicit by name only, never included in the legacy every-scope grant. Other conversation reads and starts still require `assistant.ask`; sensitive tracks remain hidden by their existing policy. |
 | `assistant.entries.read` | Read unified ledger entries | `assistant.entries.list` RPC and `GET /api/v1/assistant/entries`; see "Unified entries ledger" |
+| `assistant.entries.write` | Add, replace and withdraw rules of the managed rulebooks the owner set up | `assistant.entries.write` and `assistant.entries.withdraw` RPCs only, no route; granted by name, never by the legacy full-hub grant; see "Managed rulebooks" |
 | `assistant.memory.read` | Read what Persona remembers about you (read-only; another track's memory only as the user lets this extension read it) | No HTTP route: the `assistant.memory` RPC (see "Assistant memory"). Writing and deleting memory stay with full credentials; `assistant.read` does not include it |
 | `assistant.events` | Tell your Persona main chat what it observes (events it can pass on to you; it cannot start or change chats) | No HTTP route: the `assistant.event` RPC (see "Assistant events"). Neither `assistant.ask` nor `assistant.read` includes it |
 | `lark.messages.read` | Receive newly synced Lark message metadata events | No HTTP route: gates the `lark.messages` event (see "Lark message events"). Carries binding, chat ID, message ID, sender open ID, time and type — never message bodies. Granted by name only, not covered by the legacy `hub_api` or every-scope grant |
@@ -632,7 +640,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
   `GET /api/v1/ws`, its wake-up (the package is told of changes by an extension event instead, `agent.changed`, the other part of #17851); `GET /api/v1/recordings/{id}/live` (the package tells a meeting's room by its session row, `origin` `meeting` and `origin_ref` the recording);
   `GET /api/v1/channels` (the package names the built-in channels itself); and `POST /api/v1/machines/{mid}/files/mkdir` and `…/files/write`, a call's archive (the first package version writes none, and a hub with an archive computer set keeps the built-in).
 - **Token**: starts with `pext_`. Each time the hub starts an extension's program it signs a new one (revoking the old one at the same time) and gives it via the env vars `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN` (old names `PERSONA_*` given too)
-  and `initialize`'s `hub.url` / `hub.token` / `hub.scopes` (extensions running elsewhere get only `initialize`). It is revoked when the extension is disabled, upgraded, reconfigured or uninstalled, or when the start it was signed for does not come up (its `initialize` refused or failed), and a new one is signed at the next start.
+  and `initialize`'s `hub.url` / `hub.token` / `hub.scopes` (extensions running elsewhere get only `initialize`). In Go (`sdk/go/ext`), `ext.HubHTTPClient` (`ext.NewHubHTTPClient`, `ext.NewHubHTTPClientFromEnv`, `init.HubHTTPClient`, `hub.HTTPClient`) provides typed wrappers without automatic retries for `decisions.raise`, `notify`, `todos.read`/`todos.write` (including `external-run` and outcome decisions) and `leaders.read`/`leaders.write`. It is revoked when the extension is disabled, upgraded, reconfigured or uninstalled, or when the start it was signed for does not come up (its `initialize` refused or failed), and a new one is signed at the next start.
   Whenever the manager drops a token (revoked, or replaced by the next one) it tells the hub (`extensions.token_revoked`, the token's SHA-256), and the hub ends at once what that token has open over the relay streams to the manager, such as WebSockets and streams, as when a device is revoked. A request the hub forwards to the manager as a single bus call is not ended: one already under way completes. A request let in just before is ended as it starts. If telling the hub fails (a timeout, a dropped connection, a moment off the bus while the manager reconnects), the manager tries again a few times, for up to about a minute. A manager off the hub's bus cannot tell it, so when a manager's connection to the bus ends the hub ends, the same way, what all of its extensions' tokens have open; the token opens nothing new meanwhile, since the hub asks the manager whose a token is.
   An extension running elsewhere loses its token whenever its run ends, up or not (an idle stop, a lost connection), since its program goes on running; it gets a new one in the next `initialize`.
   Only the tokens the manager holds in memory open anything: extension processes are the manager's child processes and restart with it (`docs/operations/hub-restart.md`), and the new run signs new ones, so a token never outlives the run that signed it.
@@ -1200,7 +1208,7 @@ future increments; an empty result retains the incoming cursor. Source timestamp
 | `origin_space`, `category` | Source-space string (`""` means main) and content-category string array (`[]` means general); for example `health`, `finance`, `relationships`, `emotion`, `legal_id`; third-party extension reads require category grants covering both the source track's default categories and every entry category |
 | `id`, `type`, `text` | Stable ID, one of the four persisted types, one-line judgment; hot state is not stored |
 | `quote` | Source wording; model-supplied quotes stay inferred until later verification |
-| `source` | `{machine, session, msg_uuid?, card_id?, file?, line?}`; original source pointer |
+| `source` | `{machine, session, msg_uuid?, card_id?, file?, line?, ui?}`; original source pointer; `ui` names the extension whose app screen the owner wrote a managed rule on |
 | `relayed_via` | Array of relay session identifiers; direct input uses `[]` |
 | `scope` | `{executor: "system"|"assistant"|"any", machine: [], project: [], personal: false}` |
 | `at`, `expires_at` | RFC 3339 publication time and nullable expiry time |
@@ -1208,7 +1216,8 @@ future increments; an empty result retains the incoming cursor. Source timestamp
 | `trust`, `status`, `by` | Values listed above; effective lifecycle status is projected on read |
 | `tag` | Array of arbitrary tags; reserved tags include `seed`, `import`, `probe` |
 | `decision` | Required for decisions: `{options: string[], selected: string[], rejected: string[], reason: string, reversible: boolean|null}` |
-| `ext_id` | Optional reserved publisher identity for a later write protocol |
+| `ext_id` | Optional publisher identity: a managed rulebook entry's stable reference from its extension |
+| `rule` | Managed rulebook entries only (`type: "rule"`): `{rulebook, key, group, priority?, compact_text?, review_by?, until_condition?, supersede_note?, provenance_note?}`; see "Managed rulebooks" |
 
 The four provenance/lifecycle fields `relayed_via`, `supersedes`, `expires_at`, `tag` are always serialized, including
 for `by=user`. Empty values are `[]`, `""`, `null`, `[]`. Selected/rejected values must occur in options and cannot
@@ -1241,6 +1250,32 @@ question-card answers enter automatically with their card pointer. `decision_rec
 `by=agent, trust=agent`. A model cannot supersede a user's or verified entry. This is the H1a source inlet, not the
 external publisher protocol: `assistant.entries.write` / `assistant.entries.withdraw` and transcript quote verification
 are deferred. Existing source pointers and the reserved publisher identity leave room for those later steps.
+
+#### Managed rulebooks
+
+A managed rulebook is a small, named set of rules the owner sets up in the assistant setting `assistant.rulebooks`
+(`docs/assistant/rulebooks.md`); its rules are `type: "rule"` entries carrying `rule.rulebook` and the tag
+`rulebook:<slug>`. An extension granted `assistant.entries.read` lists the rulebooks with `assistant.rulebooks.list`
+(`{}` → `{rulebooks: [{slug, title, description, groups, max_lines, max_bytes, snapshot_max_bytes, scope, audience
+{roles, project, inject_snapshot}, writers {roles, app_ui}, header_notice, materialize {enabled, machine_id,
+target_slug}}]}`; never a file path). One granted `assistant.entries.write` by name curates them:
+
+| Method | Params → result |
+| --- | --- |
+| `assistant.entries.write` | `{entry, owner_ui_token?, caller_session?, replace_ids?, expected_head_id?, idempotency_key?}` → `{entry, id, head_id, replaced_ids?, deduplicated?}` |
+| `assistant.entries.withdraw` | `{id, status: "superseded"|"wrong", reason, owner_ui_token?, caller_session?, expected_head_id?, idempotency_key?}` → `{entry, id, head_id}` |
+
+The hub accepts only `type: "rule"` entries of a rulebook the owner set up, and withdraws only those; anything else is
+`permission_denied` with `{scope}`. The hub assigns the id. A write is the owner's own (`by: "user"`,
+`trust: "user_verbatim"`, `source.ui` the extension) only when it carries the `owner_ui_token` its `ui.action` was given
+(one use, 30 seconds, only to an extension granted the scope) and the rulebook's `writers.app_ui` is on; otherwise
+`caller_session` must be a conversation of the rulebook's `writers.roles` (`main`, `leader`, `leader:<slug>`) and the
+entry is stored as `by: "enkeep"`, `trust: "agent"`, whatever the request said. One write is one transaction: a stale
+`expected_head_id` or `supersedes`, or a second active entry for the same `rule.key` in the rulebook (not the one it
+supersedes or replaces), answers `conflict` with data `{current_head_id, existing_id}`; each `replace_ids` entry gets a
+`superseded` record in the same transaction; a repeated `idempotency_key` answers the first write with
+`deduplicated: true`. A withdrawal appends a record superseding `id` with the given status, the reason in
+`rule.supersede_note`.
 
 ### Question history
 
@@ -1360,8 +1395,8 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   not exist (its item, timeline, decisions and repositories, and every write: `PATCH`, its runs, spaces, decisions and
   repositories), and `todo.changed` and
   `todo.decision` are not sent of it; one that only cannot be told yet waits rather than being dropped, and is sent once
-  it can be told (judged again after 30 seconds, then less often, up to every 10 minutes; at most 512 wait; a manager
-  restart in between drops what waits). Nor is such a to-do answered as one that does not exist, which an extension
+  it can be told (judged again after 30 seconds, then less often, up to every 10 minutes; at most 512 wait; kept in the
+  manager's settings across restarts, #12216). Nor is such a to-do answered as one that does not exist, which an extension
   that mirrors the to-dos would take as a deletion (#12216): every route of it answers 503 `todo_not_told_yet` with
   `Retry-After`, `GET /api/v1/todos` leaves it out but says `"partial": true`, so keep your copy and read again later,
   and a store that cannot tell the to-dos' history answers 503 on the list and on their routes. Nor can a token take onto a to-do of its own a run of the space, one of such a
@@ -1373,8 +1408,8 @@ and the extensions' `agent.needs_you` / `agent.finished` / `agent.changed` event
   space when the run's shell leaves it, and a space's unlink, move or void releases such a link rather than delete it.
   Such a task's outcome is not written into a knowledge-base project's timeline or worker memory (`memory.jsonl`) either, where `kb.read` would read it:
   one that only cannot be told yet waits, is written once the task is told outside the space and is
-  dropped once it is told in it (judged again as the events are; a manager restart in between drops it, and a closed task's
-  outcome stays in the to-do's decisions).
+  dropped once it is told in it (judged again as the events are; kept in the manager's settings across restarts, #12216,
+  and a closed task's outcome stays in the to-do's decisions).
   A chat's feed (`assistant.ask`) leaves out the same: the items, plans and task cards of such a to-do, a plan with a task in
   the space, every answered card, and the digests that gather many to-dos and cards at once (a routine's `brief`, the
   Today card).
@@ -2696,7 +2731,7 @@ An extension contributes `api` to provide a set of app-facing endpoints `/api/v1
   since 3c (#1520) the hub no longer has its own copy, and the migrated id is simply not reserved. How its Inbox entries stay unchanged: see
   `docs/protocol/connector-protocol.md` ("Connectors migrated out of hub").
 - `features` are added to the `features` of hello and `/health`: clients decide what to show based on features as before, and they disappear once the extension is disabled.
-- The extension sends the event `api.broadcast {type, …}`: the hub pushes it as-is to online clients (with `contribution` removed); `type` must be in `events`, otherwise it is dropped and logged. The manager reports the running extensions' `events` to the hub (the extensions' report, `events_declared: true`), which passes a manager's message of such a type only from that manager (from an older manager, whose report does not say, any type but the hub's own), never one of the hub's own types, and only about that manager's computers and sessions (`docs/assistant/managers.md`, "What the hub keeps of each manager").
+- The extension sends the event `api.broadcast {type, …}` (Go SDK: `hub.APIBroadcast(ctx, event, payload)`): the hub pushes it as-is to online clients (with `contribution` removed); `type` must be in `events`, otherwise it is dropped and logged. The manager reports the running extensions' `events` to the hub (the extensions' report, `events_declared: true`), which passes a manager's message of such a type only from that manager (from an older manager, whose report does not say, any type but the hub's own), never one of the hub's own types, and only about that manager's computers and sessions (`docs/assistant/managers.md`, "What the hub keeps of each manager").
 - Extensions that push in real time must stay resident: `api` requires `on_startup`.
 - **Send receipts** (#1503): writes listed in `receipts` (`method` is POST / PUT / PATCH / DELETE, `path` is a path under the prefix with `*` for one segment, `kind` is the receipt kind) get the hub's
   same receipt as its own sends (`withReplyReceipt`): the receipt id is derived from the request body's `client_id` and `kind` (or the caller's own `X-Persona-Op-Id`); a retry with the same id gets the first answer
@@ -3226,7 +3261,7 @@ the hub's `features` includes `extension_ui_v3`, and `hub.extension_points.ui` i
 ### New components
 
 - **`markdown`**: a safe subset: headings 1–3, paragraphs, ordered / unordered lists, bold, italic, inline code, code blocks, quotes and links. Links must be https (opened in-app); **no** HTML (treated as text),
-  images or tables (use `table` for tables). The hub rejects images and non-https links (not those inside code). At most 20,000 characters.
+  images or tables (use `table` for tables). On the web, fenced `mermaid` code blocks render offline via the built-in Mermaid diagram renderer (falling back to code on invalid syntax). The hub rejects images and non-https links (not those inside code). At most 20,000 characters.
 - **`table`**: 1–8 `columns` (`align` is `start` / `end`; use `end` for numeric columns), at most 100 `rows`, with as many cells per row as columns; `caption` appears below. Horizontal scrolling on narrow screens, not wrapped cells squeezed together.
 - **`empty`**: an empty state: one `title`, one `detail`, an icon and at most one button (`button: {title, action}`). Each client draws it with its own empty-state component.
 - **`loading`**: loading. Return it first while extension data is not yet available (e.g. `{"sections":[{"items":[{"type":"loading"}]}]}`), then send `ui.invalidate` when data arrives so the app redraws.
@@ -4134,7 +4169,7 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 | `agent.finished` | `machine_id`, `machine`, `session_id`, `title`: an Agent finished (needs `agents.attention` or `agents.read`; never of a chat it is not shown) |
 | `agent.changed` | `machine_id`, `session_id`, `ended?`: a chat's state changed, a card of it was raised or is over, or (`ended: true`) a turn of it just ended; it says nothing of what changed (needs `agents.read`; never of a chat or a card it is not shown; see "Agent changes") |
 | `todo.changed` | `id`, `title`, `thread?`, `responsible?`, `done?`, `supervisor?`, `kind?`, `what`: a to-do was created, deleted, or its title, whether it is done, its supervisor, its responsible party, or the thread it is bound to changed (needs `todos.read`, see below; never of a to-do it is not shown, "Never shown to extensions") |
-| `assistant.entries.changed` | `id`, `record_id`, `status:"wrong"`: an entry was marked wrong; needs `assistant.entries.read` (see "Unified entries ledger") |
+| `assistant.entries.changed` | `id`, `record_id`, `status`, `rulebook?`: an entry was marked wrong (`wrong`), or a managed rulebook write made one active (`active`) or retired one (`superseded`, `wrong`) with its `rulebook`; needs `assistant.entries.read` (see "Unified entries ledger", "Managed rulebooks") |
 | `todo.decision` | `id`, `title`, `thread?`, `decision`: a decision was written on a to-do (needs `todos.read`, see below; never of a to-do it is not shown) |
 | `leader.changed` | `id`, `title`, `project?`, `ended?`: a direction was made, retitled, filed under another project, ended or made current again (needs `leaders.read`, see "Leader events") |
 | `leader.report` | `id`, `leader`, `kind`, `todo`, `text`, `link?`, `at`: a direction's task reached its goal, needs the owner's decision or is stuck, or the direction reported progress (needs `leaders.read`) |

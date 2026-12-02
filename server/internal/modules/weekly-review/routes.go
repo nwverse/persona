@@ -1,6 +1,7 @@
 package weeklyreview
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -76,10 +77,20 @@ func (s *service) meetingRoute(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("http-status.not_found"))
 		return
 	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, pickBodyMax))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			apierr.Write(w, http.StatusRequestEntityTooLarge, i18n.Err("http-status.too_large"))
+			return
+		}
+		apierr.Write(w, http.StatusBadRequest, errPickInvalid)
+		return
+	}
 	var pick assistantwire.WeeklyReviewMeetingPick
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, pickBodyMax))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&pick); err != nil {
+	if err := dec.Decode(&pick); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		apierr.Write(w, http.StatusBadRequest, errPickInvalid)
 		return
 	}

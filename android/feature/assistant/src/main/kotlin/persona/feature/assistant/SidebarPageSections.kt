@@ -4,31 +4,39 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.api.SidebarPageGroup
 import persona.core.contracts.api.SidebarPrefs
+import persona.core.contracts.api.canonicalSidebarPageKey
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JBadge
 import persona.core.designsystem.JGroupItem
+import persona.core.designsystem.JHue
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.JStatusDot
+import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.NavItem
+import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.SidebarIconColors
+import persona.core.designsystem.SidebarIconMode
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
-import persona.core.contracts.api.canonicalSidebarPageKey
+import persona.core.domain.navigation.SIDEBAR_SETTINGS_PAGE
 import persona.core.domain.navigation.arrangeSidebarSections
 
 internal data class SidebarPageEntry(
     val navKey: String,
     val label: String,
     val icon: PhIcon,
+    val iconHue: JHue? = SidebarIconColors.builtinHue(navKey),
     val badge: Int = 0,
     val dot: Boolean = false,
     val selected: Boolean = false,
@@ -51,6 +59,7 @@ internal fun buildSidebarPageEntries(
     pages: List<NavItem>,
     onPage: (String) -> Unit,
     shadedPlace: String?,
+    onSettings: (() -> Unit)? = null,
 ): List<SidebarPageEntry> = buildList {
     if (onInbox != null) {
         add(SidebarPageEntry(
@@ -100,13 +109,15 @@ internal fun buildSidebarPageEntries(
         ))
     }
     pages.forEach { page ->
+        val navKey = canonicalSidebarPageKey(page.key)
         val group = page.groupId?.takeIf(String::isNotEmpty)?.let { id ->
             SidebarPageGroup(id = id, title = page.groupTitle?.takeIf(String::isNotEmpty))
         }
         add(SidebarPageEntry(
-            navKey = canonicalSidebarPageKey(page.key),
+            navKey = navKey,
             label = page.label,
             icon = page.icon,
+            iconHue = SidebarIconColors.resolveHue(navKey, page.iconHue),
             badge = page.badge,
             dot = page.dot,
             selected = shadedPlace == page.key,
@@ -115,38 +126,27 @@ internal fun buildSidebarPageEntries(
             onClick = { onPage(page.key) },
         ))
     }
+    if (onSettings != null) {
+        add(SidebarPageEntry(
+            navKey = SIDEBAR_SETTINGS_PAGE,
+            label = stringResource(R.string.assistant_open_settings),
+            icon = PersonaIcons.settings,
+            onClick = onSettings,
+        ))
+    }
 }
 
-@Composable
-internal fun buildExtraSidebarPageEntries(
-    extraPages: Boolean,
-    onInfo: (AssistantInfo) -> Unit,
-): List<SidebarPageEntry> = if (!extraPages) emptyList() else listOf(
-    SidebarPageEntry(
-        navKey = "_session",
-        label = stringResource(AssistantInfo.Session.title),
-        icon = PersonaIcons.info,
-        onClick = { onInfo(AssistantInfo.Session) },
-    ),
-    SidebarPageEntry(
-        navKey = "_launcher",
-        label = stringResource(AssistantInfo.Launcher.title),
-        icon = PersonaIcons.run,
-        onClick = { onInfo(AssistantInfo.Launcher) },
-    ),
-)
-
 /**
- * Draws the sidebar's page sections in synced user order and groups, folding hidden and overflow extension pages
- * into an expandable More section at the end of the default Pages group.
+ * Draws the sidebar's page sections in synced user order and groups, folding secondary and unplaced pages into an
+ * expandable More section at the end of the default Pages group (single source of truth with Web `sidebar-pages.ts`).
  */
 internal fun LazyListScope.sidebarPageSections(
     entries: List<SidebarPageEntry>,
-    extraEntries: List<SidebarPageEntry>,
     prefs: SidebarPrefs,
     drawer: Boolean,
     merged: Boolean,
     moreExpanded: Boolean,
+    iconMode: SidebarIconMode? = null,
     onToggleMore: () -> Unit,
 ) {
     val arranged = arrangeSidebarSections(
@@ -156,11 +156,11 @@ internal fun LazyListScope.sidebarPageSections(
         groupOf = { it.group },
     )
     val visibleSections = arranged.sections.filter { section ->
-        section.pages.isNotEmpty() || (section.id == "" && (arranged.more.isNotEmpty() || extraEntries.isNotEmpty()))
+        section.pages.isNotEmpty() || (section.id == "" && arranged.more.isNotEmpty())
     }
     val singleDefaultSection = visibleSections.size == 1 && visibleSections[0].id == "" && visibleSections[0].title == null
     if (singleDefaultSection && !drawer && !merged) {
-        item(key = "sidebar-pages-legacy-header") { JSectionHeader(stringResource(R.string.assistant_more)) }
+        item(key = "sidebar-pages-legacy-header") { JSectionHeader(stringResource(R.string.assistant_sidebar_pages)) }
     }
     visibleSections.forEach { section ->
         val isDefaultGroup = section.id == ""
@@ -170,7 +170,7 @@ internal fun LazyListScope.sidebarPageSections(
                 JSectionHeader(heading, sub = merged)
             }
         }
-        val groupPages = if (isDefaultGroup) section.pages + extraEntries else section.pages
+        val groupPages = section.pages
         val hasMore = isDefaultGroup && arranged.more.isNotEmpty()
         val expandedMoreCount = if (hasMore && moreExpanded) arranged.more.size else 0
         val totalRows = groupPages.size + (if (hasMore) 1 else 0) + expandedMoreCount
@@ -178,7 +178,7 @@ internal fun LazyListScope.sidebarPageSections(
         groupPages.forEach { entry ->
             val position = GroupPosition.of(rowIndex++, totalRows)
             item(key = "sidebar-page-${section.id}-${entry.navKey}") {
-                JGroupItem(position) { SidebarPageRow(entry) }
+                JGroupItem(position) { SidebarPageRow(entry, iconMode = iconMode) }
             }
         }
         if (hasMore) {
@@ -198,7 +198,7 @@ internal fun LazyListScope.sidebarPageSections(
                     val position = GroupPosition.of(rowIndex++, totalRows)
                     item(key = "sidebar-more-page-${entry.navKey}") {
                         JGroupItem(position) {
-                            SidebarPageRow(entry, Modifier.testTag("sidebar-more-item-${entry.navKey}"))
+                            SidebarPageRow(entry, iconMode = iconMode, modifier = Modifier.testTag("sidebar-more-item-${entry.navKey}"))
                         }
                     }
                 }
@@ -208,13 +208,23 @@ internal fun LazyListScope.sidebarPageSections(
 }
 
 @Composable
-private fun SidebarPageRow(entry: SidebarPageEntry, modifier: Modifier = Modifier) {
+private fun SidebarPageRow(
+    entry: SidebarPageEntry,
+    modifier: Modifier = Modifier,
+    iconMode: SidebarIconMode? = null,
+) {
+    val store = LocalAppStyleStore.current
+    val resolvedMode = iconMode ?: if (store != null) store.sidebarIconMode.collectAsState().value else SidebarIconMode.Default
+    val iconTint = SidebarIconColors.iconTint(PersonaTheme.palette, resolvedMode, entry.iconHue, entry.selected)
     if (entry.usesNavItemStyle) {
         JRow(
             title = entry.label,
             modifier = modifier,
             onClick = entry.onClick,
-            leading = { JIcon(entry.icon, null) },
+            leading = {
+                if (iconTint != null) JIcon(entry.icon, null, tint = iconTint)
+                else JIcon(entry.icon, null)
+            },
             chevron = true,
             selected = entry.selected,
             trailing = {
@@ -227,6 +237,7 @@ private fun SidebarPageRow(entry: SidebarPageEntry, modifier: Modifier = Modifie
             title = entry.label,
             modifier = modifier,
             leadingIcon = entry.icon,
+            leadingIconTint = iconTint,
             onClick = entry.onClick,
             selected = entry.selected,
             trailing = if (entry.badge > 0) ({ JBadge(entry.badge) }) else null,

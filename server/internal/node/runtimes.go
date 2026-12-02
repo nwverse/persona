@@ -92,6 +92,10 @@ type runtimeHello struct {
 		// InboxPolicy: the built-in companion enforces Persona's Inbox origin attestation and isolation policy
 		// before exposing tools or running turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
+		// GuestIsolation: the verified runtime enforces Persona's Guest isolation attestation and policy contract
+		// (stripped built-in tools, isolated owner setup, strict MCP tool allowlist, clean teardown) for guest
+		// conversations such as meeting.room (#20011). Opt-in; default false.
+		GuestIsolation bool `json:"guest_isolation,omitempty"`
 		// AssistantEnvironment: the local runtime applies the generic Assistant process environment (including
 		// session-scoped gate proxy addresses, never Auth-held credentials or raw upstream sockets) only to dedicated
 		// Assistant workers, including replacements, and never to shared ordinary-Agent workers.
@@ -360,6 +364,47 @@ func (n *Node) runtimeSupportsInbox(h *runtimeConn) bool {
 	return true
 }
 
+// guestIsolationLocked reports whether h is a verified built-in companion that satisfies Persona's Guest isolation
+// policy trust boundary (caps.guest_isolation). Callers hold h.mu.
+func (h *runtimeConn) guestIsolationLocked() bool {
+	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID &&
+		h.hello.Caps.Assistant && h.hello.Caps.GuestIsolation && h.hello.Caps.AssistantEnvironment && !h.hello.Caps.RemoteAgent
+}
+
+// guestIsolation reports whether the runtime satisfies Persona's Guest isolation trust boundary (caps.guest_isolation).
+func (h *runtimeConn) guestIsolation() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.guestIsolationLocked()
+}
+
+// runtimeSupportsGuest reports whether h is an attested runtime advertising full Guest isolation support
+// (caps.guest_isolation). External runtimes, daemons, remote agents, and older companions are refused fail-closed.
+func (n *Node) runtimeSupportsGuest(h *runtimeConn) bool {
+	if n == nil || !n.isBuiltinAgyRuntime(h) || !h.guestIsolation() {
+		return false
+	}
+	if n.runtimeHost != nil {
+		h.mu.Lock()
+		inst := h.hello.Instance
+		peer := h.pid
+		h.mu.Unlock()
+		cur := n.runtimeHost.builtinAgyInstance()
+		if cur == "" || cur != inst {
+			return false
+		}
+		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // assistantEnvironment permits local, dedicated-worker runtimes to opt into the generic Assistant environment
 // (with session-scoped local gate proxy addresses for Auth-backed / relayed gates). A daemon or remote-agent
 // runtime can run off-machine or without local filesystem access, where local command paths and local proxy
@@ -467,7 +512,7 @@ func clipRuntimeTaskText(t string) string {
 }
 
 // runtimePlan keeps a runtime row's plan within the PlanInfo contract (docs/integrations/agent-goal.md "Plan"):
-// positive Total, Done within [0, Total], Current on one line clipped to 120 runes, and At in UTC.
+// positive Total, Done within [0, Total], Current on one line clipped to 120 runes, bounded valid Items, and At in UTC.
 func runtimePlan(p *proto.PlanInfo) *proto.PlanInfo {
 	if p == nil || p.Total <= 0 {
 		return nil
@@ -478,23 +523,12 @@ func runtimePlan(p *proto.PlanInfo) *proto.PlanInfo {
 	} else if cp.Done > cp.Total {
 		cp.Done = cp.Total
 	}
-	cp.Current = clipRuntimePlanCurrent(cp.Current)
+	cp.Current = proto.ClipPlanLine(cp.Current)
+	cp.Items = proto.SanitizePlanSteps(p.Items)
 	if !cp.At.IsZero() {
 		cp.At = cp.At.UTC()
 	}
 	return &cp
-}
-
-func clipRuntimePlanCurrent(s string) string {
-	const maxRunes = 120
-	s = strings.TrimSpace(s)
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		s = strings.TrimSpace(s[:i])
-	}
-	if r := []rune(s); len(r) > maxRunes {
-		return string(r[:maxRunes-1]) + "…"
-	}
-	return s
 }
 
 // runtimeBackground bounds and sanitizes task metadata from the runtime wire.

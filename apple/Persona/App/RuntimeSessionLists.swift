@@ -263,8 +263,10 @@ import Observation
                             cleared += 1
                         }
                     }
-                    if cleared > 0 {
-                        result[.unread] = max(0, (result[.unread] ?? 0) - cleared)
+                    let hiddenAgentUnread = model.hideAgentIntroducedUnreadGroups.contains(link.group) ? (counts.agentIntroducedUnread ?? 0) : 0
+                    let drop = cleared + hiddenAgentUnread
+                    if drop > 0 {
+                        result[.unread] = max(0, (result[.unread] ?? 0) - drop)
                     }
                 } else {
                     unreadAtCounts[link.group] = nil
@@ -272,8 +274,9 @@ import Observation
             } else {
                 let rows = legacyBase(link.group)
                 result[.all, default: 0] += rows.count
+                let hideAgentUnread = model.hideAgentIntroducedUnreadGroups.contains(link.group)
                 for filter in [AgentFilter.needsYou, .working, .unread] {
-                    result[filter, default: 0] += rows.filter { filter.matches($0, muted: model.isMuted($0)) }.count
+                    result[filter, default: 0] += rows.filter { filter.matches($0, muted: model.isMuted($0), hideAgentIntroducedUnread: hideAgentUnread) }.count
                 }
             }
         }

@@ -222,6 +222,10 @@ func fromBriefSetup(b *modapi.BriefSetup) *setupBlock {
 
 type briefTodoPort struct{ s *Service }
 
+func (p briefTodoPort) InventoryLoaded() bool { return p.s.todosLoaded() }
+
+func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
+
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}
@@ -557,6 +561,19 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 		SessionID: req.Run.SessionID,
 		Title:     req.Label,
 		Body:      plain,
+	})
+	s.recordNotification(ctx, notificationEntry{
+		id:        "ntf_brief_fallback_" + req.ID,
+		kind:      assistantwire.NotificationKindRoutinePush,
+		source:    cardBriefFallback,
+		title:     req.Label,
+		body:      plain,
+		machineID: req.Device.ID,
+		sessionID: req.Run.SessionID,
+		taskID:    req.Run.RefID,
+		taskTitle: req.Label,
+		runID:     req.Run.ID,
+		runStatus: assistantwire.NotificationRunStatusFailed,
 	})
 	s.briefListed(req.Facts)
 }

@@ -3,6 +3,7 @@ package briefing
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -16,7 +17,7 @@ const handleLaterRoute = "POST /api/v1/later/{id}/handled"
 // to-do ended, or 7 days) or unknown is 409. A queue, or such a to-do, that can't be read or written is 503, and the
 // question stays.
 func (runner *runner) handleLater(w http.ResponseWriter, r *http.Request) {
-	if role := r.Header.Get(assistantwire.RoleHeader); role != "" && role != "full" {
+	if roles := r.Header.Values(assistantwire.RoleHeader); len(roles) > 0 && (len(roles) != 1 || strings.TrimSpace(roles[0]) != "full") {
 		apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change the queue"))
 		return
 	}
@@ -24,7 +25,12 @@ func (runner *runner) handleLater(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 		return
 	}
-	ok, err := runner.later.Handle(r.Context(), r.PathValue("id"))
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		apierr.Write(w, http.StatusConflict, i18n.Err("assistant-feishu_cards.already_handled"))
+		return
+	}
+	ok, err := runner.later.Handle(r.Context(), id)
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 		return

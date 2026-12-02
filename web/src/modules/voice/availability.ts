@@ -61,12 +61,15 @@ export function pickVoice(extensions: readonly HubExtension[]): HubExtension | u
   return extensions.find((e) => e.kind === "voice" && e.status === "running" && validExtensionID(e.id));
 }
 
+const cleanReasons = (list: readonly unknown[]): string[] =>
+  list.flatMap((s) => (typeof s === "string" && s.trim() ? [s.trim()] : []));
+
 /** `GET /info`'s body, every field optional (`setup` one reason or a list). */
 export function readInfo(body: unknown): VoiceInfo {
   const o = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
   const protocol = typeof o.protocol === "number" && Number.isSafeInteger(o.protocol) && o.protocol > 0 ? o.protocol : 1;
   const features = Array.isArray(o.features) ? o.features.filter((f): f is string => typeof f === "string") : [];
-  const setup = typeof o.setup === "string" ? (o.setup ? [o.setup] : []) : Array.isArray(o.setup) ? o.setup.filter((s): s is string => typeof s === "string" && s !== "") : [];
+  const setup = typeof o.setup === "string" ? cleanReasons([o.setup]) : Array.isArray(o.setup) ? cleanReasons(o.setup) : [];
   return { protocol, features, setup };
 }
 
@@ -88,7 +91,7 @@ export function evaluate(o: { session: Session | undefined; extensions: readonly
   const voice = pickVoice(o.extensions);
   if (!voice) {
     const waiting = o.extensions.find((e) => e.kind === "voice" && e.status === "needs_setup" && validExtensionID(e.id));
-    return waiting ? { kind: "needsSetup", extensionID: waiting.id, reasons: waiting.needs_setup ?? [] } : { kind: "noExtension" };
+    return waiting ? { kind: "needsSetup", extensionID: waiting.id, reasons: cleanReasons(waiting.needs_setup ?? []) } : { kind: "noExtension" };
   }
   const extensionID = voice.id;
   switch (o.info?.kind) {
@@ -151,22 +154,33 @@ export interface HubEndpoint {
  */
 export function httpsAddress(hello: { public_url?: unknown; endpoints?: unknown }, here: { origin: string; pathname: string; search: string; hash: string }, base: string): string | null {
   const parse = (raw: unknown): URL | null => {
-    if (typeof raw !== "string" || !raw) return null;
+    if (typeof raw !== "string" || !raw.trim()) return null;
     try {
-      const u = new URL(raw);
-      return u.protocol === "https:" ? u : null;
+      const u = new URL(raw.trim());
+      return u.protocol === "https:" && u.hostname !== "" && !u.username && !u.password ? u : null;
     } catch {
       return null;
     }
   };
+  const cleanSubpath = (path: string): string => {
+    const trimmed = path.trim().replace(/^\/+|\/+$/g, "");
+    return trimmed ? `/${trimmed}` : "";
+  };
   const endpoints = (Array.isArray(hello.endpoints) ? hello.endpoints : []) as HubEndpoint[];
   const named = endpoints.filter((e) => e && typeof e === "object" && e.kind === "name").map((e) => parse(e.url));
   const others = endpoints.filter((e) => e && typeof e === "object" && e.kind !== "name").map((e) => parse(e.url));
-  const pick = [parse(hello.public_url), ...named, ...others].find((u): u is URL => u !== null && u.origin !== here.origin);
+  const candidates = [parse(hello.public_url), ...named, ...others].filter((u): u is URL => u !== null);
+  const cleanBase = cleanSubpath(base);
+  if (candidates.some((u) => u.origin === here.origin && cleanSubpath(u.pathname) === cleanBase)) return null;
+  const pick = candidates[0];
   if (!pick) return null;
   // The public URL may carry the sub-path the hub is served under; an endpoint is the hub's root, under which this
   // page's own sub-path does not apply.
-  const prefix = pick.pathname.replace(/\/+$/, "");
-  const route = here.pathname.startsWith(base) ? here.pathname.slice(base.length) || "/" : here.pathname;
+  const prefix = cleanSubpath(pick.pathname);
+  const stripped =
+    cleanBase && (here.pathname === cleanBase || here.pathname.startsWith(`${cleanBase}/`))
+      ? here.pathname.slice(cleanBase.length)
+      : here.pathname;
+  const route = stripped.startsWith("/") ? stripped : `/${stripped}`;
   return `${pick.origin}${prefix}${route}${here.search}${here.hash}`;
 }

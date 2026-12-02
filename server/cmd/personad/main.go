@@ -104,13 +104,21 @@ func usageText() string {
 	return head + builtinext.ProgramUsage("personad") + at + tail
 }
 
+func isHelpArg(a string) bool {
+	return nodecmd.IsHelpArg(a) || a == "-help" || a == "help"
+}
+
 func main() {
 	modelhttp.SetVersion(version)
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, named(usageText()))
 		os.Exit(2)
 	}
-	if nodecmd.IsHelpArg(os.Args[1]) || os.Args[1] == "help" { // asked for: stdout and exit 0, as persona-hub and persona-manager
+	if isHelpArg(os.Args[1]) { // asked for: stdout and exit 0, as persona-hub and persona-manager
+		if len(os.Args) > 2 {
+			fmt.Fprintln(os.Stderr, named(usageText()))
+			os.Exit(2)
+		}
 		fmt.Println(named(usageText()))
 		return
 	}
@@ -136,11 +144,22 @@ func main() {
 	case "runner":
 		err = noderunner.Command(ctx, os.Args[2:], version)
 	case "version", "--version", "-v":
-		fmt.Println(version)
-		if len(os.Args) > 2 && os.Args[2] == "-v" {
+		versionUsage := "usage: " + commandName() + " version [-v]"
+		if os.Args[1] == "version" && len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+			fmt.Println(versionUsage)
+			break
+		}
+		if len(os.Args) == 2 {
+			fmt.Println(version)
+			break
+		}
+		if os.Args[1] == "version" && len(os.Args) == 3 && os.Args[2] == "-v" {
+			fmt.Println(version)
 			b := buildInfo()
 			fmt.Printf("channel %s, build %d\n", b.Channel, b.Number)
+			break
 		}
+		err = usageError(versionUsage)
 	case "outbox":
 		err = outboxcli.Run(ctx, os.Args[2:], os.Stdout)
 	case "agent":
@@ -192,6 +211,14 @@ func main() {
 		// A built-in module's extension program (`personad volc`), when this build has the module
 		// (internal/builtinext; docs/architecture/core-and-modules.md "Provider seams").
 		if run, ok := builtinext.LookupProgram(os.Args[1]); ok {
+			if len(os.Args) == 3 && isHelpArg(os.Args[2]) {
+				fmt.Println("usage: " + commandName() + " " + os.Args[1])
+				break
+			}
+			if len(os.Args) > 2 {
+				err = usageError(commandName() + " " + os.Args[1] + " takes no arguments")
+				break
+			}
 			err = run(ctx, version)
 			break
 		}

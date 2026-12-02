@@ -1,6 +1,7 @@
 package weeklyreview
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -30,6 +31,7 @@ type records struct{ port modapi.WeeklyReviewPort }
 func (s records) review(ctx context.Context, id assistantwire.WeeklyReviewID) (assistantwire.WeeklyReview, bool, error) {
 	var r assistantwire.WeeklyReview
 	raw, err := s.port.Load(ctx, reviewKey+string(id))
+	raw = bytes.TrimSpace(raw)
 	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return r, false, err
 	}
@@ -43,7 +45,8 @@ func (s records) review(ctx context.Context, id assistantwire.WeeklyReviewID) (a
 func (s records) list(ctx context.Context) (assistantwire.WeeklyReviewList, error) {
 	out := assistantwire.WeeklyReviewList{Reviews: []assistantwire.WeeklyReviewSummary{}}
 	raw, err := s.port.Load(ctx, indexKey)
-	if err != nil || len(raw) == 0 {
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return out, err
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -117,7 +120,8 @@ func (s records) week(ctx context.Context, key string) (assistantwire.WeeklyRevi
 		Week assistantwire.WeeklyReviewID `json:"week"`
 	}
 	raw, err := s.port.Load(ctx, key)
-	if err != nil || len(raw) == 0 {
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return "", err
 	}
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -137,6 +141,7 @@ func (s records) markWeek(ctx context.Context, key string, id assistantwire.Week
 func (s records) meeting(ctx context.Context) (meetingRecord, error) {
 	var rec meetingRecord
 	raw, err := s.port.Load(ctx, meetingKey)
+	raw = bytes.TrimSpace(raw)
 	if err != nil || len(raw) == 0 || string(raw) == "null" {
 		return rec, err
 	}
