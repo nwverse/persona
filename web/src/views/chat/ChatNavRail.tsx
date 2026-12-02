@@ -2,12 +2,14 @@ import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState
 import { indexedNavTicks, navRailTicks } from "../../lib/nav-rail";
 import { overlayLocalHighlights } from "../../lib/nav-rail-highlights";
 import type { QuestionMark } from "../../lib/question-states";
-import { useStarredRowsSnapshot } from "../../lib/starred-rows";
+import { useStarredHubWritable, useStarredRowsSnapshot } from "../../lib/starred-rows";
 import { useStore } from "../../lib/store";
 import { chatLines, type ChatLine } from "../../lib/turns";
 import type { Item } from "../../lib/types";
 import { userInputRevision, type UserInputPosition } from "../../lib/user-input-index";
+import { useChatActions } from "./chat-actions";
 import { NavRail } from "./NavRail";
+import { buildTurnStarControl, type TurnStarControl } from "./timeline-star";
 import { useInputPreviews } from "./useInputPreviews";
 import { useUserInputs } from "./useUserInputs";
 
@@ -52,6 +54,13 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
     return inputIndex ? indexedNavTicks(inputIndex, lines, items, live) : navRailTicks(lines);
   }, [inputIndex, lines, items, live]);
   const starredRows = useStarredRowsSnapshot();
+  const hubCanStar = useStarredHubWritable();
+  const chat = useChatActions();
+  // Only warm the compact starred index when timeline_highlights is explicitly enabled in Labs (#19893).
+  useEffect(() => {
+    if (!highlightsOn) return;
+    void import("../../lib/starred").then((m) => m.startStarred(), () => {});
+  }, [highlightsOn]);
   const interactions = useStore((s) => s.interactions);
   const sessionPendingCount = useMemo(
     () => (highlightsOn ? interactions.filter((ix) => ix.machine_id === mid && ix.session_id === sid && !ix.folded_under && !ix.folded_side).length : 0),
@@ -79,6 +88,11 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
       questionOpened.current?.(id);
     }
   }, [onJump, inputIndex, historyChanged]);
+  const turnStar = useMemo(() => {
+    if (!highlightsOn || !hubCanStar || !chat) return undefined;
+    return (tick: (typeof ticks)[number], nextTickSeq?: number): TurnStarControl | undefined =>
+      buildTurnStarControl({ tick, nextTickSeq, mid, sid, lines: markLines, items: overlayItems, starredRows, chat });
+  }, [highlightsOn, hubCanStar, chat, mid, sid, markLines, overlayItems, starredRows]);
   return (
     <>
       {questionsOn && (
@@ -87,11 +101,11 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
         </Suspense>
       )}
       {Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={scope} marks={marks}
-        highlights={highlightsOn} onPreview={loadPreview} previewAt={previewAt} />}
+        highlights={highlightsOn} onPreview={loadPreview} previewAt={previewAt} turnStar={turnStar} />}
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>
           <TimelineHighlightsDrawer open={drawerOpen} onClose={onCloseDrawer} ticks={ticks} onJump={openQuestion}
-            onPreview={loadPreview} previewAt={previewAt} pending={Boolean(inputIndex?.highlights_pending)} />
+            onPreview={loadPreview} previewAt={previewAt} pending={Boolean(inputIndex?.highlights_pending)} turnStar={turnStar} />
         </Suspense>
       )}
     </>

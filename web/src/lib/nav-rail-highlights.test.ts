@@ -198,4 +198,24 @@ describe("nav-rail-highlights", () => {
     expect(out[0].marks).toEqual(["starred"]);
     expect(out[1].marks).toEqual(["needs_you"]);
   });
+
+  it("maps unloaded cold-session stars by direct item ID and additive star.seq with optimistic add/remove", () => {
+    const unloadedTicks: NavRailTick[] = [
+      { id: "seg:u1#0", seq: 1, ordinal: 1, preview: "Turn 1" },
+      { id: "seg:u2#0", seq: 5, ordinal: 2, preview: "Turn 2" },
+      { id: "seg:u3#0", seq: 10, ordinal: 3, preview: "Turn 3", marks: ["starred", "conclusion"] },
+    ];
+    const starredRows = new Map([
+      // Direct unloaded tick ID optimistic add -> marks Turn 1 immediately.
+      [starKey({ machine_id: "m1", session_id: "cold-1", item_id: "u1#0", conversation: "agent" }), { pending: "add" as const, seq: 1 }],
+      // Cold assistant reply inside Turn 2 (seq 7 in [5, 10)) -> marks Turn 2 via seq.
+      [starKey({ machine_id: "m1", session_id: "cold-1", item_id: "a2#0", conversation: "agent" }), { id: "st-reply", seq: 7 }],
+      // Optimistic remove on Turn 3 reply (seq 12 >= 10) -> clears starred while keeping conclusion.
+      [starKey({ machine_id: "m1", session_id: "cold-1", item_id: "a3#0", conversation: "agent" }), { id: "st-3", pending: "remove" as const, seq: 12 }],
+    ]);
+    const out = overlayLocalHighlights(unloadedTicks, [], [], "m1", "cold-1", starredRows, []);
+    expect(out[0].marks).toEqual(["starred"]);
+    expect(out[1].marks).toEqual(["starred"]);
+    expect(out[2].marks).toEqual(["conclusion"]);
+  });
 });
