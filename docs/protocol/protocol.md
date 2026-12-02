@@ -3769,6 +3769,14 @@ A browser that turned on **Settings › Notifications › When Persona is closed
 
 with `id` (an alert's), `todo_id` (a decision's), `recording_id` and `link` (the app page it opens, #19126) when the event has them, written in the language it subscribed in, the texts shortened until it fits 3,993 bytes (one 4,096-byte record). `TTL: 1800` (what the notify ring keeps); `Urgency: high` for `interaction`, `reply` and `assistant`, else `normal`; `Topic` a hash of the notification's tag (`<machine>/<session>#needs` or `#finished`, `card:<id>#needs`, `todo:<id>`, `alert:<id>`), so pushes waiting at the push service replace each other as the notifications do; a notification with no tag (`notify_user`, a to-do reminder) has no `Topic`, so none replaces another. The VAPID `sub` claim names the project, never the user. A 429, 5xx or network error is tried again after 1 s and 4 s; 404 or 410 drops the subscription, and so does revoking the credential that made it. The push service sees ciphertext, its size and timing only.
 
+**An urgent call's ring** (#20622 plan, [urgent-call.md](../assistant/urgent-call.md) "Who rings"). When the manager's `call.ring` says the computers ring too, the hub pushes, besides the phones' VoIP pushes, to each browser whose subscription's `features` include `urgent_call_ring` and that has no page connected:
+
+```json
+{"v":1,"kind":"call","id":"<call id>","call_kind":"urgent","conversation_id":"<id>","attempt":1,"title":"Urgent call","body":"<the matter, a few words>","link":"/persona/<conversation id>"}
+```
+
+with the title by `call_kind` (`urgent` / `review`) in the browser's language, `Urgency: high`, the ring's TTL (30 s by default) and the topic of tag `call:<id>`. A page connected now whose `client_hello` features include `urgent_call_ring` (full role) is counted as rung instead: it shows the call when the manager's `urgent_call` event says `ringing`.
+
 ### Client capabilities and heartbeat
 
 Once the client sees that the server supports `client_hello`, it may send:
