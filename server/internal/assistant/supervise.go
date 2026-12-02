@@ -545,6 +545,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 	if t, ok := s.todoNow(id); !ok || t.Supervision == nil {
 		return
 	}
+	s.clearDriftCheck(id)
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {

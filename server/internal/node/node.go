@@ -47,6 +47,7 @@ type Node struct {
 	agyModelPool        *agyModelRunPool
 	segmentStarts       segmentStarts
 	segmentInputs       segmentInputs
+	segmentAuth         segmentAuthLocks
 	runtimeUsage        runtimeUsageReports
 	runtimeItemsFlights runtimeItemsFlightGroup
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
@@ -862,6 +863,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
+	n.restoreBackendOrcaStarts(res.Sessions)
 	n.state.merge(res.Sessions)
 	n.state.rememberOlderStarts(res.OlderStarts)
 	forgetOfflineScan()
@@ -908,7 +910,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
+		if method == "assistant.send" || method == "assistant.segment.prepare" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -930,6 +932,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
+		case "assistant.segment.turn", "assistant.segment.interrupt":
+			return n.assistantSegmentTurn(ctx, method, params)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
@@ -2162,7 +2166,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			tab = *p.TabName
 		}
 		rp := runtimeStartParams{Cwd: p.Cwd, Prompt: taskFallback(taskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
-			Effort: p.Effort, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
+			Effort: p.Effort, PlanThen: p.PlanThen, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
 			// Platform instructions configure a task; they are not a desktop conversation's first message.
