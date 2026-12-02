@@ -128,9 +128,15 @@ describe("PersonalTodosPage", () => {
         store[idx] = { ...store[idx]!, someday_until: "2099-01-01T00:00:00Z" };
         return Response.json({ item: store[idx] });
       }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_2/someday" && method === "DELETE") {
+        const idx = store.findIndex((x) => x.id === "todo_2");
+        store[idx] = { ...store[idx]!, someday_until: null };
+        return Response.json({ item: store[idx] });
+      }
       if (url.pathname === "/api/v1/modules/personal-todos/items/todo_2/restored" && method === "PUT") {
         const idx = store.findIndex((x) => x.id === "todo_2");
-        store[idx] = { ...store[idx]!, someday_until: null, restored_at: "2026-12-02T11:00:00Z" };
+        // Matches server db.RestoreTodo: sets restored_at without clearing someday_until.
+        store[idx] = { ...store[idx]!, restored_at: "2026-12-02T11:00:00Z" };
         return Response.json({ item: store[idx] });
       }
       if (url.pathname === "/api/v1/modules/personal-todos/items/todo_2" && method === "DELETE") {
@@ -220,6 +226,8 @@ describe("PersonalTodosPage", () => {
     const restoreBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((b) => b.textContent?.includes(t("personal-todos.restore")))!;
     act(() => restoreBtn.click());
     await settle();
+    expect(calls.some((c) => c.method === "PUT" && c.path.endsWith("/todo_2/restored"))).toBe(true);
+    expect(calls.some((c) => c.method === "DELETE" && c.path.endsWith("/todo_2/someday"))).toBe(true);
     expect(host.querySelector('[data-item-id="todo_2"]')).not.toBeNull();
 
     // 5. Delete Book dentist with inline confirmation

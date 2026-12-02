@@ -241,8 +241,11 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   const handleRestore = async (item: PersonalTodo) => {
     try {
       let saved = await restorePersonalTodo(item.id);
+      if (isItemSomeday(saved, Date.now())) {
+        saved = await clearPersonalTodoSomeday(saved.id);
+      }
       if (isItemDone(saved) && !saved.schedule_only) {
-        saved = await editPersonalTodo(item.id, { done: false });
+        saved = await editPersonalTodo(saved.id, { done: false });
       }
       upsertItem(saved);
       setFilter("active");
@@ -650,7 +653,7 @@ function PersonalTodoRow({
           },
         ]
       : []),
-    ...(done || someday
+    ...((done && !item.schedule_only) || someday
       ? [{ key: "restore", label: t("personal-todos.restore"), icon: "undo" as const, onSelect: onRestore }]
       : []),
     ...(!item.schedule_only
