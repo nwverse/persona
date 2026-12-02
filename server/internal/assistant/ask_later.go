@@ -277,7 +277,9 @@ func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r pr
 	m := prompts.AskLater{Internal: questionOwnerSource(ix) == "", When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
 	if ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission {
 		m.Questions = []string{ix.Summary}
-		m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: r.Outcome()}}
+		if r.UserAllowed() || r.UserDenied() {
+			m.Answers = []prompts.AskTodoChoice{{Question: ix.Summary, Choice: r.Outcome()}}
+		}
 		return prompts.RenderAskLater(m)
 	}
 	for _, q := range ix.Questions {
