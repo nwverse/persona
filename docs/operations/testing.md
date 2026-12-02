@@ -12,13 +12,14 @@ cd apple/Packages/PersonaKit && swift test                             # Persona
 cd apple/Packages/PersonaWire && swift test -Xswiftc -warnings-as-errors # PersonaWire unit tests, warnings as errors as CI runs them
 cd apple/Packages/PersonaModuleAPI && swift test -Xswiftc -warnings-as-errors # module contract and registry (#13432, docs/apple/ios.md "Modules")
 python3 -B scripts/test/test_sim_boot.py                               # sim-boot.sh (fake xcrun / simslim, no simulator)
+(cd web && npm run build && npm run test:e2e)                          # P0 Playwright UI suite against local vite preview
 n=0 failed=""; for f in $(find scripts -name 'test_*.py' -not -path '*/node_modules/*' | sort); do grep -q unittest "$f" || continue; n=$((n + 1)); (cd "$(dirname "$f")" && python3 -B -m unittest -q "$(basename "$f" .py)") || failed="$failed $f"; done; echo "$n suites, failed:${failed:- none}"; [ -z "$failed" ]   # all Python suites in scripts/, like CI (it skips files that never mention unittest); any failure exits nonzero
 ```
 
 ## Hosted CI
 
 **No workflow runs automatically for a pull request, branch push, merge queue or schedule.** Before merging a PR, run the relevant
-commands in "Build and verify" locally, inspect required screenshots and run `scripts/privacy_check.py`. The `CI required` check is
+commands in `docs/operations/development-workflow.md` ("Build and verify") locally, inspect required screenshots and run `scripts/privacy_check.py`. The `CI required` check is
 not a PR gate. A scheduler explicitly dispatches full CI on the latest `main`; a failure is fixed separately. Local PR verification
 and scheduled post-merge CI are both required operational checks, not substitutes for one another. The independent
 `main-verify-fix-loop` (`docs/operations/main-verification.md`) also checks new main commits for Go build/vet and repository-rule
@@ -35,6 +36,7 @@ gh workflow run ci.yml --ref main -f full=true                       # full suit
 gh workflow run ci.yml --ref main -f lanes=all -f full=false         # equivalent explicit lane choice
 gh workflow run ci.yml --ref <branch> -f full=false -f lanes=server,web
 gh workflow run ci.yml --ref <branch> -f full=false -f lanes=auto -f base=<commit>
+gh workflow run web-ui-e2e.yml --ref <branch>                        # P0 Playwright Web UI suite (manual only, never runs on PRs)
 gh workflow run apple-test.yml --ref main -f lane=ios                # iOS and embedded Watch
 gh workflow run apple-test.yml --ref main -f lane=macos
 gh workflow run pr-needs-issue.yml --ref main -f pr_number=<number>  # metadata enforcement
@@ -129,19 +131,20 @@ profiles and test/lint reports are uploaded for diagnosis. An independent exact-
 both lanes and publishes one aggregate artifact even when a lane fails or disappears; missing receipts are recorded as unavailable rather
 than as passes or ordinary test failures, and release signing consumes only a verified aggregate. Local entry points without lane
 options still run complete verification.
-The chat module's single-JVM tests use a 1 GB heap because their Robolectric native-graphics classes accumulate resource/theme
-tables in the shared test process. A two-worker lane can run at most two test JVMs, a 2 GB combined test-heap cap when both use that
-setting; the 4 GB Gradle daemon and non-heap allocations are separate.
+The Robolectric-heavy feature modules (`:feature:chat`, `:feature:agents`, `:feature:inbox`, `:feature:settings`) run unit tests
+with a `1536m` heap, `forkEvery = 40`, and `-XX:+ExitOnOutOfMemoryError` so accumulated Robolectric resource/theme tables and
+Compose state are periodically reclaimed instead of stalling in Full GC. A two-worker lane runs at most two test JVMs at once
+(3 GB combined test-heap cap); the 4 GB Gradle daemon and non-heap allocations are separate.
 
 | Platform / reusable workflow | Local entry | Checks | Hosted runner | Planning duration (warm / cold) |
 | --- | --- | --- | --- | --- |
 | Server / `.github/workflows/server-test.yml` | `scripts/ci/server.sh` | gofmt, vet, complete Go tests against disposable Postgres 18, build, Windows cross-build/vet, the programs and tunnel tests with `server/build-tags.txt`, extension schema/examples/SDK bundle, Go SDK tests; hub route/architecture, prompts and hub i18n guards are Go tests | ubuntu-latest | 8–15 / 15–30 min |
 | Web / `.github/workflows/web-test.yml` | `scripts/ci/web.sh` | npm ci, scoped ESLint, TypeScript, complete Vitest in two disjoint native file shards, production build and privacy; the core-only build and suite use the same two shards | ubuntu-latest, two lanes | 2–4 / 4–7 min |
-| Android / `.github/workflows/android-test.yml` | `scripts/ci/android.sh` | i18n/token/motion checker tests, translations/literals, token and motion ratchets, all-module lint and unit-test variants, debug APK | ubuntu-latest, two lanes | 8–15 / 15–30 min (branch runs with main's caches measured 15–18 min, #3056); each shard's job timeout is 90 minutes, while individual checks retain their own timeout and final verdict |
+| Android / `.github/workflows/android-test.yml` | `scripts/ci/android.sh` | i18n/token/motion/Compose-budget/nested-exception checker tests, translations/literals, token, motion and Compose budget ratchets, nested exception name rules, all-module lint and unit-test variants, debug APK | ubuntu-latest, two lanes | 8–15 / 15–30 min (branch runs with main's caches measured 15–18 min, #3056); each shard's job timeout is 90 minutes, while individual checks retain their own timeout and final verdict |
 | Apple / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios` and `scripts/ci/apple.sh macos` | PersonaKit/iOS/Watch/HTML and Mac build/unit tests, and in the iOS lane the isolation lint with its own tests (`scripts/test/isolation-lint.sh`; `docs/apple/performance.md`, "Isolation lint") and the no-CallKit check of the device and simulator apps (`scripts/release/check_no_callkit.py`; `docs/operations/release.md`, "No CallKit"); synthetic configuration, no distribution signing; real results remain visible | macos-26 runners, Xcode 26.0.1 (Swift 6.2) | queue and execution measured separately |
 | iOS 18.6 compatibility / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios18` | offline `PersonaTests` at the deployment floor, with iPhone 16 Pro and iPad layout coverage, separate HTML batches and a test-host restart check | macos-15 (arm64), Xcode 26.3 | one runner for up to 150 minutes per manual dispatch, about 8.86 GB to download a missing runtime |
 | Scripts/docs / `.github/workflows/scripts-tests.yml` | `scripts/ci/scripts.sh` | every Python script test, doc/code paths and index, layout/shell/Python compatibility, privacy-rule regression, catalog/translation/token checks, actionlint, issue-link logic, website worker | ubuntu-latest | 2–4 / 4–7 min |
-| Rust core / `.github/workflows/core-test.yml` | `scripts/ci/core.sh` | rustfmt, clippy, the shared core's unit tests and the fixtures it implements (directly and through its runtime), generated codecs up to date, the HarmonyOS NAPI binding linted for `aarch64-unknown-linux-ohos` with its `ohos` feature (the Rust target only, no SDK and nothing linked) and its notices, the generated ArkTS codec against the real runtime on the host (`harmony/tests/core-host/`, Node.js from the workflow) plus the two existing ArkTS core tests, release library, an independently compiled C11 client and dynamic-export check on Linux (not Swift/Apple ABI); the Android lane also builds it for `:core:rustcore`'s binding tests | ubuntu-latest | measured on the first runs |
+| Rust core / `.github/workflows/core-test.yml` | `scripts/ci/core.sh` | rustfmt, clippy, the shared core's unit tests and the fixtures it implements (directly and through its runtime), generated codecs up to date, the HarmonyOS NAPI binding linted for `aarch64-unknown-linux-ohos` with its `ohos` feature (the Rust target only, no SDK and nothing linked) and its notices, the HarmonyOS host and domain suites, including the generated ArkTS codec against the real runtime (`scripts/ci/harmony-host.sh`, Node.js from the workflow), release library, an independently compiled C11 client and dynamic-export check on Linux (not Swift/Apple ABI); the Android lane also builds it for `:core:rustcore`'s binding tests | ubuntu-latest | measured on the first runs |
 | Runtimes / `.github/workflows/runtimes-test.yml` | `scripts/ci/runtimes.sh` | TypeScript SDK typecheck/test/portability, every runtime integration's npm tests | ubuntu-latest | 2–4 / 4–7 min |
 | Container and Release / `.github/workflows/release.yml` | `scripts/ci/hub-image.sh` | amd64 build; isolated Compose Postgres, HTTP/TLS health, pairing, web, admin isolation, file ownership/0600; publication remains amd64+arm64, then a version-tag run creates the GitHub Release | ubuntu-latest | 8–15 / 15–30 min |
 
@@ -333,6 +336,8 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Android tokens | hard-coded values and Material 3 components per file | `android/core/designsystem/tools/token-baseline.json` | `scripts/app/android_token_baseline.py` (Android lane, check-fast) | `--update-baseline` |
 | Android motion | literal animation specs per file | `android/core/designsystem/tools/motion-baseline.json` | `scripts/app/android_motion_baseline.py` (Android lane, check-fast) | `--update-baseline` |
 | Android slot order | design-system components that end after their slot | `android/core/designsystem/tools/slot-order-baseline.json` | `scripts/app/android_slot_order.py` (Android lane, check-fast) | `--update-baseline` |
+| Android Compose budget | per `@Composable` function, its code lines, `remember*` calls and effects over the caps (400, 30, 12); a count the baseline does not list is held to its cap | `scripts/app/android_compose_budget_baseline.json` | `scripts/app/android_compose_budget.py` (Android lane, scripts lane, check-fast) | `--update-baseline` |
+| Android nested exception names | nested Throwables whose outer class no `-keepnames` / `-keep` rule names, so R8 drops their simple name (`docs/android/android.md`, "Release shrinking") | `scripts/app/android_nested_throwables_baseline.json` | `scripts/app/android_nested_throwables.py` (Android lane, scripts lane, check-fast) | `--update-baseline` |
 
 - **Only a rise fails.** A count at or under its baseline passes; under it, the check says so and how to lower the baseline.
   A change that takes sleeps, font sizes or hard-coded text out need not touch the baseline at all, which keeps baseline files out
@@ -608,7 +613,7 @@ Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/c
 | `spec/fixtures/**`, `schema/<dir>/**` (each schema family: `extension`, `wire`, `configuration`), `integrations/**`, `docs/<file>`, `scripts/test/server_test_env.py` | In addition to other checks in this table, `go test ./internal/<package>/...` for server packages reading these files (repository inputs covered by `server-test.yml` filters). At runtime, `git grep` finds packages referencing the path in `server/**/*_test.go` (strings or `filepath.Join` components; `//` comment lines excluded), so new readers need no script changes; other `spec/` files remain unmapped |
 | `apple/**`, `android/**` | In addition to other checks in this table, `go test` on the server packages whose tests name the changed file whole, in quotes (`internal/proto` reads `"apple/Shared/Models.swift"` for its Swift contract checks; a longer string such as a wire sample's `"apple/Shared/Models.swift: Fold"` does not count). One search lists every client path the server tests name, and the changed paths are matched against it, so a change of thousands of client files costs the same (#11250). CI's server lane covers these client sources too (`SERVER_CLIENT_INPUTS` in `scripts/ci/paths.py`) |
 | `spec/**`, `schema/**` read by a runtime package | In addition to other checks in this table, the tests of each `integrations/<pkg>` and of `sdk/ts` whose files name the changed path or a directory it is in, outside a comment line (`integrations/runtime-sdk` reads `spec/fixtures/input-clip/cases.json`, `sdk/ts` reads `schema/extension/examples/`). Found at run time with `git grep`; CI's runtimes lane runs for all of `spec/` and `schema/` |
-| `android/**`, `scripts/app/*android*` (including the `test_android_*` self-tests) | `scripts/app/android_i18n_check.py` and Android checker unittests (i18n, token and motion baselines; no Gradle build) |
+| `android/**`, `scripts/app/*android*` (including the `test_android_*` self-tests) | `scripts/app/android_i18n_check.py`, the token, motion, slot order, Compose budget and nested exception name checks, and Android checker unittests (i18n, token and motion baselines; no Gradle build) |
 | `.github/**` | `scripts/test/pr_needs_issue_test.mjs` |
 | `.github/workflows/*.yml`, `scripts/ci/*.sh`, `scripts/ci/*.py`, `scripts/operations/*.py`, `scripts/operations/*watch*.json`, `scripts/operations/*watch*.service`, `.claude/skills/pr-review-merge-loop/**`, `.claude/skills/main-verify-fix-loop/**` (not `test_*` files) | Also `scripts/test/test_heavy_slot.py`: a CI lane or a watcher step that names a script taking a heavy slot must set `PERSONA_HEAVY_SLOTS=0` ("Heavy build slots" above). A new lane script once broke it with nothing local running it (#11026) |
 | `schema/**` | `scripts/test/test_extension_schema.py`, `scripts/test/test_sdk_bundle.py`, plus `go test ./...` in sdk/go (the same three checks as CI's Extension schema job) |
@@ -618,7 +623,7 @@ Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/c
 | `scripts/**` | Select second-scale privacy / PR / schema / refs / bundle / i18n checks by path; when uncertain run PR and schema. Also run changed `scripts/<subdirectory>/test_*.py`, and `test_<name>.py` for changed `<name>.py` / `<name>.sh` scripts (`-`→`_`; `.sh` also checks `test_<name>_sh.py`), from the test directory like CI (#3968). `scripts/hooks/**` also runs `scripts/test/test_privacy_check.py` and `scripts/test/test_check_deno_adapter_sh.py` (they run the hooks in their temp repositories; the latter also for `scripts/gen/deno_adapter.sh`); `scripts/privacy_check.py` also runs `scripts/release/test_check_bundle_privacy.py` (it imports `privacy_check`) and `scripts/test/test_merge_pr_sh.py`; `scripts/operations/pr_watch_merge.py`, `scripts/ci/changed_ratchets.py`, `scripts/ci/sleep_ratchet.py`, `scripts/ci/web_font_ratchet.py` and `scripts/ci/ratchet_base.py` also run `scripts/test/test_merge_pr_sh.py` (it copies the scripts into its temp repositories, where `merge-pr.sh` runs them, and checks the watcher's merge lock), and the two ratchets and `ratchet_base.py` also `scripts/ci/test_changed_ratchets.py` (it imports the ratchets, which import `ratchet_base.py`); `ratchet_base.py` also runs the sleep, web font and prompt-language ratchets' own suites, which load it through their ratchets or copy it, and `scripts/ci/prompt_language_ratchet.py` runs `scripts/test/test_prompt_language_ratchet.py`, which loads it by path; `scripts/test/go_trimpath.sh` also runs `scripts/ci/test_ci.py` and `scripts/test/test_check_fast_inputs.py` (they run `scripts/ci/server.sh` and `scripts/test/check-fast.sh`, whose `GOFLAGS` it composes); `scripts/heavy_slot.py` also runs `scripts/test/test_check_fast_inputs.py` and `scripts/test/test_android_sh.py` (they run `check-fast.sh` and `android.sh` with it); `check-fast.sh` and `scripts/test/test_check_fast.py` also run `scripts/test/test_check_fast_guards.py`, `scripts/test/test_check_fast_inputs.py`, `scripts/test/test_check_fast_base.py`, `scripts/test/test_check_fast_reports.py` and `scripts/test/test_check_fast_callers.py` (check-fast's tests are six files, split so each stays well under the per-suite limit; the other five import `test_check_fast.py`'s fixtures), and `scripts/ci/check_fast_compare.py`, `scripts/test/go_test_partitioned.py` and `scripts/test/go_partitions.py` all three (they copy them into their temp repositories, where every Go group runs through the partitioned runner); `scripts/release/debug_switches.txt`, `scripts/release/debug_switches.py` and `scripts/release/release.sh` also run `scripts/release/test_debug_switches.py`, `scripts/release/test_release_debug_guard.py` and `scripts/test/test_apple_release_switch_names.py`; `scripts/ci/paths.py` also runs `scripts/ci/test_ci.py`, `scripts/test/test_check_fast_inputs.py` and `scripts/ci/test_affected_drift.py`, `scripts/test/check-fast.sh`, `scripts/ci/affected_drift.py` and `scripts/operations/pr_watch_verify.py` also `scripts/ci/test_affected_drift.py`, and each `scripts/operations/pr_watch_*.py` also `scripts/operations/test_pr_watch.py`. A changed `scripts/**/<name>.py` also runs every `scripts/**/test_*.py` that imports it (`import <name>` or `from <name> import` at the start of a line) from its own directory or from a directory it names, found at run time with `git grep`; a suite a dedicated check runs (refs, bundle, extension schema, four Android checker suites) schedules that check instead |
 | `spec/tokens/**`, `apple/Shared/Design/**`, `android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt` | `scripts/assets/test_gen_tokens.py`: the token sources against the iOS values and the committed Android `Tokens.kt` |
 | `spec/icons/**`, `apple/Shared/Design/Icons.swift`, `android/core/designsystem/src/main/kotlin/persona/core/designsystem/icons/**` | `scripts/assets/test_gen_icon_meanings.py`: the icon meanings against `Theme.Icon`, the Phosphor glyphs and `PersonaIcons.kt` |
-| `docs/**`, any `*.md` | `scripts/test/test_doc_paths.py`, `scripts/test/test_doc_go_paths.py` (quoted paths and CLAUDE.md documentation index; test_doc_paths.py also fails a table that a blank line splits), `scripts/test/test_doc_sections.py` (section names quoted after a doc path match a heading, a **bold** label, an `<a id>` or a list item's opening phrase of that doc; `scripts/test/doc_sections_known.txt` lists the ones left for now and only shrinks), `scripts/test/test_doc_wire.py` (protocol.md and extensions.md list every WebSocket type, feature flag, extension point and manifest field the code has) |
+| `docs/**`, any `*.md` | `scripts/test/test_doc_paths.py`, `scripts/test/test_doc_go_paths.py` (quoted paths and the `docs/README.md` documentation index; test_doc_paths.py also fails a table that a blank line splits), `scripts/test/test_doc_sections.py` (section names quoted after a doc path match a heading, a **bold** label, an `<a id>` or a list item's opening phrase of that doc; `scripts/test/doc_sections_known.txt` lists the ones left for now and only shrinks), `scripts/test/test_doc_wire.py` (protocol.md and extensions.md list every WebSocket type, feature flag, extension point and manifest field the code has) |
 | `server/internal/{proto,hub,extension}/**`, `schema/extension/manifest.schema.json` | Also `scripts/test/test_doc_wire.py`: these hold the code side of the lists it compares with the docs |
 | `AGENTS.md`, `CLAUDE.md` | Also `scripts/test/test_agents_md.py`: git records `AGENTS.md` as a symlink (mode 120000) whose target is exactly `CLAUDE.md`, and `CLAUDE.md` as a regular file; it reads the index, so a checkout without symlinks passes too |
 | `server/**`, `web/src/**`, `web/e2e/**`, `scripts/**`, `sdk/**`, `apple/**`, `android/**`, `integrations/**`, `spec/**`, `schema/**` | Also `scripts/test/test_doc_sections.py`: most of the section names it checks are in code comments there |
@@ -796,6 +801,31 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   module's entry, address or chunk is there, and stored recordings stay readable. `--modules` is optional (every module
   by default). It has no `on`/`off`/`back-on` and no mock phases; the full gate above covers those.
 
+## Tunnels between computers e2e check
+
+`scripts/ci/net-e2e.py` exercises phase 1 of tunnels between computers (`docs/operations/net.md`, #18406) end to end on
+a disposable `postgres:18-alpine` container, an isolated hub and built-in manager, and separate isolated node homes
+without systemd:
+
+```bash
+python3 scripts/ci/net-e2e.py [--checkout <dir>] [--work <dir>] [--keep] [--timeout 900]
+```
+
+- **Isolation**: builds `personad`, `persona-hub`, `persona-manager`, `persona-node` and `persona-link` with
+  `server/build-tags.txt`, picks unused loopback ports (`ss -ltn`), and runs every process in its own temporary `HOME` /
+  `PERSONA_HOME` with a clean environment. Nothing of the host's own hub, node, Persona Link or `~/.persona` is read or
+  touched, and every started process is stopped by its own PID on exit, `SIGINT` or timeout.
+- **Coverage**: pairs `alpha`, `beta` and `gamma` (`trust: "work"` applied at run time via the manager's machine list
+  and a live `devices.config` handover), starts an unprivileged `sshd`, HTTP file server and unexposed listener on
+  `beta`'s loopback, then checks `net expose` / `net ls`, `net ssh-proxy` (`ssh` and `scp`), `net forward`, `net socks`
+  (`curl --socks5-hostname`), refusals (`net_not_exposed`, local SOCKS5 IPv4/IPv6/non-`.persona` refusals with zero
+  manager audit rows, `net_pending` both ways via a fourth unconfirmed node `delta`, and `net_offline`), the work
+  computer `gamma` connecting both ways (trust is not a tunnel gate, #18462), `beta` becoming `trust: "work"` at run
+  time with no tunnel ended as `net_work` and `beta` reachable right after, a live tunnel cut with its time measured
+  on `beta` link credential revocation (`net_credential_revoked`), and audit rows via `GET /api/v1/net/audit` and
+  `persona-node net audit`. Before switching each computer's herdr autostart off it waits until the manager knows
+  the computer (#18461).
+
 ## End-to-end (verified 2026-10-24)
 
 | Scenario | Method | Result |
@@ -834,7 +864,9 @@ For each edition the app receives a real single-use `jp_…` code from `POST /ap
 `-openPairLink`, without `-pairURL` (whose presence would skip the credential exchange). The driver reads the fresh sessions,
 Inbox and To-dos API responses before pairing, then drives the actual app through the DEBUG Runtime CLI: active pairing, the
 real hello's module registry, Agents with its synthetic offline computer, the empty Inbox / To-dos pages, the drawer, Settings home and Advanced, Connectors,
-Channels, Extensions, Devices and the main-chat composer. The current device must be marked in Devices, a second exchange of
+Channels, Extensions, Devices and the main-chat composer. Both Inbox styles check the shared retained-source rule (#17399, #17814):
+a fresh core-only hub has no Lark or Mail chip or Lark/mail empty-state wording and uses the generic message, while the full hub keeps
+its current chips and wording; @Me / DM / Group filters remain unchanged. The current device must be marked in Devices, a second exchange of
 the pair code must answer 401, and the app must still answer at the end. Health, Screen Share, Voice, recording-write,
 Mail and Lark entry assertions are checked against the full-hub positive control. The recording archive's read entry remains
 available in both editions. Each hub declares only a synthetic offline computer named `Fixture Computer`. After the initial
@@ -939,6 +971,10 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   UI suite `PushInterceptsUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`; it switches push grading itself and puts it back) taps the entry, checks P1's rows with P2 folded, checks the tray opens above the action bar's row at the bar's width with Needs You and In Progress on the entry's row (`midY` within 0.5 pt) and that Needs You's tray takes its place, one at a time (#8223), opens P2, follows the linked row to its to-do, and checks there is no entry with push grading off, light and dark; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `held-pushes-<light|dark>-<entry|tray|p2-folded|p2-open|source|ln-off>.png` (`p2-folded` when the folded P2 header is below the tray's fold).
 - Main-chat model choice screenshots (#6542, #7857): start the mock with `MOCK_MODEL_PICK=1` so `features` carries `assistant_model_pick` and the main conversation's launchers (`?purpose=assistant`) list Claude Code (Opus on the Main Chat default, with Fable, Sonnet 5.5 and Haiku 5.5 among its models), a launcher that fixes its own model, a direct API and Codex, plus unavailable entries; `PUT`/`DELETE /api/v1/assistant/conversations/<id>/model` keep or drop the conversation's own pick; `GET /mock/model_pick` lists every PUT and DELETE since the mock started, and `?reset=1` also drops every conversation's pick (the list is kept). UI suite `AssistantModelPickerUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`, `TEST_RUNNER_PERSONA_SHOTS=<dir>`) opens the main conversation, opens the composer menu's Change Model… sheet, picks Haiku and checks the button renames and the hub records the PUT, light and dark; it keeps `model-picker-<1-entry|2-menu|3-sheet|4-picked>-<light|dark>.png`. Without `MOCK_MODEL_PICK` (or `PERSONA_MOCK_HUB`) it skips rather than fails.
 - Main-chat Codex Speed (#10244): with the same `MOCK_MODEL_PICK=1`, `GET /mock/model_pick?reset=1&speed=idle|working|no-tier|ack|pending|refusal|timeout` makes the main conversation a Codex chat with its own model pick. Every case except `no-tier` advertises Standard and Fast and starts acknowledged at Standard. `ack` answers a speed POST without changing the session until `GET /mock/model_pick?speed_ack=1`; `pending` holds the POST itself for up to 15 seconds so the menu can show why its actions are disabled, and the same acknowledgment releases it. `refusal` returns 409 and `timeout` an immediate 504 with `code: "timeout"`, neither changing the acknowledged tier. `speed_requests` in the same response records each fixture `/modes` call as `{method, path, body}`, including an effort change; a reset without `speed` restores the ordinary Claude model-picker fixture and clears that log. Summary rows omit both speed fields as the hub's do, exercising detail preservation. `AssistantModelPickerUITests` covers Standard → Fast → Standard, working/effort independence, no tiers, pending and delayed acknowledgment and both failures; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `model-picker-speed-<idle|working>-<light|dark>.png` and, at the largest accessibility text size, `model-picker-speed-<idle|working>-largest-<light|dark>.png`.
+- Expired prompt cache line (#18249): `MOCK_PROMPT_CACHE=1` makes MacBook's PR review Agent
+  (`macbook/a1f3c2d4-0000-4000-8000-000000000006`) idle on Opus 5.5 with a 320k context whose hour's cache expired
+  twenty minutes ago, so its chat shows the line with the extra cost; `=noprice` puts it on a model the catalog has no
+  price for (tokens only), `=five` and `=unreported` change the lifetime (`scripts/mock/prompt_cache_mock.py`).
 - Dark: `xcrun simctl ui $SIM appearance dark`.
 - A background task that reports back after a newer answer (#9140): `MOCK_WAKE_AFTER_ANSWER=1` makes Persona's main conversation one where three background checks were started, another question was asked and answered in full, and each check's notification then woke the assistant (three `wake` notices with no message of the user's). The answer to the second question stays on screen and each woken turn follows under its notice, with its own work line.
 - `MOCK_TOPBAR=1|3|long`: sub-Agents of the weather-widget session for the chat header's status line (`docs/archive/apple/plan-chat-topbar.md`): `1` one running and one ended (`-openAgent tb1` reads it, with a conversation); `3` three running (`tb3` newest); `long` a sub-Agent title of about 40 characters and a very long tab name (truncation). Add `-holdChromeOpen YES` so the header does not fold before the screenshot.
@@ -1128,7 +1164,9 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - Images seen this turn (web #1540): `MOCK_TURN_IMAGES_WEB=1`: final collapsed-work turn of Review PR #42 has 9 (Read/screenshots/web/MCP/Codex view_image); release-notes turn 1 card; working widget turn 2.
 - A connector tool's pictures (#8484): `MOCK_TOOL_IMAGES=1` adds the assistant conversation "这个早餐视频讲了什么" (`-openAssistant server/b2e4d6f8-0000-4000-8000-0000000000c7`, web `/persona/<that id>`): a connector tool answered with three made-up video frames, each with its `[image N of 3]` line in the result, as the hub gives them to the model; `-openAllWork YES -showToolDetails YES` opens the call.
 - A picture that did not load (#182): `MOCK_IMAGES_FAIL=1` (or `GET /mock/images`) makes lazy chat pictures answer 503 until `GET /mock/images?ok=1`; with the variable set, pages also leave the pictures' bytes out (as the hub does for `lazy_images`), so a tool step's picture says "Image didn't load. Tap to retry" too; with `MOCK_TURN_IMAGES=many` and `-openImagesFresh YES` (drops the pictures kept on disk), `ImageViewerTests/testAPictureThatDidNotLoadSaysSoWithRetry` walks fail, tap, Retry and Close in light and dark.
+- The image viewer's zoom (#18225): `MOCK_VIEWER_SHAPES=1` adds a last turn to the blog conversation that reads three large made-up pictures (a 1000 × 4800 long page, a 4800 × 1000 banner, a 1932 × 1932 square with a diagram on top and white below), each with a dark top band and a colored mark in every corner; `-openViewedImage 3` opens the square one with the zoom transition. `ImageViewerZoomTests` (with `-showViewerPagingProbe`, the runtime CLI's `viewerZoom`) double taps, pinches, drags to every edge, hides and shows the bars and closes with them hidden, checking each edge against the bars and the status bar; `testZoomScreenshots` writes `zoom-*.png` to `PERSONA_SHOTS`, light and dark. Uninstall the app before running `ImageViewerTests` on the same simulator: its `open()` keeps chats, and the blog conversation then opens on these pictures.
 - A tile that did not load (#559): `GET /mock/images?asked=1` reads how many lazy pictures were asked for, changing nothing. With `MOCK_TURN_IMAGES=many`, `ImageViewerTests/testATileThatDidNotLoadRetriesWithoutOpeningTheViewer` checks that a tap on a wide and a narrow viewed-image tile asks the hub again and brings the picture without opening the viewer; run `testASentPhotoThatDidNotLoadRetriesWithoutOpeningTheViewer` alone with `MOCK_CHAT_IMAGES=many MOCK_IMAGES_FAIL=1` added (it skips otherwise; that mock has a second strip of viewed images).
+- A sent photo takes taps only on its square (#18234): `MOCK_SENT_SHAPES=1` ends the blog conversation with three photos sent one after another, a tall (1000 × 4800), a wide (4800 × 1000) and a square (1932 × 1932) made-up picture, each a different color at its middle. `SentPhotoHitAreaTests` checks each photo's button is its 140 pt square, taps the middle and corners of every square (the viewer must open on that photo, told by the color at the middle of the screen) and beside them (nothing opens), and shoots the chat and the square photo opened, light and dark.
 - The chat's newest end (#1108, #2016): with `MOCK_TURN_IMAGES=many MOCK_QUEUE=1`, `ChatBottomGapTests` checks that at the end of a conversation the newest message sits `ChatView.newestGap` (48 pt: a row gap and the list's room at its end) above the footer's first row, with the keyboard up, with queued messages and with an upload's bar, light and dark, and that the jump-to-latest arrow stays over the list; it writes `gap-*.png` to `PERSONA_SHOTS`. Run it on an SE too.
 - Queued messages (#6088, #4475): `MOCK_QUEUE=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py` runs `PersonaUITests/QueueSteerUITests` for an Agent's Move Down and Send Now. `MOCK_PERSONA_QUEUE=1` runs `PersonaUITests/PersonaQueueUITests`: Persona wording, read-only relayed rows, take-back restoring words and photos without the photo-only stand-in, Move/Delete request bodies, Send Now leaving only relayed messages, and a photo sent from this device getting its mark. Each test starts with `GET /mock/reset`, which restores the two own plus one relayed messages and clears the queue-edit log. The overflow case uses `GET /mock/reset?photos=4` with one photo already in the composer, then checks a refused five-photo send leaves all five in place. Set `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port>` and use `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOTS_APPEARANCE=light|dark` for the screenshots; run both appearances.
 - The review page (#151): with `MOCK_REVIEW=1 MOCK_ECHO_SENT=1`, `ReviewPageTests` opens ⋯ › Review Changes on the widget chat, picks a range of lines, starts a review with a comment, sends it and finds the sent message's `Code comment 1` block (`/mock/sent`) and its card in the chat, light and dark; it also checks the clean and not-a-repository states (`/mock/review?mode=`), and draws the page, a comment and the finish sheet at the largest accessibility text size. `ReviewLogicTests` covers the rows, the picked range, the order, the message and the `Diff:` labels.
@@ -1163,6 +1201,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   work shows "Tool 5". Use timeout-bounded waits, not success-only `until grep`.
 - Hand-off write-back card (#5932): `MOCK_TASKS=1 MOCK_HANDOFF_CARD=1` puts an item handed to the main conversation, with that conversation's reply suggestion, into the Inbox and its write-back card into the main conversation's feed, so the chat draws the card and "Wrap up: 示例客户" over the composer; confirming the card files the item as replied. `MOCK_HANDOFF_CARD=sent` starts with the reply sent.
 - Hand to AI per source (#2121): `MOCK_INBOX_EVENTS=1 MOCK_EVENT_MUTES=1` gives three events their mute options. The two mail notifications ("构建失败：主分支" and "会议室变更通知") share one sender, so handing one off preselects that target, marked Last time, on the other (`InboxHandOffBarTests`). With `MOCK_INBOX_EVENTS=legacy MOCK_EVENT_MUTES=1` the same two open as plain item pages, and `InboxHandOffSheetTests` checks the Hand to AI sheet the same way.
+- Try again on failed handling (#19152): with `MOCK_INBOX_EVENTS=1`, `POST /api/v1/inbox/{id}/retry` puts the failed event `lark:oc_demo6:600` back to looking with "请 AI 分身再试一次" in its chain, and answers 409 `inbox_retry_stale` with the item for anything not failed; `GET /mock/inbox_retry` lists the requests. `MOCK_INBOX_RETRY=old` answers 404, as a hub from before the route; the apps then send "请再试一次。" as an instruction at `version: 0`, which the mock's `/suggestion` takes on an event with no suggestion, as the hub does. UI suite `InboxDetailTimelineUITests/testTryAgainAsksTheHubToRetryTheHandling` taps Try again and checks one retry request and no instruction in `/mock/sent`.
 - GitHub thread page (#1055): `MOCK_GITHUB_INBOX=1`, `-tab mail -openInboxItem github:review12` opens fictional example-org/example-repo#12:
   header (status/branches/three labels), Markdown description, request-changes/approve reviews, inline comment/reply, three checks (failed test logs), events.
   Comments are in `/mock/sent` and appended to timeline. `github:ci7` (CI failure) isn't a PR, opens hub-collected text. Data: `gh_thread_page` in `scripts/mock/github_mock.py`.
@@ -1622,6 +1661,25 @@ Idle-space ordering (`QuietSpaceOrderTests`, #2443): `MOCK_QUIET=order PORT=<por
 Fixture tab order 41 / 52 / 1 minutes ago must expand as 1 / 41 / 52; cards, compact list, collapse/reopen covered.
 `TEST_RUNNER_PERSONA_UI_STYLE=glass|beautiful` plus actual light/dark covers ordinary cards/capsules; `TEST_RUNNER_PERSONA_SHOTS=<directory>`, `TEST_RUNNER_PERSONA_STYLE` filename-only.
 
+The hub's space order (#19276, `scripts/mock/space_order_mock.py`): `MOCK_SESSIONS_LIST=1 MOCK_SPACE_ORDER=1 PORT=<port>`
+gives one computer a space that needs you, one finished and unseen, one working, two idle and a pinned Agent that needs
+you in one of the idle ones, and the hub's `sessions_space_order` (a pin's PUT sends the `sessions_list` hint with
+`space_order`); `=old` is the same fixture from an older hub, `=reverse` sends the order backwards so a shot shows the
+app drawing the hub's order, and `GET /mock/space_order` says how many pages asked for it. Pair with `-pairURL`, then
+`-tab dev -dev.grouping space`. Unit tests: `AgentSpaceOrderTests`.
+
+Idle spaces' long press and Agents outside any terminal (`IdleSpaceMenuUITests`, #19119): `MOCK_LOOSE=1 PORT=<port>` puts on
+Mac Studio an idle herdr space "course", an Agent with no space in its folder and two in folders of their own;
+`TEST_RUNNER_PERSONA_IDLE_SPACES_HUB=<mock URL>`, `-only-testing:PersonaUITests/IdleSpaceMenuUITests`. By Project lists one
+"course" with 2 Agents and a group each for notes and drafts; the long press on an idle row, a folder group and a space
+header opens the space's menu (on an iPad only the idle row's: the sidebar's foot covers the last rows).
+`TEST_RUNNER_PERSONA_SHOTS=<directory>` keeps the screens, `TEST_RUNNER_PERSONA_SHOT_TAG` names them.
+
+Close Space… and Archived Agents (`CloseSpaceUITests`, #19202): `MOCK_LOOSE=1 MOCK_AGENT_ARCHIVES=1 MOCK_SPACE_DIRTY=2 PORT=<port>`,
+`TEST_RUNNER_PERSONA_CLOSE_SPACE_HUB=<mock URL>`, `-only-testing:PersonaUITests/CloseSpaceUITests`: the "course" space's long press,
+the sheet from the mock's preview (two Agents, two uncommitted files), the close, its Undo, a second close, and one Agent restored from
+Agents › ⋯ › Archived Agents. Same `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOT_TAG`.
+
 Quick filters (All / Needs you / Unread / Working, counts follow machine filter), compact list (≥2.5× card rows, persisted across restart), space-title collapse (state counts remain,
 persisted; collapse/expand all; collapsed-space ⋯ Open Space), space ⋯ Mark All as Seen (N), browsing Unread keeps seen entries until reselecting filter,
 confirmed Mark All as Seen empties filter, phone filter bar scrolls as first row (`testFilterBarHugsTheTop`: search collapsed initially, pull opens, no fixed duplicate after scrolling;
@@ -2002,11 +2060,38 @@ profile and loopback port, and drives Persona's own Orca host and client against
   open a second tab and close it whole, and rename the worktree.
 - **Worktree**: make a worktree through Orca (New worktree…), then remove it as an Agent's worktree is removed
   (`worktree.rm`, the branch kept).
+- **Phone's size** (#19324): fit a shell's terminal to 60 × 20 through the node (the window size of its tty follows,
+  the fit is on disk), let go (the computer's size and no record back), fit again and take it back with Orca's own
+  restore (`terminal.restoreFit`): noticed as taken back, with nothing of Persona's left to give back.
+- **Folder project's worktree** (#13363): a Git repository Orca holds as a folder project gets its task worktree from
+  Git, listed under the folder project's workspace and with no directory-level workspace made; a terminal opens in it
+  by its id, and removing it as an Agent's worktree removes the checkout with git and has Orca forget its project
+  (`repo.rm`), the branch and the source folder kept.
+- **Antigravity CLI (#16531)**: start the installed `agy` in a terminal, fresh in the temporary HOME (signed out, so it
+  stops at its sign-in screen: nothing signs in, no model is called, its self-update is off), holding a conversation's
+  `presence/<conversation>.lock` as an agy with that conversation open does. Check that the process scan finds the
+  agy binary in front, the node reads the conversation from the lock (`/proc/<pid>/fd`, `/proc/locks`), the
+  companion's `agy-<conversation>` row merges into the pane's, a message for it goes to the pane (refused there as
+  `dialog_open` while Orca reads the sign-in as waiting on the user, nothing typed) instead of `agy_in_terminal`, and
+  closing the terminal frees the lock for the companion. A signed-out agy takes no message, so a stand-in Persona sees
+  as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
+  send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
+  `flock`.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
+- **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
+  `PERSONA_ORCA_ISO_CLAUDE=<Claude Code binary>`: Claude Code runs in a terminal of the isolated runtime against a
+  stand-in Messages API on loopback with a placeholder key (no model, no account, nothing of your `~/.claude`), answers
+  two turns so its grey suggestion shows, and the box probe must read the suggestion as one, leave a typed draft (one
+  line, ending in spaces, two lines) exactly as it was, submit nothing, and let `/effort` in after it. The send check
+  (#19340, `TestOrcaIsolatedClaudeSend`) goes through the node's check and the host's paste: a message goes in over the
+  suggestion, a typed draft refuses it (`input_draft`, `clearable` for one row) and is left exactly as it was, Clear and
+  Send clears it and the model gets the message alone, and drafts of several rows (pasted lines, a long line wrapped)
+  are neither offered for clearing nor cleared; it logs the check's time (`latency:`) with an empty box and with the
+  suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
 
 ```sh
 PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m

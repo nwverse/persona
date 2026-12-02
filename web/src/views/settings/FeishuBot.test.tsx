@@ -203,7 +203,7 @@ describe("Feishu bot dialog", () => {
     const sw = document.querySelector<HTMLButtonElement>(`[role=dialog] [role="switch"][aria-label="${t("settings-feishubot.read_section")}"]`)!;
     expect(sw.getAttribute("aria-checked")).toBe("true");
     await act(async () => sw.click());
-    expect(setConnector).toHaveBeenCalledWith("larkcli", { enabled: false });
+    expect(setConnector).toHaveBeenCalledWith("larkcli", { enabled: false }, undefined, expect.objectContaining({ managerId: "assistant" }));
   });
 
   it("turns on every comment for documents I own from the Lark page, keeping the other options", async () => {
@@ -218,7 +218,7 @@ describe("Feishu bot dialog", () => {
     const sw = document.querySelector<HTMLButtonElement>(`[role=dialog] [role="switch"][aria-label="${t("settings-hubconnector.lark_docs_owned")}"]`)!;
     expect(sw.getAttribute("aria-checked")).toBe("false");
     await act(async () => sw.click());
-    expect(setConnector).toHaveBeenCalledWith("larkcli", { options: { ...options, owned_all_comments: true } });
+    expect(setConnector).toHaveBeenCalledWith("larkcli", { options: { ...options, owned_all_comments: true } }, undefined, expect.objectContaining({ managerId: "assistant" }));
   });
 
   it("starts lark-cli authorization inline and renders a device-code step", async () => {
@@ -230,7 +230,7 @@ describe("Feishu bot dialog", () => {
 
     const authorize = [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes(t("settings-feishubot.read_authorize")))!;
     await act(async () => authorize.click());
-    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {});
+    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {}, expect.objectContaining({ managerId: "assistant" }));
     expect(document.body.textContent).toContain("ABC123");
   });
 
@@ -269,7 +269,7 @@ describe("Feishu bot dialog", () => {
     await act(async () => start.click());
     await act(async () => calls.status[1].resolve(saved({ owner: { name: "owner", paired_at: 1 }, larkcli: larkcliStatus({ mode: "bot", app_id: "cli_saved", same_app: true }) })));
     expect(dialog.textContent).not.toContain(t("settings-feishubot.read_needs_app"));
-    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {});
+    expect(connectorLogin).toHaveBeenCalledWith("larkcli", "", {}, expect.objectContaining({ managerId: "assistant" }));
     expect(dialog.textContent).toContain("ABC123");
   });
 
@@ -658,17 +658,38 @@ describe("Feishu bot dialog", () => {
     expect(document.body.querySelector(`[role="switch"][aria-label="${t("settings-feishubot.feature_report_steps_title")}"]`)).toBeNull();
   });
 
-  it("execution steps: off by default, and only conclusions waits for it", async () => {
+  it("execution steps: off by default, while only conclusions stays toggleable with report_steps off", async () => {
     const named = (key: string) => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t(key)}"]`);
     const steps = () => named("settings-feishubot.feature_report_steps_title");
     const onlyConclusions = () => named("settings-feishubot.feature_only_conclusions_title")!;
     await open(saved({ features: { ...saved().features, report_steps: false, only_conclusions: false } }));
     expect(steps()!.getAttribute("aria-checked")).toBe("false");
-    expect(onlyConclusions().disabled).toBe(true);
-    await act(async () => steps()!.click());
-    expect(calls.update[0].body).toEqual({ features: { report_steps: true } });
-    await act(async () => calls.update[0].resolve(saved({ features: { ...saved().features, report_steps: true, only_conclusions: false } })));
     expect(onlyConclusions().disabled).toBe(false);
+    await act(async () => onlyConclusions().click());
+    expect(calls.update[0].body).toEqual({ features: { only_conclusions: true } });
+    await act(async () => calls.update[0].resolve(saved({ features: { ...saved().features, report_steps: false, only_conclusions: true } })));
+    await act(async () => steps()!.click());
+    expect(calls.update[1].body).toEqual({ features: { report_steps: true } });
+  });
+
+  it("hides routine agent completions for a hub from before it", async () => {
+    await open(saved());
+    expect(document.body.querySelector(`[role="switch"][aria-label="${t("settings-feishubot.feature_agent_done_title")}"]`)).toBeNull();
+  });
+
+  it("routine agent completions: off by default, waits for pushes, and toggles on its own", async () => {
+    const named = (key: string) => document.body.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t(key)}"]`)!;
+    const pushes = () => named("settings-feishubot.feature_pushes_title");
+    const agentDone = () => named("settings-feishubot.feature_agent_done_title");
+    await open(saved({ features: { ...saved().features, pushes: false, agent_done: false } }));
+    expect(agentDone().getAttribute("aria-checked")).toBe("false");
+    expect(agentDone().disabled).toBe(true);
+    await act(async () => pushes().click());
+    expect(calls.update[0].body).toEqual({ features: { pushes: true } });
+    await act(async () => calls.update[0].resolve(saved({ features: { ...saved().features, pushes: true, agent_done: false } })));
+    expect(agentDone().disabled).toBe(false);
+    await act(async () => agentDone().click());
+    expect(calls.update[1].body).toEqual({ features: { agent_done: true } });
   });
 
   it("hides answer as a new card for a hub from before it", async () => {
@@ -838,7 +859,7 @@ describe("Feishu bot dialog", () => {
     // The press is the channel's bind step: the hub begins the app registration and answers with a QR code.
     bindChannel.mockResolvedValueOnce({ step: "register", kind: "qr", url: "https://accounts.example.com/verify", interval: 5, qr: { size: 2, rows: ["10", "01"] } });
     await act(async () => start!.click());
-    expect(bindChannel).toHaveBeenCalledWith("feishu", "", {});
+    expect(bindChannel).toHaveBeenCalledWith("feishu", "", {}, expect.objectContaining({ managerId: "assistant" }));
     expect(dialog.querySelector(`svg[role=img][aria-label="${t("settings-channels.qr_label")}"]`)).not.toBeNull();
   });
 

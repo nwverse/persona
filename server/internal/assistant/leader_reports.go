@@ -405,6 +405,20 @@ func taskStuck(t Todo, tr todoTriage, reached bool, now time.Time) bool {
 	if notStarted(t) && tr.Section != triageWaiting {
 		return false
 	}
+	if t.Supervision != nil && t.Supervision.state(t) == reviewUserCheck {
+		// The supervisor accepted and handed the final check to the owner: this wait is the owner's, not stalled work
+		// a leader report or sigLeaderStuck should nag about.
+		return false
+	}
+	if t.Supervision != nil && t.Supervision.state(t) == reviewParked {
+		// Parked until a time still ahead: that explicit external wait owns its own wake-up (parkedDueSignal raises
+		// parked_due at Until), so before its deadline it is the recorded plan, not stalled work. Exempt only inside
+		// the window: a legacy park with no Until, and a park whose time came (its parked_due can go unanswered, and
+		// hand-off parks carry no parked_due at all), stay on this rule so a wait nobody returns from is still told.
+		if r := t.Supervision.parking(); r != nil && !r.Until.IsZero() && now.Before(r.Until) {
+			return false
+		}
+	}
 	return reached && t.DoneAt == nil && !tr.Last.IsZero() && now.Sub(tr.Last) >= leaderTaskStuckAfter(t) &&
 		slices.Contains([]string{triageWaiting, triagePR, triageOther, triageShelved}, tr.Section)
 }

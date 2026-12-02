@@ -25,6 +25,7 @@
   "new_version": "有新版本 {version}",
   "saved_restart": "已保存，扩展将重新启动。",
   "not_saved": "保存失败：{error}",
+  "config_conflict_review": "这些设置已在别处更改。请查看当前设置后重新保存。你编辑的内容已保留。",
   "auto_upgrade_on": "已开启自动升级",
   "auto_upgrade_off": "已关闭自动升级",
   "auto_upgrade_on_failed": "未能开启自动升级：{error}",
@@ -37,6 +38,7 @@
   "contribution_off": "已关闭",
   "change_failed": "修改失败：{error}",
   "unsaved": "有未保存的更改",
+  "fields_to_save_other": "还有 {count} 项待保存",
   "reload": "重新加载",
   "loading": "正在加载…",
   "unavailable": "暂不可用",
@@ -68,6 +70,11 @@
   "permission_network_hint": "这些地址是扩展声明需要访问的外部服务。开启运行隔离后，该扩展无法通过此权限连接其他主机。",
   "permission_runtimes_title": "在 Agents 中显示其管理的 Agent",
   "permission_runtimes_detail": "该扩展可将自身运行的 Agent 注册到 Persona，使其显示在 Agents 列表中。在沙箱隔离环境下，它仅能访问 Persona 的本地 Agent 服务，无法读取其他文件。",
+  "permission_implied_events_stop": "停止",
+  "permission_implied_events_stop_title": "停止向「{name}」发送这些事件？",
+  "permission_implied_events_stop_body": "此扩展将不再收到之前沿用的这些事件。其他权限不受影响；本次安装之后不会再自动获得这些事件，除非后续更新明确申请权限并经你同意。",
+  "permission_implied_events_stopped": "已停止沿用的事件权限",
+  "permission_implied_events_stop_failed": "无法停止事件：{error}",
   "source_defaults_title": "更新处理方式",
   "source_defaults_hint": "除非特定待办、方向或条目另行配置了规则，否则来自该扩展的新内容将按此处的默认策略处理。",
   "source_flows_title": "更新去向",
@@ -173,5 +180,7 @@
   "entry_rebind_hint": "保存更改后的地址会清除该条目的密钥。",
   "entry_remove_title": "移除「{entry}」？",
   "entry_remove_body": "保存时将删除此条目及其已保存的密钥。",
-  "entry_remove_confirm": "移除条目"
+  "entry_remove_confirm": "移除条目",
+  "setup_guide_button": "配置指引",
+  "setup_guide_open_link": "打开链接"
 }

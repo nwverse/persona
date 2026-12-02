@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -89,28 +91,106 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 	s.fleet.interactions["ix-agy-1"] = &pending{ix: proto.Interaction{ID: "ix-agy-1", MachineID: "server", SessionID: "agy-11111111-2222-3333-4444-555555555555"}}
 	s.fleet.mu.Unlock()
 
-	calls := s.nodeConnectCalls(ctx, "server")
-	var found bool
-	for _, call := range calls {
-		if call.Method != "node.configure" {
-			continue
+	connectedPolicy := func() assistantwire.AgyIdleCompaction {
+		t.Helper()
+		calls := s.nodeConnectCalls(ctx, "server")
+		for _, call := range calls {
+			if call.Method != "node.configure" || !strings.Contains(string(call.Params), `"agy_idle_compaction"`) {
+				continue // Other node.configure calls carry settings such as the BotMux Owner Union ID.
+			}
+			var payload struct {
+				Policy  *assistantwire.AgyIdleCompaction `json:"agy_idle_compaction"`
+				Pending []string                         `json:"pending_interaction_sessions"`
+			}
+			if err := json.Unmarshal(call.Params, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Policy == nil {
+				t.Fatal("node.configure did not include an Antigravity idle compaction policy")
+			}
+			if len(payload.Pending) != 1 || payload.Pending[0] != "agy-11111111-2222-3333-4444-555555555555" {
+				t.Fatalf("unexpected pending_interaction_sessions: %v", payload.Pending)
+			}
+			return *payload.Policy
 		}
-		var payload struct {
-			Policy  *assistantwire.AgyIdleCompaction `json:"agy_idle_compaction"`
-			Pending []string                         `json:"pending_interaction_sessions"`
+		t.Fatalf("nodeConnectCalls did not include node.configure for AGY idle compaction: %+v", calls)
+		return assistantwire.AgyIdleCompaction{}
+	}
+	want := assistantwire.AgyIdleCompaction{
+		Enabled: true, IdleMinutes: 10, ContextTokens: 200_000, AssistantIdleMinutes: 30, AssistantContextTokens: 300_000,
+		MainCompactWindow: 400_000,
+	}
+	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("default agy_idle_compaction = %+v, want %+v", got, want)
+	}
+	off, minutes, tokens := false, 45, 450_000
+	setSettings(t, s, func(v *Settings) {
+		v.IdleAutoCompact, v.IdleAutoCompactMinutes, v.IdleAutoCompactTokens = &off, &minutes, &tokens
+	})
+	want.AssistantOff, want.AssistantIdleMinutes, want.AssistantContextTokens = true, minutes, tokens
+	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("configured agy_idle_compaction = %+v, want %+v", got, want)
+	}
+}
+
+func TestAgyWarmCompactionConfigTracksActiveSessionAndSettings(t *testing.T) {
+	ctx := t.Context()
+	active := reloadSegment("two", 2, "agy-active", "agy", "agy", "active")
+	active.MachineID = "second"
+	s, _, _ := newMemLogicalFixture(t, active)
+	d := newFleetDevs()
+	d.add("server", "Computer")
+	d.add("second", "Second computer")
+	s.devs = d
+	s.directions.mu.Lock()
+	s.directions.loaded = true
+	s.directions.m = map[string]*direction{
+		"direction-outside": {Outside: &directionOutside{MachineID: "server", SessionID: "outside-agent"}},
+	}
+	s.directions.mu.Unlock()
+
+	setSettings(t, s, func(v *Settings) {
+		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
+		v.Leaders = []string{"lead", "direction-outside"}
+		v.BackgroundSupervisor = "background"
+	})
+	decode := func(raw json.RawMessage) *assistantwire.AgyIdleCompaction {
+		t.Helper()
+		var p struct {
+			Policy *assistantwire.AgyIdleCompaction `json:"agy_idle_compaction"`
 		}
-		if err := json.Unmarshal(call.Params, &payload); err != nil {
+		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatal(err)
 		}
-		if payload.Policy == nil || !payload.Policy.Enabled || payload.Policy.IdleMinutes != 10 || payload.Policy.ContextTokens != 200000 {
-			t.Fatalf("unexpected agy_idle_compaction payload: %+v", payload.Policy)
-		}
-		if len(payload.Pending) != 1 || payload.Pending[0] != "agy-11111111-2222-3333-4444-555555555555" {
-			t.Fatalf("unexpected pending_interaction_sessions: %v", payload.Pending)
-		}
-		found = true
+		return p.Policy
 	}
-	if !found {
-		t.Fatalf("nodeConnectCalls did not include node.configure for AGY idle compaction: %+v", calls)
+	check := func(machine string, window int, sessions ...string) {
+		t.Helper()
+		matches := func(p *assistantwire.AgyIdleCompaction) bool {
+			return p != nil && p.MainCompactWindow == window && slices.Equal(p.MainCompactSessions, sessions)
+		}
+		waitFor(t, "live compaction policy for "+machine, func() bool {
+			for _, raw := range slices.Backward(d.callsTo(machine, "node.configure")) {
+				if p := decode(raw); p != nil {
+					return matches(p)
+				}
+			}
+			return false
+		})
+		call, ok := s.agyNodeConfigureCall(ctx, machine)
+		if !ok || !matches(decode(call.Params)) {
+			t.Fatalf("connect policy for %s = %s, want window %d, sessions %v", machine, call.Params, window, sessions)
+		}
 	}
+	check("server", 400_000, "lead")
+	check("second", 400_000, "agy-active")
+
+	window := 520_000
+	setSettings(t, s, func(v *Settings) { v.MainCompactWindow = &window })
+	check("second", 520_000, "agy-active")
+	setSettings(t, s, func(v *Settings) { v.Leaders = nil })
+	check("server", 520_000)
+	off := 0
+	setSettings(t, s, func(v *Settings) { v.MainCompactWindow = &off })
+	check("second", 0, "agy-active")
 }

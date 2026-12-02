@@ -107,10 +107,10 @@ class PersonaMigrationEdgesTests(unittest.TestCase):
             + "replace github.com/nwverse/persona/sdk/go => ./sdk/go\n")
         shutil.copytree(ROOT / "sdk/go", source / "sdk/go",
                         ignore=shutil.ignore_patterns("*_test.go"), dirs_exist_ok=True)
-        for package in ("compat", "nodeproto", "proto", "dialogwire", "aiwire", "agentviewwire"):
+        for package in ("compat", "nodeproto", "proto", "dialogwire", "aiwire", "agentviewwire", "wireids"):
             shutil.copytree(ROOT / "server/internal" / package, source / "internal" / package,
                             ignore=shutil.ignore_patterns("*_test.go"), dirs_exist_ok=True)
-        for name in ('paths.go', 'env.go'):
+        for name in ('paths.go', 'env.go', 'mac_service.go'):
             text = (ROOT / 'server/internal/identity' / name).read_text()
             self.assertTrue(text.startswith('package identity\n'), name)
             (source / name).write_text(text.replace('package identity', 'package main', 1))

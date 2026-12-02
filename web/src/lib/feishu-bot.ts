@@ -2,12 +2,15 @@
 // code sent to the bot from Feishu, and what the bot may do. Pure helpers here; the page is views/settings/FeishuBot.tsx.
 import { t } from "../i18n";
 import { api } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 export interface BotFeatures {
   main: boolean;
   cards: boolean;
   all_cards: boolean;
   pushes: boolean;
+  /** Routine normal background-agent completions also post a digest card to the Lark DM; off by default so only failed, blocked, or needs-reply turns interrupt. A hub from before leaves it out. */
+  agent_done?: boolean;
   sync: boolean;
   agents: boolean;
   /** The main conversation's tasks are told in the chat (#2768); a hub from before leaves it out. */
@@ -101,7 +104,7 @@ export interface FeishuBotUpdate {
   larkcli_profile?: string;
 }
 
-export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false };
+export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, agent_done: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false };
 
 /** What a hub from before the setting does: nudge after an hour. */
 export const DEFAULT_NUDGE_AFTER = 60;
@@ -118,11 +121,12 @@ export function nudgeLabel(minutes: number): string {
   return minutes % 60 === 0 ? t("lib-feishu-bot.nudge_hours", { hours: minutes / 60 }) : t("lib-feishu-bot.nudge_minutes", { minutes });
 }
 
-export const botStatus = () => api<FeishuBotStatus>("/bots/feishu");
-export const updateBot = (u: FeishuBotUpdate) => api<FeishuBotStatus>("/bots/feishu", { method: "PUT", json: u });
-export const pairBot = () => api<FeishuBotStatus>("/bots/feishu/pair", { method: "POST" });
-export const unpairBot = () => api<FeishuBotStatus>("/bots/feishu/owner", { method: "DELETE" });
-export const testBot = () => api<{ ok: boolean }>("/bots/feishu/test", { method: "POST" });
+export const botStatus = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu");
+export const updateBot = (u: FeishuBotUpdate, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<FeishuBotStatus>("/bots/feishu", { method: "PUT", json: u });
+export const pairBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/pair", { method: "POST" });
+export const unpairBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<FeishuBotStatus>("/bots/feishu/owner", { method: "DELETE" });
+export const testBot = (client?: ScopedAssistantClient) => (client?.request ?? api)<{ ok: boolean }>("/bots/feishu/test", { method: "POST" });
 
 /** The platform picker's choice for what the hub resolved: feishu, lark, or the custom URL itself. */
 export function domainChoice(resolved: string): string {

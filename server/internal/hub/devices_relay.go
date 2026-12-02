@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
@@ -40,7 +42,9 @@ const linkManagerWait = 5 * time.Second
 // has taken (cutRelays ends them when the machine moves or the manager goes).
 type relayState struct {
 	mu       sync.Mutex
-	stopping bool // set by stopLinks under mu; prevents new links registering after shutdown snapshot
+	stopping bool              // set by stopLinks under mu; prevents new links registering after shutdown snapshot
+	cutSeq   uint64            // monotonic counter incremented on each cutRelays(gone, ...) call
+	lastCut  map[string]uint64 // manager id → cutSeq of its most recent cutRelays(gone, ...)
 	pending  map[string]chan *relayTaken
 	owner    map[string]relayFor // pending id → what it is for (only its manager may take it)
 	links    map[*relayLink]struct{}
@@ -231,38 +235,44 @@ func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire
 		_ = taken.conn.Close(websocket.StatusTryAgainLater, relayMoved)
 		return
 	}
+	h.spliceLink(conn, taken, l.stream)
+}
+
+func (h *Hub) spliceLink(conn *websocket.Conn, taken *relayTaken, stream bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	every, timeout, _ := h.linkPingTimes()
-	var why atomic.Value // why the hub ended it, for the manager
-	go func() {          // a link whose network went away quietly (a laptop gone to sleep): no pong
-		t := time.NewTicker(every)
-		defer t.Stop()
-		for {
+	var reportRTT func(time.Duration)
+	if !stream {
+		// A stalled manager bus must not hold up heartbeats. Keep at most one RTT report in flight for this relay.
+		owner, id := taken.handed.manager, taken.id
+		reporting := make(chan struct{}, 1)
+		reportRTT = func(rtt time.Duration) {
 			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				pctx, pcancel := context.WithTimeout(ctx, timeout)
-				start := time.Now()
-				err := conn.Ping(pctx)
-				pcancel()
-				if err != nil && ctx.Err() == nil {
-					// With the error: a pong that never came, or a ping coder/websocket could not even send within its
-					// own 5 s for control frames (behind a large message still being written). Clipped to a close
-					// reason's 123 bytes.
-					why.Store(clip(fmt.Sprintf("no pong within %s: %v", timeout, err), 120))
-					_ = conn.CloseNow()
-					return
-				}
-				if err == nil && !l.stream { // the link's round trip, for the manager's choice of paths
-					_ = h.notifyBus(h.machineOwner(a.MachineID), devicewire.EventLinkRTT, devicewire.LinkRTT{ID: taken.id,
-						RTTMS: max(1, int(time.Since(start).Milliseconds()))})
-				}
+			case reporting <- struct{}{}:
+				go func() {
+					defer func() { <-reporting }()
+					_ = h.notifyBusContext(ctx, owner, devicewire.EventLinkRTT, devicewire.LinkRTT{
+						ID: id, RTTMS: max(1, int(rtt.Milliseconds())),
+					})
+				}()
+			default:
 			}
+		}
+	}
+	var why atomic.Value // why the hub ended it, for the manager
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		err := bus.KeepaliveWithRTT(ctx, conn, every, timeout, reportRTT)
+		if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+			why.Store(clip(err.Error(), 120))
+			_ = conn.CloseNow()
 		}
 	}()
 	spliceWS(conn, taken.conn, func() string { s, _ := why.Load().(string); return s })
+	cancel()
+	<-heartbeatDone
 }
 
 // handToManager has the manager take a connection the hub holds: it dials the relay with the id and the hub waits
@@ -334,12 +344,15 @@ func (h *Hub) offerRelay(f relayFor) (id string, taken <-chan *relayTaken, drop 
 // serveRelay is the manager's side of a relay: one the hub holds for it (?id=), or a node stream through another hub
 // of the mesh (?hub=&machine=).
 func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
+	rs := &h.relay
+	rs.mu.Lock()
+	beforeAuth := rs.cutSeq
+	rs.mu.Unlock()
 	ident, ok := h.busCaller(w, r)
 	if !ok {
 		return
 	}
 	q := r.URL.Query()
-	rs := &h.relay
 	if ident.ID != h.relayOwner(q) {
 		writeErr(w, http.StatusForbidden, errors.New("only the manager it is for relays it"))
 		return
@@ -350,7 +363,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.wsHandlers.Done()
 	if hub := q.Get("hub"); hub != "" {
-		h.relayThroughHub(w, r, hub, q.Get("machine"))
+		h.relayThroughHub(w, r, ident.ID, beforeAuth, hub, q.Get("machine"))
 		return
 	}
 	id := q.Get("id")
@@ -372,9 +385,10 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(64 << 20)
 	t := &relayTaken{id: id, conn: conn, done: make(chan struct{}), handed: f}
 	rs.mu.Lock()
-	// Still the machine's manager's, checked with the relay registered (cutRelays takes rs.mu after a move changed the
-	// owner): a move either finds it here or is seen by this check.
-	delivered := rs.pending[id] == ch && (f.machine == "" || h.machineOwner(f.machine) == f.manager)
+	// Still the machine's manager's and not cut since authentication, checked with the relay registered (cutRelays takes
+	// rs.mu after a move changed the owner or a manager hung up): a move or hangup either finds it here or is seen by
+	// this check.
+	delivered := rs.pending[id] == ch && rs.lastCut[f.manager] <= beforeAuth && (f.machine == "" || h.machineOwner(f.machine) == f.manager)
 	if delivered {
 		delete(rs.pending, id)
 		delete(rs.owner, id)
@@ -410,7 +424,7 @@ func (h *Hub) relayOwner(q url.Values) string {
 }
 
 // relayThroughHub opens a node stream through hub of the mesh for the manager and copies it to the relay.
-func (h *Hub) relayThroughHub(w http.ResponseWriter, r *http.Request, hub, mid string) {
+func (h *Hub) relayThroughHub(w http.ResponseWriter, r *http.Request, manager string, beforeAuth uint64, hub, mid string) {
 	octx, ocancel := context.WithCancel(context.Background())
 	defer ocancel()
 	pipe, err := h.openThroughHub(octx, hub, mid)
@@ -424,8 +438,8 @@ func (h *Hub) relayThroughHub(w http.ResponseWriter, r *http.Request, hub, mid s
 		return
 	}
 	conn.SetReadLimit(64 << 20)
-	t := &relayTaken{conn: conn, handed: relayFor{manager: h.machineOwner(mid), machine: mid}}
-	if !h.holdRelay(t) {
+	t := &relayTaken{conn: conn, handed: relayFor{manager: manager, machine: mid}}
+	if !h.holdRelay(t, beforeAuth) {
 		_ = conn.Close(websocket.StatusTryAgainLater, relayMoved)
 		return
 	}
@@ -482,13 +496,16 @@ func spliceWS(a, b *websocket.Conn, why func() string) {
 // relayMoved is why a relay is cut: its machine is another manager's now, or its manager is gone.
 const relayMoved = "the machine's manager changed"
 
-// holdRelay keeps t among the relays taken (cutRelays) if its machine is still its manager's; false: it is not, and
-// t is not kept. Checked with t registered: a move's cut, which comes after the owner changed, finds it, or the check
-// sees the new owner.
-func (h *Hub) holdRelay(t *relayTaken) bool {
+// holdRelay keeps t among the relays taken (cutRelays) if its machine is still its manager's and the manager was not
+// cut since beforeAuth; false: it is not, and t is not kept. Checked with t registered: a move's or hangup's cut,
+// which comes after the owner changed or the token was revoked, finds it, or the check sees the new owner or cutSeq.
+func (h *Hub) holdRelay(t *relayTaken, beforeAuth uint64) bool {
 	rs := &h.relay
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	if rs.lastCut[t.handed.manager] > beforeAuth {
+		return false
+	}
 	if t.handed.machine != "" && h.machineOwner(t.handed.machine) != t.handed.manager {
 		return false
 	}
@@ -517,6 +534,13 @@ func (h *Hub) cutRelays(gone, mid string) {
 	}
 	rs := &h.relay
 	rs.mu.Lock()
+	if gone != "" {
+		rs.cutSeq++
+		if rs.lastCut == nil {
+			rs.lastCut = map[string]uint64{}
+		}
+		rs.lastCut[gone] = rs.cutSeq
+	}
 	var cut []*websocket.Conn
 	for t := range rs.taken {
 		if gone != "" && t.handed.manager == gone || mid != "" && t.handed.machine == mid && t.handed.manager != owner {

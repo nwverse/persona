@@ -4,6 +4,18 @@ User, 2026-11-02: "Can the phone manage the hub's version? Does the hub check fo
 Issue #284 introduced automatic installation of manually published public releases. Private Hub installations can also publish validated canonical-branch builds automatically, as described below. Both paths use the same updater and rollback mechanism.
 Implemented in 4 steps; after each step, the corresponding "Plan" is rewritten as the current state, keeping the trade-offs.
 
+
+### Runner nodes and Hub self-update
+
+During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
+that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
+including when automatic node updates are enabled. A deploying computer still blocks. Local
+nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
+This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
+There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
+keep the conservative behavior for older nodes.
+
+
 ## Automatic private Hub releases
 
 ### Web development updates
@@ -56,15 +68,12 @@ kept these snapshots). It appears as a wrapping placeholder in the full-width fo
 **Use recommended** appears for a custom folder and clears the field. **Save** is enabled
 when the folder or retention changes. Saving a change to an empty folder explicitly chooses
 the recommendation over a `directory` in `hub.json`. Omitting the folder from a request
-keeps the saved folder. The Hub validates a custom folder with the backup command's rules
-(`internal/operations/backup`):
-it must be an absolute path (a leading `~` is expanded), may not be inside data a snapshot
-collects (the knowledge base, `managers/assistant`, extensions, skills or
-`hub.machines_kept`), may not be the runtime directory or contain it (or an external
-knowledge base) — a snapshot leaves its own store out of the archive, so such a store would
-drop what the snapshot is for — it may not be a symbolic link, and it must be private
-(`0700`; an existing folder readable by other users is refused with the `chmod` to run). A
-folder chosen inside the runtime is never archived into the snapshot. The folder cannot be
+keeps the saved folder. The Hub validates a custom folder with the whole-install backup command's shared
+path checks (`internal/operations/backup`). Use a private (`0700`) absolute directory (a leading `~` is expanded).
+The folder itself must be a real directory. Keep it outside the knowledge base, `managers/assistant`,
+`extensions/`, `skills/`, `hub.machines_kept/`, and `tls/`. It must not be or contain the runtime home
+or the knowledge base. The development helper also refuses a store that would cover a whole configured root
+and prunes the store from the file archive. The folder cannot be
 changed while the current one holds a `coordination-pending.json` marker or an
 `.incomplete-*` snapshot. Retry in the same folder to clean up stale staging directories. A coordination
 marker requires operator recovery before retrying or changing folders. The retention count
@@ -123,7 +132,9 @@ runs on every failure path, including cancellation; a Hub process that dies mid-
 may leave a staging directory. The next preflight removes it under the backup lock. Snapshot JSON, SQL dumps and file history keep their existing privacy rules.
 
 The host needs Git, Python 3.11+, Node matching `web/package.json`, Go matching `server/go.mod`,
-and compatible `pg_dump`/`pg_restore` tools with access to every included database. Their libpq
+and compatible `pg_dump`/`pg_restore` tools with access to every included database. The Hub runs the helper with `python3` when it is 3.11 or later, otherwise with the newest
+`python3.14` to `python3.11` on its `PATH`, and says so when there is none; a build tool that is
+not on the service's `PATH` is named in the failure. Their libpq
 shared library must be discoverable by Python. The helper parses URI and keyword connections
 with libpq, then passes their explicit fields through libpq environment variables. It does not
 put connection strings or passwords in process arguments or receipts. Invalid connections and
@@ -208,6 +219,16 @@ native-hash check after copying. Malformed metadata is rejected as `ValueError`;
 damaged snapshots stay on disk for manual inspection and are not pruned as verified material.
 Invalid schemas are omitted from listings; payload damage is checked before application.
 
+Two full-credential reads serve the backup browser in Hub settings.
+`GET /api/v1/hub/update/backup-scope?path=...` shows one level of the live runtime, with
+inclusion and purpose from the declared policy. Live folder sizes are omitted.
+`GET /api/v1/hub/update/backups/{id}/entries?path=...` shows the paths actually saved,
+including files retained by older policies. A saved folder's count and byte size describe
+the regular file payloads stored under it, excluding links. Program and database artifacts
+use their stored sizes. Both reads start at the root when the path is empty, and return
+logical paths and breadcrumbs for navigation. Configured and saved external roots use
+logical identifiers. Links are shown as leaves. The endpoints return metadata only.
+
 Source settings accept only the exact values `release`, `beta` and `web-dev`; invalid supplied values
 are rejected before changing any preference or selection. A manual request overtaken while
 probing services is rejected without transferring its interruption consent to the accepted
@@ -251,18 +272,15 @@ a recovery point in the configured backup folder (the recommended default is
 
 - Custom-format PostgreSQL dumps of the Hub database and every local manager database found
   in `managers/*/manager.json` (shared databases deduplicated), plus `extra_databases`.
-- The runtime tree's configuration, encryption keys, knowledge/history, attachments and other
-  ordinary data files, plus configured external knowledge directories and `extra_roots`.
-  The runtime's top-level `update`, `bin`, `cache` and `logs`, the snapshot store, sockets,
-  FIFOs, and ephemeral hub-transcribed meeting audio under `<kb>/recordings/<id>/attachments/audio/`
-  in inventoried knowledge-base directories are omitted (recording metadata, transcripts, minutes,
-  meeting photos under `recordings/<id>/attachments/`, and non-recording attachments remain included).
-  The top-level `web.prev/` directory is a previous standalone Web bundle.
-  Recovery uses the captured active `web/` override or the saved program's embedded Web.
-  The previous bundle is kept if the active override resolves into it or it contains an explicitly
-  inventoried knowledge directory or extra root. A nested directory named `web.prev` stays in
-  the archive. Unknown runtime directories are included. Links must satisfy the offline
-  extraction rules below.
+- Declared Hub and local Manager configuration, encryption keys, active Web files, extension state,
+  knowledge and attachments, plus configured knowledge directories and `extra_roots`. The
+  [runtime layout and upgrade-backup registry](runtime-layout.md) lists the owning component and
+  recovery policy for each path. Undeclared top-level paths, Node task workspaces, prior snapshots, and
+  rebuildable indexes and caches are excluded. Knowledge files such as recordings' metadata, transcripts,
+  minutes, and other attachments remain included when ephemeral meeting audio is pruned. Recovery uses the
+  captured active `web/` override or the saved program's embedded Web. If `web/` points into `web.prev/`,
+  only its active target is collected. An explicitly configured source there can also be collected.
+  Links must satisfy the offline extraction rules below.
 - Separate compressed copies of the current `personad` and existing Hub/Manager programs,
   with hashes, original paths, installed version/build/commit and installation/backup times.
   All matching locally available Node packages are saved, including platforms with no currently
@@ -270,7 +288,7 @@ a recovery point in the configured backup folder (the recommended default is
   retains its own matching programs. If the host Node and installed `personad` have identical
   native SHA-256 hashes, their original `node-<platform>.gz` and `program-personad.gz` names
   share one compressed file through a hard link. Stores without hard links receive a copy.
-  Both layouts use the original manifest and both names work independently after copying.
+  Both artifact names work independently after copying.
 
 Writers remain paused across **all** database dumps and the file archive. A dump must have its
 PostgreSQL header and pass `pg_restore --list`. Once the helper saves the effective database
@@ -288,7 +306,8 @@ The built-in manager's shared database remains included until its own-database m
 After that move, `database_name` selects a database on the effective Hub server before a
 saved `database_url`, matching the built-in manager's startup selection. Other managers use
 their own configured URLs. A stale URL cannot replace the named manager database in a snapshot.
-Protect these snapshots like the original data.
+Protect these snapshots like the original data. New snapshots record `backup_policy_version` and
+`backup_scope` in `manifest.json`. The current helper accepts earlier snapshots without those fields.
 
 Only verified directories with this helper's exact name and ownership manifest are rotated,
 oldest timestamp/name first, retaining the newest **three** by default (the **Snapshots to
@@ -829,7 +848,7 @@ The binary gets three more `-X` variables (`cmd/personad`):
 | --- | --- |
 | `main.channel` | `release` (published, updates automatically), `docker` (in the image, only suggests pulling a new image), `dev` (default when unset: local builds, tests) |
 | `main.build` | A monotonic build number, see "Version numbers" |
-| `main.updateURL` | Where the build looks for releases: a non-empty environment `PERSONA_UPDATE_URL`, then the config's `publish.update_url` (e.g. a GitHub repository's `releases/latest/download`), else `dl/` at the publish address (`publish.site_url`, already public). If unset, no checks. A hub's `hub.json` `update.url` replaces it at run time ("Update source") |
+| `main.updateURL` | The build takes its release URL from a non-empty `PERSONA_UPDATE_URL`, then the config's `publish.update_url`, then `dl/` at the publish address (`publish.site_url`). See "Update source" for runtime overrides and the Web development fallback. |
 
 - Only `release` swaps its own binary; `docker` tells the user to pull the image; `dev` only shows the version.
 - Direct deploys (`deploy.sh` and the main session's deploy script) also stamp `release` and use the build time as the build number: newer than the public release at the time, so they are not downgraded; once the publisher releases a newer version, the hub takes over on its own (section 6).
@@ -993,13 +1012,15 @@ Where a release hub reads `latest.json` and downloads from (#4522). v0.2.1's bin
 
 - **Which source**: `hub.json`'s `update.url` when set (`docs/operations/config.md`), else the URL the build was made with (`main.updateURL`). The value is the directory `latest.json` is in. A GitHub repository's release base works as it is:
   `https://github.com/<owner>/<repo>/releases/latest/download` redirects `latest.json` and `personad-<os>-<arch>.gz` to the newest release's assets, and the client follows the redirects. A release build made without an update URL updates itself once `update.url` gives one. The Release installer reads that moving feed's `latest.json` once, then downloads `SHA256SUMS` and every archive from the immutable `/releases/download/v<version>` tag, so a Latest promotion during installation cannot mix two Releases. Legacy manifests whose version is `vX.Y.Z-YYYYMMDDHHMM` pin the immutable `vX.Y.Z` tag in the same way.
+- **Web development fallback** (#17646). Outside private network mode, a `web-dev-*` release-channel build with no embedded or configured source uses `https://github.com/nwverse/persona/releases/latest/download`. Operators can switch to Release or Beta and check the chosen channel. New Web development builds embed the effective release URL in `main.updateURL`, using the same default when there is no configured or embedded URL to inherit.
+- **Private network mode.** With `security.private_network_only` enabled, release updates require an explicit, valid `update.url` in `hub.json`. Set it to an internal release URL and restart the hub.
 - **A release published between a check and the update** (#9263): the update installs the release it checked, and takes every file of it (the hub's binary, the programs beside it, the node builds) from where that release stays. From a GitHub repository's `releases/latest/download` that is the release's own tag, `releases/download/v<version>/` (the tags releases are published under, `docs/operations/release.md`); a repository whose tags are not `v<version>` has no such tag, and its files come from the base as before. Any other source (a publish site's `dl/`, a mirror, a `file://` copy) has the files only beside `latest.json`, where a newer release replaces them, so a download there that does not match its manifest is followed by one more read of `latest.json`. When that names another release, the update stops saying a newer release was published while the checked one was downloading, the hub offers the newer release from then on as a check would, and the next **Update** (or automatic update) installs it. When it names the same release the download is broken, and the update fails with the mismatch as before. Nothing is downloaded again either way. Before this, a hub on the GitHub source failed every **Update** with "the download does not match the release's manifest" from the moment a newer release was published until it checked again.
 - **What follows it**: everything the hub fetches as "the release": its checks, downloads and node binaries for every platform; the node builds the manager fetches when `node_packages.url` is empty; the manager install script's download address (its sha256s come from the same `latest.json`); and the `install.sh` line for a new computer (the source without its `/dl`).
   GitHub's base has no `<version>/manifest.json` or `<version>/` builds, so a manager there takes the node builds `latest.json` lists, from beside it: the hub's own version's when the newest release is the hub's, else the newest release's when it drives them (`docs/operations/node-update.md` ("Node packages")).
-- **What it may be**: `https://`, `http://` only to this machine (nothing is signed, "Security"), or `file:///<directory>` (a private publisher's copy), with no user, password, query or fragment, and not `latest.json` itself. One that does not read leaves the hub with no source rather than the build's: Settings › hub says why (`why_not`), and the log says so at the start. The error never shows the address.
+- **What it may be**: `https://`, `http://` only to this machine (nothing is signed, "Security"), or `file:///<directory>` (a private publisher's copy), with no user, password, query or fragment, and not `latest.json` itself. An invalid `update.url` blocks release checks. Settings › hub shows the reason (`why_not`), and the log records it at startup. Both omit the address.
 - **Proxy**: `update.proxy` (`http://[user:pass@]host:port`, `internal/netproxy`) carries these requests alone (manifest, downloads and a Docker hub's registry checks). It is also the node builds' proxy when they come from the update source and `node_packages.proxy` is empty. Everything else the hub talks to goes as before: a proxy in the service's environment (`HTTPS_PROXY`) would carry all of it.
   Without `update.proxy`, these requests use the environment's proxies, as before. One that does not read fails every check with the reason rather than going around it. The log, `GET /api/v1/hub/update` and the errors show the proxy as `http://host:port`, never its user and password.
-- **Seeing it**: `GET /api/v1/hub/update` carries `update_url` (the source in effect), `update_url_from` (`hub.json` or `build`) and `update_proxy`. hub.json is read at the hub's start: a change takes effect at the next start or update.
+- **Seeing it**: `GET /api/v1/hub/update` carries `update_url` (the source in effect), `update_url_from` (`hub.json` for a configured source or `build` for an embedded or built-in one) and `update_proxy`. Changes to `hub.json` take effect when the hub restarts.
 - **A source that stopped** (#8108): when the newest release a check reads is older than the hub's own build and older than the release its code contains (the `vX.Y.Z` its version starts with: `git describe` names a build after the newest tag in it), the source no longer takes releases, and the hub would otherwise find itself up to date at every check while its phones get no newer Android app. `GET /api/v1/hub/update` then carries `source_behind: true` (`latest` is the source's newest release), Settings › hub says so in place of "Up to date", naming the source and `update.url`, and the log says it once per source and release, not at every check. A source as new as the hub, newer, or holding the release the hub's code starts from (GitHub Releases for a hub deployed from `main` after that release) reports nothing. A version that names no release (`dev-…`, `master-<commit>-…`) cannot tell a stopped source from a quiet one, and reports nothing either.
 - **A hub deployed with `deploy.sh`** carries a non-empty environment `PERSONA_UPDATE_URL`, then the config's `publish.update_url`, else `<publish.site_url>/dl`: a config with only `site_url` pointing at the publish site gets the frozen `dl/` below, so the hub never sees a newer release or offers its phones the Android app. `deploy.sh` prints which source the hub will carry when `publish.update_url` is not set; set it (for example to the GitHub Releases base) before deploying, or `update.url` in the hub's `hub.json` afterwards.
 - **The default of official builds** is the GitHub Releases base (`https://github.com/nwverse/persona/releases/latest/download`, through `publish.update_url`), the same base the Release's `install.sh` downloads from; v0.5.2 and later carry it. Releases up to v0.4.0 were built with the publish site's `dl/`, which has stayed on the 2026-11-07 build since the repository history was rewritten (the rollback guard refuses to publish over it), so those hubs never see a newer release: set `update.url` to the GitHub base, or upgrade once by hand. The getting-started guide and the website's install command point new installs at the Release's `install.sh` for the same reason. `update.url` still lets a hub choose another source without a new build.
@@ -1100,6 +1121,32 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 10. **History**: one record per update (automatic or manual): from/to versions, start and end times, result (updated / rolled back with reason / failed with reason), automatic or manual.
     Stored in Postgres (`hub_update_history` in settings, most recent 50 records kept).
 
+### Controlled switch journal
+
+This journal is for operators and installers recovering a Hub or Manager before the database can be opened. The Hub and
+its built-in Manager use one journal under the Hub runtime home. A standalone Manager uses its own installation home.
+The installer records the switch after preserving the backup and previous programs.
+
+| Record | Meaning for the installation entry point |
+| --- | --- |
+| No active attempt | Use the ordinary update flow. A resolved record serves as evidence of a previous attempt. |
+| `prepared` | The switch intent and recovery material are durable. Claim the rollback before restoring the previous programs. |
+| `rolling_back` | The same attempt can resume its rollback. Commit permission is fenced out. |
+| `may_commit`, `committed`, `commit_unknown` | Block automatic rollback. The candidate may have changed the data generation. |
+| Unreadable or unknown attempt | Block startup of the previous programs. Preserve the attempt and inspect the local checklist. |
+
+`controlled-upgrade/attempt.json` is the versioned authority. Each transition checks the attempt ID and takes the
+same directory lock. Publishing a record syncs a temporary file, renames it and syncs its directory before granting
+permission. A process must acquire `may_commit` once before issuing controlled SQL. Reopen the journal after a restart.
+To retire an attempt, first confirm a compatible candidate or the completed pre-commit rollback and retire the matching
+supervisor instructions. A stale caller presenting a retired attempt ID receives no permission.
+
+`controlled-upgrade/recovery.json` is the private checklist. It holds the backup location, the affected databases,
+the saved program paths and instructions for the operator or their Agent. It is written before the attempt starts so
+that an unreadable attempt can still be diagnosed. If startup is blocked, keep the writers stopped, preserve the two
+files, and verify all affected database generations or restore the complete matching backup before starting a program.
+The journal stays on the installation when an upgrade snapshot is restored.
+
 ## 9. Three ways to run
 
 | | Release (our hub, installed with install.sh) | Docker | dev |
@@ -1157,25 +1204,114 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 
 ## 11. Compatibility
 
-- `protocol`: the App ↔ hub major version (`proto.Protocol`), incremented only for incompatible changes; fine-grained capabilities still use `features`.
-  The hub reports `protocol` and `min_app_build` in `/api/v1/health` and `hello`; the App records its minimum required `protocol`.
-- Old Apps ignore these fields and keep working; they just do not show update-related features.
-- Old hubs lack these APIs: the App shows the version, and **Check for Updates** says, "This hub is too old to support updates in the App."
-  Publicly installed old hubs need one manual install.sh run to get an update-capable version; our hub gets one final ssh deploy from the main session.
+- The Hub checks the migration ledger before any schema write. The standby slot reads the same ledger before
+  it can take over. An up-to-date Hub reuses the catalog and ledger reads it already needed for migration.
+- A prepared controlled attempt can roll back its programs after the Edge, Hub or Watchdog claims rollback.
+  From `may_commit` onward, or when the attempt cannot be read, automatic fallback stops. The private
+  recovery checklist is `controlled-upgrade/recovery.json` on the Hub machine. Use the checklist to identify
+  the retained backup and previous programs before taking a recovery action. An update check or backup apply
+  cannot clear this condition.
+- The Hub reports `protocol` and `min_app_build` in `/api/v1/health` and `hello`. The protocol major version
+  changes for incompatible changes. Fine-grained capabilities use `features`. Apps record the minimum Hub
+  protocol they support. Old apps ignore the added fields and keep working.
+- When an old Hub lacks the update APIs, the app shows its version and explains that the Hub must be updated
+  on the Hub machine.
+
+### Opt-in Hub preflight
+
+These checks serve Hub operators and release contributors who are planning an incompatible change. An ordinary
+release keeps the declaration empty and uses the normal update and rollback paths.
+
+Release contributors declare checks in `server/internal/upgrade/hub-preflight.json`. The release manifest
+carries the declaration, and Web development takes it from the pinned checkout. After verifying the candidate
+files, the updater runs the candidate Hub program with a bounded, read-only snapshot on stdin. The command
+receives no database URLs, paths, configuration values or device identities. The update status and
+`hub_update` carry only the shared categories, reasons, affected objects and action keys. The authorized
+status read includes guidance specific to the failed installation check.
+
+| Declaration | Checks |
+| --- | --- |
+| `extensions: true` | Compare installed extensions' `engines.persona` build ranges and runtime protocol requirements against the candidate. Enabled conflicts block. Disabled conflicts warn. |
+| `extension_capabilities` | Map installed extension IDs to the candidate Hub capabilities they need. Missing capabilities use the same enabled and disabled verdicts. |
+| `client` | An explicit `min_app_build`, `min_client_protocol`, or `check_client_hub_floor` checks both directions of compatibility for native apps. A release manifest can also explicitly raise a floor. The initiating or online incompatible app blocks. An offline device warns. Hello and update requests continue to work. Older apps that do not announce a protocol have unknown support, which cannot satisfy an explicit positive protocol floor. |
+| `retired` | Name an `api` path or `mcp` tool and a dot-separated `config_path`. The check matches the exact string or a member of a string list. An optional `extension` selects the settings of that enabled extension. A match blocks unless `warning` is true. |
+| `config` | Name a dot-separated Hub configuration `path`. A present key blocks by default. Set `min_version` to permit that numeric version and later ones, or `warning` to report without blocking. |
+
+The declaration version is `"format": 1`. The [reference consumer tests](../../server/internal/upgrade/hub_checks_test.go)
+show a declaration and representative input for each check. A Web development preview can only use declarations
+already known to the running Hub. A newly resolved candidate supplies its declaration with its pinned build
+and must pass preflight before the switch. Applying a retained program backup checks its saved declaration
+against the live installation.
+
+A transition can declare `hub_from_generation` or `manager_from_generation`. When the active database matches,
+the Hub refuses a legacy shared database, an Edge without recovery support, a local Node sharing the Hub's
+program, a missing PostgreSQL dump tool, or unverified backup space or restore permissions. The existing
+[built-in manager database move](../server/server.md#the-default-managers-own-database) is the way to split the
+legacy database. A matching transition also needs the installer that stops writers and takes a verified backup.
+These checks alone confer no permission to run the migration.
 
 ## 12. API (draft)
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, last_check, update_url?, update_url_from?, update_proxy?, source_behind?}` (the last four: "Update source"; `source_behind` only when true) |
+| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
 | POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. |
 | POST | `/api/v1/hub/update` | Start update. On Web development, `{"target": "latest"}` resolves the latest commit under reservation. `{"now": true}` is **Update Now** after the second confirmation, skipping the idle wait |
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
 | GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin}]` |
-| WS event | `hub_update` | Push to open Apps when state or progress changes |
+| WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
 
 `state`: `idle` / `checking` / `resolving` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`.
+
+### Shared controlled update status
+
+The optional `upgrade` object in the authorized status response and in `hub_update.update` carries the candidate
+findings and controlled install progress. The [wire schema](../../schema/wire/hub-upgrade.schema.json) owns the
+contract. Clients can show a category, severity, stable code, affected object kinds and a localized next step.
+Unknown code or action keys should be shown as a generic check or action.
+
+The Hub allocates a status `epoch` and increases `revision` within that epoch for each snapshot. The
+`candidate_id` identifies a particular artifact and source selection. On a source change, a new revision clears the
+old candidate and findings and retains any active attempt. `attempt.id` identifies the installation attempt across
+processes. A damaged local record can produce a recovery status with no readable ID. On reconnect, readers can
+establish the current epoch with the authorized HTTP response and discard earlier revisions in that epoch, or
+replayed snapshots from other epochs. An authoritative read with no `upgrade` clears cached details. Before the
+first controlled result, and on older hubs, `upgrade` is absent.
+
+| `upgrade.attempt.phase` | Legacy top-level `state` |
+| --- | --- |
+| `backing_up` | `downloading` |
+| `switching` | `restarting` |
+| `may_commit`, `confirming` | `confirming` |
+| `recovery_blocked` | `failed` |
+
+`can_update` continues to report whether the install channel supports self-update. `latest.held` remains a reason
+an update is held from automatic installation. An update check can report blockers independently of both fields.
+The phase mapping lets existing clients keep their progress and failure behavior.
+
+The shared event carries known states, version identifiers, counts and approved action keys. On Docker it also
+carries validated image references so pinned installations can follow the tag change instructions. It gives generic
+messages for errors and holds. Fetch the authorized HTTP response for private source and backup settings, release
+notes and error details. Replay uses the same projection for events persisted by earlier hubs.
+Live and replayed events with this projection carry `redacted: true`. Web Settings applies their shared state
+immediately, keeps matching authorized details and refreshes those details through the authorized response.
+An event without the marker carries the older Hub's full view.
+
+### Running since and errors
+
+`process` on `GET /api/v1/hub/update` (and so on `hub_update`) is the hub process itself, for the apps' Overview:
+`{started_at, errors, errors_hours}`, numbers and times only (`hub/process_status.go`). The admin console's
+`GET /api/v1/admin/overview` has `started_at` too, but answers only from the networks the admin console allows; this
+route is the apps' own, with full credentials, and adds no route to the hub.
+
+- `started_at`: when this personad process started (the admin overview's), so a restart shows as a new time.
+- `errors`: how many errors the process logged in the hour under way and the `errors_hours` − 1 hours before it, on
+  the hub's clock by the hour (24 in all; since `started_at` when that is later). An error is what the hub's error
+  reports take as one (`hub/error_reports.go`): a line of its log that `errreport.IsErrorLine` calls an error, and a
+  handler panic it recovered (one each, the stack included). They are counted whether or not an extension takes error
+  reports, in memory, so a new process starts at zero. What an error said is never in the answer. The managers' own
+  logs are not counted.
 
 ### Runtime node update policy
 
@@ -1251,3 +1387,8 @@ The private publication and Hub-only session policies are described in "Automati
 9. **No signing** (user: "Skip signing for the Linux service, it's too complicated"): the manifest has only sha256, fetched over HTTPS; install automatically when it matches. This only protects against corrupt transfers, not an impersonated or compromised publish site (see "Security").
 7. Manual updates also wait for the assistant and Agents to be idle; the App shows what it is waiting for and offers **Update Now** in a second confirmation.
 8. The skill space is `~/.persona/skills/` on the machine running the assistant.
+
+### Runner handover during node updates
+
+The optional hot-update node contract is described in [node-update.md](node-update.md)
+("Capability-gated Runner handover"). It does not enable fleet-wide idle bypass for legacy nodes.

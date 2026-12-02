@@ -5,7 +5,7 @@ refs/heads/main and refs/pull/7/head, and puts a fake gh first on PATH. The fake
 answers `repo view` and `api`, and logs every call. Like GitHub with squash messages set to PR_TITLE / PR_BODY, it
 records `<title> (#7)` and the body as they are at merge time (`at_merge`: an edit saved after the last view) unless
 the merge passes --subject / --body-file. The real gh never runs. The clone carries this checkout's copies of the scripts
-merge-pr.sh runs: privacy_check.py and scripts/ci/changed_ratchets.py with the two ratchets it loads (#7977) and the
+merge-pr.sh runs: privacy_check.py and scripts/ci/changed_ratchets.py with the ratchets it loads (#7977) and the
 ratchet_base.py they import. Its main has no ratchet baselines unless a test commits them, so only that test's PRs are
 checked against them.
 """
@@ -33,7 +33,7 @@ import pr_watch_merge  # noqa: E402
 sys.path.insert(0, str(SCRIPTS / "test"))
 from fake_gh import FAKE_GH, rows  # noqa: E402
 
-RATCHET_SCRIPTS = ("changed_ratchets.py", "sleep_ratchet.py", "web_font_ratchet.py", "wire_types_ratchet.py", "merge_wire_types.py", "ratchet_base.py")  # scripts/ci
+RATCHET_SCRIPTS = ("changed_ratchets.py", "sleep_ratchet.py", "web_font_ratchet.py", "everyday_copy_ratchet.py", "wire_types_ratchet.py", "merge_wire_types.py", "ratchet_base.py")  # scripts/ci
 GO_TEST = "server/internal/demo/demo_test.go"
 
 class MergePrTests(unittest.TestCase):
@@ -188,6 +188,44 @@ class MergePrTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)  # merges now (#17195)
         self.assertIn("web/src/lib/model-config.ts", result.stdout)  # the name it moved away from
         self.assertEqual(len(self.merges(calls)), 1)
+
+    def test_web_first_screen_low_room_is_an_advisory(self):
+        """A web PR's final reported build line is re-surfaced below 3,000 B, never changing the merge verdict."""
+        for room in (2999, 3000, 3001):
+            with self.subTest(room=room):
+                self.log.unlink(missing_ok=True)
+                line = (f"startup-preload: first screen en 100 B, ja 200 B; {room:,} B left under "
+                        "FIRST_SCREEN_BUDGET (ja)")
+                head = self.open_pr(files={
+                    "web/src/demo.ts": "export const demo = true;\n",
+                    "web/src/startup-preload.ts": "export const FIRST_SCREEN_LOW_ROOM = 3_000;\n",
+                })
+                result, calls = self.merge_pr(self.view(head, body="Final build:\n\n```text\n" + line + "\n```\n\nFixes #6"))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.merges(calls)), 1)
+                if room < 3000:
+                    self.assertIn("merge-pr: web first-screen advisory: " + line, result.stdout)
+                else:
+                    self.assertNotIn("web first-screen advisory", result.stdout + result.stderr)
+
+    def test_web_first_screen_advisory_uses_the_last_line_and_skips_non_web(self):
+        low = "startup-preload: first screen en 100 B, ja 200 B; 2,999 B left under FIRST_SCREEN_BUDGET (ja)"
+        enough = "startup-preload: first screen en 100 B, ja 200 B; 3,000 B left under FIRST_SCREEN_BUDGET (ja)"
+        cases = (
+            ("non-web", {"notes.md": "x\n"}, low, False),
+            ("web without evidence", {"web/src/demo.ts": "x\n"}, "No build line.", False),
+            ("last line is final", {
+                "web/src/demo.ts": "x\n",
+                "web/src/startup-preload.ts": "export const FIRST_SCREEN_LOW_ROOM = 3_000;\n",
+            }, low + "\n" + enough, False),
+        )
+        for name, files, evidence, warns in cases:
+            with self.subTest(name):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.merge_pr(self.view(self.open_pr(files=files), body=evidence + "\n\nFixes #6"))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.merges(calls)), 1)
+                self.assertEqual("merge-pr: web first-screen advisory" in result.stdout, warns)
 
     def test_merges_the_scanned_head_title_and_body_once(self):
         head = self.open_pr()

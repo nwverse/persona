@@ -82,10 +82,14 @@ nonisolated struct ExtensionSurfaceSnapshot: Codable, Sendable {
 nonisolated enum ExtensionSurfaceLockLease {
     typealias End = @Sendable () -> Void
     typealias Provider = @Sendable () -> End?
-    private static let installed = OSAllocatedUnfairLock<Provider?>(initialState: nil)
+    /// Boxed in a struct so `withLock` does not reabstract a bare optional closure on reads (#12624).
+    private struct Box: Sendable {
+        var provider: Provider?
+    }
+    private static let installed = OSAllocatedUnfairLock(initialState: Box())
     static var provider: Provider? {
-        get { installed.withLock { $0 } }
-        set { installed.withLock { $0 = newValue } }
+        get { installed.withLock { $0.provider } }
+        set { installed.withLock { $0.provider = newValue } }
     }
 }
 

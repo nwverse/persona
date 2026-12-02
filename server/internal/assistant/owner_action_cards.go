@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -99,6 +100,36 @@ func (s *Service) registerOwnerAction(ctx context.Context, ix proto.Interaction)
 	}
 }
 
+func ownerActionItemDecisionClass(item ownerActionItem) proto.DecisionClass {
+	switch item.Tool {
+	case "persona_settings":
+		var a personaSettingsInput
+		if json.Unmarshal([]byte(item.Canonical), &a) == nil {
+			if a.Key == standingAuthorizationsKey {
+				var wire struct {
+					Authorizations []StandingAuthorization `json:"authorizations"`
+				}
+				if json.Unmarshal(a.Value, &wire) == nil {
+					return standingChangeDecisionClass(nil, wire.Authorizations)
+				}
+			}
+			if class := proto.SettingDecisionClass(a.Key, a.Action, false); class.Valid() {
+				return class
+			}
+		}
+		return proto.DecisionDirection
+	case "model_profile_clear":
+		return proto.DecisionIrreversible
+	case "model_profile_switch", "model_profile_rollback", "model_profile_deactivate":
+		return proto.DecisionMoney
+	default:
+		if class := proto.ConnectorVerbDecisionClass(connector.WriteVerb(item.Tool)); class.Valid() {
+			return class
+		}
+		return proto.DecisionOutward
+	}
+}
+
 func ownerActionItemDisplay(item ownerActionItem) (string, error) {
 	arguments, err := ownerActionDisplay(item)
 	if err != nil {
@@ -151,6 +182,7 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 				return "", err
 			}
 			draft.Display = prepared.display
+			draft.DisplayDigest = prepared.digest
 			if prepared.revision != nil {
 				expected := *prepared.revision
 				draft.Revision = &expected
@@ -200,8 +232,11 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 		_ = book.cancelPending(context.Background(), batch.ID)
 		return "", errors.New("the batch's complete built-in before/after display is too large; split it into smaller batches")
 	}
+	var batchClass proto.DecisionClass
 	for _, item := range batch.Items {
 		display, _ := ownerActionItemDisplay(item)
+		itemClass := ownerActionItemDecisionClass(item)
+		batchClass = proto.HigherDecisionClass(batchClass, itemClass)
 		ix := proto.Interaction{
 			ID:                   ownerActionInteractionID(batch.ID, item.ID),
 			MachineID:            machine,
@@ -211,6 +246,8 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 			ToolName:             item.Tool,
 			ToolInput:            json.RawMessage(item.Canonical),
 			Summary:              display,
+			DecisionClass:        itemClass,
+			OutwardWrite:         itemClass == proto.DecisionOutward,
 			ApprovalBatchID:      batch.ID,
 			ApprovalItemID:       item.ID,
 			OwnerProposal:        true,
@@ -237,6 +274,8 @@ func (s *Service) toolOwnerActionPrepare(ctx context.Context, machine, self stri
 		CreatedAt:            batch.CreatedAt,
 		ToolName:             ownerActionBatchTool,
 		Summary:              batchSummary,
+		DecisionClass:        batchClass,
+		OutwardWrite:         batchClass == proto.DecisionOutward,
 		ApprovalBatchID:      batch.ID,
 		OwnerProposal:        true,
 		OwnerApprovalPhrases: phrases,
@@ -511,6 +550,9 @@ func (s *Service) reconcileOwnerProposalClaim(ix proto.Interaction, p *pending, 
 // occurrence. Admission excludes a replacement while the captured card is
 // claimed and the book decides; projection then uses its own occurrence fence.
 func (s *Service) resolveOwnerProposalAt(ctx context.Context, ix proto.Interaction, r proto.Resolution, proof ownerReplyProof, expected *interactionExpectation) error {
+	if r.SelectedSender != "" {
+		return errInvalidSenderSelection
+	}
 	if !ownerActionProposal(ix) || r.Allow == nil || r.Always || r.EditedText != "" || len(r.Values) > 0 {
 		return errOwnerActionProof
 	}

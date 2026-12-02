@@ -118,7 +118,7 @@ fun Modifier.stableAlpha(alpha: Float): Modifier = graphicsLayer { this.alpha = 
  * the 48dp touch target Compose gives a smaller child at its own edge: a 36dp segment inside a clipped frame lost the
  * taps just above it (DS-06, `TouchTargetTest`).
  */
-internal fun Modifier.clipDrawing(shape: Shape): Modifier = drawWithCache {
+fun Modifier.clipDrawing(shape: Shape): Modifier = drawWithCache {
     val outline = Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithCache)) }
     onDrawWithContent { clipPath(outline) { this@onDrawWithContent.drawContent() } }
 }
@@ -448,12 +448,18 @@ fun JSecretField(
 }
 
 @Composable
-fun JSearchField(query: String, onQueryChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier) {
+fun JSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    onClear: (() -> Unit)? = null,
+) {
     val clear = stringResource(R.string.designsystem_search_clear)
     JTextField(
         query, onQueryChange, modifier, placeholder = placeholder, singleLine = true, leading = PhIcons.MagnifyingGlass,
         trailing = if (query.isEmpty()) null else ({
-            Box(Modifier.size(24.dp).clip(CircleShape).clickable(role = Role.Button) { onQueryChange("") }.semantics { contentDescription = clear }, contentAlignment = Alignment.Center) {
+            Box(Modifier.size(24.dp).clip(CircleShape).clickable(role = Role.Button) { (onClear ?: { onQueryChange("") })() }.semantics { contentDescription = clear }, contentAlignment = Alignment.Center) {
                 JIcon(PhIcons.XCircle, null, size = 18.dp, tint = PersonaTheme.palette.ink3, selected = true)
             }
         }),
@@ -909,7 +915,7 @@ fun JChip(
         }
         onRemove?.let { remove ->
             Spacer(Modifier.width(Tokens.Space.xs))
-            Box(Modifier.size(Tokens.Size.icon).clip(CircleShape).clickable(role = Role.Button, onClick = remove)
+            Box(Modifier.minimumInteractiveComponentSize().clip(CircleShape).clickable(role = Role.Button, onClick = remove)
                 .semantics { removeLabel?.let { contentDescription = it } }, contentAlignment = Alignment.Center) {
                 JIcon(persona.core.designsystem.icons.PersonaIcons.close, null, size = JChipTokens.iconSize, tint = ink)
             }

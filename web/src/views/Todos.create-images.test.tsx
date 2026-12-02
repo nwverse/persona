@@ -23,6 +23,8 @@ vi.mock("../lib/new-agent", async (orig) => ({ ...(await orig<typeof import("../
 
 const { getState } = await import("../lib/store");
 const { TodosView } = await import("./Todos");
+const { NewTodoDialog } = await import("../features/todos/dialogs/lazy-dialogs");
+await NewTodoDialog.preload();
 const { imageHead, TODO_IMAGE_BYTES } = await import("../lib/todo-image");
 const { MAX_PICTURE_SOURCE } = await import("../lib/image-limits");
 const { imagePayload: readPayload } = await vi.importActual<typeof import("../lib/attachments")>("../lib/attachments");
@@ -148,7 +150,7 @@ beforeEach(async () => {
       return {};
     }
     if (path === "/todos") return { todos: [existing] };
-    if (path === "/assistant/repositories") return { manager: "assistant", catalog_revision: 1, repositories: [{ id: "web", provider: "github", instance_url: "https://github.com", path: "example/web", canonical_url: "https://github.com/example/web", name: "Web app", verified_at: "2026-01-01T00:00:00Z" }] };
+    if (path === "/assistant/repositories?include_references=true") return { manager: "assistant", catalog_revision: 1, repositories: [{ id: "web", provider: "github", instance_url: "https://github.com", path: "example/web", canonical_url: "https://github.com/example/web", name: "Web app", verified_at: "2026-01-01T00:00:00Z" }] };
     if (path.endsWith("/launchers")) return { launchers: [] };
     if (path.endsWith("/decisions")) return { decisions: [] };
     return {};

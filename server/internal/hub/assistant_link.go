@@ -63,6 +63,21 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		switch pattern {
+		case assistantwire.RouteTaskList:
+			api.HandleFunc(pattern, h.mergeTaskList)
+			continue
+		case assistantwire.RouteTaskRevision:
+			api.HandleFunc(pattern, h.mergeTaskRevision)
+			continue
+		case assistantwire.RouteTaskDetail, assistantwire.RouteTaskTimeline, assistantwire.RouteTaskImage:
+			api.HandleFunc(pattern, h.forwardTaskRead)
+			continue
+		}
+		if slices.Contains(assistantwire.TaskWriteRoutes, pattern) {
+			api.HandleFunc(pattern, h.taskWriteRelay(pattern))
+			continue
+		}
 		if pattern == "GET /api/v1/sessions/archived" || pattern == "POST /api/v1/sessions/{mid}/{sid}/archive" || pattern == "POST /api/v1/sessions/{mid}/{sid}/unarchive" {
 			api.HandleFunc(pattern, h.forwardAgentArchives)
 			continue
@@ -99,7 +114,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			by = h.byRequest
 		case strings.Contains(pattern, "/machines/{mid}/"):
 			by = h.byMachine
-		case strings.Contains(pattern, "/sessions/{mid}/{sid}/"):
+		case strings.Contains(pattern, "/sessions/{mid}/{sid}/") || strings.Contains(pattern, "/assistant/conversations/{mid}/{sid}/"):
 			by = h.bySession
 		case strings.Contains(pattern, "/assistant/conversations/{id}"):
 			by = h.byConversation
@@ -140,7 +155,11 @@ var storedTerminalTexts = []string{
 	"POST /api/v1/todos",
 	"PATCH /api/v1/todos/{id}",
 	"POST /api/v1/todos/{id}/decisions",
+	assistantwire.RouteTaskCreate,
+	assistantwire.RouteTaskEdit,
+	assistantwire.RouteTaskRecordDecision,
 	"PUT /api/v1/kb/{kind}/{id}",
+	"PUT /api/v1/kb/docs/{id}/content",
 }
 
 // startConversationOnce relays a new conversation's start (its first message) with an operation receipt (#1349): an app
@@ -198,16 +217,14 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
+	if p, ok := h.pinsEvent(); ok { // the hub's pins, for Agents Highlights ranking (fleet_link.go)
+		out.Pins = p.Pins
+	}
 	if h.cfg == nil {
 		return out
 	}
 	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember()}
 	out.Assistant.Machines = h.machineIDs()
-	for _, id := range out.Assistant.Machines {
-		if h.machineIsWork(id) {
-			out.Assistant.WorkMachines = append(out.Assistant.WorkMachines, id)
-		}
-	}
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
 	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
 	// The finished push's timings: the manager's to apply (fleet_push.go there).
@@ -425,9 +442,10 @@ func (h *Hub) appTool(ctx context.Context, from, app string, params json.RawMess
 	return json.Marshal(proto.TextResult(res, false))
 }
 
-// snapshotFrom keeps what manager from reported (manager.snapshot) for the hub's own features.
-func (l assistantLink) snapshotFrom(_ context.Context, from string, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
+// keepSnapshot keeps what a manager reported (manager.snapshot) for the hub's own features.
+func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
 	h := l.h
+	from := c.managerID()
 	a := h.assistantOf(from)
 	views := make(map[string]assistantwire.SessionView, len(s.Sessions))
 	for _, v := range s.Sessions {
@@ -443,7 +461,12 @@ func (l assistantLink) snapshotFrom(_ context.Context, from string, s assistantw
 	if s.Profile != nil {
 		a.profile = s.Profile
 	}
+	c.extensionOwnerProfile.Store(s.Profile)
+	taskContractsChanged := h.updateManagerTasksKernel(c, s.TasksKernel)
 	a.mu.Unlock()
+	if taskContractsChanged {
+		h.tellManagers()
+	}
 	// The hub keeps one profile as its own (assistant_profile.go): the assistant it starts.
 	if s.Profile != nil && !jsonSame(oldProfile, s.Profile) && from == assistantwire.AssistantID {
 		h.keepAssistantProfile(context.Background(), s.Profile)
@@ -508,8 +531,8 @@ func init() {
 		}
 		return notifyAnswer(out), nil
 	})
-	handleTypedBus(assistantwire.SnapshotMethod, assistantwire.MethodSnapshot+": ", func(h *Hub, ctx context.Context, c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
-		res, err := assistantLink{h}.snapshotFrom(ctx, c.managerID(), s)
+	handleTypedBus(assistantwire.SnapshotMethod, assistantwire.MethodSnapshot+": ", func(h *Hub, _ context.Context, c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
+		res, err := assistantLink{h}.keepSnapshot(c, s)
 		return res, busCodedError(err)
 	})
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
@@ -570,6 +593,7 @@ func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hell
 func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.managerHelloFor(ctx, id)
 	hello.Mutes = h.mutesFor(id, assistantwire.FleetMutes{Mutes: hello.Mutes}).Mutes // its own machines' only, as fleet.mutes (fleet_link.go)
+	hello.Pins = h.pinsFor(id, assistantwire.FleetPins{Pins: hello.Pins}).Pins       // its own machines' only, as fleet.pins (fleet_link.go)
 	raw, _ := json.Marshal(updatedHello(hello))
 	a := h.assistantOf(id)
 	a.helloMu.Lock()
@@ -590,20 +614,19 @@ func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hell
 		}
 	}
 	hello.Assistant.Machines = own
-	hello.Assistant.WorkMachines = slices.DeleteFunc(slices.Clone(hello.Assistant.WorkMachines), func(mid string) bool { return !slices.Contains(own, mid) })
-	eligible := slices.DeleteFunc(slices.Clone(own), func(mid string) bool { return h.machineIsWork(mid) })
-	if !slices.Contains(eligible, hello.Assistant.MachineID) {
+	hello.Assistant.WorkMachines = nil
+	if !slices.Contains(own, hello.Assistant.MachineID) {
 		hello.Assistant.MachineID = ""
 		for _, m := range h.machinesNow() {
-			if slices.Contains(eligible, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
+			if slices.Contains(own, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
 				hello.Assistant.MachineID = m.cfg.ID
 				if m.cfg.Kind == "local" {
 					break
 				}
 			}
 		}
-		if hello.Assistant.MachineID == "" && len(eligible) > 0 {
-			hello.Assistant.MachineID = eligible[0]
+		if hello.Assistant.MachineID == "" && len(own) > 0 {
+			hello.Assistant.MachineID = own[0]
 		}
 	}
 	if hello.Models.Launchers != nil {
@@ -677,6 +700,7 @@ func (h *Hub) managerUpdated(id string) {
 // (a change of them alone is no new hello: the manager would read its profile again for nothing).
 func updatedHello(hello assistantwire.Hello) assistantwire.Hello {
 	hello.Mutes = nil
+	hello.Pins = nil
 	return hello
 }
 

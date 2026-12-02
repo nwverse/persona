@@ -20,6 +20,10 @@ func (s *Service) managerIdentity() string {
 // New permission preferences require an explicit owner, including the default manager.
 // A delayed settings save must not follow a changed roster default or page selection.
 func (s *Service) explicitSettingsTarget(w http.ResponseWriter, r *http.Request) bool {
+	return s.settingsTarget(w, r, true)
+}
+
+func (s *Service) settingsTarget(w http.ResponseWriter, r *http.Request, required bool) bool {
 	header := strings.TrimSpace(r.Header.Get(assistantwire.ManagerHeader))
 	query := strings.TrimSpace(r.URL.Query().Get(assistantwire.ManagerQuery))
 	if header != "" && query != "" && header != query {
@@ -28,6 +32,9 @@ func (s *Service) explicitSettingsTarget(w http.ResponseWriter, r *http.Request)
 	}
 	target := assistantwire.NamedManager(r)
 	if target == "" {
+		if !required {
+			return true
+		}
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.manager_required"))
 		return false
 	}

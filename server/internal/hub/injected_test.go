@@ -45,6 +45,40 @@ func TestWithInjected(t *testing.T) {
 	}
 }
 
+func TestWithInjectedLogicalSupervision(t *testing.T) {
+	h := &Hub{}
+	raw := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{Kind: "review", Title: "Example task"}}})
+	text := prompts.MessageSourceText(raw, &proto.MessageSource{Kind: proto.SourceSupervision})
+	id := proto.SegmentOnceIDPrefix + "relay-000000000000000000000001"
+	item := proto.Item{Role: "user", Kind: proto.KindText, Text: text, ClientMsgID: id}
+	legacy := item
+	legacy.ClientMsgID = ""
+	delivered := legacy
+	delivered.Text = prompts.RelayMessageText(raw, &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-000000000000000000000001")
+	user := item
+	user.Text = prompts.ProtectUserMessage(text)
+	rawOnly := item
+	rawOnly.Text = raw
+	ordinaryID := item
+	ordinaryID.ClientMsgID = "example-user-input"
+	got := h.withInjected([]proto.Item{item, legacy, delivered, user, rawOnly, ordinaryID})
+
+	for i, original := range []proto.Item{item, legacy, delivered} {
+		it := got[i]
+		if it.Source == nil || it.Source.Kind != proto.SourceSupervision || it.Injected == nil || it.Injected.State != "supervise" || it.Injected.Level != "triage" || it.Text != original.Text {
+			t.Fatalf("supervision input lost its provenance or original text: %+v", it)
+		}
+	}
+	if got[0].ClientMsgID != id {
+		t.Fatal("logical delivery lost its acknowledgement ID")
+	}
+	for _, it := range got[3:] {
+		if it.Source != nil || it.Injected != nil {
+			t.Fatalf("ordinary input classified as supervision: %+v", it)
+		}
+	}
+}
+
 // The manager's note to a conversation an inbox item was handed to (#1194) is one line in the user's language; the
 // same words sent by an app (client_msg_id) stay the user's.
 func TestWithInjectedInboxNote(t *testing.T) {
@@ -138,6 +172,55 @@ func TestWithLocalizedInboxKeepsTextAndUserIdentity(t *testing.T) {
 		want := i18n.T(l, "injected.inbox_update", i18n.Args{"title": "sample build"})
 		if line := injectedLine(l, got[0].Injected); line != want {
 			t.Fatalf("%s: %q, want %q", l, line, want)
+		}
+	}
+}
+
+func TestWithInjectedExtensionEvent(t *testing.T) {
+	h := &Hub{}
+	raw := prompts.RenderExtensionEvent(prompts.ExtensionEvent{
+		ID:         "phone-control",
+		Severity:   "info",
+		Name:       "Phone Control",
+		Key:        "handoff",
+		Title:      "Control returned",
+		Body:       "Handed control back to the assistant.",
+		ActionHint: "Continue next step.",
+	})
+	withSource := prompts.RelayMessageText(raw, &proto.MessageSource{Kind: proto.SourceExtension, Title: "Phone Control"}, "once-ext-1")
+	got := h.withInjected([]proto.Item{
+		{ID: "1", Role: "user", Kind: proto.KindText, Text: withSource},
+		{ID: "2", Role: "user", Kind: proto.KindText, Text: raw}, // historical transcript without message-source wrapper
+		{ID: "3", Role: "user", Kind: proto.KindText, Text: raw, ClientMsgID: "app-1"},
+		{ID: "4", Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(raw)},
+	})
+	for idx, wantText := range map[int]string{0: withSource, 1: raw} {
+		it := got[idx]
+		if it.Text != wantText {
+			t.Fatalf("item %d: model-facing text was mutated", idx)
+		}
+		if it.Injected == nil || it.Injected.Kind != proto.InjectedExtensionEvent || it.Injected.State != "info" ||
+			it.Injected.Title != "Control returned" || it.Injected.Line != "Phone Control · Control returned" ||
+			it.Injected.Detail != "Handed control back to the assistant.\n\nContinue next step." {
+			t.Fatalf("item %d: unexpected Injected = %+v", idx, it.Injected)
+		}
+		if it.Source == nil || it.Source.Kind != proto.SourceExtension || it.Source.Title != "Phone Control" {
+			t.Fatalf("item %d: unexpected Source = %+v", idx, it.Source)
+		}
+	}
+	for _, idx := range []int{2, 3} {
+		if got[idx].Injected != nil || got[idx].Source != nil {
+			t.Fatalf("item %d: user-authored message marked as extension event: %+v", idx, got[idx])
+		}
+	}
+	// Fallback line localization when an extension event lacks a preformatted line.
+	for lang, want := range map[i18n.Lang]string{
+		i18n.En:     "Extension event: Control returned",
+		i18n.ZhHans: "扩展事件：Control returned",
+		i18n.Ja:     "拡張機能イベント：Control returned",
+	} {
+		if line := injectedLine(lang, &proto.Injected{Kind: proto.InjectedExtensionEvent, Title: "Control returned"}); line != want {
+			t.Errorf("%s: %q, want %q", lang, line, want)
 		}
 	}
 }

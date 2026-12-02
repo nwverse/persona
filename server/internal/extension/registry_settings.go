@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -40,6 +41,27 @@ func (r *Registry) editableSnapshot(id string) (*Extension, error) {
 		return nil, i18n.Err("extension-status.dev_read_only", i18n.Args{"id": id})
 	}
 	return p, nil
+}
+
+// CheckEnable reports whether extension id may be switched to on now, without modifying state.
+func (r *Registry) CheckEnable(ctx context.Context, id string, on bool) error {
+	p, err := r.editableSnapshot(id)
+	if err != nil {
+		return err
+	}
+	if !on {
+		return nil
+	}
+	r.mu.Lock()
+	held := r.keptOff[p.Record.ID]
+	r.mu.Unlock()
+	if held != nil {
+		return held.why
+	}
+	if !p.Record.Enabled {
+		return r.canEnable(ctx, p.Record.Source, p.Manifest)
+	}
+	return nil
 }
 
 // SetEnabled switches a plugin on or off; on only when CanEnable lets it.
@@ -157,7 +179,7 @@ func (r *Registry) ForgetPackOff(ctx context.Context, member string) error {
 	return nil
 }
 
-// SetConfig replaces a plugin's configuration, held to its schema first.
+// SetConfig replaces a plugin's configuration defined by the host. An edit based on a prior read uses SaveConfig.
 func (r *Registry) SetConfig(ctx context.Context, id string, raw json.RawMessage, actor string) error {
 	_, err := r.SetConfigClearing(ctx, id, raw, actor)
 	return err
@@ -170,19 +192,22 @@ var ErrSecretNotCleared = i18n.Err("extension-status.secret_not_cleared")
 // SetConfigClearing is SetConfig saying which secrets the change deleted. Entry-list removals and address changes
 // commit their secret deletions with the configuration. BoundSecrets retains its legacy fail-closed cleanup.
 func (r *Registry) SetConfigClearing(ctx context.Context, id string, raw json.RawMessage, actor string) (cleared []string, err error) {
-	return r.setConfigClearing(ctx, id, raw, actor, false)
+	return r.saveConfig(ctx, id, raw, actor, false, nil)
 }
 
-// SetConfigPreservingEntries saves an older client's full-config draft without letting it add, remove, reorder or
-// rebind entry lists it cannot draw. Other fields still save normally.
-func (r *Registry) SetConfigPreservingEntries(ctx context.Context, id string, raw json.RawMessage, actor string) (cleared []string, err error) {
-	return r.setConfigClearing(ctx, id, raw, actor, true)
+// SaveConfig commits a draft at its expected revision and checks it under the operation lock. An empty revision
+// never matches a saved configuration.
+func (r *Registry) SaveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected string) ([]string, error) {
+	return r.saveConfig(ctx, id, raw, actor, preserveLists, &expected)
 }
 
-func (r *Registry) setConfigClearing(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool) (cleared []string, err error) {
+func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessage, actor string, preserveLists bool, expected *string) (cleared []string, err error) {
 	p, err := r.editableSnapshot(id)
 	if err != nil {
 		return nil, err
+	}
+	if expected != nil && *expected != configRevision(p) {
+		return nil, ErrSettingsMoved
 	}
 	prepared, err := prepareEntryConfig(p, raw, preserveLists)
 	if err != nil {
@@ -202,11 +227,15 @@ func (r *Registry) setConfigClearing(ctx context.Context, id string, raw json.Ra
 		return nil, err
 	}
 	id = p.Record.ID
-	if !sameJSON(compactConfig(r.SavedConfig(p)), prepared.base) {
+	current, currentRevision := r.ConfigSnapshot(p)
+	if (expected != nil && *expected != currentRevision) || !sameJSON(compactConfig(current), prepared.base) {
 		return nil, ErrSettingsMoved
 	}
 	if err := r.stillChecked(p, checked); err != nil {
 		return nil, err
+	}
+	if expected != nil && sameJSON(prepared.raw, prepared.base) {
+		return nil, nil
 	}
 	var had map[string]string
 	var readErr error
@@ -306,6 +335,21 @@ func (r *Registry) SavedConfig(p *Extension) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return raw
+}
+
+// ConfigSnapshot returns the saved configuration and its opaque settings revision from the same registry record.
+func (r *Registry) ConfigSnapshot(p *Extension) (json.RawMessage, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	raw := slices.Clone(p.Record.Config)
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	return raw, configRevision(p)
+}
+
+func configRevision(p *Extension) string {
+	return p.Record.UpdatedAt.UTC().Format(time.RFC3339Nano)
 }
 
 func (r *Registry) secretSpec(p *Extension, name string) error {

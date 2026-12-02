@@ -15,9 +15,11 @@
     "prebuild": "npm run check:privacy && npm run pake:build",
     "build": "tsc -b && vite build && vite build --config vite.public.config.ts",
     "prebuild:development": "npm run check:privacy && npm run pake:build",
-    "build:development": "tsc -b && vite build --mode development-update && vite build --config vite.public.config.ts",
+    "build:development": "export NODE_OPTIONS=\"${NODE_OPTIONS:- --max-old-space-size=4096}\" && tsc -b && vite build --mode development-update && vite build --config vite.public.config.ts",
     "build:core-only": "PERSONA_WEB_MODULES=none vite build --outDir node_modules/.cache/persona-core-only --emptyOutDir",
     "test:core-only": "PERSONA_WEB_MODULES=none node scripts/process-group.mjs -- node scripts/run-tests.mjs",
+    "test:e2e": "playwright test",
+    "test:e2e:list": "playwright test --list",
     "build:public": "vite build --config vite.public.config.ts",
     "dev:public": "vite --config vite.public.config.ts",
     "typecheck": "tsc -b",
@@ -59,6 +61,7 @@
     "xlsx": "file:vendor/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.0",
     "@tailwindcss/vite": "4.1.16",
     "@types/node": "22.20.5",
     "@types/react": "19.2.2",
@@ -74,13 +77,15 @@
     "remark-gfm": "4.0.1",
     "tailwindcss": "4.1.16",
     "typescript": "5.9.3",
-    "vite": "7.1.12",
-    "vitest": "4.0.10"
+    "vite": "7.3.8",
+    "vitest": "4.1.12"
   },
   "overrides": {
     "katex": "$katex",
     "eslint": { "minimatch": "11.0.1" },
     "@eslint/config-array": { "minimatch": "11.0.1" },
-    "@typescript-eslint/typescript-estree": { "minimatch": "11.0.1" }
+    "@typescript-eslint/typescript-estree": { "minimatch": "11.0.1" },
+    "rollup": "4.67.5",
+    "cross-spawn": "7.1.2"
   }
 }

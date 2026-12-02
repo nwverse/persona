@@ -33,7 +33,7 @@ export interface SeenMark {
   /** The hub's `seen_at` and the agent's `updated_at` when it was marked (ms). */
   seenBefore: number;
   updatedBefore: number;
-  /** The `seen_at` this page wrote into its own copy ("Mark all as seen"): not the hub's record. */
+  /** The `seen_at` this page wrote into its own copy when marking rows seen: not the hub's record. */
   localSeenAt?: string;
   /** On the page's clock. */
   markedAt: number;
@@ -122,7 +122,7 @@ export function settleMarks(rows: Iterable<Session>, marks: SeenMarks, now: numb
  *  none of them is, before the hub's next read says so. */
 export function heldCounts(counts: ListCounts, rows: readonly Session[], marks: SeenMarks, now: number,
   sidesOf?: (s: Session) => readonly Session[] | undefined): ListCounts {
-  let unread = 0, finished = 0;
+  let unread = 0, agentIntroducedUnread = 0, finished = 0;
   for (const s of rows) {
     const m = marks[runtimeIdentity(s)];
     const own = m ? heldSeen(s, m, now) : s;
@@ -130,8 +130,10 @@ export function heldCounts(counts: ListCounts, rows: readonly Session[], marks: 
     if (own === s && !sides) continue;
     // what the hub counted it as, and what the page shows
     const counted = foldedStateWith(s);
-    if (counted === "unread" && foldedStateWith(own, sides && countSides(sides)) !== "unread") unread++;
-    else if (own !== s && counted !== "unread" && s.work?.just_finished) finished++;
+    if (counted === "unread" && foldedStateWith(own, sides && countSides(sides)) !== "unread") {
+      unread++;
+      if (s.agent_introduced || s.is_subagent) agentIntroducedUnread++;
+    } else if (own !== s && counted !== "unread" && s.work?.just_finished) finished++;
   }
   if (!unread && !finished) return counts;
   const state = { ...counts.state };
@@ -141,7 +143,7 @@ export function heldCounts(counts: ListCounts, rows: readonly Session[], marks: 
     state.unread = was - held;
     state.idle = (state.idle ?? 0) + held;
   }
-  return { ...counts, state, ...(finished && counts.just_finished !== undefined ? { just_finished: Math.max(0, counts.just_finished - finished) } : {}) };
+  return { ...counts, state, ...(agentIntroducedUnread && counts.agent_introduced_unread !== undefined ? { agent_introduced_unread: Math.max(0, counts.agent_introduced_unread - agentIntroducedUnread) } : {}), ...(finished && counts.just_finished !== undefined ? { just_finished: Math.max(0, counts.just_finished - finished) } : {}) };
 }
 
 /** `rows` as the page shows them; the same array when no mark holds any of them. */

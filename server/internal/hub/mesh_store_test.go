@@ -17,6 +17,7 @@ type meshStore struct {
 	mu         sync.Mutex
 	settings   map[string][]byte
 	tokens     map[string]db.DeviceToken // hash -> token
+	pairs      map[string]db.PairToken   // hash -> pair token
 	revoked    map[string]bool
 	applyFails int // ApplyRevokedTokens fails this many times more
 	devices    map[string]db.Device
@@ -31,7 +32,7 @@ type meshStore struct {
 }
 
 func newMeshStore() *meshStore {
-	return &meshStore{settings: map[string][]byte{}, tokens: map[string]db.DeviceToken{}, revoked: map[string]bool{},
+	return &meshStore{settings: map[string][]byte{}, tokens: map[string]db.DeviceToken{}, pairs: map[string]db.PairToken{}, revoked: map[string]bool{},
 		devices: map[string]db.Device{}, ixs: map[string]*db.InteractionRecord{}, seen: map[[2]string]time.Time{},
 		nodeSess: map[string]map[string]db.NodeSession{}, peers: map[string]db.Peer{}, codes: map[string]time.Time{}, usedCodes: map[string]bool{}}
 }
@@ -274,6 +275,13 @@ func (s *meshStore) RevokeDeviceToken(_ context.Context, id string) (bool, error
 	for _, t := range s.tokens {
 		if t.ID == id && !s.revoked[id] {
 			s.revoked[id] = true
+			now := time.Now()
+			for hash, p := range s.pairs {
+				if p.DeviceID == id {
+					p.ExpiresAt = now
+					s.pairs[hash] = p
+				}
+			}
 			return true, nil
 		}
 	}
@@ -295,10 +303,38 @@ func (s *meshStore) RevokeMachineCredentials(_ context.Context, machine string) 
 
 func (s *meshStore) TouchDeviceToken(context.Context, string) error { return nil }
 
-func (s *meshStore) CreatePairToken(context.Context, string, time.Time, string) error { return nil }
-func (s *meshStore) PairTokenByHash(context.Context, string) (*db.PairToken, error)   { return nil, nil }
-func (s *meshStore) RedeemPairToken(context.Context, string, db.DeviceToken, string) (bool, error) {
-	return false, nil
+func (s *meshStore) CreatePairToken(_ context.Context, hash string, expires time.Time, machine string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pairs == nil {
+		s.pairs = map[string]db.PairToken{}
+	}
+	s.pairs[hash] = db.PairToken{Hash: hash, CreatedAt: time.Now(), ExpiresAt: expires, MachineID: machine}
+	return nil
+}
+
+func (s *meshStore) PairTokenByHash(_ context.Context, hash string) (*db.PairToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pairs[hash]
+	if !ok {
+		return nil, nil
+	}
+	return &p, nil
+}
+
+func (s *meshStore) RedeemPairToken(_ context.Context, hash string, device db.DeviceToken, tokenHash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pairs[hash]
+	if !ok || p.UsedAt != nil || !time.Now().Before(p.ExpiresAt) {
+		return false, nil
+	}
+	now := time.Now()
+	p.UsedAt, p.DeviceID = &now, device.ID
+	device.CreatedAt = now
+	s.pairs[hash], s.tokens[tokenHash] = p, device
+	return true, nil
 }
 
 // MachineLinkInUse is db.DB's without pairing codes (this store keeps none): a live link credential.
@@ -527,14 +563,14 @@ func (s *meshStore) CreateTodo(context.Context, db.TodoRow) error               
 func (s *meshStore) UpdateTodo(context.Context, string, *string, *string, *bool, time.Time) (*db.TodoRow, error) {
 	return nil, nil
 }
-func (s *meshStore) FailTodo(context.Context, string, string, time.Time) (*db.TodoRow, error) {
+func (s *meshStore) FailTodo(context.Context, string, string, time.Time, ...*db.TodoRun) (*db.TodoRow, error) {
 	return nil, db.ErrTodoNotFound
 }
-func (s *meshStore) AutoDoneTodo(context.Context, string, string, time.Time, time.Time, func() error) (*db.TodoRow, bool, error) {
+func (s *meshStore) AutoDoneTodo(context.Context, string, string, time.Time, time.Time, func() error, ...*db.TodoRun) (*db.TodoRow, bool, error) {
 	return nil, false, db.ErrTodoNotFound
 }
-func (s *meshStore) RetryTodo(context.Context, string, time.Time) (*db.TodoRow, bool, error) {
-	return nil, false, db.ErrTodoNotFound
+func (s *meshStore) RetryTodo(context.Context, string, time.Time, ...time.Time) (*db.TodoRow, *db.TodoRun, error) {
+	return nil, nil, db.ErrTodoNotFound
 }
 func (s *meshStore) DeleteTodo(context.Context, string) error             { return nil }
 func (s *meshStore) CreateTaskPlan(context.Context, db.TaskPlanRow) error { return nil }
@@ -571,10 +607,10 @@ func (s *meshStore) RenameTodoSpace(context.Context, string, string, string, db.
 func (s *meshStore) LinkTodoAgent(context.Context, string, string, string, string, string, string, string, time.Time) ([]string, error) {
 	return nil, nil
 }
-func (s *meshStore) LinkTodoAgentWithSource(context.Context, string, string, string, string, string, string, string, string, string, time.Time) ([]string, error) {
+func (s *meshStore) LinkTodoAgentWithSource(context.Context, string, string, string, string, string, string, string, string, string, time.Time, ...*db.TodoRun) ([]string, error) {
 	return nil, nil
 }
-func (s *meshStore) LinkTodoAgentOfDoneTask(context.Context, string, string, string, string, string, string, string, string, string, time.Time) ([]string, error) {
+func (s *meshStore) LinkTodoAgentOfDoneTask(context.Context, string, string, string, string, string, string, string, string, string, time.Time, ...*db.TodoRun) ([]string, error) {
 	return nil, nil
 }
 func (s *meshStore) AutoLinkTodoAgent(context.Context, string, string, string, string, string, string, string, string, string, time.Time) (bool, []string, error) {

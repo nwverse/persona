@@ -30,17 +30,21 @@ func effectiveTodoItemType(t Todo, hasRepoLinks bool) string {
 	case db.ItemTypeTask:
 		return db.ItemTypeTask
 	}
-	if len(t.Agents) > 0 ||
+	if todoHasTaskWork(t, hasRepoLinks) {
+		return db.ItemTypeTask
+	}
+	return db.ItemTypePersonal
+}
+
+func todoHasTaskWork(t Todo, hasRepoLinks bool) bool {
+	return len(t.Agents) > 0 ||
 		t.PlanID != "" ||
 		t.PartOf != "" ||
 		t.Origin != "" ||
 		hasRepoLinks ||
 		t.Kind == db.ItemTypeTask ||
 		(t.Supervision != nil && (len(t.Supervision.DoneWhen) > 0 || strings.TrimSpace(t.Supervision.Supervisor) != "")) ||
-		(t.Brief != nil && len(t.Brief.DoneWhen) > 0) {
-		return db.ItemTypeTask
-	}
-	return db.ItemTypePersonal
+		(t.Brief != nil && len(t.Brief.DoneWhen) > 0)
 }
 
 // populateTodoItemTypes fills listedTodo.ItemType for every row in list using the preloaded repository map.

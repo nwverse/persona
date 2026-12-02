@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -35,32 +32,18 @@ type channelPrefs struct {
 	ThreadMode      channel.ThreadMode `json:"thread_mode,omitempty"`
 	ThreadIdleHours int                `json:"thread_idle_hours,omitempty"`
 	Features        map[string]bool    `json:"features,omitempty"`
+	// RoutingVersion advances on every accepted settings PUT, including a no-op.
+	RoutingVersion uint64 `json:"routing_version,omitempty"`
 	// Recent are the conversations its messages went to lately (newest first, a few).
 	Recent []channel.Conversation `json:"recent,omitempty"`
-	// Threads are the conversations of its threads (capabilities.threads or integrations_v2 routing), by routing key.
+	// Threads is the legacy storage format and the projection for older managers.
 	Threads map[string]*channelThread `json:"threads,omitempty"`
+	// ThreadTopics owns topic identities, alias indexes and their current conversation bindings.
+	ThreadTopics *channelThreadTopics `json:"thread_topics,omitempty"`
+	legacyTopics bool
 }
 
 const channelRecentKeep = 5
-
-// channelThread is the conversation one of a channel's threads talks to (the thread's first message started it), and
-// when a message of the thread last went there.
-type channelThread struct {
-	MachineID string    `json:"machine_id"`
-	SessionID string    `json:"session_id"`
-	At        time.Time `json:"at"`
-}
-
-func (t *channelThread) isSameConversation(other *channelThread) bool {
-	return t != nil && other != nil && t.SessionID != "" &&
-		t.MachineID == other.MachineID && t.SessionID == other.SessionID
-}
-
-// A thread nobody wrote in for channelThreadsKeepFor starts a new conversation; past channelThreadsKeep the oldest go.
-const (
-	channelThreadsKeep    = 500
-	channelThreadsKeepFor = 30 * 24 * time.Hour
-)
 
 type channelsState struct {
 	Runs []*channel.Run `json:"runs,omitempty"`
@@ -73,11 +56,18 @@ const channelSeenKeep = 300
 
 // channelsBook is the channels' state in memory.
 type channelsBook struct {
-	mu sync.Mutex
-	// receiving is the last accepted message for each channel/thread, until its route and binding are settled.
-	receiving map[channelAdmissionKey]chan struct{}
-	loaded    bool
-	prefs     map[string]*channelPrefs
+	// routingMu serializes channel settings snapshots and writes, including calls to the transport manager.
+	// Take it before mu, which transport callbacks and channel bookkeeping can acquire independently.
+	routingMu sync.Mutex
+	mu        sync.Mutex
+	bindings  threadBindingIndex
+	// Load pending receipts before admitting new traffic so alias joins and pruning
+	// see the same queues after a restart.
+	admissionsLoaded bool
+	admissions       map[int64]struct{}
+	noticeSweep      sync.Mutex
+	loaded           bool
+	prefs            map[string]*channelPrefs
 	// st is what the runs wait on (channels_runs.go), loaded apart from prefs.
 	st       channelsState
 	stLoaded bool
@@ -107,14 +97,10 @@ type channelsBook struct {
 	// lastEnded: channel -> the latest text ask there that ended without being answered there (answered in the app,
 	// in a terminal, withdrawn), by when: a late reply to it is told so instead of going into the conversation.
 	lastEnded map[string]endedAsk
-	// generation changes on unbind so an in-flight message or question cannot restore the old binding's state.
-	generation map[string]uint64
 	// list is the hub's list of the channels, kept a moment (the runs look at it every second).
-	list         []channel.View
-	listAt       time.Time
-	overrides    map[string]*channel.TargetOverride
-	hasOverrides bool
-	now          func() time.Time // tests
+	list   []channel.View
+	listAt time.Time
+	now    func() time.Time // tests
 }
 
 func (c *channelsBook) clock() time.Time {
@@ -139,6 +125,12 @@ func (s *Service) loadChannelsLocked(ctx context.Context) {
 	if c.prefs == nil {
 		c.prefs = map[string]*channelPrefs{}
 	}
+	for _, p := range c.prefs {
+		if p != nil && p.ThreadTopics == nil && len(p.Threads) > 0 {
+			p.ThreadTopics = restoreThreadTopics(p.Threads)
+			p.legacyTopics = true
+		}
+	}
 	c.loaded = true
 }
 
@@ -152,6 +144,7 @@ func (s *Service) saveChannelsLocked(id string, next channelPrefs) error {
 		return errChannelsUnread
 	}
 	previous, existed := c.prefs[id]
+	next.legacyTopics = false
 	c.prefs[id] = &next
 	st := s.store()
 	if st == nil {
@@ -176,6 +169,16 @@ func (c *channelsBook) prefsForUpdate(id string) channelPrefs {
 		return *p
 	}
 	return channelPrefs{}
+}
+
+func (c *channelsBook) prefsWith(id string, next channelPrefs) map[string]*channelPrefs {
+	prefs := make(map[string]*channelPrefs, len(c.prefs)+1)
+	for k, v := range c.prefs {
+		prefs[k] = v
+	}
+	next.legacyTopics = false
+	prefs[id] = &next
+	return prefs
 }
 
 // channelPrefLocked is channel id's settings (created on first use; the caller holds s.chans.mu).
@@ -269,187 +272,19 @@ func (s *Service) saveChannelStateLocked() error {
 	return nil
 }
 
-// bindChannelThread notes the conversation only while its accepted binding generation is current.
-// Omitting generation is for seeding an existing binding; receive paths always supply their accepted generation.
-func (s *Service) bindChannelThread(id string, keys channelThreadKeys, machine, session string, generation ...uint64) bool {
+func (s *Service) setChannelTarget(ctx context.Context, binding threadBindingRef, target channel.Target) error {
 	c := &s.chans
+	c.routingMu.Lock()
+	defer c.routingMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(generation) > 0 && c.generation[id] != generation[0] {
-		return false
-	}
-	s.loadChannelsLocked(context.Background())
-	p := c.prefsForUpdate(id)
-	p.Threads = maps.Clone(p.Threads)
-	if p.Threads == nil {
-		p.Threads = map[string]*channelThread{}
-	}
-	now := c.clock().UTC()
-	binding := &channelThread{MachineID: machine, SessionID: session, At: now}
-	p.Threads[keys.primary] = binding
-	// Once both keys have been used, keep them on the same conversation and idle clock.
-	if keys.alternate != "" && p.Threads[keys.alternate] != nil {
-		p.Threads[keys.alternate] = binding
-	}
-	keepFor := max(channelThreadsKeepFor, channelThreadIdleTTL(true, &p))
-	pruneChannelThreadsWithTTL(p.Threads, now, keepFor)
-	// The message was already delivered. Follow its turn even if the binding could not be saved.
-	_ = s.saveChannelsLocked(id, p)
-	return true
-}
-
-// unbindChannelThread forgets the topic's bindings so /new cannot fall back to the old conversation.
-func (s *Service) unbindChannelThread(id string, keys channelThreadKeys, generation uint64) error {
-	c := &s.chans
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.generation[id] != generation {
-		return nil
-	}
-	s.loadChannelsLocked(context.Background())
-	if !c.loaded {
-		return errChannelsUnread
-	}
-	p := c.prefsForUpdate(id)
-	primary, alternate := p.Threads[keys.primary], p.Threads[keys.alternate]
-	if primary == nil && alternate == nil {
-		return nil
-	}
-	p.Threads = maps.Clone(p.Threads)
-	// A command may carry only one routing format. Clear the other keys for the same conversation too.
-	maps.DeleteFunc(p.Threads, func(key string, binding *channelThread) bool {
-		return key == keys.primary || (keys.alternate != "" && key == keys.alternate) ||
-			binding.isSameConversation(primary) || binding.isSameConversation(alternate)
-	})
-	return s.saveChannelsLocked(id, p)
-}
-
-func (s *Service) setChannelTarget(ctx context.Context, id string, target channel.Target, generation uint64) error {
-	c := &s.chans
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.generation[id] != generation {
+	if !c.bindingCurrent(binding) {
 		return nil
 	}
 	s.loadChannelsLocked(ctx)
-	p := c.prefsForUpdate(id)
+	p := c.prefsForUpdate(binding.channel)
 	p.Target = &target
-	return s.saveChannelsLocked(id, p)
-}
-
-// channelThreadIdleTTL returns the inactivity timeout for a channel's routed thread/group/topic bindings.
-// While integrations_v2 is off (or thread_idle_hours is 0), the legacy 30-day timeout applies.
-func channelThreadIdleTTL(v2 bool, p *channelPrefs) time.Duration {
-	if v2 && p != nil && p.ThreadIdleHours > 0 {
-		return time.Duration(min(p.ThreadIdleHours, channel.MaxThreadIdleHours)) * time.Hour
-	}
-	return channelThreadsKeepFor
-}
-
-// channelTopicRouteKey returns a canonical, collision-free routing key for a (chat_id, topic_id) pair.
-func channelTopicRouteKey(chatID, topicID string) string {
-	return "v2:topic:" + strconv.Itoa(len(chatID)) + ":" + chatID + ":" + topicID
-}
-
-// channelGroupRouteKey returns a canonical routing key for a non-topic group chat.
-func channelGroupRouteKey(chatID string) string {
-	return "v2:group:" + chatID
-}
-
-func channelStructuredTopicKey(m channel.Message) string {
-	chatID, topicID := strings.TrimSpace(m.ChatID), strings.TrimSpace(m.TopicID)
-	if m.ChatKind.Known() == channel.ChatKindDirect || chatID == "" || topicID == "" {
-		return ""
-	}
-	return channelTopicRouteKey(chatID, topicID)
-}
-
-// channelRouteKey computes the integrations_v2 conversation routing key for m under mode.
-// Empty string means the message routes to the channel's configured default target.
-func channelRouteKey(mode channel.ThreadMode, m channel.Message) string {
-	if mode != channel.ThreadModePerGroupAndTopic && mode != channel.ThreadModePerTopic {
-		return ""
-	}
-	kind := m.ChatKind.Known()
-	if kind == channel.ChatKindDirect {
-		return ""
-	}
-	if key := channelStructuredTopicKey(m); key != "" {
-		return key
-	}
-	if strings.TrimSpace(m.TopicID) == "" && kind == channel.ChatKindGroup {
-		if chatID := strings.TrimSpace(m.ChatID); mode == channel.ThreadModePerGroupAndTopic && chatID != "" {
-			return channelGroupRouteKey(chatID)
-		}
-		return ""
-	}
-	// An unclassified message or an incomplete topic can still identify its legacy conversation.
-	return strings.TrimSpace(m.Thread)
-}
-
-type channelThreadKeys struct {
-	primary   string
-	alternate string
-}
-
-// channelThreadAliases pairs the two keys only when the message identifies a topic in both forms
-// and one of them is already the configured route.
-func channelThreadAliases(primary string, m channel.Message) channelThreadKeys {
-	keys := channelThreadKeys{primary: primary}
-	legacy := strings.TrimSpace(m.Thread)
-	if primary == "" || legacy == "" {
-		return keys
-	}
-	topic := channelStructuredTopicKey(m)
-	if topic == "" || topic == legacy {
-		return keys
-	}
-	switch primary {
-	case legacy:
-		keys.alternate = topic
-	case topic:
-		keys.alternate = legacy
-	}
-	return keys
-}
-
-// channelThreadOf returns the live primary binding or, on a miss, the live alternate binding.
-func (s *Service) channelThreadOf(ctx context.Context, id string, keys channelThreadKeys, v2 bool) *channelThread {
-	c := &s.chans
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s.loadChannelsLocked(ctx)
-	p := s.channelPrefLocked(id)
-	now, ttl := c.clock(), channelThreadIdleTTL(v2, p)
-	for _, key := range [...]string{keys.primary, keys.alternate} {
-		if t := p.Threads[key]; key != "" && t != nil && now.Sub(t.At) <= ttl {
-			cp := *t
-			return &cp
-		}
-	}
-	return nil
-}
-
-// pruneChannelThreads drops the threads quiet for longer than channelThreadsKeepFor, then the oldest beyond
-// channelThreadsKeep.
-func pruneChannelThreads(threads map[string]*channelThread, now time.Time) {
-	pruneChannelThreadsWithTTL(threads, now, channelThreadsKeepFor)
-}
-
-func pruneChannelThreadsWithTTL(threads map[string]*channelThread, now time.Time, keepFor time.Duration) {
-	for key, t := range threads {
-		if t == nil || now.Sub(t.At) > keepFor {
-			delete(threads, key)
-		}
-	}
-	if len(threads) <= channelThreadsKeep {
-		return
-	}
-	keys := slices.Collect(maps.Keys(threads))
-	slices.SortFunc(keys, func(a, b string) int { return threads[a].At.Compare(threads[b].At) })
-	for _, key := range keys[:len(keys)-channelThreadsKeep] {
-		delete(threads, key)
-	}
+	return s.saveChannelsLocked(binding.channel, p)
 }
 
 // noteChannelConversation remembers that channel id's message went to a conversation (the detail's recent list, the
@@ -546,7 +381,7 @@ func compareStrings(a, b string) int {
 // channelsChanged reports the snapshot again: the hub shows the channels' marks and turns from it.
 func (s *Service) channelsChanged() { go s.publish(context.Background()) }
 
-// channelLoop sweeps every few seconds: turns whose watcher was lost (a restart), every channel's.
+// channelLoop retries queue recovery and restores turns whose watcher was lost.
 func (s *Service) channelLoop(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -556,6 +391,7 @@ func (s *Service) channelLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		s.recoverChannelAdmissions(ctx)
 		s.sweepChannelRuns()
 	}
 }

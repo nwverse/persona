@@ -3,6 +3,7 @@
 // /api/v1/bots/feishu prefix, so a page that pins /bots to a manager (IntegrationDetail) reaches the same one here.
 // Pure helpers and the API calls; the section is views/settings/LarkSyncSection.tsx, the OAuth return page
 // views/settings/LarkOAuthReturn.tsx.
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { t } from "../i18n";
 import { ApiError, api, enc } from "./api";
 import { BASE, stripBase } from "./base";
@@ -43,6 +44,8 @@ export interface LarkSyncBot {
   has_secret?: boolean;
   /** A registration (its QR step) is under way: asked again with the register route. */
   registering?: boolean;
+  /** Deduplicated union of user scopes missing across this bot's authorized bindings. */
+  missing_scopes?: string[];
 }
 
 export interface LarkSyncBinding {
@@ -56,6 +59,8 @@ export interface LarkSyncBinding {
   health: string;
   error?: string;
   granted_scopes?: string[];
+  /** User scopes required by this binding's tier that are missing from the current authorization. */
+  missing_scopes?: string[];
   authorized_at?: string;
   /** Days left of the authorization; absent when unknown. */
   reauth_due_days?: number;
@@ -114,46 +119,46 @@ const binding = (key: string) => `${SYNC}/bindings/${enc(key)}`;
 const view = (raw: unknown) => asSyncView(raw);
 
 /** The sync view; null on a hub without it. */
-export async function syncView(): Promise<LarkSyncView | null> {
+export async function syncView(client?: ScopedAssistantClient): Promise<LarkSyncView | null> {
   try {
-    return view(await api<unknown>(SYNC));
+    return view(await (client?.request ?? api)<unknown>(SYNC));
   } catch (e) {
     if (isAbsent(e)) return null;
     throw e;
   }
 }
 
-export const setSyncSchedule = (hour: number) => api<unknown>(SYNC, { method: "PUT", json: { schedule_hour: hour } }).then(view);
+export const setSyncSchedule = (hour: number, client?: ScopedAssistantClient) => (client?.request ?? api)<unknown>(SYNC, { method: "PUT", json: { schedule_hour: hour } }).then(view);
 
-export const setSyncIMPoll = (on: boolean) => api<unknown>(SYNC, { method: "PUT", json: { im_poll: on } }).then(view);
+export const setSyncIMPoll = (on: boolean, client?: ScopedAssistantClient) => (client?.request ?? api)<unknown>(SYNC, { method: "PUT", json: { im_poll: on } }).then(view);
 
 /** Starts creating a sync-only bot's app by scanning: the prompt carries the QR code. */
-export const createSyncBot = (body: { label: string; tier: string; region?: string }) =>
-  api<{ bot_id: string; prompt: ConnectorPrompt }>(`${SYNC}/bots`, { method: "POST", json: body });
+export const createSyncBot = (body: { label: string; tier: string; region?: string }, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<{ bot_id: string; prompt: ConnectorPrompt }>(`${SYNC}/bots`, { method: "POST", json: body });
 
 /** Asks a registration (a new bot's, or adding permissions to an app) again: done once the owner confirmed it. */
-export const registerSyncBot = (id: string, step: string) => api<ConnectorPrompt>(`${bot(id)}/register`, { method: "POST", json: { step } });
+export const registerSyncBot = (id: string, step: string, client?: ScopedAssistantClient) => (client?.request ?? api)<ConnectorPrompt>(`${bot(id)}/register`, { method: "POST", json: { step } });
 
 /** Adds a tier's read permissions to an existing app (`primary`: the chat bot's), by scanning. */
-export const addSyncScopes = (id: string, tier: string) => api<ConnectorPrompt>(`${bot(id)}/scopes`, { method: "POST", json: { tier } });
+export const addSyncScopes = (id: string, tier: string, client?: ScopedAssistantClient) => (client?.request ?? api)<ConnectorPrompt>(`${bot(id)}/scopes`, { method: "POST", json: { tier } });
 
-export const removeSyncBot = (id: string) => api<unknown>(bot(id), { method: "DELETE" }).then(view);
+export const removeSyncBot = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<unknown>(bot(id), { method: "DELETE" }).then(view);
 
-export const authorizeSyncBot = (id: string, redirectURI: string, tier?: string) =>
-  api<LarkSyncAuthorize>(`${bot(id)}/authorize`, { method: "POST", json: tier ? { redirect_uri: redirectURI, tier } : { redirect_uri: redirectURI } });
+export const authorizeSyncBot = (id: string, redirectURI: string, tier?: string, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<LarkSyncAuthorize>(`${bot(id)}/authorize`, { method: "POST", json: tier ? { redirect_uri: redirectURI, tier } : { redirect_uri: redirectURI } });
 
-export const pollSyncAuthorize = (id: string) => api<ConnectorPrompt>(`${bot(id)}/authorize/poll`, { method: "POST" });
+export const pollSyncAuthorize = (id: string, client?: ScopedAssistantClient) => (client?.request ?? api)<ConnectorPrompt>(`${bot(id)}/authorize/poll`, { method: "POST" });
 
 /** Hands the platform's code back to the hub (the OAuth return page). `manager`: the one the authorization began on. */
 export const finishSyncOAuth = (state: string, code: string, manager?: string) =>
   api<unknown>(`${SYNC}/oauth`, { method: "POST", json: { state, code }, ...(manager ? { headers: { [MANAGER_HEADER]: manager } } : {}) }).then(view);
 
-export const updateSyncBinding = (key: string, patch: { enabled?: boolean; label?: string; tier?: string }) =>
-  api<unknown>(binding(key), { method: "PUT", json: patch }).then(view);
+export const updateSyncBinding = (key: string, patch: { enabled?: boolean; label?: string; tier?: string }, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<unknown>(binding(key), { method: "PUT", json: patch }).then(view);
 
-export const removeSyncBinding = (key: string) => api<unknown>(binding(key), { method: "DELETE" }).then(view);
+export const removeSyncBinding = (key: string, client?: ScopedAssistantClient) => (client?.request ?? api)<unknown>(binding(key), { method: "DELETE" }).then(view);
 
-export const runSyncBinding = (key: string) => api<unknown>(`${binding(key)}/run`, { method: "POST" }).then(view);
+export const runSyncBinding = (key: string, client?: ScopedAssistantClient) => (client?.request ?? api)<unknown>(`${binding(key)}/run`, { method: "POST" }).then(view);
 
 /** Where the platform sends the owner back: this page's origin, under the sub-path the hub is served at. */
 export function oauthRedirectURI(origin = location.origin, base = BASE): string {
@@ -215,6 +220,37 @@ export function approvalOf(b: LarkSyncBot): { text: string; tone: Tone } | null 
 
 export function tierText(tier?: string): string {
   return tier === TIER_FULL ? t("settings-larksync.tier_full") : t("settings-larksync.tier_docs");
+}
+
+/** Effective scope tier of a bot (defaults to docs_standard when absent or unknown). */
+export function botTierOf(b: Pick<LarkSyncBot, "tier">): string {
+  return b.tier === TIER_FULL ? TIER_FULL : TIER_DOCS;
+}
+
+/** Effective scope tier of a binding, preserving docs_standard rather than forcing full_with_im. */
+export function bindingTierOf(b: Pick<LarkSyncBinding, "tier">, botTier?: string): string {
+  if (b.tier === TIER_FULL || b.tier === TIER_DOCS) return b.tier;
+  return botTier === TIER_FULL ? TIER_FULL : TIER_DOCS;
+}
+
+/** Trimmed, deduplicated missing user scopes reported by the hub for a bot or binding. */
+export function missingScopesOf(x: Pick<LarkSyncBinding | LarkSyncBot, "missing_scopes">): string[] {
+  if (!Array.isArray(x.missing_scopes)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of x.missing_scopes) {
+    if (typeof raw !== "string") continue;
+    const s = raw.trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+/** Whether a binding is known to lack permissions for its current tier and should offer adding scopes. */
+export function needsAddScopes(b: Pick<LarkSyncBinding, "health" | "missing_scopes">): boolean {
+  return b.health === "scope_missing" || missingScopesOf(b).length > 0;
 }
 
 /** The binding has to be authorized (again) before it can sync. */

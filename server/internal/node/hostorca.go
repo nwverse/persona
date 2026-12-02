@@ -35,9 +35,12 @@ type orcaHost struct {
 	// scan lists the agent processes in front in Orca's terminals, by pane key (scanOrcaProcs).
 	scan              func() (map[string][]orcaProc, error)
 	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
+	// termSize reads the window size of the terminal a process runs on (hostorca_fit.go); nil: orcaTTYSize.
+	termSize func(context.Context, int) (int, int, error)
 
 	mu       sync.Mutex
 	terms    map[string]orcart.Terminal // pane key -> terminal, from the last terminal.list
+	termsAt  time.Time                  // when that list came
 	procs    map[string][]orcaProc
 	procsErr error
 	procsAt  time.Time
@@ -64,6 +67,9 @@ type orcaHost struct {
 	// missing are the methods the runtime missingIn (its id) answered method_not_found to (hostorca_panes.go).
 	missing   map[string]bool
 	missingIn string
+	// listSeq / listApplied keep delayed older terminal.list responses from clobbering newer cached terminals (#2133).
+	listSeq     uint64
+	listApplied uint64
 }
 
 // track remembers a terminal this host created (h.mu held), to find it by handle if Orca re-keys it.
@@ -181,6 +187,8 @@ func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Term
 	}
 	// Taken before the list: a terminal created while it is asked for is not taken for gone.
 	made := maps.Clone(h.made)
+	h.listSeq++
+	seq := h.listSeq
 	h.mu.Unlock()
 	layouts := fresh
 	l, err := h.c.Terminals(ctx, layouts)
@@ -211,7 +219,7 @@ func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Term
 		named = h.namedTabs(ctx, l.Tabs) // the names renames gave them (hostorca_panes.go)
 	}
 	h.mu.Lock()
-	if layouts {
+	if layouts && seq >= h.listApplied {
 		h.tabs, h.tabsAt, h.topology = named, time.Now(), orcaTopology(l)
 	}
 	tabs := h.tabs
@@ -241,13 +249,17 @@ func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Term
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if seq < h.listApplied {
+		return terms, tabs, nil
+	}
+	h.listApplied = seq
 	for key := range made {
 		if !listed[key] {
 			delete(h.made, key) // gone
 			delete(h.agentTabs, key)
 		}
 	}
-	h.failErr, h.terms, h.rekeyed = nil, byPane, rekeyed
+	h.failErr, h.terms, h.rekeyed, h.termsAt = nil, byPane, rekeyed, time.Now()
 	return terms, tabs, nil
 }
 
@@ -450,7 +462,8 @@ func (h *orcaHost) Spaces(ctx context.Context) ([]host.Space, error) {
 			out = append(out, host.Space{ID: w.WorktreeID, Label: orcaSpaceLabel(w.Branch, w.Path),
 				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: orcaParent(w.WorktreeID, w.ParentWorktreeID), DisplayName: w.DisplayName,
 				ProjectID: orcaProjectID(w), ProjectName: w.Repo, ProjectPath: projectPaths[orcaProjectID(w)], IsMain: w.IsMain,
-				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID]})
+				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID],
+				Pinned: w.IsPinned})
 		}
 	}
 	return out, nil
@@ -573,5 +586,24 @@ func (v *orcaView) agent(t orcart.Terminal) host.Agent {
 	} else if s := v.fallback[key]; s != "" {
 		a.AgentStatus = s
 	}
+	if current {
+		if p := v.paneKeyOf(row.ParentPaneKey); p != "" && p != key {
+			a.ParentPaneID = host.PaneRef{Kind: host.Orca, ID: p}.String()
+		}
+	}
 	return a
+}
+
+// paneKeyOf is the node's pane key for a pane key Orca reports (a worker's coordinator, AgentRow.ParentPaneKey): the
+// key this host created a terminal under when Orca re-keyed it since (#5547), else the key as reported.
+func (v *orcaView) paneKeyOf(orcaKey string) string {
+	if orcaKey == "" {
+		return ""
+	}
+	for made, now := range v.rekeyed {
+		if now == orcaKey {
+			return made
+		}
+	}
+	return orcaKey
 }

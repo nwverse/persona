@@ -36,13 +36,14 @@ No code is renamed for the term. The names that already say "core" mean somethin
 ## The module contract
 
 One manifest concept, with the same field names on every platform: `schema/module.schema.json`. A module's manifest says
-who it is (`id`, `api`, `origin`: `builtin` or `extension`, `title`), what it depends on (`needs`: must be loaded; `wants`:
-used when loaded), and one list per kind of slot it adds to: `feature` (a wire feature flag), `hub_routes`, `mcp_tools`,
-`prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories`,
-`background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers` and
-`push_categories`. A module adds nothing it does not declare, and a host refuses a contribution the manifest does not
-name. Where an extension point exists or is filed, the slot uses its name (#13400 to #13403), so built-in modules and
-extensions share one registry shape and a module can later become an extension.
+who it is (`id`, `api`, `origin`: `builtin` or `extension`, `default`: `on` or `off`, omitted means `on`, `title`), what
+it depends on (`needs`: must be loaded; `wants`: used when loaded), and one list per kind of slot it adds to: `feature`
+(a wire feature flag), `hub_routes`, `mcp_tools`, `prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`,
+`composer_actions`, `chat_accessories`, `background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`,
+`node_programs`, `channel_kinds`, `frame_handlers` and `push_categories`. A module adds nothing it does not declare, and
+a host refuses a contribution the manifest does not name. Where an extension point exists or is filed, the slot uses its
+name (#13400 to #13403), so built-in modules and extensions share one registry shape and a module can later become an
+extension.
 
 **A disabled or excluded module is absent.** That is the contract: its routes answer 404, its tools and feature flags
 are not announced, it runs no loop, its settings keys stay stored but are hidden, and its tables stay. The core without
@@ -57,13 +58,13 @@ yet. A module that declares a slot the host does not serve is not loaded.
 `schema/module-classification.txt` (#13843) is the one list of what is Persona Core and what belongs to a module. It
 classifies every unit as `core` or a module id: each Go package directory under `server/` and `sdk/go/`, each Apple
 directory `apple/<name>`, `apple/Persona/<name>` and `apple/Packages/<name>`, each Gradle project
-`android/settings.gradle.kts` includes, and each directory under `web/src` one and two levels deep. A unit that is a
+`android/settings.gradle.kts` includes, and each directory under `web/src`. A unit that is a
 module's future home gets the module id even while it still lives in a core path (`server/internal/lark` is `lark`), so
 the list shows how far each module is from its own directory.
 
 One line per unit, `<kind> <unit> <core|module id>`, with `module <id>` lines declaring the ids (#13430 section 2 plus
 the modules already built). The most specific line wins. `<dir>/... <id>` gives a whole subtree to a module, and the
-module roots (`server/internal/modules/*/...`, `web/src/modules/*`, `:module:*`) give each directory below them the
+module roots (`server/internal/modules/*/...`, `web/src/modules/*/...`, `:module:*`) give each directory below them the
 module its name says. Core is never inherited: each core unit has its own line, so nothing becomes core without
 someone writing it down. A line may also name a directory deeper than the units (`apple/Persona/Views/Mail mail`).
 
@@ -91,8 +92,8 @@ package. A module may later keep its own prompts in its own tree, under the same
 
 The manager loads modules once, in `assistant.New`, before `New` returns. Core routes are registered first so their real
 patterns reserve the core namespace. Module registration finishes during construction; background jobs start only with
-`Service.Run`. The kernel leaves out a module that is
-switched off, is written for another `api`, is not `builtin`, declares a slot the host does not serve yet, has a feature
+`Service.Run`. The kernel leaves out a module that is switched off, is written for another `api`, is not `builtin`,
+has a `default` other than omitted/`on`/`off`, declares a slot the host does not serve yet, has a feature
 that is not exactly `module.<its own id>`, has a route or tool that conflicts with the core or an already accepted
 module, needs a module that does not load (wherever it stands in the list; a cycle of needs loads none of them), or whose
 `Register` fails. A module registers after the modules it needs and after those it wants that load; otherwise list order
@@ -178,10 +179,17 @@ Because a missing flag means off, every flag a client gates on has to be announc
   passes with `persona_core_only` too: the `core-node`, `core-managers` and `core-other` lanes run the whole suite
   with it ("How to build and run the core alone" below).
 - **At run time**: the settings row `modules` (the `settings` table, as every other setting; no state file) holds
-  `{"disabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
-  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules` and the ones
-  installed extensions may supply, `modapi.ExtensionModules`, on any build) before showing the existing owner approval card; `null` or an empty disabled list
-  restores the default. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
+  `{"disabled": ["<id>", …], "enabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
+  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules`, the opt-in ones
+  of `modapi.OptInModules` and the ones installed extensions may supply, `modapi.ExtensionModules`, on any build) before
+  showing the existing owner approval card; `null` or empty lists restore the default. Every module is on until
+  `disabled` names it, except an **opt-in** module (whose manifest declares `"default": "off"`, kept in sync with
+  `modapi.OptInModules`: `execution-pools` so core-only builds know the opt-in ids too — checked by
+  `TestManifestDefaultMatchesOptInModules` in `server/internal/modules/all` and `scripts/test/test_module_schema.py`),
+  which is off until `enabled` names it; `enabled` takes only opt-in ids (from `modapi.OptInModules` or any module
+  handed to the kernel with `"default": "off"`), and an id in both lists is refused. A hub that saved execution pools
+  before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
+  `disabled` names it. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
   next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
   manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
@@ -201,9 +209,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   call the root's `init` makes must be such a seam. The only calls allowed otherwise are the root's own
   (`kernel.Provide`) and the binary-only ones below; an entry no longer called fails.
 - **Checked on a running hub**: `python3 scripts/ci/core-only-smoke.py --switched-off <ids>` builds by default, starts
-  a hub on a disposable Postgres, writes the row, restarts and checks the ids are gone (the manager's loaded modules,
-  their flags, programs' extensions, connectors, routes) while every other module stays, then clears the row,
-  restarts and checks they return.
+  a hub on a disposable Postgres, checks every module but the opt-in ones is on, writes the row (enabling the opt-in
+  modules the ids leave out), restarts and checks the ids are gone (the manager's loaded modules, their flags,
+  programs' extensions, connectors, routes) while every other module stays, then writes a row that switches nothing
+  off, restarts and checks they return.
 
 What switched off means, by seam (each port follows `Set.On`; a build without the module provides nothing at all):
 
@@ -221,6 +230,8 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/knowledgeuihost` | `knowledge-ui` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, days carry no sent marks |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
+| `server/internal/node/engineport` | `engines-extra` | `node.info` reports Tern and Rex with `available: false` without invoking external binaries; selecting Tern/Rex returns an error; codex takeover falls back cleanly; core engines keep working |
 | `server/internal/node/imessageport` | `imessage` | The node answers as a computer without Messages; the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs |
 | `server/internal/node/iphoneport` | `phone-extra` | The node lists no `iphone` program and has none of its methods; the manager drops `iphone` from the node's built-in programs, so it offers and calls no phone control |
 | `server/internal/node/screenport` | `screen-share` | The node offers no screen session: a live screen is the plain relayed stream; the clients hide screen sharing (flag gone) |
@@ -405,6 +416,11 @@ needs in its own terms:
 - the built-in program `iphone` (phone control): `server/internal/node/iphoneport` (`Provide`, `Get`, the `Bridge`
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
+- optional terminal engines (Tern, Rex): `server/internal/node/engineport` (`Provide`, `Get`, the `Provider`
+  interface). The `engines-extra` module (`server/internal/modules/engines-extra`) supplies `ternhost`/`terncli` and
+  `rexhost`/`rexcli` through `server/internal/modules/all/node/enginesextra.go`; without it or when switched off,
+  `node.info` reports Tern and Rex as unavailable without calling external binaries, selecting Tern or Rex returns an
+  error, and core engines keep working.
 
 Such a module keeps its manager side small: the module's root package (`internal/modules/<id>`) holds only its
 manifest and a `modapi.Module` that registers nothing, and `internal/modules/all` lists it, so a hub announces its flag
@@ -519,8 +535,8 @@ then the built-in module's flag stands as before.
 An installed extension may supply a module's flag (#16254), so a module can move out of the binary into an
 extension package without its clients noticing. Only the host decides which: `modapi.ExtensionModules`
 (`server/internal/modapi/modapi.go`) lists the module ids an extension may supply and the contributions
-(`<point>/<id>`) each needs; today it is `volc` (`transcription/volc`, `speech/volc`). A package never names the
-module it claims.
+(`<point>/<id>`) each needs; today it is `volc` (`transcription/volc`, `speech/volc`) and `voice` (`voice/voice`
+only, #16264: switching its meeting transcription off keeps the calls). A package never names the module it claims.
 
 - **Who is a provider** (`server/internal/extmgr/module_providers.go`): the registry's record of the listed id, a
   package installed on the hub's machine (`source: installed`, not a remote plugin installed from `remote:` without a
@@ -559,6 +575,13 @@ module it claims.
   row that changed meanwhile is refused. Anything else over an orphan (a local upload, a private market, a missing
   contribution, a module switched off) is refused with the identity error and writes nothing. Once adopted it is an
   ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
+- **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
+  package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
+  package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds
+  (voice's `events` subscription) is its own and shown in the preview to agree to. The built-in `voice` registers only
+  in its form's shape (hub.json's takeover keeps its id and upstreams), and is not offered while it has what the
+  package cannot take: a quota gateway's upstream, or a computer to archive calls on (`archive_machine`; the package's
+  first version writes no archive, so such a hub keeps the built-in).
 - **Rollback across builds**: a package rolled back to its first version on a build without the built-in has no
   built-in to name as its previous version. On a build with the built-in again, rollback still returns to it
   (`Registry.Rollback`), with the owner's settings, switches and secrets. On a build without it, rolling back to the
@@ -579,7 +602,10 @@ chosen extension or on the phone. The apps' composer dictation is core; the exte
 (docs/assistant/voice.md 4.18) goes with the module, and apps use it only while the extension advertises its
 `dictation` feature. Still in the core and named by string, to move as the host serves their slots: the channel kind
 (`channel.KindVoice`), `assistantwire.PluginsVoice`, the `voice` and `speech` extension points, the extension host's
-glue (`internal/extmgr/voice_extension.go`) and the `hub-voice_extension.*` strings. The developer tool
+glue (`internal/extmgr/voice_extension.go`) and the `hub-voice_extension.*` strings. The official `voice` package
+(#16264) takes the built-in's row over as volc's does ("Modules from extensions"); the host keeps two guarantees for
+it on any build: its key follows its address (`isVoiceProvider`), and the default meeting transcription (`""`) follows
+the built-in's verified successor, never a package installed fresh. A gateway change restarts only the built-in. The developer tool
 `server/scripts/transcribelive` measures live transcription and reads the knowledge base.
 
 ### Recording
@@ -897,6 +923,20 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   notes and thread lines are dropped; the chat takes nothing, nothing waits in it, and its records are empty.
   Switched off in the `modules` row it is the same: `larkhost`, `botport` and `cliport` all follow the switch ("The
   switch").
+
+### Weekly review
+
+The weekly review is a built-in module (`server/internal/modules/weekly-review`, #19125; `docs/assistant/weekly-review.md`).
+It was written as a module from its first line, so it reaches the core only through `modapi`:
+
+- **The module owns** its setting's meaning (`assistant.weekly_review`: defaults, validation, card text), the five
+  routes under `/api/v1/weekly-reviews` and `/api/v1/weekly-review/settings`, the `weekly-review` job that prepares the
+  scheduled and requested reviews, and every page's numbers and words.
+- **The core keeps** the stored setting (`Settings.WeeklyReview`, byte for byte), the to-dos and the reply-wait events it
+  reads, and the module's records as settings rows under `weekly_review.`, all behind `modapi.WeeklyReviewPort`
+  (`server/internal/assistant/modules_weekly_review.go`).
+- **With the module absent** the routes answer 404, no review is prepared, `module.weekly-review` is not announced and
+  `assistant.weekly_review` is hidden from persona_settings; the stored setting and the kept reviews stay.
 
 ### How to add a module
 

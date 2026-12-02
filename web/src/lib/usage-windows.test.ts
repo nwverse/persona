@@ -4,7 +4,7 @@ import { balanceAccounts, balanceEmpty, balanceText } from "./usage-balance";
 import { accountPace, pace } from "./usage-pace";
 import { formatPlanLabel, groupByProvider, planNote, providerTitle, remainingText, sortedWindows, sortForCard, timelinePosition } from "./usage-popover";
 import { isAccountPaused, isWindowPaused, providerTimeline, stripProviderPrefix, unifiedTimeline, windowHeadroom } from "./usage-timeline";
-import { countdown, fullest, isBalanceAccount, isPinnableUsageAccount, liveAccounts, parsePinnedUsageAccounts, parseUsageWindowPinId, PINNED_USAGE_ACCOUNTS_KEY, protectReserve, remainingPercent, remainingTone, resetLabel, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageAccounts, selectSidebarUsageItems, setPinnedUsageAccounts, sidebarWindowTitle, sourceNames, tightestRemaining, togglePinnedUsageAccount, topAccounts, usageWindowPinId, windowKey, windowMinutes, type UsageAccount, type UsageWindow } from "./usage-windows";
+import { countdown, fullest, isBalanceAccount, isPinnableUsageAccount, liveAccounts, parsePinnedUsageAccounts, parseUsageWindowPinId, PINNED_USAGE_ACCOUNTS_KEY, protectReserve, remainingPercent, remainingTone, resetLabel, resetPinnedUsageAccounts, sampleAge, selectSidebarUsageAccounts, selectSidebarUsageItems, setPinnedUsageAccounts, sidebarUsageAccountNeedsAttention, sidebarUsageNeedsAttention, sidebarWindowTitle, sourceNames, tightestRemaining, togglePinnedUsageAccount, topAccounts, usageWindowPinId, windowKey, windowMinutes, type UsageAccount, type UsageWindow } from "./usage-windows";
 
 const NOW = new Date(2026, 10, 5, 10, 0, 0).getTime(); // local time, so same-day checks do not depend on the zone
 const at = (ms: number) => new Date(NOW + ms).toISOString();
@@ -168,6 +168,22 @@ describe("which accounts show", () => {
     const comfortable = account("ok", 30); // r = 70, R = 0, h = 70
     expect(topAccounts([comfortable, unprotectedHigh, protectedTight]).map((a) => a.id)).toEqual(["prot", "raw"]);
     expect(tightestRemaining(protectedTight)).toEqual({ remaining: 30, reserve: 20, headroom: 10, paused: false });
+  });
+  it("keeps the degraded account that opened the sidebar in its automatic attention-only rows", () => {
+    const degraded = account("degraded", 10, { problem: "unreachable" });
+    const calmA = account("calm-a", 40);
+    const calmB = account("calm-b", 60);
+    const accounts = [calmA, calmB, degraded];
+    const automatic = selectSidebarUsageItems(accounts, [], true);
+    expect(automatic.items.map((item) => item.account.id)).toEqual(["degraded"]);
+    expect(accounts.filter(sidebarUsageAccountNeedsAttention).map((a) => a.id)).toEqual(["degraded"]);
+    expect(sidebarUsageNeedsAttention(accounts, [], NOW)).toBe(true);
+  });
+  it("keeps explicitly pinned rows visible even when their quota is calm", () => {
+    const calm = account("calm", 20);
+    const calmer = account("calmer", 10);
+    expect(selectSidebarUsageItems([calm, calmer], ["calm"], true).items.map((item) => item.account.id)).toEqual(["calm"]);
+    expect(sidebarUsageNeedsAttention([calm, calmer], ["calm"], NOW)).toBe(true);
   });
   it("keeps tied sidebar percentages in provider and ID order across polls", () => {
     const first = [
@@ -585,6 +601,16 @@ describe("provider cards and the reset timeline (#13173)", () => {
     expect(rows.map((r) => r.account.id)).toEqual(["b", "a"]);
     expect(rows[1].lanes.map((l) => [l.label, l.long, Number(l.end.toFixed(4)), l.remainingMs])).toEqual([["5h", false, 0.0375, 2 * H], ["7d", true, 0.45 + (24 / 144) * 0.55 > 0 ? Number((0.45 + (24 / 144) * 0.55).toFixed(4)) : 0, 48 * H]]);
     expect(rows[0].lanes[0].end).toBe(1); // beyond 7 days runs to the end of the axis
+  });
+  it("moves a rollout past its stale deadline out of account timelines and pinned sidebar items", () => {
+    const windows = [win("5h", 300, 30, H)];
+    const live = acct("seat", "Seat", "codex", windows);
+    const file = { ...acct("file", "Codex", "codex", windows, at(-H)), reading_source: "rollout" as const, stale_at: at(-H / 2) };
+    const readings = liveAccounts([live, file], NOW);
+    expect(providerTimeline(readings, NOW).map((r) => r.account.id)).toEqual(["seat"]);
+    const { items, custom } = selectSidebarUsageItems(readings, ["file", usageWindowPinId("file", windows[0])]);
+    expect(custom).toBe(false);
+    expect(items.map((item) => item.account.id)).toEqual(["seat"]);
   });
   it("merges multi-model windows of the same kind into one lane taking the earliest reset, while dropping missing/ended resets", () => {
     const empty = acct("e", "Empty", "claude", [win("5h", 300, 1), win("7d", 10080, 1, -H)]);

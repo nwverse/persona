@@ -39,10 +39,11 @@ func RenderMessage(req SendRequest, from Address) ([]byte, error) {
 	if len(req.Cc) > 0 {
 		h.SetAddressList("Cc", toNetAddresses(req.Cc))
 	}
-	if req.InReplyTo != "" {
-		h.SetMsgIDList("In-Reply-To", []string{trimMsgID(req.InReplyTo)})
+	inReplyTo := parseMsgIDTokens(req.InReplyTo)
+	if len(inReplyTo) > 0 {
+		h.SetMsgIDList("In-Reply-To", inReplyTo)
 	}
-	if refs := parseReferences(string(req.References), req.InReplyTo); len(refs) > 0 {
+	if refs := parseReferences(string(req.References), inReplyTo); len(refs) > 0 {
 		h.SetMsgIDList("References", refs)
 	}
 
@@ -131,19 +132,12 @@ func trimMsgID(s string) string {
 	return s
 }
 
-// parseReferences splits a References value into message ids.
-func parseReferences(refs, inReplyTo string) []string {
-	refs = strings.TrimSpace(refs)
-	if refs == "" {
-		if inReplyTo == "" {
-			return nil
-		}
-		return []string{trimMsgID(inReplyTo)}
-	}
-	var out []string
-	for _, tok := range strings.Fields(refs) {
-		id := trimMsgID(tok)
-		if id != "" {
+// parseReferences splits a References value into message ids and appends any valid
+// In-Reply-To ids not already present (RFC 5322 §3.6.4).
+func parseReferences(refs string, inReplyTo []string) []string {
+	out := parseMsgIDTokens(refs)
+	for _, id := range inReplyTo {
+		if !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}
@@ -161,7 +155,7 @@ func (s *Service) Send(ctx context.Context, req SendRequest) error {
 // without the angle brackets (the form MailSummary.MessageID has). It is empty when the message did not go. Whether the
 // provider keeps that Message-ID on the message it delivers has not been verified.
 func (s *Service) SendMessage(ctx context.Context, req SendRequest) (string, error) {
-	a, err := s.account(req.AccountID)
+	a, err := s.account(req.AccountID.String())
 	if err != nil {
 		return "", err
 	}

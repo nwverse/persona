@@ -205,7 +205,11 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             switch state.part {
             case .whole:
                 persona(.main).frame(minWidth: .zero, maxWidth: .infinity)
+                // A row scrolled up under the main conversation fades out above its line instead of being cut by it
+                // (#18438). At rest nothing is under the fog: the Pages heading's own room above its name. The foot's
+                // fog is the Agents list's own, under the notice it floats there.
                 list(persona(.rows))
+                    .overlay(alignment: .top) { ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor) }
                 SidebarNeedsJump(state: state)
             case .persona:
                 persona(.main).frame(minWidth: .zero, maxWidth: .infinity)
@@ -236,6 +240,11 @@ struct UnifiedSidebarColumn<Agents: View>: View {
             .scrollContentBackground(.hidden)
             .contentMargins(.horizontal, Theme.Space.l, for: .scrollContent)
             .environment(\.defaultMinListRowHeight, Theme.Space.flush)
+            // Under the main conversation's line and down to the foot, as the whole sidebar's list (#18438), with the
+            // fog's room at the end so the last row can scroll clear of it.
+            .contentMargins(.bottom, ListEdgeFog.height, for: .scrollContent)
+            .overlay(alignment: .top) { ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor) }
+            .overlay(alignment: .bottom) { ListEdgeFog(edge: .bottom, color: UnifiedSidebar.columnColor) }
     }
 
     /// A piece of the Persona sidebar, every place it lists opening beside the sidebar.
@@ -256,7 +265,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                          openSpace: { show(.space($0)) },
                          openNewSpace: { show(.newSpace) },
                          openRecordingsPage: { show(.recordings) },
-                         openMessages: LarkHomePreference.shared.shows ? { show(.messages) } : nil,
+                         openMessages: MessagesPreference.shared.shows ? { show(.messages) } : nil,
                          openStarred: { show(.starred) },
                          part: part, shared: state.ui, shownPlace: state.shownPlace,
                          foldColumn: inDrawer ? nil : showList?.hide)
@@ -316,9 +325,9 @@ struct SidebarNeedsJump: View {
     }
 }
 
-/// The subscription usage at the foot (the web sidebar's, #2432): the two fullest accounts (`UsageWindows.top`), each
-/// its name, how full and a bar. Nothing until a hub has numbers. A tap opens Machines, whose Subscription Usage card
-/// has every window.
+/// The subscription usage at the foot (the web sidebar's, #2432), only while an account has left the calm headroom band:
+/// the two fullest of those (`UsageWindows.top`), each its name, how full and a bar. Below it nothing takes the room. A
+/// tap opens Machines, whose Subscription Usage card has every window.
 struct SidebarUsageStrip: View {
     @Environment(AppModel.self) private var model
     /// Not `openMachines`: a stored property's name stays in the Release binary, and that is a DEBUG launch switch (#8306).
@@ -326,7 +335,7 @@ struct SidebarUsageStrip: View {
     private let store = UsageWindowsStore.shared
 
     var body: some View {
-        let accounts = UsageWindows.top(UsageWindows.live(store.accounts))
+        let accounts = UsageWindows.top(UsageWindows.live(store.accounts).filter(UsageWindows.needsAttention))
         VStack(spacing: 0) {
             // Always in the column, so the numbers are asked for before there are any (a task on nothing never runs).
             Color.clear.frame(height: Theme.Size.nonvisualProbe)
@@ -344,7 +353,7 @@ struct SidebarUsageStrip: View {
                                 }
                                 .font(Theme.Font.label)
                                 .foregroundStyle(.secondary)
-                                UsageMeter(used: used)
+                                UsageMeter(used: used, tone: UsageWindows.tone(a))
                             }
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel([a.name, UsageWindows.percentText(used)]
@@ -374,6 +383,7 @@ struct SidebarRouteDestinations<Page: View>: ViewModifier {
     func body(content: Content) -> some View {
         if enabled {
             content.navigationDestination(for: SidebarRoute.self) { route in page(route).splitDetailPage() }
+                .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
                 // A task's detail opened from inside the page (#13156), pushed as `detailPresentation` pushed it by view.
                 .navigationDestination(for: TaskDetailRoute.self) { r in
                     Group {

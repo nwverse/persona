@@ -19,7 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // The hub updating itself to the publisher's release (docs/operations/hub-update.md"Updates"): check the manifest every hour, download and verify, wait until the assistant and every agent are idle, swap the binary (keeping the old
@@ -144,10 +146,14 @@ type updater struct {
 	checking    bool
 	opGen       uint64 // bumped whenever an update or check starts, preventing busy-check ABA races
 	now         bool   // the user confirmed "Update now": stop waiting for idle
-	confirmed   bool   // no update to confirm, or this process confirmed it
+	nowBy       upgradeRequester
+	confirmed   bool // no update to confirm, or this process confirmed it
 
 	developmentProgress *update.DevelopmentProgress // protected by mu, like the phase
 	developmentStarted  time.Time
+	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
+	upgradeFor          *update.Published       // the selection the checks belong to
+	upgradeProblem      string                  // localized key for a declared check that could not run
 
 	// refreshing is held by the one request reading latest.json for an install script (freshRelease); refreshTried
 	// is when one last did. releaseRead is when release was read: a read that worked (lastCheck is when the hub last
@@ -293,11 +299,29 @@ func startWatchdog(prev, pendingPath string) error {
 // claimed and then died with (update.Unclaim) counts as the marker. It says whether this process has an update of its
 // own to confirm. Recovery failures stop startup before config/database work.
 func (u *updater) boot() (bool, error) {
+	status, err := installState(u.dir).Inspect()
+	if err != nil {
+		return false, err
+	}
+	phase := status.Phase()
+	switch phase {
+	case installupgrade.NoAttempt(), installupgrade.Prepared(), installupgrade.RollingBack():
+	default:
+		return false, installupgrade.ErrInstallState
+	}
 	if err := update.Unclaim(update.PendingPath(u.dir)); err != nil {
 		u.h.logf("update: put back the watchdog's claim on the pending marker: %v", err)
 	}
 	var p update.Pending
 	ok, err := update.Load(update.PendingPath(u.dir), &p)
+	if phase != installupgrade.NoAttempt() || p.ControlledAttempt != "" {
+		if err != nil || !ok || !matchesAttempt(status, p) || p.ToBuild != u.h.build.Number {
+			return false, installupgrade.ErrInstallState
+		}
+		if phase == installupgrade.RollingBack() {
+			return true, u.rollback(p, su(u.h.userLang(), "reason_went_back"))
+		}
+	}
 	if err != nil {
 		return false, nil
 	}
@@ -313,7 +337,7 @@ func (u *updater) boot() (bool, error) {
 				}
 				return true, nil // exec normally does not return
 			}
-			if err := update.RestoreAll(p); err != nil {
+			if err := u.restorePrograms(p); err != nil {
 				u.h.logf("update: interrupted adoption recovery retained: %v", err)
 				return false, err
 			} else {
@@ -329,7 +353,7 @@ func (u *updater) boot() (bool, error) {
 	if p.ToBuild != u.h.build.Number {
 		if u.h.build.Number == p.FromBuild {
 			if p.Development != nil {
-				if err := update.RestoreAll(p); err != nil {
+				if err := u.restorePrograms(p); err != nil {
 					u.h.logf("update: restore failed, recovery retained: %v", err)
 					return false, err
 				}
@@ -510,11 +534,24 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 		case <-time.After(2 * time.Second):
 		}
 	}
+	resolve, err := u.confirmControlled(p)
+	if err != nil {
+		_ = u.admitUpdate()
+		u.h.logf("update: controlled confirmation requires local recovery: %v", err)
+		return
+	}
 	if err := os.Remove(update.PendingPath(u.dir)); err != nil {
 		// The watchdog claimed the marker at its deadline and is putting the old version back (update.Watch):
 		// recording this update as done would contradict the rollback the old version records.
 		u.h.logf("update: %s -> %s: cannot claim confirmation: %v", p.FromVersion, p.ToVersion, err)
 		return
+	}
+	if resolve != nil {
+		if err := resolve(); err != nil {
+			_ = u.admitUpdate()
+			u.h.logf("update: finish controlled confirmation: %v", err)
+			return
+		}
 	}
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
@@ -580,7 +617,7 @@ func (u *updater) offline(ids []string) []string {
 // deleting recovery material. It returns only when restoring or exec fails.
 func (u *updater) rollback(p update.Pending, reason string) error {
 	u.h.logf("update: going back to %s: %s", p.FromVersion, reason)
-	if err := update.RestoreAll(p); err != nil {
+	if err := u.restorePrograms(p); err != nil {
 		u.h.logf("update: restore %s: %v", p.Prev, err)
 		return err
 	}
@@ -677,6 +714,9 @@ func (u *updater) whyNotKey() (string, i18n.Args) {
 		if err := u.h.updateSource().urlErr; err != nil {
 			return "bad_source", i18n.Args{"error": err.Error()}
 		}
+		if u.h.cfg != nil && u.h.cfg.Security.PrivateNetworkOnly {
+			return "private_no_source", nil
+		}
 		return "no_source", nil
 	}
 	return "dev", i18n.Args{"version": u.h.version}
@@ -704,7 +744,7 @@ func (u *updater) set(state, progress, errText string) {
 }
 
 func (u *updater) broadcastStatus() {
-	u.h.broadcast(map[string]any{"type": "hub_update", "update": u.view()})
+	u.h.broadcast(newHubUpdateEvent(u.view()))
 }
 
 func (u *updater) setLocked(state, progress, errText string) {
@@ -741,10 +781,10 @@ type updateView struct {
 	Image           *imageView                `json:"image,omitempty"` // a Docker hub's image
 
 	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
+	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
 
-	// UpdateURL is where the hub looks for releases now (selfupdate_source.go), UpdateFrom whether hub.json's
-	// update.url or the build said so; UpdateProxy the proxy its checks and downloads go through (update.proxy), with
-	// no user or password. All three are left out when there is none.
+	// UpdateURL is where the hub looks for releases. UpdateFrom is "hub.json" for a configured source or "build"
+	// for an embedded or built-in source. UpdateProxy shows the proxy for checks and downloads without credentials.
 	UpdateURL   string `json:"update_url,omitempty"`
 	UpdateFrom  string `json:"update_url_from,omitempty"`
 	UpdateProxy string `json:"update_proxy,omitempty"`
@@ -752,6 +792,9 @@ type updateView struct {
 	// code contains (Build.Behind, #8108): the source looks stopped, and nothing newer will come from it until update.url
 	// names another. Left out otherwise.
 	SourceBehind bool `json:"source_behind,omitempty"`
+	// Process is this hub process: when it started and its errors of the last hours (process_status.go). Absent
+	// from an older hub.
+	Process processView `json:"process"`
 }
 
 type latestView struct {
@@ -781,7 +824,8 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		CanCancel: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		State: u.state, Progress: u.progress, Busy: u.busy, Error: u.errText, Auto: u.settings.auto() && selfUpdates,
 		AutoNotice: selfUpdates && !u.settings.AutoNoticeSeen, Confirmed: u.confirmed,
-		AutoUpdateNodes: u.nodesEnabledLocked(), UpdateURL: source.url, UpdateFrom: source.from, UpdateProxy: proxyShown(source.proxy)}
+		AutoUpdateNodes: u.nodesEnabledLocked(), UpdateURL: source.url, UpdateFrom: source.from, UpdateProxy: proxyShown(source.proxy),
+		Process: u.h.process(time.Now())}
 	if p := u.developmentProgress; p != nil && p.Phase == u.state {
 		progress := *p
 		progress.ElapsedSeconds = max(progress.ElapsedSeconds, int64(time.Since(u.developmentStarted)/time.Second))
@@ -862,6 +906,19 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		if u.newestImage != "" {
 			v.Latest = &latestView{Version: u.newestImage, Newer: update.NewerVersion(u.newestImage, u.h.version)}
 		}
+	}
+	v.Upgrade = u.upgradeStatus
+	v.State = controlledUpdateState(v.State, v.Upgrade)
+	if u.candidateBlockedLocked(u.release) {
+		v.CanUpdate = false
+		v.Error = su(l, "upgrade_checks_blocked")
+		if u.upgradeProblem != "" {
+			v.Error = su(l, u.upgradeProblem)
+		}
+	}
+	if v.Upgrade != nil && v.Upgrade.Attempt != nil && v.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked {
+		v.Error = su(l, "broadcast_recovery")
+		v.CanUpdate = false
 	}
 	return v
 }

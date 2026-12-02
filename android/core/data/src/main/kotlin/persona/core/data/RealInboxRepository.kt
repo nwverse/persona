@@ -5,8 +5,10 @@ import persona.core.contracts.CoreText.Key
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.InboxEvent
 import persona.core.contracts.LarkEvent
+import persona.core.contracts.ManagersEvent
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.InboxStoredSources
 import persona.core.domain.inbox.InboxInteraction
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.sort.AgentPreferences
@@ -35,6 +37,14 @@ private const val WINDOW_SNAPSHOT_ENVELOPE_BYTES = 4L * 1024
 
 /** With a hub, polling only backs up its invalidation events. */
 private const val HUB_INBOX_POLL_MILLIS = 300_000L
+
+/** The whole response's source-presence fact; absent, null, or malformed is unknown, never an empty archive (#17399). */
+private fun storedSourcesOf(body: JsonObject): InboxStoredSources? {
+    val sources = body["stored_sources"] as? JsonObject ?: return null
+    val lark = (sources["lark"] as? JsonPrimitive)?.booleanOrNull ?: return null
+    val mail = (sources["mail"] as? JsonPrimitive)?.booleanOrNull ?: return null
+    return InboxStoredSources(lark, mail)
+}
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class RealInboxRepository(
@@ -91,6 +101,14 @@ class RealInboxRepository(
     private val groupNames = InboxGroupNames()
     // The items last written to the list snapshot, so an unchanged list is not written again.
     private var savedItems: Pair<String, JsonArray>? = null
+    /** The hub's list as it last answered it, before local marks, and the cursor naming it; under [refreshLock]. */
+    private var heldList: HeldInboxList? = null
+    /**
+     * Moves on when the managers may have changed (a `managers` push, or a connection lost meanwhile): the merged delta
+     * asks only the managers connected now, so it never removes a departed one's items, and only a whole list does.
+     */
+    private val heldListEpoch = java.util.concurrent.atomic.AtomicLong()
+    private var savedStoredSources: Pair<String, InboxStoredSources?>? = null
     private val sendLock = Mutex()
     private val personaLock = Mutex()
     private val personaRequests = mutableMapOf<String, String>()
@@ -107,8 +125,12 @@ class RealInboxRepository(
         if (restoredScope == transport.scope) return
         quietly { snapshots.restore<JsonObject>("${transport.scope}:inbox")?.let { data ->
             savedItems = transport.scope to JsonArray(data.array("items"))
+            val storedSources = storedSourcesOf(data)
+            savedStoredSources = transport.scope to storedSources
             val records = listed(data.array("items").map { it.jsonObject }, transport)
-            if (owns(transport)) completions.publish(records, data.array("items").map { it.jsonObject }, completions.epoch()) { state, restored -> state.copy(records = restored, loading = false) }
+            if (owns(transport)) completions.publish(records, data.array("items").map { it.jsonObject }, completions.epoch()) { state, restored ->
+                state.copy(records = restored, loading = false, storedSources = storedSources)
+            }
         } }
         restoredScope = transport.scope
     }
@@ -147,7 +169,7 @@ class RealInboxRepository(
             connection.current.collectLatest { transport ->
                 refreshLock.withLock {
                     completions.reset()
-                    current.update { it.copy(records = emptyList(), loading = false, error = null,
+                    current.update { it.copy(records = emptyList(), loading = false, error = null, storedSources = null,
                         contentSource = transport?.let(::LarkContentSource),
                         mutes = hubPreferences?.preferences?.value?.mutes?.let { m -> AgentPreferences(m.spaces, m.sessions, m.allowed) }
                             ?: AgentPreferences()) }
@@ -236,8 +258,14 @@ class RealInboxRepository(
                             windows.values.filter { it.users > 0 && !it.state.value.verified }
                         }
                         active.forEach { window -> launch { quietly { load(window, older = false) } } }
-                    } else invalidateWindows()
+                    } else {
+                        val _ = heldListEpoch.incrementAndGet()
+                        invalidateWindows()
+                    }
                 }
+            }
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                hub.events.filterIsInstance<ManagersEvent>().collect { val _ = heldListEpoch.incrementAndGet() }
             }
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 hub.events.collect { event ->
@@ -293,10 +321,18 @@ class RealInboxRepository(
         current.update { if (it.records.isEmpty()) it.copy(loading = true, error = null) else it }
         try {
             val started = completions.epoch()
-            val body = transport.inbox()
-            val data = body.array("items").map { it.jsonObject }
+            // Only what changed since the list held (docs/protocol/protocol.md "Inbox delta"): the whole list was megabytes
+            // on a busy hub, read and decoded again on every inbox event.
+            val epoch = heldListEpoch.get()
+            val held = heldList?.takeIf { it.scope == transport.scope && it.epoch == epoch }
+            val body = transport.inbox(held?.cursor ?: "0")
+            val data = inboxList(body, held?.items)
+            // A list read across a change of managers is not kept: the next read is whole.
+            heldList = body.optional("cursor")?.takeIf { heldListEpoch.get() == epoch }
+                ?.let { HeldInboxList(transport.scope, it, data, epoch) }
             // New items waiting for triage (#1773); an older hub sends no `triage`.
             val triage = InboxTriage.decode(body["triage"])
+            val storedSources = storedSourcesOf(body)
             val mute = if (hubPreferences == null) transport.mutes() else null
             if (!owns(transport)) return@withLock
             groupNames.refresh(data, transport)
@@ -313,7 +349,7 @@ class RealInboxRepository(
             outbox.value = saved.outbox
             completions.publish(records.map { item -> withLocalStatus(item, saved) }, data, started) { it, merged -> it.copy(records = merged,
                 mutes = mute?.let { m -> AgentPreferences(m.strings("spaces"), m.strings("sessions"), m.strings("allowed").toSet()) } ?: it.mutes,
-                loading = false, error = null, triage = triage, refreshes = it.refreshes + 1) }
+                loading = false, error = null, triage = triage, storedSources = storedSources, refreshes = it.refreshes + 1) }
             persistInbox(transport)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
@@ -385,9 +421,21 @@ class RealInboxRepository(
     private suspend fun persistInbox(transport: InboxAssistantTransport) = cacheLock.withLock {
         if (!owns(transport)) return@withLock
         val items = completions.cachedItems()
-        if (savedItems != transport.scope to items) {
-            snapshots.save("${transport.scope}:inbox", buildJsonObject { put("items", items) })
-            if (owns(transport)) savedItems = transport.scope to items
+        val storedSources = current.value.storedSources
+        if (savedItems != transport.scope to items || savedStoredSources != transport.scope to storedSources) {
+            snapshots.save("${transport.scope}:inbox", buildJsonObject {
+                put("items", items)
+                storedSources?.let { sources ->
+                    put("stored_sources", buildJsonObject {
+                        put("lark", sources.lark)
+                        put("mail", sources.mail)
+                    })
+                }
+            })
+            if (owns(transport)) {
+                savedItems = transport.scope to items
+                savedStoredSources = transport.scope to storedSources
+            }
         }
     }
 
@@ -1647,3 +1695,29 @@ class RealInboxRepository(
 }
 
 private fun JsonObject.strings(key: String): List<String> = array(key).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+
+private class HeldInboxList(val scope: String, val cursor: String, val items: List<JsonObject>, val epoch: Long)
+
+/**
+ * The hub's whole list from an answer asked with `since` (docs/protocol/protocol.md "Inbox delta"): a delta applied by
+ * (manager, id) to [held], the list its cursor named; otherwise the answer's own items. Each manager's items stay
+ * together in the managers' order, newest first and by id among items of the same moment.
+ */
+internal fun inboxList(body: JsonObject, held: List<JsonObject>?): List<JsonObject> {
+    val items = body.array("items").map { it.jsonObject }
+    if (held == null || (body["delta"] as? JsonPrimitive)?.booleanOrNull != true) return items
+    fun key(item: JsonObject) = item.string("manager") to item.string("id")
+    val gone = body.array("removed").mapNotNullTo(mutableSetOf()) { (it as? JsonObject)?.let(::key) }
+    val fresh = items.associateByTo(LinkedHashMap()) { key(it) }
+    val merged = held.filterNot { key(it) in gone }.map { fresh.remove(key(it)) ?: it } + fresh.values
+    val managers = mutableMapOf<String, Int>()
+    for (item in merged) item.string("manager").let { if (it !in managers) managers[it] = managers.size }
+    return merged.map { it to inboxItemTime(it) }
+        .sortedWith(compareBy<Pair<JsonObject, Instant?>> { managers.getValue(it.first.string("manager")) }
+            .thenByDescending(nullsFirst()) { it.second }
+            .thenBy { it.first.string("id") })
+        .map { it.first }
+}
+
+private fun inboxItemTime(item: JsonObject): Instant? =
+    item.optional("updated_at")?.let { runCatching { java.time.OffsetDateTime.parse(it).toInstant() }.getOrNull() }

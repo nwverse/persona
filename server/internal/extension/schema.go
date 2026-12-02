@@ -20,7 +20,7 @@ import (
 // ConfigMost is the largest configuration value kept.
 const ConfigMost = 64 << 10
 
-// Allowed configuration property section hints for grouping settings in clients.
+// Allowed section hints for grouping configuration fields and secrets in clients.
 const (
 	SectionConnection = "connection"
 	SectionChannel    = "channel"
@@ -98,6 +98,26 @@ var (
 	systems      = []string{"darwin", "linux", "windows"}
 	hostnameLike = lazyre.New(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 )
+
+type settingsSection struct {
+	value string
+}
+
+func (s *settingsSection) UnmarshalJSON(raw []byte) error {
+	var value *string
+	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+		return errors.New("section: a string")
+	}
+	if *value != "" && !slices.Contains(sections, *value) {
+		return fmt.Errorf("section %q: connection, channel, inbox or advanced", *value)
+	}
+	s.value = *value
+	return nil
+}
+
+func (s settingsSection) MarshalJSON() ([]byte, error) { return json.Marshal(s.value) }
+
+func (s settingsSection) String() string { return s.value }
 
 // ParseSchema reads a configuration schema, refusing anything outside the subset; nil, nil when raw is empty.
 func ParseSchema(raw json.RawMessage) (*Schema, error) {
@@ -251,9 +271,9 @@ func parseFieldMode(name string, raw json.RawMessage, at string, depth int, entr
 	var errs []error
 	errs = append(errs, str("title", &f.Title), str("description", &f.Description), str("format", &f.Format), str("pattern", &f.Pattern), str("x-confirm", &f.Confirm))
 	if raw, ok := m["section"]; ok {
-		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &f.Section) != nil {
-			errs = append(errs, errors.New("section: a string"))
-		}
+		var section settingsSection
+		errs = append(errs, json.Unmarshal(raw, &section))
+		f.Section = section.String()
 	}
 	var err error
 	if f.MinLength, err = count("minLength"); err != nil {
@@ -304,9 +324,6 @@ func parseFieldMode(name string, raw json.RawMessage, at string, depth int, entr
 	}
 	if f.Format != "" && !slices.Contains(formats, f.Format) {
 		return fail("format %q: uri, email, hostname, machine or launcher", f.Format)
-	}
-	if f.Section != "" && !slices.Contains(sections, f.Section) {
-		return fail("section %q: connection, channel, inbox or advanced", f.Section)
 	}
 	if raw, ok := m["x-os"]; ok {
 		if f.Format != "machine" {
@@ -513,7 +530,7 @@ func checkObject(fields []Field, raw json.RawMessage, at string, entry bool) err
 	}
 	for _, f := range fields {
 		v, ok := m[f.Name]
-		if !ok || string(v) == "null" {
+		if !ok || isJSONNull(v) {
 			if f.Required && f.Default == nil {
 				return fieldError(at+f.Name, i18n.Err("extension-status.schema_required"))
 			}
@@ -537,7 +554,7 @@ func (f *Field) check(raw json.RawMessage, at string) error {
 		return checkObject(f.Fields, raw, at+".", f.Entry)
 	case "array":
 		var items []json.RawMessage
-		if err := json.Unmarshal(raw, &items); err != nil {
+		if isJSONNull(raw) || json.Unmarshal(raw, &items) != nil || items == nil {
 			return i18n.Err("extension-status.schema_array")
 		}
 		if f.MinItems != nil && len(items) < *f.MinItems {
@@ -559,30 +576,34 @@ func (f *Field) check(raw json.RawMessage, at string) error {
 				}
 				return i18n.Err("extension-status.schema_item", i18n.Args{"count": i + 1, "err": err})
 			}
-			if f.UniqueItems && seen[string(item)] {
-				return i18n.Err("extension-status.schema_duplicate", i18n.Args{"count": i + 1})
+			if f.UniqueItems {
+				key := canonicalJSONKey(item)
+				if seen[key] {
+					return i18n.Err("extension-status.schema_duplicate", i18n.Args{"count": i + 1})
+				}
+				seen[key] = true
 			}
 			if entryList {
 				var row map[string]json.RawMessage
 				_ = json.Unmarshal(item, &row)
-				id := string(row[entryIDField])
+				var id string
+				_ = json.Unmarshal(row[entryIDField], &id)
 				if seenIDs[id] {
 					return fieldError(fmt.Sprintf("%s[%d].%s", at, i, entryIDField), i18n.ErrEnglish("extension-status.schema_entry_id_duplicate"))
 				}
 				seenIDs[id] = true
 			}
-			seen[string(item)] = true
 		}
 		return nil
 	case "boolean":
 		var b bool
-		if json.Unmarshal(raw, &b) != nil {
+		if isJSONNull(raw) || json.Unmarshal(raw, &b) != nil {
 			return i18n.Err("extension-status.schema_boolean")
 		}
 		return nil
 	case "integer", "number":
 		var n float64
-		if json.Unmarshal(raw, &n) != nil {
+		if isJSONNull(raw) || json.Unmarshal(raw, &n) != nil {
 			return i18n.Err("extension-status.schema_number")
 		}
 		if f.Type == "integer" && n != math.Trunc(n) {
@@ -596,7 +617,7 @@ func (f *Field) check(raw json.RawMessage, at string) error {
 		}
 	case "string":
 		var s string
-		if json.Unmarshal(raw, &s) != nil {
+		if isJSONNull(raw) || json.Unmarshal(raw, &s) != nil {
 			return i18n.Err("extension-status.schema_string")
 		}
 		n := utf8.RuneCountInString(s)
@@ -638,6 +659,22 @@ func (f *Field) check(raw json.RawMessage, at string) error {
 	return nil
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func canonicalJSONKey(raw json.RawMessage) string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return string(bytes.TrimSpace(raw))
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return string(bytes.TrimSpace(raw))
+	}
+	return string(b)
+}
+
 func sameJSON(a, b json.RawMessage) bool {
 	var x, y any
 	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
@@ -651,7 +688,12 @@ func sameJSON(a, b json.RawMessage) bool {
 // Effective is a configuration with the schema's defaults filled in where it has no value: what the plugin gets.
 func (s *Schema) Effective(raw json.RawMessage) json.RawMessage {
 	m := map[string]json.RawMessage{}
-	_ = json.Unmarshal(raw, &m)
+	if !isJSONNull(raw) {
+		_ = json.Unmarshal(raw, &m)
+	}
+	if m == nil {
+		m = map[string]json.RawMessage{}
+	}
 	if s != nil {
 		fill(s.Fields, m)
 	}
@@ -662,18 +704,27 @@ func (s *Schema) Effective(raw json.RawMessage) json.RawMessage {
 func fill(fields []Field, m map[string]json.RawMessage) {
 	for _, f := range fields {
 		v, ok := m[f.Name]
+		isNull := ok && isJSONNull(v)
 		if f.Type == "object" {
 			sub := map[string]json.RawMessage{}
-			if ok {
+			switch {
+			case ok && !isNull:
 				_ = json.Unmarshal(v, &sub)
+			case f.Default != nil:
+				_ = json.Unmarshal(f.Default, &sub)
+			}
+			if sub == nil {
+				sub = map[string]json.RawMessage{}
 			}
 			fill(f.Fields, sub)
 			if len(sub) > 0 {
 				m[f.Name], _ = json.Marshal(sub)
+			} else if (!ok || isNull) && f.Default != nil {
+				m[f.Name] = f.Default
 			}
 			continue
 		}
-		if (!ok || string(v) == "null") && f.Default != nil {
+		if (!ok || isNull) && f.Default != nil {
 			m[f.Name] = f.Default
 		}
 	}

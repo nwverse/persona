@@ -37,7 +37,7 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 		return s.toolTodoCreate(ctx, machine, self, args)
 	case "todo_update":
 		return s.toolTodoUpdate(ctx, machine, self, args)
-	case "todo_complete", "todo_reopen":
+	case "todo_complete", "todo_reopen", "task_complete", "task_reopen":
 		return s.toolTodoDone(ctx, machine, self, name, args)
 	case "todo_delete":
 		return s.toolTodoDelete(ctx, machine, self, args)
@@ -45,6 +45,8 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 		return s.toolTodoSplit(ctx, args)
 	case "todo_merge":
 		return s.toolTodoMerge(ctx, args)
+	case "todo_external_run":
+		return s.toolTodoExternalRun(ctx, args)
 	}
 	return "", fmt.Errorf("unknown tool %s", name)
 }
@@ -164,6 +166,14 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
+	if t.DoneAt == nil {
+		task, err := s.readinessPlan(ctx, t)
+		if err != nil {
+			s.logf("todo %s: read placement wait: %v", t.ID, err)
+		} else if reason := s.placementWaitReason(ctx, &task); reason != "" {
+			fmt.Fprintf(&b, "placement wait: %s\n", reason)
+		}
+	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
@@ -181,6 +191,16 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	}
 	if t.StartError != "" {
 		fmt.Fprintf(&b, "failed to start: %s\n", clip(oneLine(t.StartError), 200))
+	}
+	if t.ExternalRun != nil {
+		fmt.Fprintf(&b, "external run: %s/%s %s", t.ExternalRun.Source, clip(oneLine(string(t.ExternalRun.RunID)), 160), t.ExternalRun.Status)
+		if t.ExternalRun.Summary != "" {
+			fmt.Fprintf(&b, " — %s", clip(oneLine(t.ExternalRun.Summary), 200))
+		}
+		if t.ExternalRun.URL != "" {
+			fmt.Fprintf(&b, " (%s)", t.ExternalRun.URL)
+		}
+		fmt.Fprintf(&b, ", updated %s\n", t.ExternalRun.UpdatedAt.In(loc).Format(toolTimeLayout))
 	}
 	if t.RemindAt != nil && t.RemindedAt != nil {
 		fmt.Fprintf(&b, "reminder pushed %s\n", t.RemindedAt.In(loc).Format(toolTimeLayout))
@@ -204,7 +224,32 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if strings.TrimSpace(t.Notes) != "" {
 		b.WriteString("notes:\n" + clip(strings.TrimSpace(t.Notes), 4000) + "\n")
 	}
+	if n := t.Supervision.unconfirmedOwnerInstructions(t.Agents); t.DoneAt == nil && n > 0 &&
+		s.canReviewLedger(ctx, self, t, t.Supervision) {
+		fmt.Fprintf(&b, "unconfirmed_owner_instructions: %d\n", n)
+	}
+	if received := s.investigationReceivedFindings(t.ID); len(received) > 0 {
+		slices.SortFunc(received, func(a, b receivedFinding) int {
+			if order := strings.Compare(a.ParentID, b.ParentID); order != 0 {
+				return order
+			}
+			return strings.Compare(a.Finding.ID, b.Finding.ID)
+		})
+		body, err := json.Marshal(received)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "received_investigation_findings: %s\n", body)
+		b.WriteString("For explicit owner cancellation, its supervisor may use task_review verdict=cancelled with owner_cancel_decision_id from this follow-up and a note; it must also supervise the sources. This records owner abandonment on each source finding without completion. Otherwise the parent to-do's supervisor must dispose of each received finding with task_review verdict=findings and findings_review (for example, owner_drop_decision_id).\n")
+	}
 	if t.Supervision != nil {
+		if report := t.Supervision.Investigation; report != nil {
+			body, err := json.Marshal(report)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "investigation_findings: %s\n", body)
+		}
 		b.WriteString("done_when (current reports, not a task acceptance):\n")
 		for i, c := range t.Supervision.Criteria {
 			fmt.Fprintf(&b, "%d. [%s] %s", i+1, c.State, c.Criterion)
@@ -260,7 +305,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 				if _, earlier := earlierOutcomeSummary(t, d); earlier {
 					question = "Earlier phase outcome"
 				}
-				fmt.Fprintf(&b, "- %s → %s", clip(oneLine(question), 160), clip(oneLine(d.Choice), 160))
+				fmt.Fprintf(&b, "- [%s] %s → %s", d.ID, clip(oneLine(question), 160), clip(oneLine(d.Choice), 160))
 				if at, ok := completionOfDecision(d); ok {
 					_, earlier := earlierPhase(t, d)
 					phase := "current completion"
@@ -303,8 +348,6 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		PartOf             json.RawMessage `json:"part_of"`
 		After              json.RawMessage `json:"after"`
 		BlockedByPR        []string        `json:"blocked_by_pr"`
-		UnlockStage        string          `json:"unlock_stage"`
-		UnlockContracts    []string        `json:"unlock_contracts"`
 		RepositoryBindings json.RawMessage `json:"repository_bindings"`
 		TopicMessageID     string          `json:"topic_message_id"`
 	}
@@ -317,7 +360,8 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	}
 	if a.TopicMessageID != "" {
 		if a.Due != "" || a.Remind != "" || a.Priority != "" || a.Project != "" || a.Kind != "" ||
-			a.Audience != "" || a.DirectionID != "" || a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil {
+			a.Audience != "" || a.DirectionID != "" || a.PartOf != nil || a.After != nil || a.RepositoryBindings != nil ||
+			len(a.BlockedByPR) > 0 {
 			return "", errors.New("creating a Lark topic to-do takes only title, notes and topic_message_id")
 		}
 		run, ok := s.decidingTopicRun(ctx, machine, self, a.TopicMessageID)
@@ -328,6 +372,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			return todoNotAllowed(outcome, err)
 		}
 		return s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
+	}
+	if err := checkToolRepositoryRows(a.RepositoryBindings, "repository_bindings."); err != nil {
+		return "", err
 	}
 	bindings, err := parseCreateBindings(a.RepositoryBindings)
 	if err != nil {
@@ -364,24 +411,15 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if dir := strings.TrimSpace(a.DirectionID); dir != "" {
 		plan.DirectionID = &dir
 	}
-	var blockedByPR []string
-	var unlockStage string
-	var unlockContracts []string
-	if s.settings(ctx).todosV2On() {
-		if len(a.BlockedByPR) > 0 {
-			var prErr error
-			blockedByPR, prErr = parseBlockedByPRURLs(a.BlockedByPR)
-			if prErr != nil {
-				return "", prErr
-			}
-		}
-		var unlockErr error
-		unlockStage, unlockContracts, unlockErr = parseUnlockStageRule(a.UnlockStage, a.UnlockContracts)
-		if unlockErr != nil {
-			return "", unlockErr
+	cfg := s.settings(ctx)
+	var blockers todoBlockerBindings
+	if cfg.todosV2On() {
+		blockers, err = parseBlockedByPRURLs(a.BlockedByPR)
+		if err != nil {
+			return "", err
 		}
 	}
-	if s.settings(ctx).todosV2On() && strings.TrimSpace(a.ItemType) != "" {
+	if cfg.todosV2On() && strings.TrimSpace(a.ItemType) != "" {
 		it, err := todoItemType(a.ItemType)
 		if err != nil {
 			return "", err
@@ -403,92 +441,69 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", err
 	}
 	plan.PartOf, plan.After = links.PartOf, links.After
-	if cfg := s.settings(ctx); cfg.todosV2On() && plan.DirectionID == nil {
-		if callerConv := strings.TrimSpace(self); callerConv != "" && callerConv != cfg.Main && slices.Contains(cfg.Leaders, callerConv) {
-			dir := callerConv
-			plan.DirectionID = &dir
-		} else if plan.PartOf != nil && *plan.PartOf != "" {
-			if parent, ok := s.todoNow(*plan.PartOf); ok {
-				if parentDir := strings.TrimSpace(parent.DirectionID); parentDir != "" {
-					plan.DirectionID = &parentDir
-				}
-			}
-		}
-	}
+	row := newPlannedTodo(title, strings.TrimSpace(a.Notes), plan)
+	row.Kind = kind
 	if t, ok := s.openTodoLike(title, kind, plan); ok {
-		if bindings != nil {
-			return "", fmt.Errorf("to-do %s already exists; associations were not changed: read todo_repositories_get and edit with todo_repositories_set", t.ID)
+		if err := checkTodoCreateRetry(ctx, s.listTodoBlockers, t, row, bindings, blockers); err != nil {
+			return "", err
 		}
 		return "Already there, not created again: " + todoLine(t, now, loc), nil
 	}
+	leader, piece := false, false
 	if kind == db.KindConcern {
-		t, err := s.createConcern(ctx, title, strings.TrimSpace(a.Notes), plan, bindings)
-		if err != nil {
-			return "", fmt.Errorf("the concern could not be saved, nothing changed: %w", err)
+		if s.todoDB() == nil {
+			return "", fmt.Errorf("the concern could not be saved, nothing changed: %w", errConcernNoStore)
 		}
-		return "Concern recorded (it stays open until you report its outcome with concern_report): " + todoLine(t, now, loc), nil
+		row.Origin = cfg.Main
+	} else {
+		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
+			return todoNotAllowed(outcome, err)
+		}
+		leader = s.isLeader(ctx, self)
+		piece = !leader && row.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil
+		if leader || piece {
+			row.Origin, row.Quiet = self, s.quietTask(ctx, self)
+		}
 	}
-	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
-		return todoNotAllowed(outcome, err)
-	}
-	if s.isLeader(ctx, self) {
-		t, err := s.createDirectionTodo(ctx, self, title, strings.TrimSpace(a.Notes), plan, bindings)
-		if err != nil {
-			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
-		}
-		if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
-			s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
-		}
-		if len(t.After) > 0 {
-			s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
-		}
-		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + todoLine(t, now, loc) +
-			reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
-	}
-	if plan.PartOf != nil && *plan.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil {
-		// a piece the conversation will hand out itself: its own, so that task_plan's todo_id can run an Agent on it
-		t, err := s.createPieceTodo(ctx, self, title, strings.TrimSpace(a.Notes), plan, bindings)
-		if err != nil {
-			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
-		}
-		if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
-			s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
-		}
-		if len(t.After) > 0 {
-			s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
-		}
-		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
-			"): " + todoLine(t, now, loc), nil
-	}
-	t, err := s.createPlainTodo(ctx, title, strings.TrimSpace(a.Notes), plan, bindings)
+	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers)
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
-	if err := s.persistExternalPRBlockers(ctx, t.ID, blockedByPR); err != nil {
-		s.logf("todo %s: persist external_pr blockers: %v", t.ID, err)
+	switch {
+	case duplicate:
+		return "Already there, not created again: " + todoLine(t, now, loc), nil
+	case kind == db.KindConcern:
+		return "Concern recorded (it stays open until you report its outcome with concern_report): " + todoLine(t, now, loc), nil
+	case leader:
+		t, err = s.assignNewDirectionTodo(ctx, t)
+		if err != nil {
+			return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
+		}
+		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
+			"): " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
+	case piece:
+		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
+			"): " + todoLine(t, now, loc), nil
+	default:
+		return "Created: " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
 	}
-	if len(t.After) > 0 {
-		s.syncAfterBlockers(ctx, t.ID, t.After, unlockStage, unlockContracts)
-	}
-	return "Created: " + todoLine(t, now, loc) +
-		reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
 }
 
 func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
-		ID          string          `json:"id"`
-		Title       json.RawMessage `json:"title"`
-		Notes       json.RawMessage `json:"notes"`
-		Due         json.RawMessage `json:"due"`
-		Remind      json.RawMessage `json:"remind"`
-		Priority    json.RawMessage `json:"priority"`
-		Project     json.RawMessage `json:"project"`
-		Audience    json.RawMessage `json:"audience"`
-		DirectionID json.RawMessage `json:"direction_id"`
-		ItemType    json.RawMessage `json:"item_type"`
-		PartOf      json.RawMessage `json:"part_of"`
-		After       json.RawMessage `json:"after"`
+		ID           string             `json:"id"`
+		Title        json.RawMessage    `json:"title"`
+		Notes        json.RawMessage    `json:"notes"`
+		Due          json.RawMessage    `json:"due"`
+		Remind       json.RawMessage    `json:"remind"`
+		Priority     json.RawMessage    `json:"priority"`
+		Project      json.RawMessage    `json:"project"`
+		Audience     json.RawMessage    `json:"audience"`
+		DirectionID  json.RawMessage    `json:"direction_id"`
+		ItemType     json.RawMessage    `json:"item_type"`
+		PartOf       json.RawMessage    `json:"part_of"`
+		After        json.RawMessage    `json:"after"`
+		OutwardReply *outwardAnnotation `json:"outward_reply"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
@@ -498,6 +513,14 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
 	now, loc := time.Now(), s.location(ctx)
+	var outward outboundReply
+	if a.OutwardReply != nil {
+		var err error
+		outward, err = a.OutwardReply.reply(t, now)
+		if err != nil {
+			return "", err
+		}
+	}
 	var e db.TodoEdit
 	changed := false
 	for _, f := range []struct {
@@ -569,18 +592,27 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	}
 	e.PartOf, e.After = links.PartOf, links.After
 	changed = changed || !pieces.empty()
-	if !changed {
-		return "", errors.New("nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, part_of or after")
+	if !changed && a.OutwardReply == nil {
+		return "", errors.New("nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, part_of, after or outward_reply")
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	out, err := s.editTodo(ctx, t.ID, e)
-	if err != nil {
-		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", err)
+	out := t
+	if changed {
+		out, err = s.editTodo(ctx, t.ID, e)
+		if err != nil {
+			return "", fmt.Errorf("the change could not be saved, nothing changed: %w", err)
+		}
 	}
-	if e.After != nil {
-		s.syncAfterBlockers(ctx, out.ID, out.After, "", nil)
+	if a.OutwardReply != nil {
+		if _, err := s.prepareOutbound(ctx, outward, a.OutwardReply.SentAt); err != nil {
+			return "", fmt.Errorf("outward reply receipt not recorded; retry recording it without resending: %w", err)
+		}
+		if err := s.finishOutbound(ctx, outward, a.OutwardReply.SentAt); err != nil {
+			return "", fmt.Errorf("outward reply receipt not recorded; retry recording it without resending: %w", err)
+		}
+		out, _ = s.todoNow(t.ID)
 	}
 	return "Updated: " + todoLine(out, now, loc), nil
 }
@@ -590,7 +622,8 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if err != nil {
 		return "", err
 	}
-	complete := name == "todo_complete"
+	core := name == "task_complete" || name == "task_reopen"
+	complete := name == "todo_complete" || name == "task_complete"
 	now, loc := time.Now(), s.location(ctx)
 	if complete == (t.DoneAt != nil) {
 		return "Nothing to do, it already is: " + todoLine(t, now, loc), nil
@@ -598,39 +631,38 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	if complete && t.isConcern() {
 		return "", fmt.Errorf("%s is a concern: it closes only when you report its outcome to the user with concern_report", t.ID)
 	}
-	needsConfirm := todoHasWork(t)
+	approvalTool := "todo_reopen"
+	needsConfirm := todoHasWork(t, core || s.settings(ctx).todosV2On())
 	if complete {
+		approvalTool = "todo_complete"
 		if err := s.taskCloseActivityError(ctx, t, now); err != nil {
-			return "", s.taskCloseToolError(ctx, err)
+			return "", s.taskCloseToolError(ctx, err, taskCloseGuideComplete)
 		}
-		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self)
+		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self) || (core && externalRunActive(t.ExternalRun))
 	}
 	if needsConfirm {
 		key := "assistant-todos.reopen_card"
 		if complete {
 			key = "assistant-todos.complete_card"
 		}
-		said, err := s.confirmTodoCard(ctx, machine, self, name, i18n.T(s.lang(ctx), key, i18n.Args{"title": clip(t.Title, 80)}), args, t.ID)
+		said, err := s.confirmTodoCard(ctx, machine, self, approvalTool, i18n.T(s.lang(ctx), key, i18n.Args{"title": clip(t.Title, 80)}), args, t.ID)
 		if err != nil || said != "" {
 			return said, err
 		}
-	} else if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, "", t.Title, args); err != nil || !ok {
+	} else if ok, outcome, err := s.confirmOutbound(ctx, machine, self, approvalTool, "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
 	out, err := s.editTodoWithCloseActivity(ctx, t.ID, db.TodoEdit{Done: &complete}, complete)
 	if err != nil {
-		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", s.taskCloseToolError(ctx, err))
+		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", s.taskCloseToolError(ctx, err, taskCloseGuideComplete))
 	}
-	if complete && s.settings(ctx).todosV2On() {
+	if complete && s.supervisedTaskRecoveryEnabled(ctx) {
 		if recErr := s.ResetSupervisedTaskRecovery(ctx, t.ID); recErr != nil {
-			s.logf("todo %s: reset todos_v2 restart recovery: %v", t.ID, recErr)
-		}
-		if _, blkErr := s.ReconcileTodoBlockers(ctx, t.ID); blkErr != nil {
-			s.logf("todo %s: reconcile todos_v2 blockers: %v", t.ID, blkErr)
+			s.logf("todo %s: reset restart recovery: %v", t.ID, recErr)
 		}
 	}
 	if complete {
-		return "Completed: " + todoLine(out, now, loc), nil
+		return "Completed: " + todoLine(out, now, loc) + s.supervisorBacklogHint(ctx, self, out.ID), nil
 	}
 	return "Reopened: " + todoLine(out, now, loc), nil
 }
@@ -658,8 +690,12 @@ func (s *Service) toolTodoDelete(ctx context.Context, machine, self string, args
 // model is told (nothing changed).
 func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summary string, args json.RawMessage, todoID string) (string, error) {
 	now := time.Now().UTC()
+	class := proto.DecisionDirection
+	if tool == "todo_delete" {
+		class = proto.DecisionIrreversible
+	}
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission, ToolName: tool,
-		Summary: summary, ToolInput: args, SessionTitle: "Persona", CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
+		Summary: summary, ToolInput: args, SessionTitle: "Persona", DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
 	}
@@ -739,8 +775,8 @@ func todoHasAgents(t Todo) bool {
 }
 
 // todoHasWork: t is a task or agents work on it, so reopening it still confirms.
-func todoHasWork(t Todo) bool {
-	return t.Origin != "" || t.Supervision != nil || todoHasAgents(t)
+func todoHasWork(t Todo, todosV2 bool) bool {
+	return t.Origin != "" || t.Supervision != nil || todoHasAgents(t) || todosV2 && externalRunActive(t.ExternalRun)
 }
 
 // todoCompleteCrossSession reports whether caller session self is completing a to-do owned or supervised
@@ -761,6 +797,9 @@ func todoCompleteCrossSession(t Todo, self string) bool {
 // (health-space outbound confirmation still runs via confirmOutbound).
 func (s *Service) todoCompleteNeedsConfirm(ctx context.Context, t Todo, self string) bool {
 	if todoCompleteCrossSession(t, self) {
+		return true
+	}
+	if s.settings(ctx).todosV2On() && externalRunActive(t.ExternalRun) {
 		return true
 	}
 	return s.todoHasActiveAgents(ctx, t)
@@ -839,6 +878,9 @@ func todoLine(t Todo, now time.Time, loc *time.Location) string {
 	}
 	if t.Responsible != nil {
 		fmt.Fprintf(&b, " · responsible %s: %s", t.Responsible.Kind, clip(oneLine(t.Responsible.Name), 80))
+	}
+	if t.ExternalRun != nil {
+		fmt.Fprintf(&b, " · external run %s/%s %s", t.ExternalRun.Source, clip(oneLine(string(t.ExternalRun.RunID)), 80), t.ExternalRun.Status)
 	}
 	return b.String()
 }

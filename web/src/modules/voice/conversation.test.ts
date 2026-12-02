@@ -48,6 +48,7 @@ class FakeAudio implements VoiceAudio {
   muted = false;
   rate = 0;
   played: number[] = [];
+  replies: boolean[] = [];
   clears = 0;
   cues: string[] = [];
   cancelsEcho: boolean | undefined = true;
@@ -70,6 +71,9 @@ class FakeAudio implements VoiceAudio {
   }
   play(pcm: ArrayBuffer) {
     this.played.push(pcm.byteLength);
+  }
+  reply(open: boolean) {
+    this.replies.push(open);
   }
   clear() {
     this.clears++;
@@ -102,6 +106,9 @@ class Clock {
   clear = (id: unknown) => {
     this.timers = this.timers.filter((t) => t.id !== id);
   };
+  get pending(): number {
+    return this.timers.length;
+  }
   advance(ms: number) {
     const until = this.now + ms;
     for (;;) {
@@ -196,6 +203,24 @@ describe("a voice call", () => {
     expect(audio.played).toEqual([960, 960]);
     last().frame({ type: "clear" });
     expect(audio.clears).toBe(1);
+  });
+
+  it("forwards protocol-2 reply boundaries to audio, ignores unknown states, and clears mid-reply", async () => {
+    const { audio, last } = await connected();
+    last().frame({ type: "reply", state: "start" });
+    last().pcm(960);
+    last().frame({ type: "reply", state: "pause" });
+    last().frame({ type: "reply", state: "end" });
+    expect(audio.replies).toEqual([true, false]);
+    expect(audio.played).toEqual([960]);
+
+    // Interrupted mid-reply: server sends clear before reply{end}.
+    last().frame({ type: "reply", state: "start" });
+    last().pcm(960);
+    last().frame({ type: "clear" });
+    last().frame({ type: "reply", state: "end" });
+    expect(audio.clears).toBe(1);
+    expect(audio.replies).toEqual([true, false, true, false]);
   });
 
   it("is speaking while the voice plays, and the orb interrupts it", async () => {
@@ -455,6 +480,114 @@ describe("a voice call", () => {
     sock.frame({ type: "transcript", id: "a9", role: "assistant", text: "late", final: true });
     expect(call.getSnapshot().captions).toEqual([]);
   });
+
+  it("does not open a premature socket or overwrite voice when changeVoice runs during begin()", async () => {
+    const sockets: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const clock = new Clock();
+    let finishModel!: (pick: ModelPick) => void;
+    const call = new VoiceConversation({
+      mid: "m",
+      sid: "s",
+      extensionID: "voice",
+      deps: {
+        socketURL: () => "ws://127.0.0.1/api/v1/extensions/voice/ws?token=t",
+        openSocket: (url) => {
+          const s = new FakeSocket(url);
+          sockets.push(s);
+          return s;
+        },
+        audio: () => audio,
+        probe: async () => 503,
+        resolveModel: () => new Promise<ModelPick>((resolve) => { finishModel = resolve; }),
+        voice: () => "soft",
+        session: () => ({ machine_id: "m", session_id: "s" }) as Session,
+        now: () => clock.now,
+        setTimer: clock.set,
+        clearTimer: clock.clear,
+      },
+    });
+
+    const starting = call.begin();
+    await flush();
+    call.changeVoice("calm");
+    expect(sockets).toHaveLength(0);
+
+    finishModel({ ok: true, model: "rt/m1" });
+    await starting;
+    expect(sockets).toHaveLength(1);
+    sockets[0].open();
+    expect(sockets[0].texts()[0]).toMatchObject({ type: "start", model: "rt/m1", voice: "calm" });
+  });
+
+  it("ignores a stale probe from an ended call after restart()", async () => {
+    const sockets: FakeSocket[] = [];
+    const clock = new Clock();
+    let finishProbe!: (status: number | null) => void;
+    let finishSecondAudio!: () => void;
+    let audioCount = 0;
+    const call = new VoiceConversation({
+      mid: "m",
+      sid: "s",
+      extensionID: "voice",
+      deps: {
+        socketURL: () => "ws://127.0.0.1/api/v1/extensions/voice/ws?token=t",
+        openSocket: (url) => {
+          const s = new FakeSocket(url);
+          sockets.push(s);
+          return s;
+        },
+        audio: () => {
+          const a = new FakeAudio();
+          audioCount++;
+          if (audioCount === 2) {
+            const origStart = a.start.bind(a);
+            a.start = async (o) => {
+              await new Promise<void>((resolve) => { finishSecondAudio = resolve; });
+              await origStart(o);
+            };
+          }
+          return a;
+        },
+        probe: () => new Promise<number | null>((resolve) => { finishProbe = resolve; }),
+        resolveModel: async () => ({ ok: true, model: "rt/m1" }),
+        voice: () => "soft",
+        session: () => ({ machine_id: "m", session_id: "s" }) as Session,
+        now: () => clock.now,
+        setTimer: clock.set,
+        clearTimer: clock.clear,
+      },
+    });
+
+    await call.begin();
+    sockets[0].drop();
+    call.end({ kind: "lost" });
+
+    const restarting = call.restart();
+    await flush();
+    expect(call.getSnapshot().phase).toEqual({ kind: "connecting" });
+
+    // Stale 401 probe from the previous ended call must not kill the restarted call.
+    finishProbe(401);
+    await flush();
+    expect(call.getSnapshot().phase).toEqual({ kind: "connecting" });
+
+    finishSecondAudio();
+    await restarting;
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    sockets[1].frame(READY);
+    expect(call.getSnapshot().phase).toEqual({ kind: "live", state: "listening" });
+  });
+
+  it("cancels the hearing timer when a final user caption arrives", async () => {
+    const { clock, last } = await connected();
+    const baseline = clock.pending;
+    last().frame({ type: "transcript", id: "u1", role: "user", text: "hel", final: false });
+    expect(clock.pending).toBe(baseline + 1);
+    last().frame({ type: "transcript", id: "u1", role: "user", text: "hello", final: true });
+    expect(clock.pending).toBe(baseline);
+  });
 });
 
 describe("the uplink", () => {
@@ -478,4 +611,23 @@ describe("the call's model", () => {
     expect(pickModel({ model: "voice-retired" }, { models: [] })).toEqual({ ok: true, model: "voice-retired" });
     expect(pickModel({}, null)).toEqual({ ok: true });
   });
+});
+
+it.each([
+  [true, false, true],
+  [true, true, false],
+  [true, undefined, false],
+  [false, false, false],
+  [undefined, false, false],
+])("offers tap interruption for streaming %s and echo cancellation %s: %s", async (streaming, cancelsEcho, expected) => {
+  const { call, audio, last } = setup();
+  audio.cancelsEcho = cancelsEcho;
+  await call.begin();
+  last().open();
+  last().frame({ ...READY, streaming_tts: streaming });
+  expect(call.getSnapshot().mustTapToInterrupt).toBe(expected);
+  call.interruptSpeech();
+  expect(last().texts().at(-1)).toEqual({ type: "interrupt" });
+  last().drop();
+  expect(call.getSnapshot().mustTapToInterrupt).toBe(false);
 });

@@ -46,7 +46,7 @@ test('every quick filter keeps its complete localized accessible label and appli
  const labelSource=source.match(/const QUICK_LABELS: Record<string,string> = (\{[^;]+\});/)[1];
  const labels=vm.runInNewContext('('+labelSource+')');
  assert.deepEqual(Array.from(vm.runInNewContext(keys)),['all','needsYou','unread','working','backgroundWaiting','feishu','terminal']);
- assert.deepEqual({...labels},{all:'all',needsYou:'needs_you',unread:'agent_group_unread',working:'working',backgroundWaiting:'agent_group_background',feishu:'agent_source_lark_group',terminal:'terminal'});
+ assert.deepEqual({...labels},{all:'all',needsYou:'needs_you',unread:'agent_group_done',working:'working',backgroundWaiting:'agent_group_background',feishu:'agent_source_lark_group',terminal:'terminal'});
  assert.match(source,/!known \|\| key === 'all' \|\| key === this\.workspace\.quickFilter \|\| Wire.number\(counts,key\)>0/);
  assert.match(filters,/ForEach\(this.shownQuickFilters,[\s\S]*Button\(\{ type: ButtonType.Capsule \}\)[\s\S]*Text\(tr\(QUICK_LABELS\[key\]\)/);
  assert.match(filters,/accessibilityText\(tr\(QUICK_LABELS\[key\]\)\)/);
@@ -70,7 +70,7 @@ test('magnified project and Agent views keep symbols inside their slots and give
  }
  assert.match(projects, /this\.narrowOutline\(\)[\s\S]{0,120}Column\(\{space:3\}\)[\s\S]{0,110}Text\(line\.tree!\.title\)/);
  assert.match(projects, /GridRow\(\{columns:this\.narrowOutline\(\) \? 1 : 2/);
- assert.match(agents, /Text\(tr\(QUICK_LABELS\[key\]\)\)\.fontSize\(Tokens\.interfaceFontVp\(15,this\.environment\.fontScale\)\)/);
+ assert.match(agents, /Text\(tr\(QUICK_LABELS\[key\]\)\)\.fontSize\(Tokens\.interfaceFontVp\(this\.compactRoot \? 14 : 15,\s*this\.environment\.fontScale\)\)/);
  assert.match(picker, /TextInput\(\{text:this\.address[^\n]+\.height\(PhoneStyle\.groupedRowHeight\(nativeEnvironment\.fontScale\)\)\.fontSize\(Tokens\.interfaceFontVp\(13,nativeEnvironment\.fontScale\)\)/);
  assert.match(launch, /width\(this\.agentSize\(144,181\.67\)\)\.height\(this\.machineCardHeight\(row\)\)/);
  assert.match(launch, /Wire\.text\(row\.data\(\),'hostname'\) \|\| tr\('online'\)/);

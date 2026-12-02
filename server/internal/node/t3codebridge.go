@@ -2,6 +2,8 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,9 +38,16 @@ import (
 //     documents for scripts on the host. These run with the machine owner's authority, as T3 Code's own clients do, so
 //     a thread in any mode takes them. A session issued with `t3 auth session issue` carries T3 Code's narrowest mode
 //     ceiling (approval-required), which would refuse sends to threads in the default full-access mode.
+//   - A start with no first message opens a session that waits for one: that message starts the thread, which goes on
+//     under the same session id (t3codebridge_waiting.go).
+//   - A message with pictures goes through T3 Code's MCP attachment tools instead, sent with a full-access session the
+//     bridge signs in for that message and revokes after (t3codebridge_pictures.go).
 //
-// What T3 Code does not expose to outside clients stays in T3 Code: permission approvals (its MCP tools cannot answer
-// one), rewinds, worktree management and mode changes. A thread waiting on one shows as blocked in Persona.
+//   - It reads what a live thread waits on, so a thread that asks shows as Needs you, and raises its questions as cards
+//     where T3 Code takes the bridge's answer (t3codebridge_questions.go).
+//
+// What T3 Code does not let the bridge do stays in T3 Code: approvals (its MCP tools cannot answer one), answers in a
+// thread above the bridge's mode ceiling, rewinds, worktree management and mode changes.
 
 // t3codeRuntimeID is the runtime id the T3 Code bridge registers with (and its sessions' space kind and host).
 const t3codeRuntimeID = proto.EngineT3Code
@@ -355,7 +366,11 @@ type t3codeBridge struct {
 	threadOf map[string]string             // Persona session_id -> T3 thread id
 	projects map[string]t3codeProject      // T3 project id -> project
 	threads  map[string]t3codeThreadListed // T3 thread id -> last listed
+	asks     map[string]*t3codeAsk         // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
+	waiting  map[string]*t3codeWaiting     // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
 	pushed   string                        // last marshalled sessions list
+
+	firstMu sync.Mutex // one first message to a waiting session at a time (t3codebridge_waiting.go)
 }
 
 // t3codeProject is a project as t3_project_list answers it (the fields the bridge reads).
@@ -380,6 +395,10 @@ type t3codeThreadListed struct {
 	ItemCount          int    `json:"itemCount"`
 	Settled            bool   `json:"settled"`
 	UpdatedAt          string `json:"updatedAt"`
+
+	// pending is how many approvals and questions the thread waits on (its read's pendingRequestCount), read for live
+	// threads only; nil when not read or from a server that does not count them.
+	pending *int
 }
 
 func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *t3codeBridge {
@@ -391,6 +410,8 @@ func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *
 		threadOf: map[string]string{},
 		projects: map[string]t3codeProject{},
 		threads:  map[string]t3codeThreadListed{},
+		asks:     map[string]*t3codeAsk{},
+		waiting:  map[string]*t3codeWaiting{},
 	}
 }
 
@@ -439,7 +460,8 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 	}
 }
 
-// refresh lists T3 Code's projects and threads and pushes them as sessions when they changed.
+// refresh lists T3 Code's projects and threads, with what the live ones wait on, pushes them as sessions when they
+// changed, and keeps the cards of their questions up to date.
 func (b *t3codeBridge) refresh(ctx context.Context) error {
 	projects, err := b.listProjects(ctx)
 	if err != nil {
@@ -449,19 +471,26 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	b.readPending(ctx, threads)
+	defer b.syncQuestions(ctx, threads)
 	threadOf := map[string]string{}
 	byID := map[string]t3codeThreadListed{}
 	out := make([]map[string]any, 0, len(threads))
+	b.mu.Lock()
+	opened := b.openedLocked()
 	for _, th := range threads {
 		row, sid := mapT3CodeThread(th, projects[th.ProjectID])
 		if sid == "" {
 			continue
 		}
+		if own := opened[th.ThreadID]; own != "" { // its first message went to a waiting session: it goes on under that id
+			row["session_id"], sid = own, own
+		}
 		out = append(out, row)
 		threadOf[sid] = th.ThreadID
 		byID[th.ThreadID] = th
 	}
-	b.mu.Lock()
+	out = append(out, b.waitingRowsLocked(threadOf, byID)...)
 	b.threadOf, b.projects, b.threads = threadOf, projects, byID
 	b.mu.Unlock()
 	if raw, err := json.Marshal(out); err == nil && string(raw) != b.pushed {
@@ -518,13 +547,27 @@ func (b *t3codeBridge) listThreads(ctx context.Context) ([]t3codeThreadListed, e
 	return out, nil
 }
 
-// t3codeSessionID is the Persona session id of a T3 thread: "t3code-" and its id, "" when that is no valid id.
+// t3codeSessionID is the Persona session id of a T3 thread: "t3code-" and its id, "" when that is no valid id. A thread
+// T3 Code launches for an MCP caller, every `t3 thread start` among them, has the id "mcp:" and a UUID, and ":" is not
+// a session id's: each character a session id does not take becomes "_", and the first 8 hex digits of the id's
+// SHA-256 follow, so two thread ids never share a session id ("t3code-mcp_<uuid>-<hash>").
 func t3codeSessionID(threadID string) string {
 	id := strings.TrimSpace(threadID)
 	if id == "" {
 		return ""
 	}
 	sid := "t3code-" + id
+	if runtimeIDRe.MatchString(sid) {
+		return sid
+	}
+	safe := strings.Map(func(r rune) rune {
+		if r < utf8.RuneSelf && (r == '_' || r == '.' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return r
+		}
+		return '_'
+	}, id)
+	sum := sha256.Sum256([]byte(id))
+	sid = "t3code-" + safe + "-" + hex.EncodeToString(sum[:4])
 	if !runtimeIDRe.MatchString(sid) {
 		return ""
 	}
@@ -571,13 +614,22 @@ func t3codeMode(runtimeMode, interactionMode string) string {
 	return ""
 }
 
-// t3codeStatus is the Persona status of a thread's status (idle, or its latest run's).
-func t3codeStatus(status string, items int) string {
+// t3codeStatus is the Persona status of a thread's status (idle, or its latest run's) and the approvals and questions
+// it waits on (nil: not known). A run that asks keeps running in T3 Code, so only the count says it waits on the user;
+// "waiting" is background work the run still holds (T3 Code's threadStatus). From a server that does not count, the
+// count is nil and "waiting" stays the only sign of one.
+func t3codeStatus(status string, items int, pending *int) string {
+	if pending != nil && *pending > 0 {
+		return proto.StatusBlocked
+	}
 	switch status {
 	case "preparing", "queued", "starting", "running":
 		return proto.StatusWorking
 	case "waiting":
-		return proto.StatusBlocked // an approval or a question, answered in T3 Code
+		if pending != nil {
+			return proto.StatusWorking
+		}
+		return proto.StatusBlocked
 	case "interrupted", "cancelled":
 		return proto.StatusInterrupted
 	case "completed", "failed", "rolled_back":
@@ -607,7 +659,7 @@ func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (map[string]any, st
 		"session_id": sid,
 		"title":      title,
 		"cwd":        cwd,
-		"status":     t3codeStatus(th.Status, th.ItemCount),
+		"status":     t3codeStatus(th.Status, th.ItemCount, th.pending),
 		"updated_at": updated,
 		"rev":        updated.UnixMilli(),
 		"agent":      t3codeAgent(th.ProviderInstanceID),

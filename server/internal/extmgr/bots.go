@@ -34,8 +34,12 @@ import (
 // BotsConfig is hub.json "bots".
 type BotsConfig struct {
 	Feishu FeishuBotConfig `json:"feishu,omitempty"`
-	// Endpoints are the explicit Agents → Bots registrations; no structured session is inferred to be a bot.
+	// Endpoints are the explicit Agents → Bots registrations; no structured session is inferred to be a bot. An entry
+	// binds an exact Orca session (session_id) or an Orca bot (bot_id, followed to each new Home Chat).
 	Endpoints []agents.BotRegistration `json:"endpoints,omitempty"`
+	// Discovery is "off" to find no Orca bots on the computers (orcabots.go); anything else, or nothing, finds them
+	// through each computer's local Orca (bots.roster). Endpoints registered by hand are kept either way.
+	Discovery string `json:"discovery,omitempty"`
 }
 
 // FeishuBotConfig: the app's credentials, for those who would rather keep them in manager.json (0600) than enter them in
@@ -135,6 +139,11 @@ type BotFeatures struct {
 	// Off by default, and for settings saved before it (they have no such key): the answer goes to the owner's private
 	// chat first, and into the group only when the owner presses its button (the lark module's read_held.go).
 	ReadGroupDirect bool `json:"read_group_direct"`
+	// AgentDone: ordinary background-agent completions (not failed, blocked, or awaiting reply) are also pushed to
+	// the Feishu bot DM (coalesced into a digest card). Off by default, and for settings saved before it: then
+	// pushes still deliver notify_user, reminders, failed/blocked/needs-reply agent cards, and scheduled mirrors,
+	// without flooding the chat with routine completion cards.
+	AgentDone bool `json:"agent_done"`
 }
 
 var defaultBotFeatures = BotFeatures{Main: true, Cards: true, Reports: true, TopicCot: true}
@@ -207,6 +216,8 @@ type botHub struct {
 	guestAsks []botGuestAsk
 	// answerFiles keeps prepared long replies across retries and hub restarts.
 	answerFiles botAnswerFiles
+	// viewLink caches a recently minted read-only view link token for owner DM cards (bots_view_links.go).
+	viewLink botViewLinkCache
 	// line is closed once the last message taken has been handed to the assistant (botMessage): they go in the
 	// order they came.
 	line chan struct{}

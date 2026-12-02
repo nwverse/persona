@@ -10,7 +10,7 @@ import (
 )
 
 // A supervised task waiting for review, after its agent stopped with lastText as its last reply. The done judge says
-// it finished, so the ledger is in pending_review; the guard scans the review fields and that reply.
+// it finished, so the ledger is in pending_review.
 func guardedReviewTask(t *testing.T, lastText string) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedService(t)
@@ -41,51 +41,24 @@ func metChecks() []ReviewCheck {
 	}
 }
 
-// #12026 case 1: the agent's result is blocked on information only the owner has; a bare accepted is refused and the
-// error names needs_user, and nothing is written to the task.
-func TestAcceptGuardRefusesOwnerOnlyBlocker(t *testing.T) {
-	s, _, todo := guardedReviewTask(t, "Session not found: that id looks like a ChatGPT workspace id, not a session id. "+
-		"Please provide the session title or time so I can find the right one.")
-	ctx := context.Background()
-
-	raw := reviewRaw(t, todo.ID, map[string]any{"verdict": "accepted", "note": "agent asked the owner for the right id",
-		"checks": metChecks()})
-	_, err := s.runTool(ctx, "server", "conv1", "task_review", raw)
-	if err == nil || !strings.Contains(err.Error(), "bare accepted refused") ||
-		!strings.Contains(err.Error(), "needs_user") || !strings.Contains(err.Error(), "only_owner_knows") {
-		t.Fatalf("owner-only blocker accepted: %v", err)
-	}
-	cur := todoNow(s, todo.ID)
-	if cur.DoneAt != nil || cur.Supervision.State != reviewPending || len(cur.Supervision.Reviews) != 0 {
-		t.Fatalf("a refused review changed the task: %+v", cur.Supervision)
-	}
-
-	// The Chinese wording fires the same signal.
-	raw = reviewRaw(t, todo.ID, map[string]any{"verdict": "accepted",
-		"note": "只有用户知道正确的会话 ID，等用户提供", "checks": metChecks()})
-	if _, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err == nil ||
-		!strings.Contains(err.Error(), "bare accepted refused") {
-		t.Fatalf("Chinese owner-only wording accepted: %v", err)
-	}
-}
-
-// #12026 case 2: a read-only evaluation came back inconclusive / partly effective; a bare accepted is refused and the
-// error names user_check, needs_user and a follow-up to-do.
-func TestAcceptGuardRefusesInconclusiveResult(t *testing.T) {
-	s, _, todo := guardedReviewTask(t, "Eval finished: Inconclusive. One question still retrieves the wrong page, and most "+
-		"of the skill changes showed no effect or the opposite effect.")
-	ctx := context.Background()
-
-	raw := reviewRaw(t, todo.ID, map[string]any{"verdict": "accepted",
-		"note":   "the before/after eval is Inconclusive and partially done; the owner should decide what is next",
-		"checks": metChecks()})
-	_, err := s.runTool(ctx, "server", "conv1", "task_review", raw)
-	if err == nil || !strings.Contains(err.Error(), "bare accepted refused") ||
-		!strings.Contains(err.Error(), "user_check") || !strings.Contains(err.Error(), "follow-up to-do") {
-		t.Fatalf("inconclusive result accepted: %v", err)
-	}
-	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision.State != reviewPending {
-		t.Fatalf("a refused review changed the task: %+v", cur.Supervision)
+func TestAcceptGuardLeavesReviewProseToSupervisor(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, note string
+	}{
+		{"quoted owner question", "The old flow said: Please provide the session title to continue.", "Replaced the old flow"},
+		{"evaluation result", "The experiment was inconclusive. The report records why.", "The report fulfills the task"},
+		{"quoted status line", "The old report contained:\n- Status: blocked\nThe issue is now fixed.", "Verified the replacement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := guardedReviewTask(t, tc.reply)
+			raw := reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "note": tc.note, "checks": metChecks()})
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", raw); err != nil {
+				t.Fatalf("review refused based on prose: %v", err)
+			}
+			if cur := todoNow(s, todo.ID); cur.DoneAt == nil || cur.Supervision.State != reviewAccepted {
+				t.Fatalf("acceptance did not close the task: %+v", cur.Supervision)
+			}
+		})
 	}
 }
 
@@ -199,22 +172,6 @@ func TestAcceptGuardStructuredContractKeepsOpenDecision(t *testing.T) {
 	}
 }
 
-// An explicit non-done closeout status in the agent's report refuses the bare accept, while a report whose status is
-// done (or that has no status line) does not.
-func TestAcceptGuardRefusesNonDoneCloseout(t *testing.T) {
-	s, _, todo := guardedReviewTask(t, "### Persona 工作报告\n- Status: not_done\n- Did: reproduced the crash, no fix yet")
-	ctx := context.Background()
-	raw := reviewRaw(t, todo.ID, map[string]any{"verdict": "accepted", "note": "closing it", "checks": metChecks()})
-	_, err := s.runTool(ctx, "server", "conv1", "task_review", raw)
-	if err == nil || !strings.Contains(err.Error(), "closeout") || !strings.Contains(err.Error(), "rework") {
-		t.Fatalf("a not_done closeout was accepted: %v", err)
-	}
-
-	if matched, _ := acceptGuardBlock("### Persona 工作报告\n- Status: done\n- Did: fixed and merged"); matched != "" {
-		t.Fatalf("a done closeout tripped the guard: %s", matched)
-	}
-}
-
 // A clean, finished result with no bad-result signals accepts and closes exactly as before.
 func TestAcceptGuardPassesCleanDone(t *testing.T) {
 	s, _, todo := guardedReviewTask(t, "Fixed the crash and merged the PR: https://github.com/o/r/pull/901, light and dark screenshots attached.")
@@ -233,9 +190,8 @@ func TestAcceptGuardPassesCleanDone(t *testing.T) {
 	}
 }
 
-// The two ways out of a refused accept both work: needs_user keeps the task in the owner's queue as a decision, and
-// accepted with user_check keeps it there with a "Please verify" card.
-func TestAcceptGuardAllowsNeedsUserAndUserCheck(t *testing.T) {
+// A structured needs_user review keeps the task open as an owner decision.
+func TestAcceptGuardAllowsNeedsUser(t *testing.T) {
 	s, _, todo := guardedReviewTask(t, "Inconclusive: the change had no measurable effect on retrieval; one question still fails.")
 	ctx := context.Background()
 
@@ -261,25 +217,36 @@ func TestAcceptGuardAllowsNeedsUserAndUserCheck(t *testing.T) {
 	}
 }
 
-// accepted with user_check: true is the guard's named way out for an inconclusive read-only result. It accepts the
-// review and keeps the to-do open with a "Please verify" ask for the owner.
-func TestAcceptGuardAllowsUserCheck(t *testing.T) {
-	s, _, todo := guardedReviewTask(t, "Inconclusive: the change had no measurable effect; one question still retrieves the wrong page.")
-	ctx := context.Background()
-	raw := reviewRaw(t, todo.ID, map[string]any{"verdict": "accepted", "user_check": true,
-		"note": "评测结论不确定，留给用户看结果再定", "checks": metChecks()})
-	res, err := s.runTool(ctx, "server", "conv1", "task_review", raw)
-	if err != nil {
-		t.Fatalf("accepted with user_check refused: %v", err)
+func TestCloseoutFollowUpLeavesMissingAndWaitingToSupervisor(t *testing.T) {
+	for _, field := range []string{"Missing", "Waiting"} {
+		t.Run(field, func(t *testing.T) {
+			s, _, todo := guardedReviewTask(t, "The investigation is ready.\n\n### Persona 工作报告\n- Status: done\n- Merged: n/a\n- Deployed: n/a\n- Delivery: none\n- "+field+": Pending separate cache inspection\n\n---") // i18n-ignore: fixture for a legacy report
+			raw := reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "user_check": true, "checks": metChecks()})
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", raw); err != nil {
+				t.Fatalf("review refused based on Closeout %s prose: %v", field, err)
+			}
+			if current := todoNow(s, todo.ID); current.Supervision.State != reviewUserCheck || current.DoneAt != nil {
+				t.Fatalf("the result should await verification: %+v", current.Supervision)
+			}
+		})
 	}
-	if !strings.Contains(res, "user_check") {
-		t.Fatalf("user_check result: %s", res)
-	}
-	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision.State != reviewUserCheck {
-		t.Fatalf("user_check did not keep the task open awaiting verification: %+v", cur.Supervision)
-	}
-	ask, ok := s.askCopy(todo.ID)
-	if !ok || !ask.AcceptedAt.IsZero() {
-		t.Fatalf("no open owner ask after user_check: ok=%v ask=%+v", ok, ask)
+}
+
+func TestCloseoutFollowUpAllowsCannotOutcome(t *testing.T) {
+	for _, field := range []string{"Missing", "Waiting"} {
+		t.Run(field, func(t *testing.T) {
+			s, _, todo := guardedReviewTask(t, "The vendor has retired its API.\n\n### Persona 工作报告\n- Status: blocked\n- Merged: n/a\n- Deployed: n/a\n- Delivery: none\n- "+field+": Pending vendor access\n\n---")
+			raw := reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted,
+				"outcome": outcomeCannot,
+				"reason":  "The vendor has retired its API.",
+			})
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", raw); err != nil {
+				t.Fatalf("terminal cannot review refused with Closeout %s: %v", field, err)
+			}
+			if current := todoNow(s, todo.ID); current.DoneAt == nil {
+				t.Fatal("terminal cannot review left the task open")
+			}
+		})
 	}
 }

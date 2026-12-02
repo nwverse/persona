@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Web Agents seen-rows UI behavior (#12585): held rows under By status (complete & paged lists), By project, Unread
-// quick filter (including rows that become unread later), Clear seen (N), one-time notice, Settings deep-link, and Leave mode.
+// quick filter (including rows that become unread later), Clear seen (N), and visit boundaries.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +13,9 @@ import { seedAgentsDisplay } from "../lib/agents-display";
 import { resetAgentListFilters, setAgentListFilters } from "../lib/agent-list-filters";
 import { DEFAULT_DIMENSION_FILTERS } from "../lib/agent-chatlist-filter";
 import { loadPages } from "../lib/lazy-page";
-import { resetSeenVisit, setSeenRowsMode, setSeenRowsNoticed } from "../lib/seen-rows";
+import { chooseManager, resetManagerChoice } from "../lib/manager-choice";
+import { navigate } from "../lib/router";
+import { resetSeenVisit } from "../lib/seen-rows";
 import { stateName } from "../lib/state-labels";
 import { connect, markSeenLocally, refresh, reset, upsertSession, viewSession } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
@@ -72,7 +74,6 @@ const sectionByTitle = (title: string) =>
     return btn?.textContent?.trim() === title;
   });
 const clearSeenBtn = (container: ParentNode = host) => container.querySelector<HTMLButtonElement>('[data-testid="agents-clear-seen"]');
-const noticeEl = () => host.querySelector<HTMLElement>('[data-testid="agents-seen-notice"]');
 const filterChip = (labelPrefix: string) =>
   [...agentsRoot().querySelectorAll<HTMLButtonElement>(`[role="radiogroup"][aria-label="${t("sidebar.quick_filters")}"] [role="radio"]`)]
     .find((b) => b.getAttribute("aria-label")?.startsWith(labelPrefix));
@@ -86,7 +87,7 @@ beforeEach(() => {
   seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true });
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
-  history.replaceState(null, "", "/");
+  navigate("/", true);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -98,8 +99,7 @@ afterEach(() => {
   host.remove();
   reset();
   resetSeenVisit();
-  setSeenRowsMode("stay");
-  setSeenRowsNoticed(false);
+  resetManagerChoice();
   resetAgentListFilters();
   localStorage.clear();
   vi.unstubAllGlobals();
@@ -119,7 +119,7 @@ const mountLegacy = async (sessions: Session[], machines: Machine[] = [mac]) => 
 };
 
 describe("Web Agents seen rows (complete list)", () => {
-  it("keeps read rows in Unread drawn as Seen, drops counts, offers Clear seen (N), and shows the one-time notice", async () => {
+  it("keeps read rows in Unread drawn as Seen, drops counts, and offers Clear seen (N)", async () => {
     localStorage.setItem("persona.agentGrouping", "state");
     await mountLegacy([
       row("a", "unread", { updated_at: "2026-01-01T00:05:00Z" }),
@@ -131,7 +131,6 @@ describe("Web Agents seen rows (complete list)", () => {
     expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
     expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
     expect(clearSeenBtn()).toBeNull();
-    expect(noticeEl()).toBeNull();
 
     // Open Agent a and then close its chat: it stays in Unread, drawn as Seen.
     const closeA = openChat("mac", "a");
@@ -152,21 +151,12 @@ describe("Web Agents seen rows (complete list)", () => {
     expect(filterChip(unreadTitle)?.getAttribute("aria-label")).toBe(`${unreadTitle} 1`);
     // Clear seen (1) button is shown in the Unread section header.
     expect(clearSeenBtn(unreadSec)?.textContent).toBe(t("seen-rows.clear_seen", { count: 1 }));
-    // One-time notice floats at the list's foot.
-    expect(noticeEl()?.textContent).toContain(t("seen-rows.notice"));
-
-    // Dismissing the notice hides it for good.
-    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="agents-seen-notice-dismiss"]')!.click(); });
-    await flush();
-    expect(noticeEl()).toBeNull();
-
     // Clicking Clear seen (1) moves Agent a out of Unread into Seen.
     await act(async () => { clearSeenBtn(unreadSec)!.click(); });
     await flush();
     expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
     expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
     expect(clearSeenBtn()).toBeNull();
-    expect(noticeEl()).toBeNull();
   });
 
   it("keeps a row read from Just finished in that section with Clear seen (1)", async () => {
@@ -241,22 +231,58 @@ describe("Web Agents seen rows (complete list)", () => {
     expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
   });
 
-  it("in Leave mode holds only the open row and drops it when its chat closes, with no notice or Clear seen", async () => {
+  it("retains a read row until navigation, even in the Unread quick filter", async () => {
+    localStorage.setItem("agents.seenRows", "leave");
     localStorage.setItem("persona.agentGrouping", "state");
-    setSeenRowsMode("leave");
-    setSeenRowsNoticed(false);
+    localStorage.setItem("persona.agentFilter", "unread");
     await mountLegacy([row("a", "unread"), row("b", "unread")]);
 
-    const closeA = openChat("mac", "a");
+    act(() => markSeenLocally("mac", "a"));
     await flush();
     expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
-    expect(clearSeenBtn()).toBeNull();
-    expect(noticeEl()).toBeNull();
+    // Opening a control on the same page does not end the visit.
+    act(() => navigate("/?view=chat"));
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
 
-    closeA();
+    act(() => navigate({ name: "machines" }));
     await flush();
     expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
     expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
+    expect(clearSeenBtn()).toBeNull();
+  });
+
+  it("ends the visit when switching assistants without navigating", async () => {
+    localStorage.setItem("persona.agentGrouping", "state");
+    await mountLegacy([row("a", "unread"), row("b", "unread")]);
+    act(() => markSeenLocally("mac", "a"));
+    await flush();
+    expect(clearSeenBtn()).not.toBeNull();
+
+    await act(async () => chooseManager("other-assistant"));
+    await flush();
+    expect(clearSeenBtn()).toBeNull();
+    expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
+  });
+
+  it("keeps a newly read row while its session link resolves to the same pane", async () => {
+    localStorage.setItem("persona.agentGrouping", "state");
+    localStorage.setItem("persona.agentFilter", "unread");
+    await mountLegacy([row("a", "unread"), row("b", "unread")]);
+    const link = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/a"]')!;
+    act(() => link.click());
+    openChat("mac", "a");
+
+    act(() => navigate({ name: "tab", mid: "mac", sid: "a", space: "workspace", slot: "tab" }, true));
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
+    expect(clearSeenBtn()?.textContent).toBe(t("seen-rows.clear_seen", { count: 1 }));
+
+    act(() => navigate({ name: "tab", mid: "mac", sid: "b", space: "workspace", slot: "tab" }));
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
+    expect(clearSeenBtn()).toBeNull();
   });
 
   it("keeps an otherwise idle space active under By project while it holds a read row", async () => {
@@ -297,6 +323,52 @@ describe("Web Agents seen rows (complete list)", () => {
     expect(unreadSec.querySelector("[data-sidebar-group-heading] .sr-only")?.textContent).toBe(t("sidebar.agent_count", { count: 1 }));
   });
 
+
+  it("keeps read rows in Unread across session clicks and page navigation when keep_seen_unread is enabled (#19618)", async () => {
+    seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true, keep_seen_unread: true });
+    localStorage.setItem("persona.agentGrouping", "state");
+    localStorage.setItem("persona.agentFilter", "unread");
+    await mountLegacy([
+      row("a", "unread", { updated_at: "2026-01-01T00:05:00Z" }),
+      row("b", "unread", { updated_at: "2026-01-01T00:04:00Z" }),
+      row("c", "unread", { updated_at: "2026-01-01T00:03:00Z" }),
+    ]);
+
+    // Click Agent a -> open it -> then click Agent b -> Agent a stays in Unread as Seen!
+    const linkA = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/a"]')!;
+    act(() => linkA.click());
+    const closeA = openChat("mac", "a");
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
+    expect(clearSeenBtn()?.textContent).toBe(t("seen-rows.clear_seen", { count: 1 }));
+
+    const linkB = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/b"]')!;
+    act(() => linkB.click());
+    closeA();
+    const closeB = openChat("mac", "b");
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent c");
+    expect(clearSeenBtn()?.textContent).toBe(t("seen-rows.clear_seen", { count: 2 }));
+
+    // Navigating to another top-level page (e.g. Machines) also keeps both rows until cleared or refreshed.
+    act(() => navigate({ name: "machines" }));
+    closeB();
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent a");
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent b");
+    expect(clearSeenBtn()?.textContent).toBe(t("seen-rows.clear_seen", { count: 2 }));
+
+    // Turning keep_seen_unread back off immediately releases held rows.
+    act(() => seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true, keep_seen_unread: false }));
+    await flush();
+    expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent a");
+    expect(sectionByTitle(stateName("done"))?.textContent).not.toContain("Agent b");
+    expect(sectionByTitle(stateName("done"))?.textContent).toContain("Agent c");
+    expect(clearSeenBtn()).toBeNull();
+  });
+
   it("Mark all as seen under the Unread filter lets already-read held rows go with the unread ones", async () => {
     localStorage.setItem("persona.agentGrouping", "state");
     await mountLegacy([
@@ -327,17 +399,7 @@ describe("Web Agents seen rows (complete list)", () => {
     expect(clearSeenBtn()).toBeNull();
   });
 
-  it("navigates to Settings › Seen Agents when clicking Change in Settings on the notice", async () => {
-    localStorage.setItem("persona.agentGrouping", "state");
-    await mountLegacy([row("a", "unread")]);
-    act(() => markSeenLocally("mac", "a"));
-    await flush();
 
-    const btn = host.querySelector<HTMLButtonElement>('[data-testid="agents-seen-notice-settings"]')!;
-    expect(btn.textContent).toBe(t("seen-rows.change_in_settings"));
-    await act(async () => { btn.click(); });
-    expect(location.pathname + location.hash).toBe("/settings#settings-seen-rows");
-  });
 });
 
 describe("Web Agents seen rows (paged list / BoundedAgentsBlock)", () => {
@@ -396,11 +458,164 @@ describe("Web Agents seen rows (paged list / BoundedAgentsBlock)", () => {
     expect(unreadGroup()?.textContent).toContain("Agent p1");
     expect(unreadGroup()?.querySelector('a[href="/s/mac/p1"] .status-mark')?.getAttribute("data-state")).toBe("idle");
     expect(clearSeenBtn(unreadGroup()!)?.textContent).toBe(t("seen-rows.clear_seen", { count: 1 }));
-    expect(noticeEl()).not.toBeNull();
 
     // Clear seen drops it cleanly.
     await act(async () => { clearSeenBtn(unreadGroup()!)!.click(); });
     await flush();
     expect(unreadGroup()).toBeNull();
   });
+
+  it("keeps the last unread row and its machine group in place under the Unread filter when keep_seen_unread is on (#19618)", async () => {
+    await loadPages();
+    seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true, keep_seen_unread: true });
+    localStorage.setItem("persona.agentGrouping", "machine");
+    localStorage.setItem("persona.agentFilter", "unread");
+    let serverRows: Session[] = [row("p1", "unread")];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      if (url.pathname.endsWith("/sessions")) {
+        const st = url.searchParams.get("state");
+        const matched = st ? serverRows.filter((r) => r.state === st) : serverRows;
+        const unreadRows = serverRows.filter((r) => r.state === "unread");
+        const counts = {
+          total: matched.length,
+          state: {
+            unread: unreadRows.length,
+            idle: serverRows.filter((r) => r.state === "idle").length,
+          },
+          machine: unreadRows.length && st === "unread" ? { mac: unreadRows.length } : st === "unread" ? {} : { mac: serverRows.length },
+          project: {},
+          group: {},
+          revision: "r1",
+        };
+        if (url.searchParams.has("counts") && !url.searchParams.has("since")) return json(counts);
+        return json({ sessions: matched, remove: [], added: [], has_more: false, revision: "r1", total: matched.length, counts });
+      }
+      if (url.pathname.endsWith("/machines")) return json({ machines: [mac] });
+      if (url.pathname.endsWith("/pins")) return json({ sessions: [], spaces: [] });
+      if (url.pathname.endsWith("/todos")) return json({ todos: [] });
+      return json({});
+    }));
+
+    act(() => {
+      connect();
+      const sock = FakeSocket.all.at(-1)!;
+      sock.open();
+      sock.push({ type: "hello", features: ["sessions_list", "sessions_lookup", "sessions_todo", "sessions_agents_only", "sessions_page_counts", "sessions_just_finished", "sessions_quick_filters"] });
+    });
+    await flush();
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // Click Agent p1, navigate to it, then navigate away; hub marks p1 idle so machine counts drop to 0.
+    const link = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/p1"]')!;
+    act(() => link.click());
+    const closeP1 = openChat("mac", "p1");
+    await flush();
+    serverRows = [row("p1", "idle", { seen_at: "2026-01-01T00:02:00Z" })];
+    act(() => FakeSocket.all.at(-1)!.push({ type: "sessions_list" }));
+    await flush();
+    act(() => navigate({ name: "machines" }));
+    closeP1();
+    await flush();
+
+    // Work Mac group and Agent p1 remain in place (drawn as Seen) instead of disappearing.
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+    expect(sectionByTitle("Work Mac")?.querySelector('a[href="/s/mac/p1"] .status-mark')?.getAttribute("data-state")).toBe("idle");
+  });
+
+
+  it("preserves held Unread rows across remounts and grouping switches, including multi-computer catalog spaces (#19618)", async () => {
+    await loadPages();
+    seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true, keep_seen_unread: true });
+    localStorage.setItem("persona.agentGrouping", "machine");
+    localStorage.setItem("persona.agentFilter", "unread");
+    let serverRows: Session[] = [
+      row("p1", "unread", { space_id: "sp1", space_name: "Alpha" }),
+      row("b1", "idle", { machine_id: "box", space_id: "sp2", space_name: "Beta" }),
+    ];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      if (url.pathname.endsWith("/sessions")) {
+        const st = url.searchParams.get("state");
+        const matched = st ? serverRows.filter((r) => r.state === st) : serverRows;
+        const unreadRows = serverRows.filter((r) => r.state === "unread");
+        if (url.searchParams.has("catalog")) {
+          const spaces = matched.filter((r) => r.space_id).map((r) => ({
+            machine_id: r.machine_id, id: r.space_id!, name: r.space_name ?? r.space_id!, path: r.cwd, total: 1,
+          }));
+          return json({ revision: "r1", total: matched.length, projects: [], spaces });
+        }
+        const counts = {
+          total: matched.length,
+          state: { unread: unreadRows.length, idle: serverRows.filter((r) => r.state === "idle").length },
+          machine: st === "unread"
+            ? (unreadRows.length ? { mac: unreadRows.length } : {})
+            : { mac: 1, box: 1 },
+          project: {},
+          group: st === "unread" ? (unreadRows.length ? { sp1: 1 } : {}) : { sp1: 1, sp2: 1 },
+          revision: "r1",
+        };
+        if (url.searchParams.has("counts") && !url.searchParams.has("since")) return json(counts);
+        return json({ sessions: matched, remove: [], added: [], has_more: false, revision: "r1", total: matched.length, counts });
+      }
+      if (url.pathname.endsWith("/machines")) return json({ machines: [mac, box] });
+      if (url.pathname.endsWith("/pins")) return json({ sessions: [], spaces: [] });
+      if (url.pathname.endsWith("/todos")) return json({ todos: [] });
+      return json({});
+    }));
+
+    act(() => {
+      connect();
+      const sock = FakeSocket.all.at(-1)!;
+      sock.open();
+      sock.push({ type: "hello", features: ["sessions_list", "sessions_lookup", "sessions_todo", "sessions_agents_only", "sessions_page_counts", "sessions_just_finished", "sessions_quick_filters", "sessions_catalog"] });
+    });
+    await flush();
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // Read p1 so the hub drops all unread groups across every grouping.
+    const link = agentsRoot().querySelector<HTMLAnchorElement>('a[href="/s/mac/p1"]')!;
+    act(() => link.click());
+    const closeP1 = openChat("mac", "p1");
+    await flush();
+    serverRows = [
+      row("p1", "idle", { space_id: "sp1", space_name: "Alpha", seen_at: "2026-01-01T00:02:00Z" }),
+      row("b1", "idle", { machine_id: "box", space_id: "sp2", space_name: "Beta" }),
+    ];
+    act(() => FakeSocket.all.at(-1)!.push({ type: "sessions_list" }));
+    await flush();
+    act(() => navigate({ name: "machines" }));
+    closeP1();
+    await flush();
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // 1. Remount the sidebar (e.g. narrow drawer closing & reopening): Work Mac and Agent p1 still render.
+    act(() => root.render(<div />));
+    await flush();
+    act(() => root.render(<Sidebar route={{ name: "machines" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(sectionByTitle("Work Mac")?.textContent).toContain("Agent p1");
+
+    // 2. Switch grouping to By project (multi-computer catalog byComputer spaces): Work Mac -> Alpha -> Agent p1 renders!
+    const groupingTrigger = [...agentsRoot().querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')]
+      .find((b) => b.getAttribute("title") === t("sidebar.grouping_header"));
+    expect(groupingTrigger).toBeDefined();
+    await act(async () => { groupingTrigger!.click(); });
+    await flush();
+    const spaceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+      .find((el) => el.textContent?.trim() === t("lib-agent-groups.by_project"));
+    expect(spaceItem).toBeDefined();
+    await act(async () => { spaceItem!.click(); });
+    await flush();
+    expect(agentsRoot().textContent).toContain("Work Mac");
+    expect(agentsRoot().textContent).toContain("Alpha");
+    expect(agentsRoot().textContent).toContain("Agent p1");
+    expect(agentsRoot().textContent).not.toContain(t("sidebar.no_match"));
+  });
+
 });

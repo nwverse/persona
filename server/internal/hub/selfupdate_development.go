@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -20,7 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/operations/backup"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // developmentBackupRetainDefault is how many verified snapshots are kept when
@@ -375,9 +378,18 @@ func (u *updater) checkDevelopment(ctx context.Context) (*update.Published, erro
 	if err != nil {
 		return nil, err
 	}
+	var checks []proto.HubUpgradeCheck
+	var problem string
+	if u.candidateNewer(r) {
+		checks, problem = u.candidatePreflight(ctx, r, "")
+	}
+	if err := u.admitUpdate(); err != nil {
+		return nil, err
+	}
 	u.mu.Lock()
 	if !u.updateActiveLocked() {
 		u.release, u.blocked, u.lastCheck = r, nil, time.Now()
+		u.setPreflightLocked(r, checks, problem)
 	}
 	u.mu.Unlock()
 	return r, nil
@@ -394,7 +406,7 @@ func (u *updater) resolveDevelopment(ctx context.Context) (*update.Published, er
 	}
 	number := update.DevelopmentNumber(u.h.build.Number)
 	m := &update.Manifest{Version: fmt.Sprintf("web-dev-%s-%d", candidate.Commit[:12], number), Build: number,
-		Commit: candidate.Commit, Released: time.Now(), Edition: u.h.build.Edition.Marker()}
+		Commit: candidate.Commit, Released: time.Now(), Edition: u.h.build.Edition.Marker(), Protocol: proto.Protocol}
 	r := &update.Published{Manifest: m, Development: &candidate}
 	u.mu.Lock()
 	// A repeated check of the same object retains the attempt identity (including
@@ -454,8 +466,9 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 	}
 	u.startDevelopmentPhase(update.DevelopmentStep(operation, firstStep), "web/hub/node")
 	var built struct {
-		Artifacts string   `json:"artifacts"`
-		Ancestors []string `json:"ancestors"`
+		Artifacts string          `json:"artifacts"`
+		Ancestors []string        `json:"ancestors"`
+		Preflight json.RawMessage `json:"hub_preflight"`
 	}
 	platforms := u.developmentPlatforms()
 	if operation == "prepare_backup" {
@@ -464,10 +477,16 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 			platforms = u.developmentComputerPlatforms(false)
 		}
 	}
+	source := u.h.updateSource()
+	releaseURL := source.url
+	if releaseURL == "" && source.urlErr == nil && !u.h.cfg.Security.PrivateNetworkOnly {
+		// The first Web development build can also start from a hub with no release source.
+		releaseURL = officialReleaseUpdateURL
+	}
 	err := u.runDevelopment(ctx, operation, map[string]any{
 		"candidate": r.Development, "version": r.Manifest.Version, "build": r.Manifest.Build,
 		"backup_id": r.Development.BackupID, "runtime": u.h.cfg.dir,
-		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": u.h.updateURL()}, &built, nil)
+		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": releaseURL}, &built, nil)
 	if err != nil {
 		return err
 	}
@@ -499,6 +518,9 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 			!reflect.DeepEqual(produced.Nodes, m.Nodes) {
 			return developmentPhaseError(operation, lastStep)
 		}
+		m.HubPreflight = produced.HubPreflight
+	} else {
+		m.HubPreflight = built.Preflight
 	}
 	m.Ancestors = ancestors
 	m.Edition = r.Manifest.Edition
@@ -529,7 +551,24 @@ func (u *updater) checkBackupBeforePause(ctx context.Context, cfg update.Develop
 	}, &struct{}{}, nil)
 }
 
+func developmentRecoveryPrograms(target string) (map[string]string, error) {
+	programs := map[string]string{"personad": target}
+	for _, name := range update.ProgramNames {
+		path := filepath.Join(filepath.Dir(target), name)
+		if _, err := os.Stat(path); err == nil {
+			programs[name] = path
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return programs, nil
+}
+
 func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, target string) (*update.DevelopmentBackup, error) {
+	policy, err := installupgrade.PublishedHubPolicy()
+	if err != nil {
+		return nil, err
+	}
 	u.mu.Lock()
 	updatedAt := u.currentUpdatedAtLocked()
 	cfg := u.developmentBackupConfigLocked()
@@ -540,14 +579,9 @@ func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, ta
 	u.startDevelopmentPhaseLocked(update.DevelopmentStep("backup", "preflight"), "")
 	u.mu.Unlock()
 	u.broadcastStatus()
-	programs := map[string]string{"personad": target}
-	for _, name := range update.ProgramNames {
-		path := filepath.Join(filepath.Dir(target), name)
-		if _, err := os.Stat(path); err == nil {
-			programs[name] = path
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, developmentPhaseError("backup", "preflight")
-		}
+	programs, err := developmentRecoveryPrograms(target)
+	if err != nil {
+		return nil, developmentPhaseError("backup", "preflight")
 	}
 	var saved update.DevelopmentBackup
 	// The hub's own writers pause around every dump and the file archive; with
@@ -564,11 +598,15 @@ func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, ta
 		return nil, developmentPhaseError("backup", "quiesce")
 	}
 	defer resume()
-	err = u.runDevelopment(ctx, "backup", map[string]any{
+	input := map[string]any{
 		"runtime": u.h.cfg.dir, "candidate": r.Development, "hub_database": u.h.cfg.DatabaseURL,
 		"from_version": u.h.version, "from_commit": u.h.build.Commit, "from_build": u.h.build.Number,
 		"from_updated_at": updatedAt, "platform": runtime.GOOS + "-" + runtime.GOARCH,
-		"executables": programs, "node_directory": identity.NodeBinaryDir()}, &saved, resume)
+		"executables": programs, "node_directory": identity.NodeBinaryDir()}
+	if len(policy) != 0 {
+		input["from_hub_preflight"] = policy
+	}
+	err = u.runDevelopment(ctx, "backup", input, &saved, resume)
 	if err != nil {
 		return nil, err
 	}

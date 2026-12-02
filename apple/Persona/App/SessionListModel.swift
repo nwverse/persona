@@ -14,8 +14,6 @@ import Observation
     /// Incremented whenever `counts` is replaced by a hub answer or cleared, so views can key local adjustments
     /// to the exact counts snapshot (#13524).
     private(set) var countsGeneration: UInt64 = 0
-    /// IDs whose unread count was already deducted from the current `counts` by `keepSeen` (#13524).
-    private(set) var seenAdjustedUnreadIDs: Set<String> = []
     /// IDs whose rows arrived in the same answer as `counts`; nil means a separate, authoritative counts read.
     @ObservationIgnored private var countRowIDs: Set<String>?
     private(set) var total = 0
@@ -24,6 +22,10 @@ import Observation
     private(set) var loaded = false
     private(set) var paged = false
     private(set) var error: String?
+    /// The hub's space order as the last answer that had one said it (#19150). A new query, a refresh or the next page
+    /// keeps it until the next answer: the order is the computers' and has no revision, so the spaces do not fall back to
+    /// the app's own order in between and jump.
+    private(set) var spaceOrder: SpaceOrder?
     private(set) var query = SessionListQuery()
     /// The rows are the whole collection with a checkpoint (a legacy query on a paging hub), not a window.
     @ObservationIgnored private(set) var complete = false
@@ -139,9 +141,11 @@ import Observation
     /// move the pending deadline. A list with a `hintWindow` reads for hints at most once a window: a hint less than a
     /// window after the last hint read waits for the window's end, and the hints until then share that read (#9487).
     /// A hint for the revision the list already holds (the one every connect sends, a burst's repeat) brings nothing
-    /// and starts no read. Manual refreshes, pages and query changes never wait for the window.
-    func invalidate(revision hinted: String? = nil) {
-        if let hinted, loaded, paged || complete, hinted == revision { return }
+    /// and starts no read, unless the space order changed (`spaceOrder`: a pin, no row changed) and the list reads the
+    /// order (the owner decides, by the hub's features): then a `since` read at that revision brings the new order, the
+    /// hints of a burst sharing it. Manual refreshes, pages and query changes never wait for the window.
+    func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false) {
+        if let hinted, loaded, paged || complete, hinted == revision, !reordered { return }
         guard hintTask == nil else { return }
         let gen = generation
         hintTask = Task { [weak self] in
@@ -232,6 +236,7 @@ import Observation
                     self.rows += self.unique(added)
                 }
                 if first { self.total = complete ? self.rows.count : page.total ?? self.rows.count }
+                self.keep(page.spaceOrder)
                 self.cursor = page.nextCursor
                 self.hasMore = page.hasMore == true && page.nextCursor != nil
                 let embedded = self.paged ? page.counts : nil
@@ -308,6 +313,7 @@ import Observation
                 var target: String?
                 var embeddedCounts: SessionListCounts?
                 var embeddedIDs = Set<String>()
+                var order: SpaceOrder?
                 var total = self.total
                 repeat {
                     let page = try await self.fetch(self.query, next, since)
@@ -320,6 +326,7 @@ import Observation
                         embeddedIDs.formUnion(page.sessions.map(self.id))
                     }
                     for row in page.sessions { upserts[self.id(row)] = row }
+                    order = page.spaceOrder ?? order
                     for token in page.remove ?? [] {
                         guard let key = self.removalID(token) else { throw APIError(status: 0, message: "Invalid list removal") }
                         removals.insert(key)
@@ -343,6 +350,7 @@ import Observation
                 if self.complete { rows += beyond } // a new session belongs to the whole collection
                 self.countRowIDs = embeddedCounts == nil ? nil : embeddedIDs
                 if !self.complete { self.setHubCounts(counts) }
+                self.keep(order)
                 if rows != self.rows { self.rows = rows; self.changed?(rows) }
                 if !self.complete, !beyond.isEmpty { self.outside?(beyond) }
                 if self.hasMore {
@@ -396,6 +404,7 @@ import Observation
             fresh += unique(page.sessions.filter { !seen.contains(id($0)) })
         }
         rows = fresh
+        keep(page.spaceOrder ?? first.spaceOrder)
         paged = first.isPaged
         snapshotRevision = first.revision
         revision = first.revision
@@ -421,10 +430,14 @@ import Observation
         published?()
     }
 
+    /// An answer's space order, when it has one; an equal one changes nothing, so nothing that reads it redraws.
+    private func keep(_ order: SpaceOrder?) {
+        if let order, order != spaceOrder { spaceOrder = order }
+    }
+
     private func setHubCounts(_ value: SessionListCounts?) {
         counts = value
         countsGeneration &+= 1
-        seenAdjustedUnreadIDs = []
     }
 
     private func unique(_ rows: [Row]) -> [Row] {
@@ -433,38 +446,3 @@ import Observation
     }
 }
 
-extension SessionListModel where Row == Session {
-    /// Apply pending local receipts to this window without changing its cursor, revision or row order. Only counts
-    /// embedded in the same answer as a held row move; standalone hub counts stay authoritative (#12770).
-    func keepSeen(where marked: (Session) -> Bool) {
-        var visible = rows
-        var changed = false
-        var unread = 0
-        var justFinished = 0
-        for i in visible.indices where visible[i].needsSeen() && marked(visible[i]) {
-            if countRowIDs?.contains(id(visible[i])) == true {
-                // A folded parent with unread sides stays Unread even after its own row is marked seen (#13524).
-                if visible[i].state == .unread, (visible[i].children?.sidesUnread ?? 0) == 0 {
-                    unread += 1
-                    seenAdjustedUnreadIDs.insert(id(visible[i]))
-                }
-                if visible[i].work?.justFinished == true { justFinished += 1 }
-            }
-            visible[i].markLocallySeen()
-            changed = true
-        }
-        if changed {
-            rows = visible
-            if var held = counts, unread > 0 || justFinished > 0 {
-                if unread > 0 {
-                    held.state["unread"] = max(0, (held.state["unread"] ?? 0) - unread)
-                    held.state["idle"] = (held.state["idle"] ?? 0) + unread
-                }
-                if justFinished > 0, let count = held.justFinished {
-                    held.justFinished = max(0, count - justFinished)
-                }
-                counts = held
-            }
-        }
-    }
-}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -71,7 +70,7 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 	if n.codexRemoteConnecting(src.home) { // its app-server may own the thread once it is back
 		return false
 	}
-	o := readCodexOrigin(src.path)
+	o := readCodexOriginIn(src.path, pass)
 	if o.exec || o.sub || o.parent != "" || o.guardian {
 		return false
 	}
@@ -101,13 +100,13 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 	}
 	// The turn state is the session scan's (quickMeta), not the rollout header's.
 	var turn quickMeta
-	if st, err := os.Stat(src.path); err == nil {
+	if st, err := pass.stat(src.path); err == nil {
 		turn = n.meta(src.path, st)
 	}
 	if n.codexEncryptedFailed(id, turn) || desktop && n.codexTurnRunning(src, turn) {
 		return false
 	}
-	return !m.sub && m.cwd != ""
+	return !m.sub && m.cwd != "" && !n.codexWriterLockHeld(src)
 }
 
 // codexRemoteConnecting: an app-server of home is configured but not connected yet.
@@ -253,6 +252,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		codexResumes.Delete(id)
 	}
 	if (!complete || st.AppMode != previousMode) && (err == nil || maybeDelivered(err)) {
+		st.ExternalResume = !n.state.ownsLaunch(id)
 		// Kept even when the start was not confirmed: the Codex may be up in its tab by now, and it is Persona's.
 		if a, ok := n.agent(id); ok {
 			st.Pane = a.PaneID

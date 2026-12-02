@@ -2,26 +2,25 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"sync"
 	"time"
 )
 
-// Ten minutes covers reading a result, running a check and sending a follow-up.
+// Owner input protects the follow-up for ten minutes.
 // Live app subscriptions protect an open conversation for as long as it stays open.
 const taskUserIdle = 10 * time.Minute
 
-const taskActivityKey = "assistant.task_activity"
-
-// An explicit read protects retirement, but can also come from a passive viewer.
-const taskReadActivityPrefix = "read:"
+// The previous activity setting mixed departures with messages, so its entries
+// cannot establish owner input after an upgrade.
+const taskActivityKey = "assistant.task_owner_input"
 
 // activityUnknown is sessionActivityReason's answer when the owner's recent activity could not be read.
 const activityUnknown = "the user's recent session activity could not be loaded"
 
 type taskActivityBook struct {
+	now          func() time.Time
 	mu           sync.Mutex
 	writing      sync.Mutex
 	loaded       bool
@@ -31,6 +30,13 @@ type taskActivityBook struct {
 }
 
 type taskRetirement struct{ cancel context.CancelFunc }
+
+func (s *Service) taskActivityNow() time.Time {
+	if now := s.taskActivity.now; now != nil {
+		return now()
+	}
+	return time.Now()
+}
 
 // Register before the final activity read so input cannot fall between the read
 // and the cancellable RPC. No storage or fleet mutex is held across the stop.
@@ -47,7 +53,7 @@ func (s *Service) retirementContext(ctx context.Context, machine, session string
 	}
 	b.retiring[key][r] = struct{}{}
 	b.mu.Unlock()
-	if s.sessionActivityReason(ctx, machine, session, time.Now()) != "" {
+	if s.sessionActivityReason(ctx, machine, session, s.taskActivityNow()) != "" {
 		cancel()
 	}
 	return ctx, func() {
@@ -70,8 +76,7 @@ func (s *Service) cancelSessionRetirement(machine, session string) {
 	}
 }
 
-// Read receipts cannot represent input or leaving a page: that would mark a later
-// answer read and suppress its notification. Keep those activity times separately.
+// Load the last real owner message independently of the read and viewing state.
 func (s *Service) loadTaskActivity(ctx context.Context) error {
 	b := &s.taskActivity
 	b.mu.Lock()
@@ -109,17 +114,13 @@ func (s *Service) loadTaskActivity(ctx context.Context) error {
 }
 
 func (s *Service) rememberSessionActivity(ctx context.Context, machine, session string) {
-	s.rememberTaskActivity(ctx, machine, session, runtimeListID(machine, session))
-}
-
-func (s *Service) rememberTaskActivity(ctx context.Context, machine, session, key string) {
 	b := &s.taskActivity
 	b.mu.Lock()
 	if b.times == nil {
 		b.times = map[string]time.Time{}
 	}
-	now := time.Now().UTC()
-	b.times[key] = now
+	now := s.taskActivityNow().UTC()
+	b.times[runtimeListID(machine, session)] = now
 	b.mu.Unlock()
 	s.cancelSessionRetirement(machine, session)
 	if err := s.loadTaskActivity(ctx); err != nil {
@@ -144,12 +145,12 @@ func (s *Service) rememberTaskActivity(ctx context.Context, machine, session, ke
 	}
 }
 
-func (s *Service) taskUserActivityAt(machine, session string) (activity, read time.Time, loaded bool) {
+func (s *Service) taskUserActivityAt(machine, session string) (time.Time, bool) {
 	b := &s.taskActivity
 	key := runtimeListID(machine, session)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.times[key], b.times[taskReadActivityPrefix+key], b.loaded
+	return b.times[key], b.loaded
 }
 
 type taskCloseHoldError struct {
@@ -161,38 +162,54 @@ func (e *taskCloseHoldError) Error() string {
 	if e.work != nil {
 		return fmt.Sprintf("task %s cannot be closed: the user has an unfinished request in Agent %q (%s)", e.todo, e.work.title, e.work.items)
 	}
-	return fmt.Sprintf("task %s cannot be closed: %s. Leave the task open and retry after the user leaves the "+
-		"conversation and has been inactive for 10 minutes; do not stop or archive its Agent", e.todo, e.why)
+	return fmt.Sprintf("task %s cannot be closed: %s. Leave the task open and retry when this protection ends; "+
+		"keep its Agent available", e.todo, e.why)
 }
 
 func (s *Service) taskCloseActivityError(ctx context.Context, t Todo, now time.Time) error {
+	return s.taskCloseActivityErrorExcept(ctx, t, now, taskCloseExempt{})
+}
+
+// taskCloseExempt narrows what holds a to-do open. The zero value narrows nothing.
+type taskCloseExempt struct {
+	// untouched is a first dispatch the user has only looked at (task_cancel_untouched.go).
+	untouched SessionRef
+	// viewers drops the hold for an app or web page that has an Agent open. A cancellation by the conversation that
+	// supervises the task (the main conversation or a side conversation, not the background supervisor) uses it: closing the to-do does not stop its Agents (they stop only once idle and the user has
+	// been inactive for 10 minutes), and an open page alone, which may sit in a background tab or on another device
+	// for hours, kept such to-dos open indefinitely. Viewing or messaging the Agent in the last 10 minutes still holds.
+	viewers bool
+}
+
+func (s *Service) taskCloseActivityErrorExcept(ctx context.Context, t Todo, now time.Time, exempt taskCloseExempt) error {
 	if t.DoneAt != nil {
 		return nil
 	}
 	_ = s.loadTaskActivity(ctx)
-	return s.taskCloseSnapshotError(t, now)
+	return s.taskCloseSnapshotErrorExcept(t, now, exempt)
 }
 
 func (s *Service) taskCloseSnapshotError(t Todo, now time.Time) error {
-	return s.taskCloseSnapshotErrorExcept(t, now, SessionRef{})
+	return s.taskCloseSnapshotErrorExcept(t, now, taskCloseExempt{})
 }
 
-func (s *Service) taskCloseSnapshotErrorExcept(t Todo, now time.Time, untouched SessionRef) error {
+func (s *Service) taskCloseSnapshotErrorExcept(t Todo, now time.Time, exempt taskCloseExempt) error {
 	if work := s.taskCloseWorkSnapshot(t, now); work != nil {
 		return &taskCloseHoldError{todo: t.ID, work: work}
 	}
-	return s.taskCloseActivitySnapshotErrorExcept(t, now, untouched)
+	return s.taskCloseActivitySnapshotErrorExcept(t, now, exempt)
 }
 
 // taskCloseActivitySnapshotError is safe inside a database transaction: cache reads only, with no storage lock or I/O.
 func (s *Service) taskCloseActivitySnapshotError(t Todo, now time.Time) error {
-	return s.taskCloseActivitySnapshotErrorExcept(t, now, SessionRef{})
+	return s.taskCloseActivitySnapshotErrorExcept(t, now, taskCloseExempt{})
 }
 
-func (s *Service) taskCloseActivitySnapshotErrorExcept(t Todo, now time.Time, untouched SessionRef) error {
+func (s *Service) taskCloseActivitySnapshotErrorExcept(t Todo, now time.Time, exempt taskCloseExempt) error {
 	if t.DoneAt != nil {
 		return nil
 	}
+	untouched := exempt.untouched
 	// Revalidate the same dispatch and its current review/delivery state at the write boundary.
 	if untouched.SessionID != "" && s.freshDispatchAgent(t, now) != untouched {
 		untouched = SessionRef{}
@@ -201,53 +218,11 @@ func (s *Service) taskCloseActivitySnapshotErrorExcept(t Todo, now time.Time, un
 		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
 			continue
 		}
-		if why := s.sessionActivitySnapshotReasonExcept(a.MachineID, a.SessionID, now, untouched.SessionID == a.SessionID && untouched.MachineID == a.MachineID); why != "" {
+		if why := s.sessionActivitySnapshotReasonExcept(a.MachineID, a.SessionID, now, untouched.SessionID == a.SessionID && untouched.MachineID == a.MachineID, exempt.viewers); why != "" {
 			return &taskCloseHoldError{todo: t.ID, why: why}
 		}
 	}
 	return nil
-}
-
-// A refused close retracts the completed turn's review, not the turn itself. The sweep can judge it again after
-// inactivity. Serialize with new work so an old review cannot invalidate a later turn or undo a concurrent closure.
-// Call after releasing the review's write locks.
-func (s *Service) deferTaskReview(ctx context.Context, id string, err error) error {
-	var hold *taskCloseHoldError
-	if !errors.As(err, &hold) {
-		return err
-	}
-	s.tasks.completionMu.Lock()
-	defer s.tasks.completionMu.Unlock()
-	t, ok := s.todoNow(id)
-	if !ok || t.DoneAt != nil || t.Supervision == nil || t.Supervision.State != reviewPending {
-		return err
-	}
-	e, ok := s.turnOf(ctx, id)
-	if !ok || e.State != turnDone || e.Judged != nil &&
-		(e.Judged.Check.Verdict != verdictDone || e.Judged.Skip != "" || e.Judged.Err != "") {
-		return err
-	}
-	_, changed, resetErr := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		if v.State != reviewPending || s.closedSince(id, e.Work) {
-			return false
-		}
-		v.State = ""
-		if v.Round > 0 {
-			v.State = reviewRework
-		}
-		return true
-	})
-	if resetErr != nil {
-		return errors.Join(err, fmt.Errorf("could not defer the pending review: %w", resetErr))
-	}
-	if changed {
-		s.deferTurnJudgment(ctx, id)
-		b := &s.supervise
-		b.mu.Lock()
-		delete(b.pending, id+"|"+sigReview)
-		b.mu.Unlock()
-	}
-	return err
 }
 
 func (s *Service) sessionActivityReason(ctx context.Context, machine, session string, now time.Time) string {
@@ -256,15 +231,17 @@ func (s *Service) sessionActivityReason(ctx context.Context, machine, session st
 }
 
 func (s *Service) sessionActivitySnapshotReason(machine, session string, now time.Time) string {
-	return s.sessionActivitySnapshotReasonExcept(machine, session, now, false)
+	return s.sessionActivitySnapshotReasonExcept(machine, session, now, false, false)
 }
 
-func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, now time.Time, untouched bool) string {
-	activity, read, activityLoaded := s.taskUserActivityAt(machine, session)
+// sessionActivitySnapshotReasonExcept says why the user is still using an Agent, or "". With ignoreViewers an open
+// page alone is not a reason; a recent owner message still is (taskCloseExempt.viewers).
+func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, now time.Time, untouched, ignoreViewers bool) string {
+	activity, activityLoaded := s.taskUserActivityAt(machine, session)
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, ref := range s.fleet.clients.Viewing {
-		if ref.MachineID == machine && ref.SessionID == session {
+		if !ignoreViewers && ref.MachineID == machine && ref.SessionID == session {
 			if untouched && activityLoaded && activity.IsZero() {
 				return "" // this is only a passive viewer; actual activity still wins
 			}
@@ -274,11 +251,8 @@ func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, n
 	if !activityLoaded {
 		return activityUnknown
 	}
-	if !untouched && read.After(activity) {
-		activity = read
-	}
 	if !activity.IsZero() && now.Sub(activity) < taskUserIdle {
-		return fmt.Sprintf("the user viewed or messaged Agent %s within the last 10 minutes", short(session))
+		return fmt.Sprintf("the user messaged Agent %s within the last 10 minutes", short(session))
 	}
 	return ""
 }

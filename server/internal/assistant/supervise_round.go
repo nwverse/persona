@@ -88,9 +88,9 @@ var roundToolNames = []string{"notify_user", "supervision_finish", "schedule_fol
 var roundToolsWithheld = map[string]string{
 	"ask_user":          "an owner decision from the background supervisor is a task_review needs_user conclusion card, never ask_user (the instructions' background line)",
 	"conversation_send": "leader_stuck goes to the main conversation (digestTo)",
-	"task_start_screen": "failed and started go to the main conversation, and only it remedies a start (remedyTool)",
-	"task_start_keys":   "failed and started go to the main conversation, and only it remedies a start (remedyTool)",
-	"task_retry":        "failed and started go to the main conversation, and only it retries a start (toolTaskRetry)",
+	"task_start_screen": "only the main conversation or the task's current supervising conversation can inspect a failed start (startRemedyAllowed)",
+	"task_start_keys":   "only the main conversation or the task's current supervising conversation can answer a failed start (startRemedyAllowed)",
+	"task_retry":        "only the main conversation or the task's current supervising conversation can retry a failed start (startRemedyAllowed)",
 	"agent_supervise":   "only the main conversation and a direction's lead adopt an agent opened outside supervision (toolAgentSupervise)",
 	"todo_create":       "a direction's own work: the background supervisor is not a direction and records no to-dos",
 	"todo_complete":     "a direction's own work: the background supervisor is not a direction and records no to-dos",
@@ -128,7 +128,9 @@ func backgroundKeepsContext(cfg Settings) bool {
 // started from the first turn) or "kept" (it went in as before) with Why, and the transcript's size. A node from before
 // #7315 answers none of them, and so does any node to the same message asked again under its once_id.
 type superviseRoundReply struct {
+	holdAt          time.Time
 	SessionID       string `json:"session_id"`
+	Queued          bool   `json:"queued"`
 	Context         string `json:"context"`
 	Why             string `json:"why"`
 	TranscriptBytes int64  `json:"transcript_bytes"`
@@ -307,7 +309,7 @@ func (s *Service) isBackgroundSession(ctx context.Context, id string) bool {
 // isBackgroundCallerOn reports whether session on machine is the current background supervisor or a manager-attested
 // forked round branch of it running on the machine authorized for the background supervisor.
 func (s *Service) isBackgroundCallerOn(ctx context.Context, machine, session string) bool {
-	if machine == "" || session == "" || s.isWorkMachine(machine) {
+	if machine == "" || session == "" {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -358,7 +360,7 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" || s.isWorkMachine(machine) {
+	if base == "" {
 		return backgroundMatch{}
 	}
 	if cfgMachine == "" && bgMachine == "" {

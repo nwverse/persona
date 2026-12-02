@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -65,7 +66,8 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 	t := time.NewTicker(taskCloseEvery)
 	defer t.Stop()
 	refused := taskCloseRefused{}
-	doneSeen := doneSeen{}
+	doneAgents := doneSeen{}
+	spawnedAgents := doneSeen{}
 	idleSeen := idleSeen{}
 	endedSeen := endedSeen{}
 	var archived time.Time
@@ -75,8 +77,9 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		s.closeDoneTaskAgents(ctx, refused, doneSeen)
-		s.closeIdleAgents(ctx, refused, doneSeen, idleSeen)
+		s.closeDoneTaskAgents(ctx, refused, doneAgents)
+		s.closeDoneSpawnedAgents(ctx, refused, spawnedAgents)
+		s.closeIdleAgents(ctx, refused, doneAgents, idleSeen)
 		s.closeEndedAgentTerminals(ctx, endedSeen) // Agents that quit, with close_ended_terminals on (agent_terminal_close.go)
 		s.orphanWatch(ctx, time.Now())             // open to-dos whose agents are all gone (tasks_orphan.go)
 		if now := time.Now(); now.Sub(archived) >= autoArchiveEvery {
@@ -122,10 +125,13 @@ func retirable(s proto.Session, doneAt, now time.Time) bool {
 
 // retirableAfter is retirable with the time the agent must have been still.
 func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) bool {
+	isRuntime := runtimeCanClose(s)
 	switch {
-	case s.Assistant, s.SourceKind != "", s.Starting, !s.StartedByPersona:
+	case s.Assistant, s.Starting, !s.StartedByPersona, s.Archived:
 		return false
-	case s.Status == proto.StatusOffline || s.PaneID == "":
+	case !isRuntime && s.SourceKind != "":
+		return false
+	case s.Status == proto.StatusOffline || (!isRuntime && s.PaneID == ""):
 		return false // not running: nothing to close
 	case s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || s.Status == proto.StatusUnknown:
 		return false // working, waiting, or the engine cannot tell
@@ -134,9 +140,9 @@ func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) 
 	case taskAgentHasUnfinishedWork(s):
 		return false // more to come, or something it runs that the user may be using
 	}
-	// Only agents a node quits with Ctrl+C in their pane (node retire.go stoppable). agy quits that way too (#11087);
-	// a runtime's agent and other work agents are left alone.
-	if s.Agent != "" && s.Agent != "claude" && s.Agent != "codex" && s.Agent != "traex" && s.Agent != "agy" {
+	// Only agents a node quits with Ctrl+C in their pane (node retire.go stoppable), or runtime-backed sessions with
+	// an explicit close capability (session.retire close_terminal). agy quits in panes too (#11087).
+	if !isRuntime && s.Agent != "" && s.Agent != "claude" && s.Agent != "codex" && s.Agent != "traex" && s.Agent != "agy" {
 		return false
 	}
 	last := doneAt
@@ -215,7 +221,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 			since = w.running
 		}
 		startupBlocked := now.Sub(a.doneAt) >= taskCloseIdle && blockedAtTaskStartup(c)
-		if !startupBlocked && !retirable(c, since, now) {
+		if !startupBlocked && (!retirable(c, since, now) || (runtimeCanClose(c) && !s.closeEndedTerminals(ctx))) {
 			continue
 		}
 		if s.sessionActivityReason(ctx, a.machine, a.session, now) != "" {
@@ -300,7 +306,7 @@ func (s *Service) stopTaskStartup(ctx context.Context, refused taskCloseRefused,
 		return false
 	}
 	params := map[string]any{"session_id": a.session}
-	if err := s.call(cctx, a.machine, deviceSessionStop, params, nil); err != nil {
+	if err := s.call(cctx, a.machine, deviceSessionStop, params, nil); err != nil && !retirementPaneMissing(err) {
 		s.noteTaskCloseError(refused, "task "+a.todo, a.machine, c, now, err)
 		return false
 	}
@@ -319,7 +325,7 @@ func (seen doneSeen) see(key [2]string, done time.Time, c proto.Session, now tim
 	w.stopped = w.stopped || stopped
 	switch {
 	case c.Starting: // still launching (the task was done before it started, #2954): neither stopped nor running yet
-	case c.Status == proto.StatusOffline || c.PaneID == "":
+	case c.Status == proto.StatusOffline || (!runtimeCanClose(c) && c.PaneID == ""):
 		w.stopped, w.running = true, time.Time{}
 	default:
 		if w.stopped {
@@ -375,13 +381,29 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 	if cctx.Err() != nil {
 		return false
 	}
+	if runtimeCanClose(c) {
+		if agentCloseBusy(c) || !s.closeEndedTerminals(ctx) {
+			return false
+		}
+		closed, err := s.closeEndedTerminal(cctx, machine, c.SessionID, cause)
+		if err != nil {
+			s.noteTaskCloseError(refused, who, machine, c, now, err)
+			return false
+		}
+		if !closed {
+			return false
+		}
+		delete(refused, key)
+		s.logf("%s: closed runtime agent %s/%s via session.retire (close_ended_terminals)", who, machine, c.SessionID)
+		return true
+	}
 	// Both task and long-idle retirement honor close-on-end (#10355) through the guarded stop RPC.
 	closeIt := !agentCloseBusy(c) && s.closeEndedTerminals(ctx)
 	params := map[string]any{"session_id": c.SessionID, "retire": true, "stop_cause": cause}
 	if closeIt {
 		params["close_terminal"] = true
 	}
-	if err := s.call(cctx, machine, nodeproto.StopIfIdle, params, &res); err != nil {
+	if err := s.call(cctx, machine, nodeproto.StopIfIdle, params, &res); err != nil && !retirementPaneMissing(err) {
 		s.noteTaskCloseError(refused, who, machine, c, now, err)
 		return false
 	}
@@ -393,6 +415,18 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 		s.logf("%s: stopped agent %s/%s (its terminal stays)", who, machine, c.SessionID)
 	}
 	return true
+}
+
+func retirementPaneMissing(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.Code != "" {
+		return re.Code == "pane_not_found"
+	}
+	// Older nodes sent herdr.Error as an uncoded RPC error, starting with the engine's exact code.
+	return strings.HasPrefix(re.Message, "pane_not_found: ")
 }
 
 func (s *Service) noteTaskCloseError(refused taskCloseRefused, who, machine string, c proto.Session, now time.Time, err error) {
@@ -441,7 +475,12 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 		return
 	}
 	c.ReadOnlyReason = i18n.T(s.lang(ctx), "hub-agent_archives.task_closed")
-	changedAt, err := s.noteAgentArchiveAt(ctx, c, true)
+	rctx := withArchiveSource(ctx, &proto.ArchiveSource{
+		Kind:   proto.ArchiveSourceTaskRetired,
+		Action: proto.ArchiveActionTaskRetired,
+		TodoID: proto.ArchiveTodoID(a.todo),
+	})
+	changedAt, err := s.noteAgentArchiveAt(rctx, c, true)
 	if err != nil {
 		s.logf("closed task agent %s/%s: archive: %v", c.MachineID, short(c.SessionID), err)
 		return

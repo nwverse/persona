@@ -2,15 +2,20 @@ package extmgr
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,16 +27,24 @@ import (
 const extensionSkillMost = 8 << 20
 
 // ExtensionSkill is one plugin skill as assistant.prepare carries it: Files only when the machine needs them.
+// Programs name the programs a skill with programs carries for the machine's platform (assistantskills.PluginSkill).
 type ExtensionSkill struct {
 	Name      string            `json:"name"`
 	Extension string            `json:"plugin"`
 	Digest    string            `json:"digest"`
 	Files     map[string][]byte `json:"files,omitempty"` // relative path → content
+	Programs  []string          `json:"programs,omitempty"`
+	// programFiles reads a program skill's files when the machine needs them (extension_skill_programs.go); nil for
+	// every other skill, whose Files are read with it.
+	programFiles func() map[string][]byte
 }
 
 // extensionSkills are the skills of every plugin switched on, read from their packages, then those their programs
 // wrote in their data directories (dataSkillsOf). A name taken already (by another extension's skill) is left out.
-func (ps *extensions) extensionSkills() []ExtensionSkill {
+// A skill with programs is listed for platform, the assistant's computer's ("" when unknown): with that platform's
+// builds, without its files (programFiles reads them), and not at all when one of its programs has no build for it
+// (extension_skill_programs.go).
+func (ps *extensions) extensionSkills(platform string) []ExtensionSkill {
 	var out []ExtensionSkill
 	if ps == nil {
 		return out
@@ -50,9 +63,34 @@ func (ps *extensions) extensionSkills() []ExtensionSkill {
 			continue
 		}
 		total := 0
+		withPrograms := map[string]extension.SkillItem{}
+		for _, s := range p.Manifest.Skills() {
+			if !s.FromData() && len(s.Programs) > 0 {
+				withPrograms[s.Dir] = s
+			}
+		}
 		for _, a := range p.Manifest.AssistantParts() { // with the declarative skills (contributes.skills)
 			for _, dir := range a.Skills {
 				root := filepath.Join(p.Dir, filepath.FromSlash(dir))
+				if s, ok := withPrograms[dir]; ok {
+					// The 8 MB are counted as this platform's computer gets the skill: its own builds only.
+					// A skill not sent does not count against the others.
+					// Logged once per (skill, platform) while it lasts: the assistant asks with every refresh.
+					key := "programs/" + p.Record.ID + "/" + dir + "/" + platform
+					b, ok, err := ps.programSkill(p, s, platform)
+					switch {
+					case !ok:
+						ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent, no build of its programs for %q", p.Record.ID, dir, platform))
+					case err != nil || total+b.size > extensionSkillMost:
+						ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent (%v, %d bytes for %s)", p.Record.ID, dir, err, total+b.size, platform))
+					default:
+						ps.dataLogged.Delete(key)
+						total += b.size
+						add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: b.digest,
+							Programs: slices.Sorted(maps.Keys(s.Programs)), programFiles: ps.programFilesLoader(p, s, platform, b.digest)})
+					}
+					continue
+				}
 				files := map[string][]byte{}
 				err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 					if err != nil || d.IsDir() || !d.Type().IsRegular() {
@@ -90,9 +128,11 @@ func (ps *extensions) extensionSkills() []ExtensionSkill {
 	return out
 }
 
-// extensionSkillsFor is extensionSkills for machine id, the files left out of those it was sent already.
-func (ps *extensions) extensionSkillsFor(machine string) []ExtensionSkill {
-	all := ps.extensionSkills()
+// extensionSkillsFor is extensionSkills for machine id of platform, the files left out of those it was sent already.
+// A skill with programs goes with its digest only, and its files only once the machine said it lacks them
+// (plugins.skills_need marks it skillNeeded).
+func (ps *extensions) extensionSkillsFor(machine, platform string) []ExtensionSkill {
+	all := ps.extensionSkills(platform)
 	if ps == nil {
 		return all
 	}
@@ -100,6 +140,15 @@ func (ps *extensions) extensionSkillsFor(machine string) []ExtensionSkill {
 	sent := v.(*sync.Map)
 	out := make([]ExtensionSkill, 0, len(all))
 	for _, s := range all {
+		if s.programFiles != nil {
+			if d, _ := sent.Load(s.Name); d == (skillNeeded{}) {
+				if s.Files = s.programFiles(); s.Files != nil {
+					sent.Store(s.Name, s.Digest)
+				}
+			}
+			out = append(out, s)
+			continue
+		}
 		if d, ok := sent.Load(s.Name); ok && d == s.Digest {
 			s.Files = nil
 		} else {
@@ -150,6 +199,10 @@ func (ps *extensions) assistantGates(ctx context.Context, userRules func(connect
 	if ps == nil {
 		return out
 	}
+	// Dynamic evaluation shares one budget across contributions so several slow extensions cannot consume the node's
+	// entire assistant.lark deadline. Every contribution still has its complete static gate as the fallback.
+	dynamicCtx, cancelDynamic := context.WithTimeout(ctx, assistantGateRulesTimeout)
+	defer cancelDynamic()
 	for _, p := range ps.reg.List() {
 		if !p.Record.Enabled || p.Problem != "" || p.Dir == "" {
 			continue
@@ -178,6 +231,7 @@ func (ps *extensions) assistantGates(ctx context.Context, userRules func(connect
 			if gf.Connector != "" && userRules != nil {
 				g.Rules = append(g.Rules, userRules(gf.Connector)...)
 			}
+			g.Rules = append(g.Rules, ps.assistantGateRules(dynamicCtx, p.Record.ID, a.ID)...)
 			g.Rules = append(g.Rules, gf.Rules...)
 			if len(gf.Env) > 0 {
 				g.Env = ps.assistantCredentials(ctx, p.Record.ID, a.ID, gf.Env)
@@ -224,11 +278,10 @@ func (ps *extensions) assistantCredentials(ctx context.Context, id, contribution
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	params, _ := extension.Targeted(struct{}{}, contribution)
-	var res struct {
-		Env map[string]string `json:"env"`
-	}
-	if err := hp.proc.Call(cctx, "assistant.credentials", params, &res); err != nil {
+	res, err := buswire.Call(cctx, hp.proc, extwire.AssistantCredentialsMethod, extwire.AssistantCredentialsParams{
+		Contribution: contribution,
+	})
+	if err != nil {
 		ps.logf("plugin %s: assistant.credentials: %v", id, err) // never the values
 		return nil
 	}
@@ -268,11 +321,10 @@ func (ps *extensions) assistantSummary(ctx context.Context, title, summary strin
 				return summary, false
 			}
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			params, _ := extension.Targeted(map[string]any{"summary": summary}, a.ID)
-			var res struct {
-				Summary string `json:"summary"`
-			}
-			err = hp.proc.Call(cctx, "assistant.summary", params, &res)
+			res, err := buswire.Call(cctx, hp.proc, extwire.AssistantSummaryMethod, extwire.AssistantSummaryParams{
+				Contribution: a.ID,
+				Summary:      summary,
+			})
 			cancel()
 			if err != nil || strings.TrimSpace(res.Summary) == "" {
 				return summary, true

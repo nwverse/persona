@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -77,10 +78,12 @@ func (s *Service) importLegacyTodoRepositoryLinks(ctx context.Context, id string
 func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error) {
 	var in struct {
 		ID    string   `json:"id"`
+		Role  string   `json:"role,omitempty"`
 		URLs  []string `json:"urls"`
 		Links []struct {
 			URL   string `json:"url"`
 			Title string `json:"title,omitempty"`
+			Role  string `json:"role,omitempty"`
 		} `json:"links"`
 	}
 	if err := decodeTaskRepositoryInput(args, &in); err != nil {
@@ -88,6 +91,25 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 	}
 	if count := len(in.URLs) + len(in.Links); count == 0 || count > 50 {
 		return "", repository.Problem("invalid")
+	}
+	normalizeRole := func(raw string) (string, error) {
+		if raw == "" {
+			return "", nil // omission preserves the existing add semantics and saved role
+		}
+		role, problem := repository.NormalizeLinkRole(raw)
+		if problem != "" {
+			return "", problem
+		}
+		return role, nil
+	}
+	batchRole, err := normalizeRole(in.Role)
+	if err != nil {
+		return "", err
+	}
+	for _, link := range in.Links {
+		if _, err := normalizeRole(link.Role); err != nil {
+			return "", err
+		}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
@@ -102,16 +124,28 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 	if _, ok := s.store().(todoRepositoryImportStore); !ok {
 		return "", repository.Problem("store_unavailable")
 	}
+	repoStore, ok := s.store().(todoRepositoryStore)
+	if !ok {
+		return "", repository.Problem("store_unavailable")
+	}
+	before, err := repoStore.TodoRepositories(ctx, in.ID)
+	if err != nil {
+		return "", err
+	}
 	if err := s.importLegacyTodoRepositoryLinks(ctx, in.ID); err != nil {
 		return "", err
 	}
 	// Links on an extension provider's repositories are resolved first, outside the store's transaction.
 	links := make([]repository.LinkInput, 0, len(in.URLs)+len(in.Links))
 	for _, raw := range in.URLs {
-		links = append(links, repository.LinkInput{URL: raw})
+		links = append(links, repository.LinkInput{URL: raw, Role: batchRole})
 	}
 	for _, link := range in.Links {
-		links = append(links, repository.LinkInput{URL: link.URL, Title: link.Title})
+		role := link.Role
+		if role == "" {
+			role = batchRole
+		}
+		links = append(links, repository.LinkInput{URL: link.URL, Title: link.Title, Role: role})
 	}
 	src, budget, resolved := s.linkSources(ctx, in.ID), withProviderBudget(ctx), false
 	for i := range links {
@@ -121,7 +155,7 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 		}
 		resolved = resolved || handled
 	}
-	if len(in.Links) == 0 && !resolved {
+	if len(in.Links) == 0 && in.Role == "" && !resolved {
 		if err := s.importTodoRepositoryLinks(ctx, in.ID, in.URLs, "explicit"); err != nil {
 			return "", err
 		}
@@ -132,6 +166,7 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 	if err != nil {
 		return "", err
 	}
+	s.reconcilePRLinkEdit(ctx, in.ID, before, set, prLinkEditInputs("", links))
 	raw, err := json.Marshal(set)
 	return string(raw), err
 }
@@ -142,7 +177,7 @@ func formatTodoRepositoryContext(set repository.TaskSet) string {
 	for _, row := range set.Repositories {
 		text += fmt.Sprintf("- %s %s\n", row.RepoID, row.SourceSnapshot.Identity.CanonicalURL)
 		for _, link := range row.Links {
-			text += fmt.Sprintf("  %s %s\n", link.Kind, link.CanonicalURL)
+			text += fmt.Sprintf("  %s %s (role: %s)\n", link.Kind, link.CanonicalURL, link.Role)
 			if link.Title != "" {
 				text += fmt.Sprintf("    title: %s\n", link.Title)
 			}
@@ -318,6 +353,7 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 			}
 		}
 	}
+	var proofErr error
 	if slices.ContainsFunc(urls, func(raw string) bool {
 		return !proven[canonicalReplyPR(raw)] && githubPROwnershipCandidate(raw)
 	}) {
@@ -326,26 +362,35 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 			if pushCwd != "" {
 				cwd = pushCwd // a successful native push may run in another worktree
 			}
-			var result struct {
-				Branch  string `json:"branch"`
-				HeadOID string `json:"head_oid"`
-				Viewer  string `json:"viewer"`
-				PR      *struct {
-					URL     string `json:"url"`
-					Author  string `json:"author"`
-					Head    string `json:"head"`
+			for _, candidate := range urls {
+				if proven[canonicalReplyPR(candidate)] || !githubPROwnershipCandidate(candidate) {
+					continue
+				}
+				var result struct {
+					Branch  string `json:"branch"`
 					HeadOID string `json:"head_oid"`
-				} `json:"pr"`
-			}
-			err := s.call(ctx, machine, "git.pr", map[string]any{"cwd": cwd, "ownership": true}, &result)
-			if err != nil && len(proven) == 0 {
-				return nil, err
-			} else if pr := result.PR; err == nil && pr != nil {
-				pushPath, pushSeen := pushed[pr.Head]
-				ownPush := pushSeen && (pushPath == cwd || pushPath == "" && cwd == sess.Cwd)
-				if result.Viewer != "" && (strings.EqualFold(pr.Author, result.Viewer) || ownPush) &&
-					result.Branch != "" && pr.Head == result.Branch && result.HeadOID != "" && pr.HeadOID == result.HeadOID {
-					markNativePR(pr.URL)
+					Viewer  string `json:"viewer"`
+					PR      *struct {
+						URL     string `json:"url"`
+						Author  string `json:"author"`
+						Head    string `json:"head"`
+						HeadOID string `json:"head_oid"`
+					} `json:"pr"`
+				}
+				err := s.call(ctx, machine, "git.pr", map[string]any{"cwd": cwd, "ownership": true, "pr_url": candidate}, &result)
+				if err != nil {
+					if proofErr == nil {
+						proofErr = err
+					}
+					continue
+				}
+				if pr := result.PR; pr != nil {
+					pushPath, pushSeen := pushed[pr.Head]
+					ownPush := pushSeen && (pushPath == cwd || pushPath == "" && cwd == sess.Cwd)
+					if result.Viewer != "" && (strings.EqualFold(pr.Author, result.Viewer) || ownPush) &&
+						result.Branch != "" && pr.Head == result.Branch && result.HeadOID != "" && pr.HeadOID == result.HeadOID {
+						markNativePR(pr.URL)
+					}
 				}
 			}
 		}
@@ -359,7 +404,7 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 		}
 	}
 	if len(owned) == 0 {
-		return nil, nil
+		return nil, proofErr
 	}
 	current, active := s.openTodoOfAgent(machine, session)
 	if !active || current.ID != todo.ID || !taskRepositoryAgentLinkedAt(current, machine, session).Equal(linked) {
@@ -432,7 +477,11 @@ func (s *Service) importOwnedTaskRepositoryLinkDetails(ctx context.Context, todo
 		if !ok {
 			return nil, repository.Problem("store_unavailable")
 		}
-		set, changed, err = st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, inputs, "report")
+		verified := slices.Clone(inputs)
+		for i := range verified {
+			verified[i].Role = "" // a provider resolution carries metadata, not a role or explicit binding
+		}
+		set, changed, err = st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, verified, repositorystore.VerifiedReportSource)
 	} else {
 		st, ok := s.store().(todoRepositoryImportStore)
 		if !ok {
@@ -442,7 +491,7 @@ func (s *Service) importOwnedTaskRepositoryLinkDetails(ctx context.Context, todo
 		for _, in := range inputs {
 			urls = append(urls, in.URL)
 		}
-		set, changed, err = st.ImportTodoRepositoryLinks(ctx, todo.ID, urls, "report")
+		set, changed, err = st.ImportTodoRepositoryLinks(ctx, todo.ID, urls, repositorystore.VerifiedReportSource)
 	}
 	if err != nil {
 		return nil, err
@@ -455,7 +504,7 @@ func (s *Service) importOwnedTaskRepositoryLinkDetails(ctx context.Context, todo
 	savedPRs := map[string]bool{}
 	for _, row := range set.Repositories {
 		for _, link := range row.Links {
-			if link.Kind == "pull_request" {
+			if role, _ := repository.NormalizeLinkRole(link.Role); link.Kind == "pull_request" && role == repository.LinkRoleDelivery {
 				savedPRs[link.CanonicalURL] = true
 			}
 		}

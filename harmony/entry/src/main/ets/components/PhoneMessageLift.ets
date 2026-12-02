@@ -49,6 +49,9 @@ export struct PhoneMessageLift {
   @Param own: boolean = false;
   @Param hasMore: boolean = false;
   @Param canForward: boolean = false;
+  @Param editLabelKey: string = '';
+  @Param editEnabled: boolean = true;
+  @Event onEdit: () => void = () => {};
   @Event onForward: () => void = () => {};
   @Event onSelectMessages: () => void = () => {};
   @Param selectOnOpen: boolean = false;
@@ -77,7 +80,10 @@ export struct PhoneMessageLift {
   @Computed get actionsHeight(): number { return Math.max(62,51 + 11 * Math.min(this.environment.fontScale,1.5)); }
   @Computed get multipleHeight(): number { return Math.max(44,44*Math.min(this.environment.fontScale,1.31)); }
   @Computed get barHeight(): number { return this.actionsHeight + (this.canForward ? this.multipleHeight : 0); }
-  @Computed get barWidth(): number { return Math.min(Math.max(1,this.windowWidth-16),12+58*(3+(this.hasMore ? 1 : 0)+(this.canForward ? 1 : 0))); }
+  @Computed get barWidth(): number {
+    const editWidth = this.editLabelKey ? (this.editLabelKey === 'edit_as_new' ? 74 : 58) : 0;
+    return Math.min(Math.max(1,this.windowWidth-16),12+editWidth+58*(3+(this.hasMore ? 1 : 0)+(this.canForward ? 1 : 0)));
+  }
   @Computed get placement(): MessageLiftPlacement {
     const ui=this.getUIContext();
     const top=this.environment.isFullScreen && this.windowHeight>500 ? Math.max(Tokens.compactStatusInset,ui.px2vp(this.environment.safeTopPx)) :
@@ -121,8 +127,12 @@ export struct PhoneMessageLift {
   @Builder barButton(key: string, symbol: Resource, id: string, action: () => void) {
     Button({type:ButtonType.Normal}) {
       Column({space:4}) {
-        SymbolGlyph(symbol).fontSize(20).fontColor([Colors.ink])
-        Text(tr(key)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.ink).maxLines(1)
+        SymbolGlyph(symbol).fontSize(Tokens.cappedFontVp('pageTitle', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.ink])
+        Text(tr(key))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.ink).maxLines(1)
       }.alignItems(HorizontalAlign.Center)
     }.width(58).height(this.actionsHeight).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(tr(key)).id('chat.lift.'+id).onClick(action)
@@ -146,7 +156,7 @@ export struct PhoneMessageLift {
   }
   build() {
     Stack({alignContent:Alignment.TopStart}) {
-      Rect().width('100%').height('100%').fill(this.environment.dark ? '#4D000000' : '#14000000')
+      Rect().width('100%').height('100%').fill(Colors.liftScrim)
         .opacity(this.entered ? 1 : 0).animation(Motion.reveal(this.environment.reduceMotion))
         .accessibilityText(tr('close')).accessibilityRole(AccessibilityRoleType.BUTTON).id('chat.lift.close')
         .onClick(() => { if (this.selecting) this.dismissSelection(); else this.onClose(); })
@@ -158,7 +168,7 @@ export struct PhoneMessageLift {
         }.width('100%').padding({left:8,right:8,top:12,bottom:12})
       }.width(this.frame.width).height(this.placement.height).align(Alignment.TopStart)
         .backgroundColor(this.own ? Colors.control : Colors.surface).borderRadius(16).clip(true)
-        .border({width:0.5,color:Colors.divider,radius:16}).shadow({radius:12,color:'#26000000',offsetY:4})
+        .border({width:0.5,color:Colors.divider,radius:16}).shadow({radius:12,color:Colors.liftShadow,offsetY:4})
         .scale({x:this.entered ? 1 : 0.96,y:this.entered ? 1 : 0.96}).opacity(this.entered ? 1 : 0.85)
         .animation(Motion.release(this.environment.reduceMotion))
         .position({x:this.frame.left,y:this.placement.top-this.windowTop}).id('chat.lift.message')
@@ -175,12 +185,31 @@ export struct PhoneMessageLift {
           this.barButton('copy',IconActions.symbol('copy'),'copy',() => this.finishCopy(this.text))
           this.barButton('chat_lift_select',$r('sys.symbol.textformat'),'select',() => this.select())
           this.barButton('chat_lift_quote',$r('sys.symbol.ellipsis_bubble'),'quote',() => this.quote())
+          if (this.editLabelKey) {
+            Button({type:ButtonType.Normal}) {
+              Column({space:4}) {
+                SymbolGlyph(Symbols.edit).fontSize(Tokens.cappedFontVp('pageTitle', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([this.editEnabled ? Colors.ink : Colors.secondary])
+                Text(tr(this.editLabelKey))
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab)).minFontSize(9).maxFontSize(12)
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(this.editEnabled ? Colors.ink : Colors.secondary)
+                  .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+              }.alignItems(HorizontalAlign.Center)
+            }.width(this.editLabelKey === 'edit_as_new' ? 74 : 58).height(this.actionsHeight).padding({left:4,right:4})
+              .backgroundColor(Color.Transparent).opacity(this.editEnabled ? 1 : 0.45)
+              .accessibilityText(tr(this.editLabelKey)).id('chat.lift.edit').onClick(() => { this.onEdit(); })
+          }
           if (this.canForward) this.barButton('chat_forward_action',$r('sys.symbol.rectangle_and_arrowshape_turn_up_right'),'forward',this.onForward)
           if (this.hasMore) {
             Button({type:ButtonType.Normal}) {
               Column({space:4}) {
                 Image(Symbols.more).width(20).height(20).fillColor(Colors.ink)
-                Text(tr('more')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.ink)
+                Text(tr('more'))
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.ink)
               }
             }.width(58).height(this.actionsHeight).padding(0).backgroundColor(Color.Transparent)
               .accessibilityText(tr('more')).id('chat.lift.more').bindMenu(this.moreMenu)
@@ -189,14 +218,18 @@ export struct PhoneMessageLift {
         if (this.canForward) {
           Button({type:ButtonType.Normal}) {
             Row({space:10}) {
-              SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(18).fontColor([Colors.ink])
-              Text(tr('chat_lift_multiple')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.ink)
+              SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(Tokens.cappedFontVp('navTitle', this.environment.fontScale, this.environment.isCompactSlab)).fontColor([Colors.ink])
+              Text(tr('chat_lift_multiple'))
+                .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.ink)
             }.width('100%').alignItems(VerticalAlign.Center)
           }.width('100%').height(this.multipleHeight).padding({left:16,right:16}).backgroundColor(Color.Transparent)
             .accessibilityText(tr('chat_lift_multiple')).id('chat.selectMessages').onClick(this.onSelectMessages)
         }
         }.width(this.barWidth).height(this.barHeight)
-          .backgroundColor(Colors.surface).borderRadius(12).shadow({radius:10,color:'#26000000',offsetY:3})
+          .backgroundColor(Colors.surface).borderRadius(12).shadow({radius:10,color:Colors.liftShadow,offsetY:3})
           .opacity(this.entered ? 1 : 0).scale({x:this.entered ? 1 : 0.94,y:this.entered ? 1 : 0.94})
           .animation(Motion.state(this.environment.reduceMotion))
           .position({x:Math.max(8,Math.min(this.own ? this.frame.left+this.frame.width-this.barWidth : this.frame.left,this.windowWidth-this.barWidth-8)),

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -639,6 +642,10 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := n.assistantLarkForGate(r.Context(), command)
+	if n.assistantLarkInvalid() {
+		gateRefuse(w, http.StatusServiceUnavailable, i18n.T(i18n.From(r.Context()), "node-larkgate.refresh_unavailable"))
+		return
+	}
 	gi := slices.IndexFunc(cfg.Gates, func(g proto.CommandGate) bool { return g.Command == command && g.Auth != nil })
 	if gi < 0 {
 		gateRefuse(w, http.StatusServiceUnavailable, command+" 现在用不了：提供它的扩展停用了，或者 hub 没给它凭据。")
@@ -663,7 +670,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	restPath, err := url.PathUnescape("/" + rest)
+	restPath, err := validateGateProxyPath(rest)
 	if err != nil {
 		gateRefuse(w, http.StatusBadRequest, "路径不对："+err.Error())
 		return
@@ -776,6 +783,46 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	rp.ServeHTTP(sw, r)
+}
+
+// validateGateProxyPath validates and unescapes the escaped path after /<key>/
+// so every segment seen by gate rules, AgentAPIWriteGET, grant matching, and
+// the upstream or relayed server agrees unambiguously. It rejects empty
+// interior segments ("//"), dot segments (".", "..", literal or
+// percent-encoded), percent-encoded path separators ("%2f"), backslashes, URL
+// delimiters ("?", "#"), and ASCII control characters.
+func validateGateProxyPath(rawRest string) (string, error) {
+	if rawRest == "" {
+		return "/", nil
+	}
+	segs := strings.Split(rawRest, "/")
+	var b strings.Builder
+	b.Grow(len(rawRest) + 1)
+	for i, rawSeg := range segs {
+		if rawSeg == "" {
+			if i == len(segs)-1 && len(segs) > 1 {
+				b.WriteByte('/')
+				continue
+			}
+			return "", errors.New("empty path segment")
+		}
+		seg, err := url.PathUnescape(rawSeg)
+		if err != nil {
+			return "", err
+		}
+		if seg == "." || seg == ".." {
+			return "", errors.New("dot path segment")
+		}
+		for j := 0; j < len(seg); j++ {
+			ch := seg[j]
+			if ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == '?' || ch == '#' {
+				return "", errors.New("disallowed character in path")
+			}
+		}
+		b.WriteByte('/')
+		b.WriteString(seg)
+	}
+	return b.String(), nil
 }
 
 // gateBody is a request's body on its way to the API: what is read of it, and the server's body to close.
@@ -980,4 +1027,84 @@ func gateRefuse(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "from": "persona gate"})
+}
+
+// runnerGateSocket serves the existing credential-owning policy proxy over a
+// private local socket. Runner retries dialing it, never a dispatched API call.
+func (n *Node) runnerGateSocket(id string) (string, func(), error) {
+	root := filepath.Join(n.dir, "run", "runners")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", nil, err
+	}
+	socket := filepath.Join(root, id+".gate")
+	ln, err := osproc.Listen("unix", socket)
+	if err != nil {
+		return "", nil, err
+	}
+	if err = os.Chmod(socket, 0600); err != nil {
+		ln.Close()
+		return "", nil, err
+	}
+	server := &http.Server{Handler: n.gates(), ReadHeaderTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	go func() { _ = server.Serve(ln) }()
+	return socket, func() { _ = server.Close(); _ = os.Remove(socket) }, nil
+}
+
+// runnerGateLease is one address a runner-hosted conversation's CLI reaches the gate proxy by (the key in its base),
+// carried from one node process to the next with the runner (runner_handover.go): the CLI keeps its environment.
+type runnerGateLease struct {
+	Key     string `json:"key"`
+	Command string `json:"command"`
+	Space   bool   `json:"space,omitempty"`
+	Remote  bool   `json:"remote,omitempty"`
+}
+
+// leasesOf is every address opened for session's process.
+func (p *gateProxy) leasesOf(session string) []runnerGateLease {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []runnerGateLease
+	for key, gk := range p.keys {
+		if gk.session == session {
+			out = append(out, runnerGateLease{Key: key, Command: gk.command, Space: gk.space, Remote: gk.remote})
+		}
+	}
+	slices.SortFunc(out, func(a, b runnerGateLease) int { return strings.Compare(a.Key, b.Key) })
+	return out
+}
+
+// restoreLeases opens again, under the same keys, the addresses an earlier node process gave session's process, and
+// returns what takes them back when that process ends. A key already in use is never taken over.
+func (p *gateProxy) restoreLeases(session string, leases []runnerGateLease) (func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.ensureListenerLocked(); err != nil {
+		return func() {}, err
+	}
+	var keys []string
+	for _, l := range leases {
+		if l.Key == "" || l.Command == "" {
+			continue
+		}
+		if _, taken := p.keys[l.Key]; taken {
+			continue
+		}
+		p.keys[l.Key] = gateKey{command: l.Command, session: session, space: l.Space, remote: l.Remote}
+		if l.Space {
+			if p.spaces == nil {
+				p.spaces = map[string]struct{}{}
+			}
+			p.spaces[session] = struct{}{}
+		}
+		keys = append(keys, l.Key)
+	}
+	return func() {
+		p.mu.Lock()
+		for _, k := range keys {
+			if gk, ok := p.keys[k]; ok && gk.session == session {
+				delete(p.keys, k)
+			}
+		}
+		p.mu.Unlock()
+	}, nil
 }

@@ -76,8 +76,9 @@ test('prompt inactivity resets only on updates for the active session', async (t
   t.after(() => acp.stop())
   assert.deepEqual(await acp.prompt(SESSION, [{ type: 'text', text: 'updates' }]), { stopReason: 'end_turn' })
   await assert.rejects(acp.prompt(SESSION, [{ type: 'text', text: 'unrelated-updates' }]), /prompt inactive for 350ms/)
-  await until('watchdog cancels the session', () => received(record).some((m) => m.method === 'session/cancel' &&
-    m.id === undefined && m.params.sessionId === SESSION), SLOW)
+  // The watchdog only ends the hub-side wait: session/cancel would kill the session's background work (#19389).
+  await delay(150)
+  assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
   assert.equal(acp.pending.size, 0)
 })
 
@@ -689,6 +690,7 @@ test('permission cards forward always_label, honor always responses, and never s
     assert.equal(n.asked.length, 1)
     assert.equal(n.asked[0].tool_name, 'Bash')
     assert.equal(n.asked[0].tool_input.command, olCmd)
+    assert.equal(n.asked[0].permission_mode, 'bypassPermissions')
     assert.equal(n.asked[0].cwd.endsWith('/subdir') || n.asked[0].cwd.endsWith('\\subdir'), true)
     assert.equal('always_label' in n.asked[0], false)
     assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })

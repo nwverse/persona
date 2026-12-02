@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { HermesAcp } from '../lib/acp.js'
+import { profileHome } from '../lib/identity.js'
 import { addItem, reconcileReplay, transcript } from '../lib/items.js'
 import { createHermesRuntime } from '../lib/runtime.js'
 
@@ -376,4 +377,106 @@ test('consecutive Hermes message IDs live-stream the full text and clear it at t
   await call('session.send', { ...params, text: 'hold' })
   await until('next turn starts a fresh stream', () => deltas().at(-1) === 'streaming')
   await call('session.interrupt', params)
+})
+
+test('tool_call_update preserves intermediate state, handles nullish/direct content, and avoids quoted empty output', async (t) => {
+  const { cwd, storage, call } = await setup(t)
+  const updates = [
+    sessionText('user_message_chunk', 'run tools'),
+    { sessionUpdate: 'tool_call', toolCallId: 'silent-1', kind: 'execute', rawInput: { command: 'true' } },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'silent-1', status: 'completed' },
+    { sessionUpdate: 'tool_call', toolCallId: 'stream-2', kind: 'execute', rawInput: {} },
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'stream-2',
+      status: 'in_progress',
+      rawInput: { command: 'printf streamed' },
+      content: [null, { type: 'text', text: 'direct line' }, { content: { type: 'text', text: 'nested line' } }],
+    },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'stream-2', status: 'completed', content: [] },
+    { sessionUpdate: 'tool_call', toolCallId: 'raw-3', kind: 'execute', rawInput: { command: 'fail-cmd' } },
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'raw-3',
+      status: 'in_progress',
+      rawOutput: { output: 'stderr summary', exitCode: 1 },
+    },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'raw-3', status: 'failed', rawOutput: null },
+  ]
+  const session = await seedSession(storage, cwd, {}, updates)
+  const { items } = await call('session.items', session)
+  assert.equal(items[1].kind, 'tool_use')
+  assert.equal(items[2].kind, 'tool_result')
+  assert.equal(items[2].text, '')
+  assert.equal(items[2].is_error, false)
+
+  assert.deepEqual(items[3].tool_input, { command: 'printf streamed' })
+  assert.equal(items[4].text, 'direct line\nnested line')
+  assert.equal(items[4].is_error, false)
+
+  assert.equal(items[6].text, 'stderr summary')
+  assert.equal(items[6].is_error, true)
+})
+
+test('session.start returns live rows, enforces cwd matching in-memory, and rejects occupied discovered IDs', async (t) => {
+  const { cwd, storage, call } = await setup(t)
+  const otherCwd = join(storage, 'other-workspace')
+  await mkdir(otherCwd)
+
+  const { session } = await call('session.start', { cwd, session_id: 'live-start' })
+  assert.equal(session.status, 'idle')
+  await call('session.send', { session_id: 'live-start', text: 'hello' })
+  await until('reply settled', async () => (await call('session.items', { session_id: 'live-start' })).items.at(-1)?.text === 'echo: hello')
+
+  const repeated = await call('session.start', { cwd, session_id: 'live-start' })
+  assert.equal(repeated.session.status, 'done')
+  assert.equal(repeated.session.last_text, 'echo: hello')
+
+  await assert.rejects(call('session.start', { cwd: otherCwd, session_id: 'live-start' }), { code: 'invalid_params' })
+
+  const byMsg = await call('session.start', { cwd, prompt: 'msg start', client_msg_id: 'msg-id-1' })
+  await until('msg start settled', async () => (await call('session.items', { session_id: byMsg.session.session_id })).items.at(-1)?.text === 'echo: msg start')
+  const byMsgRepeat = await call('session.start', { cwd, prompt: 'msg start', client_msg_id: 'msg-id-1' })
+  assert.equal(byMsgRepeat.session.session_id, byMsg.session.session_id)
+  assert.equal(byMsgRepeat.session.status, 'done')
+  await assert.rejects(call('session.start', { cwd: otherCwd, prompt: 'msg start', client_msg_id: 'msg-id-1' }), { code: 'invalid_params' })
+
+  const seeded = await seedSession(storage, cwd)
+  await call('sessions.history', { since: new Date(0).toISOString() })
+  await assert.rejects(call('session.start', { cwd, session_id: seeded.session_id }), { code: 'invalid_params' })
+})
+
+test('scan replaces an unwritable or failed catalog worker and chains mid-scan arrivals', async (t) => {
+  const workers = []
+  const origInit = HermesAcp.prototype.initialize
+  t.mock.method(HermesAcp.prototype, 'initialize', async function () {
+    workers.push(this)
+    return origInit.call(this)
+  })
+  const { cwd, storage, call } = await setup(t)
+  assert.equal(workers.length, 1)
+  workers[0].child.stdin.end()
+  assert.equal(workers[0].writable, false)
+
+  await writeFile(join(storage, 'native-seeded.json'), JSON.stringify({
+    info: { sessionId: 'native-seeded', cwd, updatedAt: '2025-01-01T00:00:00.000Z' }, updates: [],
+  }))
+  const { rows } = await call('sessions.history', { since: new Date(0).toISOString() })
+  assert.ok(rows.some((r) => r.session_id === 'hermes-native-seeded'))
+  assert.ok(workers.length >= 2)
+})
+
+test('numeric Unix timestamps, millisecond strings, and Windows tilde HERMES_HOME resolve accurately', async (t) => {
+  assert.equal(profileHome({ HOME: '/Users/example', HERMES_HOME: '~\\custom-hermes' }), join('/Users/example', 'custom-hermes'))
+  const { cwd, storage, call } = await setup(t)
+  await writeFile(join(storage, 'num-sec.json'), JSON.stringify({
+    info: { sessionId: 'num-sec', cwd, updatedAt: 1700000000.5 }, updates: [],
+  }))
+  await writeFile(join(storage, 'str-ms.json'), JSON.stringify({
+    info: { sessionId: 'str-ms', cwd, updatedAt: '1700000005000' }, updates: [],
+  }))
+  const { rows } = await call('sessions.history', { since: new Date(0).toISOString() })
+  const byId = Object.fromEntries(rows.map((r) => [r.session_id, r.updated_at]))
+  assert.equal(byId['hermes-num-sec'], '2023-11-14T22:13:20.500Z')
+  assert.equal(byId['hermes-str-ms'], '2023-11-14T22:13:25.000Z')
 })

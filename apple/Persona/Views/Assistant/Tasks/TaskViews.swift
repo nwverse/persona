@@ -59,8 +59,12 @@ struct TaskRemoval: ViewModifier {
                                    titleVisibility: .visible, hasCancel: true, presenting: pending) { todo in
             Button("Remove [Task Sheets 6135d4]", role: .destructive) { Task { await TasksStore.shared.remove(todo) } }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("The task is removed from this chat. Its agent and chat history stay on the Agents tab.")
+        } message: { todo in
+            if todo.agents.isEmpty {
+                Text("The task is removed from this chat.")
+            } else {
+                Text("The task is removed from this chat. Its agent and chat history stay on the Agents tab.")
+            }
         }
     }
 }
@@ -70,9 +74,9 @@ extension View {
 }
 
 extension TasksStore {
-    /// Removes a task at once when no agent of it ever ran, else asks first (through `pending`).
+    /// Asks before removing a task, even when none of its agents ran.
     func askRemove(_ todo: TodoItem, pending: Binding<TodoItem?>) {
-        if todo.agents.isEmpty { Task { await remove(todo) } } else { pending.wrappedValue = todo }
+        pending.wrappedValue = todo
     }
 }
 
@@ -185,17 +189,29 @@ struct PlanCard: View {
                             onUltra: { picked.ultra[n] = $0 })
             }
             .disabled(store.busyPlans.contains(plan.id))
-            Button {
-                withAnimation(Theme.Motion.state) { picked.remember.toggle() }
-            } label: {
-                Label("Start These Directly", systemImage: picked.remember ? Theme.Icon.successFilled : Theme.Icon.unchecked)
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(picked.remember ? Theme.accent : .secondary)
-                    .lineLimit(1)
-                    .contentShape(.rect)
+            if plan.startRememberOffered {
+                Button {
+                    withAnimation(Theme.Motion.state) { picked.remember.toggle() }
+                } label: {
+                    Label("Start These Directly", systemImage: picked.remember ? Theme.Icon.successFilled : Theme.Icon.unchecked)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(picked.remember ? Theme.accent : .secondary)
+                        .lineLimit(1)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             if let title = grantTitle { PlanScheduleGrant(title: title, choices: picked) }
+            if let overlap = store.planOverlaps[plan.id] {
+                NoticeBanner(text: overlap.message, tone: .danger, lineLimit: nil) {
+                    if overlap.hasTarget {
+                        Button(String(localized: "Open Task")) { store.openPlanOverlap(overlap) }
+                            .foregroundStyle(Theme.accent)
+                            .accessibilityIdentifier("plan.overlap.open")
+                    }
+                }
+                .accessibilityIdentifier("plan.overlap")
+            }
             if !actionsPinned { PlanActions(plan: plan, choices: picked) }
         }
         .card(padding: Theme.Space.l)
@@ -204,7 +220,7 @@ struct PlanCard: View {
                 picked.editing = false
                 let blocked = Ultracode.blockedMachines(edits)
                 let sent = Ultracode.editsToSend(plan, edits: edits, blocked: { blocked.contains($0) })
-                Task { await store.start(plan, edits: sent, remember: picked.remember, scheduleGrant: picked.grantsSchedule(plan)) }
+                Task { await store.start(plan, edits: sent, remember: plan.rememberStart(picked.remember), scheduleGrant: picked.grantsSchedule(plan)) }
             }
         }
     }
@@ -306,7 +322,7 @@ struct PlanActions: View {
         Button {
             let blocked = Ultracode.blockedMachines(plan.tasks)
             let edits = Ultracode.cardEdits(plan, choices: Ultracode.choices(plan, card: choices.ultra), blocked: { blocked.contains($0) })
-            Task { await store.start(plan, edits: edits, remember: choices.remember, scheduleGrant: choices.grantsSchedule(plan)) }
+            Task { await store.start(plan, edits: edits, remember: plan.rememberStart(choices.remember), scheduleGrant: choices.grantsSchedule(plan)) }
         } label: {
             Text(plan.tasks.count > 1 ? String(localized: "Start \(plan.tasks.count) Tasks") : String(localized: "Start"))
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
@@ -498,8 +514,11 @@ struct FeedLine: View {
         case .routed:
             // Persona's own message to the task's agent is never the user's bubble (#1542). The new conversation layout
             // (#1666): "Persona → @task" folded in Persona's box, the user's own "Me → @task" in the user's box.
+            // Hub-relayed answers to decision/conclusion/acceptance cards render as a compact expandable capsule (#19825).
             if item.sentByPersona {
                 if layout.on { RoutedExchange(item: item, taskTitle: taskTitle, layout: layout) } else { AgentSentLine(item: item, taskTitle: taskTitle) }
+            } else if item.relayedAnswer {
+                AnsweredLine(item: item, taskTitle: taskTitle)
             } else if layout.on {
                 UserRoutedExchange(item: item, taskTitle: taskTitle)
             } else {
@@ -554,8 +573,10 @@ struct FeedLine: View {
     }
 }
 
-/// A card of a task's agent the user dealt with, kept as a line「✓ 任务 · 回答」. Tap it for every question with its
-/// answer in full (#1231), selectable, and again to fold it; the task's name opens the task.
+/// A card of a task's agent the user dealt with (`answered`), or a hub-relayed decision/conclusion/acceptance answer
+/// (`routed` with `relay: "answer"`, #19825), kept as a line "✓ task · answer". Tap it for the full details (every
+/// question with its answer for `answered`, or the full relayed prompt text for `routed`), selectable, and again to
+/// fold it; the task's name opens the task.
 struct AnsweredLine: View {
     var item: FeedItem
     var taskTitle: String
@@ -567,8 +588,18 @@ struct AnsweredLine: View {
     private var store: TasksStore { .shared }
     private var pinKey: String { "answered-" + item.id }
 
+    private var displayItems: [AnsweredItem] {
+        guard item.relayedAnswer else { return item.answeredItems }
+        return item.relayedAnswerDetail.map { [AnsweredItem(question: "", answer: $0)] } ?? []
+    }
+
+    private var displaySummary: String {
+        let raw = item.relayedAnswer ? item.relayedAnswerSummary : item.answer
+        return raw ?? String(localized: "Answered")
+    }
+
     var body: some View {
-        let items = item.answeredItems
+        let items = displayItems
         VStack(alignment: .leading, spacing: 0) {
             header(expandable: !items.isEmpty)
             if open {
@@ -612,7 +643,7 @@ struct AnsweredLine: View {
                 } else {
                     Text(taskTitle).lineLimit(1)
                 }
-                Text("· \(item.answer ?? String(localized: "Answered"))").lineLimit(1)
+                Text("· \(displaySummary)").lineLimit(1)
             }
             if expandable {
                 ThemedIcon(Theme.Icon.disclosure)
@@ -629,7 +660,7 @@ struct AnsweredLine: View {
         .contentShape(.rect)
         .onTapGesture { if expandable { toggle() } }
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("answered-line")
+        .accessibilityIdentifier(item.relayedAnswer ? "relayed-answer-line" : "answered-line")
         .accessibilityValue(expandable ? (open ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]")) : "")
         .accessibilityAction(named: open ? String(localized: "Collapse") : String(localized: "Expand")) { if expandable { toggle() } }
         .accessibilityAction(named: "Open Task") { if let id = item.ref, store.todos[id] != nil { store.detailTask = id } }
@@ -888,6 +919,7 @@ struct DockPillLabel<Marks: View>: View {
 struct RouteChip: View {
     var conversation: String
     private var store: TasksStore { .shared }
+    static let closeTapTarget = Theme.Size.tapTarget
 
     var body: some View {
         if let id = store.routes[conversation], let todo = store.todos[id] {
@@ -897,8 +929,7 @@ struct RouteChip: View {
                     withAnimation(Theme.Motion.state) { store.routes[conversation] = nil }
                 } label: {
                     ThemedIcon(Theme.Icon.close).font(Theme.Font.labelStrong)
-                        .scaledFrame(width: Theme.Size.badge, height: Theme.Size.badge)
-                        .contentShape(.circle)
+                        .tapTargetFrame()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Hand to Persona")
@@ -956,12 +987,5 @@ struct TaskMentionList: View {
         guard !rest.contains(where: \.isWhitespace) else { return nil }
         if at > draft.startIndex, !draft[draft.index(before: at)].isWhitespace { return nil } // an address, not a mention
         return at..<draft.endIndex
-    }
-}
-
-extension View {
-    /// The shape a long press lifts for the context menu's preview.
-    @ViewBuilder func menuPreviewShape(_ shape: some Shape) -> some View {
-        contentShape(.contextMenuPreview, shape)
     }
 }

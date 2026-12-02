@@ -15,8 +15,10 @@ import { acknowledgeLaunch, deliverLaunch, launchAgent, onOpenNewAgent, openNewA
 import { getState, upsertSession } from "./store";
 import { navigate } from "./router";
 import { pickAttachment } from "./attachments";
+import { MAX_PICTURE_SOURCE } from "./image-limits";
 import { OP_RETRY_MS } from "./ops";
 import { platformOf } from "./shortcuts";
+import { t } from "../i18n";
 
 const session = { machine_id: "desktop", session_id: "remote-id", title: "示例", cwd: "/workspace/project", status: "idle" };
 const input = { machineId: "desktop", cwd: "/workspace/project", launcher: "", text: "看一下附件", attachments: [] };
@@ -67,6 +69,16 @@ describe("本地优先启动", () => {
     expect(navigate).toHaveBeenCalledTimes(1);
   });
 
+  it("carries an explicit execution route to session creation without a launcher alias", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session })).mockResolvedValueOnce(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    launchAgent({ ...input, runtime: "codex", channel: "gateway", model: "vendor/custom", effort: "high" });
+    await advanceDelivery(0);
+    const body = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(body).toMatchObject({ runtime: "codex", channel: "gateway", model: "vendor/custom", effort: "high" });
+    expect(body).not.toHaveProperty("launcher");
+  });
+
   it("sends images and uploaded file paths together after creation", async () => {
     const image = pickAttachment(new File([new Uint8Array([1, 2, 3])], "figure.png", { type: "image/png" }));
     const file = pickAttachment(new File(["report"], "report.txt", { type: "text/plain" }));
@@ -79,6 +91,21 @@ describe("本地优先启动", () => {
     expect(fetcher.mock.calls[1][0]).toBe("/api/v1/machines/desktop/files?name=report.txt");
     expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({ text: "看一下附件\n'/uploads/my report.txt'", images: [{ mime: "image/png", data: "AQID" }], client_msg_id: getState().launches[id].messageId });
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:preview");
+  });
+
+  it("keeps an oversized GIF for retry if the computer refuses file uploads", async () => {
+    const gif = new File(["Synthetic GIF"], "recording.gif", { type: "image/gif" });
+    Object.defineProperty(gif, "size", { value: MAX_PICTURE_SOURCE + 1 });
+    const error = "File uploads are unavailable on this computer";
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session })).mockResolvedValueOnce(response({ error }, 403));
+    vi.stubGlobal("fetch", fetcher);
+    const id = launchAgent({ ...input, attachments: [pickAttachment(gif)] });
+    await advanceDelivery(0);
+
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1][1].body).toBe(gif);
+    expect(getState().launches[id]).toMatchObject({ phase: "failed", session, error: t("lib-new-agent.attachments_failed", { error }) });
+    expect(getState().launches[id].attachments[0].file).toBe(gif);
   });
 
   it("keeps the real session and attachments on a refused send, and retries under a new id", async () => {
@@ -438,5 +465,82 @@ describe("work-session delivery", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ ...target, prompt: work.text });
     expect(getState().launches[id]).toMatchObject({ phase: "failed", uncertain: true, repeatOnly: true, model: work.model });
+  });
+});
+
+describe("execution pool delivery", () => {
+  it("lets the pool choose machine B when no machine-specific directory was chosen", async () => {
+    const routedSession = { machine_id: "machine-b", session_id: "sess-b-1", title: "Pool Run", cwd: "/checkout/b", status: "idle" };
+    const file = pickAttachment(new File(["report"], "report.txt", { type: "text/plain" }));
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ session: routedSession }))
+      .mockResolvedValueOnce(response({ path: "/uploads/report.txt" }))
+      .mockResolvedValueOnce(response({}));
+    vi.stubGlobal("fetch", fetcher);
+
+    const id = launchAgent({
+      machineId: "machine-a",
+      cwd: "",
+      launcher: "",
+      pool: "coding-pool",
+      stickyMachine: "machine-a",
+      text: "run tests",
+      attachments: [file],
+    });
+    vi.stubGlobal("location", { pathname: `/s/machine-a/${id}` });
+
+    await advanceDelivery(0);
+    await vi.waitFor(() => expect(getState().launches[id].phase).toBe("ready"));
+
+    const startBody = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(startBody).toMatchObject({
+      pool: "coding-pool",
+      sticky_machine: "machine-a",
+      async: true,
+      name_hint: "run tests",
+    });
+    expect(startBody.machine_id).toBeUndefined();
+    expect(startBody.cwd).toBeUndefined();
+    expect(startBody.machine_dirs).toBeUndefined();
+    expect(startBody.allowed_machines).toBeUndefined();
+
+    expect(fetcher.mock.calls[1][0]).toBe("/api/v1/machines/machine-b/files?name=report.txt");
+    expect(fetcher.mock.calls[2][0]).toBe("/api/v1/sessions/machine-b/sess-b-1/messages");
+    expect(navigate).toHaveBeenLastCalledWith({ name: "session", mid: "machine-b", sid: "sess-b-1" }, true);
+
+    acknowledgeLaunch("machine-b", "sess-b-1", { id: "u1", client_msg_id: getState().launches[id].messageId, text: "run tests", images: [] });
+    expect(getState().launches[id].outgoing).toBeUndefined();
+  });
+
+  it.each([
+    { kind: "cwd", target: { cwd: "/checkout/a" } },
+    { kind: "workspace", target: { cwd: "", workspaceId: "workspace-a" } },
+    { kind: "desktop project", target: { cwd: "", desktopProjectId: "project-a" } },
+  ])("pins a pool start with a machine-specific $kind to that computer", async ({ target }) => {
+    const routedSession = { machine_id: "machine-a", session_id: "sess-a-1", title: "Pool Run", cwd: target.cwd, status: "idle" };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ session: routedSession }));
+    vi.stubGlobal("fetch", fetcher);
+
+    const id = launchAgent({
+      machineId: "machine-a",
+      launcher: "",
+      pool: "coding-pool",
+      stickyMachine: "machine-a",
+      text: "",
+      attachments: [],
+      ...target,
+    });
+    await advanceDelivery(0);
+
+    expect(getState().launches[id].phase).toBe("ready");
+    const startBody = JSON.parse(fetcher.mock.calls[0][1].body);
+    expect(startBody).toMatchObject({
+      pool: "coding-pool",
+      sticky_machine: "machine-a",
+      allowed_machines: ["machine-a"],
+    });
+    expect(startBody.machine_id).toBeUndefined();
+    expect(startBody.cwd).toBeUndefined();
+    if (target.cwd) expect(startBody.machine_dirs).toEqual({ "machine-a": target.cwd });
   });
 });

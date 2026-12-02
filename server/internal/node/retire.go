@@ -81,6 +81,14 @@ func (n *Node) retire(ctx context.Context, id string, closeTerminal, afterExit b
 	if err := n.resolveStopRuntime(ctx, id); err != nil {
 		return false, err
 	}
+	if !cause.AllowsSupervisorResume() || cause == proto.StopRestart || cause == proto.StopTimeout {
+		cause = proto.StopUser
+	}
+	if !guard.Active {
+		if h, ok := n.runtimeCloseTarget(id); ok {
+			return n.closeRuntimeWithCause(ctx, h, id, cause)
+		}
+	}
 	unlock, _, ok, err := n.stoppable(id, true)
 	if err != nil {
 		return false, err
@@ -101,13 +109,105 @@ func (n *Node) retire(ctx context.Context, id string, closeTerminal, afterExit b
 			return false, nil
 		}
 	}
-	if !cause.AllowsSupervisorResume() || cause == proto.StopRestart || cause == proto.StopTimeout {
-		cause = proto.StopUser
-	}
 	if err := n.closeWithCause(ctx, id, cause); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// runtimeCanClose is a runtime row the owner's close-on-end setting may release: it runs outside a terminal, is not
+// an assistant conversation, and explicitly advertises close.
+func runtimeCanClose(row proto.Session) bool {
+	return row.SourceKind == proto.SourceRuntime && !row.Assistant && row.PaneID == "" &&
+		row.Capabilities != nil && !row.Capabilities.Terminal &&
+		row.Capabilities.Close != nil && *row.Capabilities.Close
+}
+
+// runtimeCloseTarget returns the runtime that owns id when its listed row is closeable and still, without treating a
+// runtime's row as a terminal session. A row that is working, blocked, unknown, or starting keeps the refusal a terminal
+// retire would give it.
+func (n *Node) runtimeCloseTarget(id string) (*runtimeConn, bool) {
+	h, _, _ := n.runtimes.belongs(id)
+	if h == nil {
+		return nil, false
+	}
+	if a, ok := n.agent(id); ok && a.PaneID != "" {
+		return h, false
+	}
+	h.mu.Lock()
+	pane := h.panes[id]
+	h.mu.Unlock()
+	if pane != "" {
+		return h, false
+	}
+	row, ok := h.row(id)
+	if !ok || !runtimeCanClose(row) || n.isAssistantSession(id) || n.runtimeAssistant(id) {
+		return h, false
+	}
+	switch row.Status {
+	case proto.StatusIdle, proto.StatusDone:
+	default:
+		return h, false
+	}
+	if row.Starting {
+		return h, false
+	}
+	return h, true
+}
+
+// runtimeClose uses the runtime's own close for a live, terminal-less runtime session. The runtime's close is the
+// existing session.close path, including its capability check and gate release; retire reports it as closed only when
+// that call succeeds.
+func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string) (bool, error) {
+	params, err := json.Marshal(map[string]any{"session_id": id})
+	if err != nil {
+		return false, err
+	}
+	_, err, handled := n.runtimeHandle(ctx, h, "session.close", params)
+	if !handled {
+		return false, refusal(notRetirable, "this runtime session has no close", nil)
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// closeRuntimeWithCause records provenance around the runtime's irreversible close. It mirrors
+// closeWithCauseChecked: an automatic close starts as unknown and becomes its requested cause only after the runtime
+// confirmed the close; a user close keeps the save/readback guarantee before the runtime is asked when Persona owns a
+// session record. Runtime-owned sessions Persona did not start keep their cause on this runtime connection, never in
+// the node's Persona-owned state.
+func (n *Node) closeRuntimeWithCause(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause) (closed bool, err error) {
+	if cause == proto.StopUser {
+		if err := n.runtimeStopCause(ctx, h, id, proto.StopUser, true); err != nil {
+			return false, err
+		}
+		defer h.setStopCause(id, proto.StopUser)
+	} else {
+		_ = n.runtimeStopCause(ctx, h, id, proto.StopUnknown, false)
+		defer func() {
+			if closed {
+				_ = n.runtimeStopCause(ctx, h, id, cause, false)
+			}
+		}()
+	}
+	return n.runtimeClose(ctx, h, id)
+}
+
+// runtimeStopCause records runtime close provenance. A session Persona started keeps its session record and the
+// durable save/readback path; a runtime-owned session Persona only observes has no record by design, so its cause is
+// kept on the connection rather than creating ownership.
+func (n *Node) runtimeStopCause(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, durable bool) error {
+	h.setStopCause(id, cause)
+	if _, owned := n.state.get(id); !owned {
+		return nil
+	}
+	if durable && cause == proto.StopUser {
+		return n.saveStopCause(ctx, id, cause)
+	}
+	n.state.stopped(id, cause)
+	return nil
 }
 
 // verifyRetireActivityGuardLocked checks live host state and current transcript activity under n.recovery and n.typing
@@ -278,11 +378,7 @@ func (n *Node) closeExitedChecked(ctx context.Context, id string, before func() 
 	if pane == "" || host.ParsePane(pane).Kind != host.Herdr {
 		return false, nil // no shell it left that Persona can tell apart safely: kept, as before
 	}
-	_, kept := n.keptPane(id) // in the hosts' last snapshots; closeAfterExit reads the engine again before closing
-	if err := n.closeAfterExit(ctx, id, st, before); err != nil {
-		return false, err
-	}
-	return kept, nil
+	return n.closeAfterExit(ctx, id, st, before)
 }
 
 // stop quits session id's agent and keeps its pane (retire: only one that is still); stopped false (and no error)
@@ -390,17 +486,47 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		before = func() error { return n.checkAutomaticStop(ctx, id) }
 	}
 	stopped, err = n.quitAgentChecked(ctx, id, a.PaneID, before)
-	if stopped && err == nil {
-		if conversation, isCompanion := agyConversationID(origID); isCompanion && id != origID {
-			// A twin pane can have appeared during the quit verification; quitAgent only proves the
-			// routed row left, so confirm no other pane still attributes the conversation before success.
-			if perr := n.agyCompanionStopPostQuit(conversation); perr != nil {
-				return false, perr
-			}
+	if herdr.IsPaneNotFound(err) {
+		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
+			return false, err
 		}
+	} else if err != nil || !stopped {
+		return stopped, err
+	}
+	if conversation, isCompanion := agyConversationID(origID); isCompanion && id != origID {
+		// A twin pane can have appeared during the quit verification; quitAgent only proves the
+		// routed row left, so confirm no other pane still attributes the conversation before success.
+		if perr := n.agyCompanionStopPostQuit(conversation); perr != nil {
+			return false, perr
+		}
+	}
+	if stopped {
 		n.state.stopped(id, cause)
 	}
-	return stopped, err
+	return stopped, nil
+}
+
+// confirmHerdrPaneGone reconciles a pane_not_found reply with current discovery. The session may have
+// moved to another pane, or the old pane may already be back in use.
+func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error {
+	h, _, err := n.paneHost(pane)
+	if err != nil {
+		return err
+	}
+	if err := n.refreshHostForPaneStrict(ctx, h, pane); err != nil {
+		return err
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, running := n.agents[id]; running {
+		return terminalChangedRefusal()
+	}
+	for _, p := range n.layouts[h.Kind()].panes {
+		if p.PaneID == pane {
+			return terminalChangedRefusal()
+		}
+	}
+	return nil
 }
 
 // stoppable checks that session id's agent may be stopped now (retire: only a still one) and holds its typing lock
@@ -553,7 +679,9 @@ func (n *Node) quitAgentRound(ctx context.Context, id, pane string, only host.Ho
 			}
 		}
 	}
-	_ = n.sendKeys(ctx, pane, "ctrl+c")
+	if err := n.sendKeys(ctx, pane, "ctrl+c"); herdr.IsPaneNotFound(err) {
+		return false, err
+	}
 	time.Sleep(200 * time.Millisecond)
 	if err := check(); err != nil {
 		return false, err
@@ -593,7 +721,9 @@ func (n *Node) quitAgentRound(ctx context.Context, id, pane string, only host.Ho
 					if err := check(); err != nil {
 						return false, err
 					}
-					_ = n.sendKeys(ctx, pane, "ctrl+c")
+					if err := n.sendKeys(ctx, pane, "ctrl+c"); herdr.IsPaneNotFound(err) {
+						return false, err
+					}
 				}
 			}
 		} else if requireFresh {
@@ -814,13 +944,11 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err
 	}
 	pane := created.Pane.String()
-	if adoptedPane(ctx) != nil {
-		// A shell that just took the agent's exit back: at rest before the line goes in (shellsettle.go).
-		if err := n.settleShell(ctx, pane); err != nil {
+	if err := n.settleShell(ctx, pane); err != nil {
+		if adoptedPane(ctx) != nil {
 			return err
 		}
-	} else {
-		time.Sleep(300 * time.Millisecond) // the fresh shell loads ~/.zshrc; typed input is buffered either way
+		return n.startTabFailed(ctx, launch, created, ws, id, err)
 	}
 	shells := n.startPaneShells(ctx, launch, created)
 	done, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...), shells...) // typedstart.go
@@ -894,7 +1022,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 		if ts != nil {
 			label = ts.label
 		}
-		if created, err = createStartSpace(ctx, launch, cwd, label); err == nil && created.SlotID != "" {
+		if created, err = createStartSpaceWithDir(ctx, launch, n.dir, cwd, label); err == nil && created.SlotID != "" {
 			var taken map[string]bool
 			if _, ok := launch.(*herdrCoreHost); ok {
 				taken = n.tabLabels(ctx, launch, created.SpaceID) // CreateSpace can reuse an app space by its folder.
@@ -907,7 +1035,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 			n.closeWorktreeShells(ctx, launch, created.SpaceID, created.Pane.String())
 		}
 	} else {
-		created, err = createStartSlot(ctx, launch, ws, cwd, tabLabel(tabName, n.tabLabels(ctx, launch, ws)))
+		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, tabLabel(tabName, n.tabLabels(ctx, launch, ws)))
 		var missing *herdr.Error
 		if h, ok := launch.(*herdrHost); ok && ctx.Value(reopenWorktreeWorkspaceKey{}) == true &&
 			errors.As(err, &missing) && missing.Code == "workspace_not_found" {

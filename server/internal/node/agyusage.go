@@ -164,25 +164,43 @@ func (u *agyTranscriptUsage) observePlanner(step agyStep) (proto.TokenUsage, boo
 }
 
 // extractAgyUsage summarizes session-level and per-step token usage from parsed agy steps without building items, and
-// keeps the first message the user typed.
+// keeps the first message the user typed (plus leading workspace context / subagent metadata for Desktop rows).
 func extractAgyUsage(steps []agyStep) agyTranscriptUsage {
 	var u agyTranscriptUsage
+	explicitCompact := false
 	for _, step := range steps {
 		u.observeContextStep(step)
 		switch step.Type {
 		case "USER_INPUT":
 			if step.Source == "" || step.Source == "USER_EXPLICIT" {
+				if u.cwd == "" {
+					u.cwd = agyWorkspaceCwd(step.Content)
+				}
 				text := agyUserText(step.Content)
-				if isAgyCompactCommand(text) {
+				explicitCompact = isAgyCompactCommand(text)
+				if explicitCompact {
 					break
 				}
+				u.lastInput = step.key
 				u.turns++
 				if u.first == "" {
 					u.first = text
 				}
 			}
+		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+			if u.turns == 0 && (u.parentID == "" || u.systemPrompt == "") {
+				parentID, prompt := agySystemMessageMeta(step.Content)
+				if u.parentID == "" {
+					u.parentID = parentID
+				}
+				if u.systemPrompt == "" {
+					u.systemPrompt = prompt
+				}
+			}
 		case "CHECKPOINT":
 			u.observeCheckpoint()
+			u.checkpoints = append(u.checkpoints, agyCheckpoint{key: step.key, afterInput: u.lastInput, explicit: explicitCompact})
+			explicitCompact = false
 		case "PLANNER_RESPONSE":
 			u.observePlanner(step)
 		}
@@ -433,10 +451,27 @@ func setAgyContextBreakdown(s *proto.Session, stats transcript.ContextStats) {
 
 // agyTranscriptMeta reads the cached token usage, background work and latest turn of an agy conversation on disk.
 func (n *Node) agyTranscriptMeta(conversation string) (agySessionMeta, bool) {
+	return n.agyTranscriptMetaAt(conversation, time.Now().UTC())
+}
+
+func (n *Node) agyTranscriptMetaAt(conversation string, now time.Time) (agySessionMeta, bool) {
 	if n == nil || conversation == "" || !uuidRe.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
-	dir := n.agyRootKnownFor(conversation)
+	return n.agyTranscriptMetaIn(n.agyRootKnownFor(conversation), conversation, now)
+}
+
+func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bool) {
+	if n == nil || conversation == "" || !uuidRe.MatchString(conversation) {
+		return agySessionMeta{}, false
+	}
+	return n.agyTranscriptMetaIn(n.agyDesktopDataRoot(), conversation, time.Now().UTC())
+}
+
+func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time) (agySessionMeta, bool) {
+	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
+		return agySessionMeta{}, false
+	}
 	root, err := agyBrain(dir, conversation)
 	if err != nil {
 		return agySessionMeta{}, false
@@ -454,9 +489,11 @@ func (n *Node) agyTranscriptMeta(conversation string) (agySessionMeta, bool) {
 	key := filepath.Join(dir, conversation)
 	n.mu.Lock()
 	if n.agyMetas != nil {
-		if cached, ok := n.agyMetas.get(key); ok && cached.path == rel && sameAgyFile(info, cached.file) && time.Since(info.ModTime()) > time.Second {
-			n.mu.Unlock()
-			return cached.meta, true
+		if cached, ok := n.agyMetas.get(key); ok && cached.path == rel && sameAgyFile(info, cached.file) && now.Sub(info.ModTime()) > time.Second {
+			if expiry := cached.meta.background.nextExpiry; expiry.IsZero() || now.Before(expiry) {
+				n.mu.Unlock()
+				return cached.meta, true
+			}
 		}
 	}
 	n.mu.Unlock()
@@ -471,7 +508,7 @@ func (n *Node) agyTranscriptMeta(conversation string) (agySessionMeta, bool) {
 	usage.turn = summarizeAgyTurn(steps)
 	usage.modTime = info.ModTime().UTC()
 	usage.size = info.Size()
-	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackground(steps, conversation, dir, root)}
+	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now)}
 
 	n.mu.Lock()
 	if n.agyMetas == nil {

@@ -4,7 +4,7 @@ import PersonaModuleAPI
 extension SettingsPage {
     @MainActor func belongsToCurrentAssistant(in model: AppModel) -> Bool {
         switch self {
-        case .models, .agents, .assistant, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
+        case .models, .agents, .labs, .assistant, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
              .connectors, .plugins, .channels,
              .mail, .feishuBot, .sent, .skills,
              .knowledgeSelection, .pluginMarket, .marketExtension, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
@@ -109,10 +109,14 @@ enum SettingsCatalog {
                   aliases: String(localized: "settings.search.extensions"), shown: .extensionManager),
             .init(id: "agents", title: String(localized: "Agent"), symbol: Theme.Icon.options, group: .assistant, page: .agents,
                   aliases: String(localized: "settings.search.agents")),
+            .init(id: "labs", title: String(localized: "Labs [Settings Entry]"), symbol: Theme.Icon.labs, group: .assistant, page: .labs,
+                  aliases: String(localized: "settings.search.labs"), shown: .pairedHub, row: "settings-labs"),
             .init(id: "appearance", title: String(localized: "Appearance & Display"), symbol: Theme.Icon.style, group: .device, page: .appearance,
                   aliases: String(localized: "settings.search.appearance")),
             .init(id: "language", title: String(localized: "Language & Dictation"), symbol: Theme.Icon.language, group: .device, page: .language,
                   aliases: String(localized: "settings.search.language")),
+            .init(id: "messages", title: String(localized: "Messages [Settings Entry]", defaultValue: "Messages", comment: "Settings › Messages category"), symbol: Theme.Icon.messages, group: .device, page: .messages,
+                  aliases: String(localized: "settings.search.messages", defaultValue: "messages tab sources ai assistants coding agents", comment: "Settings search aliases for Messages")),
             .init(id: "notifications", title: String(localized: "Notifications"), symbol: Theme.Icon.notifications, group: .device, page: .notifications,
                   aliases: String(localized: "settings.search.notifications")),
             .init(id: "translation", title: String(localized: "Translation"), symbol: Theme.Icon.translate, group: .device, page: .translation,
@@ -178,8 +182,8 @@ enum SettingsCatalog {
     static let core = ["models", "assistant", "channels", "connectors", "inbox-sources", "plugins", "computers",
                        "notifications", "about", "hubs"]
     /// Settings › Advanced: every other row Settings home had, in the order it had them.
-    static let advanced = ["knowledgeSelection", "meetings", "agents",
-                           "appearance", "language", "live-screen", "translation", "storage", "health", "alarms", "phoneData",
+    static let advanced = ["knowledgeSelection", "meetings", "agents", "labs",
+                           "messages", "appearance", "language", "live-screen", "weekly-review", "translation", "storage", "health", "alarms", "phoneData",
                            "hub", "managers", "persona", "devices"]
     static let coreLimit = 10
 

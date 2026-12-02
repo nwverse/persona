@@ -37,7 +37,7 @@
   "presets": "Presets",
   "how_to_fix": "How to fix",
   "engine_via": "Runs through {provider}",
-  "effort_unset": "Model default",
+  "effort_unset": "Launcher or model default",
   "older": "Earlier versions · {count}",
   "older_of": "{family}: show {count} earlier versions",
   "hide_older": "Hide earlier",
@@ -47,11 +47,14 @@
   "model_count": "{count} models",
   "current_launcher": "Current",
   "default_launcher": "Default",
+  "current_default": "Current default",
   "quick_picks": "Recent and favorites",
   "recommended": "Recommended",
   "launchers": "Launchers",
   "speed": "Speed",
   "speed_standard": "Standard",
   "speed_ultrafast": "Ultrafast",
-  "no_levels": "No thinking effort to choose for this model"
+  "no_levels": "No thinking effort to choose for this model",
+  "choose_route": "Engine & channel",
+  "back_to_models": "By model"
 }

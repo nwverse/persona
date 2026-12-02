@@ -1,3 +1,4 @@
+import { withoutInputFields } from './command-input.js'
 // Shared runtime history pagination (docs/integrations/runtimes.md "History").
 import{RpcError}from"./wire.js";
 export const HISTORY_LIMIT=200,HISTORY_MAX=500;
@@ -10,10 +11,11 @@ export function historyAt(row) {
 }
 const deleted=r=>r?.status==="deleted"||r?.deleted===!0;
 const bad=m=>new RpcError(m,"invalid");
-export function historyParams(p={}){const since=Date.parse(p.since);if(typeof p.since!="string"||Number.isNaN(since))throw bad("since must be an RFC 3339 time");
+export function historyParams(p={}){if(!p||typeof p!="object")throw bad("since must be an RFC 3339 time");const since=Date.parse(p.since);if(typeof p.since!="string"||Number.isNaN(since))throw bad("since must be an RFC 3339 time");
 let until=Date.now();if(p.until!=null&&p.until!==""){until=Date.parse(p.until);if(typeof p.until!="string"||Number.isNaN(until))throw bad("until must be an RFC 3339 time")}
-let limit=HISTORY_LIMIT;if(p.limit!=null){limit=Math.trunc(Number(p.limit));if(!(limit>=1))throw bad("limit must be a positive number");limit=Math.min(limit,HISTORY_MAX)}
-const cursor=typeof p.cursor=="string"?p.cursor:"";return{since,until,limit,cursor}}
+let limit=HISTORY_LIMIT;if(p.limit!=null){if(typeof p.limit!="number"||!Number.isFinite(p.limit))throw bad("limit must be a positive number");limit=Math.trunc(p.limit);if(!(limit>=1))throw bad("limit must be a positive number");limit=Math.min(limit,HISTORY_MAX)}
+if(p.cursor!=null&&typeof p.cursor!="string")throw bad("malformed cursor");
+const cursor=p.cursor??"";return{since,until,limit,cursor}}
 function decode(c){if(!c)return;try{const v=JSON.parse(Buffer.from(c,"base64url").toString());if(Number.isFinite(v.t)&&typeof v.k=="string")return v}catch{}throw bad("malformed cursor")}
 /**
  * Rows in [since, until), newest first with ties by session ID.
@@ -26,5 +28,5 @@ export function historyPage(rows,params,o={}){const{since,until,limit,cursor}=hi
 // A custom adapter can still return zero to signal a missing timestamp.
 const list=[];for(const r of rows??[]){const k=id(r),u=t(r);if(!k||!Number.isFinite(u)||(customTime!=null&&u===0)||u<since||u>=until||deleted(r))continue;if(after&&(u>after.t||u===after.t&&k<=after.k))continue;list.push({r,u,k})}
 list.sort((a,b)=>b.u-a.u||(a.k<b.k?-1:a.k>b.k?1:0));const page=list.slice(0,limit),last=page[page.length-1];
-return{rows:page.map(x=>x.r),next_cursor:list.length>limit?Buffer.from(JSON.stringify({t:last.u,k:last.k})).toString("base64url"):"",complete:o.complete!==!1}}
-export function historyResult(res){return{rows:Array.isArray(res?.rows)?res.rows.filter(r=>r&&typeof r.session_id=="string"&&r.session_id&&!deleted(r)):[],next_cursor:typeof res?.next_cursor=="string"?res.next_cursor:"",complete:res?.complete===!0}}
+return{rows:page.map(x=>withoutInputFields(x.r)),next_cursor:list.length>limit?Buffer.from(JSON.stringify({t:last.u,k:last.k})).toString("base64url"):"",complete:o.complete!==!1}}
+export function historyResult(res){return{rows:Array.isArray(res?.rows)?res.rows.filter(r=>r&&typeof r.session_id=="string"&&r.session_id&&!deleted(r)).map(withoutInputFields):[],next_cursor:typeof res?.next_cursor=="string"?res.next_cursor:"",complete:res?.complete===!0}}

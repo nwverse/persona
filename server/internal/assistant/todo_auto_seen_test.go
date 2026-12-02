@@ -153,14 +153,9 @@ func TestTodosV2AutoSeenOnReviewAccept(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
-			if tc.todosV2 {
-				setTodosV2ForTest(t, s, true, false)
-			}
-			if tc.audience != "" {
-				aud := tc.audience
-				if _, err := s.editTodo(context.Background(), todo.ID, db.TodoEdit{Audience: &aud}); err != nil {
-					t.Fatalf("set audience: %v", err)
-				}
+			setTodosV2Enabled(t, s, tc.todosV2)
+			if _, err := s.editTodo(context.Background(), todo.ID, db.TodoEdit{Audience: &tc.audience}); err != nil {
+				t.Fatalf("set audience: %v", err)
 			}
 			f.setSessions("box", proto.Session{
 				SessionID: "s1",
@@ -206,7 +201,6 @@ func TestTodosV2AutoSeenOnReviewAccept(t *testing.T) {
 
 func TestTodosV2AutoSeenUndoProtectionAndRollback(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
-	setTodosV2ForTest(t, s, true, false)
 
 	aud := db.AudienceAutonomous
 	if _, err := s.editTodo(context.Background(), todo.ID, db.TodoEdit{Audience: &aud}); err != nil {
@@ -287,7 +281,7 @@ func TestTodosV2AutoSeenUndoProtectionAndRollback(t *testing.T) {
 	if err != nil || got.DoneAt != nil || got.SeenAt != nil || got.AutoSeenUndone {
 		t.Fatalf("reopen did not clear completion marks: todo=%+v err=%v", got, err)
 	}
-	s.autoSeeAcceptedTodo(ctx, prior, outcomeDone, false)
+	s.autoSeeAcceptedTodo(ctx, completionOf(prior), outcomeDone, false)
 	got, _ = s.todoNow(todo.ID)
 	if got.SeenAt != nil {
 		t.Fatalf("late auto-seen marked an open to-do: %v", got.SeenAt)
@@ -302,7 +296,6 @@ func TestTodosV2AutoSeenUndoProtectionAndRollback(t *testing.T) {
 func TestTodosV2AutoSeenUndoSurvivesRestart(t *testing.T) {
 	database := todoTestDB(t)
 	s, f, todo := newSupervisedServiceOn(t, database)
-	setTodosV2ForTest(t, s, true, false)
 
 	aud := db.AudienceAutonomous
 	if _, err := s.editTodo(context.Background(), todo.ID, db.TodoEdit{Audience: &aud}); err != nil {
@@ -336,7 +329,7 @@ func TestTodosV2AutoSeenUndoSurvivesRestart(t *testing.T) {
 	}
 
 	// Re-acceptance after restart still respects persisted AutoSeenUndone.
-	reloaded.autoSeeAcceptedTodo(context.Background(), got, outcomeDone, false)
+	reloaded.autoSeeAcceptedTodo(context.Background(), completionOf(got), outcomeDone, false)
 	got, _ = reloaded.todoNow(todo.ID)
 	if got.SeenAt != nil {
 		t.Fatalf("autoSeeAcceptedTodo after restart overwrote Undo: seen_at=%v", got.SeenAt)

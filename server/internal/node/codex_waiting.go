@@ -142,7 +142,7 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 // the folder is trusted (they chose it), an update offer is skipped — with Skip's own key only, never enter, which
 // would take the highlighted "Update now" and run the installer. true when it pressed a key.
 func (n *Node) answerCodexStartDialog(ctx context.Context, pane, text string) bool {
-	if d, keys := matchStartDialog(codexStartDialogs, text, false); d != nil { // startdialogs.go
+	if d, keys := matchStartDialog(codexStartDialogs, text, startDialogPolicy{}); d != nil { // startdialogs.go
 		_ = n.sendKeys(ctx, pane, keys...)
 		_ = sleepCtx(ctx, codexDialogPause)
 		return true
@@ -354,9 +354,20 @@ func (n *Node) codexHeldThreads() codexHeld {
 	held.ok = listed && read
 	for _, p := range tuis {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		pane := ""
-		if p.pane != "" {
-			pane = n.herdrPaneIn(p.pane, p.herdrSession)
+		var pane string
+		switch {
+		case p.pane != "":
+			if n.hosts != nil {
+				pane = n.herdrPaneIn(p.pane, p.herdrSession)
+			} else {
+				pane = p.pane
+			}
+		case p.herdrCore != "":
+			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.herdrCore}.String()
+		case p.ternPane != "":
+			pane = host.PaneRef{Kind: host.Tern, ID: p.ternPane}.String()
+		case p.orcaPane != "":
+			pane = host.PaneRef{Kind: host.Orca, ID: p.orcaPane}.String()
 		}
 		for _, path := range open[p.pid] {
 			if !pathWithin(path, home) {

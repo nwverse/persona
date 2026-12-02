@@ -9,11 +9,12 @@ A manager is the assistant's process, `personad assistant` (`docs/assistant/assi
 
 ## Repository references
 
-Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`, not a hub-wide catalog.
-The document uses Settings CAS and a revision; at most 200 active records contain a stable ID, provider, HTTP(S)
-instance, full namespace path, canonical URL, optional name/aliases/purpose and `verified_at`. No credentials,
-computer or checkout are stored. HTTP(S), `git@host:path.git` and `ssh://git@host/path.git` normalize to the same
-identity. GitHub Enterprise and self-hosted GitLab require an explicit provider; nested GitLab groups are preserved.
+Repository bindings (#5330) belong to one manager's Settings entry `assistant.repositories`. The document uses
+Settings CAS and one revision for its at most 200 active records. Each record has a stable ID, provider, HTTP(S)
+instance, full namespace path, canonical URL, and optional name, aliases and purpose. Only a successful provider check
+sets `verified_at`. The catalog stores addresses and metadata without credentials, computers or checkout locations.
+In the default save mode, GitHub Enterprise and self-hosted GitLab require an explicit provider. Nested GitLab groups
+are preserved.
 A provider extension (#10330, `docs/extensions/repository-providers.md`) is the source of the hosts it claims: an
 address on one of them with no provider chosen goes to it (`repo.parse`, then `repo.check` when saving), its provider
 is `ext:<extension>/<contribution>`, and its name is kept as `provider_name`. An explicit `github` / `gitlab` still wins.
@@ -33,8 +34,8 @@ GitLab paths without `/-/` keep every namespace segment; ambiguous old page URLs
 segments. Explicit credential-bearing URLs and credential query parameters remain invalid. Only exact known
 aliases (`www.github.com`, `api.github.com/repos/...`, SSH `ssh.github.com` and `altssh.gitlab.com`) map to public
 providers; lookalike subdomains never imply trust. Public HTTP/SSH references become HTTPS web roots. Custom
-instances keep their web scheme/port, while an unknown SSH port cannot imply a web port. No `.git`, page suffix,
-query, fragment or clone form is stored. Static parsing never claims remote existence.
+instances keep their web scheme and port. SSH ports never imply web ports. Canonical URLs omit the `.git` suffix,
+page suffix, query and fragment. Static parsing never claims remote existence.
 
 The checker makes one anonymous GitHub REST or GitLab projects metadata GET, never a Git subprocess, clone, content
 fetch or model call. Its total budget stays eight seconds (including DNS/body), with three-second TCP/TLS limits,
@@ -54,16 +55,38 @@ also require the HTTP proxy to permit CONNECT to their port. A rate limit is not
 The shared server routes serve every caller; repository binding UI currently exists only on the web, not Apple or
 Android. Browser fixtures cover synthetic saves, while Go route and isolated database tests cover persistence.
 
-The manager-owned `/api/v1/assistant/repositories` routes list/create; `/{id}` reads/updates/unbinds;
-`/preview` parses without contacting a remote (a provider extension's address is read by that extension, answering
-`provider_name` beside the identity); `GET /providers` lists the sources (`docs/protocol/protocol.md`). Mutations require full access. `/{id}/restore` accepts the unbind
-receipt once within ten minutes and restores the original ID and verification evidence, without a new probe.
-The latest 20 removed references are retained for undo. A failed persistence acknowledgement is not success.
+The manager-owned `/api/v1/assistant/repositories` routes list and create bindings. `/{id}` reads, updates and unbinds
+one binding. `/preview` parses an address, and an extension's preview includes its `provider_name` beside the identity.
+`GET /providers` lists the sources (`docs/protocol/protocol.md`). Preview and mutations require full access.
+`/{id}/restore` accepts the unbind receipt once within ten minutes and restores the original ID and verification
+evidence. The latest 20 removed references are retained for undo.
 
-Creation and remote-identity changes require positive, matching provider repository metadata (including empty
-repositories). Descriptive edits and reads do not probe or synchronize. Checks are anonymous and establish only
-existence, never identity, membership, ownership, roles or push permission. Hidden/private 404, login HTML,
-authentication failures, rate limits, timeouts and ambiguous metadata cannot pass verification.
+For an offline save (#19417), send `save_mode: "reference"` to `POST /preview`, `POST /api/v1/assistant/repositories`
+or `PUT /api/v1/assistant/repositories/{id}` with a bare HTTPS or Git SSH repository root. Leave `provider` unset or
+send `"reference"`. The server parses the address locally and rejects credentials, query strings and fragments.
+HTTPS and SSH forms with the same host and path share one canonical HTTPS root. The root drops default ports and a
+trailing `.git`, preserves path case on custom hosts and retains only a nondefault port supplied on an HTTPS address.
+An optional `clone_url` must resolve to the same root. The catalog can retain the original transport, including a
+custom SSH port, for an explicitly selected to-do binding, workspace or mirror. Preview returns the canonical URL in `identity` and the proposed
+`name` (derived from the last path component when omitted) so the owner can confirm before saving. Preview leaves the
+catalog and its revision untouched.
+
+An optional `agent_check_url` links to the Agent's own check. It accepts credential-free HTTP(S) and is echoed by
+preview when present. Descriptive edits preserve the link when omitted, and a changed canonical address clears it.
+This evidence stays separate from the provider's verification status and timestamp.
+
+Catalog HTTP responses derive `verification_status` from `verified_at`. Offline rows are `"unverified"` and omit
+`verified_at`. Checked rows with a saved timestamp are `"verified"`. The list advertises
+`supports_repository_references: true`. Append `?include_references=true` to the list or detail GET to read unverified
+rows. Older clients receive the verified rows with the same catalog revision. Updates target a single ID, so editing
+the older view preserves hidden rows.
+
+Omit `save_mode` to use the provider-checked path. Creation and remote identity changes require positive, matching
+provider metadata, including for empty repositories. To check an offline row, send a provider-checked `PUT /{id}` with
+its address, the provider selection used for a checked save, and the details to keep. A successful check keeps the ID
+and records `verified_at`. A failed check leaves the row and revision intact. Descriptive edits of verified rows retain
+their timestamp. Checks establish existence only. Hidden/private 404, login HTML, authentication failures, rate limits,
+timeouts and ambiguous metadata cannot pass verification.
 
 Checks retain a self-hosted instance's HTTP(S) scheme and web port, reject redirects, use no repository
 cookies/credentials, cap body/headers/time, validate all DNS answers and dial pinned numeric destinations with
@@ -98,21 +121,20 @@ asks none (those pictures are then refused). The service learns the host names o
 {"remote_images":{"doh":"https://dns.alidns.com/resolve"}}
 ```
 
-Read-only MCP `repositories_list(query?, cursor?, limit?)` and `repository_get(id)` return only this manager's saved
-metadata. Search covers name, aliases, namespace path and purpose (200-character query, at most 50 records/page).
+Read-only MCP `repositories_list(query?, cursor?, limit?)` and `repository_get(id)` return this manager's saved
+metadata, including `verification_status` and any `agent_check_url`. Search covers name, aliases, namespace path and purpose
+(200-character query, at most 50 records/page).
 Cursors are bounded and tied to query/document revision; edits invalidate old cursors. Neither tool accepts a
 manager selector or fetches source. Their descriptions and the existing `task_plan` description guide identity
 resolution: explicit user URLs/paths win, references grant no authorization, and machine/cwd must never be inferred.
 There is no forced lookup preflight, injected list, new prompt or launcher-dependent behavior.
 
-Assistant-only MCP `repository_add(url, provider?, name?, aliases?, purpose?)` (an address on a provider extension's
-host needs no provider) adds a reference through the same
-`saveRepository` service, including normalization, anonymous existence checks, uniqueness, limits and CAS. The
-permission card shows the canonical repository URL and proposed details; only the user's own approval saves it.
-It neither clones nor grants access. The saved ID and verification time are returned and immediately visible to
-Settings and the existing retrieval tools. On a lost/uncertain response, list/get before retrying; duplicates are
-refused. Remove the binding in Settings to reverse the addition. No manager, machine, credential or verification
-selector is accepted from the model.
+Assistant-only MCP `repository_add` uses the same catalog service. It accepts a URL, an optional provider, name, aliases
+and purpose, and the optional `save_mode: "reference"` and `agent_check_url`. It checks for duplicates before it
+opens the permission card. The card shows the canonical URL, proposed name and any Agent check link. Only the owner's
+approval saves the binding. Decline, expiry or a concurrent duplicate leaves the catalog and revision alone.
+The result includes the saved `repo_id`, `verification_status` and any `agent_check_url`. On an uncertain response,
+list or get the saved entries before retrying. Remove the binding in Settings to reverse the addition.
 
 ## Steps
 
@@ -125,6 +147,7 @@ selector is accepted from the model.
 
 The roster is the bus's identity table `bus_identities` (`docs/protocol/protocol.md`, "Bus"): every row with role `manager` is a manager. Migration 0419 adds where its last handshake said it runs (`host`, `os`, `arch`, `deploy`, `version`) and `last_seen` (recorded on handshake and on disconnect), and a later migration adds `machine_uid` (the host's `~/.persona/machine-uid` when present, additive/omitempty), so clients can correlate hosted managers with their host computer even when display names differ and still show an offline manager's place and "Last synced…". While connected, the hub also keeps ephemeral `pending_restart` in memory (`manager.hello` and live `manager.status` events), cleared on disconnect.
 
+- `extension_info_access_scoped` is true in `GET /api/v1/managers` for a connected Assistant when the hub enforces the scoped authorization contract and that Assistant advertises `extension_info_access_scoped` in `manager.hello`. Clients can offer information-access settings for a non-default Assistant once its roster entry reports this capability and its explicitly targeted trust list loads. An absent field keeps the legacy entry rules. The capability is independent of the `integrations_v2` Labs setting.
 - The hub gives the assistant it starts a new token on every start, but **the name stays**: a name the user gave it is kept.
 - Manager ids: `m-` plus 6 hex digits for one made in the app; `assistant` for the hub's own.
 - **The hub's own can be kept out of the switcher while it is not used (#9055)**: `PATCH /api/v1/managers/assistant {"hide": true}` stores the choice in the hub's settings (`managers.builtin_hide`). The roster then says `hide` and, while it is not the default, owns no machine and has nothing in its inbox that needs the user (`inbox_needs_you`), `hidden`. A machine that falls back to it (its manager revoked) or making it the default shows it again, the choice kept. It is refused (`409 builtin_in_use`) while it is in use; showing it again always works. It stays the carrier, and nothing else changes.
@@ -296,6 +319,20 @@ The built-in manager runs on the hub's machine: its extensions call the hub ther
 - **Never logged**: neither the relay nor the hub logs a token, a proof or its key (the relay says only the method of a request that failed, the hub never logs headers and only fixed paths for refusals), and the token is not in the program's start environment the manager keeps, only in the one it hands the program each start. The tests look for them in every log line.
 
 Not yet covered: the built-in voice extension (off until it is turned on) also calls routes open to full credentials only (`/api/v1/ws`, `/api/v1/channels`, `/api/v1/agents/triage`). Turned on in another manager, those calls are refused.
+
+### Extension information access
+
+`GET /api/v1/assistant/extension-trust` and `PUT /api/v1/assistant/extension-trust/{id}` require a full-access client.
+The request's Assistant owns the trust and category grants. Use `X-Persona-Manager` to name the Assistant, including
+the default Assistant when addressing a known owner.
+
+For reads served by the hub, `extensions.authorize` adds an optional `owner` boolean. The Assistant that recognizes
+the token reads the current trust row from its own database. A current Assistant grants the extra reads through
+`owner: true` and the existing route scope on a live connection. A missing trust row or a failed lookup produces
+`owner: false`. An older Assistant that omits the verdict can establish owner trust through `Profile.ExtensionOwners`
+in its latest snapshot on the same connection. A missing profile, a disconnected or replaced connection, or an
+advertised capability with a missing verdict leaves the extension with ordinary third-party access. Current
+Assistants still send `Profile.ExtensionOwners` for older hubs.
 
 ### After it is revoked
 
@@ -842,7 +879,7 @@ transport is a separate capability and is not required for local collection.
 
 ## Clients (step 4)
 
-What the hub gives the apps for several managers; each app's pages are in its own docs (web: `docs/web/web.md`, Android: `docs/android/android.md`, iOS and the Mac: `docs/apple/ios.md`). **Once a roster is known (read in this run, or kept from the last launch), web, Android and Apple show the current assistant's identity and switcher, including with one installed manager** (those still installing do not count as installed). The frozen Mac follows Apple's shared sidebar code. A legacy hub without a roster shows no switcher and keeps the client's earlier header and controls; on Apple, the sidebar's title is the persona's name. Product branding and the user's chosen Persona look stay unchanged. On all three clients the behavior gate is still multiple installed managers: with one installed manager or no roster, filtering, badges, extra requests, `X-Persona-Manager`, `?manager=` and `needs_you` reads remain off, and behavior with multiple installed managers is unchanged.
+What the hub gives the apps for several managers; each app's pages are in its own docs (web: `docs/web/web.md`, Android: `docs/android/android.md`, iOS and the Mac: `docs/apple/ios.md`). **Once a roster is known (read in this run, or kept from the last launch), web and Apple show the current assistant's identity as a static title for one installed manager and as a switcher for two or more; Android keeps its switcher, including with one** (those still installing do not count as installed). Settings keeps the roster reachable with one installed manager. The frozen Mac follows Apple's shared sidebar code. A legacy hub without a roster shows no switcher and keeps the client's earlier header and controls; on Apple, the sidebar's title is the persona's name. Product branding and the user's chosen Persona look stay unchanged. On all three clients the behavior gate is still multiple installed managers: with one installed manager or no roster, filtering, badges, extra requests, `X-Persona-Manager`, `?manager=` and `needs_you` reads remain off, and behavior with multiple installed managers is unchanged.
 
 ### The current assistant
 
@@ -852,7 +889,7 @@ An app shows one assistant at a time, the **current assistant**, picked in a swi
 - **The pick** is kept on the device, per hub, across launches. A device that never picked follows the hub's default, and a pick whose manager left the roster (deleted, or never installed) goes back to it. Requests name the pick with `X-Persona-Manager: <id>`; with the default current none is sent, so a hub with one manager gets the requests it always got. Until the roster is read after a launch, the kept pick already counts: the pages list its things only and the switcher shows the name the roster last gave it, rather than every assistant's and the hub's own name for a moment.
 - **One identity for the default assistant (#6401)**: the default manager is the Persona of the main conversation, so every client shows the chosen look's face in the switcher's head — not the first-letter monogram every other assistant keeps — with the same presence and needs-you corner marks. Changing the look changes that face. Its name is the manager name the hub keeps (`PATCH /api/v1/managers/{id}`), shown in the switcher's head, the main conversation's row (on Apple the row says Main Chat under the head instead and Persona's top bar names it, #9973), the profile and the composer; every client's profile/Details page edits it directly (web and Apple use a pencil on the name, Android a **Rename** row), and every client can also rename it from Settings › Assistants. A hub without a roster keeps the look's own name and the earlier header, read-only.
 
-- **The switcher** shows the current assistant's avatar, name and status (Online · its computer, Offline · last synced …). It opens the roster: the installed managers, the default first and tagged Default, the current one checked, an offline one's whole row faded (avatar, name and line) but still selectable (its pages show what the app last read, as below); then the ones still installing (Installing · code expires in n minutes), where choosing one opens its install code and commands instead of switching; then **New assistant** and **Manage assistants…** (Settings › Assistants). With one installed manager, web, Android and Apple show the same switcher and a one-row roster without a Default tag; New assistant and Manage assistants… remain available. New assistant also remains in Settings › Assistants. With two or more installed managers, all three use the switcher above, including offline managers; pending installs alone do not enable it. On Apple, a hub without a roster keeps the persona's name as the sidebar's title; web and Android keep their earlier header and controls. With several hubs on one device (`docs/protocol/multi-hub.md`), Apple's switcher lists the hubs first, the current one checked, then the current hub's assistants under its name (hub › its assistants, #12594); picking a hub makes it the current hub and closes the list.
+- **The switcher** is shown by Android with one or more installed managers and by web and Apple with two or more. It shows the current assistant's avatar, name and status (Online · its computer, Offline · last synced …). It opens the roster: the installed managers, the default first and tagged Default, the current one checked, an offline one's whole row faded (avatar, name and line) but still selectable (its pages show what the app last read, as below); then the ones still installing (Installing · code expires in n minutes), where choosing one opens its install code and commands instead of switching; then **New assistant** and **Manage assistants…** (Settings › Assistants). With one installed manager, web and Apple show a static title instead of a switcher; the roster, New assistant and Manage assistants… remain reachable from Settings' Switch, and New assistant also remains in Settings › Assistants. Android's one installed manager keeps the switcher and a one-row roster without a Default tag, with New assistant and Manage assistants… in that list. With two or more installed managers, all three use the switcher above, including offline managers; pending installs alone do not enable it. On Apple, a hub without a roster keeps the persona's name as the sidebar's title; web and Android keep their earlier header and controls. With several hubs on one device (`docs/protocol/multi-hub.md`), Apple's switcher lists the hubs first, the current one checked, then the current hub's assistants under its name (hub › its assistants, #12594); picking a hub makes it the current hub and closes the list.
 - **A hidden built-in assistant** (`hidden` in the roster, #9055) is left out of the switcher's rows on every client. It still counts as installed, so scoping, badges and the Default tag are unchanged; a pick that becomes hidden goes back to the default. Settings' page of the built-in manager has a **Show in the switcher** switch (在切换器里显示, 切り替えに表示): off sends `hide: true`, which cannot be turned off while it is the default or has a computer; on sends `hide: false`.
 - **Avatars** are a disc with the first character of the name. The default manager's is the AI purple; any other takes one of five hues by the sum of its id's UTF-8 bytes modulo 5, in the order blue, green, orange, pink, indigo, each client using its own design system's color of that name. A mark at its foot gives its status (online green, offline neutral, installing orange), and on the sidebar's head a mark at its top says another assistant has something waiting. Where a client already shows the user's chosen Persona look, it keeps the look and changes only the name beside it.
 - **Counts** (one definition on every client): an assistant's count = its agents waiting for the user + its `inbox_needs_you` from the roster (`docs/protocol/protocol.md`; absent counts as 0). An agent waiting is a session of that assistant that is not a quiet task's, is not muted, and has at least one pending card or is in Needs you; each session counts once. A pending card on no session counts 1 each. The current assistant's row shows no count. The mark on the sidebar's avatar means another assistant's count is above 0. Clients count from the sessions and cards the hub already pushes with their `manager`, and again after every `managers` push. The Apple apps get no session pushes from a hub with bounded lists (`sessions_list`), so there they read the hub's sessions in Needs you for it.

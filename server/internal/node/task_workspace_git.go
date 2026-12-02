@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/url"
@@ -10,11 +11,97 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
+
+func (e *workspaceExecutor) sourceFetchTimeout(transport string, createdCommonDir bool) time.Duration {
+	if createdCommonDir && remoteFetchKey(transport) != "" {
+		return cmp.Or(e.coldFetchTimeout, taskworkspace.ColdFetchTimeout)
+	}
+	return taskworkspace.GitTimeout
+}
+
+// sourceGit takes any network slot before starting the Git command timeout.
+func (e *workspaceExecutor) sourceGit(ctx context.Context, transport string, timeout time.Duration, dir string, args ...string) (string, error) {
+	return e.n.remoteFetches.run(ctx, transport, func(ctx context.Context) (string, error) {
+		return e.gitWithTimeout(ctx, timeout, dir, args...)
+	})
+}
+
+func (e *workspaceExecutor) fetchPrivateSource(ctx context.Context, r *taskworkspace.Instance, transport string, created bool, args ...string) error {
+	timeout := e.sourceFetchTimeout(transport, created)
+	_, err := e.sourceGit(ctx, transport, timeout, r.CommonDir, append([]string{"fetch", "--no-recurse-submodules"}, args...)...)
+	if err != nil && !created && r.Input.Local == nil && r.CommonDir == e.privateCommonDir(r.RepoID) {
+		e.reapPrivateGitTemps(r.RepoID)
+	}
+	return err
+}
+
+func workspaceFetchErrorCode(err error, fallback string) string {
+	var timeout interface{ Timeout() bool }
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+		return "source_fetch_timeout"
+	}
+	return fallback
+}
+
+func (e *workspaceExecutor) initPrivateSource(ctx context.Context, r *taskworkspace.Instance, transport, advertised string) (created bool, code string) {
+	if !e.owned(r.CommonDir) {
+		if err := e.claimDir(r.CommonDir); err != nil {
+			return false, "path_conflict"
+		}
+		created = true
+	}
+	for _, name := range []string{"config", "objects", "refs"} {
+		if workspaceNoLinks(filepath.Join(r.CommonDir, name)) != nil {
+			return created, "git_layout_mismatch"
+		}
+	}
+	objectFormat := "sha1"
+	if len(advertised) == 64 {
+		objectFormat = "sha256"
+	}
+	if _, err := e.git(ctx, r.CommonDir, "init", "--bare", "--object-format="+objectFormat, "."); err != nil {
+		return created, "source_failed"
+	}
+	// Use the upstream URL even when the initial objects come from a mirror.
+	if _, err := e.git(ctx, r.CommonDir, "config", "remote.origin.url", transport); err != nil {
+		return created, "source_failed"
+	}
+	return created, ""
+}
+
+// The caller holds the workspace locks and created this directory on this
+// attempt. The receipt and any registered worktrees keep their own lifetimes.
+func (e *workspaceExecutor) removeIncompleteCommonDir(r *taskworkspace.Instance) {
+	if e.journal.InFlight || r.State != "pending" || r.ResolvedCommit != "" || r.Input.Local != nil || r.CommonDir != e.privateCommonDir(r.RepoID) {
+		return
+	}
+	info, err := os.Lstat(r.CommonDir)
+	if err != nil || !e.owned(r.CommonDir) {
+		return
+	}
+	parent, err := os.OpenRoot(filepath.Dir(r.CommonDir))
+	if err != nil {
+		return
+	}
+	defer parent.Close()
+	name := filepath.Base(r.CommonDir)
+	current, err := parent.Lstat(name)
+	if err != nil || !os.SameFile(info, current) {
+		return
+	}
+	if _, err := parent.Lstat(filepath.Join(name, "worktrees")); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err := parent.RemoveAll(name); err == nil {
+		delete(e.journal.Identities, r.CommonDir)
+	}
+}
 
 func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instance) string {
 	if r.Input.Local != nil {
@@ -53,9 +140,9 @@ func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instanc
 	case "tag":
 		requested = "refs/tags/" + strings.TrimPrefix(requested, "refs/tags/")
 	}
-	listing, err := e.git(ctx, e.journal.Plan.RootPath, "ls-remote", "--symref", "--", transport, requested)
+	listing, err := e.sourceGit(ctx, transport, taskworkspace.GitTimeout, e.journal.Plan.RootPath, "ls-remote", "--symref", "--", transport, requested)
 	if err != nil {
-		return "source_unavailable"
+		return workspaceFetchErrorCode(err, "source_unavailable")
 	}
 	resolvedRef := requested
 	var advertised string
@@ -70,9 +157,9 @@ func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instanc
 	}
 	if ref.Kind == "default" && resolvedRef == "HEAD" {
 		if listing == "" {
-			heads, err := e.git(ctx, e.journal.Plan.RootPath, "ls-remote", "--heads", "--", transport)
+			heads, err := e.sourceGit(ctx, transport, taskworkspace.GitTimeout, e.journal.Plan.RootPath, "ls-remote", "--heads", "--", transport)
 			if err != nil {
-				return "source_unavailable"
+				return workspaceFetchErrorCode(err, "source_unavailable")
 			}
 			if heads == "" {
 				return "no_commits"
@@ -86,33 +173,20 @@ func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instanc
 	if advertised == "" {
 		return "ref_not_found"
 	}
-	objectFormat := "sha1"
-	if len(advertised) == 64 {
-		objectFormat = "sha256"
+	createdCommonDir, code := e.initPrivateSource(ctx, r, transport, advertised)
+	if createdCommonDir {
+		defer e.removeIncompleteCommonDir(r)
 	}
-	if !e.owned(r.CommonDir) {
-		if err = e.claimDir(r.CommonDir); err != nil {
-			return "path_conflict"
-		}
-	}
-	for _, path := range []string{filepath.Join(r.CommonDir, "config"), filepath.Join(r.CommonDir, "objects"), filepath.Join(r.CommonDir, "refs")} {
-		if workspaceNoLinks(path) != nil {
-			return "git_layout_mismatch"
-		}
-	}
-	if _, err = e.git(ctx, r.CommonDir, "init", "--bare", "--object-format="+objectFormat, "."); err != nil {
-		return "source_failed"
-	}
-	if _, err = e.git(ctx, r.CommonDir, "config", "remote.origin.url", transport); err != nil {
-		return "source_failed"
+	if code != "" {
+		return code
 	}
 	// Fetch the selected ref explicitly; FETCH_HEAD then identifies its actual
 	// remote object even if other refs in this store are stale.
-	if _, err = e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", "--tags", "origin", resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+	if err = e.fetchPrivateSource(ctx, r, transport, createdCommonDir, "--tags", "origin", resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
 		if ref.Kind == "commit" {
-			return "ref_not_found"
+			return workspaceFetchErrorCode(err, "ref_not_found")
 		}
-		return "source_fetch_failed"
+		return workspaceFetchErrorCode(err, "source_fetch_failed")
 	}
 	r.ResolvedRef = resolvedRef
 	commit, err := workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
@@ -135,7 +209,7 @@ func (e *workspaceExecutor) source(ctx context.Context, r *taskworkspace.Instanc
 	return ""
 }
 
-// sourceFromMirror leverages an opt-in managed bare mirror (~/.persona/repos/<repo_id>.git) to
+// sourceFromMirror uses a managed bare mirror (~/.persona/repos/<repo_id>.git) to
 // populate the workspace's self-contained private bare repository locally (no objects/info/alternates,
 // keeping remote.origin.url pointing at the real upstream transport). Returns used=false whenever
 // the mirror is unavailable, mismatched, or lacks the requested ref so the caller falls back cleanly
@@ -151,7 +225,7 @@ func (e *workspaceExecutor) sourceFromMirror(ctx context.Context, r *taskworkspa
 		}
 	}
 	ensureReq := repository.MirrorEnsureRequest{
-		RepoID:     r.RepoID,
+		RepoID:     repository.RepositoryID(r.RepoID),
 		Identity:   r.Input.SourceSnapshot.Identity,
 		CloneURL:   transport,
 		TTLSeconds: e.mirrorTTLSeconds,
@@ -180,36 +254,22 @@ func (e *workspaceExecutor) sourceFromMirror(ctx context.Context, r *taskworkspa
 	if !ok || advertised == "" {
 		return false, ""
 	}
-	objectFormat := "sha1"
-	if len(advertised) == 64 {
-		objectFormat = "sha256"
+	createdCommonDir, code := e.initPrivateSource(ctx, r, transport, advertised)
+	if createdCommonDir {
+		defer e.removeIncompleteCommonDir(r)
 	}
-	if !e.owned(r.CommonDir) {
-		if err := e.claimDir(r.CommonDir); err != nil {
-			return true, "path_conflict"
-		}
-	}
-	for _, path := range []string{filepath.Join(r.CommonDir, "config"), filepath.Join(r.CommonDir, "objects"), filepath.Join(r.CommonDir, "refs")} {
-		if workspaceNoLinks(path) != nil {
-			return true, "git_layout_mismatch"
-		}
-	}
-	if _, err := e.git(ctx, r.CommonDir, "init", "--bare", "--object-format="+objectFormat, "."); err != nil {
-		return true, "source_failed"
-	}
-	// Keep origin pointing at the real upstream repository so subsequent agent pushes/fetches work normally.
-	if _, err := e.git(ctx, r.CommonDir, "config", "remote.origin.url", transport); err != nil {
-		return true, "source_failed"
+	if code != "" {
+		return true, code
 	}
 	var commit string
 	if ref.Kind == "commit" {
-		if _, err := e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", "--tags", info.Path, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
-			return true, "source_fetch_failed"
+		if err := e.fetchPrivateSource(ctx, r, info.Path, createdCommonDir, "--tags", info.Path, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			return true, workspaceFetchErrorCode(err, "source_fetch_failed")
 		}
 		commit, err = workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", advertised+"^{commit}")
 		if err != nil {
-			if _, fetchErr := e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", info.Path, advertised); fetchErr != nil {
-				return true, "ref_not_found"
+			if fetchErr := e.fetchPrivateSource(ctx, r, info.Path, createdCommonDir, info.Path, advertised); fetchErr != nil {
+				return true, workspaceFetchErrorCode(fetchErr, "ref_not_found")
 			}
 			commit, err = workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", advertised+"^{commit}")
 			if err != nil {
@@ -217,8 +277,8 @@ func (e *workspaceExecutor) sourceFromMirror(ctx context.Context, r *taskworkspa
 			}
 		}
 	} else {
-		if _, err := e.git(ctx, r.CommonDir, "fetch", "--no-recurse-submodules", "--tags", info.Path, resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
-			return true, "source_fetch_failed"
+		if err := e.fetchPrivateSource(ctx, r, info.Path, createdCommonDir, "--tags", info.Path, resolvedRef, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			return true, workspaceFetchErrorCode(err, "source_fetch_failed")
 		}
 		commit, err = workspaceReadGit(ctx, r.CommonDir, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
 		if err != nil {
@@ -337,6 +397,25 @@ func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.In
 		return "identity_mismatch"
 	}
 	e.journal.Identities[r.Path] = id
+	workspaceWorktreeAdded(r)
+	if code := e.verifyAddedWorktree(ctx, r); code != "" {
+		// Nobody has used this checkout yet. Leaving it behind would make every
+		// retry and every corrected plan for this to-do fail on it.
+		e.discardUnusedWorktree(ctx, r)
+		return code
+	}
+	r.State = "ready"
+	if err = e.save(); err != nil {
+		return "persistence_failed"
+	}
+	return e.inspect(ctx, r)
+}
+
+// workspaceWorktreeAdded runs between `git worktree add` and its verification;
+// tests use it to make the verification fail.
+var workspaceWorktreeAdded = func(*taskworkspace.Instance) {}
+
+func (e *workspaceExecutor) verifyAddedWorktree(ctx context.Context, r *taskworkspace.Instance) string {
 	if code := e.clearBareWorktreeConfig(ctx, r); code != "" {
 		return code
 	}
@@ -347,11 +426,44 @@ func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.In
 	if err != nil || head != r.ResolvedCommit {
 		return "git_layout_mismatch"
 	}
-	r.State = "ready"
-	if err = e.save(); err != nil {
-		return "persistence_failed"
+	return ""
+}
+
+// discardUnusedWorktree removes a checkout this receipt created and nobody has
+// used: no commit on its task branch and nothing changed in it. It removes the
+// task branch only when Persona created it and it still points at the base
+// commit, and keeps both when anything is uncertain. A removed instance goes
+// back to source_ready, so a retry creates it again. It reports whether the
+// instance is gone.
+func (e *workspaceExecutor) discardUnusedWorktree(ctx context.Context, r *taskworkspace.Instance) bool {
+	if r.ResolvedCommit == "" || !e.sameGitDir(r) || !e.owned(r.Path) || workspaceNoLinks(r.Path) != nil {
+		return false
 	}
-	return e.inspect(ctx, r)
+	if head, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--verify", "HEAD^{commit}"); err != nil || head != r.ResolvedCommit {
+		return false
+	}
+	if status, err := workspaceReadGit(ctx, r.Path, "status", "--porcelain", "--untracked-files=all"); err != nil || status != "" {
+		return false
+	}
+	ref := "refs/heads/" + r.TaskBranch
+	if tip, err := workspaceBranchTip(ctx, r.CommonDir, ref); err != nil || tip != "" && tip != r.ResolvedCommit {
+		return false
+	}
+	if _, err := e.git(ctx, r.CommonDir, "worktree", "remove", "--force", "--", r.Path); err != nil {
+		return false
+	}
+	if _, err := os.Lstat(r.Path); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	delete(e.journal.Identities, r.Path)
+	if canDeleteTaskBranch(r) {
+		// The expected old value makes this a no-op if the branch moved meanwhile.
+		_, _ = e.git(ctx, r.CommonDir, "update-ref", "--no-deref", "-d", ref, r.ResolvedCommit)
+	}
+	r.State = "source_ready"
+	r.CurrentHead, r.Dirty = "", false
+	_ = e.save()
+	return true
 }
 
 // When a local bare repository enables extensions.worktreeConfig while keeping
@@ -382,7 +494,8 @@ func (e *workspaceExecutor) clearBareWorktreeConfig(ctx context.Context, r *task
 	if !filepath.IsAbs(common) {
 		common = filepath.Join(r.Path, common)
 	}
-	if filepath.Clean(common) != r.CommonDir {
+	common = filepath.Clean(common)
+	if !workspaceSamePath(common, r.CommonDir) {
 		return "git_layout_mismatch"
 	}
 	dir, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--git-dir")
@@ -393,13 +506,13 @@ func (e *workspaceExecutor) clearBareWorktreeConfig(ctx context.Context, r *task
 		dir = filepath.Join(r.Path, dir)
 	}
 	dir = filepath.Clean(dir)
-	rel, err := filepath.Rel(filepath.Join(r.CommonDir, "worktrees"), dir)
+	rel, err := filepath.Rel(filepath.Join(common, "worktrees"), dir)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) ||
 		workspaceNoLinks(dir) != nil || workspaceNoLinks(filepath.Join(dir, "config.worktree")) != nil {
 		return "git_layout_mismatch"
 	}
 	registered, err := workspaceWorktreeList(ctx, r.CommonDir)
-	if err != nil || !slices.ContainsFunc(registered, func(field string) bool { return strings.TrimSpace(field) == "worktree "+r.Path }) {
+	if err != nil || !workspaceListed(registered, r.Path) {
 		return "git_layout_mismatch"
 	}
 	if _, err := e.git(ctx, r.Path, "config", "--worktree", "core.bare", "false"); err != nil {
@@ -423,7 +536,8 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 	if !filepath.IsAbs(common) {
 		common = filepath.Join(r.Path, common)
 	}
-	if filepath.Clean(common) != r.CommonDir {
+	common = filepath.Clean(common)
+	if !workspaceSamePath(common, r.CommonDir) {
 		return "git_layout_mismatch"
 	}
 	dir, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--git-dir")
@@ -434,26 +548,19 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 		dir = filepath.Join(r.Path, dir)
 	}
 	dir = filepath.Clean(dir)
-	rel, err := filepath.Rel(filepath.Join(r.CommonDir, "worktrees"), dir)
+	rel, err := filepath.Rel(filepath.Join(common, "worktrees"), dir)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) ||
 		workspaceNoLinks(dir) != nil || workspaceNoLinks(filepath.Join(dir, "config.worktree")) != nil {
 		return "git_layout_mismatch"
 	}
+	// Git reports the top level with the spelling the file system stores, which
+	// differs from the planned one on a case-insensitive volume.
 	top, err := workspaceReadGit(ctx, r.Path, "rev-parse", "--show-toplevel")
-	if err != nil || filepath.Clean(top) != r.Path {
+	if err != nil || !workspaceSamePath(filepath.Clean(top), r.Path) {
 		return "git_layout_mismatch"
 	}
 	registered, err := workspaceWorktreeList(ctx, r.CommonDir)
-	if err != nil {
-		return "git_layout_mismatch"
-	}
-	found := false
-	for _, field := range registered {
-		if strings.TrimSpace(field) == "worktree "+r.Path {
-			found = true
-		}
-	}
-	if !found {
+	if err != nil || !workspaceListed(registered, r.Path) {
 		return "git_layout_mismatch"
 	}
 	if r.Input.Local == nil {
@@ -489,6 +596,15 @@ func (e *workspaceExecutor) inspect(ctx context.Context, r *taskworkspace.Instan
 	r.Dirty = status != ""
 	r.Error = nil
 	return ""
+}
+
+// workspaceListed reports whether `git worktree list --porcelain` names path,
+// in any spelling that is the same directory.
+func workspaceListed(fields []string, path string) bool {
+	return slices.ContainsFunc(fields, func(field string) bool {
+		listed, ok := strings.CutPrefix(strings.TrimSpace(field), "worktree ")
+		return ok && workspaceSamePath(listed, path)
+	})
 }
 
 // A quiet lookup returns status 1 for a missing ref. A command failure must

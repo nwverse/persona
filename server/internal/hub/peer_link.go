@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"sync"
@@ -13,9 +14,12 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A link between two paired hubs (docs/server/mesh.md "Mesh links"): a WebSocket on the TLS port of the hub that was dialed,
@@ -74,20 +78,12 @@ type peerOut struct {
 	params any
 }
 
-// peerHello is the first call each way on a link.
-type peerHello struct {
-	HubID   string `json:"hub_id"`
-	Name    string `json:"name"`
-	Version string `json:"version,omitempty"`
-	Epoch   int64  `json:"epoch"`
-}
-
 func (h *Hub) peerHello() peerHello {
 	ms := &h.mesh
 	ms.mu.Lock()
 	epoch := ms.epoch
 	ms.mu.Unlock()
-	return peerHello{HubID: h.hubID(), Name: h.hubName(), Version: h.version, Epoch: epoch}
+	return peerHello{HubID: wireids.HubID(h.hubID()), Name: h.hubName(), Version: h.version, Epoch: epoch}
 }
 
 func (l *peerLink) rttMS() int {
@@ -112,9 +108,11 @@ func (l *peerLink) writeLoop() {
 		case <-l.ctx.Done():
 			return
 		case o := <-l.out:
-			if err := l.rpc.Notify(o.event, o.params); err != nil {
-				l.cancel(fmt.Errorf("write: %w", err))
-				_ = l.conn.CloseNow()
+			if err := l.rpc.NotifyContext(l.ctx, o.event, o.params); err != nil {
+				if l.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, rpc.ErrClosed) {
+					l.cancel(fmt.Errorf("write: %w", err))
+					_ = l.conn.CloseNow()
+				}
 				return
 			}
 		}
@@ -129,27 +127,13 @@ func (l *peerLink) close(code websocket.StatusCode, reason string) {
 	})
 }
 
-func (l *peerLink) keepAlive() {
-	t := time.NewTicker(l.every)
-	defer t.Stop()
-	for {
-		select {
-		case <-l.ctx.Done():
-			return
-		case <-t.C:
-			ctx, cancel := context.WithTimeout(context.Background(), l.timeout) // not l.ctx: see link.go send
-			start := time.Now()
-			err := l.conn.Ping(ctx)
-			cancel()
-			if err != nil {
-				if l.ctx.Err() == nil {
-					l.cancel(fmt.Errorf("no pong within %s", l.timeout))
-					_ = l.conn.CloseNow()
-				}
-				return
-			}
-			l.rtt.Store(int64(time.Since(start)))
-		}
+func (l *peerLink) keepAlive(socketCtx context.Context) {
+	err := bus.KeepaliveWithRTT(socketCtx, l.conn, l.every, l.timeout, func(rtt time.Duration) {
+		l.rtt.Store(int64(rtt))
+	})
+	if socketCtx.Err() == nil && l.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+		l.cancel(err)
+		_ = l.conn.CloseNow()
 	}
 }
 
@@ -186,9 +170,12 @@ func (h *Hub) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, d
 	go func() { served <- l.rpc.Serve(ctx, nc) }()
 
 	hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
-	err := l.rpc.Call(hctx, "hello", h.peerHello(), &l.info)
+	info, err := buswire.Call(hctx, l.rpc, peerHelloMethod, h.peerHello())
 	hcancel()
-	if err == nil && l.info.HubID != hubID {
+	if err == nil {
+		l.info = info
+	}
+	if err == nil && l.info.HubID != wireids.HubID(hubID) {
 		err = fmt.Errorf("the hub there is %q, not %q", l.info.HubID, hubID)
 	}
 	if err != nil {
@@ -211,8 +198,15 @@ func (h *Hub) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, d
 		return err
 	}
 	defer h.unregisterLink(l)
-	go l.writeLoop()
-	go l.keepAlive()
+	var workers sync.WaitGroup
+	workers.Go(l.writeLoop)
+	// A ping write can close the socket when cancelled. Keep it under the socket lifetime so a close frame can go out.
+	workers.Go(func() { l.keepAlive(nctx) })
+	defer func() {
+		cancel(nil)
+		ncancel()
+		workers.Wait()
+	}()
 	h.logf("mesh: link up with %q (%s), dialed by %s, via %s", l.info.Name, hubID, shortID(dialer), address)
 	h.linkUp(l)
 	select {
@@ -222,10 +216,12 @@ func (h *Hub) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, d
 		if parent.Err() != nil {
 			l.close(websocket.StatusGoingAway, "hub stopping")
 		}
+		wait := time.NewTimer(5 * time.Second)
 		select { // the other side's close frame, or the end of the stream
 		case <-served:
-		case <-time.After(5 * time.Second):
+		case <-wait.C:
 		}
+		wait.Stop()
 	}
 	_ = conn.CloseNow()
 	if errors.Is(err, context.Canceled) {
@@ -335,25 +331,23 @@ func (h *Hub) nextLink(hubID string) *peerLink {
 
 func (h *Hub) peerRequest(ctx context.Context, l *peerLink, method string, params json.RawMessage) (any, error) {
 	switch method {
-	case "hello":
+	case peerMethodHello:
 		return h.peerHello(), nil
-	case "stream.open":
-		var p struct {
-			ID string `json:"id"`
-		}
+	case peerMethodStream:
+		var p peerStreamOpen
 		if err := json.Unmarshal(params, &p); err != nil || p.ID == "" {
 			return nil, errors.New("stream.open needs an id")
 		}
-		return map[string]any{}, h.acceptPeerStream(l, p.ID)
-	case "relay":
+		return buswire.None{}, h.acceptPeerStream(l, p.ID)
+	case peerMethodRelay:
 		var req meshRelayReq
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, err
 		}
 		return h.meshRelay(ctx, l, req)
-	case "unpair":
+	case peerMethodUnpair:
 		go h.peerUnpaired(l.hubID)
-		return map[string]any{}, nil
+		return buswire.None{}, nil
 	}
 	return nil, fmt.Errorf("unknown method %s", method)
 }

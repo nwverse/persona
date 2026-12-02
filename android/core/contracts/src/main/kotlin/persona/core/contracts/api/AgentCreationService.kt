@@ -2,6 +2,7 @@ package persona.core.contracts.api
 
 import persona.core.contracts.CoreText
 import persona.core.contracts.PaseoAgent
+import persona.core.contracts.ServiceTier
 import persona.core.contracts.Session
 import persona.core.contracts.TraeCliDisplayName
 import persona.core.contracts.isTraeCliId
@@ -24,6 +25,12 @@ interface AgentCreationService {
      * `default` is not read (New Agent reads [newAgentModel]).
      */
     suspend fun launcherList(machineId: String): AssistantLaunchers = AssistantLaunchers(launchers(machineId))
+    /**
+     * [launcherList] for a start in engine [host] (`?host=`, #19313): on a computer with several engines, what a start there
+     * can run (Paseo's providers alone where it is Paseo); null, the computer's default. An implementation without it
+     * answers the default's list, as an older hub does.
+     */
+    suspend fun launcherList(machineId: String, host: String?): AssistantLaunchers = launcherList(machineId)
     suspend fun directories(machineId: String, path: String = ""): AgentDirectories
     suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult
     suspend fun operation(operationId: String): AgentStartResult
@@ -120,8 +127,13 @@ data class AgentWorkspace(
     val online: Boolean? = null,
     val available: Boolean? = null,
     val owned: Boolean? = null,
-    /** The source's workspace pin, independent of Persona's session/project preferences. */
+    /** The source's workspace pin time (Paseo's), independent of Persona's session/project preferences. */
     @SerialName("pinned_at") val pinnedAt: String? = null,
+    /**
+     * A native pin's place among its computer's native pins, 1 first, as the hub orders them (#19323): Paseo's pins and
+     * Orca's, which keep no time, alike. Null from an older hub or for an unpinned workspace.
+     */
+    @SerialName("pin_order") val pinOrder: Int? = null,
 )
 
 /**
@@ -159,6 +171,20 @@ data class WorktreeAdded(
 @Serializable
 data class WorktreeRemoved(val removed: Boolean = false, @SerialName("branch_deleted") val branchDeleted: Boolean = false)
 
+/** Local CLI config default and warning summary for unmanaged launchers. */
+@Serializable
+data class LocalCLIDefault(
+    val model: String? = null,
+    @SerialName("model_name") val modelName: String? = null,
+    val effort: String? = null,
+    @SerialName("origin_file") val originFile: String? = null,
+    @SerialName("settings_target") val settingsTarget: String? = null,
+    val warning: String? = null,
+    @SerialName("ignored_model") val ignoredModel: String? = null,
+    @SerialName("suggested_model") val suggestedModel: String? = null,
+    @SerialName("orchestrator") val orchestrator: OrchestratorConfig? = null,
+)
+
 /** What a launcher's agent lists in its /model menu (`GET …/launchers/{name}/models`). No [models]: it has no list. */
 @Serializable
 data class LauncherModels(
@@ -169,6 +195,8 @@ data class LauncherModels(
     val locked: String? = null,
     /** The node accepts a per-start model on this launcher and host. Absent on older nodes. */
     @SerialName("supports_start_model") val supportsStartModel: Boolean = false,
+    /** Local CLI config default and warning summary for unmanaged launchers. */
+    @SerialName("local_default") val localDefault: LocalCLIDefault? = null,
 )
 
 @Serializable
@@ -186,8 +214,12 @@ data class AgentModel(
     /** The thinking efforts it takes, weakest first; empty: no effort setting. */
     val efforts: List<String> = emptyList(),
     @SerialName("default_effort") val defaultEffort: String? = null,
+    /** Native speed choices advertised by this model (Codex `service_tiers`); empty on older hubs. */
+    @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
     /** An id the user typed for this launcher before (feature `typed_models`, #1644): listed after its own models. */
     val custom: Boolean = false,
+    @SerialName("effort_models") val effortModels: Map<String, String>? = null,
+    @SerialName("orchestrator") val orchestrator: OrchestratorSpec? = null,
 ) {
     val label: String get() = modelName(id, name)
 }
@@ -272,7 +304,30 @@ data class AssistantLaunchers(
     val tiers: List<PickerTier> = emptyList(),
     /** The profile [tiers] belongs to; null when there is no active profile or on an older hub. */
     @SerialName("tiers_profile") val tiersProfile: PickerTierProfile? = null,
+    /**
+     * Where a start that keeps the default opens while the computer starts new Agents as Orca chats (#17650); null while
+     * it opens where it always did, and from an older hub.
+     */
+    @SerialName("default_opens") val defaultOpens: DefaultOpens? = null,
 )
+
+/**
+ * `default_opens` of New Agent's launchers (#17650, docs/integrations/engines.md "Orca chats as New Agent's default"): the
+ * Orca chat launcher a start that keeps the default opens as, its name, the permission modes with which it does (another
+ * mode keeps it in a terminal), the model and effort that go with it, and [dropped] when the default's model or effort
+ * does not (Orca's own runs). The hub decides; the form only checks that a start still keeps the default.
+ */
+@Serializable
+data class DefaultOpens(
+    val launcher: String,
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("permission_modes") val permissionModes: List<String> = emptyList(),
+    val model: String? = null,
+    val effort: String? = null,
+    val dropped: Boolean = false,
+) {
+    val title: String get() = displayName.ifEmpty { launcher }
+}
 
 /** A named Agent launch preset from the active model profile (#2225). */
 @Serializable
@@ -282,6 +337,7 @@ data class PickerTier(
     val model: String? = null,
     val effort: String? = null,
     val description: String? = null,
+    val orchestrator: OrchestratorConfig? = null,
 )
 
 /** The model profile whose Agent presets a computer's launcher list offers. */
@@ -299,7 +355,12 @@ fun launcherModel(launcher: AgentLauncher): String? = launcherExplicitModel(laun
 
 /** A purpose's effective setup ([provider] is a launcher's name). */
 @Serializable
-data class LauncherDefault(val provider: String = "", val model: String? = null, val effort: String? = null)
+data class LauncherDefault(
+    val provider: String = "",
+    val model: String? = null,
+    val effort: String? = null,
+    val orchestrator: OrchestratorConfig? = null,
+)
 
 /**
  * A launcher or provider that can't run Persona chats on that computer (#5033), or, for New Agent, can't start Agents
@@ -400,6 +461,7 @@ data class AgentStartRequest(
     @SerialName("todo_id") val todoId: String? = null,
     /** The engine whose workspace [workspaceId] is (a catalog row's `source`, #7259); null: the computer's default. */
     val host: String? = null,
+    val orchestrator: OrchestratorConfig? = null,
 )
 
 sealed interface AgentStartResult {

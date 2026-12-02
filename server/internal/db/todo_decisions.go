@@ -175,11 +175,7 @@ func (d *DB) ReportConcern(ctx context.Context, r TodoDecisionRow, reason string
 	}
 	defer conn.Release()
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		var cur TodoRow
-		err := tx.QueryRow(ctx, `SELECT `+todoColumns+` FROM todos WHERE id = $1 FOR UPDATE`, r.TodoID).Scan(todoDest(&cur)...)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrTodoNotFound
-		}
+		cur, edit, err := lockTodoStateEdit(ctx, tx, r.TodoID, d.todoState)
 		if err != nil {
 			return err
 		}
@@ -194,16 +190,18 @@ func (d *DB) ReportConcern(ctx context.Context, r TodoDecisionRow, reason string
 			return err
 		}
 		at := r.CreatedAt
-		if cur.DoneAt == nil {
-			closed = true
-			cur.DoneAt, cur.DoneBy, cur.DoneReason, cur.StartError = &at, DoneByReported, reason, ""
+		closed = !edit.completed()
+		if closed {
+			if err := writeTodoCompletion(ctx, tx, cur, edit, DoneByReported, reason, at, nil); err != nil {
+				return err
+			}
+		} else {
+			cur.UpdatedAt = at
+			if _, err := tx.Exec(ctx, `UPDATE todos SET updated_at = $2 WHERE id = $1`, cur.ID, at); err != nil {
+				return err
+			}
 		}
-		cur.UpdatedAt = at
-		if _, err := tx.Exec(ctx, `UPDATE todos SET done_at = $2, done_by = $3, done_reason = $4, start_error = $5, updated_at = $6
-			WHERE id = $1`, cur.ID, cur.DoneAt, cur.DoneBy, cur.DoneReason, cur.StartError, cur.UpdatedAt); err != nil {
-			return err
-		}
-		row = &cur
+		row = cur
 		return nil
 	})
 	if err != nil {
@@ -216,12 +214,7 @@ func (d *DB) ReportConcern(ctx context.Context, r TodoDecisionRow, reason string
 // it), and returns it as listed. ErrDecisionNotFound when id is not the todo's, ErrDecisionSupersede as for
 // InsertTodoDecision.
 func (d *DB) SetTodoDecisionSupersedes(ctx context.Context, todoID, id, supersedesID string, at time.Time) (*TodoDecisionRow, error) {
-	conn, err := d.pool.Acquire(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Release()
-	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+	err := d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var createdAt time.Time
 		err := tx.QueryRow(ctx, `SELECT created_at FROM todo_decisions WHERE id = $1 AND todo_id = $2 FOR UPDATE`, id, todoID).Scan(&createdAt)
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -5,6 +5,9 @@
 import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, enc } from "./api";
+import { modelName } from "./launcher-models";
+import type { LauncherHealthRecord } from "./machine-alerts";
+import type { PanelProvider } from "./model-panel";
 import type { ModelPick, Session } from "./types";
 
 // ── wire types (server/internal/proto/execspec.go) ───────────────────────────
@@ -46,7 +49,24 @@ export interface ChannelModel {
   context_window?: number;
   max_output_tokens?: number;
   quota_pool?: string;
+  family?: string;
+  caps?: { tools?: boolean; thinking?: boolean; thinking_text?: boolean; images?: boolean };
+  effort_wire?: { via: "param" | "model_suffix" | "none" | string; map?: Record<string, string> };
   edges?: ChannelEdge[];
+}
+
+export type ModelPolicyMode = "fixed" | "passthrough";
+
+export interface ModelPolicy {
+  mode: ModelPolicyMode;
+  discover?: { path: string; protocol?: string; refresh?: string };
+}
+
+/** One protocol a managed channel serves, where, and whether direct API calls may use it. */
+export interface ChannelEndpoint {
+  protocol: string;
+  base_url?: string;
+  api?: boolean;
 }
 
 export interface ChannelQuota {
@@ -54,15 +74,36 @@ export interface ChannelQuota {
   provider: string;
 }
 
+export type ChannelExtensionMode = "live" | "detached";
+export type ChannelExtensionHealthState = "live" | "cached_degraded";
+
+export interface ChannelExtensionSource {
+  extension_id: string;
+  contribution_id: string;
+  mode: ChannelExtensionMode;
+  snapshot_version?: string;
+  snapshot_hash?: string;
+  snapshot_etag?: string;
+  last_synced_at?: string;
+  health_state?: ChannelExtensionHealthState;
+  degraded_reason?: string;
+  degraded_since?: string;
+  last_error?: string;
+}
+
 export interface ChannelSupply {
   name: string;
   display_name?: string;
   kind: ChannelKind;
+  /** The one runtime of a native sign-in, a shell launcher or a launcher of its own. */
+  runtime?: string;
+  /** The runtimes that run on it, computed by the hub from the protocols. */
   runtimes?: string[];
   endpoints?: string[];
   models?: ChannelModel[];
+  model_policy?: ModelPolicy;
   quota?: ChannelQuota;
-  aliases?: string[];
+  extension_source?: ChannelExtensionSource;
   rev?: string;
 }
 
@@ -88,32 +129,17 @@ export interface CombinationVerdict {
   protocol?: string;
   wire_model?: string;
   wire_effort?: string;
-  launcher?: string;
   recommended: boolean;
   reasons?: CombinationReason[];
   alternatives?: ExecutionSpec[];
-}
-
-export interface LauncherAlias {
-  launcher: string;
-  spec: ExecutionSpec;
 }
 
 export interface ExecutionCatalog {
   runtimes: RuntimeCapability[];
   channels: ChannelSupply[];
   machines: MachineReadiness[];
-  aliases: LauncherAlias[];
-  combinations?: CombinationVerdict[];
-}
-
-export interface ChannelBinding {
-  runtime: string;
-  alias: string;
-  api?: string;
-  base_url?: string;
-  model?: string;
-  effort?: string;
+  /** With ?machine=: every runtime × channel pair's verdict there, per listed model and effort. */
+  verdicts?: CombinationVerdict[];
 }
 
 /** ChannelConfig as Settings reads it: the key and headers are write-only, a view says only has_key / has_headers. */
@@ -131,10 +157,11 @@ export interface ChannelConfig {
   share?: string;
   scope_machines?: string[];
   delivery?: string;
-  endpoints: string[];
+  endpoints: ChannelEndpoint[];
   models?: ChannelModel[];
+  model_policy?: ModelPolicy;
   quota?: ChannelQuota;
-  bindings: ChannelBinding[];
+  extension_source?: ChannelExtensionSource;
   replace_launchers?: string[];
   rev?: string;
   updated?: string;
@@ -156,9 +183,62 @@ export interface ChannelCatalogView {
 
 export interface LastGoodSpec {
   spec: ExecutionSpec;
-  launcher: string;
   machine: string;
   at: string;
+}
+
+export type DiscoveredSourceKind = "runtime_socket" | "shell_path" | "desktop_app";
+
+export interface DiscoveredOptInEntry {
+  key?: string;
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  updated_at?: string;
+}
+
+export interface DiscoveredToolView {
+  key: string;
+  machine: string;
+  machine_name?: string;
+  online: boolean;
+  launcher: string;
+  display_name?: string;
+  agent?: string;
+  source: string;
+  source_kind: DiscoveredSourceKind;
+  enabled: boolean;
+  hidden?: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  references?: string[];
+  updated_at?: string;
+}
+
+export interface DiscoveredMachineView {
+  machine: string;
+  name?: string;
+  online: boolean;
+  tools: DiscoveredToolView[];
+}
+
+export interface DiscoveredToolsResponse {
+  ok?: boolean;
+  version: number;
+  tools: DiscoveredToolView[];
+  machines: DiscoveredMachineView[];
+  entries: DiscoveredOptInEntry[];
+}
+
+export interface DiscoveredOptInUpdate {
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  reason?: string;
 }
 
 /** A ModelPick with the two dimensions the hub takes besides the launcher (#17368). */
@@ -166,32 +246,155 @@ export type SpecPick = ModelPick & { runtime?: string; channel?: string };
 
 // ── requests ─────────────────────────────────────────────────────────────────
 
-/** GET /execution/catalog (?machine= adds every alias's verdict on that computer). */
-export const executionCatalog = (machine?: string) =>
-  api<ExecutionCatalog>("/execution/catalog", machine ? { query: { machine } } : {});
+/** GET /execution/catalog (?machine= adds every pair's verdict on that computer; ?purpose= narrows to a surface). */
+export const executionCatalog = (machine?: string, purpose?: string) => {
+  const query: Record<string, string> = {};
+  if (machine) query.machine = machine;
+  if (purpose) query.purpose = purpose;
+  return api<ExecutionCatalog>("/execution/catalog", Object.keys(query).length ? { query } : {});
+};
 
 /** POST /execution/validate: one combination's verdict, its text in the request's language. */
-export const validateExecution = (spec: ExecutionSpec, machine?: string) =>
-  api<CombinationVerdict>("/execution/validate", { method: "POST", json: { spec: cleanSpec(spec), ...(machine ? { machine } : {}) } });
+export const validateExecution = (spec: ExecutionSpec, machine?: string, purpose?: string) =>
+  api<CombinationVerdict>("/execution/validate", {
+    method: "POST",
+    json: {
+      spec: cleanSpec(spec),
+      ...(machine ? { machine } : {}),
+      ...(purpose ? { purpose } : {}),
+    },
+  });
+
+const CATALOG_CACHE_TTL_MS = 60_000;
+
+interface CatalogCacheEntry {
+  catalog: ExecutionCatalog | null;
+  at: number;
+}
+
+const catalogCache = new Map<string, CatalogCacheEntry>();
+const catalogInFlight = new Map<string, Promise<ExecutionCatalog | null>>();
+
+const catalogCacheKey = (machine?: string, purpose?: string) => `${machine ?? ""}\u0000${purpose ?? ""}`;
+
+/** Synchronously returns a fresh cached catalog (or null if 404/unsupported); undefined when not yet cached. */
+export function peekExecutionCatalog(machine?: string, purpose?: string): ExecutionCatalog | null | undefined {
+  const hit = catalogCache.get(catalogCacheKey(machine, purpose));
+  if (!hit) return undefined;
+  if (Date.now() - hit.at > CATALOG_CACHE_TTL_MS) return hit.catalog; // return stale value immediately; caller refreshes in background
+  return hit.catalog;
+}
+
+/** Reads GET /execution/catalog with in-memory caching and deduplication across mounts. */
+export function readExecutionCatalog(machine?: string, purpose?: string, opts?: { force?: boolean }): Promise<ExecutionCatalog | null> {
+  const key = catalogCacheKey(machine, purpose);
+  const hit = catalogCache.get(key);
+  if (!opts?.force && hit && Date.now() - hit.at < CATALOG_CACHE_TTL_MS) {
+    return Promise.resolve(hit.catalog);
+  }
+  const existing = !opts?.force ? catalogInFlight.get(key) : undefined;
+  if (existing) return existing;
+  const req = executionCatalog(machine || undefined, purpose || undefined)
+    .then((c) => {
+      const normalized = c && Array.isArray(c.runtimes) ? c : null;
+      catalogCache.set(key, { catalog: normalized, at: Date.now() });
+      return normalized;
+    })
+    .catch((e) => {
+      if (e instanceof ApiError && e.status === 404) {
+        catalogCache.set(key, { catalog: null, at: Date.now() });
+        return null;
+      }
+      throw e;
+    })
+    .finally(() => {
+      catalogInFlight.delete(key);
+    });
+  catalogInFlight.set(key, req);
+  return req;
+}
+
+export function clearExecutionCatalogCache(): void {
+  catalogCache.clear();
+  catalogInFlight.clear();
+}
+
+export const refreshExecutionChannelModels = (name: string, revision?: number) =>
+  api<unknown>(`/execution/channels/${enc(name)}/refresh-models`, { method: "POST", json: revision !== undefined ? { revision } : {} });
+
+export const syncExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; changed?: boolean; health_state?: ChannelExtensionHealthState; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/sync-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+export const detachExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/detach-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+/** GET /execution/health (?machine=&channel=&state=): channel × computer health records. */
+export const executionHealth = (params?: { machine?: string; channel?: string; state?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  if (params?.state) query.state = params.state;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health", Object.keys(query).length ? { query } : {});
+};
+
+/** POST /execution/health/check (?machine=&channel=): trigger an immediate channel × computer health probe. */
+export const checkExecutionHealth = (params?: { machine?: string; channel?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health/check", {
+    method: "POST",
+    timeout: 180_000,
+    ...(Object.keys(query).length ? { query } : {}),
+  });
+};
 
 export const executionChannels = () => api<ChannelCatalogView>("/execution/channels");
 
 /** PUT /execution/channels/{name}; `revision`: the catalog's revision the change was made on (409 when it moved). */
-export const saveExecutionChannel = (config: ChannelConfig, revision?: number) =>
-  api<{ ok: boolean; revision: number; channel?: ChannelConfig }>(`/execution/channels/${enc(config.name)}`, {
+export const saveExecutionChannel = (config: ChannelConfig, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; channel?: ChannelConfig }>(`/execution/channels/${enc(config.name)}`, {
     method: "PUT",
     json: { ...writableChannel(config), ...(revision !== undefined ? { revision } : {}) },
   });
+};
 
-export const deleteExecutionChannel = (name: string, revision?: number) =>
-  api<{ ok: boolean; revision: number }>(`/execution/channels/${enc(name)}`, {
+export const deleteExecutionChannel = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number }>(`/execution/channels/${enc(name)}`, {
     method: "DELETE",
     ...(revision !== undefined ? { query: { revision: String(revision) } } : {}),
   });
+};
 
 /** POST /execution/channels/rollback: `revision` none is the newest point. */
-export const rollbackExecutionChannels = (revision?: number) =>
-  api<{ ok: boolean; revision: number }>("/execution/channels/rollback", { method: "POST", json: revision !== undefined ? { revision } : {} });
+export const rollbackExecutionChannels = (revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number }>("/execution/channels/rollback", { method: "POST", json: revision !== undefined ? { revision } : {} });
+};
+
+/** GET /execution/discovered: auto-scanned external local tools per computer and their opt-in state. */
+export const executionDiscovered = (machine?: string) =>
+  api<DiscoveredToolsResponse>("/execution/discovered", machine ? { query: { machine } } : {});
+
+/** PUT /execution/discovered: toggle one or more discovered external tools and refresh the execution catalog. */
+export const saveExecutionDiscovered = (
+  payload: DiscoveredOptInUpdate | { updates: DiscoveredOptInUpdate[] } | { enabled: DiscoveredOptInEntry[] },
+) => {
+  clearExecutionCatalogCache();
+  return api<DiscoveredToolsResponse>("/execution/discovered", { method: "PUT", json: payload });
+};
 
 const conversationPath = (s: Pick<Session, "session_id">) => `/assistant/conversations/${enc(s.session_id)}/model`;
 
@@ -232,9 +435,9 @@ export const sameSpec = (a: ExecutionSpec, b: ExecutionSpec) => JSON.stringify(c
 /** What a PUT writes: never the read-only fields (has_key, has_headers, rev, updated); empty secrets are left out so the
  *  hub keeps the stored ones. */
 export function writableChannel(c: ChannelConfig): ChannelConfig {
-  const { has_key: _k, has_headers: _h, rev: _r, updated: _u, api_key, headers, ...rest } = c;
-  void _k; void _h; void _r; void _u;
-  return { ...rest, ...(api_key?.trim() ? { api_key: api_key.trim() } : {}), ...(headers?.trim() ? { headers: headers.trim() } : {}) };
+  const { name, display_name, base_url, auth, proxy, no_proxy, share, scope_machines, delivery, endpoints, models, model_policy, quota, replace_launchers, api_key, headers } = c;
+  const rest = Object.fromEntries(Object.entries({ name, display_name, base_url, auth, proxy, no_proxy, share, scope_machines, delivery, endpoints, models, model_policy, quota, replace_launchers }).filter(([, value]) => value !== undefined));
+  return { ...rest, ...(api_key?.trim() ? { api_key: api_key.trim() } : {}), ...(headers?.trim() ? { headers: headers.trim() } : {}) } as ChannelConfig;
 }
 
 /** One choice of the main chat's model picker: a model and an effort, and the combination behind it. */
@@ -242,23 +445,22 @@ export interface RecommendedPick {
   model: string;
   effort: string;
   spec: ExecutionSpec;
-  launcher?: string;
   verdict: CombinationVerdict;
 }
 
-/** The main chat's default choices: the catalog's combinations (?machine=) that are not blocked and recommended, one per
+/** The main chat's default choices: the catalog's verdicts (?machine=) that are not blocked and recommended, one per
  *  model + effort, in the hub's order. An experimental bridge is never recommended, so it never shows here. */
 export function recommendedPicks(catalog: ExecutionCatalog | null | undefined): RecommendedPick[] {
   const out: RecommendedPick[] = [];
   const seen = new Set<string>();
-  for (const v of catalog?.combinations ?? []) {
+  for (const v of catalog?.verdicts ?? []) {
     if (v.level === "blocked" || !v.recommended || v.tier === "bridged_experimental") continue;
     const model = v.spec.model ?? "";
     const effort = v.spec.effort ?? "";
     const key = `${model}\u0000${effort}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ model, effort, spec: cleanSpec(v.spec), launcher: v.launcher, verdict: v });
+    out.push({ model, effort, spec: cleanSpec(v.spec), verdict: v });
   }
   return out;
 }
@@ -285,6 +487,26 @@ export function channelOptions(catalog: ExecutionCatalog | null | undefined, mac
   return (catalog?.channels ?? []).filter((c) => (!runtime || (c.runtimes ?? []).includes(runtime)) && (!onMachine || onMachine.has(c.name)));
 }
 
+/** Match the hub's effective policy for channels written before model_policy existed. */
+export const channelAllowsModelID = (channel: ChannelSupply | undefined): boolean =>
+  !!channel && (channel.model_policy?.mode ?? (channel.models?.length ? "fixed" : "passthrough")) === "passthrough";
+
+/** Passthrough routes stay directly selectable even after discovery returns recommendations.
+ * IDs identify picker rows only; submissions carry explicit dimensions, never these IDs as launchers. */
+export function passthroughModelProviders(catalog: ExecutionCatalog | null | undefined, machine?: string): PanelProvider[] {
+  return channelOptions(catalog, machine, undefined).filter((c) => c.kind === "managed" && channelAllowsModelID(c)).flatMap((c) =>
+    (c.runtimes ?? []).map((runtime): PanelProvider => ({
+      id: `execution:${encodeURIComponent(c.name)}:${encodeURIComponent(runtime)}`,
+      name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
+      engine: runtime,
+      runtime,
+      channel: c.name,
+      typable: true,
+      models: (c.models ?? []).map((m) => ({ id: m.canonical, name: modelLabel(catalog, m.canonical), efforts: m.efforts ?? [], ...(m.default_effort ? { defaultEffort: m.default_effort } : {}) })),
+    })),
+  );
+}
+
 /** The model choices: the channel's models (none listed: any, typed). */
 export function modelOptions(catalog: ExecutionCatalog | null | undefined, channel: string | undefined): ChannelModel[] {
   return channel ? (catalog?.channels.find((c) => c.name === channel)?.models ?? []) : [];
@@ -297,22 +519,17 @@ export function effortOptions(catalog: ExecutionCatalog | null | undefined, chan
   return catalog?.runtimes.find((r) => r.runtime === runtime)?.efforts ?? [];
 }
 
-/** A launcher name's four dimensions (catalog.aliases); undefined when it is no alias the hub knows. */
-export const aliasSpec = (catalog: ExecutionCatalog | null | undefined, launcher: string | undefined): ExecutionSpec | undefined =>
-  launcher ? catalog?.aliases.find((a) => a.launcher === launcher)?.spec : undefined;
-
-/** The launcher alias that runs `spec`'s runtime on its channel (catalog.aliases); undefined when none does. */
-export function aliasFor(catalog: ExecutionCatalog | null | undefined, spec: ExecutionSpec): string | undefined {
-  if (!spec.runtime || !spec.channel) return undefined;
-  return catalog?.aliases.find((a) => a.spec.runtime === spec.runtime && a.spec.channel === spec.channel)?.launcher;
-}
-
 /** A change in one dimension, the dependent ones cleared when they no longer fit (runtime → channel → model → effort). */
 export function narrowSpec(catalog: ExecutionCatalog | null | undefined, machine: string | undefined, spec: ExecutionSpec, patch: ExecutionSpec): ExecutionSpec {
   const next = { ...spec, ...patch };
   if (patch.runtime !== undefined && next.channel && !channelOptions(catalog, machine, next.runtime).some((c) => c.name === next.channel)) next.channel = "";
+  if (patch.runtime === "") { next.channel = ""; next.model = ""; next.effort = ""; }
+  if (patch.channel === "" || (patch.runtime !== undefined && !next.channel)) { next.model = ""; next.effort = ""; }
+  if (patch.model === "") next.effort = "";
+  const passthrough = channelAllowsModelID(catalog?.channels.find((c) => c.name === next.channel));
   const models = modelOptions(catalog, next.channel);
-  if ((patch.runtime !== undefined || patch.channel !== undefined) && next.model && models.length && !models.some((m) => m.canonical === next.model)) next.model = "";
+  if (next.model === "default" && !models.some((m) => m.canonical === "default")) { next.model = ""; next.effort = ""; }
+  if (!passthrough && (patch.runtime !== undefined || patch.channel !== undefined) && next.model && models.length && !models.some((m) => m.canonical === next.model)) { next.model = ""; next.effort = ""; }
   const efforts = effortOptions(catalog, next.channel, next.model, next.runtime);
   if (patch.effort === undefined && next.effort && efforts.length && !efforts.includes(next.effort)) next.effort = "";
   return next;
@@ -334,14 +551,14 @@ export function channelLabel(catalog: ExecutionCatalog | null | undefined, name:
   return name;
 }
 
-/** A model's name: the channel's word for it, else its id. */
+/** A model's name: the channel's word for it, else human-formatted from its id (GPT-6.2 Sol, etc.). */
 export function modelLabel(catalog: ExecutionCatalog | null | undefined, model: string): string {
   if (!model) return t("execution.model_default");
   for (const c of catalog?.channels ?? []) {
     const m = c.models?.find((x) => x.canonical === model);
-    if (m?.name) return m.name;
+    if (m?.name) return modelName({ id: model, name: m.name });
   }
-  return model;
+  return modelName({ id: model });
 }
 
 /** Whether a verdict carries the experimental bridge mark ("Compatibility bridge (experimental)"). */
@@ -351,11 +568,11 @@ export const bridgedExperimental = (v: CombinationVerdict | null | undefined) =>
 /** What a verdict asks of the form: blocked ones can't be confirmed. */
 export const verdictBlocks = (v: CombinationVerdict | null | undefined) => v?.level === "blocked";
 
-/** The pick a verdict (or an alternative of it) makes: its launcher alias when the hub named one, the four dimensions. */
-export function pickOfSpec(spec: ExecutionSpec, launcher: string | undefined, fallbackLauncher: string): SpecPick {
+/** Carry explicit dimensions to the hub, which resolves legacy launchers at the API boundary. */
+export function pickOfSpec(spec: ExecutionSpec): SpecPick {
   const s = cleanSpec(spec);
   return {
-    launcher: launcher || fallbackLauncher,
+    launcher: "",
     ...(s.model ? { model: s.model } : {}),
     ...(s.effort ? { effort: s.effort } : {}),
     ...(s.runtime ? { runtime: s.runtime } : {}),

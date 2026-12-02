@@ -4,6 +4,7 @@ import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
 import { findScheduleTemplate } from '../core/ScheduleTemplates';
 import { bindingPermission, purposePermissionChoices } from '../core/PhoneSettingsPermissions';
+import { buildServiceTierPayload, speedOptionsForSession, speedUnavailableReason } from '../core/ModelSpeed';
 
 function segment(value: string): string { return encodeURIComponent(value); }
 
@@ -134,6 +135,8 @@ export class ManagementModel {
   private receiptForgetEpoch: number = -1;
   private receiptTitle: string = '';
   private scheduleDraftLease: ScheduleOwnerLease | undefined;
+  private connectorDetailRevision: number = 0;
+  private connectorRefreshing: boolean = false;
 
   private admission: (() => boolean) | undefined;
   setAdmission(admit: () => boolean): void { this.admission = admit; }
@@ -218,7 +221,7 @@ export class ManagementModel {
 
   private fail(error: Error): void {
     if (error instanceof HttpFailure) {
-      this.error = error.resultPending ? 'pending' : error.resultUnknown ? 'result_unknown' : error.status === 404 ? 'unsupported' :
+      this.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.status === 404 ? 'unsupported' :
         error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else this.error = 'failed';
   }
@@ -251,9 +254,10 @@ export class ManagementModel {
     if (!keepScheduleReceipt) this.clearScheduleReceipt();
     if (!keepScheduleDraft) { this.scheduleDraft = new ScheduleDraft(); this.scheduleDraftLease = undefined; }
     const generation = ++this.generation;
+    this.connectorDetailRevision++;
     this.clientGeneration = model.connectionGeneration();
     this.page = page; this.scope = scope; this.group = group; this.owner = owner; this.ownerForgetEpoch = forgetEpoch;
-    const modePage = ['session_permissions', 'session_effort', 'session_model'].includes(page);
+    const modePage = ['session_permissions', 'session_effort', 'session_model', 'session_speed'].includes(page);
     const target = modePage ? model.target() : '';
     this.selectedTarget = target;
     this.error = ''; this.loading = true; this.saving = false; this.rows = []; this.data = {}; this.purpose = {}; this.providers = [];
@@ -283,7 +287,7 @@ export class ManagementModel {
       } else if (modePage) {
         const row = model.selected;
         this.data = row.data();
-        this.selectedId = row.session;
+        this.selectedId = row.session || row.id;
         if (page === 'session_model' && this.canEditSessionMode(model, 'model')) {
           const launcher = sessionModelLauncher(this.data);
           const catalog = await this.read('/api/v1/machines/' + segment(row.machine) + '/launchers/' + segment(launcher) + '/models', model);
@@ -488,8 +492,9 @@ export class ManagementModel {
 
   canEditSessionMode(model: ClientModel, field: string): boolean {
     const row = model.selected;
-    return model.connected && !model.demo && this.page === sessionModeSettingsPage(field) &&
-      this.selectedTarget === model.target(row) && this.selectedId === row.session && this.active(model, this.generation, this.scope, this.selectedTarget) &&
+    const sid = row.session || row.id;
+    return model.connected && (!model.demo || field === 'service_tier') && this.page === sessionModeSettingsPage(field) &&
+      this.selectedTarget === model.target(row) && this.selectedId === sid && this.active(model, this.generation, this.scope, this.selectedTarget) &&
       (!row.group || row.group === model.profile.id) && (!row.manager || row.manager === model.profile.manager) &&
       sessionModeAvailable(row, field);
   }
@@ -497,6 +502,7 @@ export class ManagementModel {
   private sessionModeChoice(model: ClientModel, field: string, value: string): boolean {
     if (!value || !this.canEditSessionMode(model, field)) return false;
     const data = model.selected.data();
+    if (field === 'service_tier') return speedOptionsForSession(data).some((opt) => opt.id === value) && !speedUnavailableReason(data);
     if (field === 'model') return sessionModelLauncher(data) === sessionModelLauncher(this.data) &&
       this.providerModels.some((item: Record<string, Object>) => Wire.text(item, 'id') === value);
     if (field === 'effort') return Wire.strings(data, 'efforts').includes(value);
@@ -506,11 +512,12 @@ export class ManagementModel {
   async saveMode(model: ClientModel, field: string, value: string): Promise<boolean> {
     if (this.saving || this.loading || !this.sessionModeChoice(model, field, value)) return false;
     const row = model.selected, generation = this.generation, scope = model.scope(), target = model.target(row);
+    const sid = row.session || row.id;
     if (Wire.text(row.data(), field) === value) return false;
     this.saving = true; this.error = '';
     try {
-      const body = Wire.payload([field], [value]);
-      await this.call(model, '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session) + '/modes', 'POST', body, '',
+      const body = field === 'service_tier' ? buildServiceTierPayload(value) : Wire.payload([field], [value]);
+      await this.call(model, '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/modes', 'POST', body, '',
         (): boolean => this.active(model, generation, scope, target) && this.sessionModeChoice(model, field, value));
       if (!this.active(model, generation, scope, target)) return false;
       await model.refresh();
@@ -784,6 +791,7 @@ export class ManagementModel {
   async setConnectorEnabled(model: ClientModel, row: ManagementRow, enabled: boolean): Promise<boolean> {
     if (!this.active(model, this.generation, this.scope)) return false;
     const generation = this.generation, scope = this.scope, id = row.id;
+    this.connectorDetailRevision++;
     this.saving = true; this.error = '';
     try {
       const body = Wire.payload(['enabled'], [enabled]);
@@ -800,6 +808,7 @@ export class ManagementModel {
     const generation = this.generation, scope = model.scope(), owner = model.profile.manager, id = row.id;
     if (!['enabled', 'archive', 'inbox'].includes(key) || !Wire.has(row.raw, key) || this.page !== 'connectors' ||
       this.scope !== scope || this.owner !== owner || this.saving || !this.rows.some((item: ManagementRow) => item.id === id)) return false;
+    this.connectorDetailRevision++;
     this.saving = true; this.error = '';
     try {
       await this.call(model, '/api/v1/connectors/' + segment(id) + '/settings', 'PUT', Wire.payload([key], [value]));
@@ -810,8 +819,30 @@ export class ManagementModel {
   }
 
   openConnector(row: ManagementRow): void {
+    this.connectorDetailRevision++;
     this.selectedId = row.id; this.selectedTarget = 'connector:' + row.id;
     this.connectorPrompt = {}; this.connectorFields = []; this.error = '';
+  }
+
+  async refreshConnectorDetail(model: ClientModel): Promise<void> {
+    if (!this.active(model, this.generation, this.scope) || this.page !== 'connectors' ||
+      !this.selectedId || this.saving || this.loading || this.connectorRefreshing) return;
+    const generation = this.generation, scope = this.scope, owner = this.owner, selectedId = this.selectedId,
+      rev = ++this.connectorDetailRevision;
+    this.connectorRefreshing = true;
+    try {
+      const result = await this.read('/api/v1/connectors?all=1', model);
+      if (!this.detailOwner(model, generation, scope, owner, 'connectors', selectedId) ||
+        this.connectorDetailRevision !== rev || this.saving || this.loading) return;
+      this.data = result;
+      this.rows = Wire.rows(result, 'connectors').map((item: Record<string, Object>) =>
+        new ManagementRow(Wire.text(item, 'id'), Wire.text(item, 'name', Wire.text(item, 'id')),
+          Wire.text(item, 'status'), item));
+    } catch (_) {
+      // Background startup polling stays silent on transient errors; manual refresh surfaces errors.
+    } finally {
+      this.connectorRefreshing = false;
+    }
   }
 
   async connectorLogin(model: ClientModel, row: ManagementRow, start: boolean): Promise<boolean> {
@@ -819,6 +850,7 @@ export class ManagementModel {
     const generation = this.generation, scope = model.scope(), owner = model.profile.manager, id = row.id;
     if (this.page !== 'connectors' || this.selectedId !== id || this.owner !== owner || this.scope !== scope || this.saving ||
       !Wire.strings(row.raw, 'capabilities').includes('login')) return false;
+    this.connectorDetailRevision++;
     const prompt = this.connectorPrompt, step = start ? '' : Wire.text(prompt, 'step');
     const values = start || Wire.text(prompt, 'kind') ? Wire.payload([], []) : this.promptValues(this.connectorFields);
     const body = Wire.payload(['step', 'values'], [step, values]);
@@ -837,6 +869,7 @@ export class ManagementModel {
     if (!this.active(model, this.generation, this.scope)) return false;
     const generation = this.generation, scope = model.scope(), owner = model.profile.manager, id = row.id;
     if (!this.detailOwner(model, generation, scope, owner, 'connectors', id) || this.saving) return false;
+    this.connectorDetailRevision++;
     this.saving = true; this.error = '';
     try {
       await this.call(model, '/api/v1/connectors/' + segment(id) + '/logout', 'POST', Wire.payload([], []));

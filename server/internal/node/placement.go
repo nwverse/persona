@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,6 +18,27 @@ import (
 // errEngineChanged: the engine was switched while a refresh ran; its result is the old engine's and is dropped.
 var errEngineChanged = errors.New("the engine changed during the refresh")
 
+// errHostGone: the host a refresh asked is no longer the one registered for its kind (a module switch took it out, or
+// put a fresh one in, #20028); its answer is dropped, so a removed host's agents and layout do not come back.
+var errHostGone = errors.New("the host left the registry during the refresh")
+
+// hostCurrent reports whether h is still the host registered for its kind. A node without a registry (tests building
+// a bare Node) has nothing to compare and takes h as current. Caller holds n.mu, so a removal that follows bumps
+// n.engEpoch (dropHostKinds) after this answer is written and drops it again.
+func (n *Node) hostCurrent(h host.Host) bool {
+	if n.hosts == nil {
+		return true
+	}
+	cur := n.hosts.Get(h.Kind())
+	if cur == nil {
+		return false
+	}
+	if !reflect.TypeOf(cur).Comparable() || !reflect.TypeOf(h).Comparable() {
+		return false // identity cannot be established safely for non-comparable host values
+	}
+	return cur == h
+}
+
 // errNoHost: the node has no terminal host to look at.
 var errNoHost = errors.New("no terminal host")
 
@@ -22,7 +46,7 @@ var errNoHost = errors.New("no terminal host")
 type layout struct {
 	spaces map[string]host.Space
 	slots  map[string]host.Slot
-	// panes is every pane of the snapshot, agent or not: the terminal browser lists shells from it (panes.go).
+	// panes is every usable pane of the snapshot: the terminal browser lists shells from it (panes.go).
 	panes []host.Agent
 	// paneIndex is each pane's place in its slot (host.Layout.PaneIndex), nil when the host does not say.
 	paneIndex map[string]int
@@ -32,8 +56,9 @@ type layout struct {
 // refreshHosts takes one snapshot of every host, or of only the hosts given: agents plus the space / slot names shown
 // as space / slot. The hosts are asked concurrently, each bounded by its own client's timeouts, so a slow host never
 // holds up the other host of a combined engine. It fails only when no host answered; a host that did not answer keeps
-// the agents it gave last. A host that is not running (host.ErrNotRunning: herdr-core without its socket) answered: it
-// has no agents.
+// the agents it gave last. A host that is not running (host.ErrNotRunning: herdr-core without its socket) answered.
+// It has no agents, except a claude pane a live process still names (drivenAgentsWhileDown): the socket can vanish
+// while that process and its terminal keep running, and clearing the row made a send resume the session.
 func (n *Node) refreshHosts(ctx context.Context, only ...host.Host) error {
 	return n.refreshHostInventoryWithFailures(ctx, false, nil, only...)
 }
@@ -52,6 +77,96 @@ func (n *Node) refreshHostInventory(ctx context.Context, strict bool, only ...ho
 	return n.refreshHostInventoryWithFailures(ctx, strict, nil, only...)
 }
 
+func (n *Node) nextHostSnapSeqLocked(kind string) uint64 {
+	if n.hostSnapSeq == nil {
+		n.hostSnapSeq = map[string]uint64{}
+	}
+	n.hostSnapSeq[kind]++
+	return n.hostSnapSeq[kind]
+}
+
+// drivenAgentsWhileDown is the previous claude rows of kind to keep when that host answers that it is not
+// running, while a live claude's environment still names the pane. The process is the proof the pane is still
+// one Persona drives; a host that is simply not running, with no such process, has no agents. The rows keep the
+// status the host last reported (a dialog's blocked), so a socket blip does not drop the session off the list.
+func (n *Node) drivenAgentsWhileDown(kind string) []host.Agent {
+	if paneEnvOfPID == nil || kind == "" {
+		return nil
+	}
+	n.mu.Lock()
+	prev := slices.Clone(n.hostAgents[kind])
+	n.mu.Unlock()
+	if len(prev) == 0 {
+		return nil
+	}
+	named := map[string]bool{}
+	for _, c := range n.liveClaudes() {
+		if c.Kind == "bg" || c.Spare || c.pid <= 0 {
+			continue
+		}
+		for _, ref := range n.enginePaneRefs(paneEnvOfPID(c.pid)) {
+			if host.ParsePane(ref).Kind == kind {
+				named[ref] = true
+			}
+		}
+	}
+	if len(named) == 0 {
+		return nil
+	}
+	kept := make([]host.Agent, 0, len(prev))
+	for _, a := range prev {
+		if a.Agent == "claude" && named[a.PaneID] {
+			kept = append(kept, a)
+		}
+	}
+	return kept
+}
+
+func withoutPane(agents []host.Agent, pane string) []host.Agent {
+	return slices.DeleteFunc(slices.Clone(agents), func(a host.Agent) bool { return a.PaneID == pane })
+}
+
+func (n *Node) evictHerdrPane(h *herdrHost, pane string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	h.named.evictPane(pane)
+	if agents, ok := n.hostAgents[host.Herdr]; ok {
+		n.hostAgents[host.Herdr] = withoutPane(agents, pane)
+	}
+	if l, ok := n.layouts[host.Herdr]; ok {
+		l.panes = withoutPane(l.panes, pane)
+		l.paneIndex = maps.Clone(l.paneIndex)
+		delete(l.paneIndex, pane)
+		n.layouts[host.Herdr] = l
+	}
+	for id, a := range n.agents {
+		if a.PaneID == pane {
+			delete(n.agents, id)
+			if n.onAgentsList[id] {
+				n.onAgentsList = maps.Clone(n.onAgentsList)
+				delete(n.onAgentsList, id)
+			}
+		}
+	}
+	delete(n.panes, pane)
+	for id, alias := range n.idAlias {
+		if alias.pane == pane {
+			delete(n.idAlias, id)
+		}
+	}
+	// Fence snapshots and merges already reading the old placement.
+	seq := n.nextHostSnapSeqLocked(host.Herdr)
+	if n.hostAgentsSeq == nil {
+		n.hostAgentsSeq = map[string]uint64{}
+	}
+	if n.hostLayoutSeq == nil {
+		n.hostLayoutSeq = map[string]uint64{}
+	}
+	n.hostAgentsSeq[host.Herdr], n.hostLayoutSeq[host.Herdr] = seq, seq
+	n.agentsGen++
+	n.agentsCommitted = n.agentsGen
+}
+
 func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool, failed map[string]bool, only ...host.Host) error {
 	if n.sessionScope != nil {
 		if strict {
@@ -59,9 +174,6 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 		}
 		return nil
 	}
-	n.mu.Lock()
-	epoch := n.engEpoch // a refresh that outlives an engine switch must not bring the old engine's agents back
-	n.mu.Unlock()
 	all := n.hosts.All()
 	if len(all) == 0 {
 		return errNoHost
@@ -70,8 +182,20 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 	if len(targets) == 0 {
 		targets = all
 	}
+	// Capture engine epoch and per-host snapshot sequence numbers before querying hosts
+	// so a delayed older snapshot cannot overwrite a newer live snapshot (#2133).
+	seqs := make([]uint64, len(targets))
+	n.mu.Lock()
+	epoch := n.engEpoch // a refresh that outlives an engine switch must not bring the old engine's agents back
+	for i, h := range targets {
+		seqs[i] = n.nextHostSnapSeqLocked(h.Kind())
+	}
+	n.mu.Unlock()
 	type outcome struct {
+		traex  traexHostEvidence
+		host   host.Host
 		kind   string
+		seq    uint64
 		agents []host.Agent
 		full   bool
 		err    error
@@ -80,13 +204,26 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 	var wg sync.WaitGroup
 	for i, h := range targets {
 		wg.Add(1)
-		go func(i int, h host.Host) {
+		go func(i int, h host.Host, seq uint64) {
 			defer wg.Done()
-			agents, full, err := n.lookAtSnapshot(ctx, h, epoch, strict, "")
-			outs[i] = outcome{kind: h.Kind(), agents: agents, full: full, err: err}
-		}(i, h)
+			o := &outs[i]
+			o.host, o.kind, o.seq = h, h.Kind(), seq
+			o.agents, o.full, o.err = n.lookAtSnapshot(ctx, h, epoch, seq, strict, "", &o.traex)
+		}(i, h, seqs[i])
 	}
 	wg.Wait()
+	// A display refresh keeps a claude row whose process still names the pane. A strict inventory (update evidence)
+	// does not: it must not attest a pane it could not read.
+	keptDown := map[string][]host.Agent{}
+	if !strict {
+		for _, o := range outs {
+			if errors.Is(o.err, host.ErrNotRunning) {
+				if kept := n.drivenAgentsWhileDown(o.kind); len(kept) > 0 {
+					keptDown[o.kind] = kept
+				}
+			}
+		}
+	}
 	if strict {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -121,11 +258,25 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 	if n.hostAgents == nil {
 		n.hostAgents = map[string][]host.Agent{}
 	}
+	if n.hostAgentsSeq == nil {
+		n.hostAgentsSeq = map[string]uint64{}
+	}
 	answered, snapped, firstErr := false, false, error(nil)
 	heard := map[string]bool{} // the hosts that answered: the merge asks only their panes what they run (setAgentsAt)
 	for _, o := range outs {
+		if errors.Is(o.err, errHostGone) || !n.hostCurrent(o.host) {
+			if strict {
+				n.mu.Unlock()
+				return errors.New("host inventory target set differs from configured hosts")
+			}
+			continue // the host left the registry meanwhile: its answer is not written back (#20028)
+		}
 		if o.err != nil && errors.Is(o.err, host.ErrNotRunning) {
-			o.err, o.agents = nil, nil // an answer: nothing runs there
+			if kept := keptDown[o.kind]; len(kept) > 0 {
+				o.err, o.agents = nil, kept // the process is still in the pane; the socket is not
+			} else {
+				o.err, o.agents = nil, nil // an answer: nothing runs there
+			}
 		}
 		if o.err != nil {
 			if firstErr == nil {
@@ -134,24 +285,36 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			if failed != nil {
 				failed[o.kind] = true
 			}
-			o.agents = n.hostAgents[o.kind]
-		} else {
-			answered, snapped = true, snapped || o.full
-			n.hostAgents[o.kind] = o.agents
-			heard[o.kind] = true
+			continue
 		}
+		answered, snapped = true, snapped || o.full
+		heard[o.kind] = true // its entry is this snapshot now, or a newer one
+		if o.seq < n.hostAgentsSeq[o.kind] {
+			continue // a newer snapshot of this host is in hostAgents already: it stays (#2133)
+		}
+		n.hostAgentsSeq[o.kind] = o.seq
+		n.hostAgents[o.kind] = o.agents
+		n.saveTraexHostEvidence(o.kind, o.traex)
 	}
-	union := make([]host.Agent, 0)
-	for _, agents := range n.hostAgents { // hosts not in this partial refresh keep what they gave last
-		union = append(union, agents...)
-	}
-	n.mu.Unlock()
-
 	if !answered {
+		n.mu.Unlock()
 		return firstErr
 	}
-	if !n.setAgentsAt(union, epoch, heard) {
+	// Merged even when every snapshot here was superseded: the refresh that superseded it may not have written agents
+	// yet, and this one's caller reads them next (sessions.list, the list engine.use sends). Before, it returned and its
+	// caller got the agents from before both, which right after an engine switch is none (#17826). The merge is of
+	// hostAgents as they are now, so of the newer snapshots, never of this refresh's older ones.
+	n.agentsGen++
+	gen := n.agentsGen
+	union := n.mergedHostAgents()
+	n.mu.Unlock()
+
+	committed, epochChanged := n.setAgentsAtGen(union, epoch, gen, heard)
+	if epochChanged {
 		return errEngineChanged
+	}
+	if !committed {
+		return nil
 	}
 	n.backfillResume(union) // herdrresume.go
 	if snapped {
@@ -179,8 +342,10 @@ func (n *Node) refreshHostForPaneStrict(ctx context.Context, h host.Host, paneID
 	}
 	n.mu.Lock()
 	epoch := n.engEpoch
+	seq := n.nextHostSnapSeqLocked(h.Kind())
 	n.mu.Unlock()
-	agents, full, err := n.lookAtSnapshot(ctx, h, epoch, true, paneID)
+	var proof traexHostEvidence
+	agents, full, err := n.lookAtSnapshot(ctx, h, epoch, seq, true, paneID, &proof)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -198,30 +363,57 @@ func (n *Node) refreshHostForPaneStrict(ctx context.Context, h host.Host, paneID
 		n.mu.Unlock()
 		return errEngineChanged
 	}
+	if !n.hostCurrent(h) {
+		n.mu.Unlock()
+		return errHostGone
+	}
+	if n.hostAgentsSeq == nil {
+		n.hostAgentsSeq = map[string]uint64{}
+	}
 	if n.hostAgents == nil {
 		n.hostAgents = map[string][]host.Agent{}
 	}
-	n.hostAgents[h.Kind()] = agents
-	union := make([]host.Agent, 0)
-	for _, list := range n.hostAgents {
-		union = append(union, list...)
+	// A newer snapshot of this host already in hostAgents stays (#2133); the merge below still runs, so the caller reads
+	// agents at least as new as this snapshot (refreshHostInventoryWithFailures, #17826).
+	if seq >= n.hostAgentsSeq[h.Kind()] {
+		n.hostAgentsSeq[h.Kind()] = seq
+		n.hostAgents[h.Kind()] = agents
+		n.saveTraexHostEvidence(h.Kind(), proof)
 	}
+	n.agentsGen++
+	gen := n.agentsGen
+	union := n.mergedHostAgents()
 	n.mu.Unlock()
-	if !n.setAgentsAt(union, epoch, map[string]bool{h.Kind(): true}) {
+	committed, epochChanged := n.setAgentsAtGen(union, epoch, gen, map[string]bool{h.Kind(): true})
+	if epochChanged {
 		return errEngineChanged
+	}
+	if !committed {
+		return nil
 	}
 	n.backfillResume(union)
 	n.panesChanged()
 	return nil
 }
 
+// mergedHostAgents reconciles the same pane and writer snapshots, including
+// hosts retained across partial refreshes. Caller holds n.mu.
+func (n *Node) mergedHostAgents() []host.Agent {
+	var union []host.Agent
+	for _, agents := range n.hostAgents {
+		union = append(union, agents...)
+	}
+	traexDropConflictingFresh(union, n.traexEvidence)
+	return union
+}
+
 // lookAt is one host's agents: from a snapshot (full), which also gives the space / slot names; a host that cannot
 // snapshot (older herdr without `api snapshot`) gives its agent list instead.
 func (n *Node) lookAt(ctx context.Context, h host.Host, epoch uint64) (agents []host.Agent, full bool, err error) {
-	return n.lookAtSnapshot(ctx, h, epoch, false, "")
+	return n.lookAtSnapshot(ctx, h, epoch, 0, false, "", &traexHostEvidence{})
 }
 
-func (n *Node) lookAtSnapshot(ctx context.Context, h host.Host, epoch uint64, strict bool, targetPane string) (agents []host.Agent, full bool, err error) {
+func (n *Node) lookAtSnapshot(ctx context.Context, h host.Host, epoch, seq uint64, strict bool, targetPane string, evidence *traexHostEvidence) (agents []host.Agent, full bool, err error) {
 	var (
 		snap *host.Layout
 		serr error
@@ -252,7 +444,12 @@ func (n *Node) lookAtSnapshot(ctx context.Context, h host.Host, epoch uint64, st
 			return agents, false, nil
 		}
 	}
-	l := layout{spaces: map[string]host.Space{}, slots: map[string]host.Slot{}, panes: snap.Panes, paneIndex: snap.PaneIndex, at: time.Now()}
+	panes := snap.Panes
+	failedRestore := func(p host.Agent) bool { return p.RestoreFailed }
+	if slices.ContainsFunc(panes, failedRestore) {
+		panes = slices.DeleteFunc(slices.Clone(panes), failedRestore)
+	}
+	l := layout{spaces: map[string]host.Space{}, slots: map[string]host.Slot{}, panes: panes, paneIndex: snap.PaneIndex, at: time.Now()}
 	for _, w := range snap.Spaces {
 		l.spaces[w.ID] = w
 	}
@@ -264,16 +461,28 @@ func (n *Node) lookAtSnapshot(ctx context.Context, h host.Host, epoch uint64, st
 		n.mu.Unlock()
 		return nil, false, errEngineChanged
 	}
-	if n.layouts == nil {
-		n.layouts = map[string]layout{}
+	if !n.hostCurrent(h) {
+		n.mu.Unlock()
+		return nil, false, errHostGone
 	}
-	n.layouts[h.Kind()] = l
+	if n.hostLayoutSeq == nil {
+		n.hostLayoutSeq = map[string]uint64{}
+	}
+	if seq == 0 || seq >= n.hostLayoutSeq[h.Kind()] {
+		if seq > 0 {
+			n.hostLayoutSeq[h.Kind()] = seq
+		}
+		if n.layouts == nil {
+			n.layouts = map[string]layout{}
+		}
+		n.layouts[h.Kind()] = l
+	}
 	n.mu.Unlock()
 	// Panes running an agent the host does not detect (a compatible CLI) become agents of our own.
-	agents = append(snap.Agents, n.traexAgents(ctx, snap.Panes, snap.Agents)...)
+	agents = append(snap.Agents, n.traexSnapshotAgents(ctx, panes, snap.Agents, evidence)...)
 	n.enrichAgyPresence(ctx, h, agents)
 	// Retain active Claude agents when Herdr temporarily drops agent detection during tool or subshell execution (#1641).
-	return append(agents, n.claudeGraceAgents(snap.Panes, agents)...), true, nil
+	return append(agents, n.claudeGraceAgents(panes, agents)...), true, nil
 }
 
 // claudeGraceAgents recovers live Claude agents whose terminal panes are still open in snap.Panes
@@ -378,6 +587,9 @@ func (n *Node) placeIn(s *proto.Session, a host.Agent) {
 	}
 	if a.Tokens != nil && a.Tokens["persona_from"] != "" {
 		s.SpawnFrom = a.Tokens["persona_from"]
+		if s.SpawnFrom != "" {
+			s.SetAgentIntroduced(true)
+		}
 	}
 }
 
@@ -403,6 +615,7 @@ func (n *Node) setAgents(agents []host.Agent) {
 	n.mu.Lock()
 	epoch := n.engEpoch
 	n.mu.Unlock()
+	traexDropConflictingFresh(agents, nil)
 	n.setAgentsAt(agents, epoch, nil)
 }
 
@@ -413,6 +626,13 @@ func (n *Node) setAgents(agents []host.Agent) {
 // another host keeps the pid its own refresh found (sessionFromKnownProcess), and is looked at again only by that
 // host's refresh. Ownership's rule 1 still asks every candidate's host (resolve).
 func (n *Node) setAgentsAt(agents []host.Agent, epoch uint64, heard map[string]bool) bool {
+	committed, _ := n.setAgentsAtGen(agents, epoch, 0, heard)
+	return committed
+}
+
+// setAgentsAtGen is setAgentsAt for merge gen of hostAgents (0: none). It sets nothing (committed false) when a newer
+// merge was written already, and says when the engine changed since (epochChanged).
+func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[string]bool) (committed, epochChanged bool) {
 	fromProcess := func(pane string) string {
 		if heard == nil || heard[host.ParsePane(pane).Kind] {
 			return n.sessionFromProcess(pane)
@@ -548,6 +768,14 @@ func (n *Node) setAgentsAt(agents []host.Agent, epoch uint64, heard map[string]b
 		// redeploy two panes showed sessions they had run days earlier). A guess (title, then newest transcript in
 		// the directory) is the last resort — six agents in one repo got each other's tab names that way.
 		id := fromProcess(a.PaneID)
+		if id != "" {
+			// The process file is the pane's session. Remember it so the next empty read (a missed scan, a pid of 0,
+			// the socket down) does not fall through to a stale hook binding or the newest transcript — often the
+			// parent this pane forked from, whose files stay newer. A new file (/resume, a fork) replaces it.
+			n.noteProcessSession(a.PaneID, id)
+		} else if remembered := n.processSession(a.PaneID); remembered != "" {
+			id = remembered
+		}
 		if j, ok := parked[id]; ok { // the same, as the pane's own claude tells it
 			if bg := j.shownIn(a); bg != "" {
 				if !liveTaken(m, bg) {
@@ -653,7 +881,15 @@ func (n *Node) setAgentsAt(agents []host.Agent, epoch uint64, heard map[string]b
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.engEpoch != epoch {
-		return false
+		return false, true
+	}
+	if gen != 0 {
+		// Only a newer merge already written wins. One still running does not: dropped for it, this refresh's caller
+		// would read the agents from before both (#17826).
+		if gen < n.agentsCommitted {
+			return false, false
+		}
+		n.agentsCommitted = gen
 	}
 	for id, a := range m {
 		if isCodexWaitID(id) && n.panes[a.PaneID] != id {
@@ -755,6 +991,19 @@ func (n *Node) setAgentsAt(agents []host.Agent, epoch uint64, heard map[string]b
 			}
 		}
 	}
+	if n.processSessions != nil {
+		liveClaudePane := map[string]bool{}
+		for _, a := range m {
+			if a.Agent == "claude" && a.PaneID != "" {
+				liveClaudePane[a.PaneID] = true
+			}
+		}
+		for pane := range n.processSessions {
+			if !liveClaudePane[pane] {
+				delete(n.processSessions, pane) // its claude is gone: the next one is not this session
+			}
+		}
+	}
 	n.agents = m
 	n.onAgentsList = onList
 	if n.lastPanes == nil {
@@ -763,7 +1012,7 @@ func (n *Node) setAgentsAt(agents []host.Agent, epoch uint64, heard map[string]b
 	for id, a := range m {
 		n.lastPanes[id] = a.PaneID
 	}
-	return true
+	return true, false
 }
 
 // liveTaken: a running agent already has session id in m. An offline one (a parked botmux session) gives way to the

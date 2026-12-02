@@ -312,6 +312,19 @@ func larkBypassSafe(c larkCall) bool {
 	return httpMethod.MatchString(c.Method) && !strings.Contains(c.Path, "$")
 }
 
+// larkCallCanBypass honors specific extension write confirmation rules even in bypass mode.
+func larkCallCanBypass(gates []proto.CommandGate, c larkCall) bool {
+	if !larkBypassSafe(c) {
+		return false
+	}
+	if c.CLI || c.Gate < 0 || c.Gate >= len(gates) || larkCallRead(gates, c) {
+		return true
+	}
+	rule, ok := firstLark(gates[c.Gate].Rules, c)
+	return !ok || rule.Action != "confirm" ||
+		(rule.Method == "*" && strings.Trim(rule.Path, "/") == "**" && len(rule.Body) == 0)
+}
+
 // larkCallOutwardWrite reports whether c is a gated connector write acting as the owner
 // (not a read-only call and not an explicit lark-cli --as bot call).
 func larkCallOutwardWrite(gates []proto.CommandGate, c larkCall) bool {
@@ -326,8 +339,8 @@ func larkCallOutwardWrite(gates []proto.CommandGate, c larkCall) bool {
 	return true
 }
 
-// wholeCommandOutwardWrite reports whether a complex-command gate card for title is an outward
-// write as the owner, matching the gate's write wording and excluding read-only or bot-only calls.
+// wholeCommandOutwardWrite conservatively routes a complex-command card to the owner when it could
+// write on their behalf. Its display risk is calculated separately.
 func wholeCommandOutwardWrite(gates []proto.CommandGate, v larkVerdict, write bool, title string) bool {
 	if title == "" || wholeCommandReads(gates, v, write) {
 		return false

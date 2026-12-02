@@ -30,7 +30,6 @@ type MachineConfig struct {
 	Name    string
 	Kind    string
 	SSHHost string
-	trust   string
 }
 
 // nodeCaller is how calls reach a computer's node: the devices here, or a test's rpc.Peer.
@@ -63,6 +62,9 @@ type Machine struct {
 	// iphone, iphoneAt: the same for the iPhones it reaches (iphone.status, the extension iphone; iphone.go).
 	iphone   *proto.IPhone
 	iphoneAt time.Time
+	// desktop, desktopAt: the same for a Linux computer's VNC (desktop.status, the screen-share module; desktop.go).
+	desktop   *proto.Desktop
+	desktopAt time.Time
 	// streams are the manager's streams to its node (portStreams).
 	streams *streams.Mux
 	// noLockMu and cursorMu send computer.nolock and computer.cursor to the node one at a time (tellNoLock,
@@ -188,7 +190,7 @@ func (h *Manager) machinesNow() []*Machine {
 	}
 	seen := map[string]bool{}
 	for _, d := range views {
-		cfg := MachineConfig{ID: d.ID, Name: d.Name, Kind: d.Kind, SSHHost: d.SSHHost, trust: d.Trust}
+		cfg := MachineConfig{ID: d.ID, Name: d.Name, Kind: d.Kind, SSHHost: d.SSHHost}
 		m := h.byID[d.ID]
 		if m == nil {
 			m = &Machine{cfg: cfg}

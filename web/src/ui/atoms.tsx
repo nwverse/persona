@@ -400,7 +400,7 @@ const errMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** One open submenu: its rows (loaded when they come from a function), the row that opened it and where that row is. */
 interface Sub {
-  from: number;
+  from: string;
   items: MenuItem[];
   rect: { left: number; right: number; top: number; bottom: number };
   loading?: boolean;
@@ -424,6 +424,7 @@ export function Menu({
   headerAsWritten = false,
   focusScoped = false,
   container,
+  beforeBackClose,
 }: {
   items: MenuItem[];
   anchor: HTMLElement | null;
@@ -442,10 +443,12 @@ export function Menu({
   /** Where the menu is put instead of the page's body: a full-screen layer above the menus' own (the image editor),
    *  whose look (its `dark`) the menu then takes. */
   container?: Element | null;
+  /** A pending overlay's Back entry to release before this menu registers its own (lazy takeover). */
+  beforeBackClose?: () => void;
 }) {
   const id = useId();
-  const [subs, setSubs] = useState<Sub[]>([]); // the open submenus: depth d (d ≥ 1) is subs[d - 1]
-  const [actives, setActives] = useState<number[]>([-1]); // the highlighted row of each level
+  const [openPath, setSubs] = useState<Sub[]>([]); // one parent key per open submenu
+  const [activeKeys, setActiveKeys] = useState<(string | undefined)[]>([]);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -463,35 +466,48 @@ export function Menu({
   });
   // On a narrow screen Back closes the menu first, like the drawer and the sheets, instead of leaving the page (#5132).
   // A row that opens a sheet or a panel takes the menu's entry over (back-close reuses an entry closed a tick before).
-  useCloseOnBack(true, onClose, useMedia(NARROW_QUERY));
+  useCloseOnBack(true, onClose, useMedia(NARROW_QUERY), 0, beforeBackClose);
 
-  const levels = [items, ...subs.map((s) => s.items)];
+  // Array children can change while open (for example, a chat review becomes available).
+  // Follow the parent keys through the current inventory. Only a lazy loader owns a snapshot.
+  const levels = [items];
+  for (const sub of openPath) {
+    const children = levels[levels.length - 1].find((item) => item.key === sub.from)?.children;
+    if (!children) break;
+    levels.push(typeof children === "function" ? sub.items : children);
+  }
+  const subs = openPath.slice(0, levels.length - 1);
+  if (subs.length !== openPath.length) {
+    setSubs(subs);
+    setActiveKeys(activeKeys.slice(0, levels.length));
+  }
   // the key handler is registered once and reads this: what the menu is now
+  const actives = levels.map((level, depth) => level.findIndex((item) => item.key === activeKeys[depth]));
   const live = useRef({ levels, actives, subs, confirming, renaming, busy });
   live.current = { levels, actives, subs, confirming, renaming, busy };
 
   const setActive = (depth: number, index: number) => {
-    setActives((a) => {
-      const next = a.slice(0, depth + 1);
-      for (let i = next.length; i < depth; i++) next[i] = -1;
-      next[depth] = index;
+    const it = live.current.levels[depth]?.[index];
+    setActiveKeys((keys) => {
+      const next = keys.slice(0, depth);
+      next[depth] = it?.key;
       return next;
     });
-    const it = live.current.levels[depth]?.[index];
     // moving to another row takes the question back; the pointer leaving (-1) does not: a finger lifting off sends that
     if (index >= 0 && it?.key !== live.current.confirming) setConfirming(null);
   };
   const closeSubsTo = (depth: number) => {
+    if (live.current.subs.length > depth) ++loads.current;
     setSubs((s) => (s.length > depth ? s.slice(0, depth) : s));
-    setActives((a) => (a.length > depth + 1 ? a.slice(0, depth + 1) : a));
+    setActiveKeys((a) => (a.length > depth + 1 ? a.slice(0, depth + 1) : a));
   };
   const openSub = (depth: number, index: number, focus: boolean) => {
     const { levels: ls, subs: open } = live.current;
     const it = ls[depth]?.[index];
     const el = rows.current[depth]?.[index];
     if (!it?.children || !el) return;
-    if (open[depth]?.from === index) {
-      if (focus) setActives((a) => [...a.slice(0, depth + 1), a[depth + 1] >= 0 ? a[depth + 1] : edge(open[depth].items, false)]);
+    if (open[depth]?.from === it.key) {
+      if (focus && live.current.actives[depth + 1] < 0) setActive(depth + 1, edge(ls[depth + 1], false));
       return;
     }
     const r = el.getBoundingClientRect();
@@ -499,15 +515,18 @@ export function Menu({
     const token = ++loads.current;
     const put = (sub: Sub) => {
       setSubs((s) => [...s.slice(0, depth), sub]);
-      setActives((a) => [...a.slice(0, depth + 1), focus ? edge(sub.items, false) : -1]);
+      setActiveKeys((a) => [...a.slice(0, depth), it.key, focus ? sub.items.find(enabled)?.key : undefined]);
     };
     setFailure(null);
-    if (typeof it.children !== "function") return put({ from: index, items: it.children, rect });
-    put({ from: index, items: [], rect, loading: true });
+    if (typeof it.children !== "function") return put({ from: it.key, items: it.children, rect });
+    put({ from: it.key, items: [], rect, loading: true });
     const settle = (patch: Partial<Sub>) => {
       if (loads.current !== token) return; // another row's submenu has replaced it since
       setSubs((s) => s.map((x, d) => (d === depth ? { ...x, ...patch, loading: false } : x)));
-      if (focus && patch.items) setActives((a) => [...a.slice(0, depth + 1), edge(patch.items!, false)]);
+      if (focus && patch.items) {
+        const first = patch.items.find(enabled)?.key;
+        setActiveKeys((a) => a[depth] === it.key && a.length > depth + 1 ? [...a.slice(0, depth + 1), first] : a);
+      }
     };
     (it.children as () => Promise<MenuItem[]>)().then((list) => settle({ items: list }), (e) => settle({ error: errMessage(e) }));
   };
@@ -820,9 +839,11 @@ function MenuPanel({
       {more.up && <div aria-hidden data-menu-more="up" className="pointer-events-none sticky top-0 z-20 -mb-6 h-6 bg-linear-to-b from-surface to-transparent" />}
       {header && <div className={cx("px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3", !headerAsWritten && "uppercase")}>{header}</div>}
       <div className="relative">
+        {/* the highlight and the rows: the menu's 14 px corner less its 4 px padding (10 px), so a lit end row's
+            corners run parallel to the menu's */}
         <span
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 rounded-[6px] bg-hover"
+          className="pointer-events-none absolute inset-x-0 rounded-[10px] bg-hover"
           style={{ top: box?.top ?? 0, height: box?.height ?? 0, opacity: box ? 1 : 0, transition: `top 200ms ${EASE}, height 200ms ${EASE}, opacity 120ms ease` }}
         />
         {loading && (
@@ -910,7 +931,7 @@ function MenuRow({ item: it, asking, working, refCb, onHover, onChoose }: { item
       onMouseEnter={onHover}
       onClick={onChoose}
       className={cx(
-        "relative z-10 flex w-full items-center gap-2 rounded-[6px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
+        "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px] disabled:opacity-40",
         it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
         it.danger ? "text-red" : "text-ink",
         asking && "bg-red-tint font-medium",
@@ -1218,7 +1239,7 @@ export function Dialog({
 
 /** A button on a toast ("Undo"): it runs, and the toast goes. */
 /** `sticky`: stays until it is closed or its button is used (a new version waiting, lib/new-version.ts). */
-export type ToastAction = { label: string; run: () => void; sticky?: boolean };
+export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
 type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
 let toasts: Toast[] = [];
@@ -1266,6 +1287,10 @@ function pauseToasts(on: boolean) {
 
 const gate = new FeedbackGate();
 
+/** The least a toast with a button (Undo) stays (#18014, HIG-005): long enough to reach it with a keyboard or a screen
+ *  reader. A caller's `durationMs` can lengthen it, never shorten it. Pointer or focus on it holds it (pauseToasts). */
+export const UNDO_TOAST_MS = 8000;
+
 /** Shows a line at the bottom. While the hub is out of reach an error that is about it (lib/feedback.ts
  *  isOfflineError) is one calm "didn't go through" at most every few seconds; any other error keeps its words. The
  *  same line again within a few seconds is folded; one with a button always shows. At most three at a time: a fourth
@@ -1277,7 +1302,7 @@ export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast
   toasts.filter((t) => !t.leaving).slice(0, -2).forEach((t) => dropToast(t.id));
   toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
   // One with a button stays long enough to reach it.
-  const ms = action ? 6000 : shown.tone === "error" ? 5200 : 2800;
+  const ms = action ? Math.max(UNDO_TOAST_MS, action.durationMs ?? 0) : shown.tone === "error" ? 5200 : 2800;
   if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(() => dropToast(id), ms) });
   toastsChanged();
 }

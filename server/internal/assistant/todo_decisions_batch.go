@@ -12,8 +12,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -24,9 +26,11 @@ const (
 // batchDecisionItem is one item in POST /api/v1/todos/decisions/batch (#15698).
 // Each item must explicitly specify either an option or a custom reply; the server never auto-picks a default option.
 type batchDecisionItem struct {
-	TodoID string `json:"todo_id"`
-	Option string `json:"option,omitempty"`
-	Reply  string `json:"reply,omitempty"`
+	TodoID          string `json:"todo_id"`
+	Option          string `json:"option,omitempty"`
+	Reply           string `json:"reply,omitempty"`
+	ExpectedAskID   string `json:"expected_ask_id,omitempty"`
+	ExpectedAskedAt string `json:"expected_asked_at,omitempty"`
 }
 
 // batchDecisionRequest is the body of POST /api/v1/todos/decisions/batch (#15698).
@@ -47,22 +51,6 @@ type batchDecisionResponse struct {
 	Results   []batchDecisionResult `json:"results"`
 	Succeeded int                   `json:"succeeded"`
 	Failed    int                   `json:"failed"`
-}
-
-// decisionGroup is one same-cause cluster returned by GET /api/v1/todos/decisions/groups (#16433).
-type decisionGroup struct {
-	Key       string   `json:"key"`
-	CauseKind string   `json:"cause_kind"`
-	Label     string   `json:"label"`
-	URL       string   `json:"url,omitempty"`
-	TodoIDs   []string `json:"todo_ids"`
-	Count     int      `json:"count"`
-}
-
-// decisionGroupsResponse is the answer of GET /api/v1/todos/decisions/groups (#16433).
-type decisionGroupsResponse struct {
-	Groups       []decisionGroup `json:"groups"`
-	TotalPending int             `json:"total_pending"`
 }
 
 // todoDecisionsBatchRoute registers POST /api/v1/todos/decisions/batch (#15698)
@@ -86,7 +74,11 @@ func (s *Service) todoDecisionsBatchRoute() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
+		ctx := r.Context()
+		if ownerFindingDropRequest(r) {
+			ctx = withOwnerFindingDrop(ctx)
+		}
+		if err := s.ensureTodosLoaded(ctx); err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 			return
 		}
@@ -100,7 +92,7 @@ func (s *Service) todoDecisionsBatchRoute() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		res := s.resolveBatchDecisions(r.Context(), items)
+		res := s.resolveBatchDecisions(ctx, items)
 		apierr.WriteJSON(w, res)
 	})
 }
@@ -132,19 +124,32 @@ func validateBatchDecisionItems(raw []batchDecisionItem) ([]batchDecisionItem, e
 			return nil, fmt.Errorf("items[%d]: reply is longer than %d characters", i, decisionTextMax)
 		}
 		out = append(out, batchDecisionItem{
-			TodoID: todoID,
-			Option: option,
-			Reply:  reply,
+			TodoID:          todoID,
+			Option:          option,
+			Reply:           reply,
+			ExpectedAskID:   strings.TrimSpace(it.ExpectedAskID),
+			ExpectedAskedAt: strings.TrimSpace(it.ExpectedAskedAt),
 		})
 	}
 	return out, nil
 }
 
+// errBatchDecisionIneligible is returned by a batchDecisionGuard when an item is not allowed
+// to be confirmed in a grouped batch action (for example P0, irreversible, visible_to_others,
+// only_owner_knows, non-reversible, or non-recommended decisions on a Feishu batch card).
+var errBatchDecisionIneligible = i18n.ErrEnglish("assistant-reports.batch_item_ineligible")
+
+type batchDecisionGuard func(ctx context.Context, t Todo, ask *acceptAsk, item batchDecisionItem) error
+
 func (s *Service) resolveBatchDecisions(ctx context.Context, items []batchDecisionItem) batchDecisionResponse {
+	return s.resolveBatchDecisionsGuarded(ctx, items, nil)
+}
+
+func (s *Service) resolveBatchDecisionsGuarded(ctx context.Context, items []batchDecisionItem, guard batchDecisionGuard) batchDecisionResponse {
 	results := make([]batchDecisionResult, 0, len(items))
 	succeeded, failed := 0, 0
 	for _, item := range items {
-		res := s.resolveBatchDecisionItem(ctx, item)
+		res := s.resolveBatchDecisionItem(ctx, item, guard)
 		results = append(results, res)
 		if res.OK {
 			succeeded++
@@ -162,71 +167,59 @@ func (s *Service) resolveBatchDecisions(ctx context.Context, items []batchDecisi
 	}
 }
 
-func (s *Service) resolveBatchDecisionItem(ctx context.Context, item batchDecisionItem) batchDecisionResult {
-	t, ok := s.todoNow(item.TodoID)
-	if !ok {
+func (s *Service) resolveBatchDecisionItem(ctx context.Context, item batchDecisionItem, guard batchDecisionGuard) batchDecisionResult {
+	err := s.answerBatchDecision(ctx, item, guard)
+	if err != nil {
 		return batchDecisionResult{
 			TodoID: item.TodoID,
-			OK:     false,
-			Status: http.StatusNotFound,
-			Error:  "todo not found",
+			Status: batchDecisionErrStatus(err),
+			Error:  s.batchDecisionErrText(ctx, err),
 		}
+	}
+	return batchDecisionResult{TodoID: item.TodoID, OK: true}
+}
+
+func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionItem, guard batchDecisionGuard) error {
+	id := item.TodoID
+	s.reviewDismissals.actions.acquire(id)
+	defer s.reviewDismissals.actions.release(id)
+	t, ok := s.todoNow(id)
+	if !ok {
+		return db.ErrTodoNotFound
 	}
 	if t.DoneAt != nil {
-		return batchDecisionResult{
-			TodoID: item.TodoID,
-			OK:     false,
-			Status: http.StatusConflict,
-			Error:  db.ErrTodoCompleted.Error(),
-		}
+		return db.ErrTodoCompleted
 	}
-	a, err := s.askRound(item.TodoID, "")
+	round, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
 	if err != nil {
-		return batchDecisionResult{
-			TodoID: item.TodoID,
-			OK:     false,
-			Status: batchDecisionErrStatus(err),
-			Error:  s.batchDecisionErrText(ctx, err),
+		return err
+	}
+	if guard != nil {
+		ask, err := s.askRound(ctx, id, round)
+		if err != nil {
+			return err
+		}
+		if ask == nil {
+			return errAskStale
+		}
+		if err := guard(ctx, t, ask, item); err != nil {
+			return err
 		}
 	}
-	if a == nil {
-		return batchDecisionResult{
-			TodoID: item.TodoID,
-			OK:     false,
-			Status: http.StatusConflict,
-			Error:  s.batchDecisionErrText(ctx, errAskStale),
-		}
-	}
-	round := a.AskedAt.UTC().Format(timeKeyLayout)
 	var result acceptResult
 	if item.Option != "" {
-		result, err = s.chooseOption(ctx, item.TodoID, round, item.Option)
+		// Batch approval does not individually inspect each follow-up message preview; fail closed.
+		result, err = s.chooseOptionLocked(withoutCompositeOneShot(ctx), id, round, item.Option)
 	} else {
-		result, err = s.answerDecisionText(ctx, item.TodoID, round, item.Reply)
+		result, err = s.answerDecisionTextFromAppLocked(ctx, id, round, item.Reply)
 	}
 	if errors.Is(err, db.ErrTodoCompleted) && writeDelivered(err) == "none" {
-		err = errAskStale
+		return errAskStale
 	}
-	if err != nil {
-		return batchDecisionResult{
-			TodoID: item.TodoID,
-			OK:     false,
-			Status: batchDecisionErrStatus(err),
-			Error:  s.batchDecisionErrText(ctx, err),
-		}
+	if err == nil && !result.taken {
+		return errAskStale
 	}
-	if !result.taken {
-		return batchDecisionResult{
-			TodoID: item.TodoID,
-			OK:     false,
-			Status: http.StatusConflict,
-			Error:  s.batchDecisionErrText(ctx, errAskStale),
-		}
-	}
-	return batchDecisionResult{
-		TodoID: item.TodoID,
-		OK:     true,
-	}
+	return err
 }
 
 func batchDecisionErrStatus(err error) int {
@@ -234,6 +227,8 @@ func batchDecisionErrStatus(err error) int {
 		return http.StatusBadGateway
 	}
 	switch {
+	case errors.Is(err, errBatchDecisionIneligible):
+		return http.StatusForbidden
 	case errors.Is(err, errAskStale), errors.Is(err, db.ErrTodoCompleted):
 		return http.StatusConflict
 	case errors.Is(err, errDecisionOption):
@@ -255,11 +250,16 @@ func (s *Service) batchDecisionErrText(ctx context.Context, err error) string {
 
 type pendingDecisionEntry struct {
 	todo     Todo
-	ask      *todoAsk
+	ask      todoAsk
 	blockers []db.TodoBlockerRow
 }
 
-func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) decisionGroupsResponse {
+func batchDecisionCandidate(todo Todo, ask *todoAsk) bool {
+	return todo.DoneAt == nil && ask != nil && ask.Outcome == outcomeDecide && len(ask.Questions) == 0 &&
+		slices.ContainsFunc(ask.Options, func(o DecisionOption) bool { return strings.TrimSpace(o.Label) != "" })
+}
+
+func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) assistantwire.TodoDecisionGroupsResponse {
 	s.todos.mu.RLock()
 	openTodos := make([]Todo, 0, len(s.todos.todos))
 	titlesByID := make(map[string]string, len(s.todos.todos))
@@ -274,17 +274,17 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 	asks := s.todoAsks(ctx)
 	pending := make([]pendingDecisionEntry, 0, len(asks))
 	for _, t := range openTodos {
-		ask, hasAsk := asks[t.ID]
-		needsUser := t.Supervision != nil && t.Supervision.State == reviewNeedsUser
-		if !hasAsk && !needsUser {
+		ask := asks[t.ID]
+		if !batchDecisionCandidate(t, &ask) {
 			continue
 		}
-		var askPtr *todoAsk
-		if hasAsk {
-			a := ask
-			askPtr = &a
+		if dismissed, err := s.decisionDismissed(ctx, t); dismissed || err != nil {
+			continue
 		}
-		pending = append(pending, pendingDecisionEntry{todo: t, ask: askPtr})
+		if round, err := s.askRound(ctx, t.ID, ask.AskedAt.Format(timeKeyLayout)); err != nil || round == nil {
+			continue
+		}
+		pending = append(pending, pendingDecisionEntry{todo: t, ask: ask})
 	}
 
 	if isExtension && len(pending) > 0 {
@@ -303,7 +303,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 	}
 
 	if len(pending) == 0 {
-		return decisionGroupsResponse{Groups: []decisionGroup{}, TotalPending: 0}
+		return assistantwire.TodoDecisionGroupsResponse{Groups: []assistantwire.TodoDecisionGroup{}, TotalPending: 0}
 	}
 
 	// Deterministic order before counting/grouping.
@@ -312,13 +312,15 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 	})
 
 	blockersByTodo := map[string][]db.TodoBlockerRow{}
-	if bst := s.todoBlockerDB(); bst != nil {
-		if rows, err := bst.ListActiveTodoBlockers(ctx); err == nil {
-			for _, row := range rows {
-				if strings.TrimSpace(row.TargetRef) == "" {
-					continue
+	if s.settings(ctx).todosV2On() {
+		if bst := s.todoBlockerDB(); bst != nil {
+			if rows, err := bst.ListActiveTodoBlockers(ctx); err == nil {
+				for _, row := range rows {
+					if strings.TrimSpace(row.TargetRef) == "" {
+						continue
+					}
+					blockersByTodo[row.TodoID] = append(blockersByTodo[row.TodoID], row)
 				}
-				blockersByTodo[row.TodoID] = append(blockersByTodo[row.TodoID], row)
 			}
 		}
 	}
@@ -363,11 +365,11 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 		}
 	}
 
-	byKey := map[string]*decisionGroup{}
-	addToGroup := func(key, causeKind, label, url, todoID string) {
+	byKey := map[string]*assistantwire.TodoDecisionGroup{}
+	addToGroup := func(key string, causeKind assistantwire.TodoDecisionCauseKind, label, url, todoID string) {
 		g, ok := byKey[key]
 		if !ok {
-			g = &decisionGroup{
+			g = &assistantwire.TodoDecisionGroup{
 				Key:       key,
 				CauseKind: causeKind,
 				Label:     label,
@@ -375,7 +377,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 			}
 			byKey[key] = g
 		}
-		g.TodoIDs = append(g.TodoIDs, todoID)
+		g.TodoIds = append(g.TodoIds, wireids.TodoID(todoID))
 	}
 
 	for _, p := range pending {
@@ -398,7 +400,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 			if isHTTPURL(bestRef) {
 				url = bestRef
 			}
-			addToGroup("blocker:"+bestRef, "shared_blocker", label, url, p.todo.ID)
+			addToGroup("blocker:"+bestRef, assistantwire.TodoDecisionCauseKindSharedBlocker, label, url, p.todo.ID)
 			continue
 		}
 
@@ -408,7 +410,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 			if isHTTPURL(pr) {
 				url = pr
 			}
-			addToGroup("pr:"+pr, "shared_pr", pr, url, p.todo.ID)
+			addToGroup("pr:"+pr, assistantwire.TodoDecisionCauseKindSharedPr, pr, url, p.todo.ID)
 			continue
 		}
 
@@ -418,13 +420,13 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 			if label == "" {
 				label = parent
 			}
-			addToGroup("parent:"+parent, "shared_parent", label, "", p.todo.ID)
+			addToGroup("parent:"+parent, assistantwire.TodoDecisionCauseKindSharedParent, label, "", p.todo.ID)
 			continue
 		}
 
 		// 4. Fallback: same direction_id (or project) + normalized ask reason, else singleton.
 		if fk, reasonLabel := decisionFallbackKey(p); fk != "" && fallbackCounts[fk] >= 2 {
-			addToGroup("cause:"+fk, "shared_cause", reasonLabel, "", p.todo.ID)
+			addToGroup("cause:"+fk, assistantwire.TodoDecisionCauseKindSharedCause, reasonLabel, "", p.todo.ID)
 			continue
 		}
 
@@ -433,28 +435,28 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) d
 			label = p.todo.ID
 		}
 		url := normalizeDecisionCauseRef(p.todo.PRURL)
-		if url == "" && p.ask != nil {
+		if url == "" {
 			url = normalizeDecisionCauseRef(p.ask.Link)
 		}
 		if !isHTTPURL(url) {
 			url = ""
 		}
-		addToGroup("todo:"+p.todo.ID, "singleton", label, url, p.todo.ID)
+		addToGroup("todo:"+p.todo.ID, assistantwire.TodoDecisionCauseKindSingleton, label, url, p.todo.ID)
 	}
 
-	groups := make([]decisionGroup, 0, len(byKey))
+	groups := make([]assistantwire.TodoDecisionGroup, 0, len(byKey))
 	for _, g := range byKey {
-		slices.Sort(g.TodoIDs)
-		g.Count = len(g.TodoIDs)
+		slices.Sort(g.TodoIds)
+		g.Count = len(g.TodoIds)
 		groups = append(groups, *g)
 	}
-	slices.SortFunc(groups, func(a, b decisionGroup) int {
+	slices.SortFunc(groups, func(a, b assistantwire.TodoDecisionGroup) int {
 		return cmp.Or(
 			cmp.Compare(b.Count, a.Count),
 			strings.Compare(a.Key, b.Key),
 		)
 	})
-	return decisionGroupsResponse{
+	return assistantwire.TodoDecisionGroupsResponse{
 		Groups:       groups,
 		TotalPending: len(pending),
 	}
@@ -480,13 +482,7 @@ func decisionFallbackKey(p pendingDecisionEntry) (string, string) {
 	if scope == "" {
 		return "", ""
 	}
-	reason := ""
-	if p.ask != nil {
-		reason = strings.TrimSpace(p.ask.Question)
-		if reason == "" {
-			reason = strings.TrimSpace(p.ask.Verdict)
-		}
-	}
+	reason := cmp.Or(strings.TrimSpace(p.ask.Question), strings.TrimSpace(p.ask.Verdict))
 	if reason == "" && p.todo.Supervision != nil {
 		for i := len(p.todo.Supervision.Reviews) - 1; i >= 0; i-- {
 			if r := strings.TrimSpace(p.todo.Supervision.Reviews[i].Reason); r != "" {

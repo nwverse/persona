@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // Ingest durably archives a source's messages. Nonempty IDs are scoped by the
@@ -292,13 +293,14 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	var recording map[string][]byte
 	var meeting *Meeting
 	var hub HubTranscript
+	var speakerTurns *SpeakerTurnsFile
 	var raw []byte
 	var err error
 	var project *Project
 	if kind == KindRecording {
-		// Its files with its meeting.json and the hub's transcript, read together: detail.segments is the transcript of
-		// record, detail.meta has the transcription.
-		recording, meeting, hub, err = e.Store.recordSnapshot(id)
+		// Its files with its meeting.json, the hub's transcript and speaker turns, read together: detail.segments is
+		// the transcript of record (with speaker labels when a timeline exists), detail.meta has the transcription.
+		recording, meeting, hub, speakerTurns, err = e.Store.recordSnapshotWithSpeakers(id)
 		raw = recording["meta.json"]
 		if err == nil && raw == nil {
 			err = ErrNotFound
@@ -313,6 +315,14 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 		return nil, ErrNotFound
 	}
 	d.Meta = raw
+	if kind == KindDoc {
+		var docMeta struct {
+			Summary string `json:"summary"`
+		}
+		if json.Unmarshal(raw, &docMeta) == nil && docMeta.Summary != "" {
+			d.Summary = docMeta.Summary
+		}
+	}
 	if kind == KindRecording {
 		d.Meta = metaWithNameSource(metaWithMeeting(raw, meeting))
 	}
@@ -327,12 +337,25 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	}
 	if kind == KindRecording {
 		d.Segments = nonNilSegments(recordOf(recording, meeting, hub))
+		var recMeta Recording
+		hasRecMeta := json.Unmarshal(recording["meta.json"], &recMeta) == nil
+		if hasRecMeta && recMeta.ID == "" {
+			recMeta.ID = recordingwire.ID(id)
+		}
+		var minutesRaw []byte
 		if raw, err := os.ReadFile(e.Store.path(kind, id, "minutes.json")); err == nil && json.Valid(raw) {
-			var r Recording
-			if json.Unmarshal(recording["meta.json"], &r) == nil {
-				raw = minutesWithSpan(raw, &r, e.Store.Zone())
+			minutesRaw = raw
+			if hasRecMeta {
+				raw = minutesWithSpan(raw, &recMeta, e.Store.Zone())
 			}
 			d.Minutes = raw
+		}
+		if meeting != nil && meeting.Speakers != nil {
+			var recPtr *Recording
+			if hasRecMeta {
+				recPtr = &recMeta
+			}
+			d.Speakers, d.Segments = e.speakerDetail(recPtr, meeting, hub, speakerTurns, d.Segments, minutesRaw)
 		}
 		d.Meta, d.Recap = e.dayDetail(id, d.Meta)
 		if d.Summary == "" && d.Recap != nil {
@@ -864,12 +887,12 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		for _, slug := range u.Projects {
 			if pr, ok := e.Store.Project(slug); ok {
 				r.Projects = addUnique(r.Projects, pr.Slug)
-				pr.Items = addUnique(pr.Items, kind+"/"+r.ID)
+				pr.Items = addUnique(pr.Items, kind+"/"+string(r.ID))
 				if u.Lock == nil || *u.Lock {
 					pr.LockedFields = addUnique(pr.LockedFields, "items")
 				}
 				le.linked(&r.Tagging, "projects", pr.Slug)
-				le.linked(&pr.Tagging, "items", kind+"/"+r.ID)
+				le.linked(&pr.Tagging, "items", kind+"/"+string(r.ID))
 				if err := e.Store.putEntity(KindProject, pr.Slug, pr, &pr.Tagging, true); err != nil {
 					return "", err
 				}
@@ -878,14 +901,14 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		r.Projects = removeStrings(r.Projects, u.RemoveProjects)
 		le.removed(&r.Tagging, "projects", e.existing(KindProject, u.RemoveProjects)...)
 		le.allowed(&r.Tagging, "projects")
-		if err := e.Store.putEntity(kind, r.ID, r, &r.Tagging, true); err != nil {
+		if err := e.Store.putEntity(kind, string(r.ID), r, &r.Tagging, true); err != nil {
 			return "", err
 		}
-		if err := e.unlink(kind, r.ID, u, le); err != nil {
+		if err := e.unlink(kind, string(r.ID), u, le); err != nil {
 			return "", err
 		}
-		e.index(kind, r.ID, r.Name, r.Tagging, r.OneLine, r.StartedAt)
-		return r.ID, nil
+		e.index(kind, string(r.ID), r.Name, r.Tagging, r.OneLine, r.StartedAt)
+		return string(r.ID), nil
 	}
 	return "", fmt.Errorf("unknown kind %q", kind)
 }

@@ -11,6 +11,7 @@ import { onPermissionPicker } from "../../lib/permissions-command";
 import { BYPASS_MODE, BYPASS_WARNING, listedModeNow, listedModeOption, listedModesOf, modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import { cx, Menu, useMenu } from "../../ui/atoms";
+import { askConfirm } from "../../ui/confirm";
 import type { MenuItem } from "../../ui/menu-model";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
@@ -69,6 +70,9 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   const label = own ? own.title : mode ? modeTitle(mode) : t("chat-sessiondialogs.permission_mode");
   // a restart into Full access waits for the turn to end: the chip says so on hover, the mode shown is the one it runs in
   const tip = session.bypass_pending ? bypassNote(session, assistant) : own && mode !== BYPASS_MODE ? own.detail : modeTip(mode);
+  // the assistant's box says only what is not as usual: at the default mode the chip is its symbol, the words its name
+  // and tooltip; any other mode (or one waiting to apply) shows its words, as before
+  const quiet = Boolean(assistant) && !session.bypass_pending && (mode ?? "default") === "default";
   return (
     <>
       <button
@@ -93,12 +97,13 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
           "hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full!",
           // a very narrow box keeps the symbol (the words stay its accessible name and tooltip), as cindy's icon-only chip
           "@max-[300px]/composer:px-2",
+          quiet && "px-2",
           danger ? "text-red" : mode === "auto" ? "text-mode-acts" : "text-ink",
         )}
       >
         <Icon name={own && mode === "default" ? LISTED_DEFAULT_ICON : pickerIcon(mode)} size={14} stroke={2} className="shrink-0" />
-        <span className="min-w-0 truncate @max-[300px]/composer:hidden">{label}</span>
-        <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />
+        {!quiet && <span className="min-w-0 truncate @max-[300px]/composer:hidden">{label}</span>}
+        {!quiet && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
       </button>
       {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
     </>
@@ -118,6 +123,11 @@ const beforePlan = new Map<string, string>();
 export function usePlanMode(session: Session | undefined, assistant?: boolean): PlanMode | undefined {
   const latest = useRef(session);
   latest.current = session;
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const key = session ? `${session.machine_id}/${session.session_id}` : "";
   const mode = session?.permission_mode;
   useEffect(() => {
@@ -128,8 +138,14 @@ export function usePlanMode(session: Session | undefined, assistant?: boolean): 
     if (!s) return;
     const to = s.permission_mode === PLAN ? leavePlanTo(s, beforePlan.get(`${s.machine_id}/${s.session_id}`), assistant) : PLAN;
     // into Plan mode from a Full access the agent can't come back to asks first, as the picker's row does
-    if (modeConfirmation(s, to, assistant) === "leave" && !confirm(`${t("chat-sessiondialogs.leave_bypass_confirm", { mode: modeTitle(to) })}\n\n${t("chat-sessiondialogs.leave_bypass_detail")}`)) return;
-    void applyModes(() => latest.current ?? s, { permission_mode: to });
+    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to });
+    if (modeConfirmation(s, to, assistant) !== "leave") return apply();
+    const verb = t("chat-sessiondialogs.leave_bypass_confirm", { mode: modeTitle(to) });
+    void askConfirm({ title: verb, message: t("chat-sessiondialogs.leave_bypass_detail"), confirmLabel: verb }).then((ok) => {
+      const current = latest.current;
+      if (ok && mounted.current && current?.machine_id === s.machine_id && current.session_id === s.session_id
+        && current.permission_mode === s.permission_mode) apply();
+    });
   }, [assistant]);
   const on = mode === PLAN;
   return useMemo(() => (key ? { on, toggle } : undefined), [key, on, toggle]);

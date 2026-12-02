@@ -1,5 +1,10 @@
 {
   "title": "サブスクリプションの利用上限",
+  "settings_hint": "サイドバーのカードが隠れていても、すべてのアカウントと利用枠を確認できます。",
+  "view_all": "利用状況を見る",
+  "edit_alias": "「{name}」の別名を編集",
+  "alias_prompt": "「{name}」の別名（{limit} 文字以内）。空欄にすると元の名前に戻ります。",
+  "alias_too_long": "別名は {limit} 文字以内で入力してください。",
   "stale_title": "データが古くなっています",
   "stale_age": "古いデータ · {age}",
   "left_short": "残り {percent}",
@@ -14,6 +19,8 @@
   "days": "{d}日",
   "reset_in": "{countdown}後にリセット",
   "reset_at": "{time}にリセット",
+  "codex_local_reading": "Codex の前回のローカル記録",
+  "codex_local_explanation": "新しい使用量を取得できていないため、ローカルセッションに保存された値を表示しています。",
   "source_local": "コンピューター",
   "sources_title": "取得元：{sources}",
   "problem_unreachable": "ゲートウェイに接続できません。前回の数値を表示しています",
@@ -22,6 +29,10 @@
   "problem_error": "ゲートウェイがこのアカウントを読めませんでした。保存済みの数値を表示しています",
   "window_model_remaining_label": "{name} {window}（{model}）：残り {percent}",
   "not_connected": "利用量データ未連携",
+  "unconnected_title": "未連携",
+  "unconnected_more": "{names} +{more}",
+  "unconnected_toggle_show": "未連携の {count} 件のプロバイダーを表示",
+  "unconnected_toggle_hide": "未連携の {count} 件のプロバイダーを非表示",
   "connect_action": "アシスタントで設定",
   "connect_hint_claude": "Claude Code の利用量はまだ読み取れていません。アシスタントに設定を頼めます",
   "connect_hint_pending": "{name} の利用量はまだ読み取れていません。アシスタントに原因を確認してもらえます",
@@ -76,5 +87,10 @@
   "overlap_hint_title": "このローカル計測は {name} とリセット時刻が一致しています。両方の取得元を別々に表示しています",
   "overlap_stale_summary": "古いデータ · {name} と重複の可能性",
   "overlap_stale_show": "古い重複アカウント {name} を表示",
-  "overlap_stale_hide": "古い重複アカウント {name} を非表示"
+  "overlap_stale_hide": "古い重複アカウント {name} を非表示",
+  "refresh_now": "今すぐ更新",
+  "refresh_loading": "更新中…",
+  "refresh_success": "更新しました",
+  "refresh_error": "更新できませんでした。前回の数値を表示しています。",
+  "details_unavailable": "アカウント情報を取得できません。使用量は引き続き表示されます。"
 }

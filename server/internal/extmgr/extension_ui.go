@@ -34,6 +34,10 @@ import (
 
 const uiTimeout = 20 * time.Second
 
+// UIConfirmTool is the tool name of an extension page's own confirmation card (`confirm` on an action): a card with no
+// computer or directory, which only the owner answers (assistant/owner_only_cards.go, #19438).
+const UIConfirmTool = "extension.ui"
+
 const (
 	settingsPrefillMost    = 2 << 10
 	settingsPrefillURLMost = 32 << 10
@@ -57,6 +61,8 @@ type UIPlace struct {
 	Group *extension.UIGroup `json:"group,omitempty"`
 	// IconColor: a nav_page's icon color (#10822), drawn only with Colored sidebar icons.
 	IconColor string `json:"icon_color,omitempty"`
+	// NavIconURL is a nav_page's versioned URL for the installed extension's alpha-mask PNG.
+	NavIconURL string `json:"nav_icon_url,omitempty"`
 }
 
 // uiPlaces are the plugins' UI of placement (every slot's but launcher sections' when it is empty); for launcher
@@ -96,7 +102,14 @@ func (ps *extensions) uiPlaces(placement, base string) []UIPlace {
 		if hp == nil || hp.proc == nil {
 			continue
 		}
-		for _, u := range p.Manifest.UIs() {
+		items := p.Manifest.UIs()
+		var navIconURL string
+		if (placement == "" || placement == "nav_page") &&
+			slices.ContainsFunc(items, func(u extension.UIItem) bool { return u.Placement == "nav_page" }) &&
+			extension.HasNavIcon(p.Dir) {
+			navIconURL = installedNavIconURL(p.Record.ID, p.Record.Version)
+		}
+		for _, u := range items {
 			slot, known := extension.Slot(u.Placement)
 			switch {
 			case !known:
@@ -112,6 +125,9 @@ func (ps *extensions) uiPlaces(placement, base string) []UIPlace {
 			}
 			place := UIPlace{Extension: p.Record.ID, ExtensionName: p.Manifest.Name, ID: u.ID, Title: u.Title, Placement: u.Placement,
 				Size: slot.Size, Icon: u.Icon, Opens: u.Opens, Connector: u.Connector, Group: u.Group, IconColor: u.IconColor}
+			if u.Placement == "nav_page" {
+				place.NavIconURL = navIconURL
+			}
 			if extension.PageSlot(u.Placement) {
 				place.Placement = "extension_page" // the old paths answer plugin_page (legacyUIPlaces)
 			}
@@ -370,6 +386,8 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 		method := "ui.render"
 		if in.Action != "" {
 			method = "ui.action"
+			// The owner acts on a full-access device: a write this action makes may be stored as theirs.
+			params.OwnerUIToken = h.ownerUITokenFor(id)
 		}
 		cctx, cancel := context.WithTimeout(ctx, uiTimeout)
 		defer cancel()
@@ -682,54 +700,73 @@ func (ps *extensions) setBadge(id string, params json.RawMessage) {
 	}
 }
 
-// invalidations are ui.invalidate events waiting for their second: what each extension said changed, told to the
-// apps together (extension_ui {invalidate}) a second after the first, so an extension changing a lot at once is one
-// redraw. Only the new event: the apps that know plugin_ui take it for a badge.
+// invalidations belong to one runtime, from startup to retirement.
 type invalidations struct {
 	mu      sync.Mutex
-	pending map[string]map[string]bool // extension → its ui ids ("" all of them)
+	pending map[string]bool // UI ids ("" means all)
+	timer   *time.Timer
+	retired bool
+	warned  bool
 }
 
 // invalidateWait is how long ui.invalidate events are gathered before the apps are told.
-var invalidateWait = time.Second
+const invalidateWait = time.Second
 
-// invalidate takes an extension's ui.invalidate: what it draws changed, so the apps showing it draw it again.
-func (ps *extensions) invalidate(id string, params json.RawMessage) {
-	p := ps.reg.Get(id)
-	var ev extension.InvalidateEvent
-	if p == nil || (len(params) > 0 && string(params) != "null" && json.Unmarshal(params, &ev) != nil) {
-		return
-	}
-	if ev.Contribution != "" && !slices.ContainsFunc(p.Manifest.UIs(), func(u extension.UIItem) bool { return u.ID == ev.Contribution }) {
-		ps.logf("extension %s: ui.invalidate for %q, which it does not have: dropped", id, ev.Contribution)
-		return
-	}
-	in := &ps.invalid
+func (in *invalidations) retire() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if in.pending == nil {
-		in.pending = map[string]map[string]bool{}
+	in.retired = true
+	if in.timer != nil {
+		in.timer.Stop()
+		in.timer = nil
 	}
-	ids, waiting := in.pending[id]
-	if !waiting {
-		ids = map[string]bool{}
-		in.pending[id] = ids
-		time.AfterFunc(invalidateWait, func() { ps.tellInvalid(id) })
-	}
-	ids[ev.Contribution] = true
+	in.pending = nil
 }
 
-// tellInvalid tells the apps what extension id said changed in the last second.
-func (ps *extensions) tellInvalid(id string) {
-	in := &ps.invalid
-	in.mu.Lock()
-	ids := in.pending[id]
-	delete(in.pending, id)
-	in.mu.Unlock()
-	if ps.h == nil || len(ids) == 0 {
+// invalidate takes an extension's ui.invalidate: what it draws changed, so the apps showing it draw it again.
+func (ps *extensions) invalidate(hp *hubExtension, p *extension.Extension, params json.RawMessage) {
+	var ev extension.InvalidateEvent
+	if len(params) > 0 && json.Unmarshal(params, &ev) != nil {
 		return
 	}
-	ps.h.widgetsChanged(id, ids)
+	in := &hp.invalid
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.retired {
+		return
+	}
+	if ev.Contribution != "" {
+		matches := func(u extension.UIItem) bool { return u.ID == ev.Contribution }
+		if !slices.ContainsFunc(p.Manifest.UIs(), matches) {
+			// Disabled contributions are still in the installed manifest. An undeclared ID is a diagnostic once per runtime.
+			if !in.warned && !slices.ContainsFunc(p.Full.UIs(), matches) {
+				in.warned = true
+				ps.logf("extension %s: ui.invalidate for %q, which it does not have: dropped", p.Record.ID, ev.Contribution)
+			}
+			return
+		}
+	}
+	if in.pending == nil {
+		in.pending = map[string]bool{}
+		in.timer = time.AfterFunc(invalidateWait, func() { ps.tellInvalid(hp, p) })
+	}
+	in.pending[ev.Contribution] = true
+}
+
+// tellInvalid tells the apps what the current runtime said changed in the last second.
+func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
+	id := p.Record.ID
+	unlock := ps.lockRuntime(id)
+	defer unlock()
+	in := &hp.invalid
+	in.mu.Lock()
+	ids := in.pending
+	in.pending, in.timer = nil, nil
+	in.mu.Unlock()
+	if ps.h == nil || len(ids) == 0 || ps.runtimeAt(id) != hp || !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
+		return
+	}
+	ps.h.widgetsChanged(id, p.Manifest, ids)
 	if ids[""] {
 		ps.h.broadcast(map[string]any{"type": "extension_ui", "extension": id, "invalidate": true})
 		return
@@ -754,7 +791,7 @@ func (ps *extensions) emit(topic string, payload map[string]any) {
 	if ps == nil {
 		return
 	}
-	for _, id := range ps.reg.EventSubscribers(topic, extension.EventScopes[topic]) {
+	for _, id := range ps.eventSubscribers(topic) {
 		if hp := ps.get(id); hp != nil && hp.proc != nil {
 			_ = hp.proc.Notify("event."+topic, payload)
 		}

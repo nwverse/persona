@@ -10,6 +10,7 @@ import { askText } from "../../lib/extension-ui";
 import {
   COLUMNS_MIN,
   filtered,
+  filterSourcesGraph,
   layoutColumns,
   pathOf,
   type GraphFilter,
@@ -19,7 +20,7 @@ import {
   type SourcesGraph,
   useSourcesGraph,
 } from "../../lib/sources-graph";
-import { cx, Loading } from "../../ui/atoms";
+import { Button, cx, Loading, Pill } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { Badge, glyphOf } from "../extensions/ViewBody6";
 import { ROW_ICON } from "../extensions/ViewBody";
@@ -28,11 +29,19 @@ import { ROW_ICON } from "../extensions/ViewBody";
 const LINK = "color-mix(in srgb, var(--ink-3) 45%, transparent)";
 const LINK_IDLE = "var(--line-strong)";
 
-export function SourcesGraphView({ assistant, onOpen, onAsk }: { assistant: string; onOpen: (state: string) => void; onAsk: (text: string) => void }) {
-  const { graph, error } = useSourcesGraph();
+export function SourcesGraphView({ assistant, onOpen, onAsk, client, v2 = false }: {
+  assistant: string;
+  onOpen: (state: string) => void;
+  onAsk: (text: string) => void;
+  client: Parameters<typeof useSourcesGraph>[0];
+  /** Enables the integrations_v2 framed canvas with top legend + quick filter chips. */
+  v2?: boolean;
+}) {
+  const { graph, error } = useSourcesGraph(client);
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [pick, setPick] = useState<GraphPick>(null);
+  const [filter, setFilter] = useState<GraphFilter>("all");
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
@@ -47,49 +56,167 @@ export function SourcesGraphView({ assistant, onOpen, onAsk }: { assistant: stri
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  // A picked source that is gone (turned off, deleted) unpicks.
+  const shownGraph = useMemo(() => (graph ? filterSourcesGraph(graph, filter) : null), [graph, filter]);
+  // A picked source that is gone (turned off, deleted, or filtered out) unpicks.
   useEffect(() => {
-    if (pick && graph && pick.kind === "source" && !graph.sources.some((s) => s.id === pick.id)) setPick(null);
-  }, [graph, pick]);
-  const picked = pick?.kind === "source" ? graph?.sources.find((s) => s.id === pick.id) : undefined;
+    if (pick && shownGraph && pick.kind === "source" && !shownGraph.sources.some((s) => s.id === pick.id)) {
+      setPick(null);
+    }
+  }, [shownGraph, pick]);
+  const picked = pick?.kind === "source" ? shownGraph?.sources.find((s) => s.id === pick.id) : undefined;
   const toggle = (p: GraphPick) => setPick((cur) => (cur && p && cur.kind === p.kind && cur.id === p.id ? null : p));
   const details = (across = false) =>
-    picked && graph ? <Details graph={graph} source={picked} assistant={assistant} across={across} onOpen={onOpen} onAsk={onAsk} onClose={() => setPick(null)} /> : null;
+    picked && graph ? (
+      <Details
+        graph={graph}
+        source={picked}
+        assistant={assistant}
+        across={across}
+        onOpen={onOpen}
+        onAsk={onAsk}
+        onClose={() => setPick(null)}
+      />
+    ) : null;
+
+  const canvasInnerWidth = v2 ? Math.max(750, width - 32) : Math.max(COLUMNS_MIN, width - 8);
+
   return (
-    <div ref={box} className="relative">
+    <div ref={box} className="relative" data-sources-graph>
       {!graph && error ? (
-        <p role="alert" className="px-1 py-6 text-[13px] text-ink-2">{t("subscriptions.graph_failed", { error })}</p>
-      ) : !graph || !width ? (
+        <p role="alert" className="px-1 py-6 text-meta text-ink-2">{t("subscriptions.graph_failed", { error })}</p>
+      ) : !graph || !shownGraph || !width ? (
         <Loading />
       ) : graph.sources.length === 0 ? (
-        <p className="px-1 py-6 text-[13px] text-ink-2">{t("subscriptions.graph_empty")}</p>
+        <div className={cx(v2 ? "rounded-card bg-surface px-6 py-8 text-center shadow-card" : "px-1 py-6")}>
+          <p className="text-meta text-ink-2">{t("subscriptions.graph_empty")}</p>
+        </div>
       ) : width < COLUMNS_MIN ? (
         <>
-          <Tree graph={graph} pick={pick} onPick={toggle} />
+          {v2 && <div className="mb-2.5"><Legend picked={!!pick} compact /></div>}
+          <GraphFilterBar graph={graph} filter={filter} onChange={setFilter} v2={v2} />
+          {shownGraph.sources.length === 0 ? (
+            <EmptyFilterCard onReset={() => setFilter("all")} />
+          ) : (
+            <Tree graph={shownGraph} pick={pick} onPick={toggle} />
+          )}
           {picked && <Sheet onClose={() => setPick(null)}>{details()}</Sheet>}
         </>
       ) : (
         <>
-          <Legend picked={!!pick} />
+          {v2 ? (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2" data-sources-graph-toolbar>
+              <Legend picked={!!pick} compact />
+              <GraphFilterBar graph={graph} filter={filter} onChange={setFilter} v2 inline />
+            </div>
+          ) : (
+            <Legend picked={!!pick} />
+          )}
           {/* the details over the columns, so nothing of the path they light up is covered */}
-          {picked && <div className="mb-4 rounded-card bg-surface p-4 shadow-[0_0_0_1px_var(--line-strong)]">{details(true)}</div>}
-          {/* an inset, so the rings of the nodes at the edges aren't cut by the scroller */}
-          <div className="overflow-x-auto p-1">
-            <Columns graph={graph} width={width - 8} pick={pick} onPick={toggle} />
-          </div>
-          <p className="mt-4 px-1 text-[12px] text-ink-3">{pick ? t("subscriptions.graph_hint_picked") : t("subscriptions.graph_hint")}</p>
+          {picked && (
+            <div
+              data-sources-graph-details
+              className="mb-3 rounded-card bg-surface p-4 shadow-card ring-1 ring-accent/35"
+            >
+              {details(true)}
+            </div>
+          )}
+          {shownGraph.sources.length === 0 ? (
+            <EmptyFilterCard onReset={() => setFilter("all")} />
+          ) : (
+            /* an inset, so the rings of the nodes at the edges aren't cut by the scroller */
+            <div
+              data-sources-graph-canvas
+              className={cx(v2 && "rounded-card bg-surface p-3 shadow-card")}
+            >
+              <div className="overflow-x-auto p-1">
+                <Columns graph={shownGraph} width={canvasInnerWidth} pick={pick} onPick={toggle} />
+              </div>
+            </div>
+          )}
+          <p className="mt-3 px-1 text-label text-ink-3">{pick ? t("subscriptions.graph_hint_picked") : t(v2 ? "subscriptions.graph_hint_v2" : "subscriptions.graph_hint")}</p>
         </>
       )}
     </div>
   );
 }
 
-function Legend({ picked }: { picked: boolean }) {
-  const line = (color: string) => <span aria-hidden className="inline-block w-5 border-t-2 align-middle" style={{ borderColor: color }} />;
+function EmptyFilterCard({ onReset }: { onReset: () => void }) {
   return (
-    <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 px-1 text-[12px] text-ink-2">
+    <div className="flex flex-col items-center gap-2 rounded-card bg-surface px-6 py-8 text-center shadow-card" data-sources-graph-filter-empty>
+      <p className="text-meta text-ink-2">{t("subscriptions.graph_filter_empty")}</p>
+      <Button tone="secondary" onClick={onReset} className="whitespace-nowrap">
+        {t("subscriptions.graph_filter_reset")}
+      </Button>
+    </div>
+  );
+}
+
+function GraphFilterBar({ graph, filter, onChange, v2 = false, inline = false }: {
+  graph: SourcesGraph;
+  filter: GraphFilter;
+  onChange: (next: GraphFilter) => void;
+  v2?: boolean;
+  inline?: boolean;
+}) {
+  const idleCount = filtered(graph, "idle").length;
+  const chips: { f: GraphFilter; label: string; dot?: boolean }[] = v2
+    ? [
+        { f: "all", label: t("subscriptions.graph_filter_all", { count: graph.sources.length }) },
+        ...(idleCount > 0 || filter === "idle"
+          ? [{ f: "idle" as const, label: t("subscriptions.graph_filter_issues", { count: idleCount }), dot: idleCount > 0 }]
+          : []),
+        { f: "inbox", label: t("subscriptions.graph_filter_inbox", { count: filtered(graph, "inbox").length }) },
+        { f: "kb", label: t("subscriptions.graph_filter_kb", { count: filtered(graph, "kb").length }) },
+      ]
+    : [
+        { f: "all", label: t("subscriptions.graph_filter_all", { count: graph.sources.length }) },
+        { f: "inbox", label: t("subscriptions.graph_filter_inbox", { count: filtered(graph, "inbox").length }) },
+        { f: "kb", label: t("subscriptions.graph_filter_kb", { count: filtered(graph, "kb").length }) },
+        { f: "idle", label: t("subscriptions.graph_filter_idle", { count: idleCount }) },
+      ];
+  return (
+    <div
+      role="radiogroup"
+      aria-label={t("subscriptions.graph_filter")}
+      data-graph-filters
+      className={cx(
+        inline
+          ? "flex flex-wrap items-center gap-1.5"
+          : "-mx-1 mb-3 flex gap-1.5 overflow-x-auto px-1 pb-1",
+      )}
+    >
+      {chips.map((c) => {
+        const active = filter === c.f;
+        return (
+          <button
+            key={c.f}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            data-graph-filter={c.f}
+            onClick={() => onChange(c.f)}
+            className={cx(
+              "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-label transition-colors",
+              active
+                ? "bg-ink font-medium text-surface"
+                : "bg-surface text-ink-2 shadow-hairline hover:bg-hover hover:text-ink",
+            )}
+          >
+            {c.dot && <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-orange" />}
+            <span>{c.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Legend({ picked, compact = false }: { picked: boolean; compact?: boolean }) {
+  const line = (color: string) => <span aria-hidden className="inline-block w-4 border-t-2 align-middle" style={{ borderColor: color }} />;
+  return (
+    <div data-sources-graph-legend className={cx("flex flex-wrap gap-x-4 gap-y-1 px-1 text-label text-ink-2", !compact && "mb-3")}>
       <span className="inline-flex items-center gap-1.5">{line(LINK)}{t("subscriptions.graph_reading")}</span>
-      <span className="inline-flex items-center gap-1.5">{line(LINK_IDLE)}{t("subscriptions.graph_idle")}</span>
+      <span className="inline-flex items-center gap-1.5">{line(LINK_IDLE)}{t(compact ? "subscriptions.graph_paused" : "subscriptions.graph_idle")}</span>
       {picked && <span className="inline-flex items-center gap-1.5">{line("var(--accent)")}{t("subscriptions.graph_picked")}</span>}
     </div>
   );
@@ -132,13 +259,13 @@ function Columns({ graph, width, pick, onPick }: { graph: SourcesGraph; width: n
     }
     return out.sort((a, b) => Number(a.lit) - Number(b.lit)); // the lit ones over the rest
   }, [graph, L, path]);
-  const node = "absolute flex items-center gap-2 rounded-[10px] bg-surface text-left shadow-[0_0_0_1px_var(--line-strong)] transition-opacity duration-150 focus-visible:outline-2 focus-visible:outline-accent";
-  const state = (lit: boolean, dup = false) => (path ? (dup ? "shadow-[0_0_0_2px_var(--orange)]" : lit ? "shadow-[0_0_0_2px_var(--accent)]" : "opacity-30") : "");
+  const node = "absolute flex items-center gap-2 rounded-control bg-surface text-left shadow-card ring-1 ring-line transition-opacity duration-150 focus-visible:outline-2 focus-visible:outline-accent";
+  const state = (lit: boolean, dup = false) => (path ? (dup ? "ring-2 ring-orange" : lit ? "ring-2 ring-accent" : "opacity-30") : "");
   const heads = [t("subscriptions.graph_col_extension"), t("subscriptions.graph_col_read"), t("subscriptions.graph_col_source"), t("subscriptions.graph_col_destination")];
   return (
     <div className="relative" style={{ width: L.width, height: L.height }}>
       {heads.map((h, i) => (
-        <div key={h} className="absolute top-0 text-[12px] text-ink-3" style={{ left: L.columns[i] }}>{h}</div>
+        <div key={h} className="absolute top-0 text-label font-medium text-ink-3" style={{ left: L.columns[i] }}>{h}</div>
       ))}
       <svg aria-hidden className="pointer-events-none absolute inset-0 overflow-visible" width={L.width} height={L.height}>
         {links.map((l, i) => (
@@ -147,13 +274,13 @@ function Columns({ graph, width, pick, onPick }: { graph: SourcesGraph; width: n
       </svg>
       {graph.extensions.map((e) => (
         <button key={e.id} type="button" onClick={() => onPick({ kind: "extension", id: e.id })} aria-pressed={pick?.kind === "extension" && pick.id === e.id}
-          className={cx(node, "px-2.5 py-2", state(on("extensions", e.id)))} style={{ ...pos("extension", e.id, 0), height: L.heights.extension }}>
-          <span className="flex size-[26px] shrink-0 items-center justify-center rounded-[7px] bg-field text-ink-2"><Icon name={e.id === "persona" ? "sparkles" : "extension"} size={14} /></span>
-          <span className="min-w-0"><span className="block truncate text-[13px] font-medium text-ink">{e.name}</span><span className="block truncate text-[11.5px] text-ink-2">{e.line}</span></span>
+          className={cx(node, "px-2.5 py-2 hover:bg-hover", state(on("extensions", e.id)))} style={{ ...pos("extension", e.id, 0), height: L.heights.extension }}>
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-field text-ink-2"><Icon name={e.id === "persona" ? "sparkles" : "extension"} size={14} /></span>
+          <span className="min-w-0"><span className="block truncate text-meta font-medium text-ink">{e.name}</span><span className="block truncate text-submeta text-ink-2">{e.line}</span></span>
         </button>
       ))}
       {graph.reads.map((r) => (
-        <div key={r.id} className={cx(node, "rounded-full bg-inset px-2.5 text-[12px] text-ink-2", path && !on("reads", r.id) && "opacity-30", path && on("reads", r.id) && "shadow-[0_0_0_2px_var(--accent)]")}
+        <div key={r.id} className={cx(node, "rounded-full bg-inset px-2.5 text-label text-ink-2", path && !on("reads", r.id) && "opacity-30", path && on("reads", r.id) && "ring-2 ring-accent")}
           style={{ ...pos("read", r.id, 1), height: L.heights.read }}>
           {(r.direct || r.push) && <Icon name={r.push ? "phone" : "sparkles"} size={12} className="shrink-0" />}
           <span className="truncate">{r.title}</span>
@@ -161,17 +288,17 @@ function Columns({ graph, width, pick, onPick }: { graph: SourcesGraph; width: n
       ))}
       {graph.sources.map((s) => (
         <button key={s.id} type="button" onClick={() => onPick({ kind: "source", id: s.id })} aria-pressed={pick?.kind === "source" && pick.id === s.id}
-          className={cx(node, "px-2.5", state(on("sources", s.id), !!path?.duplicates.has(s.id)))} style={{ ...pos("source", s.id, 2), height: L.heights.source }}>
+          className={cx(node, "px-2.5 hover:bg-hover", state(on("sources", s.id), !!path?.duplicates.has(s.id)))} style={{ ...pos("source", s.id, 2), height: L.heights.source }}>
           <Icon name={sourceGlyph(s)} size={15} className="shrink-0" style={{ color: hue(s.color) }} />
-          <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium text-ink">{s.name}</span><span className="block truncate text-[11.5px] text-ink-2">{s.line}</span></span>
+          <span className="min-w-0 flex-1"><span className="block truncate text-meta font-medium text-ink">{s.name}</span><span className="block truncate text-submeta text-ink-2">{s.line}</span></span>
           {s.badge?.text && <Badge badge={s.badge} />}
         </button>
       ))}
       {graph.destinations.map((d) => (
         <button key={d.id} type="button" onClick={() => onPick({ kind: "destination", id: d.id })} aria-pressed={pick?.kind === "destination" && pick.id === d.id}
-          className={cx(node, "px-3", path && (on("destinations", d.id) ? "shadow-[0_0_0_2px_var(--accent)]" : "opacity-30"))} style={{ ...pos("destination", d.id, 3), height: L.heights.destination }}>
+          className={cx(node, "px-3 hover:bg-hover", path && (on("destinations", d.id) ? "ring-2 ring-accent" : "opacity-30"))} style={{ ...pos("destination", d.id, 3), height: L.heights.destination }}>
           <Icon name={d.id === "kb" ? "book" : "inbox"} size={17} className="shrink-0 text-accent" />
-          <span className="min-w-0"><span className="block truncate text-[14px] font-medium text-ink">{d.name}</span><span className="block truncate text-[11.5px] text-ink-2">{d.line}</span></span>
+          <span className="min-w-0"><span className="block truncate text-card-title font-medium text-ink">{d.name}</span><span className="block truncate text-submeta text-ink-2">{d.line}</span></span>
         </button>
       ))}
     </div>
@@ -179,34 +306,18 @@ function Columns({ graph, width, pick, onPick }: { graph: SourcesGraph; width: n
 }
 
 function Tree({ graph, pick, onPick }: { graph: SourcesGraph; pick: GraphPick; onPick: (p: GraphPick) => void }) {
-  const [filter, setFilter] = useState<GraphFilter>("all");
-  const shown = useMemo(() => new Set(filtered(graph, filter).map((s) => s.id)), [graph, filter]);
   const readOf = useMemo(() => new Map(graph.reads.map((r) => [r.id, r])), [graph]);
-  const chips: { f: GraphFilter; label: string }[] = [
-    { f: "all", label: t("subscriptions.graph_filter_all", { count: graph.sources.length }) },
-    { f: "inbox", label: t("subscriptions.graph_filter_inbox", { count: filtered(graph, "inbox").length }) },
-    { f: "kb", label: t("subscriptions.graph_filter_kb", { count: filtered(graph, "kb").length }) },
-    { f: "idle", label: t("subscriptions.graph_filter_idle", { count: filtered(graph, "idle").length }) },
-  ];
   return (
     <div>
-      <div role="radiogroup" aria-label={t("subscriptions.graph_filter")} className="-mx-1 mb-3 flex gap-2 overflow-x-auto px-1 pb-1">
-        {chips.map((c) => (
-          <button key={c.f} type="button" role="radio" aria-checked={filter === c.f} onClick={() => setFilter(c.f)}
-            className={cx("h-8 shrink-0 whitespace-nowrap rounded-full px-3 text-[13px]", filter === c.f ? "bg-ink text-page" : "bg-surface text-ink-2 shadow-[0_0_0_1px_var(--line-strong)]")}>
-            {c.label}
-          </button>
-        ))}
-      </div>
       {graph.extensions.map((e) => {
-        const mine = graph.sources.filter((s) => readOf.get(s.read)?.extension === e.id && shown.has(s.id));
+        const mine = graph.sources.filter((s) => readOf.get(s.read)?.extension === e.id);
         if (mine.length === 0) return null;
         return (
-          <section key={e.id} className="mb-3 rounded-card bg-surface px-3 pt-2.5 pb-1.5 shadow-[0_0_0_1px_var(--line)]">
+          <section key={e.id} className="mb-3 rounded-card bg-surface px-3 pt-2.5 pb-1.5 shadow-card">
             <div className="flex items-center gap-2.5 pb-1.5">
-              <span className="flex size-[30px] shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-2"><Icon name={e.id === "persona" ? "sparkles" : "extension"} size={15} /></span>
-              <span className="min-w-0 truncate text-[14px] font-semibold text-ink">{e.name}</span>
-              <span className="ml-auto shrink-0 text-[12.5px] text-ink-3">{e.line}</span>
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-control bg-field text-ink-2"><Icon name={e.id === "persona" ? "sparkles" : "extension"} size={15} /></span>
+              <span className="min-w-0 truncate text-card-title font-semibold text-ink">{e.name}</span>
+              <span className="ml-auto shrink-0 text-label text-ink-3">{e.line}</span>
             </div>
             <ul>
               {mine.map((s, i) => {
@@ -216,12 +327,12 @@ function Tree({ graph, pick, onPick }: { graph: SourcesGraph; pick: GraphPick; o
                 return (
                   <li key={s.id} className="relative">
                     {/* the trunk from the extension down to this row, then its elbow; under it, the trunk to the rows below */}
-                    <span aria-hidden className="absolute top-[-8px] left-[14px] h-[calc(50%+8px)] w-3 rounded-bl-[8px] border-b-[1.5px] border-l-[1.5px]" style={{ borderColor: lit ? "var(--accent)" : s.reading ? LINK : LINK_IDLE }} />
+                    <span aria-hidden className="absolute top-[-8px] left-[14px] h-[calc(50%+8px)] w-3 rounded-bl-control border-b-[1.5px] border-l-[1.5px]" style={{ borderColor: lit ? "var(--accent)" : s.reading ? LINK : LINK_IDLE }} />
                     {below.length > 0 && <span aria-hidden className="absolute top-[calc(50%-8px)] bottom-[-8px] left-[14px] border-l-[1.5px]" style={{ borderColor: below.some((b) => b.reading) ? LINK : LINK_IDLE }} />}
                     <button type="button" onClick={() => onPick({ kind: "source", id: s.id })} aria-pressed={lit}
-                      className="flex min-h-11 w-full items-center gap-2 rounded-[8px] py-1.5 pr-1 pl-[34px] text-left hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent">
-                      <span className="shrink-0 rounded-full bg-inset px-2 py-0.5 text-[12px] text-ink-2 shadow-[0_0_0_1px_var(--line-strong)]">{r?.direct ? t("subscriptions.graph_direct_short") : r?.title}</span>
-                      <span className={cx("min-w-0 truncate text-[14px] font-medium", lit ? "text-accent" : "text-ink")}>{s.name}</span>
+                      className="flex min-h-11 w-full items-center gap-2 rounded-control py-1.5 pr-1 pl-[34px] text-left hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent">
+                      <span className="shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta text-ink-2 shadow-hairline">{r?.direct ? t("subscriptions.graph_direct_short") : r?.title}</span>
+                      <span className={cx("min-w-0 truncate text-meta font-medium", lit ? "text-accent" : "text-ink")}>{s.name}</span>
                       {s.badge?.text && <Badge badge={s.badge} />}
                       <span className="ml-auto flex shrink-0 gap-1.5">
                         {(["inbox", "kb"] as const).map((d) => (
@@ -253,32 +364,39 @@ function Details({ graph, source, assistant, across, onOpen, onAsk, onClose }: {
     [t("subscriptions.graph_col_destination"), to],
   ];
   const ask = source.ask ? askText(source.ask) : undefined;
+  const statusPill = source.badge?.text ? (
+    <Badge badge={source.badge} />
+  ) : (
+    <Pill tone={source.reading ? "green" : undefined}>
+      {t(source.reading ? "subscriptions.graph_reading" : "subscriptions.graph_paused")}
+    </Pill>
+  );
   const actions = (
-    <div className={cx("flex gap-2", across && "shrink-0")}>
-      <button type="button" onClick={() => onOpen(source.state)} className={cx("h-8 whitespace-nowrap rounded-control bg-field px-3 text-[13px] font-medium text-ink hover:bg-hover-2", !across && "flex-1")}>
+    <div className={cx("flex flex-wrap gap-2", across ? "shrink-0" : "flex-col sm:flex-row")}>
+      <Button tone="secondary" onClick={() => onOpen(source.state)} className={cx("whitespace-nowrap", !across && "min-h-11 w-full sm:w-auto sm:flex-1")}>
         {t("subscriptions.graph_open")}
-      </button>
+      </Button>
       {ask && (
-        <button type="button" onClick={() => onAsk(ask)} className={cx("h-8 whitespace-nowrap rounded-control bg-accent px-3 text-[13px] font-medium text-white hover:opacity-90", !across && "flex-1")}>
+        <Button tone="accent" onClick={() => onAsk(ask)} className={cx("whitespace-nowrap", !across && "min-h-11 w-full sm:w-auto sm:flex-1")}>
           {assistant ? t("subscriptions.graph_ask", { name: assistant }) : t("subscriptions.graph_ask_assistant")}
-        </button>
+        </Button>
       )}
     </div>
   );
   if (across)
     return (
       <div className="flex flex-col gap-2.5">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Icon name={sourceGlyph(source)} size={16} className="shrink-0" style={{ color: hue(source.color) }} />
-          <h2 className="min-w-0 truncate text-[15px] font-semibold text-ink">{source.name}</h2>
-          {source.badge?.text && <Badge badge={source.badge} />}
+          <h2 className="min-w-0 truncate text-card-title font-semibold text-ink">{source.name}</h2>
+          {statusPill}
           <span className="flex-1" />
           {actions}
           <button type="button" onClick={onClose} aria-label={t("subscriptions.graph_close")} className="flex size-7 shrink-0 items-center justify-center rounded-full text-ink-3 hover:bg-hover">
             <Icon name="x" size={13} />
           </button>
         </div>
-        <p className="flex flex-wrap items-center gap-x-1.5 text-[13px] text-ink">
+        <p className="flex flex-wrap items-center gap-x-1.5 text-meta text-ink">
           {steps.map(([k, v], i) => (
             <span key={k} className="inline-flex items-center gap-1.5">
               {i > 0 && <Icon name="chevronRight" size={11} className="text-ink-3" />}
@@ -287,16 +405,16 @@ function Details({ graph, source, assistant, across, onOpen, onAsk, onClose }: {
             </span>
           ))}
         </p>
-        <p className="text-[12.5px] leading-relaxed text-ink-2">{source.line}</p>
-        {dup && <p className="rounded-[8px] px-2.5 py-2 text-[12px] leading-relaxed" style={{ background: hueTint("orange"), color: "var(--orange)" }}>{t("subscriptions.graph_duplicate", { name: dup })}</p>}
+        <p className="text-label leading-relaxed text-ink-2">{source.line}</p>
+        {dup && <p className="rounded-control px-2.5 py-2 text-label leading-relaxed" style={{ background: hueTint("orange"), color: "var(--orange)" }}>{t("subscriptions.graph_duplicate", { name: dup })}</p>}
       </div>
     );
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-start gap-2">
         <Icon name={sourceGlyph(source)} size={17} className="mt-0.5 shrink-0" style={{ color: hue(source.color) }} />
-        <h2 className="min-w-0 flex-1 text-[15px] leading-snug font-semibold text-ink">{source.name}</h2>
-        {source.badge?.text && <Badge badge={source.badge} />}
+        <h2 className="min-w-0 flex-1 text-card-title leading-snug font-semibold text-ink">{source.name}</h2>
+        {statusPill}
         <button type="button" onClick={onClose} aria-label={t("subscriptions.graph_close")} className="-mt-1 -mr-1 flex size-7 shrink-0 items-center justify-center rounded-full text-ink-3 hover:bg-hover">
           <Icon name="x" size={13} />
         </button>
@@ -308,12 +426,12 @@ function Details({ graph, source, assistant, across, onOpen, onAsk, onClose }: {
               <span className="mt-1.5 size-2 rounded-full bg-accent" />
               {i < steps.length - 1 && <span className="w-0.5 flex-1 bg-accent opacity-50" />}
             </span>
-            <span className="pb-2"><span className="block text-[11.5px] text-ink-3">{k}</span><span className="block text-[13px] font-medium text-ink">{v}</span></span>
+            <span className="pb-2"><span className="block text-submeta text-ink-3">{k}</span><span className="block text-meta font-medium text-ink">{v}</span></span>
           </li>
         ))}
       </ol>
-      <p className="border-t border-line pt-2.5 text-[12.5px] leading-relaxed text-ink-2">{source.line}</p>
-      {dup && <p className="rounded-[8px] px-2.5 py-2 text-[12px] leading-relaxed" style={{ background: hueTint("orange"), color: "var(--orange)" }}>{t("subscriptions.graph_duplicate", { name: dup })}</p>}
+      <p className="border-t border-line pt-2.5 text-label leading-relaxed text-ink-2">{source.line}</p>
+      {dup && <p className="rounded-control px-2.5 py-2 text-label leading-relaxed" style={{ background: hueTint("orange"), color: "var(--orange)" }}>{t("subscriptions.graph_duplicate", { name: dup })}</p>}
       {actions}
     </div>
   );

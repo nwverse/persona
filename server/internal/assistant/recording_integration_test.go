@@ -572,15 +572,6 @@ func TestAttendeeCheckFleet(t *testing.T) {
 	if h.TurnSettling("mac", "s1", time.Now().Add(time.Minute)) {
 		t.Fatal("its push decided, still settling")
 	}
-	if h.IsWorkMachine("mac") {
-		t.Fatal("a personal computer reads as work")
-	}
-	ft.d.mu.Lock()
-	ft.d.machines["mac"].trust = "work"
-	ft.d.mu.Unlock()
-	if !h.IsWorkMachine("mac") {
-		t.Fatal("a work computer does not read as work")
-	}
 }
 
 // Before the upgrade only the caller (403) and the knowledge base (503) refuse the socket.
@@ -803,6 +794,16 @@ func TestMeetingPhotoDeletedBeforeKBGet(t *testing.T) {
 	m.upload(meetingRec, 1, map[string]any{"title": "Design review", "complete": true, "ended_at": time.Now().UTC().Format(time.RFC3339),
 		"segments": []map[string]any{{"start": 0, "end": 9, "text": "We keep the cap."}}})
 	m.addPhoto(meetingRec, photoBody(t, photoOne, 5, map[string]any{"text": "PHOTO-ONLY-WORDS"}))
+	// The photo event's read of the model finishes before it is broadcast. Wait for that event before replacing the
+	// fake model, rather than racing the real meeting_live timer.
+	waitFor(t, "meeting_live photo event", func() bool {
+		for _, ev := range m.f.liveEventsOf(meetingRec) {
+			if changed, ok := ev["changed"].([]any); ok && slices.Contains(changed, kb.PartPhotos) {
+				return true
+			}
+		}
+		return false
+	})
 	m.minutesFor(meetingRec, `{"title":"Design review","headline":"The cap stays","conclusions":[{"text":"We **keep** the cap","line":1}],`+
 		`"topics":[{"title":"Board","points":[{"text":"PHOTO-ONLY-WORDS","photo":1}]},`+
 		`{"title":"Export","points":[{"text":"Entries over the cap are **dropped**","line":1}],"decisions":[{"text":"We keep the cap","line":1}]}],`+

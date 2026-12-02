@@ -1,20 +1,51 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
+
+func TestRepositoryReferenceTransportsForMirrorAndWorkspace(t *testing.T) {
+	const ssh = "ssh://git@code.example.test:2222/Team/App.git"
+	identity, err := repository.Parse(ssh, repository.ReferenceProvider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{}
+	for _, tc := range []struct {
+		transport string
+		allowed   bool
+	}{
+		{ssh, true},
+		{identity.CanonicalURL, true},
+		{"https://code.example.test/Team/Other", false},
+		{"ssh://other@code.example.test:2222/Team/App.git", false},
+		{identity.CanonicalURL + "?token=secret", false},
+	} {
+		input := repository.PreparationRepository{SourceSnapshot: repository.SourceSnapshot{Identity: identity, CloneURL: tc.transport}}
+		if got := n.repoMirrorSourceAllowed(identity, tc.transport); got != tc.allowed {
+			t.Errorf("mirror transport %q: allowed %v, want %v", tc.transport, got, tc.allowed)
+		}
+		if got := n.workspaceSourceAllowed(input); got != tc.allowed {
+			t.Errorf("workspace transport %q: allowed %v, want %v", tc.transport, got, tc.allowed)
+		}
+	}
+}
 
 func repoMirrorCall[R any](t *testing.T, n *Node, method string, req any) R {
 	t.Helper()
@@ -176,9 +207,15 @@ func TestRepoMirrorEnsureTTLPruneStatusAndRemove(t *testing.T) {
 	}
 }
 
-func TestRepoMirrorSingleFlightCoalescing(t *testing.T) {
+func TestConcurrentBackendWorkspacePreparesShareOneColdMirrorFetch(t *testing.T) {
 	home := workspaceTemp(t)
 	remote := workspaceRemote(t, "main")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var fetchCount atomic.Int32
@@ -202,38 +239,37 @@ func TestRepoMirrorSingleFlightCoalescing(t *testing.T) {
 	}
 
 	req := repository.MirrorEnsureRequest{
-		RepoID:   "repo_shared",
-		Identity: testRepoIdentity(t, "shared"),
+		RepoID:   "web",
+		Identity: testRepoIdentity(t, "web"),
 		CloneURL: remote,
 	}
 
-	var wg sync.WaitGroup
-	results := make([]repository.MirrorInfo, 2)
-	errs := make([]error, 2)
+	var results [2]repository.MirrorInfo
+	var errs [2]error
+	wg.Go(func() { results[0], errs[0] = n.ensureRepoMirror(ctx, req) })
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		results[0], errs[0] = n.ensureRepoMirror(t.Context(), req)
-	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first workspace never entered the mirror fetch")
+	}
+	wg.Go(func() { results[1], errs[1] = n.ensureRepoMirror(ctx, req) })
 
-	// Wait deterministically until the first ensure is inside fetch, then launch a concurrent ensure.
-	<-entered
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		results[1], errs[1] = n.ensureRepoMirror(t.Context(), req)
-	}()
-
-	// Wait deterministically until the second caller has joined the in-flight map (waiters == 2).
+	// Hold the cold fetch until both preparations have joined it.
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
 	for {
 		n.repoMirrors.mu.Lock()
-		f := n.repoMirrors.flights["repo_shared"]
+		f := n.repoMirrors.flights[string(req.RepoID)]
 		joined := f != nil && f.waiters == 2
 		n.repoMirrors.mu.Unlock()
 		if joined {
 			break
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("second workspace never joined the in-flight mirror fetch")
 		}
 	}
 	close(release)
@@ -253,6 +289,161 @@ func TestRepoMirrorSingleFlightCoalescing(t *testing.T) {
 	if results[0].Coalesced || !results[1].Coalesced {
 		t.Fatalf("expected caller 0 Coalesced=false, caller 1 Coalesced=true; got %v, %v", results[0].Coalesced, results[1].Coalesced)
 	}
+
+	// Take the upstream offline after preflight. Both real workspace prepares must use the shared mirror.
+	if err := os.Rename(remote, filepath.Join(workspaceTemp(t), "offline")); err != nil {
+		t.Fatal(err)
+	}
+	source := workspacePlan(t, home, repository.LayoutRoot, remote).Source
+	var preparations [2]taskworkspace.Record
+	for i, todoID := range []string{"todo_first", "todo_second"} {
+		source.TodoID, source.Repositories.TodoID = todoID, todoID
+		preview := workspacenaming.Resolve(source, workspacenaming.NodeContext{Home: home, PersonaHome: n.dir})
+		if preview.Plan == nil {
+			t.Fatal(preview)
+		}
+		raw, err := json.Marshal(taskworkspace.Request{
+			WorkspaceID: "ws_" + todoID,
+			OperationID: "op_" + todoID,
+			Plan:        *preview.Plan,
+			MirrorRepos: []string{string(req.RepoID)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() {
+			out, err := n.handle(ctx, "task.workspace.prepare", raw)
+			errs[i] = err
+			if err == nil {
+				preparations[i] = out.(taskworkspace.Record)
+			}
+		})
+	}
+	wg.Wait()
+	for i, prep := range preparations {
+		if errs[i] != nil || prep.Error != nil || prep.State != "ready" || len(prep.Repositories) != 1 ||
+			prep.Repositories[0].ResolvedCommit != results[i].HeadCommit {
+			t.Fatalf("workspace %d did not prepare from the shared mirror: %+v, %v", i, prep, errs[i])
+		}
+	}
+	if fetchCount.Load() != 1 {
+		t.Fatalf("expected one mirror fetch across both workspace preparations, got %d", fetchCount.Load())
+	}
+}
+
+func TestRepoMirrorLogsGitStderrOnSourceFailure(t *testing.T) {
+	dir := workspaceTemp(t)
+	var logs bytes.Buffer
+	n := &Node{logger: log.New(&logs, "", 0)}
+	missing := filepath.Join(dir, "missing-remote.git")
+	req := repository.MirrorEnsureRequest{CloneURL: missing}
+	_, err := n.runMirrorSourceGit(t.Context(), req, taskworkspace.GitTimeout, dir, filepath.Join(dir, "hooks"), "ls-remote", "--", missing, "HEAD")
+	if err == nil || err.Error() != "mirror ls-remote failed" {
+		t.Fatalf("expected public mirror failure, got %v", err)
+	}
+	if got := strings.ToLower(logs.String()); !strings.Contains(got, "repo mirror: git ls-remote failed") || !strings.Contains(got, "fatal:") {
+		t.Fatalf("expected Git stderr in node log, got %q", got)
+	}
+}
+
+func TestRepoMirrorFetchDeadlines(t *testing.T) {
+	home := workspaceTemp(t)
+	remote := workspaceRemote(t, "main")
+	var remaining time.Duration
+	n := &Node{
+		home: home,
+		dir:  filepath.Join(home, ".persona"),
+		repoMirrors: repoMirrorManager{
+			beforeFetch: func(ctx context.Context, _ string) error {
+				deadline, _ := ctx.Deadline()
+				remaining = time.Until(deadline)
+				return nil
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name, repoID string
+		override     time.Duration
+		min, max     time.Duration
+	}{
+		{"cold creation", "repo_web", 0, 9 * time.Minute, 10 * time.Minute},
+		{"incremental refresh", "repo_web", 0, time.Minute, 2 * time.Minute},
+		{"cold override", "repo_api", 30 * time.Second, 20 * time.Second, 30 * time.Second},
+		{"incremental override", "repo_api", 30 * time.Second, 20 * time.Second, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n.repoMirrors.fetchTimeout = tc.override
+			info := repoMirrorCall[repository.MirrorInfo](t, n, repository.MethodRepoMirrorEnsure, repository.MirrorEnsureRequest{
+				RepoID:   repository.RepositoryID(tc.repoID),
+				Identity: testRepoIdentity(t, "web"),
+				CloneURL: remote,
+				Force:    true,
+			})
+			if !info.Fetched || remaining < tc.min || remaining > tc.max {
+				t.Fatalf("fetch with %v remaining, want a completed fetch with deadline in [%v, %v]", remaining, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+func TestRepoMirrorCommandBudgetStartsAfterAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const upstream = "https://example.com/team/repo.git"
+		const timeout = repoMirrorFetchTimeout
+		ctx, cancel := context.WithTimeout(t.Context(), 4*timeout)
+		defer cancel()
+		release := make(chan struct{})
+		holder := make(chan error, 1)
+		commandBudget := make(chan time.Duration, 1)
+		n := &Node{repoMirrors: repoMirrorManager{
+			beforeFetch: func(ctx context.Context, _ string) error {
+				deadline, _ := ctx.Deadline()
+				commandBudget <- time.Until(deadline)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}}
+		go func() {
+			_, err := n.remoteFetches.run(ctx, upstream, func(ctx context.Context) (string, error) {
+				select {
+				case <-release:
+					return "", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			})
+			holder <- err
+		}()
+		synctest.Wait()
+
+		done := make(chan error, 1)
+		req := repository.MirrorEnsureRequest{RepoID: "repo", CloneURL: upstream}
+		go func() {
+			_, err := n.runMirrorSourceGit(ctx, req, timeout, "", "", "fetch", "origin")
+			done <- err
+		}()
+		<-time.After(2 * timeout)
+		synctest.Wait()
+		if len(commandBudget) != 0 || len(done) != 0 {
+			t.Fatal("mirror command started or reached its command deadline while queued")
+		}
+		close(release)
+		if err := <-holder; err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-commandBudget:
+			if got != timeout {
+				t.Fatalf("mirror command budget after admission = %v, want %v", got, timeout)
+			}
+		case err := <-done:
+			t.Fatalf("mirror exited before running the admitted command: %v", err)
+		}
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("mirror command error = %v with outer context error %v", err, ctx.Err())
+		}
+		assertRemoteFetchIdle(t, &n.remoteFetches)
+	})
 }
 
 func TestRepoMirrorValidationRejectsTraversalAndSymlinks(t *testing.T) {
@@ -262,13 +453,13 @@ func TestRepoMirrorValidationRejectsTraversalAndSymlinks(t *testing.T) {
 
 	for _, badID := range []string{"", "../escape", "a/b", "CON", "repo..bad", ".hidden"} {
 		if _, err := n.ensureRepoMirror(t.Context(), repository.MirrorEnsureRequest{
-			RepoID:   badID,
+			RepoID:   repository.RepositoryID(badID),
 			Identity: testRepoIdentity(t, "web"),
 			CloneURL: remote,
 		}); err == nil {
 			t.Errorf("expected invalid repo_id %q to fail ensure", badID)
 		}
-		if _, err := n.removeRepoMirror(t.Context(), repository.MirrorRemoveRequest{RepoID: badID}); err == nil {
+		if _, err := n.removeRepoMirror(t.Context(), repository.MirrorRemoveRequest{RepoID: repository.RepositoryID(badID)}); err == nil {
 			t.Errorf("expected invalid repo_id %q to fail remove", badID)
 		}
 	}

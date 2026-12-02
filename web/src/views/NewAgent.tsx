@@ -4,7 +4,7 @@
 // engine come with it; views/NewAgentModel.tsx), where the profile's presets (#2225), the thinking effort and Claude Code's
 // ultracode switch (#3428: off each time, never remembered) also are. On top, the recent setups (#2134): a tap fills every
 // field with one that started an agent before, and never starts.
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubLabel } from "../lib/mesh";
 import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../lib/api";
 import { defaultManager, otherManager, useKnownDefault } from "../lib/manager-choice";
@@ -29,10 +29,13 @@ import { agentId, providerAgent } from "../lib/agent-kind";
 import { modelPurpose, modelSummary, type ModelBinding } from "../lib/model-config";
 import { formatFollowDetail, resolveFollowBinding, resolvedStartModel } from "../lib/new-agent-follow";
 import {
-  defaultModel, effortChoices, effortRule, fitEffort, followedBinding, inlineTextStart, launcherAgent, listedModel, listedModes, machineLaunchers, nativeOmpStart, pickerLauncher, startCatalogHost, startPicks, tierLeftOut, type PickerTier,
-  type UnavailableLauncher,
+  defaultModel, effortChoices, effortRule, fitEffort, followedBinding, inlineTextStart, launcherAgent, listedModel, listedModes, machineLaunchers, nativeOmpStart, pickerLauncher, startCatalogHost, startPicks, tierLeftOut, type OrchestratorConfig, type PickerTier,
+  type MachineLaunchers, type UnavailableLauncher,
 } from "../lib/launcher-models";
+import { OrchestratorPickers } from "./settings/OrchestratorPickers";
+import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults, validateRoleModelInput } from "../lib/orchestrator-models";
 import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
+import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
 import { BYPASS_MODE, BYPASS_WARNING, effortTitle, listedModeOption, modeTitle, PERMISSION_MODES } from "../lib/session-actions";
@@ -40,7 +43,7 @@ import {
   clearRecentSetups, forgetSetup, formHolds, loadRecentSetups, machineModel, recentCards, rememberSetup, setupKey, setupTime, type RecentCard, type RecentSetup,
 } from "../lib/recent-setups";
 import { baseName, shortPath } from "../lib/format";
-import { orderRecentFolders, pathBreadcrumbs } from "../lib/folder-picker";
+import { isWindowsDriveRoot, normalizeWindowsFolder, orderRecentFolders, pathBreadcrumbs } from "../lib/folder-picker";
 import { startingWith, typedFolder } from "../lib/typed-folder";
 import { addAgentWorktree, agentBranch, agentNameHint, suggestedPath, worktreeStatus, type WorktreeStatus } from "../lib/worktree";
 import { getState, useStore } from "../lib/store";
@@ -49,7 +52,7 @@ import { Button, cx, Dialog, IconButton, Menu, Spinner, Switch, toast, useMenu }
 import { SegmentedTrack } from "../ui/Segmented";
 import { Pill } from "./settings/SettingsParts";
 import { startBlocked, ultracodeStartOffered } from "../lib/ultracode";
-import { UltracodeStartRow } from "./chat/Ultracode";
+import { UltracodeStartRow } from "./chat/UltracodeControls";
 import { Icon } from "../ui/icons";
 import { ProviderName } from "../ui/ProviderName";
 import { t } from "../i18n";
@@ -58,8 +61,8 @@ import { useScopedMachines } from "../lib/current-assistant";
 import { currentHosts, engineName, startHosts } from "../lib/engines";
 import { CODEX_APP_SOURCE, projectsFolder, startsInDesktopApp } from "../lib/desktop-start";
 import { initialLauncher, launcherBlock } from "../lib/launcher-health";
+import { opensAsOrcaChat, type DefaultOpens } from "../lib/orca-chat";
 import { navigate } from "../lib/router";
-import { hasFinePointer } from "../lib/viewport";
 import { providersPath } from "../lib/readiness";
 import { settingsHref } from "./settings/nav";
 import { LauncherBlockedHelp } from "./LauncherBlockedHelp";
@@ -67,6 +70,7 @@ import { launcherTitle, namedLauncher, namesFromProviders, providerIdNote, provi
 import { WorkSessionForm } from "./WorkSessionForm";
 import { NewAgentModel, useModelList } from "./NewAgentModel";
 import { ExecutionCheck } from "./execution/ExecutionCheck";
+import { useNewAgentSlots } from "../core/NewAgentSlots";
 import { ProjectDocumentContext, ProjectDocumentSource, projectDocumentText, type ProjectDocumentSnapshot } from "./NewAgentProjectDocument";
 
 // The terminal engines a document's start goes to as its first message, as any first message does: Orca's terminals too
@@ -100,6 +104,8 @@ interface Dirs {
   recent?: { path: string; name: string; last_used?: string }[];
 }
 
+interface DriveRoot { path: string; label: string }
+
 type NewAgentProps = { open: boolean; onClose: () => void; preset?: NewAgentPreset | null };
 
 export function NewAgent(props: NewAgentProps) {
@@ -116,6 +122,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const none = loaded && machines.length === 0;
   const adding = useAddComputer();
   const [mid, setMid] = useState(() => localStorage.getItem("new.machine") ?? "");
+  const picked = online.find((m) => m.id === mid);
+  const windowsMachine = picked?.os?.toLowerCase() === "windows";
   const [cwd, setCwd] = useState("");
   // The folder was picked in this opening (typed, a row, a card, a page's own), not filled in from the last start: a start
   // in a desktop app with none is a temporary session (lib/desktop-start.ts, #5480), as on iOS.
@@ -141,8 +149,17 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [modelDefault, setModelDefault] = useState("");
   // "Models"' "New agent" as it applies now (provider, model, effort); null: the hub has no model configuration
   const [configured, setConfigured] = useState<ModelBinding | null>(null);
-  const [loadingModels, setLoadingModels] = useState(false);
+  const [readingLaunchers, setLoadingModels] = useState(false);
+  // the launchers of the host the start opens in being read (#19313): the form waits as it does for the computer's
+  const [readingHost, setReadingHost] = useState(false);
+  const loadingModels = readingLaunchers || readingHost;
   const [launchersOf, setLaunchersOf] = useState(""); // the machine `launchers` and `configured` are for
+  // the engine host `launchers` are for ("": the computer's default, lib/new-agent-host.ts), the lists read in this opening
+  // by computer and host, and the configuration read with the computer's list, which a host's default resolves against
+  const [launchersHost, setLaunchersHost] = useState("");
+  const [hostAttempt, setHostAttempt] = useState(0); // Retry of a host's list that could not be read
+  const hostLists = useRef(new Map<string, MachineLaunchers>());
+  const purposeRead = useRef<Awaited<ReturnType<typeof modelPurpose>> | null>(null);
   // the computer whose launchers couldn't be read, and why (#10952): the pill says so and a click reads them again
   const [unread, setUnread] = useState<{ mid: string; reason: string } | null>(null);
   const readLaunchersAgain = useRef(() => {});
@@ -151,14 +168,21 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // this start's model (an id from the list; "": the default) and effort ("": the launcher's), never saved
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
+  const [orchestrator, setOrchestrator] = useState<OrchestratorConfig | undefined>(undefined);
+  const [executionRoute, setExecutionRoute] = useState<{ runtime?: string; channel?: string }>({});
+  useEffect(() => setExecutionRoute({}), [mid]);
+  const explicitRoute = !launcher && Boolean(executionRoute.runtime || executionRoute.channel);
   // the presets this computer offers (tiers of the profile in use), and the one picked: it fills the launcher, model and
   // effort as picking them by hand would; a pick by hand after it unmarks it. Never saved.
   const [tiers, setTiers] = useState<PickerTier[]>([]);
   const [tier, setTier] = useState<PickerTier | null>(null);
   // the four dimensions' check of what this start runs (views/execution/ExecutionCheck.tsx): blocked disables Start
   const [execBlocked, setExecBlocked] = useState(false);
-  // a launcher picked on the computer chosen before that this one can't run (#5104): the form went back to the default
-  const [dropped, setDropped] = useState<{ name: string; computer: string } | null>(null);
+  // a launcher picked on the computer chosen before that this one can't run (#5104), or that the engine picked in Open in
+  // lacks (`engine`, #19313): the form went back to the default
+  const [dropped, setDropped] = useState<{ name: string; computer: string; engine?: string } | null>(null);
+  // the pick an engine picked in Open in could not keep (#19313): back on one that has its launcher, until another pick
+  const hostCarry = useRef<(ModelChoice & { tier: PickerTier | null }) | null>(null);
   // the lists read again in this opening (once each: a list read since stays as it is)
   const readThisTime = useRef(new Set<string>());
   // ultracode for this start: off whenever the sheet opens, never saved (the server's rule: no choice carries over)
@@ -170,6 +194,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // the mode picked for a launcher that lists its own (Paseo's other providers, #8261): its own ("") or Full access,
   // picked on this sheet and never remembered, so a mode left from a Claude Code start never reaches such a start
   const [providerMode, setProviderMode] = useState("");
+  // where a start that keeps the default opens, as the hub says (#17650, lib/orca-chat.ts); for the computer `launchersOf` names
+  const [defaultOpens, setDefaultOpens] = useState<DefaultOpens | undefined>();
   // Pre-preset mode values so dropping or switching away from a preset restores them without leaking across launchers.
   const presetModeRestore = useRef<{ mode: string; providerMode: string } | null>(null);
   const chooseMode = (next: string) => {
@@ -181,12 +207,20 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     setProviderMode(next);
   };
   const [host, setHost] = useState(""); // the engine host to open in (#2576); "": the machine's default
+  const newAgentSlots = useNewAgentSlots(open, mid);
   const [dirs, setDirs] = useState<Dirs | null>(null);
   // the listed folder's subfolders kept: those starting with this ("": all), for a typed path naming no folder yet
   const [dirsPrefix, setDirsPrefix] = useState("");
   const [browse, setBrowse] = useState("");
   // Browse-first path picker (#14595): Recent folders sit behind a secondary toggle rather than crowding the browser.
   const [folderView, setFolderView] = useState<"browse" | "recent">("browse");
+  const [driveRoots, setDriveRoots] = useState<DriveRoot[]>([]);
+  const [drivesView, setDrivesView] = useState(false);
+  const [driveRootsLoading, setDriveRootsLoading] = useState(false);
+  const [driveRootsError, setDriveRootsError] = useState("");
+  const [driveRootsRetry, setDriveRootsRetry] = useState(0);
+  const driveRequest = useRef(0);
+  const driveMachine = useRef(mid);
   const breadcrumbRef = useRef<HTMLElement>(null);
   // The folder the list follows (#9452, lib/typed-folder.ts): the folder field's text, filled in (the last start's, a card's, a
   // recent row's) or typed once typing pauses. Browsing from the list takes over until the field changes again.
@@ -212,10 +246,23 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // Single-state folder navigation (#14595): navigating in the picker always keeps cwd, breadcrumbs, and subfolders in lockstep.
   const navigateFolder = (dir: string) => {
     clearTimeout(typing.current);
-    pickCwd(dir);
-    setBrowse(dir);
+    const next = windowsMachine ? normalizeWindowsFolder(dir) : dir;
+    pickCwd(next);
+    setBrowse(next);
+    setDrivesView(false);
     setFolderView("browse");
   };
+  const resetDriveChoices = useCallback(() => {
+    driveRequest.current++;
+    setDriveRoots([]);
+    setDriveRootsLoading(false);
+    setDriveRootsError("");
+    setDrivesView(false);
+  }, []);
+  useLayoutEffect(() => {
+    driveMachine.current = mid;
+    resetDriveChoices();
+  }, [mid, resetDriveChoices]);
   const clearCwd = () => {
     setCwd("");
     setCwdPicked(false);
@@ -277,6 +324,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const shownMid = useRef("");
   const choiceNow = useRef<ModelChoice>({ launcher: "", model: "", effort: "" });
   choiceNow.current = { launcher, model, effort };
+  // the preset, list and provider names as they stand, for a host's list read after them (#19313)
+  const tierNow = useRef(tier);
+  tierNow.current = tier;
+  const namesNow = useRef<Named[]>([]);
+  namesNow.current = [...launchers, ...providerNames];
   // the choice was made by hand in this opening (a model, a preset, the follow row): only that one goes along; one a
   // computer's pick merely restored gives way to the next computer's own (#2134)
   const touched = useRef(false);
@@ -284,6 +336,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const carrying = useRef<ModelChoice | null>(null);
   const formTop = useRef<HTMLDivElement>(null);
   const firstMessage = useRef<HTMLTextAreaElement>(null);
+  const advancedOptions = useRef<HTMLDetailsElement>(null);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
 
@@ -304,6 +357,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     }
     submitted.current = false;
     setEffort("");
+    setOrchestrator(undefined);
     setProviderMode("");
     presetModeRestore.current = null;
     setTier(null);
@@ -461,17 +515,21 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     const picked = !runs ? "" : own ? card.model : chosen ? machineModel(loadRecentSetups(), machine, chosen) : "";
     setLauncher(chosen);
     setModel(picked);
+    setOrchestrator(undefined);
   };
 
+  // each opening reads the lists again (#19313): one read for a host here, kept until the sheet closes
+  useEffect(() => { if (open) hostLists.current.clear(); }, [open]);
   useEffect(() => {
     if (!open || !mid) return;
     localStorage.setItem("new.machine", mid);
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
     shownMid.current = mid;
-    const carry = before && before !== mid ? (carrying.current ?? (touched.current ? choiceNow.current : null)) : null;
+    const carry = before && before !== mid ? (carrying.current ?? (touched.current ? (hostCarry.current ?? choiceNow.current) : null)) : null;
     carrying.current = carry;
     touched.current = false;
+    hostCarry.current = null;
     setLaunchers([]);
     setSkipped([]);
     setProviderNames([]);
@@ -481,6 +539,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     // nothing of the computer before goes to this one unless restoreLauncher puts it back (a read that fails leaves none)
     setLauncher("");
     setModel("");
+    setOrchestrator(undefined);
     setTiers([]);
     setTier(null);
     presetModeRestore.current = null;
@@ -507,7 +566,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           setLaunchers(ls);
           setSkipped(r.unavailable ?? []);
           setTiers(r.tiers ?? []);
+          setDefaultOpens(r.default_opens);
           setLaunchersOf(mid);
+          // the computer's default host's list: Open in reads another host's after it, and this one again from here
+          setLaunchersHost("");
+          hostLists.current.set(hostListKey(mid, ""), r);
+          purposeRead.current = config;
           setUnified(hasUnified);
           setConfigured(effective);
           if (config) {
@@ -555,7 +619,9 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const launchersFailed = unread?.mid === mid ? unread.reason : "";
   // Retry, from the pill or the line under the box: the line goes while it reads, so the caret goes to the message box
   const retryLaunchers = () => {
-    readLaunchersAgain.current();
+    // only the list of the host picked in Open in failed (#19313): that one again, the computer's and the choice kept
+    if (launchersOf === mid && launchersHost !== listHost) setHostAttempt((n) => n + 1);
+    else readLaunchersAgain.current();
     firstMessage.current?.focus({ preventScroll: true });
   };
 
@@ -565,13 +631,77 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const followed = followedBinding(launcher, unified ? configured : null);
   const listLauncher = launchersOf === mid ? pickerLauncher(launcher, followed) : "";
   const listEntry = launchers.find((l) => l.name === listLauncher);
-  const desktopStart = startsInDesktopApp(listEntry);
+  const desktopStart = !explicitRoute && startsInDesktopApp(listEntry);
   const opensIn = desktopStart ? undefined : workspace?.host ?? (host || undefined);
-  const picked = online.find((m) => m.id === mid);
   const hosts = picked ? startHosts(picked) : [];
   const hostDefault = picked ? currentHosts(picked).default : "";
   const startHost = workspace?.host ?? (host || hostDefault);
   const catalogHost = startCatalogHost(listEntry, opensIn, startHost);
+  // The list follows the engine the start opens in (#19313, lib/new-agent-host.ts): Open in, or a workspace of another
+  // engine, reads that host's launchers once per computer and host in this opening. Meanwhile the list and choice shown
+  // stay, the pill and Start waiting; then a pick the new list has stays, one it lacks gives way to that host's default
+  // (said under the box), and comes back on a host that has it until something else is picked.
+  const listHost = listedHost(startHost, hostDefault);
+  useEffect(() => {
+    if (!open || !mid || launchersOf !== mid || readingLaunchers || launchersHost === listHost) return;
+    const take = (r: MachineLaunchers) => {
+      const ls = r.launchers ?? [];
+      const config = purposeRead.current;
+      const hasUnified = config !== null || Boolean(r.default);
+      const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
+      const names = namesNow.current;
+      setLaunchers(ls);
+      setSkipped(r.unavailable ?? []);
+      setTiers(r.tiers ?? []);
+      setDefaultOpens(r.default_opens);
+      setUnified(hasUnified);
+      setConfigured(effective);
+      setLaunchersHost(listHost);
+      const carried = hostCarry.current;
+      const held = carried ?? { ...choiceNow.current, tier: tierNow.current };
+      const fits = hostListChoice(held.launcher, Boolean(carried), ls);
+      if (fits === "keep") return;
+      if (fits === "restore") {
+        hostCarry.current = null;
+        setDropped(null);
+        setLauncher(held.launcher);
+        setModel(held.model);
+        setEffort(held.effort);
+        setTier(held.tier);
+        return;
+      }
+      hostCarry.current = held;
+      setDropped({ name: launcherTitle(held.launcher, names), computer: picked?.name ?? mid, engine: engineName(listHost || hostDefault, picked) });
+      setLauncher(effective !== null ? "" : initialLauncher(null, ls));
+      setModel("");
+      setEffort("");
+      setTier(null);
+      setOrchestrator(undefined);
+    };
+    const key = hostListKey(mid, listHost);
+    const known = hostLists.current.get(key);
+    setUnread(null); // a host's list that failed before is not this one
+    if (known) {
+      take(known);
+      return;
+    }
+    const controller = new AbortController();
+    setReadingHost(true);
+    machineLaunchers(mid, { host: listHost || undefined, signal: controller.signal })
+      .then((r) => {
+        if (controller.signal.aborted) return;
+        hostLists.current.set(key, r);
+        take(r);
+      })
+      // said as the computer's are (#10952): Retry reads the computer's list again, then this host's
+      .catch((e) => { if (!controller.signal.aborted) setUnread({ mid, reason: errorText(e) }); })
+      .finally(() => { if (!controller.signal.aborted) setReadingHost(false); });
+    return () => {
+      controller.abort();
+      setReadingHost(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- read when the host, the computer or its list changes, or on Retry
+  }, [open, mid, listHost, launchersOf, readingLaunchers, launchersHost, hostAttempt]);
   useEffect(() => {
     if (!open || !mid || !listLauncher) return;
     const key = JSON.stringify([mid, listLauncher, catalogHost]);
@@ -581,13 +711,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const models = useModelList(open ? mid : "", listLauncher, catalogHost);
   // an older hub has no list (null): no model is picked
   useEffect(() => {
-    if (models.list === null) setModel("");
-  }, [models.list]);
+    if (!explicitRoute && !tier && models.list === null) setModel("");
+  }, [models.list, tier, explicitRoute]);
   // A choice made by hand (a model or the follow row picked in the panel, a preset, Try anyway): the launcher, model and
   // effort it runs on. A preset is marked until something else is picked (picking its own setup again keeps it).
   const pickModel = (c: ModelChoice, preset: PickerTier | null = null) => {
     touched.current = true;
     carrying.current = null;
+    hostCarry.current = null;
     setHelpFor("");
     setDropped(null);
     const changed = c.launcher !== launcher || c.model !== model || c.effort !== effort;
@@ -597,14 +728,21 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       setProviderMode(presetModeRestore.current.providerMode);
       presetModeRestore.current = null;
     }
+    setExecutionRoute({ runtime: c.runtime, channel: c.channel });
     setLauncher(c.launcher);
     setModel(c.model);
-    setEffort(c.effort);
+    if (preset) {
+      setOrchestrator(normalizeOrchestratorConfig(preset.orchestrator));
+    } else if (c.launcher !== launcher || (c.model && !isOrchestratorModelId(c.model))) {
+      setOrchestrator(undefined);
+    }
+    setEffort(isOrchestratorModelId(c.model) ? "" : c.effort);
   };
   // a preset: the launcher, model, effort and optional permission mode it fills in (the model is checked once the list is in)
   const pickTier = (x: PickerTier) => {
     const base = presetModeRestore.current ?? { mode, providerMode };
     pickModel({ launcher: x.launcher, model: x.model ?? "", effort: x.effort ?? "" }, x);
+    setOrchestrator(normalizeOrchestratorConfig(x.orchestrator));
     const targetLauncher = launchers.find((l) => l.name === x.launcher);
     const targetAgent = launcherAgent(x.launcher, launchers, undefined);
     const { agyModes: targetAgyModes, claudeModes: targetClaudeModes, providerModes: targetProviderModes } = launcherPermissionKinds(targetAgent, targetLauncher);
@@ -627,11 +765,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       presetModeRestore.current = null;
     }
   };
-  const followDefault = () => pickModel({ launcher: "", model: "", effort: "" });
+  const followDefault = () => {
+    pickModel({ launcher: "", model: "", effort: "" });
+    setOrchestrator(undefined);
+  };
 
   // Where it opens, when the machine enables more than one engine (#2576).
   useEffect(() => { setHost(""); }, [open, mid]);
-  const agent = launcherAgent(listLauncher, launchers, models.list);
+  const agent = explicitRoute && executionRoute.runtime ? executionRoute.runtime : launcherAgent(listLauncher, launchers, models.list);
   const nativeOmp = nativeOmpStart(agent, listEntry, startHost);
   const previousCatalog = useRef({ host: opensIn, nativeOmp, launcher: listLauncher, agent });
   useLayoutEffect(() => {
@@ -720,7 +861,41 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const nearPath = near?.path;
   const nearPrefix = near?.prefix ?? "";
   useEffect(() => {
-    if (!open || !mid || workspace) return;
+    if (!open || !mid || !windowsMachine || workspace) {
+      if (!windowsMachine) {
+        driveRequest.current++;
+        setDriveRoots([]);
+        setDriveRootsLoading(false);
+        setDriveRootsError("");
+        setDrivesView(false);
+      }
+      return;
+    }
+    const machine = mid;
+    const request = ++driveRequest.current;
+    setDriveRoots([]);
+    setDriveRootsLoading(true);
+    setDriveRootsError("");
+    const controller = new AbortController();
+    api<{ roots?: { label?: string; path?: string; kind?: string }[] }>(`/machines/${enc(mid)}/files/roots`, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || request !== driveRequest.current || driveMachine.current !== machine) return;
+        setDriveRoots((res.roots ?? []).flatMap((root) => root.kind === "drive" && root.path
+          ? [{ path: normalizeWindowsFolder(root.path), label: root.label?.trim() || root.path }]
+          : []));
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || request !== driveRequest.current || driveMachine.current !== machine || isAbort(error)) return;
+        setDriveRoots([]);
+        setDriveRootsError(errorText(error));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && request === driveRequest.current && driveMachine.current === machine) setDriveRootsLoading(false);
+      });
+    return () => controller.abort();
+  }, [open, mid, windowsMachine, workspace, manager, credential, driveRootsRetry]);
+  useEffect(() => {
+    if (!open || !mid || workspace || drivesView) return;
     const controller = new AbortController();
     const read = (path: string) => api<Dirs>(`/machines/${enc(mid)}/dirs?path=${enc(path)}`, { signal: controller.signal });
     setLoadingDirs(true);
@@ -743,16 +918,33 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       })
       .finally(() => { if (!controller.signal.aborted) setLoadingDirs(false); });
     return () => controller.abort();
-  }, [open, mid, listing, nearPath, nearPrefix, workspace, manager, credential]);
+  }, [open, mid, listing, nearPath, nearPrefix, workspace, manager, credential, drivesView]);
   useEffect(() => { if (!desktopStart) setNaming(false); }, [desktopStart]);
   const recentFolders = useMemo(() => orderRecentFolders(dirs?.recent), [dirs?.recent]);
-  const showRecent = folderView === "recent" && recentFolders.length > 0;
-  const breadcrumbs = useMemo(() => pathBreadcrumbs(dirs?.path ?? ""), [dirs?.path]);
+  const showRecent = !drivesView && folderView === "recent" && recentFolders.length > 0;
+  const pathCrumbs = useMemo(() => pathBreadcrumbs(dirs?.path ?? ""), [dirs?.path]);
+  const breadcrumbs = useMemo(() => {
+    const thisPC = { label: t("newagent.this_pc"), path: "drives" };
+    if (drivesView) return [thisPC];
+    return windowsMachine ? [thisPC, ...pathCrumbs] : pathCrumbs;
+  }, [drivesView, windowsMachine, pathCrumbs]);
+  const currentDrive = (() => {
+    const match = /^([A-Za-z]):(?:[\\/]|$)/.exec(dirs?.path || cwd);
+    return match ? `${match[1].toUpperCase()}:\\` : "";
+  })();
+  const driveRoot = windowsMachine && isWindowsDriveRoot(dirs?.path ?? "");
+  const canUp = !drivesView && (Boolean(dirs?.parent && dirs.parent !== dirs.path) || (driveRoot && driveRoots.length > 0));
+  const openDrives = () => {
+    setDrivesView(true);
+    setFolderView("browse");
+    setLoadingDirs(false);
+    setNaming(false);
+  };
   const visibleEntries = useMemo(() => startingWith(dirs?.entries, dirsPrefix), [dirs?.entries, dirsPrefix]);
   useLayoutEffect(() => {
     const nav = breadcrumbRef.current;
     if (nav) nav.scrollLeft = nav.scrollWidth;
-  }, [dirs?.path, showRecent]);
+  }, [dirs?.path, showRecent, drivesView]);
   const defaultRuns = unified && launchersOf === mid ? pickerLauncher("", followedBinding("", configured)) : "";
   const defaultEntry = launchers.find((l) => l.name === defaultRuns);
   const defaultBlock = defaultRuns ? launcherBlock(defaultEntry) : null;
@@ -765,14 +957,36 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const effortsKey = efforts.join(" ");
   const effortsSettled = rule !== "listed" || models.list !== undefined || Boolean(models.error);
   useEffect(() => {
-    if (effortsSettled) setEffort((e) => fitEffort(e, effortsKey ? effortsKey.split(" ") : []));
-  }, [effortsKey, effortsSettled]);
+    if (!explicitRoute && !tier && effortsSettled) setEffort((e) => fitEffort(e, effortsKey ? effortsKey.split(" ") : []));
+  }, [effortsKey, effortsSettled, tier, explicitRoute]);
   // offered with Claude Code whose effort can be set here; grayed when this computer's Claude Code is known to be too old
   const ultracodeShown = !desktopStart && !loadingModels && efforts.length > 0 && ultracodeStartOffered(features, agent);
   // what of the picked preset this launcher can't take, said once its list is in
   const startModelOptions = { agent, list: models.list, followed, launcher: listEntry, nativeOmp };
   const picks = startPicks({ ...startModelOptions, model, effort });
+  // A preset's explicit setup is not sent until its launcher's catalog confirms it. A failed or absent catalog
+  // stays fail-closed instead of silently dropping the model or effort and starting on Model settings.
+  const presetNeedsModels = Boolean(tier && (tier.model || tier.effort || tier.orchestrator) && listLauncher === tier.launcher
+    && (models.loading || (models.list === undefined && !models.error)));
+  const presetCatalogFailed = Boolean(tier && (tier.model || tier.effort || tier.orchestrator) && listLauncher === tier.launcher
+    && !models.loading && (models.list === null || Boolean(models.error)));
   const startModel = resolvedStartModel({ model: picks.model, followed, launcher: listEntry, list: models.list });
+  const startEffectiveModel = (startModel || model || followed.model || (models.list ? defaultModel(models.list.models)?.id : "") || "").trim();
+  const startIsOrchestrator = agent === "agy" && isOrchestratorModelId(startEffectiveModel);
+  const startOrchDefaults = startIsOrchestrator
+    ? resolveOrchestratorRoleDefaults({
+        models: models.list?.models ?? [],
+        selectedModel: startEffectiveModel,
+        inherited: !model && listLauncher === defaultRuns ? configured?.orchestrator : undefined,
+        localDefault: models.list?.local_default,
+      })
+    : undefined;
+  const startOrchestrator = startIsOrchestrator ? normalizeOrchestratorConfig(orchestrator) : undefined;
+  const startOrchProblem = startIsOrchestrator
+    ? [orchestrator?.planner, orchestrator?.executor].some(
+        (val) => Boolean(val && validateRoleModelInput(val, models.list?.models ?? []).problem !== undefined),
+      )
+    : false;
   const speedModel = !loadingModels && !desktopStart && agent === "codex" && features.includes("session_start_service_tier") && models.list?.supports_start_service_tier
     ? (startModel ? listedModel(models.list.models, startModel) : defaultModel(models.list.models))
     : undefined;
@@ -784,23 +998,29 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   useEffect(() => {
     setSpeedChoice((choice) => choice?.key === speedKey ? choice : undefined);
   }, [speedKey]);
-  const tierMissed = tier && listLauncher === tier.launcher && (models.list !== undefined || (agent === "omp" && models.error)) ? tierLeftOut(tier, startModelOptions) : [];
+  // A missing or failed catalog is a fail-closed error of its own, not a preset whose fields were merely unsupported.
+  const tierMissed = tier && listLauncher === tier.launcher && models.list !== undefined && models.list !== null ? tierLeftOut(tier, startModelOptions) : [];
   // the follow row's second line: what Model settings › New agent runs (the unified effective binding, by display names)
   const defaultList = useModelList(open ? mid : "", defaultRuns, startCatalogHost(defaultEntry, opensIn, startHost)).list;
   const followDetail = formatFollowDetail(unified ? configured : null, defaultRuns, defaultList, names) || modelDefault;
   const ultracodeBlocked = ultracodeShown ? startBlocked(picked?.claude_version) : "";
+  // with the computer's switch on, a start that keeps the default opens as its Orca chat (#17650): the hub says which, the
+  // form only checks that this start still keeps the default
+  const orcaChat = launchersOf === mid && !desktopStart && !projectDocument ? opensAsOrcaChat(defaultOpens, {
+    launcher, tier: Boolean(tier), model, host: opensIn, mode: claudeModes ? effectiveClaudeMode : "",
+    ultracode: ultracodeShown && !ultracodeBlocked && ultracode, serviceTier: startSpeedTier(speedModel, speed),
+  }) : null;
 
   // The recent setups' cards (#2134): not when another page opened the sheet on a folder of its own (a space's or a
   // knowledge entry's New agent), which a card would replace.
   const cards = useMemo(() => recentCards(recents, machines), [recents, machines]);
   const presetFolder = Boolean(preset?.machineId && preset.cwd !== undefined);
-  // Opened on a place (a project's +, a space's or a board card's New agent, #13523): where it starts is settled, so the
-  // caret goes to the first message, as picking a recent setup puts it. With a fine pointer only: on a touch screen the
-  // keyboard would come up over the sheet before it is read (the Dialog keeps it down for that, ui/overlay.ts).
-  const placed = presetFolder || Boolean(preset?.workspace);
+  // Every opening starts at the task, including a phone-width sheet and a reopen without a remount.
   useEffect(() => {
-    if (open && placed && hasFinePointer()) firstMessage.current?.focus();
-  }, [open, placed]);
+    if (!open) return;
+    if (advancedOptions.current) advancedOptions.current.open = false;
+    firstMessage.current?.focus({ preventScroll: true });
+  }, [open]);
   const settled = launchersOf === mid && !loadingModels;
   const pickedCard = pickedSetup ? cards.find((c) => setupKey(c.setup) === pickedSetup) : undefined;
   const pickedShown = pickedCard && (!settled || formHolds(pickedCard.setup, { machine: mid, cwd, launcher, model, mode, effort })) ? pickedSetup : "";
@@ -812,6 +1032,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     presetModeRestore.current = null;
     touched.current = false;
     carrying.current = null;
+    hostCarry.current = null;
     setEffort(setup.agent_type === "claude" ? setup.effort : "");
     pendingSetup.current = null;
     if (workspacePicked) clearWorkspace();
@@ -832,7 +1053,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   };
 
   const start = () => {
-    if (!open || submitted.current || loadingModels || presetUnavailable || !workspaceCurrent || !online.some((m) => m.id === mid) || !(cwd.trim() || desktopScratch) || (needsFirst && !prompt.trim() && !projectDocument)) return;
+    if (!open || submitted.current || loadingModels || presetUnavailable || presetNeedsModels || presetCatalogFailed || startOrchProblem || !workspaceCurrent || !online.some((m) => m.id === mid) || !(cwd.trim() || desktopScratch) || (needsFirst && !prompt.trim() && !projectDocument)) return;
     if (documentBlocked || (projectDocument && (projectDocument.owner !== credentialOwner()
       || projectDocument.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager())))) return;
     // Read ownership at admission too: credential/store changes can precede React's next render.
@@ -876,9 +1097,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       ? inlineTextStart(launchers.find((l) => l.name === listLauncher), opensIn ?? hostDefault, snapshot.text, snapshot.attachments.length)
       : undefined;
     // what every start of this sheet goes with (each run of a comparison too)
-    const launcherDefaultEffort = agent === "agy" && !!launcher && !picks.effort;
+    const launcherDefaultEffort = agent === "agy" && !startIsOrchestrator && !!launcher && !picks.effort;
     const serviceTier = startSpeedTier(speedModel, speed);
-    const target = { launcher: projectDocument || desktopStart || serviceTier ? listLauncher : launcher, ...picks, serviceTier,
+    const target = {
+      ...(explicitRoute ? executionRoute : {}),
+      launcher: explicitRoute ? "" : projectDocument || desktopStart || serviceTier ? listLauncher : launcher,
+      ...picks,
+      ...(startIsOrchestrator ? { effort: undefined, orchestrator: startOrchestrator } : explicitRoute ? { model: model || undefined, effort: effort || undefined } : {}),
+      serviceTier,
       nameHint: projectDocument ? `${projectDocument.snapshot.project}/${projectDocument.snapshot.document} r${projectDocument.snapshot.revision}` : undefined,
       launcherDefaultEffort: launcherDefaultEffort || undefined, permissionMode: permissionMode || undefined,
       host: projectDocument ? documentHost : opensIn, ultracode: ultra,
@@ -893,7 +1119,17 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       // The launch owns its previews; removing or unmounting the editable draft cannot revoke them.
       const sent = snapshot.attachments.map((a) => ({ ...a, url: a.url ? URL.createObjectURL(a.file) : undefined }));
       rememberSetup({ ...setup, at: setupTime() });
-      const id = launchAgent({ machineId: mid, cwd: dir, workspaceId: desktopStart ? undefined : workspaceId, desktopProjectId: projectForDirectory(dir), ...target, ...launchDisplay, text: snapshot.text, attachments: sent });
+      const id = launchAgent({
+        machineId: mid,
+        cwd: dir,
+        workspaceId: desktopStart ? undefined : workspaceId,
+        desktopProjectId: projectForDirectory(dir),
+        ...target,
+        ...newAgentSlots.patch,
+        ...launchDisplay,
+        text: snapshot.text,
+        attachments: sent,
+      });
       if (onStarted) whenStarted(id, onStarted);
       const ids = new Set(snapshot.attachments.map((a) => a.id));
       releaseAttachments(attachmentsRef.current.filter((a) => ids.has(a.id)));
@@ -985,6 +1221,15 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       </>
     );
 
+  const advancedEffort = startIsOrchestrator ? "" : explicitRoute ? effort : picks.effort ?? "";
+  const advancedSummary = [
+    !desktopScratch && cwd.trim() ? shortPath(cwd) : "",
+    inWorktree && worktreeOffered && !desktopScratch ? wtBranch.trim() || t("newagent.worktree") : "",
+    runCount > 1 ? t("newagent.advanced_runs", { count: runCount }) : "",
+    claudeModes ? (effectiveClaudeMode ? modeTitle(effectiveClaudeMode) : "") : providerModes && providerMode ? listedModeOption(providerMode).title : "",
+    advancedEffort ? effortTitle(advancedEffort) : "",
+  ].filter(Boolean).join(" · ");
+
   return (
     <ProjectDocumentContext value={{
       open, scope: documentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
@@ -1006,17 +1251,178 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
         width={520}
         footer={
           <>
-            <span className="mr-auto min-w-0 truncate text-[11.5px] text-ink-3">{desktopScratch ? t("newagent.temporary_session") : cwd ? shortPath(cwd) : t("newagent.pick_folder")}</span>
+            {desktopScratch && <span className="mr-auto min-w-0 truncate text-[11.5px] text-ink-3">{t("newagent.temporary_session")}</span>}
             <Button tone="quiet" onClick={dismiss}>
               {t("common.cancel")}
             </Button>
-            <Button tone="primary" busy={wtBusy} disabled={loadingModels || presetUnavailable || execBlocked || !workspaceCurrent || !targetOnline || !(cwd.trim() || desktopScratch) || Boolean(documentBlocked) || (needsFirst && !prompt.trim() && !projectDocument)} onClick={start}>
+            <Button tone="primary" busy={wtBusy} disabled={loadingModels || presetUnavailable || presetNeedsModels || presetCatalogFailed || startOrchProblem || execBlocked || !workspaceCurrent || !targetOnline || !(cwd.trim() || desktopScratch) || Boolean(documentBlocked) || (needsFirst && !prompt.trim() && !projectDocument)} onClick={start}>
               {runCount > 1 ? t("newagent.start_runs", { count: runCount }) : t("newagent.start")}
             </Button>
           </>
         }
       >
         <div ref={formTop} className="flex flex-col gap-4">
+          <Field label={t(needsFirst ? "newagent.first_message" : "newagent.first_message_optional")}>
+            <div className={cx("flex flex-col gap-2 rounded-control bg-inset shadow-hairline focus-within:shadow-[0_0_0_1px_var(--line-strong)]", dragging && "outline-2 outline-accent")}
+              onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
+              onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
+              onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); }}>
+              {/* an Inbox item handed to a new Agent (#5933) shows as forwarded from where it came ("Lark · <title>"); shown
+                  only: it goes as the <persona-context> an Agent target gets */}
+              {forwards.length > 0 && <div className="px-2 pt-2" data-new-agent-forward>{forwards.length > 1 ? <Suspense fallback={null}><ForwardGroupBar forwards={forwards} onRemove={() => setForwards([])} /></Suspense> : <ForwardBar forward={forwards[0].kind === "context" ? { ...forwards[0], attrs: { author: forwards[0].title } } : forwards[0]} onRemove={() => setForwards([])} />}</div>}
+              {attachments.length > 0 && <div className="px-3 pt-2"><AttachmentTray attachments={attachments} onRemove={(id) => {
+                releaseAttachments(attachments.filter((a) => a.id === id));
+                setAttachments((current) => current.filter((a) => a.id !== id));
+              }} /></div>}
+              <ProjectDocumentSource />
+              <textarea
+                ref={firstMessage}
+                autoFocus
+                value={prompt}
+                onChange={(e) => { promptRevision.current++; setPrompt(e.target.value); }}
+                onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); start(); }
+                }}
+                rows={3}
+                aria-label={t("newagent.first_message")}
+                placeholder={keys ? t("newagent.prompt_placeholder_keys", { keys }) : t("newagent.prompt_placeholder")}
+                className="w-full resize-none bg-transparent px-3 py-2 text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-3"
+              />
+              <div className="flex items-center gap-2 px-2 pb-2">
+                <input ref={fileInput} type="file" multiple hidden onChange={(e) => { if (e.currentTarget.files) addFiles(e.currentTarget.files); e.currentTarget.value = ""; }} />
+                <button type="button" aria-label={t("newagent.add_files")} title={t("newagent.add_files")} onClick={() => fileInput.current?.click()} className="flex size-7 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover hover:text-ink"><Icon name="plus" size={16} stroke={2} /></button>
+                {/* the hint gives way to the model pill (on a phone it is only the + button's tooltip) */}
+                <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-[11.5px] text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
+                <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
+                  <NewAgentModel
+                    mid={mid}
+                    host={opensIn}
+                    startHost={startHost}
+                    launchers={launchers}
+                    ready={settled}
+                    onRetry={launchersFailed ? retryLaunchers : undefined}
+                    choice={{ launcher, model, effort, ...(explicitRoute ? executionRoute : {}) }}
+                    runs={runs}
+                    configured={unified ? configured : null}
+                    tiers={tiers}
+                    unavailable={skipped}
+                    follow={unified ? { label: t("newagent.follow_row"), active: launcher === "", detail: followDetail, warning: defaultBlock?.reason } : undefined}
+                    fallback={modelDefault || t("chat-modelpill.default_model")}
+                    speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}
+                    ultracode={ultracodeShown ? <div data-testid="new-agent-ultracode"><UltracodeStartRow on={ultracode} onChange={setUltracode} blocked={ultracodeBlocked} /></div> : undefined}
+                    ultracodeOn={ultracodeShown && !ultracodeBlocked && ultracode}
+                    onChoice={pickModel}
+                    onPreset={(name) => {
+                      const x = tiers.find((v) => v.name === name);
+                      if (x) pickTier(x);
+                    }}
+                    onFollow={followDefault}
+                    onHelp={(name) => {
+                      // a provider left out here: its page in Settings, where "Computers" turns its own-service rule off
+                      if (!skipped.some((u) => u.name === name)) return setHelpFor(name);
+                      dismiss();
+                      navigate(providersPath(name));
+                    }}
+                    onConfigure={() => {
+                      dismiss();
+                      navigate(settingsHref("models", null, false, null, "providers"));
+                    }}
+                  />
+                </span>
+              </div>
+            </div>
+            {runs && launchersOf === mid && startIsOrchestrator && (
+              <div className="mt-2" data-testid="new-agent-orchestrator">
+                <OrchestratorPickers
+                  compact
+                  models={models.list?.models ?? []}
+                  value={orchestrator}
+                  defaults={startOrchDefaults}
+                  onChange={setOrchestrator}
+                />
+              </div>
+            )}
+            <ModelNotes>
+              {orcaChat && (
+                <Note data-testid="new-agent-orca-chat" icon="info">
+                  {t(orcaChat.dropped ? "newagent.opens_orca_chat_own" : "newagent.opens_orca_chat", { name: orcaChat.display_name || orcaChat.launcher })}
+                </Note>
+              )}
+              {dropped && (
+                <Note data-testid="new-agent-dropped" icon="info">
+                  {dropped.engine ? t("newagent.host_dropped", { name: dropped.name, engine: dropped.engine }) : t("newagent.carry_dropped", { name: dropped.name, computer: dropped.computer })}
+                </Note>
+              )}
+              {launchersFailed && (
+                // this computer's launchers couldn't be read (#10952): why, and Retry; Start still runs its default
+                <Note data-testid="new-agent-launchers-failed" icon="warning" tone="orange">
+                  {t("newagent.launchers_failed")} <span className="text-ink-3">{launchersFailed}</span>{" "}
+                  <button type="button" onClick={retryLaunchers} className="touch-hit whitespace-nowrap text-accent-ink hover:underline">
+                    {t("newagent.retry")}
+                  </button>
+                </Note>
+              )}
+              {runs && models.list === undefined && models.error && !models.loading && (
+                <Note data-testid="new-agent-models-failed" icon="warning" tone="orange">{t("newagent.models_failed")}</Note>
+              )}
+              {presetNeedsModels && (
+                <Note data-testid="new-agent-preset-loading" icon="info">{t("newagent.preset_loading")}</Note>
+              )}
+              {presetCatalogFailed && (
+                <Note data-testid="new-agent-preset-models-failed" icon="warning" tone="orange">{t("newagent.preset_models_failed")}</Note>
+              )}
+              {runsBlock && (
+                // what runs this time can't start here (#1643): one flow of words that wraps (a phone has no hover), the link a unit
+                <Note data-testid="new-agent-blocked" icon="warning" tone="orange">
+                  <Pill tone="orange">{t("newagent.runs_this_time")}</Pill>{" "}
+                  <ProviderName of={namedLauncher(runs, names)} className="text-ink-2" idClassName="text-[11px]" /> <span className="text-ink-3">{runsBlock.reason}</span>{" "}
+                  <button
+                    type="button"
+                    aria-expanded={helpFor === runs}
+                    aria-controls={helpFor === runs ? "new-agent-blocked-help" : undefined}
+                    aria-label={t("newagent.how_to_fix_named", { name: launcherTitle(runs, names) })}
+                    onClick={() => setHelpFor((open) => (open === runs ? "" : runs))}
+                    className="whitespace-nowrap text-accent-ink hover:underline"
+                  >
+                    {t("newagent.how_to_fix")}
+                  </button>
+                </Note>
+              )}
+              {tier && (
+                <Note data-testid="new-agent-preset-hint" icon={tierMissed.length ? "warning" : "layers"} tone={tierMissed.length ? "orange" : undefined}>
+                  {tierMissed.length
+                    ? t("newagent.preset_left_out", { what: tierMissed.map((v) => (v === tier.effort ? effortTitle(v) : v)).join(" · ") })
+                    : t("newagent.preset_picked", { name: tier.name, what: tier.description || tierRuns(tier, names) })}
+                </Note>
+              )}
+            </ModelNotes>
+            <div data-testid="new-agent-execution" className="mt-1.5 empty:hidden">
+              <ExecutionCheck
+                machine={mid}
+                launcher={runs}
+                runtime={explicitRoute ? executionRoute.runtime : undefined}
+                channel={explicitRoute ? executionRoute.channel : undefined}
+                model={model}
+                effort={startIsOrchestrator ? "" : effort}
+                onBlocked={setExecBlocked}
+                onPick={(p) => pickModel({ ...p, model: p.model ?? "", effort: p.effort ?? "" })}
+              />
+            </div>
+            {helpLauncher && helpBlock && (
+              <LauncherBlockedHelp
+                launcher={helpLauncher}
+                block={helpBlock}
+                onTryAnyway={() => pickModel({ launcher: helpLauncher.name, model: "", effort: "" })}
+                onAddProvider={() => {
+                  dismiss();
+                  navigate("/settings?tab=models&add=1"); // the provider wizard, as readiness's connect_model
+                }}
+                onClose={() => setHelpFor("")}
+              />
+            )}
+          </Field>
           {presetUnavailable && <p role="alert" className="text-xs text-red">{t("newagent.desktop_unavailable", { app: presetSource === "codex_app" ? "Codex" : "Claude" })}</p>}
           {presetProject && !desktopProjectId && <p role="status" className="text-xs text-ink-3">{t("newagent.desktop_project_detached")}</p>}
           {cards.length > 0 && !presetFolder && (
@@ -1043,6 +1449,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                   onClick={() => {
                     if (m.id === mid) return;
                     if (workspacePicked) clearWorkspace();
+                    resetDriveChoices();
                     setMid(m.id);
                   }}
                   className={cx(
@@ -1059,6 +1466,17 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             </div>
           </Field>
 
+          <details ref={advancedOptions} data-testid="new-agent-advanced" className="group rounded-card bg-inset shadow-hairline">
+            <summary aria-controls="new-agent-advanced-content" className="flex cursor-pointer list-none items-center gap-3 px-4 py-2.5 pointer-coarse:min-h-11">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-meta text-ink">{t("newagent.advanced_options")}</span>
+                <span className="mt-0.5 block truncate text-submeta text-ink-3">{advancedSummary || t("newagent.advanced_summary")}</span>
+              </span>
+              {advancedSummary && <span className="shrink-0 text-submeta text-ink-3">{t("newagent.advanced_configured")}</span>}
+              <Icon name="chevron" size={12} stroke={2} className="shrink-0 -rotate-90 text-ink-3 transition-transform duration-150 group-open:rotate-0" />
+            </summary>
+            <div id="new-agent-advanced-content" className="border-t border-line bg-inset">
+          <div className="flex flex-col gap-4 p-3">
           {workspace ? <Field label={t("newagent-workspace.destination")}>
             <div data-testid="new-agent-workspace" className="flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-3 py-2.5 text-[12.5px] text-ink shadow-hairline">
               <span className="font-medium [overflow-wrap:anywhere]">{workspace.label || baseName(workspace.cwd) || t("newagent-workspace.destination")}</span>
@@ -1078,7 +1496,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               <input
                 value={desktopScratch ? "" : cwd}
                 onChange={(e) => typeCwd(e.target.value)}
-                placeholder={t("newagent.folder_placeholder")}
+                placeholder={t(windowsMachine ? "newagent.folder_placeholder_windows" : "newagent.folder_placeholder")}
                 spellCheck={false}
                 className={cx(
                   "h-9 w-full rounded-control bg-inset px-3 font-mono text-[12.5px] text-ink shadow-hairline outline-none placeholder:font-sans placeholder:text-ink-3 focus:shadow-[0_0_0_1px_var(--line-strong)]",
@@ -1102,11 +1520,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                   <span className="min-w-0 flex-1 truncate text-submeta font-medium text-ink-3">{t("newagent.recent_folders")}</span>
                 ) : (
                   <div className="flex min-w-0 flex-1 items-center gap-1">
-                    {dirs?.parent && dirs.parent !== dirs.path && (
+                    {canUp && (
                       <button
                         type="button"
                         aria-label={t("newagent.parent_folder")}
-                        onClick={() => navigateFolder(dirs.parent!)}
+                        onClick={() => {
+                          if (dirs?.parent && dirs.parent !== dirs.path) navigateFolder(dirs.parent);
+                          else openDrives();
+                        }}
                         className="touch-hit -ml-1 flex size-5 shrink-0 items-center justify-center rounded-[4px] text-ink-3 hover:bg-hover hover:text-ink"
                       >
                         <Icon name="chevronLeft" size={12} stroke={2.4} />
@@ -1117,14 +1538,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                         {breadcrumbs.map((seg, i) => {
                           const last = i === breadcrumbs.length - 1;
                           return (
-                            <span key={seg.path} className="flex shrink-0 items-center gap-0.5">
-                              {i > 0 && <span aria-hidden className="px-0.5 text-ink-3">/</span>}
+                            <span key={`${seg.path}:${i}`} className="flex shrink-0 items-center gap-0.5">
+                              {i > 0 && <span aria-hidden className="px-0.5 text-ink-3">{windowsMachine ? "\\" : "/"}</span>}
                               <button
                                 type="button"
                                 data-breadcrumb-path={seg.path}
                                 aria-current={last ? "location" : undefined}
                                 title={seg.path}
-                                onClick={() => navigateFolder(seg.path)}
+                                onClick={() => seg.path === "drives" ? openDrives() : navigateFolder(seg.path)}
                                 className={cx(
                                   "touch-hit rounded-[4px] px-1 py-0.5 whitespace-nowrap transition-colors hover:bg-hover hover:text-ink",
                                   last ? "font-medium text-ink" : "text-ink-2",
@@ -1141,8 +1562,21 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                     )}
                   </div>
                 )}
+                {!showRecent && driveRoots.length > 0 && (
+                  <select
+                    value={currentDrive}
+                    onChange={(e) => e.target.value && navigateFolder(e.target.value)}
+                    aria-label={t("newagent.drive_selector")}
+                    className="h-6 max-w-24 shrink-0 rounded-[6px] bg-inset px-1 text-submeta text-ink shadow-hairline outline-none"
+                  >
+                    <option value="">{t("newagent.drives")}</option>
+                    {driveRoots.map((drive) => (
+                      <option key={drive.path} value={drive.path}>{drive.label}</option>
+                    ))}
+                  </select>
+                )}
                 {loadingDirs && <Spinner size={10} />}
-                {!showRecent && desktopStart && dirs?.path && !naming && <Suspense fallback={null}><NewFolderButton onClick={() => setNaming(true)} /></Suspense>}
+                {!showRecent && !drivesView && desktopStart && dirs?.path && !naming && <Suspense fallback={null}><NewFolderButton onClick={() => setNaming(true)} /></Suspense>}
                 {recentFolders.length > 0 && (
                   <SegmentedTrack
                     role="tablist"
@@ -1160,7 +1594,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                           role="tab"
                           aria-selected={selected}
                           data-selected={selected}
-                          onClick={() => setFolderView(view)}
+                          onClick={() => { setDrivesView(false); setFolderView(view); }}
                           className={cx(
                             "touch-hit relative z-[1] h-5 whitespace-nowrap rounded-[4px] px-1.5 text-submeta font-medium transition-colors duration-150",
                             selected ? "text-ink" : "text-ink-3 hover:text-ink",
@@ -1174,7 +1608,24 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 )}
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto p-1">
-                {showRecent ? (
+                {drivesView ? (
+                  <div data-testid="new-agent-drives" className="flex flex-col">
+                    {driveRootsLoading ? (
+                      <div className="flex items-center justify-center px-2 py-4"><Spinner size={14} /></div>
+                    ) : driveRootsError ? (
+                      <div role="alert" className="flex items-center gap-2 px-2 py-2 text-label text-red">
+                        <span className="min-w-0 flex-1">{t("newagent.drives_load_failed", { error: driveRootsError })}</span>
+                        <Button tone="quiet" onClick={() => setDriveRootsRetry((n) => n + 1)}>{t("newagent.retry")}</Button>
+                      </div>
+                    ) : driveRoots.length === 0 ? (
+                      <p className="px-2 py-4 text-center text-label text-ink-3">{t("newagent.drives_empty")}</p>
+                    ) : (
+                      driveRoots.map((drive) => (
+                        <DirRow key={drive.path} name={drive.label} path={drive.path} sub={drive.path} selected={cwd === drive.path} onPick={() => navigateFolder(drive.path)} />
+                      ))
+                    )}
+                  </div>
+                ) : showRecent ? (
                   recentFolders.map((d) => (
                     <DirRow
                       key={d.path}
@@ -1300,140 +1751,27 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
             </Field>
           )}
 
-          <Field label={t(needsFirst ? "newagent.first_message" : "newagent.first_message_optional")}>
-            <div className={cx("flex flex-col gap-2 rounded-control bg-inset shadow-hairline focus-within:shadow-[0_0_0_1px_var(--line-strong)]", dragging && "outline-2 outline-accent")}
-              onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
-              onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
-              onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); }}>
-              {/* an Inbox item handed to a new Agent (#5933) shows as forwarded from where it came ("Lark · <title>"); shown
-                  only: it goes as the <persona-context> an Agent target gets */}
-              {forwards.length > 0 && <div className="px-2 pt-2" data-new-agent-forward>{forwards.length > 1 ? <Suspense fallback={null}><ForwardGroupBar forwards={forwards} onRemove={() => setForwards([])} /></Suspense> : <ForwardBar forward={forwards[0].kind === "context" ? { ...forwards[0], attrs: { author: forwards[0].title } } : forwards[0]} onRemove={() => setForwards([])} />}</div>}
-              {attachments.length > 0 && <div className="px-3 pt-2"><AttachmentTray attachments={attachments} onRemove={(id) => {
-                releaseAttachments(attachments.filter((a) => a.id === id));
-                setAttachments((current) => current.filter((a) => a.id !== id));
-              }} /></div>}
-              <ProjectDocumentSource />
-              <textarea
-                ref={firstMessage}
-                value={prompt}
-                onChange={(e) => { promptRevision.current++; setPrompt(e.target.value); }}
-                onPaste={(e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } }}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); start(); }
-                }}
-                rows={3}
-                aria-label={t("newagent.first_message")}
-                placeholder={keys ? t("newagent.prompt_placeholder_keys", { keys }) : t("newagent.prompt_placeholder")}
-                className="w-full resize-none bg-transparent px-3 py-2 text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-3"
-              />
-              <div className="flex items-center gap-2 px-2 pb-2">
-                <input ref={fileInput} type="file" multiple hidden onChange={(e) => { if (e.currentTarget.files) addFiles(e.currentTarget.files); e.currentTarget.value = ""; }} />
-                <button type="button" aria-label={t("newagent.add_files")} title={t("newagent.add_files")} onClick={() => fileInput.current?.click()} className="flex size-7 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover hover:text-ink"><Icon name="plus" size={16} stroke={2} /></button>
-                {/* the hint gives way to the model pill (on a phone it is only the + button's tooltip) */}
-                <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-[11.5px] text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
-                <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
-                  <NewAgentModel
-                    mid={mid}
-                    host={opensIn}
-                    startHost={startHost}
-                    launchers={launchers}
-                    ready={settled}
-                    onRetry={launchersFailed ? retryLaunchers : undefined}
-                    choice={{ launcher, model, effort }}
-                    runs={runs}
-                    configured={unified ? configured : null}
-                    tiers={tiers}
-                    unavailable={skipped}
-                    follow={unified ? { label: t("newagent.follow_row"), active: launcher === "", detail: followDetail, warning: defaultBlock?.reason } : undefined}
-                    fallback={modelDefault || t("chat-modelpill.default_model")}
-                    speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}
-                    ultracode={ultracodeShown ? <div data-testid="new-agent-ultracode"><UltracodeStartRow on={ultracode} onChange={setUltracode} blocked={ultracodeBlocked} /></div> : undefined}
-                    ultracodeOn={ultracodeShown && !ultracodeBlocked && ultracode}
-                    onChoice={pickModel}
-                    onPreset={(name) => {
-                      const x = tiers.find((v) => v.name === name);
-                      if (x) pickTier(x);
-                    }}
-                    onFollow={followDefault}
-                    onHelp={(name) => {
-                      // a provider left out here: its page in Settings, where "Computers" turns its own-service rule off
-                      if (!skipped.some((u) => u.name === name)) return setHelpFor(name);
-                      dismiss();
-                      navigate(providersPath(name));
-                    }}
-                    onConfigure={() => {
-                      dismiss();
-                      navigate(settingsHref("models", null, false, null, "providers"));
-                    }}
-                  />
-                </span>
-              </div>
+          {newAgentSlots.slot}
+
+          {efforts.length > 0 && (
+            <Field label={t("ui-modelpanel.effort")}>
+              <select
+                aria-label={t("ui-modelpanel.effort")}
+                data-testid="new-agent-effort"
+                value={effort}
+                onChange={(e) => pickModel({ launcher, model, effort: e.target.value, ...(explicitRoute ? executionRoute : {}) })}
+                className="h-9 w-full rounded-control bg-field px-3 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+              >
+                <option value="">{t("newagent.follow_launcher")}</option>
+                {efforts.map((value) => <option key={value} value={value}>{effortTitle(value)}</option>)}
+              </select>
+            </Field>
+          )}
+          </div>
             </div>
-            <ModelNotes>
-              {dropped && (
-                <Note data-testid="new-agent-dropped" icon="info">{t("newagent.carry_dropped", { name: dropped.name, computer: dropped.computer })}</Note>
-              )}
-              {launchersFailed && (
-                // this computer's launchers couldn't be read (#10952): why, and Retry; Start still runs its default
-                <Note data-testid="new-agent-launchers-failed" icon="warning" tone="orange">
-                  {t("newagent.launchers_failed")} <span className="text-ink-3">{launchersFailed}</span>{" "}
-                  <button type="button" onClick={retryLaunchers} className="touch-hit whitespace-nowrap text-accent-ink hover:underline">
-                    {t("newagent.retry")}
-                  </button>
-                </Note>
-              )}
-              {runs && models.list === undefined && models.error && !models.loading && (
-                <Note data-testid="new-agent-models-failed" icon="warning" tone="orange">{t("newagent.models_failed")}</Note>
-              )}
-              {runsBlock && (
-                // what runs this time can't start here (#1643): one flow of words that wraps (a phone has no hover), the link a unit
-                <Note data-testid="new-agent-blocked" icon="warning" tone="orange">
-                  <Pill tone="orange">{t("newagent.runs_this_time")}</Pill>{" "}
-                  <ProviderName of={namedLauncher(runs, names)} className="text-ink-2" idClassName="text-[11px]" /> <span className="text-ink-3">{runsBlock.reason}</span>{" "}
-                  <button
-                    type="button"
-                    aria-expanded={helpFor === runs}
-                    aria-controls={helpFor === runs ? "new-agent-blocked-help" : undefined}
-                    aria-label={t("newagent.how_to_fix_named", { name: launcherTitle(runs, names) })}
-                    onClick={() => setHelpFor((open) => (open === runs ? "" : runs))}
-                    className="whitespace-nowrap text-accent-ink hover:underline"
-                  >
-                    {t("newagent.how_to_fix")}
-                  </button>
-                </Note>
-              )}
-              {tier && (
-                <Note data-testid="new-agent-preset-hint" icon={tierMissed.length ? "warning" : "layers"} tone={tierMissed.length ? "orange" : undefined}>
-                  {tierMissed.length
-                    ? t("newagent.preset_left_out", { what: tierMissed.map((v) => (v === tier.effort ? effortTitle(v) : v)).join(" · ") })
-                    : t("newagent.preset_picked", { name: tier.name, what: tier.description || tierRuns(tier, names) })}
-                </Note>
-              )}
-            </ModelNotes>
-            <div data-testid="new-agent-execution" className="mt-1.5 empty:hidden">
-              <ExecutionCheck
-                machine={mid}
-                launcher={runs}
-                model={model}
-                effort={effort}
-                onBlocked={setExecBlocked}
-                onPick={(p) => pickModel({ launcher: p.launcher, model: p.model ?? "", effort: p.effort ?? "" })}
-              />
-            </div>
-            {helpLauncher && helpBlock && (
-              <LauncherBlockedHelp
-                launcher={helpLauncher}
-                block={helpBlock}
-                onTryAnyway={() => pickModel({ launcher: helpLauncher.name, model: "", effort: "" })}
-                onAddProvider={() => {
-                  dismiss();
-                  navigate("/settings?tab=models&add=1"); // the provider wizard, as readiness's connect_model
-                }}
-                onClose={() => setHelpFor("")}
-              />
-            )}
-          </Field>
+          </details>
+
+
         </div>
       </Dialog>
       {adding.dialog}

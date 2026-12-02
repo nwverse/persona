@@ -47,6 +47,8 @@ const (
 	briefOriginTurns = 3
 	// briefLogMax is the most scope changes a brief takes: past it the work is another piece of work (task_scope says so).
 	briefLogMax = 40
+	// briefLogMaxModelLed is the hard safety ceiling for scope updates under model_led orchestration.
+	briefLogMaxModelLed = 100
 )
 
 // Automatic estimates are attached only to a task_plan dispatch, never to manual Agent work (#11685).
@@ -214,19 +216,20 @@ type briefRecord struct {
 	// Request: the owner's message, nil when the work was not started on one (StartedBy says by whom) or it could not
 	// be read. Trigger is what the turn that handed the work out followed instead (supervision, followup, routine,
 	// conversation, notice, meeting, wake), TriggerTitle its one line; Reason is why, as whoever started it said.
-	Request          *BriefRequest         `json:"request,omitempty"`
-	StartedBy        string                `json:"started_by"`
-	Trigger          string                `json:"trigger,omitempty"`
-	TriggerTitle     string                `json:"trigger_title,omitempty"`
-	Reason           string                `json:"reason,omitempty"`
-	Conversation     string                `json:"conversation,omitempty"` // where it was handed out
-	Goal             string                `json:"goal"`
-	DoneWhen         []string              `json:"done_when"`
-	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
-	EstimateSource   string                `json:"estimate_source,omitempty"`
-	EstimateEvidence *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
-	OutOfBounds      []string              `json:"out_of_bounds,omitempty"`
-	DistinctFrom     []TaskDistinctFrom    `json:"distinct_from,omitempty"`
+	Request                     *BriefRequest         `json:"request,omitempty"`
+	StartedBy                   string                `json:"started_by"`
+	Trigger                     string                `json:"trigger,omitempty"`
+	TriggerTitle                string                `json:"trigger_title,omitempty"`
+	Reason                      string                `json:"reason,omitempty"`
+	Conversation                string                `json:"conversation,omitempty"` // where it was handed out
+	Goal                        string                `json:"goal"`
+	DoneWhen                    []string              `json:"done_when"`
+	ExpectMinutes               int                   `json:"expect_minutes,omitempty"`
+	EstimateSource              string                `json:"estimate_source,omitempty"`
+	EstimateEvidence            *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
+	OutOfBounds                 []string              `json:"out_of_bounds,omitempty"`
+	DistinctFrom                []TaskDistinctFrom    `json:"distinct_from,omitempty"`
+	RepositoryDuplicateWarnings []string              `json:"repository_duplicate_warnings,omitempty"`
 	// Reconstructed: made later from what the to-do still had (a task from before briefs): Handover is the prompt its
 	// agent was handed, which is not the owner's words, and nothing else was invented.
 	Reconstructed bool   `json:"reconstructed,omitempty"`
@@ -732,11 +735,38 @@ func (s *Service) taskLineage(id string) []LineageStep {
 	return s.lineageOf(id, links)
 }
 
-// briefLinks are the brief links read once for a whole list (GET /api/v1/todos): each to-do's brief, and the to-dos on
-// each brief with their links. Reading them for every to-do would read every link n times (#5995).
+// briefLinks are the brief links read once for a whole list (GET /api/v1/todos): each to-do's brief, the to-dos on
+// each brief with their links, and the conversations each brief names. Reading them for every to-do would read every
+// link n times (#5995).
 type briefLinks struct {
-	of map[string]string                   // brief id by to-do id
-	on map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	of    map[string]string                   // brief id by to-do id
+	on    map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	convs map[string][]string                 // conversations referenced by each brief (record, request, log)
+}
+
+func briefConversationsOf(rec briefRecord, log []BriefEvent) []string {
+	var out []string
+	add := func(c string) {
+		if c != "" && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	addReq := func(r *BriefRequest) {
+		if r == nil {
+			return
+		}
+		add(r.Conversation)
+		for _, v := range r.Via {
+			add(v)
+		}
+	}
+	add(rec.Conversation)
+	addReq(rec.Request)
+	for _, ev := range log {
+		add(ev.By)
+		addReq(ev.Approval)
+	}
+	return out
 }
 
 func (s *Service) briefLinksNow() briefLinks {
@@ -744,7 +774,11 @@ func (s *Service) briefLinksNow() briefLinks {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	out := briefLinks{of: make(map[string]string, len(b.links)), on: map[string]map[string]taskBriefLink{}}
+	out := briefLinks{
+		of:    make(map[string]string, len(b.links)),
+		on:    map[string]map[string]taskBriefLink{},
+		convs: map[string][]string{},
+	}
 	for todo, l := range b.links {
 		out.of[todo] = l.Brief
 		if l.Brief == "" {
@@ -754,6 +788,11 @@ func (s *Service) briefLinksNow() briefLinks {
 		if on == nil {
 			on = map[string]taskBriefLink{}
 			out.on[l.Brief] = on
+			if tb := b.briefs[l.Brief]; tb != nil {
+				if cs := briefConversationsOf(tb.rec, tb.st.Log); len(cs) > 0 {
+					out.convs[l.Brief] = cs
+				}
+			}
 		}
 		on[todo] = l
 	}

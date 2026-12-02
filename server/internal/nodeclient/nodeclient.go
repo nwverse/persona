@@ -61,9 +61,12 @@ type Request struct {
 	SessionID string          `json:"session_id,omitempty"`
 	// CodexThreadID is the tool process's CODEX_THREAD_ID; the node resolves it in its own Codex registry.
 	CodexThreadID string `json:"codex_thread_id,omitempty"`
-	A2AToken      string `json:"a2a_token,omitempty"`
-	Assistant     bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
-	Guest         bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)
+	// MCPConversationID is an optional per-call conversation/cascade ID from MCP tools/call _meta;
+	// the node accepts it only when the peer is a direct child of a verified local desktop runtime host PID.
+	MCPConversationID string `json:"mcp_conversation_id,omitempty"`
+	A2AToken          string `json:"a2a_token,omitempty"`
+	Assistant         bool   `json:"assistant,omitempty"` // the caller is the assistant's MCP server
+	Guest             bool   `json:"guest,omitempty"`     // a guest conversation's MCP server (assistant_guest.go)
 	// ToolSet: mcp.tools of a process started with a narrower tool set (PERSONA_TOOL_SET: "supervise", a background
 	// supervisor's round, node/assistant_round.go); "" the whole list.
 	ToolSet string `json:"tool_set,omitempty"`
@@ -206,13 +209,14 @@ func dial(ctx context.Context, path string, req any, hangUpOnCancel bool) ([]byt
 
 // DialResumable sends req to the node and returns its answer line. When the node goes away while the phone is deciding
 // (it answers {"retry":true}, or the connection breaks) it reconnects to the next one with the same request, marked
-// Resume, for up to ResumeWait. The error is ErrNoNode when nothing listens at the first try.
+// Resume, for up to ResumeWait. The error is ErrNoNode when nothing listens at the first try (tried again for up to
+// RestartRetryWait while a node's restart mark is fresh).
 func DialResumable(ctx context.Context, dial Dialer, req Request) ([]byte, error) {
 	if req.CreatedAt == nil || req.CreatedAt.IsZero() {
 		now := time.Now().UTC()
 		req.CreatedAt = &now
 	}
-	line, err := dial(ctx, req)
+	line, err := dialThroughRestart(ctx, dial, req) // a node restarting as a new process gets a few seconds (restartmark.go)
 	if errors.Is(err, ErrNoNode) {
 		return nil, err
 	}

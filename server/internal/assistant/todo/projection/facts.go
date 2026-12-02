@@ -3,8 +3,8 @@
 // decision table of docs/design/proposals/todos-redesign.md 6.3. The rules are pinned by the shared cases in
 // spec/fixtures/todo-view and spec/fixtures/todo-counts, whose READMEs list every rule, line key and judgement call.
 //
-// It is pure: no IO and no clock (the caller passes now), and it imports only the standard library and wire
-// packages. Its input, Facts, is the to-do as GET /api/v1/todos lists it, decoded from the same JSON, plus what
+// It is pure: no IO and no clock (the caller passes now). Its input, Facts, is the to-do as GET /api/v1/todos lists it,
+// decoded from the same JSON, plus its canonical state and what
 // the row does not carry: the linked sessions, the steps
 // and the owner's zone. The manager's adapter (internal/assistant/todo_projection.go) builds it; the legacy triage
 // (internal/assistant/todo_triage.go) keeps serving the direction tree and leader reports until they read the view.
@@ -21,20 +21,24 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Facts is one to-do as the projection reads it. The JSON fields are the ones of a row of GET /api/v1/todos (the
 // manager's listedTodo) that the rules read, under the same names, so a listed row decodes straight into it; the
 // fields without JSON come from elsewhere.
 type Facts struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	DoneAt     *time.Time `json:"done_at"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
-	Origin     string     `json:"origin,omitempty"`
-	PlanID     string     `json:"plan_id,omitempty"`
-	StartError string     `json:"start_error,omitempty"`
+	// Canonical is present once a writer has materialized the row's state axes.
+	Canonical         *assistantwire.TodoDisplayState `json:"-"`
+	CanonicalWaitTodo *BlockerTodo                    `json:"-"`
+	ID                string                          `json:"id"`
+	Title             string                          `json:"title"`
+	DoneAt            *time.Time                      `json:"done_at"`
+	CreatedAt         time.Time                       `json:"created_at"`
+	UpdatedAt         time.Time                       `json:"updated_at"`
+	Origin            string                          `json:"origin,omitempty"`
+	PlanID            string                          `json:"plan_id,omitempty"`
+	StartError        string                          `json:"start_error,omitempty"`
 	// DoneBy as the list sends it: auto, review (also for a cancellation: the ledger's cancelled state tells them
 	// apart), reported, or "" when the owner closed it.
 	DoneBy          string       `json:"done_by,omitempty"`
@@ -56,6 +60,8 @@ type Facts struct {
 	SeenAt          *time.Time   `json:"seen_at,omitempty"`
 	PartOf          string       `json:"part_of,omitempty"`
 	After           []string     `json:"after,omitempty"`
+	// ExternalRun is the generic workflow run bound to the to-do (#16160); nil unless one is linked.
+	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
 	// Ask is the to-do's own open ask, DecisionReview its decision round and whether the owner chose Don't handle on it.
 	Ask            *Ask            `json:"ask,omitempty"`
 	DecisionReview *DecisionReview `json:"decision_review,omitempty"`
@@ -72,11 +78,12 @@ type Facts struct {
 	CompletionModeNow assistantwire.CompletionMode `json:"-"`
 	RuntimeAt         time.Time                    `json:"-"`
 	ObservedWait      bool                         `json:"-"`
-	// RepoGate and ActiveBlockers describe v2 delivery and blocker evidence, as the waits they give the row: RepoGate
-	// the pr_merge wait of the open delivery PR holding the weakest bound repository's gate (RepoGateWait builds it),
-	// ActiveBlockers one wait per persisted blocker (its kind, its display target as WaitingOn, its source as URL).
-	RepoGate       *assistantwire.TodoWait  `json:"-"`
-	ActiveBlockers []assistantwire.TodoWait `json:"-"`
+	// RepoGate is the wait on a v2 delivery PR. BlockerWaits also includes live prerequisites without a stored edge.
+	// ActiveBlockers keeps the individual persisted edges for v2 shared-blocker grouping.
+	RepoGate          *assistantwire.TodoWait           `json:"-"`
+	BlockerWaits      []assistantwire.TodoWait          `json:"-"`
+	BlockerReadFailed bool                              `json:"-"`
+	ActiveBlockers    []assistantwire.TodoActiveBlocker `json:"-"`
 
 	// Sessions are the to-do's linked runs' sessions as the hub sends them to the apps (state worked out); a linked
 	// run whose session is not among them is offline.
@@ -158,11 +165,19 @@ type Supervision struct {
 
 // Parked is what a parked task waits for: why, until when, on what kind of thing.
 type Parked struct {
-	Reason    string                        `json:"reason"`
-	Until     time.Time                     `json:"until"`
-	WaitingOn string                        `json:"waiting_on"`
-	Evidence  *ParkEvidence                 `json:"evidence,omitempty"`
-	Handoff   *assistantwire.TodoHandoffRef `json:"handoff,omitempty"`
+	Reason     string                        `json:"reason"`
+	Until      time.Time                     `json:"until"`
+	WaitingOn  string                        `json:"waiting_on"`
+	Evidence   *ParkEvidence                 `json:"evidence,omitempty"`
+	Handoff    *assistantwire.TodoHandoffRef `json:"handoff,omitempty"`
+	TargetTodo *BlockerTodo                  `json:"-"`
+}
+
+// BlockerTodo is the manager's display snapshot of a prerequisite. Status is absent when the target is unavailable.
+type BlockerTodo struct {
+	ID     wireids.TodoID
+	Title  string
+	Status assistantwire.TodoBlockerTargetStatus
 }
 
 // ParkEvidence carries the fields of parked evidence the projection reads (owner-request link, shared-blocker root cause, and waiting details).
@@ -256,6 +271,9 @@ var somedayNoDate = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 // closed: the to-do's lifecycle is closed. A failed start keeps done_at as stored but reads as open, unless its work
 // finished in a related to-do (6.2 invariant 1; #10226).
 func (f *Facts) closed() bool {
+	if f.Canonical != nil {
+		return f.Canonical.Lifecycle == "closed" || f.Canonical.Lifecycle == "cancelled"
+	}
 	return f.DoneAt != nil && (f.StartError == "" || f.Superseded)
 }
 
@@ -293,10 +311,10 @@ var (
 	relatedTitleDrop = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[\s\p{Z}\p{P}\p{S}]+`) })
 )
 
-// relatedKeys are the keys that make two to-dos the same piece of work: the same PR, the same issue number in the
+// RelatedKeys are the keys that make two to-dos the same piece of work in the legacy view: the same PR, the same issue number in the
 // title, the same title without case, spaces and punctuation (six characters or more), the same plan
 // (docs/assistant/todo-status-sop.md "Related to-dos").
-func relatedKeys(f Facts) []string {
+func RelatedKeys(f Facts) []string {
 	var keys []string
 	if pr := normalizePRURL(f.PRURL); pr != "" {
 		keys = append(keys, "pr:"+pr)
@@ -344,7 +362,7 @@ func supersededFailedStarts(list []Facts) map[string]bool {
 		if f.DoneAt != nil {
 			side = "c"
 		}
-		for _, k := range relatedKeys(f) {
+		for _, k := range RelatedKeys(f) {
 			if other, ok := owner[side+"|"+k]; ok {
 				parent[find(f.ID)] = find(other)
 			} else {

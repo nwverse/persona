@@ -35,6 +35,8 @@
     <string name="assistant_compact">Compact context</string>
     <string name="assistant_new_main">New main chat</string>
     <string name="assistant_clear_context">Clear context</string>
+    <string name="assistant_clear_confirm_body">This chat is still working, has a card waiting for you, or has unsent attachments. Clearing archives it and starts a fresh context. You can open the archived chat from the next notice.</string>
+    <string name="assistant_context_cleared">Context cleared</string>
     <string name="assistant_clear_context_failed">Couldn\'t clear the context: %1$s</string>
     <string name="assistant_archive">Archive</string>
     <string name="assistant_archived">Archived</string>
@@ -114,7 +116,6 @@
     <string name="assistant_empty_detail">Send a message to start chatting with Persona.</string>
     <string name="assistant_no_match">No matching chats</string>
     <string name="assistant_no_match_detail">Try another keyword.</string>
-    <string name="assistant_more">More</string>
     <string name="assistant_back_to_main">Back to main chat</string>
     <string name="assistant_todos">To-dos</string>
     <string name="assistant_open_settings">Settings</string>
@@ -322,4 +323,15 @@
     <string name="assistant_starred_unstarred">Message unstarred</string>
     <string name="assistant_starred_undo">Undo</string>
     <string name="assistant_starred_action_failed">Couldn\'t update starred message</string>
+    <plurals name="assistant_undelivered_waiting">
+        <item quantity="one">%1$d message not delivered yet</item>
+        <item quantity="other">%1$d messages not delivered yet</item>
+    </plurals>
+    <plurals name="assistant_undelivered_expired">
+        <item quantity="one">%1$d message not delivered: needs you</item>
+        <item quantity="other">%1$d messages not delivered: needs you</item>
+    </plurals>
+    <string name="assistant_sidebar_more_pages">More</string>
+    <string name="assistant_sidebar_more_expand">Show more pages</string>
+    <string name="assistant_sidebar_more_collapse">Hide more pages</string>
 </resources>

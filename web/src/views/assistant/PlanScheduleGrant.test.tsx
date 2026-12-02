@@ -4,7 +4,8 @@
 // other plan (no schedule, or only read-only tasks) draws the card as before.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadPages } from "../../lib/lazy-page";
 import type { PlanTask, TaskPlan } from "../../lib/feed";
 
 const api = vi.fn(async (..._args: unknown[]) => ({ plan: { id: "p1", conversation: "c1", state: "started", tasks: [] } }));
@@ -14,7 +15,9 @@ vi.mock("../../lib/api", async (orig) => ({
 }));
 
 const { getState } = await import("../../lib/store");
-const { PlanCard, planSchedule } = await import("./Tasks");
+const { PlanCard } = await import("./Tasks");
+const { planSchedule } = await import("./AssistantPlanCard");
+beforeAll(() => loadPages(), 60_000);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,7 +26,7 @@ let root: Root;
 const seed = (patch: Record<string, unknown>) => Object.assign(getState() as unknown as Record<string, unknown>, patch);
 const before = { ...getState() };
 const task = (o: Partial<PlanTask> = {}): PlanTask => ({ title: "整理周报", prompt: "整理", machine: "m1", cwd: "/home/me/notes", ...o });
-const plan = (tasks: PlanTask[]): TaskPlan => ({ id: "p1", conversation: "c1", state: "open", tasks });
+const plan = (tasks: PlanTask[], start?: TaskPlan["start"]): TaskPlan => ({ id: "p1", conversation: "c1", state: "open", tasks, ...(start ? { start } : {}) });
 const scheduled = (o: Partial<PlanTask> = {}) => task({ schedule: "t1", schedule_title: "每周周报", ...o });
 const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
@@ -103,5 +106,25 @@ describe("the plan card's schedule grant", () => {
     await act(async () => checkboxes()[0].click());
     await start();
     expect(body()).toEqual({ tasks: undefined, remember: true, schedule_grant: true });
+  });
+
+  it("keeps a scheduled plan's grant independent of a hard start gate", async () => {
+    await render(plan([scheduled()], { reason: "owner_step" }));
+    expect(checkboxes()).toHaveLength(1);
+    expect(host.textContent).not.toContain("今后直接启动");
+    await act(async () => grantBox()!.click());
+    await start();
+    expect(body()).toEqual({ tasks: undefined, remember: false, schedule_grant: true });
+  });
+
+  it("does not submit a remembered choice withdrawn by a refreshed plan", async () => {
+    await render(plan([task()], { reason: "start_authorization", remember: [0] }));
+    await act(async () => checkboxes()[0].click());
+    expect(checkboxes()[0].checked).toBe(true);
+
+    await render(plan([task()], { reason: "owner_step" }));
+    expect(checkboxes()).toHaveLength(0);
+    await start();
+    expect(body()).toEqual({ tasks: undefined, remember: false });
   });
 });

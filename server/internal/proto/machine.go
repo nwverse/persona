@@ -47,6 +47,8 @@ type Machine struct {
 	// DeploySource is the verified program used for this deployment, when known.
 	DeploySource string `json:"deploy_source,omitempty"`
 	DeployReason string `json:"deploy_reason,omitempty"`
+	// UpdateManagedBy names the external bundle updater (e.g., Persona Link.app) when node updates are bundle-managed.
+	UpdateManagedBy UpdateManagedBy `json:"update_managed_by,omitempty"`
 	// DeployNoPackage: the node itself could be updated from here, and what stops it is the hub's side: no node build it
 	// can send for its platform now (none, or the release site cannot be reached; DeployReason says which): not a node
 	// to reinstall (#10566).
@@ -78,6 +80,9 @@ type Machine struct {
 	EngineDefault         string        `json:"engine_default"`
 	EngineSuggested       *EngineChoice `json:"engine_suggested,omitempty"`
 	EngineSetsUnsupported bool          `json:"engine_sets_unsupported,omitempty"`
+	// Desktop: its own desktop over VNC, for a Linux computer while the screen-share module is on (#18142, Desktop);
+	// nil otherwise and from an older manager.
+	Desktop *Desktop `json:"desktop,omitempty"`
 	// Computer: operating it through Cua Driver, while the plugin cua is on and it is a Mac (Computer).
 	Computer *Computer `json:"computer,omitempty"`
 	// Browser: its ego lite, while the plugin ego is on and it is a Mac (Browser).
@@ -90,9 +95,18 @@ type Machine struct {
 	// FileTransfer: whether files may be sent to this computer to keep and between it and others (#3065,
 	// docs/protocol/file-transfer.md). Always set by a manager that knows the feature; nil (from an older one) is off.
 	FileTransfer *MachineFileTransfer `json:"file_transfer,omitempty"`
+	// OrcaChatStarts: "Start new Agents as Orca chats" (#17650, docs/integrations/engines.md "Orca chats as New Agent's
+	// default"), on or off, set only while Orca is in the computer's engine set, where it applies; absent otherwise and
+	// from an older manager (the apps then offer no switch). Changed with PUT …/orca-chat-starts.
+	OrcaChatStarts OrcaChatStarts `json:"orca_chat_starts,omitempty"`
 	// ClaudePlugin: the Persona plugin for Claude Code on it, as its node last said (docs/operations/link.md "Claude
 	// Code plugin"); nil from an older node or one that has not checked.
 	ClaudePlugin *ClaudePlugin `json:"claude_plugin,omitempty"`
+	// NodeInstance: the node process the manager talks to now (NodeInfo.Instance), while the machine is online; nil
+	// while offline, from an older node and from an older manager. A new id after a deploy says the node really
+	// restarted.
+	NodeInstance  *NodeInstance `json:"node_instance,omitempty"`
+	LegacyRunners int           `json:"legacy_runners,omitempty"`
 	// Hub mesh (docs/server/mesh.md): the hub that connects to this machine (its owner), its name, the machine's own id
 	// (~/.persona/machine-uid, empty for an old node or one never reached) and how the hub the client talks to gets
 	// there. A hub without peers fills them in for its own machines too.
@@ -104,6 +118,38 @@ type Machine struct {
 	// is a member hub's; the machine detail and the admin page show them.
 	Paths []MachinePath `json:"paths,omitempty"`
 }
+
+// OrcaChatStarts is Machine.OrcaChatStarts, a closed set: the switch "Start new Agents as Orca chats" on a computer
+// where it applies. The zero value is absent: Orca is not in the computer's engine set, or the manager is older. A
+// client reads a value it does not know as absent (no switch), so a later state is never shown as on or off.
+type OrcaChatStarts string
+
+const (
+	OrcaChatStartsOn  OrcaChatStarts = "on"
+	OrcaChatStartsOff OrcaChatStarts = "off"
+)
+
+// Valid: one of the set (absent is not).
+func (s OrcaChatStarts) Valid() bool { return s == OrcaChatStartsOn || s == OrcaChatStartsOff }
+
+// OrcaChatStartsOf is the switch's state where it applies.
+func OrcaChatStartsOf(on bool) OrcaChatStarts {
+	if on {
+		return OrcaChatStartsOn
+	}
+	return OrcaChatStartsOff
+}
+
+// UpdateManagedBy identifies an external bundle updater (such as Persona Link.app) that replaces the entire .app bundle.
+type UpdateManagedBy string
+
+const (
+	// UpdateManagedByPersonaLinkApp indicates updates are managed atomically by Persona Link.app.
+	UpdateManagedByPersonaLinkApp UpdateManagedBy = "persona_link_app"
+)
+
+// Valid reports whether m is a recognized UpdateManagedBy value.
+func (m UpdateManagedBy) Valid() bool { return m == UpdateManagedByPersonaLinkApp }
 
 // MachineRoute is how the center reaches a machine now (docs/archive/operations/plan-hub-center.md 5): via one of its own ways (local |
 // service | link | ssh | tailcat, hops 0) or through a member hub (hub, hops 1); RTTMS is the node's round trip
@@ -194,6 +240,7 @@ type NodeInfo struct {
 	Capabilities       []string            `json:"capabilities,omitempty"`
 	NodeUpdate         bool                `json:"node_update,omitempty"`
 	NodeUpdateReason   string              `json:"node_update_reason,omitempty"`
+	UpdateManagedBy    UpdateManagedBy     `json:"update_managed_by,omitempty"`
 	UpdateDraining     *NodeUpdateDraining `json:"update_draining,omitempty"`
 	ModelConfiguration bool                `json:"model_configuration,omitempty"`
 	Hostname           string              `json:"hostname"`
@@ -241,6 +288,40 @@ type NodeInfo struct {
 	// ClaudePlugin is the Persona plugin for Claude Code there (claudeplugin.go): nil from older nodes and from a
 	// node that has not checked yet.
 	ClaudePlugin *ClaudePlugin `json:"claude_plugin,omitempty"`
+	// Instance is the node process answering now (capability node_instance_v1, docs/protocol/protocol.md "Node
+	// handshake"): a new id every time the process starts, so a manager tells a restarted or exec'd node (same PID,
+	// maybe the same version) from the one it talked to before. Older nodes leave it out.
+	Instance *NodeInstance `json:"instance,omitempty"`
+	// Runners is optional inventory. Hot-update nodes report both counters after handover,
+	// including explicit zeroes; missing counters never authorize confirmation.
+	Runners           []NodeRunner `json:"runners,omitempty"`
+	RunnersBefore     *int         `json:"runners_before,omitempty"`
+	RunnersReattached *int         `json:"runners_reattached,omitempty"`
+}
+
+// NodeRunner describes one conversation hosted outside the node process.
+type NodeRunner struct {
+	Session       string    `json:"session"`
+	RunnerVersion string    `json:"runner_version"`
+	Protocol      int       `json:"protocol"`
+	Since         time.Time `json:"since"`
+}
+
+// NodeInstance names one run of a node process. ID is a random UUIDv4 made when the process starts (an in-place exec
+// that keeps the PID makes a new one); PID is the operating system's process id; StartedAt is when this process image
+// started, in UTC. It identifies the process only: nothing about the node's state rides on it.
+type NodeInstance struct {
+	ID        NodeInstanceID `json:"id"`
+	PID       int            `json:"pid"`
+	StartedAt time.Time      `json:"started_at"`
+}
+
+// NodeInstanceID is NodeInstance.ID: a UUIDv4 naming one run of a node process, never another kind of id.
+type NodeInstanceID string
+
+// Valid: an id, a positive PID and a start time are all there (a node that sends less is read as not reporting one).
+func (i *NodeInstance) Valid() bool {
+	return i != nil && i.ID != "" && i.PID > 0 && !i.StartedAt.IsZero()
 }
 
 // System is what a machine is: OS, hardware, since when it runs (sysmon; docs/server/machines.md). Read once when the node

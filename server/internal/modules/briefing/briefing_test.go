@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -58,6 +60,45 @@ func TestRules(t *testing.T) {
 	}
 	if got := waitsOf(json.RawMessage(`not json`)); got != Defaults() {
 		t.Fatalf("unreadable stored value: %+v", got)
+	}
+}
+
+func TestWaitsOfDefaultsAndFoldBounds(t *testing.T) {
+	def := Defaults()
+	if got := waitsOf(json.RawMessage(`{"stalled_minutes":30}`)); got != (Waits{
+		StalledMinutes: 30,
+		SilentMinutes:  def.SilentMinutes,
+		OrphanMinutes:  def.OrphanMinutes,
+		CardMinutes:    def.CardMinutes,
+		MaxRows:        def.MaxRows,
+	}) {
+		t.Errorf("partial stored waits = %+v", got)
+	}
+	for _, raw := range []string{`{}`, ` null `} {
+		if got := waitsOf(json.RawMessage(raw)); got != def {
+			t.Errorf("waitsOf(%s) = %+v, want defaults %+v", raw, got, def)
+		}
+	}
+	if got := waitsOf(json.RawMessage(`{"stalled_minutes":0,"silent_minutes":10081,"orphan_minutes":-5,"card_minutes":4,"max_rows":-3}`)); got != (Waits{
+		StalledMinutes: def.StalledMinutes,
+		SilentMinutes:  def.SilentMinutes,
+		OrphanMinutes:  def.OrphanMinutes,
+		CardMinutes:    4,
+		MaxRows:        def.MaxRows,
+	}) {
+		t.Errorf("out-of-range stored waits = %+v", got)
+	}
+
+	now := time.Unix(1700000000, 0).UTC()
+	d := modapi.BriefDirection{
+		Waits: []modapi.BriefWait{
+			{Kind: "stalled", Since: now, TodoID: "other-1"},
+			{Kind: "stalled", Since: now.Add(time.Minute), TodoID: "other-2"},
+		},
+	}
+	(Waits{MaxRows: -1}).FoldDirection(&d)
+	if len(d.Waits) != 0 || d.More != 2 {
+		t.Errorf("negative MaxRows fold: kept=%d more=%d, want 0 and 2", len(d.Waits), d.More)
 	}
 }
 
@@ -141,6 +182,7 @@ func (h *fakeHost) Schedule() modapi.SchedulePort                              {
 func (h *fakeHost) Feed() modapi.FeedPort                                      { return h.feed }
 func (h *fakeHost) Delivery() modapi.DeliveryPort                              { return h.delivery }
 func (h *fakeHost) DayRecap() modapi.DayRecapPort                              { return h.dayRecap }
+func (h *fakeHost) WeeklyReview() modapi.WeeklyReviewPort                      { return nil }
 func (h *fakeHost) Prompts() modapi.PromptPort                                 { return h.prompts }
 
 type fakeTasks struct {
@@ -205,16 +247,24 @@ func (f *fakeTasks) SetupTold(setup *modapi.BriefSetup, _ time.Time) {
 }
 
 type fakeTodos struct {
+	modapi.TodoPort
 	open      []modapi.BriefTodoProgress
 	titles    map[string]string
 	followups []modapi.BriefPRFollowup
 }
 
+func (f *fakeTodos) InventoryLoaded() bool                                        { return true }
+func (f *fakeTodos) Personal() modapi.PersonalTodoPort                            { return nil }
 func (f *fakeTodos) OpenProgressTodos(context.Context) []modapi.BriefTodoProgress { return f.open }
 func (f *fakeTodos) TodoTitle(id string) (string, bool)                           { v, ok := f.titles[id]; return v, ok }
 func (f *fakeTodos) StalePRFollowups(context.Context, time.Time, string) []modapi.BriefPRFollowup {
 	return f.followups
 }
+
+func (f *fakeTodos) DeferredSupervision(context.Context, time.Time) []modapi.BriefDeferredSupervision {
+	return nil
+}
+func (f *fakeTodos) SupervisionBriefed(context.Context, []string, time.Time) {}
 
 type fakeInbox struct{ signals []modapi.BriefInboxSignal }
 
@@ -270,9 +320,23 @@ func (f *fakeFeed) AppendOnce(_ context.Context, id, session, kind, ref string, 
 	return nil
 }
 
+type fakeMirrorPost struct {
+	to        assistantwire.LarkMirror
+	lang      string
+	cards     []*assistantwire.BotCard
+	fallbacks []string
+	key       string
+	sent      func()
+}
+
 type fakeDelivery struct {
 	fallbacks []modapi.BriefFallbackSend
+	mirrors   []fakeMirrorPost
 	listed    int
+}
+
+func (f *fakeDelivery) PostMirror(_ context.Context, to assistantwire.LarkMirror, lang string, cards []*assistantwire.BotCard, fallbacks []string, key string, sent func()) {
+	f.mirrors = append(f.mirrors, fakeMirrorPost{to: to, lang: lang, cards: cards, fallbacks: fallbacks, key: key, sent: sent})
 }
 
 func (f *fakeDelivery) SendFallback(_ context.Context, req modapi.BriefFallbackSend) {
@@ -280,13 +344,45 @@ func (f *fakeDelivery) SendFallback(_ context.Context, req modapi.BriefFallbackS
 }
 func (f *fakeDelivery) MarkListed(*modapi.BriefSnapshot) { f.listed++ }
 
+func TestPostMirrorPreservesPagesAndCompletion(t *testing.T) {
+	h := newFakeHost(t)
+	r := newRunner(h)
+	first, second := &assistantwire.BotCard{}, &assistantwire.BotCard{}
+	to := assistantwire.LarkMirror{SessionRef: assistantwire.SessionRef{MachineID: "m1", SessionID: "s1"}}
+	sent := false
+	r.PostMirror(context.Background(), to, "en", []modapi.BriefCardPage{
+		{Card: first, Fallback: "first"},
+		{Card: second, Fallback: "second"},
+	}, "brief-key", func() { sent = true })
+	if len(h.delivery.mirrors) != 1 {
+		t.Fatalf("mirror posts = %d, want 1", len(h.delivery.mirrors))
+	}
+	got := h.delivery.mirrors[0]
+	if got.to.SessionRef != to.SessionRef || got.lang != "en" || got.key != "brief-key" {
+		t.Fatalf("mirror metadata changed: %+v", got)
+	}
+	if len(got.cards) != 2 || got.cards[0] != first || got.cards[1] != second {
+		t.Fatalf("mirror cards changed or reordered: %+v", got.cards)
+	}
+	if !slices.Equal(got.fallbacks, []string{"first", "second"}) {
+		t.Fatalf("mirror fallbacks = %v", got.fallbacks)
+	}
+	if sent {
+		t.Fatal("completion ran before the delivery port confirmed the send")
+	}
+	got.sent()
+	if !sent {
+		t.Fatal("completion callback was not preserved")
+	}
+}
+
 type fakeDayRecap struct{ recs []modapi.BriefDayRecording }
 
 func (f *fakeDayRecap) TodaysRecordings(context.Context, time.Time, *time.Location) []modapi.BriefDayRecording {
 	return f.recs
 }
 
-type fakePrompts struct{}
+type fakePrompts struct{ modapi.PromptPort }
 
 func (fakePrompts) RenderBriefFacts(b modapi.BriefFacts) string {
 	return fmt.Sprintf("facts:waiting=%d,done=%d,failed=%d,accept=%d,later=%d",
@@ -490,4 +586,113 @@ func TestFoldBriefDirectionKeepsEveryOwnerWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGapNormalizationWaitsValidationAndLaterRouteGuards(t *testing.T) {
+	// 1. Blank/whitespace and "?" coverage gap reasons merge and never push len(d.Gaps) past DayReasons;
+	// inverted gap spans (To < From) do not subtract from valid gap minutes.
+	h := newFakeHost(t)
+	now := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	start := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	h.dayRecap.recs = []modapi.BriefDayRecording{
+		{
+			ID: "r1", Part: 1, StartedAt: start, Duration: 18000, Chars: 100,
+			SpanStart: start, SpanEnd: now, HasCoverage: true, CoverageTo: 18000,
+			Gaps: []modapi.BriefDayCoverageGap{
+				{From: 0, To: 600, Reason: ""},             // 10m unknown
+				{From: 600, To: 720, Reason: "   "},        // 2m unknown
+				{From: 720, To: 840, Reason: "?"},          // 2m unknown -> total 14m, count 3
+				{From: 900, To: 1800, Reason: "offline"},   // 15m
+				{From: 2400, To: 1800, Reason: "offline"},  // inverted (-10m): must not reduce 15m to 5m
+				{From: 3000, To: 4200, Reason: "muted"},    // 20m
+				{From: 4500, To: 5400, Reason: "call"},     // 15m
+				{From: 5500, To: 6300, Reason: "sleep"},    // 13m
+				{From: 6400, To: 7060, Reason: "charging"}, // 11m
+				{From: 7200, To: 7500, Reason: "tiny"},     // 5m (7th distinct reason -> folded)
+			},
+		},
+		{
+			ID: "r2", Part: 2, StartedAt: start, Duration: 18000, Chars: 100,
+			SpanStart: start, SpanEnd: now, HasCoverage: true, CoverageTo: 18000,
+			Gaps: []modapi.BriefDayCoverageGap{
+				{From: 0, To: 600, Reason: "?"}, // duplicate of part 1's [0,600] "" gap
+			},
+		},
+	}
+	if err := (Module{}).Register(h); err != nil {
+		t.Fatal(err)
+	}
+	day := h.facts.Runner.Day(context.Background(), now, time.UTC)
+	if len(day.Gaps) > DayReasons {
+		t.Fatalf("len(day.Gaps) = %d, exceeds DayReasons (%d): %+v", len(day.Gaps), DayReasons, day.Gaps)
+	}
+	unknownCount := 0
+	offlineMin := 0
+	for _, g := range day.Gaps {
+		if g.Reason == "?" {
+			unknownCount++
+			if g.Count != 3 || g.Minutes != 14 {
+				t.Fatalf("merged '?' gap = %+v, want Count=3 Minutes=14", g)
+			}
+		}
+		if g.Reason == "offline" {
+			offlineMin = g.Minutes
+		}
+	}
+	if unknownCount != 1 || offlineMin != 15 {
+		t.Fatalf("unknownCount=%d offlineMin=%d, want 1 and 15 (gaps=%+v)", unknownCount, offlineMin, day.Gaps)
+	}
+
+	// 2. check rejects unknown fields and trailing JSON; FoldDirection breaks ties by (TodoID, InteractionID) tuple.
+	for _, bad := range []string{
+		`{"stalled_minutes":20,"silent_minutes":120,"orphan_minutes":10,"card_minutes":3,"max_rows":15,"stalled":5}`,
+		`{"stalled_minutes":20,"silent_minutes":120,"orphan_minutes":10,"card_minutes":3,"max_rows":15}{}`,
+		`null {}`,
+	} {
+		if _, err := check(json.RawMessage(bad)); err == nil {
+			t.Fatalf("check accepted invalid JSON %s", bad)
+		}
+	}
+	dir := modapi.BriefDirection{
+		Waits: []modapi.BriefWait{
+			{Kind: "stalled", Since: now, TodoID: "todo_10", InteractionID: "a"},
+			{Kind: "stalled", Since: now, TodoID: "todo_1", InteractionID: "z"},
+		},
+	}
+	Defaults().FoldDirection(&dir)
+	if dir.Waits[0].TodoID != "todo_1" {
+		t.Fatalf("FoldDirection tie-break inverted TodoID order: %+v", dir.Waits)
+	}
+
+	// 3. handleLater rejects multi-value / empty-first RoleHeader with 403 and blank IDs with 409 without hitting LaterPort.
+	called := false
+	runner := newRunner(h)
+	runner.later = laterFunc(func(_ context.Context, id string) (bool, error) {
+		called = true
+		return id == "q1", nil
+	})
+	for _, roles := range [][]string{{"", "answer"}, {"full", "answer"}} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/later/q1/handled", nil)
+		req.SetPathValue("id", "q1")
+		req.Header[assistantwire.RoleHeader] = roles
+		rec := httptest.NewRecorder()
+		runner.handleLater(rec, req)
+		if rec.Code != http.StatusForbidden || called {
+			t.Fatalf("roles=%v: status=%d called=%v, want 403 and false", roles, rec.Code, called)
+		}
+	}
+	blankReq := httptest.NewRequest(http.MethodPost, "/api/v1/later/%20/handled", nil)
+	blankReq.SetPathValue("id", "   ")
+	blankRec := httptest.NewRecorder()
+	runner.handleLater(blankRec, blankReq)
+	if blankRec.Code != http.StatusConflict || called {
+		t.Fatalf("blank id: status=%d called=%v, want 409 and false", blankRec.Code, called)
+	}
+}
+
+type laterFunc func(context.Context, string) (bool, error)
+
+func (fn laterFunc) Handle(ctx context.Context, id string) (bool, error) { return fn(ctx, id) }
+func (laterFunc) Rows(context.Context, string, string, time.Time, int) ([]modapi.BriefBoardRow, int) {
+	return nil, 0
 }

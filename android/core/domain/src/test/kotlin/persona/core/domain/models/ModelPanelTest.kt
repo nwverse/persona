@@ -161,4 +161,31 @@ class ModelPanelTest {
         assertEquals("provider:work", failed.last().key)
         assertFalse(failed.last().loading)
     }
+
+    @Test fun speedSetupDefaultsToStandardAndMatchesLegacyFast() {
+        assertTrue(PanelConfig("cx", "gpt-5.5").same(PanelConfig("cx", "gpt-5.5", speed = "standard")))
+        assertTrue(PanelConfig("cx", "gpt-5.5", fast = true).same(PanelConfig("cx", "gpt-5.5", speed = "fast")))
+        assertFalse(PanelConfig("cx", "gpt-5.5", speed = "fast").same(PanelConfig("cx", "gpt-5.5", speed = "ultrafast")))
+
+        val withSpeeds = opus.copy(speeds = listOf(SpeedOption("standard"), SpeedOption("fast"), SpeedOption("ultrafast")))
+        val provider = claude.copy(models = listOf(withSpeeds))
+        val setup = ModelPanel.rowSetup(provider, withSpeeds, PanelState(current = PanelConfig("claude", "opus", "high")), null)
+        assertEquals("standard", setup.effectiveSpeed)
+        val fastSetup = ModelPanel.rowSetup(provider, withSpeeds, PanelState(current = PanelConfig("claude", "opus", "high", speed = "ultrafast")), null)
+        assertEquals("ultrafast", fastSetup.effectiveSpeed)
+    }
+
+    @Test fun suggestModelIdNormalizesDisplayNamesAndWhitespace() {
+        val candidates = listOf(
+            persona.core.contracts.api.AgentModel("gpt-6.2-sol", "GPT-6.2 Sol"),
+            persona.core.contracts.api.AgentModel("codex-mini-latest", "Codex Mini"),
+        )
+        assertEquals("gpt-6.2-sol", ModelPanel.suggestModelId("GPT-6.2 Sol"))
+        assertEquals("gpt-6.2-sol", ModelPanel.suggestModelId("  gpt-6.2-sol\n"))
+        assertEquals("codex-mini-latest", ModelPanel.suggestModelId("Codex Mini", candidates))
+        assertEquals("gpt-6.2-sol", ModelPanel.suggestModelId("gpt 6.2 sol", candidates))
+        assertNull(ModelPanel.suggestModelId("gpt-6.2-sol"))
+        assertNull(ModelPanel.suggestModelId("a;b"))
+        assertNull(ModelPanel.suggestModelId("   "))
+    }
 }

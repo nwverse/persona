@@ -37,6 +37,7 @@ func (h *Hub) previewRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/servers", h.withMachine(h.previewServers))
 	api.HandleFunc("POST /api/v1/machines/{mid}/preview/start", h.withMachine(h.previewStart))
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/connect", h.withMachine(h.previewConnect))
+	api.HandleFunc("POST /api/v1/machines/{mid}/preview/grant", h.withMachine(h.previewGrant))
 }
 
 // previewable refuses (and says so) a machine whose node has no previews: one from before them.
@@ -130,10 +131,13 @@ func (h *Hub) previewConnect(w http.ResponseWriter, r *http.Request, m *Machine)
 		writeErr(w, http.StatusTooManyRequests, errors.New("too many connections to this machine"))
 		return
 	}
+	// Use the pre-trackRelayed request for the client-close decision so a revoked relay child context is not read as
+	// a 499 client disconnect (#19729 review r4).
+	clientReq := r
 	r, untrack := h.trackRelayed(r)
 	defer untrack()
 	if err := r.Context().Err(); err != nil {
-		callErr(w, err)
+		callErr(w, clientReq, err)
 		return
 	}
 	num := func(k string) float64 { f, _ := strconv.ParseFloat(q.Get(k), 64); return f }

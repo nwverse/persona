@@ -219,6 +219,9 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 			return proto.TextResult("give script: the body of an async function, with task and page (tab p1) at hand", true)
 		}
 		in["script"], in["screenshot"], in["timeout_ms"] = a.Script, true, a.TimeoutMS
+		if refs := h.scriptSecretRefs(a.Script); len(refs) > 0 { // browser_secrets.go
+			return h.callBrowserWithSecrets(ctx, m, sessionID, a.Script, in, refs)
+		}
 		first, _, _ := strings.Cut(strings.TrimSpace(a.Script), "\n")
 		if h.machineExtension(egoExtensionID).Confirm {
 			if ok, outcome := h.approveOutcome(ctx, h.assistantAsker(sessionID, m.cfg.ID), name, i18n.T(h.userLang(), "hub-browser.confirm_script", i18n.Args{"machine": m.name(), "line": first}), args); !ok {
@@ -265,11 +268,6 @@ func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessi
 		}
 		if !dst.isOnline() {
 			return proto.TextResult(fmt.Sprintf("the caller's machine %s is offline", dst.cfg.ID), true)
-		}
-	}
-	for _, m := range []*Machine{src, dst} {
-		if m.config().trust == "work" {
-			return proto.TextResult(fmt.Sprintf("%s is a work computer. Browser downloads are only available on personal computers", m.name()), true)
 		}
 	}
 	if h.machineExtension(egoExtensionID).Confirm {

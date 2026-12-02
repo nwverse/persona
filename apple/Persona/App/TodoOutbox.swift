@@ -475,15 +475,12 @@ final class TodoOutbox {
     func sendAllNow() {
         guard !entries.isEmpty || !sending.isEmpty else { return }
         #if os(iOS)
-        let app = UIApplication.shared
-        var task = UIBackgroundTaskIdentifier.invalid
-        task = app.beginBackgroundTask(withName: "todo-outbox") {
-            app.endBackgroundTask(task)
-            task = .invalid
-        }
-        sendPicked({ !$0.answered && !$0.unsure && !$0.undone }) { [weak self] in
-            self?.whenIdle {
-                if task != .invalid { app.endBackgroundTask(task) }
+        let lease = BackgroundTaskLease.begin(named: "todo-outbox")
+        sendPicked({ !$0.answered && !$0.unsure && !$0.undone }) { [weak self, lease] in
+            if let self {
+                self.whenIdle { lease.end() }
+            } else {
+                lease.end()
             }
         }
         #else
@@ -856,13 +853,15 @@ final class TodoOutbox {
                 // a repeat, so it is dropped and said rather than sent again. Not one that reached no assistant at all.
                 let away = api.status == 0 || [408, 425, 429].contains(api.status) || api.code == "assistant_offline"
                 if !away, (400..<500).contains(api.status) || (api.status >= 500 && api.fields["delivered"] == "none") {
-                    return .refused(api.message)
+                    return .refused(api.userMessage != nil ? api.localizedDescription : api.message)
                 }
             }
         }
         if let api, write.edits, TodoNotThere.deleted(api) { return .done(created: nil) }
         if reachedNothing(error) { return .notSent }
-        if let api, (400..<500).contains(api.status) { return .refused(api.message, project: api.status == 400 && write.inProject) }
+        if let api, (400..<500).contains(api.status) {
+            return .refused(api.userMessage != nil ? api.localizedDescription : api.message, project: api.status == 400 && write.inProject)
+        }
         return .unknown
     }
 

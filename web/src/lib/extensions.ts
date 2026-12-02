@@ -9,8 +9,10 @@ import { refreshExtensionPlaces } from "./extension-slots";
 import { EXTENSIONS_CHANGED } from "./extension-prompts";
 import type { Contribution, DependencyState, PackMember } from "./extension-model";
 import type { ExtensionAuth, ExtensionTool } from "./extension-auth";
+import type { SetupGuideSpec, SetupGuideStep } from "./extension-wire";
 import { clock } from "./format";
 import type { SecretReference } from "./secret-reference";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { itemHeaders } from "./manager-choice";
 import { t } from "../i18n";
 
@@ -228,6 +230,8 @@ export interface ExtensionSecret {
   name: string;
   title: string;
   description?: string;
+  /** Optional settings section, aligned with configuration fields (`""` is equivalent to omission). */
+  section?: "" | ExtensionConfigSection;
   required?: boolean;
   set: boolean;
   /** Its last four characters, when it is set and the extension asked for them (secrets[].hint "last4"); never more. */
@@ -240,6 +244,7 @@ export interface ExtensionSecret {
 }
 
 export type { SecretReference } from "./secret-reference";
+export type { SetupGuideSpec, SetupGuideStep };
 
 /** A setting that holds one of a provider's references: another extension's secret, or a model provider's key. */
 export interface SecretUser {
@@ -283,7 +288,11 @@ export interface HubExtensionDetail extends HubExtension {
   read_only?: boolean;
   form?: { fields?: ExtensionField[] };
   config?: JsonObject;
+  /** Opaque revision of the saved configuration returned by the manager. */
+  revision?: string;
   secrets?: ExtensionSecret[];
+  /** Optional declarative plain-text setup instructions declared in the manifest. */
+  setup_guide?: SetupGuideSpec;
   permissions?: ExtensionPermission[];
   /** The pages it draws in its settings (placement plugin_page, docs/extensions/extensions.md "Declarative UI"). */
   ui?: UIPlace[];
@@ -314,50 +323,74 @@ type ListAnswer = { extensions?: HubExtension[]; plugins?: HubExtension[]; can_i
 
 export const listExtensions = () => api<ListAnswer>(extRoot()).then((r) => listOf(r));
 /** The list with what this hub allows: installing at all (a database), and markets (docs/extensions/extensions.md "Extension marketplace"). */
-export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean) =>
-  api<ListAnswer>(extRoot(), { isAuthContextCurrent }).then((r) => ({
+export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean, client?: ScopedAssistantClient) =>
+  (client ? client.request<ListAnswer>(extRoot()) : api<ListAnswer>(extRoot(), { isAuthContextCurrent })).then((r) => ({
     extensions: listOf(r),
     canInstall: !!r.can_install,
     markets: !!r.markets,
   }));
 /** A detail as either kind of hub sends it, its pages' places read with the new keys. */
-export const detailOf = (d: HubExtensionDetail): HubExtensionDetail => (d.ui ? { ...d, ui: d.ui.map(placeOf) } : d);
-export const extensionDetail = (id: string, options?: Pick<Parameters<typeof api>[1] & object, "headers" | "signal" | "isAuthContextCurrent">) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/`), options).then(detailOf);
+export const detailOf = (d: HubExtensionDetail): HubExtensionDetail => (d?.ui ? { ...d, ui: d.ui.map(placeOf) } : d);
+export const extensionDetail = (id: string, options?: Pick<Parameters<typeof api>[1] & object, "headers" | "signal" | "isAuthContextCurrent">, client?: ScopedAssistantClient) => {
+  const path = withEntryLists(`${base(id)}/`);
+  return (client ? client.request<HubExtensionDetail>(path) : api<HubExtensionDetail>(path, options)).then(detailOf);
+};
+
+function extensionWrite(id: string, path: string, mutation: { method: "PUT" | "DELETE"; json?: unknown }, client?: ScopedAssistantClient, preserveEntries = false) {
+  const request = client?.request ?? api;
+  const endpoint = withEntryLists(`${base(id)}/${path}`);
+  return request<HubExtensionDetail>(preserveEntries ? `${endpoint}&preserve_entries=1` : endpoint, mutation).then(detailOf);
+}
 /** After a change that can start, stop or reconfigure an extension: its entries, cards and sections are asked for again. */
 export const changed = <T>(r: T): T => {
   refreshExtensionPlaces();
   if (typeof window !== "undefined") window.dispatchEvent(new Event(EXTENSIONS_CHANGED));
   return r;
 };
-export const setExtensionEnabled = (id: string, enabled: boolean, cascade = false) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/enabled`), { method: "PUT", json: { enabled, ...(cascade ? { cascade } : {}) } }).then(detailOf).then(changed);
-export const setContribution = (id: string, point: string, cid: string, enabled: boolean) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/contributions/${enc(point)}/${enc(cid)}`), { method: "PUT", json: { enabled } }).then(detailOf).then(changed);
-export const setExtensionAutoUpgrade = (id: string, auto: boolean) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/auto-upgrade`), { method: "PUT", json: { auto } }).then(detailOf);
+export const setExtensionEnabled = (id: string, enabled: boolean, cascade = false, client?: ScopedAssistantClient) =>
+  extensionWrite(id, "enabled", { method: "PUT", json: { enabled, ...(cascade ? { cascade } : {}) } }, client).then(changed);
+export const setContribution = (id: string, point: string, cid: string, enabled: boolean, client?: ScopedAssistantClient) =>
+  extensionWrite(id, `contributions/${enc(point)}/${enc(cid)}`, { method: "PUT", json: { enabled } }, client).then(changed);
+export const setExtensionAutoUpgrade = (id: string, auto: boolean, client?: ScopedAssistantClient) =>
+  extensionWrite(id, "auto-upgrade", { method: "PUT", json: { auto } }, client);
 /** The auto-upgrade switch for all market extensions; a hub from before it has no route (null). */
 export const extensionUpgrades = (manager?: string) =>
   api<{ auto: boolean; upgrades?: ExtensionUpgrade[] }>(`${extRoot()}/-/upgrades`, { headers: itemHeaders(manager) }).then((r) => r.auto, () => null);
 export const setExtensionUpgrades = (auto: boolean) => api<{ auto: boolean }>(`${extRoot()}/-/upgrades`, { method: "PUT", json: { auto } }).then((r) => r.auto);
-export const setExtensionConfig = (id: string, config: JsonObject) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/config`), { method: "PUT", json: { config } }).then(detailOf).then(changed);
+export const setExtensionConfig = (id: string, config: JsonObject, client?: ScopedAssistantClient, revision?: string) =>
+  extensionWrite(id, "config", { method: "PUT", json: { config, expected_revision: revision || undefined } }, client).then(changed);
 /** An immediate fixed-field save, not an entry-list edit: the hub keeps its current arrays and answers with the capable form. */
-export const setExtensionConfigPreservingEntries = (id: string, config: JsonObject) =>
-  api<HubExtensionDetail>(`${withEntryLists(`${base(id)}/config`)}&preserve_entries=1`, { method: "PUT", json: { config } }).then(detailOf).then(changed);
-export const setExtensionSecret = (id: string, name: string, value: string) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/secrets/${enc(name)}`), { method: "PUT", json: { value } }).then(detailOf).then(changed);
-export const setExtensionSecretReference = (id: string, name: string, reference: string) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/secrets/${enc(name)}`), { method: "PUT", json: { reference } }).then(detailOf).then(changed);
-export const removeHandoffRule = (id: string, rule: string) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/handoff-rules/${enc(rule)}`), { method: "DELETE" }).then(detailOf).then(changed);
-export const clearExtensionSecret = (id: string, name: string) =>
-  api<HubExtensionDetail>(withEntryLists(`${base(id)}/secrets/${enc(name)}`), { method: "DELETE" }).then(detailOf).then(changed);
+export const setExtensionConfigPreservingEntries = (id: string, config: JsonObject, client?: ScopedAssistantClient, revision?: string) =>
+  extensionWrite(id, "config", { method: "PUT", json: { config, expected_revision: revision || undefined } }, client, true).then(changed);
+export const setExtensionSecret = (id: string, name: string, value: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, `secrets/${enc(name)}`, { method: "PUT", json: { value } }, client).then(changed);
+export const setExtensionSecretReference = (id: string, name: string, reference: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, `secrets/${enc(name)}`, { method: "PUT", json: { reference } }, client).then(changed);
+export const removeHandoffRule = (id: string, rule: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, `handoff-rules/${enc(rule)}`, { method: "DELETE" }, client).then(changed);
+export const clearExtensionSecret = (id: string, name: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, `secrets/${enc(name)}`, { method: "DELETE" }, client).then(changed);
+export const revokeImpliedEvents = (id: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, "implied-events", { method: "DELETE" }, client).then(changed);
+
+export function isExtensionConfigConflict(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409 && error.code === "settings_moved";
+}
+
+/** A versioned conflict carries the configuration visible to the editor, with secrets excluded. */
+export function extensionConfigConflictCurrent(error: unknown): { config: JsonObject; revision: string } | undefined {
+  if (!isExtensionConfigConflict(error)) return;
+  const current = error.body.current as { config?: JsonObject; revision?: unknown } | null | undefined;
+  if (current?.config && typeof current.config === "object" && !Array.isArray(current.config) &&
+    typeof current.revision === "string" && current.revision) {
+    return { config: current.config, revision: current.revision };
+  }
+}
 
 /** A 400 invalid_config: the field the hub refused (its dotted path, "" when it names none) and why. */
 export function configError(e: unknown): { field: string; message: string } | null {
   if (!(e instanceof ApiError) || e.code !== "invalid_config") return null;
-  const field = typeof e.body.field === "string" ? e.body.field : "";
+  const field = typeof e.body.field === "string" ? fieldErrorPath(e.body.field) : "";
   const message = typeof e.body.message === "string" && e.body.message ? e.body.message : e.message;
   return { field, message };
 }
@@ -699,7 +732,7 @@ const isGroup = (v: Json | undefined): v is JsonObject => !!v && typeof v === "o
 
 /** What a draft changes of the configuration it was made on (both read as sent): each changed field's path and its value
  *  in the draft (undefined: cleared). Groups are gone into, so a change is one field's, not its whole group's. */
-function draftEdits(draft: JsonObject, base: JsonObject, requiredEntryLists?: ReadonlySet<string>): { path: string[]; value: Json | undefined }[] {
+export function draftEdits(draft: JsonObject, base: JsonObject, requiredEntryLists?: ReadonlySet<string>): { path: string[]; value: Json | undefined }[] {
   const out: { path: string[]; value: Json | undefined }[] = [];
   const walk = (a: JsonObject, b: JsonObject, at: string[]) => {
     for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
@@ -758,6 +791,11 @@ export function listItems(draft: JsonObject, path: string[], f: ExtensionField):
 /** Dotted field path with entry indexes in the hub's validation-error form: accounts[0].address. */
 export function fieldPath(path: string[]): string {
   return path.reduce((out, part) => (/^(0|[1-9]\d*)$/.test(part) ? `${out}[${part}]` : out ? `${out}.${part}` : part), "");
+}
+
+/** Some peers spell entry indexes as dotted path segments. Share the hub's bracket form in the editor. */
+export function fieldErrorPath(path: string): string {
+  return path.replace(/\.(0|[1-9]\d*)(?=\.|\[|$)/g, "[$1]");
 }
 
 export function isEntryList(f: ExtensionField): boolean {

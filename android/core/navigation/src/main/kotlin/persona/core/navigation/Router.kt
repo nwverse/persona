@@ -62,7 +62,7 @@ class Router(
         SettingsRoute -> ResolvedRoute(AppTab.Persona, key)
         NewTodoRoute -> ResolvedRoute(AppTab.Agents, key)
         ConnectionSettingsRoute -> resolve(SettingsPageRoute(SettingsPage.Diagnostics))
-        PairingRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
+        PairingRoute, SavedPromptsRoute, is SettingsPageRoute -> ResolvedRoute(AppTab.Persona, key)
         is ExtensionUiRoute -> key.takeIf { it.extensionId.isNotBlank() && it.uiId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is ExtensionRoute -> key.takeIf { it.extensionId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
         is InboxItemRoute -> key.takeIf { it.itemId.isNotBlank() }?.let { ResolvedRoute(AppTab.Persona, it) }
@@ -143,8 +143,8 @@ class Router(
             else -> return null
         }
         val resolved = resolve(key) ?: return null
-        // Only the Persona tab has a composer to focus; elsewhere the parameter means nothing.
-        return if (parameters["focus"] == "composer" && resolved.key == AssistantRoute) {
+        // Both the Persona tab (main chat) and an explicit ChatRoute have a composer to focus.
+        return if (parameters["focus"] == "composer" && (resolved.key == AssistantRoute || resolved.key is ChatRoute)) {
             ResolvedRoute(resolved.tab, resolved.key, resolved.pairingLink, focusComposer = true)
         } else resolved
     }
@@ -216,8 +216,8 @@ internal fun linkedPage(name: String): NavKey? = when (name.lowercase()) {
 fun ResolvedRoute.restore(stacks: Map<AppTab, MutableList<NavKey>>, newTodo: NewTodoRequests = NewTodoOpen): AppTab {
     val stack = stacks.getValue(tab)
     if (stack.isEmpty()) stack.add(tabRoot(tab))
-    // The card is listed on the tab's root and the composer to focus sits there: pages left open on top are closed first.
-    if (card != null || focusComposer) while (stack.size > 1) stack.removeAt(stack.lastIndex)
+    // The card is listed on the tab's root and the Persona tab's composer sits there: pages left open on top are closed first.
+    if (card != null || (focusComposer && key == tabRoot(tab))) while (stack.size > 1) stack.removeAt(stack.lastIndex)
     if (key == tabRoot(tab)) return tab
     // Conversations have one owning tab; secondary pages can legitimately remain open in both stacks.
     if (key is ChatRoute || key is InteractionRoute) {
@@ -256,7 +256,7 @@ fun restoreSecondaryParents(stack: MutableList<NavKey>) {
     while (index < stack.size) {
         val key = stack[index]
         val parent = when (key) {
-            PairingRoute, ConnectionSettingsRoute, is SettingsPageRoute, is ExtensionRoute,
+            PairingRoute, ConnectionSettingsRoute, SavedPromptsRoute, is SettingsPageRoute, is ExtensionRoute,
             is ModelProviderRoute, is ChannelRoute, is ManagerRoute, is ConnectorRoute,
             ExtensionMarketRoute, ExtensionMarketsRoute, is ExtensionCatalogRoute -> SettingsRoute.takeUnless { hasSettings }
             // An extension page keeps the Assistant, Inbox or Settings stack it was opened from.
@@ -278,10 +278,11 @@ fun restoreSecondaryParents(stack: MutableList<NavKey>) {
 fun restoreConnectorParents(stack: MutableList<NavKey>) {
     var index = 0
     val parent = SettingsPageRoute(SettingsPage.Connectors)
+    val acceptedParents = setOf(parent, SettingsPageRoute(SettingsPage.Integrations))
     while (index < stack.size) {
         val key = stack[index]
         val child = key == SettingsPageRoute(SettingsPage.Sent)
-        if (child && (index == 0 || stack[index - 1] != parent)) {
+        if (child && (index == 0 || stack[index - 1] !in acceptedParents)) {
             stack.add(index, parent)
             index++
         }

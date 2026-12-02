@@ -48,6 +48,11 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		params = map[string]any{}
 	}
 	delete(params, "external")
+	if resume, _ := params["resume_session_id"].(string); resume == "" {
+		if err := s.projectStartSpec(ctx, p.MachineID, params); err != nil {
+			return nil, badRequest(err, s.appLang(ctx, p.Lang))
+		}
+	}
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.appLang(ctx, p.Lang))
 	}
@@ -79,6 +84,11 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 				}
 				return nil, badRequest(err, s.appLang(ctx, p.Lang))
 			}
+			// With the computer's switch on, a start that keeps the default Claude Code or Codex opens as its Orca chat
+			// (orca_chat_default.go, #17650).
+			var routed string
+			agent, routed = s.routeOrcaChat(ctx, m, own, params, agent)
+			note = strings.TrimSpace(note + " " + routed)
 			if err := checkStartSpeed(params, agent, ""); err != nil {
 				return nil, badRequest(err, s.appLang(ctx, p.Lang))
 			}
@@ -107,6 +117,13 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 			// AGY returns a session only after startup, including for a launcher resolved from Model settings.
 			if declared, _ := params["agent_type"].(string); declared == "" && agent.agent == "agy" {
 				params["agent_type"] = agent.agent
+			}
+			if rawOrch, ok := params["orchestrator"]; ok && rawOrch != nil && agent.agent != "" && agent.agent != "agy" {
+				if orch, err := parseOrchestratorParam(rawOrch); err != nil {
+					return nil, badRequest(err, s.appLang(ctx, p.Lang))
+				} else if orch != nil {
+					return nil, badRequest(fmt.Errorf("orchestrator settings require an Antigravity launcher"), s.appLang(ctx, p.Lang))
+				}
 			}
 		}
 		if name, _ := params["launcher"].(string); name != "" {
@@ -156,7 +173,7 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 	if name, _ := q["launcher"].(string); s.launcherScopeErr(ctx, p.MachineID, name) != nil {
 		return params, nil // out of this computer's scope: the message goes as it was
 	}
-	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint"} {
+	for _, k := range []string{"launcher", "model", "effort", "orchestrator", "model_fingerprint", "proc_fingerprint"} {
 		if v, ok := q[k]; ok {
 			params[k] = v
 		}

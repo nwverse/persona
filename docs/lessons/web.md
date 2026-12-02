@@ -1,5 +1,81 @@
 # Lessons: web UI and interactions
 
+## Importing the store must not read storage (2026-12-01, #19641)
+
+`lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
+Vitest's Node environment has no `localStorage` (`vite.config.ts` turns Node's own off), and about 250 Node test files
+import the store through some module, so 228 of them failed before running a test. A run of the changed files alone
+(jsdom ones) did not show it.
+
+- A value the store computes at import reads the cheap, guarded source first (`getTemporaryViewToken`) and touches
+  `localStorage` only when it decides the answer.
+- A new import-time call into `lib/api` also breaks partial `vi.mock("./api", () => ({ … }))` factories
+  (`links.test.ts`, `PathLinks.test.tsx`): add the export to them.
+- Before merging a change to what `store.ts` or `api.ts` run at import, run the Node test files that reach the store,
+  not only the files the change touches.
+
+## A clamped scroll at the end is not the reader leaving it (2026-12-01, #19453)
+
+The chat ended following when a scroll event moved the offset up while a press on the view itself was held (a scroll
+bar drag). That press often gets no `pointerup` (a scroll bar press, `pointercancel`, a release outside the window), so
+the flag stayed set, and the browser clamping `scrollTop` when the content got shorter (a work group folding, the live
+line ending) read as a drag up: the reader sat at the end and the next message landed below the view.
+
+- Decide "left the end" from where the view is after the event (`gap > REPIN_AT_BOTTOM` in `leavesOnScrollbarDrag`),
+  not from the direction alone: a clamp leaves the view at the end, a real drag up does not.
+- Do not compare heights between the scroll event and the size observer to spot a clamp: the observer runs in the
+  frame the content shrank, before the clamp's scroll event is dispatched, so it has already seen the new height. A
+  test has to call the observer first (`ChatView.follow-shrink.test.tsx`).
+
+## Inline marks and click-only modules on the first screen: measure each move (#18057)
+
+The first screen went 4,270 B over `FIRST_SCREEN_BUDGET` in ja from four features. Moving their code behind
+`lib/on-demand.ts` gave back very different amounts, measured with the build's own count on one base: the approval rules
+of a "Needs you" row −1,360 B (with `lib/command-prompt.ts`, so the chat's cards ask `isCommandPrompt` without the rest of
+`lib/command-ask.ts`), an avatar's vendor and engine tables −521 B, a single Agent menu's layout −63 B. NavPageIcon gave
+nothing: it already loads its artwork on demand, and what is left is the sidebar passing the icon's address. The shared
+helper cost 80 B on its own, so it pays only once several loaders use it. The largest win was not code: six Agent marks and
+two connector marks that Vite inlined as data URIs (under `assetsInlineLimit`) were about 3.6 KB of every first screen;
+as `?no-inline` files they load beside it. Such a mark keeps its final box from the first frame, so nothing moves when the
+file lands, and falls back to its letter or generic icon on a failed load (`ui/mark-file.ts`); a mask cannot report a
+failure, so a probe `Image` asks for the file once a page. Tests that open a menu or read an avatar right after rendering
+load the module first (`agentMenuLayout.load()`, `avatarParts.load()`, `approvalRules.load()`), and one test per loader
+checks what shows before it is in. React 19's `renderToStaticMarkup` puts an image preload `<link>` before an `<img>` of a
+file, which a test reading the first tag has to skip.
+
+Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDGET` instead (#18099): an idle
+`lazyPage` (the palette) that imports it now counts its chunk. #18087's `lib/shortcut-catalog.ts` added 640 B there.
+Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
+gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
+
+## Split a click-only overlay without moving its owner state
+
+A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
+row state, draft and dialog hosts eager; move the portal, positioning and item builders to `lazyOverlay`, with small
+shared definitions in an eager module instead of a dynamic-import cycle. Leave entangled menus alone when their dialogs
+must survive closing. Install dismissal listeners in the trigger handler: a suspended child may not commit the parent's
+effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Keep the eager
+component's Tab, narrow-screen Back, IME and focus rules too (`openOverlay`, `composing`); do not replace them with a
+simplified Escape handler. Let the lazy child release the pending Back entry before it registers its own
+(`beforeBackClose`), follow width changes with the lazy page's `ready()` state rather than arming only at the trigger,
+and check both mount and close depths so a loaded menu never leaves a dead second entry. Test the deferred cases, and
+make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
+New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
+
+## Narrow startup locale entries against the built cold chunks
+
+A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
+chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
+they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
+`agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
+chunk needs a deferred key.
+
+## Idle app ownership still needs takeover confirmation (#17419)
+
+A Codex takeover plan's `running` and `app_owned` flags describe different things. An idle app-owned session still
+requires explicit confirmation and `confirm_stop: true`; use both flags when opening the dialog and building the POST
+body. Keep the running-turn warning for active turns and show app-ownership copy for idle App sessions.
+
 ## Closed history extends the to-do list without replacing the board (#17695)
 
 The hub projects the board and its direction counts before bounding the closed rows in GET /todos. Use those counts to
@@ -7,12 +83,45 @@ offer a direction review even before its first completed row is loaded. Keep tha
 older rows. Append those rows to Done or Cancelled without feeding them back into active board groups. Calendar shows
 the dated rows already in memory.
 
+Use `board.counts.needs_you` for the Web attention total. The section's visible count includes surfaced rows that
+do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
+board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
+
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
+
+## Keep to-do projections from one list response (#18344)
+
+Read the selected assistant's board from `boards_by_manager` in the same response as its rows. A legacy scoped read
+can only fill in the list response that asked for it. A Seen write overlays the latest list while pending so a refresh
+can deliver other edits and a failed mark can restore the current server state.
+
 ## Channel refreshes keep the routing draft (#17664)
 
 A channel read updates the current configuration document under one resource key. A refresh counter in that key or a
 different component tree at the split-pane breakpoint discards unsaved input. A committed PUT acknowledges the edit even
 when a GET overlaps it. Read again after the PUT to reconcile the displayed state and ignore the overlapping reply once
 that follow-up starts.
+
+## Extension view parsing belongs with the response readers (#18029)
+
+The sidebar needs slot metadata, and idle extension renderers need presentation helpers. Keep both independent of the
+declarative view decoder so opening the shell and preloading the renderer can skip parsing code. Check both the
+language-specific first-screen budgets and the idle budget in the same production build.
+
+## A later projection read needs a fresh request (#18332)
+
+A view can ignore earlier responses by sequence and still join a GET that sampled the assistant before a write or sign-in
+change. Use a fresh read on the bound client for confirmation. The pending readers take the new answer, and other
+assistants' reads keep their own request. Build links from that same assistant binding, including links to its Admin page.
+
+## Configuration editors share the resource's write order (#17762)
+
+A layout can remount an editor while its save is in flight. Put the confirmed snapshot, draft and write queue under the
+same scoped resource key as its requests. When an endpoint receives a whole document, read a fresh baseline before
+applying the edited fields. A follow-up read can confirm a lost response for the named fields without repeating the
+write. Test a remount and a credential replacement separately, since only the latter retires the resource's queue.
 
 ## A TypeError is not a network failure (#16182)
 
@@ -636,6 +745,7 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 - `lib/viewport.ts` caches each MediaQueryList. A responsive test mock must expose a live `matches` getter (and deliver change events when testing an in-place resize), rather than capture its first value. Pin the test language explicitly: a shared Chrome's browser preferences can differ from the test driver's locale.
 - A host-owned secondary page under a connector route must opt out of the connector split-detail layout (#2412); otherwise the record ledger keeps an unrelated connector list beside it. Scope category-button assertions to the settings navigation: a secondary page's Back button can have the same label as its parent category. Legacy path aliases also need normalization on browser history events, not only on initial mount.
 - Continuous deep-link reloads hit a Vite development-module fetch failure during this check. Keep the failure record and rerun against the production build with the same mock hub; a working initial dev screenshot does not prove reload/share behavior.
+- A route change in lazy Settings can still alter the first screen. Calling `useShownOffline` with options kept its controlled-hook branches on the startup path. Match the existing offline result to the route owner in Settings. Importing the Settings path parser before the URL builder also reordered Vite's preload dependencies for other pages. Keep the parser behind the integration codec and compare the normalized production counts for each language on the same base (#17762).
 
 ## Message provenance is independent of model roles (#2125)
 
@@ -1091,6 +1201,9 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - Upward scroll position does not necessarily mean user action: composer height remeasurement briefly collapses it, growing the viewport and causing the browser to clamp `scrollTop` upward a few pixels; again, the event arrives late.
   Stop following only when the user is scrolling (upward wheel, touch, scroll keys, scrollbar drag, and within 700ms afterward) and position moves upward (`followsAfterScroll`).
 - When content below the list (composer, task dock, question card) grows, content stays unchanged but viewport shrinks. ResizeObserver must observe the viewport too, or the latest row is covered.
+- Detect prepends against the chat's last rendered front (#19778). A newest page or socket replay can add earlier
+  rows over a cached tail before the reader has asked for an older page. Once the reader scrolls up, keep the
+  reading row at its offset on any such prepend. `ChatView.cachedTurn.test.tsx` covers both arrivals.
 - Regression: `scripts/test/web_chat_scroll_e2e.py` (usage in `docs/web/web.md`, "Running it").
 
 ## Spreadsheet viewer (2026-11-04, #1310)
@@ -1281,6 +1394,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 - `useScrollMemory(ref, key)` (`lib/scroll-memory.ts`) remembers `scrollTop` per key and restores it only when the router saw Back / Forward land on the current address (`takeReturn`); a link or a tap starts at the top. Decide the target once per key: React's StrictMode runs the layout effect twice in development, and the second run would find the return already taken.
 - Checking it in a browser: an edit made while Vite is running can keep serving the old module (the "negative control" passed with the hook disabled). Restart Vite with `--force` and fetch the module to confirm before trusting a before/after comparison.
 - The key names the page the scroller shows, not everything in the address. Settings keyed it `settings/<tab>/<sub>`, and on Models `sub` is the purpose whose dialog is open: opening and closing the dialog each read as a fresh visit and put the page at the top, away from the row just saved (#4282). Include an item in the key only where it replaces the page (`itemIsPage`). A row opened from the page in view also passes no section to `pick`: naming one scrolls that section to the top of the page the row is already on. A link from another page still names it.
+- A remembered Settings page can need an assistant's Labs mode before its URL is valid (#18426). Keep the bare entry pending until validation completes, and give any explicit navigation priority. An entry replaced with a remembered phone detail uses the existing shared-link Back path. Test that separately from browser Back to the category list while Settings stays mounted.
 
 ## Keep background task drawers open across turn status changes (2026-11-06)
 
@@ -1434,6 +1548,12 @@ invalidation in that opener module; import resolution and child-request assembly
 from the lazy menu (#3223).
 Check the real production bundle against the fixed main baseline and retain the
 same owner, manager, host and workspace safety checks.
+
+The same boundary applies to keyboard shortcuts and node menus: the eager dispatcher and tree need only structural
+ids, chords and node shapes, while localized names and action builders belong to the lazy palette/settings/menu. The
+startup guard scans every locale-looking literal, not only `t(...)` calls, so merely renaming a label to a key in cold
+data saves nothing. Controlled menu variants should use the same lazy view with injected actions/dependencies rather
+than importing the action builder back into the opener; this also keeps default hub dependencies untouched in tests.
 
 ## Preserve workspace controls when adopting shared fold motion
 
@@ -1596,6 +1716,12 @@ even through memoized rows. Carry it as a prop only on live transcript lines (in
 background round). Compare message-action renders for starting and ending separately against different history
 lengths, and retain the single-timer tests for Agent and Persona chats.
 
+## Direct links and local selection both drive the split pane (#19908)
+
+The address identifies the to-do to cold-read. In the wide To-dos workspace, a row or prerequisite click can select
+another item immediately. Keep the local selection for those clicks, and synchronize it to a changed link before
+paint. The existing row, prerequisite and subtask tests exercise this alongside the direct-link tests.
+
 ## Same-address history replacements need a route snapshot change (#12055)
 
 `history.replaceState` can change a drill-down's origin while leaving its URL unchanged. Calling the router's listeners is
@@ -1625,6 +1751,17 @@ Use a label linked by ID, with the select beside it. When a label wraps the nati
 include the option text in the label. Check the label in a real browser and attach any inherited-policy hint with
 `aria-describedby` so it stays available without changing the control's name.
 
+## Resolve Integrations support for the owning assistant (#17762)
+
+The roster announces the projection per assistant. Wait for that credential's roster before selecting the catalog
+reader. A failed projection read stays with its assistant and can be retried. A connector referenced by a detail
+section is loaded for that owner even when the sidebar shows another assistant with an identically named connector.
+
+The roster advertises capabilities for connected assistants. A missing projection flag on an offline assistant
+requires checking that assistant again before choosing legacy reads. Authentication changes replace a projected
+connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
+response cannot set the connection status after the refresh.
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The
@@ -1634,3 +1771,31 @@ and Retry sent the question a second time although the reply was in the transcri
 act on them only once the page holds the newest read, `firstRead` without an `error` (`chatLines` `stale`). A failed
 read keeps its "Refresh failed" pill, which reloads and sends nothing. Test with a cache that lacks the reply and a held
 read (`sync/fake-hub.ts` `hold`), not with a mocked transcript.
+
+## Anchor comments to the reply before looking for its words (#18902)
+
+A translated reply replaces the source DOM and can change all offsets. Give both renderings the same transcript item
+identity, keep the selection's displayed version and quote, and resolve deferred rows through transcript navigation
+before matching words. When the current rendering has no reliable match, highlight the reply itself.
+
+## A pending next prompt does not own the previous reply (#19309)
+
+Keep the busy segment aligned with the transcript's outgoing guard. A locally pending prompt belongs to the next
+exchange, not the completed answer still at the end of the transcript. Hiding that answer's reply bar also hides
+its translation and toggle, even though the translation hook retains its result. Regress the real ChatView from
+idle through a pending send and the next streamed answer, including a translation requested before sending.
+A stream and its end marker can both arrive before the new prompt's transcript echo. Render that preview after
+its pending bubble, never in the previous persisted answer's slot, and retain it until the echo takes ownership.
+Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
+misses this ordering and can pass while the deployed page still replaces the previous translation.
+
+## A comment's selection can start outside its reply wrapper (#19560)
+
+A DOM Range whose start or end is on a parent element can still select only one reply. Resolve the selected child at
+each boundary and check that both belong to the same reply. When the words are streamed, retain the prompt's item ID
+until the reply has its own. A draft with missing source metadata can search paginated and folded replies for its quote
+and use the existing message outline when the passage cannot be matched in the displayed Markdown.
+
+## Keep active rolling text in flex flow inside `<button>`
+
+In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.

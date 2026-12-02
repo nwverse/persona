@@ -15,7 +15,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const standingAuthorizationsKey = "assistant.standing_authorizations"
@@ -220,25 +222,66 @@ func (s *Service) setStandingAuthorizations(ctx context.Context, value json.RawM
 	}
 	oldJSON, _ := json.MarshalIndent(before, "", "  ")
 	newJSON, _ := json.MarshalIndent(after, "", "  ")
-	return &ownChange{applyChecksProposal: true, cardText: func(l i18n.Lang) string {
-		text := ""
+	scopeText := func(l i18n.Lang) string {
+		var parts []string
 		for _, grant := range after.Authorizations {
 			if grant.Messages != nil && !slices.ContainsFunc(before.Authorizations, func(old StandingAuthorization) bool { return old.ID == grant.ID }) {
-				text += messageScopeText(l, *grant.Messages) + "\n\n"
+				parts = append(parts, messageScopeText(l, *grant.Messages))
 			}
 		}
-		return text + i18n.T(l, "assistant-standing_authorizations.change", i18n.Args{"before": string(oldJSON), "after": string(newJSON)})
-	}, apply: func(ctx context.Context) (string, error) {
-		s.standingMu.Lock()
-		defer s.standingMu.Unlock()
-		if err := s.saveStandingAuthorizations(ctx, before.Revision, after); err != nil {
-			if errors.Is(err, errStandingConflict) {
-				return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
+		return strings.Join(parts, "\n\n")
+	}
+	return &ownChange{
+		applyChecksProposal: true,
+		decisionClass:       standingChangeDecisionClass(before.Authorizations, after.Authorizations),
+		preview: &settingChangePreview{
+			before: redactJSONForPreview(oldJSON),
+			after:  redactJSONForPreview(newJSON),
+			note:   scopeText(s.lang(ctx)),
+		},
+		proposalDigest: settingProposalDigest(standingAuthorizationsKey, "set", string(oldJSON), string(newJSON)),
+		cardText: func(l i18n.Lang) string {
+			text := scopeText(l)
+			if text != "" {
+				text += "\n\n"
 			}
-			return "", err
+			return text + i18n.T(l, "assistant-standing_authorizations.change", i18n.Args{"before": string(oldJSON), "after": string(newJSON)})
+		}, apply: func(ctx context.Context) (string, error) {
+			s.standingMu.Lock()
+			defer s.standingMu.Unlock()
+			if err := s.saveStandingAuthorizations(ctx, before.Revision, after); err != nil {
+				if errors.Is(err, errStandingConflict) {
+					return "", fmt.Errorf("%w: %w", approvalops.ErrStale, err)
+				}
+				return "", err
+			}
+			return s.getStandingAuthorizations(ctx)
+		}}, nil
+}
+
+// standingChangeDecisionClass classifies a standing_authorizations change by the highest-risk
+// newly added or modified grant, falling back to goals/direction for revocations or routine grants.
+func standingChangeDecisionClass(before, after []StandingAuthorization) proto.DecisionClass {
+	class := proto.DecisionDirection
+	for _, grant := range after {
+		if slices.ContainsFunc(before, func(old StandingAuthorization) bool { return reflect.DeepEqual(old, grant) }) {
+			continue
 		}
-		return s.getStandingAuthorizations(ctx)
-	}}, nil
+		if grant.Messages != nil {
+			class = proto.HigherDecisionClass(class, proto.DecisionOutward)
+		}
+		if !grant.Reversible {
+			class = proto.HigherDecisionClass(class, proto.DecisionIrreversible)
+		}
+		for _, act := range grant.Actions {
+			if c := proto.ConnectorVerbDecisionClass(connector.WriteVerb(act)); c.Valid() {
+				class = proto.HigherDecisionClass(class, c)
+			} else if c := proto.ConnectorVerbDecisionClass(act); c.Valid() {
+				class = proto.HigherDecisionClass(class, c)
+			}
+		}
+	}
+	return class
 }
 
 func (s *Service) standingAuthorizationRoutes() {

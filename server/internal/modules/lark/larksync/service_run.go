@@ -206,6 +206,7 @@ func (s *Service) saveToken(ctx context.Context, key string, tok larksyncwire.To
 		}
 		if len(tok.Scopes) > 0 {
 			b.GrantedScopes = slices.Clone(tok.Scopes)
+			st.clearDegradedIfVerified(b.BotID)
 		}
 		return nil
 	})
@@ -352,6 +353,7 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		rows, chats, docs = outboxRows(binding, res, s.clock())
 		commitErr = store.CommitLarkSyncRun(ctx, key, moved, idx.records(), rows)
 		if commitErr == nil {
+			s.logUnreadable(key, res)
 			committedLinksBackfillVer = linksBackfillVer
 			if len(res.Messages) > 0 {
 				s.host.EmitLarkMessages(binding.Key, res.Messages)
@@ -1015,6 +1017,26 @@ func (s *Service) prepareDroppedLinksBackfill(
 	return updated, true
 }
 
+// logUnreadable writes to the hub's log each minute the run kept only as its reason (no permission on it, a
+// transcript that cannot be exported), and how many other documents it kept that way: the knowledge base holds the
+// reason with each one, the log says it happened.
+func (s *Service) logUnreadable(key string, res larksyncwire.Result) {
+	docs := 0
+	for _, d := range res.Docs {
+		if !strings.HasPrefix(d.Note, "unreadable") {
+			continue
+		}
+		if d.ObjType == "minutes" {
+			s.host.Logf("lark sync: %s: minute %s kept without its transcript: %s", key, d.ObjToken, d.Note)
+			continue
+		}
+		docs++
+	}
+	if docs > 0 {
+		s.host.Logf("lark sync: %s: %d documents kept without their content (each one's reason is in the knowledge base)", key, docs)
+	}
+}
+
 // movedCursors are the cursors of res to save: none of a resource that failed (the reader should not have
 // moved them; this holds it to that).
 func movedCursors(res larksyncwire.Result) map[string]string {
@@ -1135,6 +1157,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 				break
 			}
 		}
+		errs, skipped := splitScopeGaps(st.effectiveTier(*b), b.GrantedScopes, res.Errors)
 		health, detail := larksyncwire.HealthOK, ""
 		failed := false
 		switch {
@@ -1142,9 +1165,9 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			health, detail, failed = healthOf(errorKindOf(runErr)), errorDetail(runErr), true
 		case commitErr != nil:
 			health, detail, failed = larksyncwire.HealthFailing, errorDetail(commitErr), true
-		case len(res.Errors) > 0:
+		case len(errs) > 0:
 			worst := ""
-			for _, e := range res.Errors {
+			for _, e := range errs {
 				if severityOf(e.Kind) > severityOf(worst) {
 					worst = e.Kind
 					detail = strings.TrimSpace(e.Resource + " " + e.Kind + " " + e.Detail)
@@ -1161,6 +1184,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			b.Health, b.LastError = health, cutUTF8(detail, 300)
 		}
 		if runErr == nil && commitErr == nil {
+			b.SkippedScopes = skipped
 			if !imOnly {
 				b.LastMessages, b.LastDocs = len(res.Messages), len(res.Docs)
 			} else if len(res.Messages) > 0 || len(res.Docs) > 0 {
@@ -1220,6 +1244,30 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 		s.host.Logf("lark sync: %s: keep the run: %v", key, err)
 	}
 	return errors.Is(err, errNoBinding)
+}
+
+// splitScopeGaps separates a run's scope gaps (one kind of document refused for a missing scope, isScopeGap) from its
+// errors: the gaps become the tier's scopes they name, in tier order, and never reach the binding's health. A gap
+// naming no scope of the tier stays an error, so a refusal is never dropped unexplained.
+func splitScopeGaps(tier string, granted []string, all []larksyncwire.ResourceError) (errs []larksyncwire.ResourceError, skipped []string) {
+	named := map[string]bool{}
+	for _, e := range all {
+		if isScopeGap(e) {
+			if found := larksyncwire.MissingScopesFromError(tier, e.Detail, granted); len(found) > 0 {
+				for _, sc := range found {
+					named[sc] = true
+				}
+				continue
+			}
+		}
+		errs = append(errs, e)
+	}
+	for _, sc := range larksyncwire.ScopesFor(tier) {
+		if named[sc] {
+			skipped = append(skipped, sc)
+		}
+	}
+	return errs, skipped
 }
 
 // healthOf is the health an error kind leaves a binding in.
@@ -1404,6 +1452,9 @@ func (s *Service) remind(ctx context.Context) {
 			b := &st.bindings[i]
 			if !b.authorized() || b.Health == larksyncwire.HealthNeedsReauth {
 				continue
+			}
+			if end := b.authEnds(); !b.RemindedFor.Equal(end) {
+				b.RemindedDays, b.RemindedFor = nil, end
 			}
 			days := daysLeft(*b, now)
 			if days <= 0 {

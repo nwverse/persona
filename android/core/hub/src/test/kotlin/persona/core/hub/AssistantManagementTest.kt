@@ -10,6 +10,7 @@ import persona.core.contracts.api.ConversationSwitchRequest
 import persona.core.contracts.api.ConversationSwitchState
 import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.AssistantSkills
+import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.NewMainResult
 import persona.core.contracts.api.ScheduledTask
 import kotlinx.coroutines.CancellationException
@@ -127,6 +128,26 @@ class AssistantManagementTest {
             try { api.warm(); fail("Stale pairings must not send requests") }
             catch (_: CancellationException) { }
             assertEquals(7, server.requestCount)
+        }
+    }
+
+    @Test fun memoryCardsAreReadAndPatchedOnTheSameAssistant() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("personal")
+            server.enqueue(MockResponse().setBody("""{"files":[{"name":"sample.md","card":{"title":"Travel","body":"Window seats.","revision":"before"}}]}"""))
+            val note = api.memoryCards().single()
+            assertEquals("Travel", note.card?.title)
+            val read = server.takeRequest()
+            assertEquals("cards", read.requestUrl?.queryParameter("view"))
+            assertEquals("personal", read.getHeader(ManagerHeader))
+            server.enqueue(MockResponse().setBody("""{"name":"sample.md","card":{"title":"Travel","category":"project","body":"Window seats.","revision":"after"}}"""))
+            val saved = api.editMemory(note.name, MemoryEdit("before", category = "project"))
+            assertEquals("after", saved.card?.revision)
+            val edit = server.takeRequest()
+            assertEquals("PATCH", edit.method)
+            assertEquals("/api/v1/assistant/memory/sample.md", edit.requestUrl?.encodedPath)
+            assertEquals("personal", edit.getHeader(ManagerHeader))
+            assertEquals("""{"revision":"before","category":"project"}""", edit.body.readUtf8())
         }
     }
 
@@ -543,6 +564,43 @@ class AssistantManagementTest {
             assertTrue(runCatching { api.conversationSwitchState(session) }.exceptionOrNull() is CancellationException)
             assertTrue(runCatching { api.submitConversationSwitch(session, request) }.exceptionOrNull() is CancellationException)
             assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test fun cronTaskSavePayloadClearsMutuallyExclusiveFieldsAndSwitchesBack() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()) { true }
+            server.enqueue(MockResponse().setBody(
+                """{"task":{"id":"cron_1","title":"Monthly close","prompt":"Summarize","repeat":"cron","cron":"0 10 1 * *","cron_text":"At 10:00 AM, on day 1 of the month","enabled":true}}"""
+            ))
+            val created = api.saveTask(ScheduledTask(
+                title = "Monthly close", prompt = "Summarize", repeats = ScheduledTask.CRON, cron = "0 10 1 * *", enabled = true,
+            ))
+            val post = server.takeRequest()
+            assertEquals("POST", post.method)
+            assertEquals("/api/v1/assistant/tasks", post.path)
+            val postBody = JsonCodec.parseToJsonElement(post.body.readUtf8()).jsonObject
+            assertEquals("cron", postBody.getValue("repeat").jsonPrimitive.content)
+            assertEquals("0 10 1 * *", postBody.getValue("cron").jsonPrimitive.content)
+            assertEquals("", postBody.getValue("time").jsonPrimitive.content)
+            assertEquals(JsonArray(emptyList()), postBody["weekdays"])
+            assertEquals(0, postBody.getValue("every_minutes").jsonPrimitive.int)
+            assertFalse(postBody.containsKey("at"))
+            assertFalse(postBody.containsKey("cron_text"))
+            assertEquals("0 10 1 * *", created.cron)
+            assertEquals("At 10:00 AM, on day 1 of the month", created.cronText)
+
+            server.enqueue(MockResponse().setBody(
+                """{"task":{"id":"cron_1","title":"Monthly close","prompt":"Summarize","repeat":"daily","time":"09:00","enabled":true}}"""
+            ))
+            api.saveTask(created.copy(repeats = ScheduledTask.DAILY, time = "09:00", cron = ""))
+            val put = server.takeRequest()
+            assertEquals("PUT", put.method)
+            assertEquals("/api/v1/assistant/tasks/cron_1", put.path)
+            val putBody = JsonCodec.parseToJsonElement(put.body.readUtf8()).jsonObject
+            assertEquals("daily", putBody.getValue("repeat").jsonPrimitive.content)
+            assertEquals("09:00", putBody.getValue("time").jsonPrimitive.content)
+            assertEquals("", putBody.getValue("cron").jsonPrimitive.content)
         }
     }
 }

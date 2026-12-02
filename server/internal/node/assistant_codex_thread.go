@@ -33,6 +33,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
+	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
+		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
+			return err
+		}
+	}
 	// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
 	if err := c.call(ctx, "skills/extraRoots/set", map[string]any{"extraRoots": []string{filepath.Join(cwd, ".claude", "skills")}}, nil); err != nil {
 		n.logger.Printf("assistant codex: skills root: %v", err)
@@ -202,6 +207,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if turn != "" {
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
 		if err == nil {
+			if c.p != nil {
+				c.p.printed()
+			}
 			return nil
 		}
 		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
@@ -240,6 +248,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err := c.call(ctx, "turn/start", params, &res); err != nil {
 		return err
 	}
+	if c.p != nil {
+		c.p.printed()
+	}
 	n.ttft.arm(c.p.id, sentAt, res.Turn.ID)
 	c.mu.Lock()
 	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
@@ -261,8 +272,26 @@ func (c *codexConn) interrupt(ctx context.Context) error {
 			return err
 		}
 	}
+	return c.cleanBackgroundTerminals(ctx)
+}
+
+// cleanBackgroundTerminals asks Codex to stop PTY-hosted background terminals before the thread stops or restarts.
+func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.mu.Lock()
+	thread := c.threadID
+	c.mu.Unlock()
+	if thread == "" {
+		return nil
+	}
 	if err := c.call(ctx, "thread/backgroundTerminals/clean", map[string]any{"threadId": thread}, nil); err != nil {
 		c.p.ownerOr(c.n).logger.Printf("assistant codex %s: clean background terminals: %v", short(thread), err)
+		c.p.invalidateUpdateTasks()
+		return err
 	}
 	c.p.mu.Lock()
 	c.p.tasks = nil
@@ -295,18 +324,27 @@ func (c *codexConn) compacted() {
 // syncTasks reads the thread's background terminals (commands the model left running, Codex's background tasks) into
 // the process's task list: while there are some the process is not reaped, and a restart tells the conversation what
 // it lost (recoverAssistantTasks). Unlike Claude's, a finishing one does not start a turn by itself.
-func (c *codexConn) syncTasks() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (c *codexConn) syncTasks(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	c.mu.Lock()
 	thread := c.threadID
 	c.mu.Unlock()
+	if thread == "" {
+		return
+	}
 	var res struct {
 		Data *[]struct {
 			Command string `json:"command"`
 		} `json:"data"`
 	}
 	if err := c.call(ctx, "thread/backgroundTerminals/list", map[string]any{"threadId": thread}, &res); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			c.p.ownerOr(c.n).logger.Printf("assistant codex %s: list background terminals: %v", short(thread), err)
+		}
 		c.p.invalidateUpdateTasks()
 		return
 	}
@@ -323,4 +361,16 @@ func (c *codexConn) syncTasks() {
 	c.p.tasksRevision++
 	c.p.mu.Unlock()
 	c.p.ownerOr(c.n).rememberTasks(c.p.id, tasks)
+}
+
+// refreshIdleCodexTasks refreshes a live, idle Codex process's cached background terminals.
+// Codex app-server emits no push notification when a background terminal exits, so callers
+// refresh before letting stale tasks block a restart or segment retirement.
+func (p *assistantProc) refreshIdleCodexTasks(ctx context.Context) {
+	p.mu.Lock()
+	refresh := p.cx != nil && !p.busy && !p.compacting && len(p.tasks) > 0
+	p.mu.Unlock()
+	if refresh && p.alive() {
+		p.cx.syncTasks(ctx)
+	}
 }

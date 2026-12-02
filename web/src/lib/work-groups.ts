@@ -152,6 +152,11 @@ function timeline(work: Step[], answer: Step | undefined, turnStart: number | nu
     prev = stepStart(s);
   }
   flush(answer, live && !answer);
+  // The latest words can leave a single run with no narration in the disclosure.
+  const visible = out.filter((n) => n.kind === "group" || isAnswer(n.step));
+  if (visible.length === 1 && visible[0].kind === "group") {
+    return out.flatMap((n) => n.kind === "group" ? n.children : [n]);
+  }
   return out;
 }
 
@@ -393,6 +398,20 @@ export function groupTitle(g: WorkGroupNode): string {
   return ex ? `${base} · ${ex}` : base;
 }
 
+/** A finished nested run whose own children are only thinking steps (no tool, text or nested group).
+ *  Such a run is already a single-line thought row inside the opened trace; giving it the duration
+ *  title ("Worked for 1s") produces a redundant collapsible wrapper directly under a live "Working…"
+ *  capsule (#20097). Live groups keep the live "Working…" label and are excluded. */
+export function isThinkingOnlyGroup(g: WorkGroupNode): boolean {
+  if (g.live || g.children.length === 0) return false;
+  return g.children.every((c) => c.kind === "step" && c.step.kind === "thinking");
+}
+
+/** Non-duration heading for a thinking-only nested run; reuses the Thinking card's trilingual label. */
+export function thinkingOnlyTitle(): string {
+  return t("chat-thinkingcard.thinking");
+}
+
 /** Action kinds in first-seen order; file actions count distinct known paths, other kinds count calls.
  * Unknown tools keep their existing localized label. Only the first three kinds enter the compact header. */
 export function actionSummary(g: WorkGroupNode): { text: string; icon: string | null } {
@@ -405,7 +424,7 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
     let entry = kinds.get(kind);
     if (!entry) {
       const known = ["read", "edit", "run", "search"].includes(kind);
-      entry = { count: 0, paths: new Set(), icon: known ? kind === "edit" ? "write" : kind === "run" ? "terminal" : kind : "tool", ...(known ? { key: `lib-work-groups.actions_${kind}` } : { label: toolLabel(name) }) };
+      entry = { count: 0, paths: new Set(), icon: known ? (kind === "edit" ? "write" : kind === "run" ? "terminal" : kind) : "tool", ...(known ? { key: `lib-work-groups.actions_${kind}` } : { label: toolLabel(name) }) };
       kinds.set(kind, entry);
     }
     const path = (use.tool_input as Record<string, unknown> | undefined)?.file_path;
@@ -416,5 +435,7 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
     entry.count++;
   }
   const shown = [...kinds.values()].slice(0, 3);
-  return { text: shown.map((k) => k.key ? t(k.key, { count: k.count }) : k.label).join(" · "), icon: shown[0]?.icon ?? null };
+  return { text: shown.map((k) => (k.key ? t(k.key, { count: k.count }) : k.label)).join(" · "), icon: shown[0]?.icon ?? null };
 }
+
+export { liveActionLabel } from "./live-action";

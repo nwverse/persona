@@ -233,6 +233,10 @@
       "sf": "line.3.horizontal.decrease.circle.fill",
       "phosphor": "funnel-simple"
     },
+    "fixedOrder": {
+      "sf": "list.bullet",
+      "phosphor": "list"
+    },
     "folder": {
       "sf": "folder",
       "phosphor": "folder"
@@ -648,6 +652,10 @@
     "spaceFilled": {
       "sf": "square.stack.3d.up.fill",
       "phosphor": "stack"
+    },
+    "speed": {
+      "sf": "bolt.fill",
+      "phosphor": "lightning"
     },
     "sshKey": {
       "sf": "key.horizontal",

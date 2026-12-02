@@ -42,6 +42,13 @@ func cleanHubSegments(segs []RecordingSegment) []RecordingSegment {
 // ErrNotFound when the recording was deleted or trimmed (also meanwhile), ErrReadOnly, ErrNotHub when it is not
 // transcribed on the hub, ErrTranscriptionFinal for a live pass once a final one is stored.
 func (e *engine) HubTranscriptPut(rawID, pass string, segs []RecordingSegment) (rev int64, err error) {
+	return e.HubTranscriptPutWithTiming(rawID, pass, "", segs)
+}
+
+// HubTranscriptPutWithTiming is HubTranscriptPut that also records hub_segments.json's timing reliability (when valid;
+// empty preserves any previously stored timing, absent reads as TimingSpread). When a speaker timeline is already
+// stored, stats, minor marks and quality are recomputed under the store locks.
+func (e *engine) HubTranscriptPutWithTiming(rawID, pass string, timing TranscriptTiming, segs []RecordingSegment) (rev int64, err error) {
 	id, ok := RecordingID(rawID)
 	if !ok {
 		return 0, ErrNotFound
@@ -49,8 +56,17 @@ func (e *engine) HubTranscriptPut(rawID, pass string, segs []RecordingSegment) (
 	if pass != HubPassLive && pass != HubPassFinal {
 		return 0, badRecording("a hub transcript's pass is live or final")
 	}
+	if timing != "" && !timing.Valid() {
+		return 0, badRecording("a hub transcript's timing must be exact, turn or spread")
+	}
 	clean := cleanHubSegments(segs)
 	st := e.Store
+	var spParts []string
+	defer func() {
+		if len(spParts) > 0 {
+			e.meetingChanged(id, spParts)
+		}
+	}()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	if st.ReadOnly() {
@@ -63,15 +79,25 @@ func (e *engine) HubTranscriptPut(rawID, pass string, segs []RecordingSegment) (
 	if !r.HubTranscribed() {
 		return 0, ErrNotHub
 	}
-	h, record, err := st.putHubLocked(r, pass, clean)
+	h, record, err := st.putHubLocked(r, pass, timing, clean)
 	if err != nil {
 		return 0, err
 	}
 	if chars := recordChars(record); chars != r.Chars {
+		conv := r.Conv
 		r.Chars = chars
 		planMinutes(r)
-		if err := st.putEntity(KindRecording, r.ID, r, &r.Tagging, false); err != nil {
+		if err := st.putEntity(KindRecording, string(r.ID), r, &r.Tagging, false); err != nil {
 			return h.Rev, err
+		}
+		r.Conv = conv
+	}
+	if parts, minChanged, err := e.recomputeSpeakersLocked(r, 0); err != nil {
+		e.logf("recording %s: speakers recompute after hub transcript: %v", id, err)
+	} else {
+		spParts = parts
+		if minChanged {
+			st.notify(KindRecording, id, "summary")
 		}
 	}
 	st.notify(KindRecording, id, "messages")
@@ -81,16 +107,16 @@ func (e *engine) HubTranscriptPut(rawID, pass string, segs []RecordingSegment) (
 
 // putHubLocked writes recording r's hub_segments.json (segs, cleaned, from pass) and transcript.md from the transcript
 // of record after it, not when the recording was deleted or trimmed meanwhile (ErrNotFound). The caller holds recMu.
-func (s *store) putHubLocked(r *Recording, pass string, segs []RecordingSegment) (HubTranscript, []RecordingSegment, error) {
+func (s *store) putHubLocked(r *Recording, pass string, timing TranscriptTiming, segs []RecordingSegment) (HubTranscript, []RecordingSegment, error) {
 	s.recFilesMu.Lock()
 	defer s.recFilesMu.Unlock()
-	if err := s.recoverRecordingLocked(r.ID); err != nil {
+	if err := s.recoverRecordingLocked(string(r.ID)); err != nil {
 		return HubTranscript{}, nil, err
 	}
-	if !s.photosHereLocked(r.ID) || s.trimmedLocked(r.ID) {
+	if !s.photosHereLocked(string(r.ID)) || s.trimmedLocked(string(r.ID)) {
 		return HubTranscript{}, nil, ErrNotFound
 	}
-	h, err := s.readHubLocked(r.ID)
+	h, err := s.readHubLocked(string(r.ID))
 	if err != nil {
 		// Unreadable: replaced, its revision counted on from the time (above any it can have had).
 		h = HubTranscript{Rev: time.Now().Unix()}
@@ -98,21 +124,24 @@ func (s *store) putHubLocked(r *Recording, pass string, segs []RecordingSegment)
 	if h.Pass == HubPassFinal && pass == HubPassLive {
 		return HubTranscript{}, nil, ErrTranscriptionFinal // a late live flush never replaces the final pass's
 	}
-	h = HubTranscript{Rev: h.Rev + 1, Pass: pass, Segments: segs}
+	if timing == "" {
+		timing = h.Timing
+	}
+	h = HubTranscript{Rev: h.Rev + 1, Pass: pass, Timing: timing, Segments: segs}
 	raw, err := json.MarshalIndent(h, "", "  ")
 	if err != nil {
 		return HubTranscript{}, nil, err
 	}
-	if err := s.writeRecordingFile(s.path(KindRecording, r.ID, hubSegmentsFile), append(raw, '\n')); err != nil {
+	if err := s.writeRecordingFile(s.path(KindRecording, string(r.ID), hubSegmentsFile), append(raw, '\n')); err != nil {
 		return HubTranscript{}, nil, err
 	}
-	device, err := s.diskSegmentsLocked(r.ID)
+	device, err := s.diskSegmentsLocked(string(r.ID))
 	if err != nil {
 		return h, nil, err
 	}
 	record := s.TranscriptOfRecord(true, device, segs)
 	md := []byte(s.renderTranscript(r, record))
-	return h, record, s.writeRecordingFile(s.path(KindRecording, r.ID, "transcript.md"), md)
+	return h, record, s.writeRecordingFile(s.path(KindRecording, string(r.ID), "transcript.md"), md)
 }
 
 // diskSegmentsLocked is recording id's segments.json as committed. The caller holds recFilesMu and recovered it.
@@ -166,22 +195,22 @@ func (e *engine) repairRecord(r *Recording) (bool, error) {
 		return false, nil
 	}
 	st.recFilesMu.Lock()
-	if err := st.recoverRecordingLocked(r.ID); err != nil {
+	if err := st.recoverRecordingLocked(string(r.ID)); err != nil {
 		st.recFilesMu.Unlock()
 		return false, err
 	}
-	if !st.photosHereLocked(r.ID) || st.trimmedLocked(r.ID) {
+	if !st.photosHereLocked(string(r.ID)) || st.trimmedLocked(string(r.ID)) {
 		st.recFilesMu.Unlock()
 		return false, nil
 	}
-	device, err := st.diskSegmentsLocked(r.ID)
+	device, err := st.diskSegmentsLocked(string(r.ID))
 	if err != nil {
 		st.recFilesMu.Unlock()
 		return false, err
 	}
 	record := st.recordLocked(r, device)
 	want := st.renderTranscript(r, record)
-	path := st.path(KindRecording, r.ID, "transcript.md")
+	path := st.path(KindRecording, string(r.ID), "transcript.md")
 	changed := false
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != want {
 		if err := st.writeRecordingFile(path, []byte(want)); err != nil {

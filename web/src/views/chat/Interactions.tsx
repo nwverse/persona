@@ -2,10 +2,12 @@
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
 import { api, ApiError, enc } from "../../lib/api";
 import { answerCard, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
+import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
 import { composing } from "../../lib/send-history";
 import { EDITABLE } from "../../lib/shortcuts";
 import { lazyPage } from "../../lib/lazy-page";
+import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { mergeRefs } from "../../lib/tap-guard";
 import { delegateLines, isDelegating, recommendedLabels, type DelegatedAnswer } from "../../lib/delegate";
 import { supervisorHeld } from "../../lib/supervisor-held";
@@ -34,8 +36,10 @@ import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnsw
 import { useCardCut } from "./card-cut";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { ScrollFold } from "./fold-scroll";
-import { cardState } from "../../lib/card-focus";
-import { href, onLinkClick, type Route } from "../../lib/router";
+import { agentName, sessionAgent } from "../../lib/agent-kind";
+import { conversationRoute } from "../../lib/conversation-page";
+import { cardState, requestRoute } from "../../lib/card-focus";
+import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
 import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
@@ -45,6 +49,7 @@ import { reportBoundary } from "../../lib/error-reports";
 import { isChunkError } from "../PageBoundary";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
+import { ApprovalHostChat } from "./chat-context";
 import { DecisionCardContext } from "./decision-card";
 
 /** Answers a card: the chat's cards and the overview's quick answers (Home, #4090) send through this. */
@@ -130,7 +135,7 @@ const StackCount = createContext(0);
  *  which opens them all; opened, "Show first only" in the same place, which folds them back. */
 const QueueSlot = createContext<{ position: number; total: number; open: boolean; onToggle: () => void } | null>(null);
 
-export function Card({ title, titleContent, kicker, onDismiss, skip, busy, children, footer, looking = false, cardKeys, tapGuard }: { title: string; titleContent?: React.ReactNode; kicker: string; onDismiss?: () => void; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> } }) {
+export function Card({ title, titleContent, kicker, onDismiss, skip, busy, children, footer, looking = false, cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; kicker: string; onDismiss?: () => void; skip?: { run: () => void; error?: string }; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -148,10 +153,9 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
     report(cutKey, cut);
     return () => report(cutKey, false);
   }, [report, cutKey, cut]);
-  const answers = about && about !== title ? `${title} · ${about}` : title;
-  // said while what it answers is out of view: always for a card that asks more than its title (a command, a plan), for
-  // one that asks only its title (a question) while the title is out of view too, never a repeat of what is in view
-  const says = cut && (answers !== title || !titleShown);
+  const answers = about && about !== title ? (previewWhenTitleHidden ? about : `${title} · ${about}`) : title;
+  // A gated script already puts its summary near the title. Use the compact footer preview when that header scrolls away.
+  const says = cut && (!titleShown || (!previewWhenTitleHidden && answers !== title));
   // brings the whole card into view (its title and command over its answers) and the focus onto it, as the line goes
   const reveal = (e: React.MouseEvent<HTMLButtonElement>) => {
     const card = e.currentTarget.closest<HTMLElement>("[data-pending-card]");
@@ -214,8 +218,8 @@ export function Card({ title, titleContent, kicker, onDismiss, skip, busy, child
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-label text-ink-2" data-decision-actions>
             {decision.navigation}
             {decisionHandBack && handBack}
-            {(skip || noSkip) && <button type="button" data-card-answer={noSkip ? undefined : ""} disabled={busy || Boolean(noSkip)}
-              onClick={skip?.run} className="touch-hit enabled:hover:text-ink disabled:opacity-45">{t(skip?.error ? "assistant-tasks.retry" : "chat-interactions.decision_skip_label")}</button>}
+            {skip && <button type="button" data-card-answer="" disabled={busy}
+              onClick={skip.run} className="touch-hit enabled:hover:text-ink disabled:opacity-45">{t(skip.error ? "assistant-tasks.retry" : "chat-interactions.decision_skip_label")}</button>}
             {noSkip && <span className="basis-full text-ink-3">{noSkip}</span>}
             {skip?.error && <span role="alert" className="basis-full text-attention">{skip.error}</span>}
           </div>
@@ -658,18 +662,6 @@ export function PermissionCardLoading({ ix }: { ix: Interaction }) {
   );
 }
 
-/** A repeated cached import failure gets one full reload per card and tab session. The marker survives that reload;
- *  if the chunk is still unavailable, the card keeps its local Retry instead of entering a reload loop. */
-function reloadCardChunk(key: string) {
-  try {
-    if (sessionStorage.getItem(key)) return;
-    sessionStorage.setItem(key, "1");
-  } catch {
-    return;
-  }
-  location.reload();
-}
-
 /** One failed permission chunk must not blank its card or take down the chat. Retry first remounts lazyPage; browsers
  *  that cached the failed native import reload once on its repeated failure. Another card starts without this failure. */
 export class PermissionCardFrame extends Component<{ ix: Interaction; children?: ReactNode }, { error: unknown }> {
@@ -697,7 +689,7 @@ export class PermissionCardFrame extends Component<{ ix: Interaction; children?:
         </Card>
       );
     }
-    return <Suspense fallback={<PermissionCardLoading ix={ix} />}>{children ?? <PermissionCard ix={ix} />}</Suspense>;
+    return <Suspense fallback={<PermissionCardLoading ix={ix} />}>{children ?? (ix.tool_name === "Bash" ? <BashPermissionCard ix={ix} /> : <PermissionCard ix={ix} />)}</Suspense>;
   }
 }
 
@@ -730,7 +722,7 @@ export class DelegatedCardFrame extends Component<{ d: DelegatedAnswer; children
 }
 
 /** A terminal dialog's words under its question (#6638): at most six lines in view, the rest a scroll inside them. */
-const DETAIL_FOLD = "mb-2 max-h-[6lh] text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2";
+export const DETAIL_FOLD = "mb-2 max-h-[6lh] text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2";
 
 export const CODE_BOX = "max-h-48 overflow-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap text-ink-2 shadow-hairline";
 
@@ -746,6 +738,44 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
   const agent = name.length > FROM_MAX ? `${name.slice(0, FROM_MAX - 1)}…` : name;
   if (ix.folded_under && isSide(ix)) return t("lib-elicitation.from_side", { agent });
   return ix.folded_under && ix.folded_as === "worker" ? t("lib-elicitation.from_worker", { agent }) : t("lib-elicitation.from_subagent", { agent });
+}
+
+/** Link the request to the chat that displays it, including a folded child's card on its parent's page. */
+function BashPermissionCard({ ix: card }: { ix: Interaction }) {
+  // A main-chat display copy belongs to this card for answering, but its source is the original request.
+  const original = useStore((s) => card.mirror_of
+    ? s.interactions.find((other) => other.id === card.mirror_of && (other.manager ?? "") === (card.manager ?? ""))
+    : card);
+  const ix = original ?? card;
+  const host = useContext(ApprovalHostChat);
+  const child = useChildRow(ix.machine_id, ix.session_id);
+  const session = useStore(() => getSession(ix.machine_id, ix.session_id)) ?? child;
+  const machine = useStore((s) => s.machines.find((m) => m.id === ix.machine_id)?.name);
+  const home = requestRoute(ix);
+  const to = useStore((s) => {
+    if (!original || !ix.machine_id || !ix.session_id || session?.deleted || home.name !== "session") return undefined;
+    const row = home.mid === ix.machine_id && home.sid === ix.session_id ? session : getSession(home.mid, home.sid);
+    if (row?.deleted) return undefined;
+    const route = conversationRoute(home.mid, home.sid, s.sessions, s.assistant, row);
+    if (route.name === "session") return { ...route, view: "chat" } as const;
+    return route.name === "persona" && s.assistant?.machine_id !== home.mid ? { ...route, mid: home.mid } : route;
+  });
+  const reported = session && sessionAgent(session);
+  const engine = ix.agent?.trim() || reported?.agent;
+  const label = ix.agent_label?.trim() || reported?.label;
+  const agent = session?.agent_name?.trim() || (engine ? agentName(engine, label) : label);
+  const origin = [agent, machine].filter(Boolean).join(" · ") || ix.machine_id;
+  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : t("lib-format.untitled_session"));
+  const sameChat = host?.mid === ix.machine_id && host?.sid === ix.session_id;
+  const childLabel = permissionFrom(ix);
+  const sessionLabel = [title, childLabel].filter(Boolean).join(" · ");
+  const sourceLabel = sameChat || ix.folded_under ? childLabel
+    : origin ? t("chat-interactions.bash_source", { origin, session: sessionLabel }) : sessionLabel;
+  const sourceHref = to && href(to);
+  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : card.session_title} sourceHref={sourceHref} onOpenSource={to && (() => {
+    const samePage = sourceHref === location.pathname + location.search;
+    navigate(to, samePage, { ...(samePage ? history.state : null), ...cardState(ix.id) });
+  })} />;
 }
 
 /**
@@ -1006,7 +1036,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
 function ScreenCard({ ix }: { ix: Interaction }) {
   // The hub sets `command` only on a shell command's permission prompt (one choice, no free-text field).
   const plain = <PlainScreenCard ix={ix} />;
-  return ix.dialog?.command ? <Suspense fallback={plain}><CommandScreenCard ix={ix} /></Suspense> : plain;
+  return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} /></Suspense> : plain;
 }
 
 function PlainScreenCard({ ix }: { ix: Interaction }) {

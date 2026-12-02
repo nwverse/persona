@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   canSendStep, chatHeadline, connectorBrand, connectorOpenTitle, connectorState, connectorSummary, connectorTone, deletedLine, feedsFooter, fieldInput, githubInboxFooter, githubMachineLine,
-  githubOptions, githubScopeAdvice, deleteIMessageData, imessageAIFooter, setIMessageAI, isPolledStep, isStarting, labelColor, listConnectors, logoutMessage, mediaLine, mergeNewest, mergeOlder, mutableRepo,
-  otherConnectors, reachMessage, setGitHubAuth, signInFooter, signsInHere, startsGroup, stepView, storesData, switchFooter, switchLabel, undescribed,
+  githubOptions, githubScopeAdvice, deleteIMessageData, imessageAIFooter, setIMessageAI, isPolledStep, isSignedIn, isStarting, labelColor, listConnectors, logoutMessage, mediaLine, mergeNewest, mergeOlder, mutableRepo,
+  otherConnectors, reachMessage, setGitHubAuth, signInFooter, signsInHere, needsSignIn, startsGroup, stepView, storesData, switchFooter, switchLabel, undescribed,
   type HubConnector, type ThreadMessage, type ThreadPage,
 } from "./connectors";
+import { connectorHasAccountAuth, connectorViaLabel, showConnectorHubSideNote } from "../views/settings/HubConnector";
 
 const conn = (status: string, extra: Partial<HubConnector> = {}): HubConnector => ({ id: "github", name: "GitHub", status, ...extra });
 
@@ -34,6 +35,28 @@ describe("连接器的状态", () => {
     expect(undescribed(conn("ok"))).toBe(false); // an older hub without capabilities
     expect(isStarting(conn("error", { capabilities: [], enabled: true }))).toBe(true);
     expect(isStarting(conn("disabled", { capabilities: [], enabled: false }))).toBe(false);
+  });
+
+  it("surfaces the sign-in flow for a login connector whose ok payload contradicts a signed-out error (#20212)", () => {
+    // lark-bridge with a secondary host integration reports status "ok" while its chat login is expired and puts
+    // the not-signed-in sentence in error plus a guide; account is empty. The plain status gate hid SignInSteps.
+    const contradictory = conn("ok", {
+      id: "lark-bridge", name: "Lark Bridge", capabilities: ["status", "login"],
+      account: "", error: "还没登录飞书", guide: ["在主机上运行 lark-cli login"],
+    });
+    expect(isSignedIn(contradictory)).toBe(true); // protocol status is still ok
+    expect(needsSignIn(contradictory)).toBe(true);
+    // A healthy logged-in login connector (account present) needs no sign-in.
+    const healthy = conn("ok", { id: "github", name: "GitHub", capabilities: ["status", "login"], account: "alice" });
+    expect(needsSignIn(healthy)).toBe(false);
+    // An ok login connector without account/error/guide (older hub, status-only) keeps the old behaviour.
+    const legacy = conn("ok", { id: "legacy", name: "Legacy", capabilities: ["status", "login"] });
+    expect(needsSignIn(legacy)).toBe(false);
+    // A non-login connector with an error/guide is not offered the interactive sign-in flow.
+    const noLoginCap = conn("ok", { id: "catalog", name: "Catalog", capabilities: ["status", "tools"], error: "x", guide: ["g"] });
+    expect(needsSignIn(noLoginCap)).toBe(false);
+    // The ordinary not_signed_in status already needs sign-in regardless of the contradiction heuristic.
+    expect(needsSignIn(conn("not_signed_in", { capabilities: ["login"] }))).toBe(true);
   });
 
   it("leaves mail and Feishu to their own groups", () => {
@@ -270,5 +293,96 @@ describe("信息 (iMessage)", () => {
       ["/imessage/settings", "PUT", '{"ai":false}'],
       ["/imessage/data", "DELETE", null],
     ]);
+  });
+});
+
+describe("connector config_source and auth_mode semantics", () => {
+  const accountlessExt: HubConnector = {
+    id: "catalog",
+    name: "Catalog",
+    status: "ok",
+    via: "catalog",
+    enabled: true,
+    capabilities: ["status", "tools"],
+    config_source: "extension",
+    auth_mode: "none",
+  };
+  const hostAuthExt: HubConnector = {
+    id: "workspace",
+    name: "Workspace",
+    status: "ok",
+    via: "oauth",
+    enabled: true,
+    capabilities: ["status", "tools"],
+    config_source: "extension",
+    auth_mode: "account",
+  };
+  const hubConfigured: HubConnector = {
+    id: "corpbridge",
+    name: "Corp Bridge",
+    status: "ok",
+    via: "manager.json",
+    enabled: true,
+    capabilities: ["status", "tools"],
+    config_source: "hub_config",
+    auth_mode: "account",
+  };
+
+  it("hides hub_side_note and uses neutral connection label for accountless extensions", () => {
+    expect(connectorHasAccountAuth(accountlessExt)).toBe(false);
+    expect(connectorViaLabel(accountlessExt)).toBe("连接方式");
+    expect(showConnectorHubSideNote(accountlessExt)).toBe(false);
+  });
+
+  it("hides hub_side_note and keeps signed_in_via for host-auth and login extensions", () => {
+    expect(connectorHasAccountAuth(hostAuthExt)).toBe(true);
+    expect(connectorViaLabel(hostAuthExt)).toBe("登录方式");
+    expect(showConnectorHubSideNote(hostAuthExt)).toBe(false);
+
+    const loginExt: HubConnector = { ...accountlessExt, auth_mode: undefined, capabilities: ["status", "login"] };
+    expect(connectorHasAccountAuth(loginExt)).toBe(true);
+    expect(connectorViaLabel(loginExt)).toBe("登录方式");
+    expect(showConnectorHubSideNote(loginExt)).toBe(false);
+  });
+
+  it("keeps hub_side_note and signed_in_via for manager.json account connectors, but suppresses note for accountless hub_config", () => {
+    expect(connectorHasAccountAuth(hubConfigured)).toBe(true);
+    expect(connectorViaLabel(hubConfigured)).toBe("登录方式");
+    expect(showConnectorHubSideNote(hubConfigured)).toBe(true);
+
+    const accountlessHubJson: HubConnector = { ...hubConfigured, auth_mode: "none" };
+    expect(connectorHasAccountAuth(accountlessHubJson)).toBe(false);
+    expect(connectorViaLabel(accountlessHubJson)).toBe("连接方式");
+    expect(showConnectorHubSideNote(accountlessHubJson)).toBe(false);
+  });
+
+  it("falls back cleanly when an older hub omits config_source and auth_mode", () => {
+    const legacyAccountless: HubConnector = { id: "catalog", name: "Catalog", status: "ok", via: "catalog", enabled: true, capabilities: ["status", "tools"] };
+    expect(showConnectorHubSideNote(legacyAccountless, { hostExtensionSource: "installed" })).toBe(false);
+    expect(connectorViaLabel(legacyAccountless, { hostExtensionSource: "installed" })).toBe("连接方式");
+    // Standalone legacy HubConnector page without host context also treats accountless status-only connector neutrally.
+    expect(showConnectorHubSideNote(legacyAccountless)).toBe(false);
+    expect(connectorViaLabel(legacyAccountless)).toBe("连接方式");
+
+    // Installed extension on an older hub that reports not_signed_in still never points users to manager.json.
+    const legacyExtNotSignedIn: HubConnector = { id: "keyext", name: "Key Ext", status: "not_signed_in", enabled: true, capabilities: ["status", "tools"] };
+    expect(showConnectorHubSideNote(legacyExtNotSignedIn, { hostExtensionSource: "installed" })).toBe(false);
+    expect(connectorViaLabel(legacyExtNotSignedIn, { hostExtensionSource: "installed" })).toBe("登录方式");
+
+    // Hub-configured connector on an older hub with not_signed_in or account keeps both hub_side_note and signed_in_via.
+    const legacyHubConn: HubConnector = { id: "corpbridge", name: "Corp Bridge", status: "not_signed_in", via: "config", enabled: true, capabilities: ["read"] };
+    expect(showConnectorHubSideNote(legacyHubConn)).toBe(true);
+    expect(connectorViaLabel(legacyHubConn)).toBe("登录方式");
+    const legacyHubSignedIn: HubConnector = { id: "corpbridge", name: "Corp Bridge", status: "ok", account: "alice", via: "config", enabled: true, capabilities: ["read"] };
+    expect(showConnectorHubSideNote(legacyHubSignedIn)).toBe(true);
+    expect(connectorViaLabel(legacyHubSignedIn)).toBe("登录方式");
+
+    // Unknown future config_source fails closed for manager.json hint.
+    expect(showConnectorHubSideNote({ ...hubConfigured, config_source: "managed_cloud" })).toBe(false);
+
+    // iMessage transport via uses neutral label and never shows manager.json sign-in note.
+    const imsg: HubConnector = { id: "imessage", name: "Messages", status: "ok", via: "ssh", enabled: true, capabilities: ["status", "tools"] };
+    expect(showConnectorHubSideNote(imsg)).toBe(false);
+    expect(connectorViaLabel(imsg)).toBe("连接方式");
   });
 });

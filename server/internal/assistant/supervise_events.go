@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -134,7 +135,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		}
 		detail := c.Reason
 		closed := false
-		v, _, uerr := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
+		v, _, uerr := s.updateSupervisionGuarded(ctx, t.ID, nil, func(v *Supervision) bool {
 			if closed = s.closedSince(t.ID, work) || reviewClosedSince(v, work); closed {
 				return false // accepted or cancelled meanwhile: with the ledger's lock, so no review is undone
 			}
@@ -143,7 +144,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 			}
 			v.State, v.Waits = reviewPending, nil
 			return true
-		})
+		}, db.TodoSupervisionGuard{Run: c.run})
 		if uerr != nil {
 			s.logf("task %s: pending review: %v", t.ID, uerr)
 			return
@@ -175,7 +176,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	if c.Verdict == verdictNeedsUser {
 		// An explicit owner action is deterministic evidence, even when the model call carrying the rest of the
 		// judgment failed (#5732). It is not an unjudged stop and must still reach the owner.
-		s.noteOwnerWait(ctx, t, work, c.Reason)
+		s.noteOwnerWait(ctx, t, work, c.Reason, c.run)
 		return
 	}
 	if err != nil {
@@ -243,7 +244,11 @@ var verdictWords = map[string]string{verdictNotDone: "没做完", verdictWaiting
 // passes a real one on with task_review needs_user, which makes the card and its one push; anything else it decides
 // and sends to the agent. Until then the task is not the user's: no Needs you, no badge, and it cannot be accepted
 // while the wait holds (ownerWaitError). The wait ends when the agent goes on (supervisedWorking).
-func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, reason string) bool {
+func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, reason string, runs ...*db.TodoRun) bool {
+	var run *db.TodoRun
+	if len(runs) > 0 {
+		run = runs[0]
+	}
 	closed := false
 	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(current Todo) bool {
 		// task_review writes its terminal ledger before closing the todo. Check both at this single write boundary:
@@ -262,7 +267,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 			}
 		}
 		return true
-	})
+	}, db.TodoSupervisionGuard{Run: run})
 	if err != nil {
 		s.logf("task %s: owner wait: %v", t.ID, err)
 		return false
@@ -288,6 +293,9 @@ func ownerWaitDetail(reason string) string {
 // and a parked task is parked no longer (someone sent its agent something: it is supervised as before, parked.go).
 func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	s.resetBackgroundBreakerForTodo(t.ID)
+	if t.Supervision != nil && t.Supervision.Supervisor != "" {
+		s.clearBacklogHintForTask(t.Supervision.Supervisor, t.ID)
+	}
 	s.autoReviewWorking(ctx, t)
 	// Retire the previous stop before any early return or outbox deletion. Exact-key retraction owns every idle form;
 	// a later signal-id sweep could erase a newer idle admitted while the old one's final write was in flight.
@@ -304,8 +312,13 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	b.mu.Unlock()
 	if t.Supervision != nil && t.Supervision.Investigation != nil {
 		// A new working turn needs its own declaration. Older findings remain in the ledger.
+		// Once confirmed findings have been handed to the owner for user_check, keep them current
+		// unless the task is reopened or a newer findings version is reported.
 		if _, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
 			if v.Investigation == nil || v.Investigation.Stale || v.Investigation.Version == 0 {
+				return false
+			}
+			if v.State == reviewUserCheck && v.Investigation.Confirmed == v.Investigation.Version {
 				return false
 			}
 			v.Investigation.Stale = true
@@ -318,11 +331,19 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 		return
 	}
 	ownerWaitEnded := false
+	var endedOwnerWaitKey string
+	var endedPendingReview bool
 	if _, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
 		if v.State != reviewPending && v.State != reviewParked && v.State != reviewTimedOut && v.State != reviewClosing && v.Waits == nil {
 			return false
 		}
 		ownerWaitEnded = v.Waits != nil
+		if v.Waits != nil {
+			endedOwnerWaitKey = ownerWaitCardlessKey(v.Waits)
+		}
+		if v.State == reviewPending {
+			endedPendingReview = true
+		}
 		v.Waits = nil // its agent goes on: the owner's answer reached it, or the work changed (#1277)
 		if v.State != reviewPending && v.State != reviewParked && v.State != reviewTimedOut && v.State != reviewClosing && v.State != reviewNeedsUser {
 			return true
@@ -336,8 +357,25 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 		return true
 	}); err != nil {
 		s.logf("task %s: supervision: %v", t.ID, err)
-	} else if ownerWaitEnded {
-		s.todoPushOver(t.ID) // the owner wait is over: the next one may ring
+	} else {
+		// Retire queued cardless claims only after the wait/pending state write succeeds; otherwise a retry stays
+		// needed if the old Waits.CardlessToldAt stamp could not be cleared (#12648).
+		cardlessID := t.ID + "|" + sigCardlessWait
+		b.mu.Lock()
+		if p, ok := b.pending[cardlessID]; ok {
+			matchesEnded := (endedOwnerWaitKey != "" && p.Key == endedOwnerWaitKey) ||
+				(endedPendingReview && !ownerWaitCardlessClaim(p))
+			if matchesEnded {
+				delete(b.pending, cardlessID)
+				s.forgetSupervisePending(cardlessID)
+			}
+		} else if endedOwnerWaitKey != "" || endedPendingReview {
+			s.forgetSupervisePending(cardlessID)
+		}
+		b.mu.Unlock()
+		if ownerWaitEnded {
+			s.todoPushOver(t.ID) // the owner wait is over: the next one may ring
+		}
 	}
 }
 

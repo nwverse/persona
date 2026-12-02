@@ -342,6 +342,9 @@ nonisolated enum Theme {
     enum Font {
         /// The home page's greeting, the welcome page (28 bold).
         static let display = SwiftUI.Font.title.bold()
+        /// A presented page's title and its key numbers: the weekly review's presenter, a page at a time
+        /// (docs/design/DESIGN_SYSTEM.md "Presenting a weekly review"; 34 bold).
+        static let presentation = SwiftUI.Font.largeTitle.bold()
         /// A detail page's or a sheet's title: a mail's subject, a document, a profile, the settings header (22).
         static let title = SwiftUI.Font.title2.weight(.semibold)
         /// Titles of rows, cards, panels and Markdown headings below the first (17 semibold).
@@ -586,6 +589,12 @@ nonisolated enum Theme {
         // Wide screens (iPad).
         /// A page meant to be read, not a list (the welcome page): no wider than this, centered.
         static let readable: CGFloat = 560
+        /// The weekly review's presenter (docs/design/DESIGN_SYSTEM.md "Presenting a weekly review"): from these widths a
+        /// page is drawn at a larger Dynamic Type size (accessibility 1, then 2) so it fills the screen like a slide, and
+        /// takes this share of the width.
+        static let presentationRoomy: CGFloat = 700
+        static let presentationWide: CGFloat = 1100
+        static let presentationShare: CGFloat = 0.84
         /// The square a new avatar is cropped in (Settings › Appearance › Avatar › New from Photo): no wider than this,
         /// narrower when the sheet is.
         static let avatarCrop: CGFloat = 320
@@ -760,15 +769,22 @@ nonisolated enum Theme {
     /// The to-dos' calendar (#2029, docs/assistant/todos.md "Calendar"): its time axis, its columns and how a to-do's
     /// block is drawn on it.
     enum CalendarGrid {
-        /// An hour on the time axis: a to-do's block (`Size.tapTarget` high) takes most of one, so two an hour apart
-        /// never overlap.
+        /// An hour on the time axis at the default text size and zoom: a to-do's line takes half of one. It grows with
+        /// the text (#18857), so a line keeps a whole line of it, and is pinched in or out between `hourLeast` (which
+        /// grows with the text too) and `hourMost`.
         static let hour: CGFloat = 52
+        static let hourLeast: CGFloat = 40
+        static let hourMost: CGFloat = 150
         /// The column of hours at the left of a day: "09:00", "11:00 AM" and the now line's "2:20 PM" fit.
         static let gutter: CGFloat = 60
         /// The same on a phone's week, whose seven columns need the room: the hours alone, and the moment's "14:20".
         static let gutterNarrow: CGFloat = 40
         /// A day of the month grid, at the least: its date and two lines.
         static let monthCell: CGFloat = 92
+        /// A day of the month in its compact and list styles (#18857): its date and a row of dots.
+        static let monthCellCompact: CGFloat = 58
+        /// Months the month view scrolls on to, either side of the one it opens on (#18857).
+        static let monthSpan = 12
         /// The width from which the week shows each to-do's own block with its time and state (iPad, Mac); narrower,
         /// a block is a few characters and the to-dos due at one time share one.
         static let wide: CGFloat = 600
@@ -778,16 +794,41 @@ nonisolated enum Theme {
         static let tint: Double = 0.14
         /// A done to-do, faded.
         static let doneFade: Double = 0.5
-        /// A day of the month grid that belongs to the month before or after.
-        static let outsideFade: Double = 0.45
         /// A to-do being dragged, where it was (#2045): where it would land is drawn in full.
         static let liftedFade: Double = 0.3
         /// How far the axis scrolls each frame while a dragged to-do is held near its top or bottom edge.
         static let autoscrollStep: CGFloat = 4
         /// Lines a day of the month grid shows: its entries, or one fewer and "N more".
         static let monthLines = 3
-        /// Where a new to-do's time snaps to when the empty axis is tapped, in minutes.
-        static let snapMinutes = 30
+        /// Where a new to-do's time snaps to under a finger held on the empty axis, in minutes (#18857), a haptic tick
+        /// at each.
+        static let snapMinutes = 15
+        /// A to-do's row on the axis (#18857): half an hour high, as the system Calendar draws a reminder, so two half an
+        /// hour apart sit one above the other; those whose rows would overlap fold into one. Hit as a finger's row
+        /// (`tapTargetOutset`), not drawn as one.
+        static let rowMinutes: Double = 30
+        /// The All Day row of a day: its entries in this many columns, at most `allDayRows` rows before "N more".
+        static let allDayColumns = 2
+        static let allDayRows = 2
+        /// The moment's line across a week's other days: faint, the full line on today's.
+        static let nowElsewhere: Double = 0.3
+        /// How far a finger moves sideways before the pages follow it (an up-and-down move is the axis's scroll).
+        static let pageSlop = Space.xl
+        /// The strip at the screen's leading edge where a swipe is the system's Back, never a page turn (#18857).
+        static let backEdge = Space.xl
+        /// The levels' zoom (#18857, the system Calendar's): the level below starts this small in its place in the one
+        /// above, which grows this much as it goes (and the other way round going up).
+        static let zoomIn: CGFloat = 0.3
+        static let zoomOut: CGFloat = 2.5
+        /// Today's mark (a red disc, as the moment's line) and the picked day's (a disc in the text's color).
+        static var today: Color { Theme.danger }
+        static let picked = Color.primary
+        /// A to-do's line narrower than this keeps its room for the title: no "Overdue" or state at its end (the red tick
+        /// still says overdue; VoiceOver reads it all).
+        static let trailingRoom: CGFloat = 200
+        /// A day of the year view's small months, and the dot under one with an open to-do.
+        static let yearDay: CGFloat = 16
+        static let yearDot: CGFloat = 3
         /// The calendar's ground under the page's controls: white on the grouped gray in the glass styles, as the list's
         /// rows are; the style's card otherwise.
         static var ground: Color { StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card }
@@ -840,13 +881,15 @@ nonisolated enum Theme {
         /// Opening and closing things (a work card, a menu, a section): a state change, 0.25 s (it was the system's
         /// default snappy, 0.5 s, which trailed behind the finger).
         static let standard = state
-        /// Task-draft dismissal uses the same six-second Undo window as the web.
-        static let draftUndo: Duration = .seconds(6)
+        /// The least a toast with a button (Undo) stays, on every client (HIG-005, #18014): long enough to read it and
+        /// reach the button. `ToastCapsule.shown` never gives such a toast less, and holds it while VoiceOver is on it.
+        static let undoToast: Duration = .seconds(8)
+        /// Task-draft dismissal uses the same Undo window as the web: the shared one (`undoToast`).
+        static let draftUndo: Duration = undoToast
         /// A to-do ticked, put in Someday or deleted from the list (#10465): its "Done · Undo" toast stays this long, and
         /// the write waits as long on the device before it goes, so Undo sends nothing (`TodoOutbox`).
-        static let todoUndo: Duration = .seconds(4)
-        /// `todoUndo` while VoiceOver or Switch Control runs: the toast's Undo is out of their reach, so the rows offer it
-        /// and the write waits this long (HIG-005).
+        static let todoUndo: Duration = undoToast
+        /// Gives VoiceOver and Switch Control extra time to reach Undo in a to-do row while its write waits (HIG-005).
         static let todoUndoAssistive: Duration = .seconds(20)
         /// How long an alert that follows another waits before asking: UIKit drops a presentation made while another is
         /// still going away, and SwiftUI took up to about 0.8 s to close one answered elsewhere (queued "already exists"

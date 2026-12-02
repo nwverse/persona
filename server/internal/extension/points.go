@@ -149,6 +149,9 @@ type QuotaItem struct {
 	Hosts []string `json:"hosts,omitempty"`
 }
 
+// MethodUsageQuery is the RPC method an extension contributing usage answers (docs/extensions/extensions.md "Usage").
+const MethodUsageQuery = "usage.query"
+
 // UsageItem is a contribution to usage: a gateway whose accounts' subscription usage the plugin turns into the usage
 // bars' accounts and windows (docs/extensions/extensions.md "Usage").
 type UsageItem struct {
@@ -157,6 +160,11 @@ type UsageItem struct {
 	// Hosts are the gateways' host names it reads ("*.example.com" allowed); empty: it may be pointed at any launcher's
 	// gateway and answers unsupported for one that is not its.
 	Hosts []string `json:"hosts,omitempty"`
+	// Direct is polled automatically. The extension uses its own settings and network grant.
+	Direct bool `json:"direct,omitempty"`
+	// RemoteAddress and RemoteKey name the extension setting and secret bound to that HTTPS origin.
+	RemoteAddress string `json:"remote_address,omitempty"`
+	RemoteKey     string `json:"remote_key,omitempty"`
 }
 
 // AgentSourceItem is a contribution to agent_sources: a source of personal agents' sessions in the Agents tab, next
@@ -193,9 +201,118 @@ type ProviderItem struct {
 
 // Defined in the contract package extwire (docs/server/architecture.md "Contract packages"); the old names stay.
 type (
-	APIReceipt    = extwire.APIReceipt
-	ProviderModel = extwire.ProviderModel
+	APIReceipt       = extwire.APIReceipt
+	ProviderModel    = extwire.ProviderModel
+	ModelChannelItem = wire.ModelChannelItem
 )
+
+var (
+	modelChannelIDPattern   = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
+	modelChannelNamePattern = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
+)
+
+func validModelChannelURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" &&
+		u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
+func validateModelChannelItem(raw json.RawMessage) (string, error) {
+	var c ModelChannelItem
+	if err := strict(raw, &c); err != nil {
+		return "", err
+	}
+	id := c.ID.String()
+	if !modelChannelIDPattern.MatchString(id) {
+		return id, fmt.Errorf("model_channels id %q: a-z0-9_-", id)
+	}
+	if strings.TrimSpace(c.Name) == "" || utf8.RuneCountInString(c.Name) > 80 {
+		return id, fmt.Errorf("model_channels %s: name must be 1 to 80 characters", id)
+	}
+	if utf8.RuneCountInString(c.Description) > 300 {
+		return id, fmt.Errorf("model_channels %s: description at most 300 characters", id)
+	}
+	if c.DefaultChannelName != "" && !modelChannelNamePattern.MatchString(c.DefaultChannelName) {
+		return id, fmt.Errorf("model_channels %s: invalid default_channel_name %q", id, c.DefaultChannelName)
+	}
+	if len(c.Protocols) == 0 || len(c.Protocols) > 8 {
+		return id, fmt.Errorf("model_channels %s: protocols must list 1 to 8 protocols", id)
+	}
+	seenProto := map[string]bool{}
+	for _, p := range c.Protocols {
+		if !slices.Contains(wire.ModelChannelProtocols, p) || seenProto[p] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate protocol %q", id, p)
+		}
+		seenProto[p] = true
+	}
+	if !c.Dynamic && c.BaseURL == "" {
+		return id, fmt.Errorf("model_channels %s: static model channel requires base_url", id)
+	}
+	if c.BaseURL != "" && !validModelChannelURL(c.BaseURL) {
+		return id, fmt.Errorf("model_channels %s: base_url must be an http(s) URL without userinfo, query or fragment", id)
+	}
+	if len(c.Endpoints) > 8 {
+		return id, fmt.Errorf("model_channels %s: at most 8 endpoints", id)
+	}
+	seenEP := map[string]bool{}
+	for _, ep := range c.Endpoints {
+		if !seenProto[ep.Protocol] || seenEP[ep.Protocol] {
+			return id, fmt.Errorf("model_channels %s: endpoint protocol %q must be declared once in protocols", id, ep.Protocol)
+		}
+		seenEP[ep.Protocol] = true
+		if ep.BaseURL != "" && !validModelChannelURL(ep.BaseURL) {
+			return id, fmt.Errorf("model_channels %s: endpoint %s base_url must be an http(s) URL without userinfo, query or fragment", id, ep.Protocol)
+		}
+		if ep.API && ep.Protocol == wire.ModelChannelProtocolGeminiNative {
+			return id, fmt.Errorf("model_channels %s: direct api is not supported on %s", id, ep.Protocol)
+		}
+	}
+	if len(c.Models) > 256 {
+		return id, fmt.Errorf("model_channels %s: at most 256 models", id)
+	}
+	seenModel := map[string]bool{}
+	for _, m := range c.Models {
+		if m.ID == "" || seenModel[m.ID] {
+			return id, fmt.Errorf("model_channels %s: a model without an id, or twice", id)
+		}
+		seenModel[m.ID] = true
+	}
+	if c.Credential != nil {
+		if !slices.Contains(wire.ModelChannelCredentialModes, c.Credential.Mode) {
+			return id, fmt.Errorf("model_channels %s: credential.mode must be hub_managed or none", id)
+		}
+		if c.Credential.Mode == wire.ModelChannelCredentialModeNone && c.Credential.Required {
+			return id, fmt.Errorf("model_channels %s: credential.required cannot be true when mode is none", id)
+		}
+		if c.Credential.Auth != "" && !slices.Contains(wire.ModelChannelAuthModes, c.Credential.Auth) {
+			return id, fmt.Errorf("model_channels %s: credential.auth must be api_key or bearer", id)
+		}
+		if utf8.RuneCountInString(c.Credential.KeyHint) > 300 {
+			return id, fmt.Errorf("model_channels %s: credential.key_hint at most 300 characters", id)
+		}
+	}
+	if len(c.ConfigKeys) > 32 {
+		return id, fmt.Errorf("model_channels %s: at most 32 config_keys", id)
+	}
+	seenKey := map[string]bool{}
+	for _, k := range c.ConfigKeys {
+		if strings.TrimSpace(k) == "" || len(k) > 64 || seenKey[k] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate config_key %q", id, k)
+		}
+		seenKey[k] = true
+	}
+	if len(c.AdoptLaunchers) > 16 {
+		return id, fmt.Errorf("model_channels %s: at most 16 adopt_launchers", id)
+	}
+	seenAdopt := map[string]bool{}
+	for _, name := range c.AdoptLaunchers {
+		if !modelChannelNamePattern.MatchString(name) || seenAdopt[name] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate adopt_launcher %q", id, name)
+		}
+		seenAdopt[name] = true
+	}
+	return id, nil
+}
 
 // APIItem is a contribution to api: a part of the app's API the plugin serves on its HTTP side, under /api/v1/<prefix>/
 // (docs/extensions/extensions.md "App endpoints").
@@ -386,10 +503,8 @@ func ParseGate(raw []byte) (*GateFile, error) {
 			}
 		}
 	}
-	for _, r := range g.Rules {
-		if r.Action != "allow" && r.Action != "confirm" && r.Action != "deny" || r.Path == "" || r.Method == "" {
-			return nil, fmt.Errorf("gate rule %+v", r)
-		}
+	if err := ValidateGateRules(g.Rules); err != nil {
+		return nil, err
 	}
 	for _, a := range g.Actions {
 		if _, err := regexp.Compile(a.Pattern); err != nil || a.What == "" {
@@ -400,6 +515,16 @@ func ParseGate(raw []byte) (*GateFile, error) {
 		return nil, errors.New("gate tool: a name (a-z0-9_) and a description")
 	}
 	return &g, nil
+}
+
+// ValidateGateRules holds static and dynamic gate rules to the same decisions and required matcher fields.
+func ValidateGateRules(rules []proto.LarkRule) error {
+	for _, r := range rules {
+		if r.Action != "allow" && r.Action != "confirm" && r.Action != "deny" || r.Path == "" || r.Method == "" {
+			return fmt.Errorf("gate rule %+v", r)
+		}
+	}
+	return nil
 }
 
 var namePattern = lazyre.New(`^[a-z][a-z0-9_]{0,47}$`)
@@ -486,7 +611,7 @@ var Points = map[string]Point{
 		}
 		return q.ID, nil
 	}},
-	"usage": {Name: "usage", Namespace: "usage", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+	"usage": {Name: "usage", Namespace: "usage", Version: 2, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
 		var u UsageItem
 		if err := strict(raw, &u); err != nil {
 			return "", err
@@ -496,6 +621,14 @@ var Points = map[string]Point{
 		}
 		if u.Name == "" {
 			return u.ID, errors.New("usage " + u.ID + ": no name")
+		}
+		if u.Direct && len(u.Hosts) != 0 {
+			return u.ID, errors.New("direct usage does not match launcher hosts")
+		}
+		if u.RemoteAddress != "" || u.RemoteKey != "" {
+			if !u.Direct || !idPattern.MatchString(u.RemoteAddress) || !idPattern.MatchString(u.RemoteKey) {
+				return u.ID, errors.New("remote usage address and key must name a setting and a secret of a direct source")
+			}
 		}
 		for _, h := range u.Hosts {
 			if !hostPattern.MatchString(h) {
@@ -551,6 +684,7 @@ var Points = map[string]Point{
 		}
 		return p.ID, nil
 	}},
+	"model_channels": {Name: "model_channels", Namespace: "model_channel", Version: 1, Item: validateModelChannelItem},
 	"api": {Name: "api", Namespace: "api", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var a APIItem
 		if err := strict(raw, &a); err != nil {
@@ -814,6 +948,15 @@ var Points = map[string]Point{
 			return "", err
 		}
 		return it.ID, checkDiskOffload(it)
+	}},
+	// cloud_hosts: a provider of cloud instances and hosted servers that lists, starts, stops, restarts and snapshots
+	// them (CloudHostItem, cloud_hosts.go; the calls are cloud.schema.json's, docs/design/machine-cloud-ops.md).
+	"cloud_hosts": {Name: "cloud_hosts", Namespace: "cloud", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var it CloudHostItem
+		if err := strict(raw, &it); err != nil {
+			return "", err
+		}
+		return string(it.ID), checkCloudHost(it)
 	}},
 	"repository_providers": {Name: "repository_providers", Namespace: "repo", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
 		var p RepositoryProviderItem

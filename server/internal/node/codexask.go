@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -155,6 +156,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	// (claudeoutside_ask.go). So do the commands waiting for input in agy panes (agyinput.go).
 	cards = append(cards, n.outsideAskCards()...)
 	cards = append(cards, n.commandInputCards(ctx)...)
+	cards = append(cards, n.runtimes.inputCards()...)
 	// Matching blocked folders may resolve a symlink on the filesystem.
 	cards = slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.sessionBlocked(ix.SessionID, ix.Cwd) })
 	now := time.Now()
@@ -274,7 +276,9 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 				continue
 			}
 			waiting = waiting || !ask.Async
-			out = append(out, codexCard{ix: askCard(id, a, title, ask), pane: a.pane, ask: &ask})
+			ix := askCard(id, a, title, ask)
+			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
+			out = append(out, codexCard{ix: ix, pane: a.pane, ask: &ask})
 		}
 		if waiting || a.joined || a.status != proto.StatusBlocked {
 			// Only clear the cached approval bit without reading the screen when the host is no longer blocked or
@@ -459,6 +463,8 @@ func (c *codexCards) asks(id, path string) []transcript.CodexAsk {
 	defer t.mu.Unlock()
 	t.read()
 	open := t.asks.Open()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := time.Now().UTC()
 	seen := map[[2]string]bool{}
 	for i := range open {
@@ -693,6 +699,8 @@ func (n *Node) codexScreen(ctx context.Context, pane string) (screen.CodexScreen
 	if !n.plainScreen(pane) {
 		if text, err := n.readPaneANSI(ctx, pane, "recent", 60); err == nil {
 			return screen.ReadCodex(text), nil
+		} else if errors.Is(err, errTerminalFinished) {
+			return screen.CodexScreen{}, err
 		}
 	}
 	text, err := n.readPane(ctx, pane, "recent", 60)
@@ -753,6 +761,10 @@ func (n *Node) codexAnswer(ctx context.Context, session, id string, r proto.Reso
 // codexAnswerAt additionally pins a newer manager's answer to the occurrence it
 // saw. A zero timestamp is the legacy ID-only contract for older peers.
 func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution) error {
+	return n.codexAnswerAtMode(ctx, session, id, createdAt, r, false)
+}
+
+func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle bool) error {
 	if strings.HasPrefix(id, outsideAskPrefix) {
 		if !createdAt.IsZero() {
 			found := false
@@ -768,13 +780,24 @@ func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt 
 		}
 		return n.outsideAnswer(ctx, session, id, r) // a Claude session's question outside Persona's terminals
 	}
+	if strings.HasPrefix(id, runtimeInputPrefix) {
+		return n.runtimeInputAnswer(ctx, session, id, r)
+	}
 	if strings.HasPrefix(id, proto.CommandInputPrefix) {
 		return n.commandInputAnswer(ctx, session, id, r) // a command waiting for input in an agy pane
 	}
 	if r.Cancel {
 		return fmt.Errorf("question cancellation is unavailable for terminal-only questions")
 	}
-	defer n.typing.lock(session)()
+	if waitUntilIdle {
+		unlock, ok := n.typing.tryLock(session)
+		if !ok {
+			return refusal(proto.CodexAnswerBusy, "The Agent is busy.", nil)
+		}
+		defer unlock()
+	} else {
+		defer n.typing.lock(session)()
+	}
 	var card *codexCard
 	if !createdAt.IsZero() {
 		for _, c := range n.codexCardsNow(ctx, session) {
@@ -786,6 +809,9 @@ func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt 
 			}
 		}
 		if card == nil {
+			if waitUntilIdle {
+				return refusal(proto.CodexAnswerGone, "The Agent has ended or the question is no longer open.", nil)
+			}
 			return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 		}
 	}
@@ -816,6 +842,8 @@ func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt 
 			return refusal("codex_busy", "Codex is already processing this answer.", nil)
 		}
 		err = n.codexReplyDesktop(ctx, session, card, r)
+	case card.ix.CanQueueAnswer && waitUntilIdle:
+		err = n.deliverCodexQuestion(ctx, session, card, r)
 	case card.ask.Async && n.codexJoined(session):
 		err = n.codexReplyRemote(ctx, session, card, r)
 	case card.ask.Async:
@@ -887,6 +915,9 @@ func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draf
 		time.Sleep(codexStep)
 		var err error
 		if s, err = n.codexScreen(ctx, pane); err != nil {
+			if errors.Is(err, errTerminalFinished) {
+				n.refreshFinishedHerdrPane(pane)
+			}
 			return uncertain(err)
 		}
 		if s.View == screen.CodexComposer && shows(s.Draft) {
@@ -896,7 +927,11 @@ func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draf
 			return uncertain(fmt.Errorf("粘贴进 Codex 的输入框后没看到它（%s），没有按回车：在电脑上看看输入框", s.View))
 		}
 	}
-	return uncertain(n.sendKeys(ctx, pane, "enter"))
+	err := n.sendKeys(ctx, pane, "enter")
+	if errors.Is(err, errTerminalFinished) {
+		n.refreshFinishedHerdrPane(pane)
+	}
+	return uncertain(err)
 }
 
 // codexSubmitted confirms that a terminal send left the composer, not just that the host accepted Enter.
@@ -912,6 +947,9 @@ func (n *Node) codexSubmitted(ctx context.Context, pane string) error {
 		}
 		s, err := n.codexScreen(ctx, pane)
 		if err != nil {
+			if errors.Is(err, errTerminalFinished) {
+				n.refreshFinishedHerdrPane(pane)
+			}
 			return uncertain(err)
 		}
 		if s.View == screen.CodexComposer && s.Draft == "" {
@@ -920,8 +958,13 @@ func (n *Node) codexSubmitted(ctx context.Context, pane string) error {
 	}
 }
 
-// pastedRE is how Codex shows a long paste in its box.
+// pastedRE is how Codex shows a long paste in its box; codexPasted also accepts
+// numbered chips ("#2"), multi-chip pastes, and chips with a visible tail (#2133).
 var pastedRE = lazyre.New(`^\[Pasted Content \d+ chars\]$`)
+
+func codexPasted(draft, text string) bool {
+	return pastedRE.MatchString(draft) || codexFirstPromptShown(draft, text)
+}
 
 // Desktop answers need their own turn. Do not queue them behind a running turn: the question may be answered in the App in the meantime.
 func (n *Node) codexReplyDesktop(ctx context.Context, session string, card *codexCard, r proto.Resolution) error {
@@ -959,7 +1002,7 @@ func (n *Node) codexReply(ctx context.Context, session string, card *codexCard, 
 	}
 	err = n.codexType(ctx, card.pane, msg, func(draft string) bool {
 		d := strings.Join(strings.Fields(draft), "")
-		return strings.HasSuffix(d, "</send_user_message_question_reply>") || pastedRE.MatchString(draft)
+		return strings.HasSuffix(d, "</send_user_message_question_reply>") || codexPasted(draft, msg)
 	})
 	if err != nil {
 		return err
@@ -1208,7 +1251,7 @@ func (n *Node) codexApprove(ctx context.Context, card *codexCard, r proto.Resolu
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(codexPoll) {
 		if last = n.codexReady(ctx, card.pane, true); last == nil {
 			text := inertControls(strings.TrimSpace(r.Message))
-			return n.codexType(ctx, card.pane, text, func(draft string) bool { return sameText(draft, text) || pastedRE.MatchString(draft) })
+			return n.codexType(ctx, card.pane, text, func(draft string) bool { return sameText(draft, text) || codexPasted(draft, text) })
 		}
 	}
 	return uncertain(fmt.Errorf("已经拒绝并停下了这一轮，但理由没发出去（%v）：在电脑上告诉它", last))

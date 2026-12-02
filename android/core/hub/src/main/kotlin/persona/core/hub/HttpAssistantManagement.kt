@@ -208,6 +208,8 @@ class HttpAssistantManagement private constructor(
                 put("launcher", pick.launcher)
                 pick.model?.takeIf(String::isNotBlank)?.let { put("model", it) }
                 pick.effort?.takeIf(String::isNotBlank)?.let { put("effort", it) }
+                pick.runtime?.takeIf(String::isNotBlank)?.let { put("runtime", it) }
+                pick.channel?.takeIf(String::isNotBlank)?.let { put("channel", it) }
                 if (session.machineId.isNotBlank()) put("machine_id", session.machineId)
             },
             client = modelPickHttp,
@@ -221,6 +223,29 @@ class HttpAssistantManagement private constructor(
             segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model"),
             client = modelPickHttp,
         )
+    }
+    override suspend fun lastGoodModel(session: SessionKey): LastGoodSpec? = try {
+        require(session.sessionId.isNotBlank())
+        val answer = request(
+            method = "GET",
+            segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model", "last-good"),
+            client = modelPickHttp,
+        )
+        (answer["last_good"] as? JsonObject)?.let { JsonCodec.decodeFromJsonElement<LastGoodSpec>(it) }
+    } catch (failure: HubFailure) {
+        if (failure.status == 404) null else throw failure
+    }
+    override suspend fun restoreLastGoodModel(session: SessionKey): LastGoodRestore? = try {
+        require(session.sessionId.isNotBlank())
+        val answer = request(
+            method = "POST",
+            segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model", "restore"),
+            body = buildJsonObject { },
+            client = modelPickHttp,
+        )
+        JsonCodec.decodeFromJsonElement<LastGoodRestore>(answer)
+    } catch (failure: HubFailure) {
+        if (failure.status == 404) null else throw failure
     }
     override suspend fun conversationSwitchState(session: SessionKey): ConversationSwitchState {
         require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
@@ -343,6 +368,8 @@ class HttpAssistantManagement private constructor(
     override suspend fun notes(): AssistantNotes = JsonCodec.decodeFromJsonElement(assistant())
     override suspend fun setNotes(text: String) { assistant("PUT", body = buildJsonObject { put("notes", text) }) }
     override suspend fun memory(): List<MemoryFile> = assistant("GET", "memory").list("files")
+    override suspend fun memoryCards(): List<MemoryFile> =
+        request("GET", listOf("api", "v1", "assistant", "memory"), query = mapOf("view" to "cards")).list("files")
     private fun memoryName(name: String): String {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
         return name
@@ -350,6 +377,13 @@ class HttpAssistantManagement private constructor(
     override suspend fun saveMemory(name: String, content: String) {
         assistant("PUT", "memory", memoryName(name), body = buildJsonObject { put("content", content) })
     }
+    override suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile =
+        JsonCodec.decodeFromJsonElement(assistant("PATCH", "memory", memoryName(name), body = buildJsonObject {
+            put("revision", edit.revision)
+            edit.title?.let { put("title", it) }
+            edit.category?.let { put("category", it) }
+            edit.body?.let { put("body", it) }
+        }))
     override suspend fun deleteMemory(name: String) { assistant("DELETE", "memory", memoryName(name)) }
     override suspend fun places(): List<SavedPlace> = assistant("GET", "places").list("places")
     private fun placeId(id: String): String {
@@ -404,6 +438,80 @@ class HttpAssistantManagement private constructor(
         require(key.isNotBlank()) { "project key is required" }
         val answer = request("GET", listOf("api", "v1", "usage", "projects", "detail"), query = mapOf("key" to key))
         return JsonCodec.decodeFromJsonElement(answer.getValue("usage"))
+    }
+
+    override suspend fun conversationTopics(session: SessionKey): persona.core.contracts.ConversationTopicsRead {
+        require(session.sessionId.isNotBlank()) { "session id is required" }
+        return try {
+            JsonCodec.decodeFromJsonElement(assistant("GET", "conversations", session.sessionId, "topics"))
+        } catch (failure: HubFailure) {
+            val code = failure.code
+            if (failure.status == 503 || (failure.status == 404 && code.isNullOrBlank())) {
+                persona.core.contracts.ConversationTopicsRead(
+                    capability = persona.core.contracts.ConversationTopicsCapability.Unavailable,
+                )
+            } else if (!code.isNullOrBlank()) {
+                throw AssistantRefused(code, failure.message)
+            } else {
+                throw failure
+            }
+        }
+    }
+
+    override suspend fun refreshConversationTopics(session: SessionKey) {
+        require(session.sessionId.isNotBlank()) { "session id is required" }
+        try {
+            assistant("POST", "conversations", session.sessionId, "topics", "refresh", body = buildJsonObject { })
+        } catch (failure: HubFailure) {
+            val code = failure.code
+            if (!code.isNullOrBlank()) throw AssistantRefused(code, failure.message)
+            throw failure
+        }
+    }
+
+    override suspend fun addConversationTopic(
+        session: SessionKey,
+        input: persona.core.contracts.ConversationTopicAddInput,
+    ): persona.core.contracts.ConversationTopicsRead {
+        require(session.sessionId.isNotBlank()) { "session id is required" }
+        val payload = buildJsonObject {
+            put("expected_version", input.expectedVersion)
+            put("title", input.title)
+            put("status", input.status.raw)
+            input.resolution?.takeIf(String::isNotBlank)?.let { put("resolution", it) }
+        }
+        return try {
+            JsonCodec.decodeFromJsonElement(assistant("POST", "conversations", session.sessionId, "topics", "items", body = payload))
+        } catch (failure: HubFailure) {
+            val code = failure.code
+            if (!code.isNullOrBlank()) throw AssistantRefused(code, failure.message)
+            throw failure
+        }
+    }
+
+    override suspend fun patchConversationTopic(
+        session: SessionKey,
+        itemId: String,
+        input: persona.core.contracts.ConversationTopicPatchInput,
+    ): persona.core.contracts.ConversationTopicsRead {
+        require(session.sessionId.isNotBlank()) { "session id is required" }
+        require(itemId.isNotBlank()) { "topic id is required" }
+        val payload = buildJsonObject {
+            put("expected_version", input.expectedVersion)
+            input.title?.let { put("title", it) }
+            input.status?.let { put("status", it.raw) }
+            input.resolution?.let { put("resolution", it) }
+            input.deleted?.let { put("deleted", it) }
+        }
+        return try {
+            JsonCodec.decodeFromJsonElement(
+                assistant("PATCH", "conversations", session.sessionId, "topics", "items", itemId, body = payload),
+            )
+        } catch (failure: HubFailure) {
+            val code = failure.code
+            if (!code.isNullOrBlank()) throw AssistantRefused(code, failure.message)
+            throw failure
+        }
     }
 
     companion object {

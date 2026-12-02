@@ -45,6 +45,9 @@ func (n *Node) a2aSendReady(ctx context.Context, id string) error {
 
 // paneFor returns the pane hosting a live session, refreshing herdr state once if needed.
 func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteTerminal {
+		return n.paneForRoute(id, route)
+	}
 	if a, ok := n.agent(id); ok {
 		return a.PaneID, nil
 	}
@@ -52,6 +55,12 @@ func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
 		if a, ok := n.agent(id); ok {
 			return a.PaneID, nil
 		}
+	}
+	// A claude Persona drives still has the session open (its process names an enabled engine's pane) even when the
+	// live list lost the row: a socket blip, or a process read that missed. Type there. Do not resume.
+	if pane, ok := n.drivenClaudePane(id); ok {
+		log.Printf("session %s: not on the live list; its claude is in %s", id, pane)
+		return pane, nil
 	}
 	// A botmux session parked for too long to be listed is still botmux's: a reply goes to botmux, which resumes it,
 	// not to a claude --resume of ours.
@@ -111,14 +120,19 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		opts.ApplySwitch = true
 	}
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
+		return n.sendCodex(ctx, id, text, images)
+	}
 	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images); handled {
 		return err
 	}
-	if n.externalCodex(id) {
-		if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
-			return n.stoppedRefusal(id)
+	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
+		if n.externalCodex(id) {
+			if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+				return n.stoppedRefusal(id)
+			}
+			return n.sendCodex(ctx, id, text, images)
 		}
-		return n.sendCodex(ctx, id, text, images)
 	}
 	selected, err := n.sessionSelectedSkills(ctx, id, text)
 	if err != nil {
@@ -128,10 +142,13 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		return r
 	}
 	if _, live := n.agent(id); !live {
-		// A claude outside Persona's panes has it open (the desktop app, another terminal): its peer inbox, or a
+		// A claude in a pane Persona drives is typed into that pane below, not handed to an outside inbox and not
+		// resumed. One outside Persona's panes (the desktop app, another terminal) uses its peer inbox, or a
 		// refusal saying why not; never a second claude on the same transcript (claudebg.go).
-		if handled, err := n.sendOutside(ctx, id, text, images); handled {
-			return err
+		if _, driven := n.drivenClaudePane(id); !driven {
+			if handled, err := n.sendOutside(ctx, id, text, images); handled {
+				return err
+			}
 		}
 	}
 	n.dropSuggestion(id)
@@ -166,7 +183,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return err
 			}
 		}
-		if kind == "codex" && n.codexJoined(id) {
+		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
 			return n.sendCodex(ctx, id, text, images)
 		}
@@ -178,7 +195,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			// best-effort read, this route may type only after a successful screen read (#5965).
 			opts.readBox = true
 		}
-		if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil { // sendsafe.go
+		if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil {
 			if opts.SwitchNow {
 				n.dropSwitchNow(id, err) // a draft or a dialog: nothing typed, and no switch left waiting for the user
 			}
@@ -201,7 +218,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		// A restarted Claude may have come up behind a dialog: the text would answer it.
 		if switched {
-			if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
+			if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
 				return err
 			}
 		}
@@ -244,7 +261,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.forkStarted(id)
 		pane = s.PaneID
 		// start returns early when Claude comes up blocked (a dialog of its own): the text would answer it.
-		if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
+		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
 			return err
 		}
 	}
@@ -301,9 +318,12 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	err = n.prompt(ctx, pane, text)
 	if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
 		// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
-		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || pastedRE.MatchString(draft) })
+		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || codexPasted(draft, text) })
 	}
-	if r := deliveryRefusal(err); r != nil { // the host refused it with nothing typed (herdr-core, Orca's front)
+	if errors.Is(err, errTerminalFinished) {
+		n.refreshFinishedHerdrPane(pane)
+	}
+	if r := deliveryRefusal(err); r != nil {
 		log.Printf("send %s: the host refused it, nothing typed: %v", id, err) // which check refused, in its words
 		return r
 	}
@@ -332,6 +352,18 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 	}
 	return uncertain(err)
+}
+
+func (n *Node) refreshFinishedHerdrPane(pane string) {
+	h, _ := n.hosts.Pane(pane)
+	if h, ok := h.(*herdrHost); ok {
+		n.evictHerdrPane(h, pane)
+		n.panesChanged()
+		n.notifySessionsSoon()
+		if n.events != nil {
+			n.events.poke(false)
+		}
+	}
 }
 
 // promptClaude is the Claude-only entry for queue re-entry and delivery retries.

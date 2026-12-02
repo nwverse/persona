@@ -43,7 +43,7 @@ export struct PhoneFirstRun {
     Button({ type: ButtonType.Normal }) {
       Column({ space: 8 }) {
         Stack() {
-          SymbolGlyph(image).fontSize(this.metric(20, 26) + 'vp')
+          SymbolGlyph(image).fontSize(Tokens.cappedFontVp('pageTitle', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([kind === 'demo' ? Colors.link : this.ink()]).accessibilityLevel('no')
         }
         .width(this.metric(50, 60))
@@ -52,11 +52,14 @@ export struct PhoneFirstRun {
         .backgroundColor(Colors.control)
 
         Text(tr('welcome_action_' + kind))
-          .fontSize(this.metric(13, 18) + 'vp')
-          .lineHeight(this.metric(17, 23) + 'vp')
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
           .fontWeight(FontWeight.Medium)
           .fontColor(this.ink())
           .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
     }
     .padding({ left: 4, right: 4, top: 2, bottom: 2 })
@@ -76,7 +79,7 @@ export struct PhoneFirstRun {
   actions() {
     this.shortcut('other', $r('sys.symbol.keyboard'), () => this.onManual())
     this.shortcut('help', $r('sys.symbol.questionmark_circle'), () => this.help())
-    this.shortcut('demo', $r('sys.symbol.play_circle_fill'), () => this.onDemo())
+    this.shortcut('demo', $r('sys.symbol.play_circle'), () => this.onDemo())
   }
 
   @Builder
@@ -92,13 +95,17 @@ export struct PhoneFirstRun {
 
         Column({ space: 6 }) {
           Text(tr('persona'))
-            .fontSize(this.metric(28, 34) + 'vp')
-            .lineHeight(this.metric(34, 40) + 'vp')
+            .fontSize(Tokens.typeSize('largeTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('largeTitle'))
+            .maxFontScale(Tokens.typeMaxScale('largeTitle'))
+            .lineHeight(Tokens.typeLineHeightVp('largeTitle', this.env.fontScale, this.env.isCompactSlab))
             .fontWeight(FontWeight.Bold)
             .fontColor(this.ink())
           Text(tr('phone_welcome_intro'))
-            .fontSize(this.metric(15, 20) + 'vp')
-            .lineHeight(this.metric(21, 27) + 'vp')
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
             .fontColor(Colors.secondary)
             .textAlign(TextAlign.Center)
             .constraintSize({ maxWidth: 300 })
@@ -107,16 +114,20 @@ export struct PhoneFirstRun {
 
       Button({ type: ButtonType.Capsule }) {
         Row({ space: 9 }) {
-          SymbolGlyph($r('sys.symbol.qrcode')).fontSize(this.metric(18, 24) + 'vp')
+          SymbolGlyph($r('sys.symbol.qrcode')).fontSize(Tokens.cappedFontVp('navTitle', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([Color.White]).accessibilityLevel('no')
-          Text(tr('welcome_action_scan')).fontSize(this.metric(17, 22) + 'vp').fontWeight(600)
-            .fontColor(Color.White).maxLines(1)
+          Text(tr('welcome_action_scan'))
+            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .fontWeight(600)
+            .fontColor(Color.White).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
-      .height(this.metric(54, 64))
-      .padding({ left: 16, right: 16 })
-      .backgroundColor(this.env.dark ? '#0A84FF' : '#007AFF')
+      .constraintSize({ minHeight: this.metric(54, 64) })
+      .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+      .backgroundColor(Colors.needsMark)
       .scale({ x: this.pressedId === 'connect' ? MotionTokens.pressScale : 1, y: this.pressedId === 'connect' ? MotionTokens.pressScale : 1 })
       .animation(Motion.release(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
@@ -136,15 +147,26 @@ export struct PhoneFirstRun {
       if (this.error) {
         Row({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.exclamationmark_triangle')).fontSize('16vp').fontColor([Colors.danger])
-          Text(this.error).fontSize(14).fontColor(Colors.danger).layoutWeight(1)
+          Text(this.error)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.danger).layoutWeight(1)
         }
         .width('100%')
         .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor(this.env.dark ? '#28FF453A' : '#14BA1A1A')
-        .borderRadius(14)
+        .backgroundColor(Colors.dangerWash)
+        .borderRadius(Tokens.radiusCard)
       }
       if (this.pendingCleanup) {
-        Button(tr('retry_cleanup'), { buttonStyle: ButtonStyleMode.TEXTUAL }).onClick(() => { Haptics.tap(); this.onCleanup(); })
+        Button(tr('retry_cleanup'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .constraintSize({ minHeight: Tokens.touch })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .onClick(() => { Haptics.tap(); this.onCleanup(); })
       }
     }
     .width('100%')

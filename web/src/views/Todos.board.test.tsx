@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { conversationID, todoID } from "../lib/ids-wire";
 // A read-only, stored-data board of open to-dos by project (#12713): responsible party, latest stored progress,
 // owner decisions and a browser-local stale threshold. The hub is faked; the data made up.
 import { act } from "react";
@@ -240,6 +241,9 @@ describe("the read-only To-dos board (#12713)", () => {
     await openBoard();
 
     expect(row("waiting")?.textContent).toContain(waitName("owner"));
+    const ownerTag = row("waiting")?.querySelector("[data-testid=board-owner]")?.parentElement;
+    expect(ownerTag?.className).toContain("bg-field");
+    expect(ownerTag?.className).toContain("text-attention");
     expect(row("dismissed")?.textContent).not.toContain(waitName("owner"));
     expect(row("unattended")?.textContent).not.toContain(waitName("owner"));
   });
@@ -453,14 +457,14 @@ describe("the read-only To-dos board (#12713)", () => {
       status_groups: [],
       direction_groups: [
         {
-          direction_id: "dir-platform",
+          direction_id: conversationID("dir-platform"),
           label: "Platform Stream",
-          todo_ids: ["parent", "child"],
+          todo_ids: [todoID("parent"), todoID("child")],
           counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
         },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 2 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 2 },
     };
     hub = [parent, child];
     seed({
@@ -531,9 +535,9 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
         todos_v2: todosV2,
       },
     });
-    await act(async () => root.render(<TodosView />));
+    await act(async () => root.render(<TodosView view="board" />));
     await flush();
-    await openBoard();
+    expect(board(), "Board deep-link renders its read-only board").toBeTruthy();
   };
 
   const boardGroupingButton = (value: "project" | "direction") =>
@@ -559,17 +563,22 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
       project: "beta",
     });
     const todoBoard: TodoBoardProjection = {
-      status_groups: [],
+      status_groups: [{
+        key: "in_progress",
+        total_count: 4,
+        visible_count: 4,
+        entries: [explicit, serverEffective, boardGroupResolved, ungrouped].map(({ id }) => ({ todo_id: todoID(id) })),
+      }],
       direction_groups: [
         {
-          direction_id: "dir-platform",
+          direction_id: conversationID("dir-platform"),
           label: "Platform Stream",
-          todo_ids: ["board-dir"],
+          todo_ids: [todoID("board-dir")],
           counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 1 },
         },
       ],
       sidebar_tree: [],
-      counts: { needs_you: 0, in_progress: 4, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 4 },
+      counts: { can_wait: 0, todo: 0, cancelled: 0, needs_you: 0, in_progress: 4, pending_review: 0, waiting: 0, someday: 0, done: 0, open_total: 4 },
     };
 
     await renderV2Board({ todos: [explicit, serverEffective, boardGroupResolved, ungrouped], todoBoard });
@@ -608,6 +617,10 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
     const parentBtn = row("goal-child")?.querySelector<HTMLButtonElement>("button[data-testid=board-parent-goal]");
     expect(parentBtn).toBeTruthy();
     expect(parentBtn?.textContent).toContain(t("todos.goal_parent_hint", { title: "Ship Q4 platform release" }));
+    // Board row with clickable parent goal uses sibling controls rather than nesting a button inside role="button" (#17696)
+    expect(row("goal-child")?.getAttribute("role")).toBeNull();
+    expect(parentBtn?.closest('[role="button"]')).toBeNull();
+    expect(row("goal-child")?.querySelector<HTMLButtonElement>("button[data-testid=board-row-open]")).toBeTruthy();
 
     // Inherited direction from parent also resolves cleanly via effectiveDirectionOf.
     expect(row("goal-child")?.querySelector("[data-testid=board-direction-tag]")?.textContent).toBe("Platform Direction");
@@ -619,7 +632,7 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
     // Clicking parent breadcrumb opens parent detail, NOT child detail.
     await act(async () => parentBtn!.click());
     await flush();
-    expect(host.querySelector<HTMLInputElement>("[data-testid=todo-detail] input[type=text]")?.value).toBe("Ship Q4 platform release");
+    expect(host.querySelector<HTMLTextAreaElement>("[data-testid=todo-detail-title]")?.value).toBe("Ship Q4 platform release");
   });
 
   it("renders server child_summary progress badges and falls back to direct children when child_summary is absent", async () => {
@@ -682,7 +695,7 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
     expect(row("leaf-item")?.querySelector("[data-testid=board-child-summary]")).toBeNull();
   });
 
-  it("switches board grouping between By project and By direction, sorts ungrouped last, hides redundant tags, and resets when todos_v2 turns off", async () => {
+  it("switches board grouping, sorts ungrouped last, hides redundant tags, and keeps the v2 choice across rollback", async () => {
     const platA = ownerDecision(todo("plat-a", "Platform waiting task", {
       project: "apollo",
       effective_direction_id: "dir-platform",
@@ -741,12 +754,27 @@ describe("To-dos v2 board direction, hierarchy, and grouping (#16939)", () => {
     expect(group("beta")).toBeTruthy();
     expect(board()?.querySelector("[data-testid=board-direction-tag]")).toBeNull();
 
-    // Re-enabling todos_v2 starts back on the default project grouping cleanly.
+    // Re-enabling the Lab restores the previous v2 choice.
     await act(async () => {
       patchAssistant({ todos_v2: true });
     });
     await flush();
-    expect(boardGroupingButton("project")?.getAttribute("aria-checked")).toBe("true");
-    expect(group("apollo")).toBeTruthy();
+    expect(boardGroupingButton("direction")?.getAttribute("aria-checked")).toBe("true");
+    expect(directionGroup("dir-platform")).toBeTruthy();
+  });
+
+  it("hides Board tab from header under todos_v2 while keeping /todos?view=board deep link usable and switchable back to List (#18716)", async () => {
+    await renderV2Board({ todos: [todo("deep-1", "Deep linked board item", { project: "apollo" })] });
+    expect(option(t("todos.view_board"))).toBeUndefined();
+    const listChoice = option(t("todos.view_list"));
+    const calChoice = option(t("todos.view_calendar"));
+    expect(listChoice).toBeTruthy();
+    expect(calChoice).toBeTruthy();
+
+    const pushSpy = vi.spyOn(history, "pushState");
+    await act(async () => listChoice!.click());
+    await flush();
+    expect(localStorage.getItem("persona.todos.view")).toBe("list");
+    expect(pushSpy).toHaveBeenCalledWith(null, "", expect.stringContaining("view=list"));
   });
 });

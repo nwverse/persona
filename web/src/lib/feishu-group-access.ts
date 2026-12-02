@@ -3,6 +3,7 @@
 // revision they read; a stale revision answers 409. Pure helpers here; the section is views/settings/integrations/FeishuGroupAccess.tsx.
 import { t } from "../i18n";
 import { api, ApiError } from "./api";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 export type GroupAccessMode = "owner_only" | "allowlist" | "everyone_in_allowed_chats";
 
@@ -63,17 +64,18 @@ export interface GroupAccess {
 export const HOURLY_CHOICES = [5, 10, 20, 40, 60, 120];
 
 /** Null when the hub predates group access (404): the section is hidden, nothing else changes. */
-export async function groupAccess(): Promise<GroupAccess | null> {
+export async function groupAccess(client?: ScopedAssistantClient, fresh = false): Promise<GroupAccess | null> {
   try {
-    return await api<GroupAccess>("/bots/feishu/group-access");
+    const path = "/bots/feishu/group-access";
+    return await (client ? client.read<GroupAccess>(path, { fresh }) : api<GroupAccess>(path, { dedupe: !fresh }));
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return null;
+    if (e instanceof ApiError && e.status === 404 && (!e.code || e.code === "not_found")) return null;
     throw e;
   }
 }
 
-export const updateGroupAccess = (revision: number, policy: GroupAccessPolicy) =>
-  api<GroupAccess>("/bots/feishu/group-access", { method: "PUT", json: { revision, policy } });
+export const updateGroupAccess = (revision: number, policy: GroupAccessPolicy, client?: ScopedAssistantClient) =>
+  (client?.request ?? api)<GroupAccess>("/bots/feishu/group-access", { method: "PUT", json: { revision, policy } });
 
 /** The hub says the revision we wrote from is stale: someone changed the policy elsewhere. */
 export function isGroupAccessConflict(e: unknown): boolean {
@@ -133,6 +135,25 @@ export function modeDetail(mode: GroupAccessMode): string {
     default:
       return t("settings-feishubot.group_access_detail_owner_only");
   }
+}
+
+/** The mode's short name: the clean title a collapsed "Share with others" row shows. */
+export function modeLabel(mode: GroupAccessMode): string {
+  switch (mode) {
+    case "allowlist":
+      return t("settings-feishubot.group_access_mode_allowlist");
+    case "everyone_in_allowed_chats":
+      return t("settings-feishubot.group_access_mode_everyone");
+    default:
+      return t("settings-feishubot.group_access_mode_owner_only");
+  }
+}
+
+/** Whether sharing should open by itself: a group-sharing mode, or a block/request that stays visible in every mode.
+ *  Allowlists and tools saved under owner-only stay stored but do not open hidden controls; switching to a sharing mode
+ *  reveals them. */
+export function sharingConfigured(p: GroupAccessPolicy, recent: readonly GroupRequest[] = []): boolean {
+  return p.mode !== "owner_only" || p.blocked_users.length > 0 || p.blocked_chats.length > 0 || recent.length > 0;
 }
 
 /** Allowing a recent request: the person goes on the allowed people, and their group on the allowed groups (both

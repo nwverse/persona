@@ -82,6 +82,15 @@ func buildParkedWait(sv *Supervision) *assistantwire.TodoWait {
 			w.Since = utc(rv.At)
 		}
 	}
+	if target := pk.TargetTodo; target != nil &&
+		(w.Kind == assistantwire.TodoWaitKindExternalEvent || w.Kind == assistantwire.TodoWaitKindParked) {
+		prerequisite := PrerequisiteWait(*target)
+		w.Kind, w.WaitingOn, w.HandoffTodoID = prerequisite.Kind, prerequisite.WaitingOn, prerequisite.HandoffTodoID
+		w.Reason = ""
+		if strings.Contains(w.WakeCondition, target.ID.String()) {
+			w.WakeCondition = ""
+		}
+	}
 	return w
 }
 
@@ -129,8 +138,17 @@ func (r *reading) runtimeWait() *assistantwire.TaskWaitState {
 	return w
 }
 
-func buildRuntimeWait(w *assistantwire.TaskWaitState, at time.Time) *assistantwire.TodoWait {
+func buildRuntimeWait(w *assistantwire.TaskWaitState, at time.Time, blockers []assistantwire.TodoActiveBlocker) *assistantwire.TodoWait {
 	ref := strings.TrimSpace(w.Target.Ref)
+	if w.WaitingOn == assistantwire.WaitDependency || w.WaitingOn == assistantwire.WaitExternal {
+		for _, b := range blockers {
+			if b.TargetTitle != "" && strings.TrimSpace(b.TargetRef) == ref {
+				out := PrerequisiteWait(BlockerTodo{ID: wireids.TodoID(ref), Title: b.TargetTitle, Status: b.TargetStatus})
+				out.Until, out.Since = utc(w.Until), utc(at)
+				return &out
+			}
+		}
+	}
 	out := &assistantwire.TodoWait{
 		Kind:      assistantwire.TodoWaitKindExternalEvent,
 		WaitingOn: cmp.Or(firstLine(w.Target.Summary), ref),
@@ -175,6 +193,80 @@ func RepoGateWait(repository, prURL string, blocker assistantwire.TodoWaitPRBloc
 		w.PrBlockers = []assistantwire.TodoWaitPRBlocker{blocker}
 	}
 	return w
+}
+
+// PrerequisiteWait uses the same linked to-do kind as a runtime WaitDependency on another to-do.
+func PrerequisiteWait(target BlockerTodo) assistantwire.TodoWait {
+	w := assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindTodoHandoff, WaitingOn: target.Title}
+	if target.Status != "" {
+		w.HandoffTodoID = target.ID
+	}
+	return w
+}
+
+// BlockerWait renders a persisted blocker edge.
+func BlockerWait(b assistantwire.TodoActiveBlocker) assistantwire.TodoWait {
+	if b.TargetTitle != "" {
+		return PrerequisiteWait(BlockerTodo{ID: wireids.TodoID(b.TargetRef), Title: b.TargetTitle, Status: b.TargetStatus})
+	}
+	label, u := ExternalBlockerDisplay(b.TargetRef)
+	kind := assistantwire.TodoWaitKindExternalEvent
+	if b.Kind == assistantwire.TodoActiveBlockerKindExternalPr {
+		kind = assistantwire.TodoWaitKindPrMerge
+	}
+	return assistantwire.TodoWait{Kind: kind, WaitingOn: label, URL: u}
+}
+
+// WaitTodoTarget returns the to-do identity carried by a stored external wait.
+func WaitTodoTarget(state assistantwire.TodoDisplayState) wireids.TodoID {
+	switch state.WaitSource {
+	case "todo", "todo_done", "todo_stage", "todo_handoff":
+		return wireids.TodoID(state.WaitReference)
+	}
+	return ""
+}
+
+func canonicalExternalWait(f *Facts) (*assistantwire.TodoWait, *assistantwire.TodoActiveBlocker) {
+	wait, blocker := canonicalWaitEvidence(f)
+	wait.WakeAt = f.Canonical.WakeAt
+	if !wait.WakeAt.IsZero() {
+		wait.Until = wait.WakeAt
+	}
+	return wait, blocker
+}
+
+func canonicalWaitEvidence(f *Facts) (*assistantwire.TodoWait, *assistantwire.TodoActiveBlocker) {
+	state := f.Canonical
+	ref := state.WaitReference
+	if i := slices.IndexFunc(f.ActiveBlockers, func(b assistantwire.TodoActiveBlocker) bool {
+		return b.State == assistantwire.TodoBlockerStateActive && b.TargetRef == ref
+	}); i >= 0 {
+		blocker := &f.ActiveBlockers[i]
+		return copyWait(BlockerWait(*blocker)), blocker
+	}
+	if f.CanonicalWaitTodo != nil {
+		return copyWait(PrerequisiteWait(*f.CanonicalWaitTodo)), nil
+	}
+	if sv := f.Supervision; sv != nil && sv.Parked != nil {
+		evidence := sv.Parked.Evidence
+		if state.WaitSource == "legacy_supervision" || evidence != nil && (evidence.Target == ref || evidence.URL == ref) {
+			return buildParkedWait(sv), nil
+		}
+	}
+	if w := f.WaitState; w != nil && w.Target.Ref == ref {
+		return buildRuntimeWait(w, f.RuntimeAt, f.ActiveBlockers), nil
+	}
+	label, url := ExternalBlockerDisplay(ref)
+	w := &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent, WaitingOn: label, URL: url}
+	switch state.WaitSource {
+	case "pull_request", "pr", "pr_merged", "merge_review":
+		w.Kind = assistantwire.TodoWaitKindPrMerge
+	case "person_reply":
+		w.Kind = assistantwire.TodoWaitKindPersonReply
+	case "date":
+		w.Kind = assistantwire.TodoWaitKindDate
+	}
+	return w, nil
 }
 
 // copyWait is a row's own copy of a wait the facts carry, so the row never shares the facts' value.

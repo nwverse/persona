@@ -182,7 +182,8 @@
     <string name="agents_copy_workspace_path">Copy workspace path</string>
     <!-- A computer's repositories with nothing going on, one row each (iOS "Idle Repositories", #4338 A8) -->
     <string name="agents_idle_repositories">Idle repositories</string>
-    <string name="agents_card_question">Claude has a question</string>
+    <string name="agents_card_question">Persona has a question</string>
+    <string name="agents_card_question_claude">Claude has a question</string>
     <string name="agents_card_question_by">%1$s has a question</string>
     <string name="agents_card_permission">Waiting for your approval</string>
     <string name="agents_card_permission_by">%1$s is waiting for your approval</string>
@@ -258,13 +259,13 @@
     <string name="agents_notice_approve_blocked">This session can\'t be approved from the phone</string>
     <string name="agents_notice_answer_offline">Connect to the hub to send your choice</string>
     <string name="agents_notice_rename_unconfirmed">The last rename isn\'t confirmed yet. Refresh and check.</string>
-    <string name="agents_herdr_started">herdr started on %1$s</string>
-    <string name="agents_herdr_unconfirmed">Couldn\'t confirm herdr started. Refresh to check.</string>
-    <string name="agents_herdr_failed">Couldn\'t start herdr: %1$s</string>
-    <string name="agents_herdr_starting">Starting herdr…</string>
-    <string name="agents_herdr_stopped">herdr isn\'t running on this computer</string>
-    <string name="agents_herdr_start">Start</string>
-    <string name="agents_orca_stopped">Orca isn\'t running on this computer. Open Orca there to see its Agents again and start new ones.</string>
+    <string name="agents_herdr_started">The agent service (herdr) is running on %1$s.</string>
+    <string name="agents_herdr_unconfirmed">The agent service (herdr) didn\'t respond after starting.</string>
+    <string name="agents_herdr_failed">Couldn\'t restart the agent service (herdr). Try again.</string>
+    <string name="agents_herdr_starting">Restarting the agent service (herdr) on %1$s…</string>
+    <string name="agents_herdr_stopped">The agent service (herdr) on %1$s has stopped.</string>
+    <string name="agents_herdr_start">Restart</string>
+    <string name="agents_orca_stopped">The agent app (Orca) on %1$s has stopped. Open Orca on that computer to reconnect.</string>
     <string name="agents_hub_notice_turn_off">Turn off</string>
     <string name="agents_hub_notice_got_it">Got it</string>
     <string name="agents_hub_notice_update">Update</string>
@@ -330,6 +331,10 @@
     <string name="agents_new_presets">Agent presets</string>
     <string name="agents_new_preset_loading">Wait for this preset’s model list before starting.</string>
     <string name="agents_new_preset_left_out">This preset won’t be applied in full:</string>
+    <string name="agents_new_opens_orca_chat">Opens as %1$s: this computer starts new Agents as Orca chats.</string>
+    <string name="agents_new_opens_orca_chat_own">Opens as %1$s, with Orca\'s own model: this computer starts new Agents as Orca chats.</string>
+    <string name="agents_new_host_dropped">%1$s can’t run in %2$s, so its default is used.</string>
+    <string name="agents_new_error_host_launchers">Couldn’t read the launchers of %1$s. Try again.</string>
     <string name="agents_new_preset_left_out_model">Model “%1$s” can’t be used here; the launcher’s model will run.</string>
     <string name="agents_new_preset_left_out_effort">Thinking effort “%1$s” can’t be used here; the launcher’s or model’s own effort will run.</string>
     <!-- The agent type of Paseo's providers other than Claude Code and Codex, each listed by its own name under it (#8143). -->
@@ -415,7 +420,9 @@
     <string name="agents_todo_done_action">Done</string>
     <string name="agents_todo_delete_action">Delete</string>
     <string name="agents_todo_done_failed">Couldn\'t complete the to-do: %1$s</string>
-    <string name="agents_todo_delete_failed">Couldn\'t delete the to-do: %1$s</string>
+    <string name="agents_todo_swiped_done">Marked as done</string>
+    <string name="agents_todo_swiped_reopened">Reopened</string>
+    <string name="agents_todo_done_undo">Undo</string>
     <string name="agents_todo_state_didnt_start">Didn\'t start</string>
     <string name="agents_todo_start_failed">Couldn\'t start: %1$s</string>
     <string name="agents_todo_in_progress">In progress</string>
@@ -430,6 +437,7 @@
     <string name="agents_todo_state_needs_you">Needs you</string>
     <string name="agents_todo_state_unread">To review</string>
     <string name="agents_todo_state_working">In progress</string>
+    <string name="agents_todo_state_supervisor_handling">Supervisor handling</string>
     <string name="agents_todo_state_follow_up">Follow up</string>
     <string name="agents_todo_state_not_started">Not started</string>
     <string name="agents_todo_state_pr_conflicts">Merge conflicts</string>
@@ -445,7 +453,7 @@
     <string name="agents_todo_gone">To-do no longer exists</string>
     <string name="agents_todo_gone_hint">It may have been deleted.</string>
     <string name="agents_todo_delete_title">Delete to-do</string>
-    <string name="agents_todo_delete_text">Delete the to-do “%1$s”? Linked sessions stay open.</string>
+    <string name="agents_todo_delete_text">Delete the to-do “%1$s”? This can\'t be undone. Linked sessions stay open.</string>
     <string name="agents_todo_delete_error">Couldn\'t delete: %1$s</string>
     <string name="agents_todo_actions">To-do actions</string>
     <string name="agents_todo_more">More</string>
@@ -597,6 +605,7 @@
     <string name="agents_menu_sort">Sort: %1$s</string>
     <string name="agents_sort_state">Status first</string>
     <string name="agents_sort_updated">Recently updated</string>
+    <string name="agents_sort_structural">Fixed order</string>
     <string name="agents_empty_search_title">Nothing found for “%1$s”</string>
     <string name="agents_empty_search_hint">Spaces, tabs, and session titles and contents are all searched. Try another word.</string>
     <string name="agents_empty_first_title">Start your first coding session</string>
@@ -606,19 +615,15 @@
     <string name="agents_empty_filter_hint">New activity from the agents on your computers shows up here.</string>
     <string name="agents_empty_filter_machine_hint">New activity from the agents on this computer shows up here.</string>
     <string name="agents_empty_show_all">Show all</string>
-    <string name="agents_herdr_failure">Didn\'t start: %1$s</string>
     <string name="agents_herdr_copy_detail">Copy details</string>
-    <string name="agents_herdr_why_no_answer">asked it to start, but herdr hasn\'t answered yet</string>
-    <string name="agents_herdr_why_exited">herdr quit right after starting</string>
-    <string name="agents_herdr_why_exited_code">herdr quit right after starting (exit code %1$s)</string>
-    <string name="agents_herdr_why_killed">herdr was stopped right after starting (%1$s)</string>
-    <string name="agents_herdr_why_not_installed">herdr isn\'t installed on this computer (no herdr command in PATH or the login shell)</string>
-    <string name="agents_herdr_why_silent">herdr started but never answered</string>
-    <string name="agents_herdr_why_silent_for">herdr started but didn\'t answer within %1$s seconds</string>
-    <string name="agents_herdr_why_command">couldn\'t run the herdr command</string>
-    <string name="agents_herdr_why_old_node">Persona on this computer is too old to start herdr. Update it and try again.</string>
-    <string name="agents_herdr_why_offline">this computer is offline</string>
-    <string name="agents_herdr_why_timeout">herdr took too long to come up; check again in a moment</string>
+    <string name="agents_herdr_why_no_answer">The agent service (herdr) didn\'t respond after starting.</string>
+    <string name="agents_herdr_why_exited">The agent service (herdr) closed right after starting.</string>
+    <string name="agents_herdr_why_not_installed">The agent service (herdr) is missing on this computer.</string>
+    <string name="agents_herdr_why_silent">The agent service (herdr) didn\'t respond after starting.</string>
+    <string name="agents_herdr_why_command">Couldn\'t restart the agent service (herdr). Try again.</string>
+    <string name="agents_herdr_why_old_node">Update Persona on this computer and try again.</string>
+    <string name="agents_herdr_why_offline">This computer is offline.</string>
+    <string name="agents_herdr_why_timeout">The agent service (herdr) is taking longer than usual. Check again in a moment.</string>
     <string name="agents_empty_no_computer_title">No computers yet</string>
     <string name="agents_empty_no_computer_hint">Add one and Persona can work on it for you.</string>
     <plurals name="agents_page_loaded">
@@ -830,4 +835,33 @@
     <string name="agents_worktree_branch_pattern">The branch name has a sequence Git doesn\'t allow</string>
     <string name="agents_worktree_branch_edges">The branch name can\'t start or end that way</string>
     <string name="agents_worktree_branch_parts">No part of a branch name can start with . or end with .lock</string>
+    <string name="agents_orch_section">Orchestrator</string>
+    <string name="agents_orch_planner">Planner model</string>
+    <string name="agents_orch_executor">Executor model</string>
+    <string name="agents_orch_planner_short">Planner</string>
+    <string name="agents_orch_executor_short">Executor</string>
+    <string name="agents_orch_role_effort">Thinking depth</string>
+    <string name="agents_orch_hint">Choose which models handle planning and execution for this Orchestrator model. Selecting a model with multiple reasoning variants lets you pick its thinking depth.</string>
+    <string name="agents_orch_follow_default">Follow default</string>
+    <string name="agents_orch_follow_resolved">Follow default (%1$s)</string>
+    <string name="agents_orch_custom_action">Custom model ID…</string>
+    <string name="agents_orch_custom_placeholder">Model ID (optional)</string>
+    <string name="agents_orch_err_recursive">Planner and Executor cannot use an Orchestrator model.</string>
+    <string name="agents_orch_err_model_id">Orchestrator role model ID is invalid.</string>
+    <plurals name="agents_agent_introduced_unread_hidden">
+        <item quantity="one">%d agent-introduced hidden</item>
+        <item quantity="other">%d agent-introduced hidden</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_shown">
+        <item quantity="one">Showing %d agent-introduced</item>
+        <item quantity="other">Showing %d agent-introduced</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_hint">
+        <item quantity="one">%d unread session was started by an Agent.</item>
+        <item quantity="other">%d unread sessions were started by Agents.</item>
+    </plurals>
+    <string name="agents_agent_introduced_unread_show">Show</string>
+    <string name="agents_agent_introduced_unread_hide">Hide</string>
+    <string name="agents_agent_introduced_unread_enable">Quiet in Unread</string>
+    <string name="agents_agent_introduced_unread_dismiss">Dismiss tip</string>
 </resources>

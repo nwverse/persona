@@ -1,4 +1,7 @@
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
+import type { BranchGroupMeta } from '../core/RewindEdit';
+import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
+
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
   static payload(keys: string[], values: Object[]): Record<string, Object> {
@@ -71,15 +74,15 @@ export class ImageLimits {
   }
 }
 
-/** Keep the small directory fields needed by the home badge out of serialized navigation rows. */
+/** Keep the small directory fields needed by the home badge and its view out of serialized navigation rows. */
 export class SessionBadgeFields {
   readonly snapshot: string;
   readonly hidden: boolean;
   readonly quietTodo: string;
   readonly childrenWaiting: boolean;
-  readonly pending: boolean;
-  readonly parent: string;
   readonly space: string;
+  /** The manager's five-phase view (`Session.view`), when it sent one; read through models/AgentViews. */
+  readonly view: Record<string, Object> | undefined;
 
   constructor(snapshot: string, data: Record<string, Object>) {
     this.snapshot = snapshot;
@@ -87,9 +90,9 @@ export class SessionBadgeFields {
       Wire.bool(data, 'muted') || Wire.bool(data, 'quiet');
     this.quietTodo = Wire.text(Wire.object(data, 'todo'), 'id');
     this.childrenWaiting = Wire.number(Wire.object(data, 'children'), 'needs_you') > 0;
-    this.pending = Wire.number(data, 'pending_interactions') > 0;
-    this.parent = Wire.text(data, 'folded_under');
     this.space = Wire.text(data, 'space_name');
+    const view = Wire.object(data, 'view');
+    this.view = Wire.text(view, 'phase') && typeof view['rank'] === 'number' ? view : undefined;
   }
 }
 
@@ -187,6 +190,12 @@ export class ChatMessage {
   localOperation: string = '';
   localImageCount: number = 0;
   source: string = '';
+  branchGroup: BranchGroupMeta | undefined = undefined;
+  beforeCompact: boolean = false;
+  retiredSegment: boolean = false;
+  historical: boolean = false;
+  unread: boolean = false;
+  replyUsage: ReplyTokenUsage | null = null;
   raw: string = '{}';
   constructor(id: string = '', role: string = 'assistant', text: string = '') { this.id = id; this.role = role; this.text = text; }
 }

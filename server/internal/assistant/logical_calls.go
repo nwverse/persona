@@ -26,11 +26,41 @@ func logicalRefusal(ctx context.Context, code string) error {
 	return &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)}
 }
 
+// logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
+// (logicalSwitchingRefusal), so a client can say so instead of a generic "busy".
+const logicalSwitchingReason = "switching"
+
+// logicalSwitchUnderWay: machine's conversation id is a logical conversation whose switch has not activated yet.
+func (s *Service) logicalSwitchUnderWay(ctx context.Context, machine, id string) bool {
+	st, ok := s.store().(logicalConversationStore)
+	if !ok {
+		return false
+	}
+	c, err := st.LogicalConversation(ctx, machine, id)
+	return err == nil && c != nil && !c.Deleted && c.Switch != nil && c.Switch.Phase != "active"
+}
+
+// logicalSwitchingRefusal refuses a send that could not even be queued because its conversation's switch held it at
+// that moment. It stays a busy refusal (409, code busy: the hub keeps the owner's message and sends it once the
+// conversation takes messages again), says plainly why, and marks itself retryable: nothing went in, and the same
+// message can go again. A switch that never finishes is rolled back within logicalSwitchPrepareLimit.
+func logicalSwitchingRefusal(ctx context.Context) error {
+	return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments.switching"),
+		Data: json.RawMessage(`{"delivered":"none","reason":"` + logicalSwitchingReason + `","retryable":true}`)}
+}
+
 type logicalTransportKey struct{}
 
 // This is the single raw source boundary. Its callers have already resolved and
 // fenced public identity; it never re-applies a physical session's model or role.
-func (s *Service) logicalPhysical(ctx context.Context, machine, method string, params any) (json.RawMessage, error) {
+// It takes no plain context: pc names the basis of the call (an execution lease, a
+// switch-protocol step or a read), and is refused without one (physical_ctx.go).
+func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params any) (json.RawMessage, error) {
+	ctx, err := pc.admit(method)
+	if err != nil {
+		return nil, err
+	}
+	params = pc.fenceParams(method, params)
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
@@ -46,6 +76,9 @@ func (s *Service) logicalPhysical(ctx context.Context, machine, method string, p
 		}
 	}
 	ctx = context.WithValue(ctx, logicalSourceKey{}, true)
+	if err := s.checkRoutedWake(ctx, method); err != nil {
+		return nil, err
+	}
 	if d := s.physicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 			original.MachineID, original.Method, original.Params = machine, method, raw
@@ -71,11 +104,11 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if ctx.Value(logicalSourceKey{}) != nil || ctx.Value(historySourceKey{}) != nil {
 		return nil, false, nil
 	}
-	if method == DeviceSessionGet {
-		// One session's row is the manager's to answer from its projected list (logicalDevices.Session: the public
-		// root shows its active segment, a private segment is not found), never a node's: a node knows no
-		// session.get, and the fleet hides the active segment's physical id, so rewriting to it made every
-		// switched conversation look gone and no further switch could start.
+	if method == DeviceSessionGet || method == DeviceSessionFollow || method == DeviceSessionUnfollow {
+		// Session lookup and fleet follow/unfollow are manager-side fleet methods
+		// (logicalDevices.Session and logicalDevices.Follow translate the public root
+		// to its active segment and call session.watch/session.unwatch on the node):
+		// nodes implement neither session.get nor session.follow/session.unfollow.
 		return nil, false, nil
 	}
 	st, ok := s.store().(logicalConversationStore)
@@ -170,22 +203,27 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		s.logical.mu.Unlock()
 	}
 	var out json.RawMessage
-	withEpoch := st.WithConversationEpoch
+	// Every execution takes a short durable lease (#18578) instead of the FOR SHARE transaction it used to hold
+	// across the node call: acquire (one short transaction) -> deliver with no transaction open -> release.
+	kind, drained := db.LeaseControl, false
+	if logicalSendMethod(method) {
+		kind = db.LeaseSend
+	}
 	var a2aMachine string
 	if a2aDeliveryMethod(method) {
 		a2aMachine = active.MachineID
 		if !s.a2aMachineAllowed(ctx, s.a2aConfig(ctx), a2aMachine) {
 			return nil, true, logicalRefusal(ctx, "unavailable")
 		}
-		// The epoch lock holds a database connection across the node call.
-		// Leave room in the pool for callbacks and regular conversation traffic.
+		// Bound concurrent background deliveries per manager. This no longer guards the pool (a lease holds no
+		// connection); it keeps one busy peer from queueing unbounded node calls.
 		select {
 		case s.a2aLogicalWrites <- struct{}{}:
 			defer func() { <-s.a2aLogicalWrites }()
 		default:
 			return nil, true, logicalRefusal(ctx, "busy")
 		}
-		withEpoch = st.WithDrainedConversationEpoch
+		kind, drained = db.LeaseA2A, true
 	}
 	// The queue may outlive these permissions and dispatch to another physical segment. Its
 	// durable payload and receipt always use the ordinary text prepared by the manager.
@@ -195,7 +233,8 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		p["text"] = diagnostic.plain
 	}
 	dispatched := false
-	err = withEpoch(ctx, machine, id, c.Epoch, func(current *db.LogicalConversation) error {
+	deliver := func(lease *heldLease, current *db.LogicalConversation) error {
+		ctx := lease.ctx
 		active, ok = current.Active()
 		if !ok {
 			return logicalRefusal(ctx, "unavailable")
@@ -205,6 +244,18 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		if current.Switch != nil && (method == "session.modes" || method == "session.switch" || method == "session.resume" || method == DeviceAssistantWarm) {
 			return logicalRefusal(ctx, "busy")
+		}
+		if method == assistantwire.DeviceSessionRewind {
+			if current.Switch != nil && current.Switch.Phase != "active" {
+				return &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
+			}
+			if queue, queued := s.store().(logicalSwitchStore); queued {
+				if pending, err := queue.ConversationInputPending(ctx, machine, id); err != nil {
+					return err
+				} else if pending {
+					return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
+				}
+			}
 		}
 		if method == assistantwire.DeviceAssistantAnswerAgain {
 			if current.Switch != nil {
@@ -232,7 +283,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			if client == "" {
 				client, _ = p["once_id"].(string)
 				if client != "" {
-					client = "segment-once:" + client
+					client = proto.SegmentOnceIDPrefix + client
 					p["client_msg_id"] = client
 				}
 			}
@@ -283,7 +334,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 		}
 		if logicalSendMethod(method) && logicalSourceMayBeRetired(current) {
-			if _, err := s.logicalPhysical(ctx, active.MachineID, "assistant.segment.restore", map[string]any{"session_id": active.SessionID}); err != nil {
+			if _, err := s.logicalPhysical(lease.physical(), active.MachineID, "assistant.segment.restore", map[string]any{"session_id": active.SessionID}); err != nil {
 				return err
 			}
 		}
@@ -298,7 +349,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		physical := cloneLogicalParams(p, active)
 		if withDiagnostic && active.MachineID == machine && active.SessionID == id {
-			// This delivery neither queues nor changes the verified recipient, under the same epoch lock.
+			// This delivery neither queues nor changes the verified recipient, under the same execution lease.
 			physical["text"] = diagnostic.block + diagnostic.plain
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
@@ -310,6 +361,25 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				physical[key] = source
 			}
 		}
+		if method == assistantwire.DeviceSessionRewind {
+			if ref, _ := physical["target_item_id"].(string); ref != "" {
+				source, err := activeLogicalItemID(active, ref)
+				if err != nil {
+					return &rpc.Error{Code: proto.CodeRewindRetiredSegment, Message: "Messages from before switching engines or computers cannot be rewound."}
+				}
+				physical["target_item_id"] = source
+			}
+			if exp, _ := physical["expected_history"].(string); exp != "" {
+				if current.History != "" && exp != current.History {
+					return &rpc.Error{Code: "rewind_mismatch", Message: "The conversation changed before rewinding. Reload and try again."}
+				}
+				if active.SourceHistory != "" {
+					physical["expected_history"] = active.SourceHistory
+				} else {
+					delete(physical, "expected_history")
+				}
+			}
+		}
 		if method == "session.watch" {
 			for _, key := range []string{"since_seq", "after_seq"} {
 				if n, ok := physical[key].(float64); ok {
@@ -317,6 +387,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 			}
 			physical["history"] = active.SourceHistory
+		}
+		if err := s.checkRoutedWake(ctx, method); err != nil {
+			return err
 		}
 		if active.Ordinal > 1 && (logicalSendMethod(method) || method == assistantwire.DeviceAssistantAnswerAgain) {
 			marker, ok := s.store().(logicalSegmentInputStore)
@@ -329,7 +402,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 		var e error
 		dispatched = true
-		out, e = s.logicalPhysical(ctx, active.MachineID, method, physical)
+		out, e = s.logicalPhysical(lease.physical(), active.MachineID, method, physical)
 		if e == nil && method == "session.modes" {
 			if modes, ok := s.store().(logicalModesStore); ok {
 				value := func(key string) *string {
@@ -344,8 +417,31 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 		}
 		return e
-	})
+	}
+	withEpoch := func(epoch int64) error {
+		lease, current, err := s.acquireLogicalLease(ctx, st, machine, id, epoch, kind, method, "", drained)
+		if err != nil {
+			return err
+		}
+		defer lease.release()
+		return deliver(lease, current)
+	}
+	epoch := c.Epoch
+	err = withEpoch(epoch)
+	if logicalSendMethod(method) && !dispatched && errors.Is(err, db.ErrConversationEpoch) {
+		// A switch activated between the read above and the lock: the message is not refused for that. It goes once more
+		// at the conversation's new epoch, where the queue or the new segment takes it (the 409s a switch used to cause).
+		if next, rerr := st.LogicalConversation(ctx, machine, id); rerr == nil && next != nil && !next.Deleted && next.Epoch != epoch {
+			c, epoch = next, next.Epoch
+			err = withEpoch(epoch)
+		}
+	}
 	if errors.Is(err, db.ErrConversationEpoch) || errors.Is(err, db.ErrConversationSwitchBusy) {
+		if logicalSendMethod(method) || a2aDeliveryMethod(method) {
+			if s.logicalSwitchUnderWay(ctx, machine, id) {
+				return nil, true, logicalSwitchingRefusal(ctx)
+			}
+		}
 		return nil, true, logicalRefusal(ctx, "busy")
 	}
 	if err != nil {
@@ -369,6 +465,9 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 	params := maps.Clone(p)
 	delete(params, "supervision_instructions")
 	queued := logicalInput{Method: method, Params: params}
+	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
+		queued.Wake = &wake
+	}
 	if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 		original.Params, original.Fallback = nil, nil
 		original.Request = ""

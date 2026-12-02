@@ -1,12 +1,15 @@
 package assistant
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,6 +20,7 @@ import (
 //	PUT    /api/v1/execution/channels/{name}       save one (ChannelConfig, optional "revision"); {ok, channel, revision}
 //	DELETE /api/v1/execution/channels/{name}       remove one (?revision=); {ok, revision}
 //	POST   /api/v1/execution/channels/rollback     restore a point ({revision}, none: the newest); {ok, revision}
+//	POST   /api/v1/execution/channels/{name}/rotate-key  read the key's reference again ({revision}?); {ok, channel, revision, changed}
 //	GET    /api/v1/execution/catalog               the declarations (ExecutionCatalog); ?machine= adds every alias's verdict there
 //	POST   /api/v1/execution/validate              one combination's verdict (ExecutionValidateRequest → CombinationVerdict)
 //
@@ -59,6 +63,16 @@ func (s *Service) executionRoutes() {
 		}
 		apierr.WriteJSON(w, v)
 	})
+	s.handle("GET /api/v1/execution/extension-channels", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.listExtensionModelChannels(r.Context(), assistantwire.PluginsModelChannelsParams{
+			IncludeSpecs: r.URL.Query().Get("include_specs") == "1",
+		})
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		apierr.WriteJSON(w, res)
+	})
 	s.handle("PUT /api/v1/execution/channels/{name}", full(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			proto.ChannelConfig
@@ -76,7 +90,7 @@ func (s *Service) executionRoutes() {
 			if catalog, rerr := s.readChannelCatalog(r.Context()); rerr == nil {
 				for _, c := range catalog {
 					if c.Name == strings.TrimSpace(in.Name) {
-						out["channel"] = c.view()
+						out["channel"] = s.channelConfigView(c, s.runtimeCaps(r.Context()))
 					}
 				}
 			}
@@ -104,15 +118,138 @@ func (s *Service) executionRoutes() {
 		}
 		changed(w, r, s.rollbackChannels(r.Context(), in.Revision), map[string]any{})
 	}))
+	s.handle("POST /api/v1/execution/channels/{name}/rotate-key", full(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			// Revision, when given, is the catalog's revision the rotation was asked on.
+			Revision *int64 `json:"revision,omitempty"`
+		}
+		if r.ContentLength != 0 {
+			if err := decodeBody(w, r, &in, 1<<12); err != nil {
+				writeBodyErr(w, err, err)
+				return
+			}
+		}
+		name := r.PathValue("name")
+		differs, err := s.rotateChannelKey(r.Context(), name, in.Revision)
+		var se *extmgr.SecretError
+		switch {
+		case errors.As(err, &se):
+			// The provider did not give the value: the channel keeps the one it has, which goes on working (kept).
+			status := http.StatusServiceUnavailable
+			switch se.Code {
+			case "not_found", "refused", "no_provider", "not_reference":
+				status = http.StatusConflict
+			}
+			body := apierr.CodeBody(w, status, proto.CodeLauncherKeyUnresolved, err)
+			body["secret_code"], body["kept"] = se.Code, true
+			apierr.WriteBody(w, status, body)
+			return
+		case errors.Is(err, errChannelKeyManual):
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-execution.err_rotate_manual", i18n.Args{"channel": name}))
+			return
+		}
+		out := map[string]any{"changed": differs}
+		if err == nil {
+			if catalog, rerr := s.readChannelCatalog(r.Context()); rerr == nil {
+				for _, c := range catalog {
+					if c.Name == name {
+						out["channel"] = s.channelConfigView(c, s.runtimeCaps(r.Context()))
+					}
+				}
+			}
+		}
+		changed(w, r, err, out)
+	}))
+	s.handle("POST /api/v1/execution/channels/{name}/refresh-models", full(func(w http.ResponseWriter, r *http.Request) {
+		var in channelRefreshRequest
+		if r.ContentLength != 0 {
+			if err := decodeBody(w, r, &in, 1<<12); err != nil {
+				writeBodyErr(w, err, err)
+				return
+			}
+		}
+		err := s.refreshChannelModels(r.Context(), r.PathValue("name"), in.Revision)
+		changed(w, r, err, map[string]any{})
+	}))
+	s.handle("POST /api/v1/execution/channels/{name}/adopt-extension", full(func(w http.ResponseWriter, r *http.Request) {
+		var in assistantwire.AdoptExtensionChannelRequest
+		if err := decodeBody(w, r, &in, 1<<16); err != nil {
+			writeBodyErr(w, err, err)
+			return
+		}
+		name := strings.TrimSpace(r.PathValue("name"))
+		err := s.adoptExtensionChannel(r.Context(), name, in)
+		out := map[string]any{}
+		if err == nil {
+			if catalog, rerr := s.readChannelCatalog(r.Context()); rerr == nil {
+				for _, c := range catalog {
+					if c.Name == name {
+						out["channel"] = s.channelConfigView(c, s.runtimeCaps(r.Context()))
+					}
+				}
+			}
+		}
+		changed(w, r, err, out)
+	}))
+	s.handle("POST /api/v1/execution/channels/{name}/sync-extension", full(func(w http.ResponseWriter, r *http.Request) {
+		var in channelRefreshRequest
+		if r.ContentLength != 0 {
+			if err := decodeBody(w, r, &in, 1<<12); err != nil {
+				writeBodyErr(w, err, err)
+				return
+			}
+		}
+		name := r.PathValue("name")
+		differs, health, err := s.syncExtensionChannel(r.Context(), name, in.Revision)
+		if errors.Is(err, errChannelNotExtension) {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-execution.err_channel_not_extension", i18n.Args{"channel": name}))
+			return
+		}
+		out := map[string]any{"changed": differs, "health_state": health}
+		if err == nil {
+			if catalog, rerr := s.readChannelCatalog(r.Context()); rerr == nil {
+				for _, c := range catalog {
+					if c.Name == name {
+						out["channel"] = s.channelConfigView(c, s.runtimeCaps(r.Context()))
+					}
+				}
+			}
+		}
+		changed(w, r, err, out)
+	}))
+	s.handle("POST /api/v1/execution/channels/{name}/detach-extension", full(func(w http.ResponseWriter, r *http.Request) {
+		var in channelRefreshRequest
+		if r.ContentLength != 0 {
+			if err := decodeBody(w, r, &in, 1<<12); err != nil {
+				writeBodyErr(w, err, err)
+				return
+			}
+		}
+		name := r.PathValue("name")
+		err := s.detachExtensionChannel(r.Context(), name, in.Revision)
+		if errors.Is(err, errChannelNotExtension) {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-execution.err_channel_not_extension", i18n.Args{"channel": name}))
+			return
+		}
+		out := map[string]any{}
+		if err == nil {
+			if catalog, rerr := s.readChannelCatalog(r.Context()); rerr == nil {
+				for _, c := range catalog {
+					if c.Name == name {
+						out["channel"] = s.channelConfigView(c, s.runtimeCaps(r.Context()))
+					}
+				}
+			}
+		}
+		changed(w, r, err, out)
+	}))
+
 	s.handle("GET /api/v1/execution/catalog", func(w http.ResponseWriter, r *http.Request) {
-		d := s.execDecl(r.Context())
+		purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
+		d := s.execDeclFor(r.Context(), purpose)
 		out := d.catalog()
 		if machine := strings.TrimSpace(r.URL.Query().Get("machine")); machine != "" {
-			lang := s.requestLang(r)
-			out.Combinations = []proto.CombinationVerdict{}
-			for _, a := range d.aliases {
-				out.Combinations = append(out.Combinations, d.judge(a.spec, machine).wire(lang))
-			}
+			out.Verdicts = d.verdicts(machine, s.requestLang(r))
 		}
 		apierr.WriteJSON(w, out)
 	})
@@ -122,9 +259,40 @@ func (s *Service) executionRoutes() {
 			writeBodyErr(w, err, err)
 			return
 		}
-		v := s.execDecl(r.Context()).resolve(in.Spec, strings.TrimSpace(in.Machine))
-		apierr.WriteJSON(w, v.wire(s.requestLang(r)))
+		purpose := cmp.Or(strings.TrimSpace(in.Purpose), strings.TrimSpace(r.URL.Query().Get("purpose")))
+		d := s.execDeclFor(r.Context(), purpose)
+		machine := strings.TrimSpace(in.Machine)
+		v := d.resolve(in.Spec, machine)
+		out := v.wire(s.requestLang(r))
+		if in.From != nil && !v.blocked() {
+			from, to := *in.From, v.spec
+			out.SwitchLevel = d.classifySwitch(
+				conversationExecution{Machine: machine, Runtime: from.Runtime, Channel: from.Channel, Model: from.Model, Effort: from.Effort},
+				conversationExecution{Machine: machine, Runtime: to.Runtime, Channel: to.Channel, Model: to.Model, Effort: to.Effort})
+		}
+		apierr.WriteJSON(w, out)
 	})
+	s.handle("GET /api/v1/execution/discovered", func(w http.ResponseWriter, r *http.Request) {
+		machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+		apierr.WriteJSON(w, s.discoveredToolsView(r.Context(), machine))
+	})
+	s.handle("PUT /api/v1/execution/discovered", full(func(w http.ResponseWriter, r *http.Request) {
+		var in putDiscoveredRequest
+		if err := decodeBody(w, r, &in, 1<<18); err != nil {
+			writeBodyErr(w, err, err)
+			return
+		}
+		out, err := s.updateDiscoveredOptIn(r.Context(), in)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errInvalidDiscoveredRequest) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
+			return
+		}
+		apierr.WriteJSON(w, out)
+	}))
 }
 
 // queryRevision is the ?revision= of a change: nil when none is given, false when it is not a number.
@@ -138,4 +306,9 @@ func queryRevision(r *http.Request) (*int64, bool) {
 		return nil, false
 	}
 	return &n, true
+}
+
+// channelRefreshRequest optionally rejects a refresh on an out-of-date catalog.
+type channelRefreshRequest struct {
+	Revision *int64 `json:"revision,omitempty"`
 }

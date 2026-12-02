@@ -165,7 +165,8 @@
     <string name="agents_repo_actions">仓库操作</string>
     <string name="agents_copy_workspace_path">拷贝工作区路径</string>
     <string name="agents_idle_repositories">空闲的仓库</string>
-    <string name="agents_card_question">Claude 在问你</string>
+    <string name="agents_card_question">Persona 在问你</string>
+    <string name="agents_card_question_claude">Claude 在问你</string>
     <string name="agents_card_question_by">%1$s 在问你</string>
     <string name="agents_card_permission">在等你批准</string>
     <string name="agents_card_permission_by">%1$s 在等你批准</string>
@@ -238,13 +239,13 @@
     <string name="agents_notice_approve_blocked">这个会话不允许在手机上审批</string>
     <string name="agents_notice_answer_offline">连上 hub 后才能回传选择</string>
     <string name="agents_notice_rename_unconfirmed">上次重命名结果待确认，请刷新后核对</string>
-    <string name="agents_herdr_started">%1$s 的 herdr 已启动</string>
-    <string name="agents_herdr_unconfirmed">未确认 herdr 已启动，请刷新后查看</string>
-    <string name="agents_herdr_failed">启动 herdr 失败：%1$s</string>
-    <string name="agents_herdr_starting">正在启动 herdr…</string>
-    <string name="agents_herdr_stopped">这台电脑的 herdr 没在运行</string>
-    <string name="agents_herdr_start">启动</string>
-    <string name="agents_orca_stopped">这台电脑的 Orca 没在运行。在那台电脑上打开 Orca，它的 Agent 就会回来，也能新开。</string>
+    <string name="agents_herdr_started">%1$s 上的 Agent 服务（herdr）已恢复。</string>
+    <string name="agents_herdr_unconfirmed">Agent 服务（herdr）启动后没有响应。</string>
+    <string name="agents_herdr_failed">无法重启 Agent 服务（herdr）。请重试。</string>
+    <string name="agents_herdr_starting">正在重启 %1$s 上的 Agent 服务（herdr）…</string>
+    <string name="agents_herdr_stopped">%1$s 上的 Agent 服务（herdr）已停止。</string>
+    <string name="agents_herdr_start">重启</string>
+    <string name="agents_orca_stopped">%1$s 上的 Agent 应用（Orca）已停止。 在那台电脑上打开 Orca 即可重新连接。</string>
     <string name="agents_hub_notice_turn_off">关闭</string>
     <string name="agents_hub_notice_got_it">知道了</string>
     <string name="agents_hub_notice_update">更新</string>
@@ -310,6 +311,10 @@
     <string name="agents_new_presets">Agent 预设</string>
     <string name="agents_new_preset_loading">正在读取此预设的模型列表，读取完成后才能开始。</string>
     <string name="agents_new_preset_left_out">此预设的以下设置无法在这里使用：</string>
+    <string name="agents_new_opens_orca_chat">将以 %1$s 打开：这台电脑设为新建 Agent 以 Orca 聊天打开。</string>
+    <string name="agents_new_opens_orca_chat_own">将以 %1$s 打开，使用 Orca 自己的模型：这台电脑设为新建 Agent 以 Orca 聊天打开。</string>
+    <string name="agents_new_host_dropped">%1$s 无法在 %2$s 中运行，已改用 %2$s 的默认设置。</string>
+    <string name="agents_new_error_host_launchers">未能读取 %1$s 的启动器，请重试</string>
     <string name="agents_new_preset_left_out_model">模型「%1$s」无法在这里使用，将按启动器的模型运行。</string>
     <string name="agents_new_preset_left_out_effort">思考强度「%1$s」无法在这里使用，将按启动器或模型自身的强度运行。</string>
     <string name="agents_new_type_other">其他 Agent</string>
@@ -393,7 +398,9 @@
     <string name="agents_todo_done_action">完成</string>
     <string name="agents_todo_delete_action">删除</string>
     <string name="agents_todo_done_failed">完成待办失败：%1$s</string>
-    <string name="agents_todo_delete_failed">删除待办失败：%1$s</string>
+    <string name="agents_todo_swiped_done">已标记为完成</string>
+    <string name="agents_todo_swiped_reopened">已重新打开</string>
+    <string name="agents_todo_done_undo">撤销</string>
     <string name="agents_todo_state_didnt_start">没开起来</string>
     <string name="agents_todo_start_failed">启动失败：%1$s</string>
     <string name="agents_todo_in_progress">正在进行</string>
@@ -407,6 +414,7 @@
     <string name="agents_todo_state_needs_you">等你</string>
     <string name="agents_todo_state_unread">待查看</string>
     <string name="agents_todo_state_working">进行中</string>
+    <string name="agents_todo_state_supervisor_handling">督办处理中</string>
     <string name="agents_todo_state_follow_up">待跟进</string>
     <string name="agents_todo_state_not_started">未开始</string>
     <string name="agents_todo_state_pr_conflicts">存在合并冲突</string>
@@ -422,7 +430,7 @@
     <string name="agents_todo_gone">待办已不存在</string>
     <string name="agents_todo_gone_hint">该待办可能已被删除。</string>
     <string name="agents_todo_delete_title">删除待办</string>
-    <string name="agents_todo_delete_text">确定要删除待办「%1$s」吗？关联的会话不会被关闭。</string>
+    <string name="agents_todo_delete_text">确定要删除待办「%1$s」吗？删除后无法恢复，关联的会话不会被关闭。</string>
     <string name="agents_todo_delete_error">删除失败：%1$s</string>
     <string name="agents_todo_actions">待办操作</string>
     <string name="agents_todo_more">更多</string>
@@ -574,6 +582,7 @@
     <string name="agents_menu_sort">排序：%1$s</string>
     <string name="agents_sort_state">状态优先</string>
     <string name="agents_sort_updated">最近更新</string>
+    <string name="agents_sort_structural">固定顺序</string>
     <string name="agents_empty_search_title">没有找到「%1$s」</string>
     <string name="agents_empty_search_hint">空间、标签、会话的标题和内容都能搜，换个词试试。</string>
     <string name="agents_empty_first_title">开始第一个开发会话</string>
@@ -583,19 +592,15 @@
     <string name="agents_empty_filter_hint">各台电脑上的 Agent 有新动静会出现在这里。</string>
     <string name="agents_empty_filter_machine_hint">这台机器上的 Agent 有新动静会出现在这里。</string>
     <string name="agents_empty_show_all">看全部</string>
-    <string name="agents_herdr_failure">没启动：%1$s</string>
     <string name="agents_herdr_copy_detail">复制详情</string>
-    <string name="agents_herdr_why_no_answer">叫它启动了，但 herdr 还没有应答</string>
-    <string name="agents_herdr_why_exited">herdr 起来后马上退出了</string>
-    <string name="agents_herdr_why_exited_code">herdr 起来后马上退出了（退出码 %1$s）</string>
-    <string name="agents_herdr_why_killed">herdr 起来后马上被结束了（%1$s）</string>
-    <string name="agents_herdr_why_not_installed">这台电脑上没装 herdr（PATH 和登录 shell 里都找不到 herdr 命令）</string>
-    <string name="agents_herdr_why_silent">herdr 启动了，但一直没有应答</string>
-    <string name="agents_herdr_why_silent_for">herdr 启动了，但 %1$s 秒内没有应答</string>
-    <string name="agents_herdr_why_command">没能运行 herdr 命令</string>
-    <string name="agents_herdr_why_old_node">这台电脑上的 Persona 版本太旧，不会启动 herdr，更新后再试</string>
-    <string name="agents_herdr_why_offline">这台电脑现在离线</string>
-    <string name="agents_herdr_why_timeout">等了很久 herdr 还没起来，稍后再看看</string>
+    <string name="agents_herdr_why_no_answer">Agent 服务（herdr）启动后没有响应。</string>
+    <string name="agents_herdr_why_exited">Agent 服务（herdr）刚启动就退出了。</string>
+    <string name="agents_herdr_why_not_installed">这台电脑缺少 Agent 服务（herdr）。</string>
+    <string name="agents_herdr_why_silent">Agent 服务（herdr）启动后没有响应。</string>
+    <string name="agents_herdr_why_command">无法重启 Agent 服务（herdr）。请重试。</string>
+    <string name="agents_herdr_why_old_node">请更新这台电脑上的 Persona，再重试。</string>
+    <string name="agents_herdr_why_offline">这台电脑已离线。</string>
+    <string name="agents_herdr_why_timeout">Agent 服务（herdr）启动时间比平时长。请稍后查看。</string>
     <string name="agents_empty_no_computer_title">还没有电脑</string>
     <string name="agents_empty_no_computer_hint">添加一台，Persona 就能在上面替你干活。</string>
     <plurals name="agents_page_loaded">
@@ -800,4 +805,30 @@
     <string name="agents_worktree_branch_pattern">分支名称包含 Git 不允许的字符组合</string>
     <string name="agents_worktree_branch_edges">分支名称的开头或结尾格式无效</string>
     <string name="agents_worktree_branch_parts">分支名称的任意部分均不能以 . 开头或以 .lock 结尾</string>
+    <string name="agents_orch_section">Orchestrator</string>
+    <string name="agents_orch_planner">思考模型 (Planner)</string>
+    <string name="agents_orch_executor">执行模型 (Executor)</string>
+    <string name="agents_orch_planner_short">Planner</string>
+    <string name="agents_orch_executor_short">Executor</string>
+    <string name="agents_orch_role_effort">思考深度</string>
+    <string name="agents_orch_hint">为当前 Orchestrator 混合模型分别选择思考模型与执行模型；若模型包含多个思考深度档位，可单独选择对应深度。</string>
+    <string name="agents_orch_follow_default">跟随默认</string>
+    <string name="agents_orch_follow_resolved">跟随默认（%1$s）</string>
+    <string name="agents_orch_custom_action">输入自定义模型 ID…</string>
+    <string name="agents_orch_custom_placeholder">模型 ID（留空跟随默认）</string>
+    <string name="agents_orch_err_recursive">Planner 与 Executor 不能再选择 Orchestrator 模型。</string>
+    <string name="agents_orch_err_model_id">Orchestrator 角色模型 ID 格式无效。</string>
+    <plurals name="agents_agent_introduced_unread_hidden">
+        <item quantity="other">已隐藏 %d 个 Agent 引入会话</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_shown">
+        <item quantity="other">已显示 %d 个 Agent 引入会话</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_hint">
+        <item quantity="other">有 %d 个完成未看会话由 Agent 自行引入。</item>
+    </plurals>
+    <string name="agents_agent_introduced_unread_show">显示</string>
+    <string name="agents_agent_introduced_unread_hide">隐藏</string>
+    <string name="agents_agent_introduced_unread_enable">开启降噪</string>
+    <string name="agents_agent_introduced_unread_dismiss">关闭提示</string>
 </resources>

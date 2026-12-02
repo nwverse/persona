@@ -25,7 +25,11 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "bot_group_reply", "todo_split", "todo_merge", "browser_fetch_download", "mail_move"}
+	newTools := []string{"decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read"}
+	newTools = append(newTools, personalTodoTools...)
+	newTools = append(newTools, taskKernelTools...)
+	newTools = append(newTools, workspaceConfigTools...)
+	newTools = append(newTools, workspaceOrchestrationTools...)
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -42,6 +46,67 @@ func TestMCPLegacyBytes(t *testing.T) {
 				t.Errorf("%s/%s: legacy digest = %s, want %s", name, lang, got, want)
 			}
 		}
+	}
+}
+
+func TestMCPAgentKnowledgeGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_agent_knowledge.json", "kb_agent_search", "kb_agent_read")
+}
+
+var personalTodoTools = []string{"personal_todo_list", "personal_todo_create", "personal_todo_update", "personal_todo_complete", "personal_todo_delegate"}
+
+func TestMCPPersonalTodoGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_personal_todos.json", personalTodoTools...)
+}
+
+var taskKernelTools = []string{
+	"task_get", "task_create", "task_update", "task_complete", "task_reopen", "task_delete",
+	"task_gates", "task_links", "task_decisions", "task_external_run",
+}
+
+func TestMCPTaskKernelGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_task_kernel.json", taskKernelTools...)
+}
+
+var workspaceConfigTools = []string{"workspace_directions", "workspace_repositories", "workspace_profiles", "workspace_attention_prefs"}
+
+func TestMCPWorkspaceConfigGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_config.json", workspaceConfigTools...)
+}
+
+var workspaceOrchestrationTools = []string{
+	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
+	"workspace_write_conflicts", "workspace_merge_train",
+}
+
+func TestMCPWorkspaceOrchestrationGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_orchestration.json", workspaceOrchestrationTools...)
+}
+
+func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {
+	t.Helper()
+	got := make(map[string]MCPTool)
+	for _, name := range names {
+		for _, lang := range []string{"en", "zh-Hans", "ja"} {
+			got[name+"/"+lang] = Tool(name, lang)
+		}
+	}
+	raw, err := json.MarshalIndent(got, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != string(want) {
+		t.Fatalf("%s changed; rerun with UPDATE_GOLDEN=1 and review the diff", path)
 	}
 }
 

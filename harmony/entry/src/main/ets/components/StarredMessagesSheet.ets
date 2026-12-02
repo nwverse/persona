@@ -1,5 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
+  clipMarkdownPreview,
   filterStarredSnapshots,
   isVerifiedStarSource,
   starSpeakerLabel,
@@ -55,15 +56,14 @@ export struct StarredMessagesSheet {
   }
 
   private isLongText(text: string): boolean {
-    return text.length > 420 || text.split('\n').length > 6;
+    return clipMarkdownPreview(text).truncated;
   }
 
   private displayText(star: StarredSnapshot): string {
-    if (!this.isLongText(star.text) || this.expandedIds.includes(star.id)) {
+    if (this.expandedIds.includes(star.id)) {
       return star.text;
     }
-    const lines = star.text.split('\n').slice(0, 6).join('\n');
-    return lines.slice(0, 420) + '…';
+    return clipMarkdownPreview(star.text).preview;
   }
 
   private toggleExpanded(id: string): void {
@@ -126,12 +126,14 @@ export struct StarredMessagesSheet {
   @Builder searchBar() {
     Row({ space: Tokens.spaceS }) {
       SymbolGlyph(Symbols.search)
-        .fontSize('15vp')
+        .fontSize(Tokens.cappedFontVp('secondary', this.env.fontScale, this.env.isCompactSlab))
         .fontColor([Colors.secondary])
       TextInput({ text: this.query, placeholder: tr('starred_search_placeholder') })
         .layoutWeight(1)
-        .height(Tokens.controlCompact)
-        .fontSize(Tokens.typeSecondary)
+        .constraintSize({ minHeight: Tokens.controlCompact })
+        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.secondary)
         .backgroundColor(Color.Transparent)
@@ -171,6 +173,7 @@ export struct StarredMessagesSheet {
         SymbolGlyph(icon)
           .fontSize('26vp')
           .fontColor([showRetry ? Colors.danger : Colors.working])
+          .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), !this.env.reduceMotion)
       }
       .width(56)
       .height(56)
@@ -178,16 +181,18 @@ export struct StarredMessagesSheet {
       .backgroundColor(showRetry ? Colors.dangerWash : Colors.workingWash)
 
       Text(title)
-        .fontSize(Tokens.typeHeading)
-        .maxFontScale(Tokens.interfaceFontMaxScale)
+        .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .fontWeight(600)
         .fontColor(Colors.ink)
         .textAlign(TextAlign.Center)
 
       if (subtitle) {
         Text(subtitle)
-          .fontSize(Tokens.typeSecondary)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary)
           .textAlign(TextAlign.Center)
           .constraintSize({ maxWidth: 320 })
@@ -195,9 +200,12 @@ export struct StarredMessagesSheet {
 
       if (showRetry) {
         Button(tr('retry'), { type: ButtonType.Capsule })
-          .height(Tokens.controlBar)
+          .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-          .fontSize(Tokens.typeSecondary)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.onAction)
           .backgroundColor(Colors.action)
@@ -220,8 +228,9 @@ export struct StarredMessagesSheet {
     Column({ space: Tokens.spaceS }) {
       Row({ space: Tokens.spaceS }) {
         Text(star.title || tr('conversation'))
-          .fontSize(Tokens.typeBody)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+          .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle'))
+          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
           .fontWeight(600)
           .fontColor(Colors.ink)
           .maxLines(1)
@@ -238,8 +247,10 @@ export struct StarredMessagesSheet {
 
       if (this.formatTime(star)) {
         Text(this.formatTime(star))
-          .fontSize(Tokens.typeCaption)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
           .fontColor(Colors.secondary)
           .maxLines(1)
       }
@@ -247,7 +258,8 @@ export struct StarredMessagesSheet {
       Column() {
         MarkdownText({
           text: this.displayText(star),
-          chatReply: false
+          chatReply: true,
+          compactHeadings: true
         })
       }
       .width('100%')
@@ -257,7 +269,9 @@ export struct StarredMessagesSheet {
       if (this.isLongText(star.text)) {
         Button(tr(this.expandedIds.includes(star.id) ? 'bubble_show_less' : 'bubble_show_more'), { type: ButtonType.Normal })
           .buttonStyle(ButtonStyleMode.TEXTUAL)
-          .fontSize(Tokens.typeCaption)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontWeight(FontWeight.Medium)
           .fontColor(Colors.link)
           .backgroundColor(Color.Transparent)
@@ -268,21 +282,28 @@ export struct StarredMessagesSheet {
 
       if (star.omitted_chars && star.omitted_chars > 0) {
         Text(tr('starred_omitted_chars').replace('{count}', String(star.omitted_chars)))
-          .fontSize(Tokens.typeCaption)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
           .fontColor(Colors.secondary)
       }
 
       if (this.unavailableIds.includes(star.id) || !isVerifiedStarSource(star)) {
         Text(tr('starred_original_unavailable'))
-          .fontSize(Tokens.typeCaption)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.secondary)
       } else if (this.failedCheckIds.includes(star.id)) {
         Text(tr('starred_original_check_failed'))
-          .fontSize(Tokens.typeCaption)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor(Colors.secondary)
       }
 
-      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
         if (!this.unavailableIds.includes(star.id) && isVerifiedStarSource(star)) {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Tokens.spaceXs }) {
@@ -290,17 +311,20 @@ export struct StarredMessagesSheet {
                 LoadingProgress().width(14).height(14).color(Colors.link)
               } else {
                 SymbolGlyph($r('sys.symbol.arrow_up_right'))
-                  .fontSize('12vp')
+                  .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
                   .fontColor([Colors.link])
               }
               Text(tr('starred_open_original'))
-                .fontSize(Tokens.typeCaption)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(Colors.link)
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
           }
-          .height(Tokens.controlCompact)
+          .constraintSize({ minHeight: Tokens.controlCompact })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
           .backgroundColor(Colors.needsWash)
@@ -313,16 +337,19 @@ export struct StarredMessagesSheet {
         Button({ type: ButtonType.Capsule }) {
           Row({ space: Tokens.spaceXs }) {
             SymbolGlyph(IconActions.symbol('copy'))
-              .fontSize('12vp')
+              .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
               .fontColor([Colors.ink])
             Text(tr('copy'))
-              .fontSize(Tokens.typeCaption)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontWeight(FontWeight.Medium)
               .fontColor(Colors.ink)
               .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }
-        .height(Tokens.controlCompact)
+        .constraintSize({ minHeight: Tokens.controlCompact })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
         .backgroundColor(Colors.control)
@@ -334,16 +361,19 @@ export struct StarredMessagesSheet {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph($r('sys.symbol.star_slash'))
-                .fontSize('12vp')
+                .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
                 .fontColor([Colors.danger])
               Text(tr('unstar_message'))
-                .fontSize(Tokens.typeCaption)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(Colors.danger)
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
           }
-          .height(Tokens.controlCompact)
+          .constraintSize({ minHeight: Tokens.controlCompact })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
           .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
           .backgroundColor(Colors.dangerWash)
@@ -368,11 +398,33 @@ export struct StarredMessagesSheet {
     .id('starred.card.' + star.id)
   }
 
+  @Builder unstarSwipeEnd(star: StarredSnapshot) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph($r('sys.symbol.star_slash')).fontSize('18vp').fontColor([Color.White])
+        Text(tr('unstar_message'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium).fontColor(Color.White)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.swipeDangerBg)
+    .height('100%')
+    .constraintSize({ minWidth: 88 })
+    .borderRadius(Tokens.radiusCard)
+    .enabled(!this.store.isPending(this.model, star))
+    .onClick(() => {
+      Haptics.success();
+      void this.store.remove(this.model, star, star.id, true);
+    })
+  }
+
   build() {
     Column({ space: 0 }) {
       PersonaSheetHeader({
         title: tr('starred_messages'),
-        subtitle: this.store.snapshots.length > 0 ? String(this.store.snapshots.length) : '',
+        subtitle: this.store.snapshots.length > 0 ? tr('starred_count_subtitle').replace('{count}', String(this.store.snapshots.length)) : '',
         closeIdentity: 'starred.close',
         showDivider: true,
         onClose: () => this.onClose()
@@ -382,7 +434,9 @@ export struct StarredMessagesSheet {
         Column({ space: Tokens.spaceS }) {
           LoadingProgress().width(36).height(36).color(Colors.link)
           Text(tr('loading'))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
         }
         .width('100%')
@@ -423,7 +477,20 @@ export struct StarredMessagesSheet {
               ForEach(this.matches, (star: StarredSnapshot) => {
                 ListItem() {
                   this.starCard(star)
-                }
+                }.swipeAction(this.store.canWrite ? {
+                  end: {
+                    builder: () => this.unstarSwipeEnd(star),
+                    actionAreaDistance: 56,
+                    onEnterActionArea: () => Haptics.selection(),
+                    onAction: () => {
+                      if (!this.store.isPending(this.model, star)) {
+                        Haptics.success();
+                        void this.store.remove(this.model, star, star.id, true);
+                      }
+                    }
+                  },
+                  edgeEffect: SwipeEdgeEffect.Spring
+                } : undefined)
               }, (star: StarredSnapshot) => star.id + ':' + star.text.length)
             }
             .width('100%')

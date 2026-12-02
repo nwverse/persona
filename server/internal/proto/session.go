@@ -269,6 +269,11 @@ type Session struct {
 	// physical segment is not listed. Its Assistant identity comes from the logical root, not from a physical Cwd.
 	// Kept with NativeTurnVerified beside BackgroundStalledSince so Session stays in its allocation size class.
 	LogicalPlaceholder bool `json:"-"`
+	// AutoDegraded: this session explicitly requested "auto" permission mode, and the node or runtime degraded it to
+	// bypassPermissions because Auto mode is unavailable on this agent/machine (#17279). Cleared when the session leaves
+	// bypassPermissions or explicitly chooses bypassPermissions; never set for native/default bypassPermissions.
+	// Kept here, in the flags' padding, so Session keeps its 1,528-byte size class.
+	AutoDegraded bool `json:"auto_degraded,omitempty"`
 	// BackgroundStalledSince (#13744, #16418): the time since which this session's background commands have used no CPU
 	// and written no output, set while the turn is over once that lasted the node's grace (ten minutes for a known
 	// worker such as a build, tests or a download; three for a process it does not know or a command moved from the
@@ -572,6 +577,12 @@ const (
 	// TurnErrorImagesTooLarge: accumulated pictures in the conversation exceed the model API's size, count or dimension
 	// limit (#13045). Compacting the conversation clears older pictures so the failed turn can be sent again.
 	TurnErrorImagesTooLarge = "images_too_large"
+	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
+	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
+	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
+	// and the error follows the turn's last input, with TurnErrorKind transient: the cancelled steps never ran, so the
+	// manager continues the conversation once per input (docs/assistant/agent-work.md "Runtime step desync").
+	TurnErrorRuntimeStepDesync = "runtime_step_desync"
 )
 
 // Codes a call refuses with when the assistant's conversation cannot start on a machine (docs/assistant/onboarding.md 4.6, 5.2):
@@ -581,6 +592,10 @@ const (
 	CodeMachinePending  = "machine_pending"  // the machine has not been confirmed as the user's yet
 	CodeClaudeMissing   = "claude_missing"   // Claude Code is not installed (or not on the launcher's PATH) there
 	CodeLauncherMissing = "launcher_missing" // the launcher (a ~/.zshrc function or alias) is not there
+	// CodeLauncherIncompatible: the resolved or requested launcher cannot run this execution mode or origin (for
+	// example an unattested runtime on origin:inbox, or TRAE CLI outside an attested Inbox conversation). Permanent;
+	// retrying cannot help.
+	CodeLauncherIncompatible = "launcher_incompatible"
 	// CodeTerminalNotReady: the new tab's terminal would not take the start command (herdr's pane_send_failed), or the
 	// start line never showed in an Orca tab and never ran (node/startevidence.go, #10588); nothing ran, the tab is
 	// closed, a retry may work (node/typedstart.go). 503, retryable.
@@ -592,6 +607,9 @@ const (
 	// computer, so no wait would bring its session up. The launcher's sign-in (launcher health's auth), not a stalled
 	// start; the new tab is closed, and someone runs `codex login` on that computer.
 	CodeCodexNotLoggedIn = "codex_not_logged_in"
+	// CodeCodexInvalidConfigModel: a Codex config.toml specifies an invalid model value (e.g. a display name with spaces)
+	// that Codex CLI would reject; refused before launching until cleared or fixed to a valid slug.
+	CodeCodexInvalidConfigModel = "codex_invalid_config_model"
 	// CodeShellWaiting: the new tab's shell stopped on a question of its startup files (an update prompt, [Y/n]) before
 	// the start command was typed (#2570). Nothing ran; the tab is kept a while for someone to answer (node/shellsettle.go).
 	CodeShellWaiting = "shell_waiting"
@@ -618,6 +636,17 @@ const (
 	// CodeModesUnsupported: an agent in a terminal whose mode, effort and model are its start's (cursor, agy).
 	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
+	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
+	// the session yet, so it could not tell when that process exits.
+	CodeModesProcessUnknown = "modes_process_unknown"
+	// CodeModesBypassUnavailable: Allow Everything is not in this running Claude Code process's shift+tab cycle and the
+	// session cannot be restarted automatically into it.
+	CodeModesBypassUnavailable = "modes_bypass_unavailable"
+	// CodeModesNoComposer: Claude Code's input box / footer is not visible in the terminal (for example scrolled away
+	// or covered by a menu), so Persona pressed nothing.
+	CodeModesNoComposer = "modes_no_composer"
+	// CodeModesTUIFailed: cycling shift+tab in the terminal did not reach the requested permission mode.
+	CodeModesTUIFailed = "modes_tui_failed"
 	// A Codex on the terminal route, whose model and effort the node types as `/model <model> --reasoning=<level>`
 	// (node/codex_terminal_modes.go, #12572). CodeModesCodexVersion: a Codex older than 0.169 started the session, and
 	// its /model takes no arguments. CodeModesCodexNoRollout: the session has no rollout yet to confirm a change by.
@@ -637,14 +666,16 @@ const (
 // language (apierr.Call). 409.
 const CodeNotLoaded = "not_loaded"
 
-// NotFoundNoTranscript and NotFoundUnknownSession are why a node's read of a session's history (session.items,
-// session.item, session.image, session.visualization) is not_found, its data.reason (node/transcript_files.go
-// readErr): a session the node knows with no transcript to read (its file gone, or none ever written), or an id it
-// has no record of. The hub words each in the request's language (apierr.Call); a not_found without one (an older
-// node, a runtime's own answer, a missing file) keeps the plain summary (#11388).
+// NotFoundNoTranscript, NotFoundUnknownSession and NotFoundSessionUnreadable are why a node or runtime answers
+// not_found for a session, its data.reason (node/transcript_files.go readErr, antigravity runtime): a session the
+// node knows with no transcript to read (its file gone, or none ever written), an id it has no record of, or a
+// session whose runtime can no longer read its data even after reloading. The hub words each in the request's
+// language (apierr.Call); a not_found without one (an older node, a runtime's own answer, a missing file) keeps the
+// plain summary (#11388, #17176).
 const (
-	NotFoundNoTranscript   = "no_transcript"
-	NotFoundUnknownSession = "unknown_session"
+	NotFoundNoTranscript      = "no_transcript"
+	NotFoundUnknownSession    = "unknown_session"
+	NotFoundSessionUnreadable = "session_unreadable"
 )
 
 // NotRunningEngine is the data.reason of a node's not_running refusal of a message to a session that is not live in an
@@ -729,9 +760,10 @@ const (
 
 // TodoRef names a session's associated todo; Session.Todo is active, CompletedTodo() is display-only history.
 type TodoRef struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Cancelled bool   `json:"cancelled,omitempty"`
+	ID         string `json:"id"`
+	Title      string `json:"title"`
+	Cancelled  bool   `json:"cancelled,omitempty"`
+	Supervised bool   `json:"supervised,omitempty"`
 }
 
 // SourceRuntime is the source_kind of a session an agent runtime lists (docs/integrations/runtimes.md): source_instance_id names
@@ -754,9 +786,9 @@ type NativeArchive struct {
 	// Archived is what the tool was asked for: archived (true) or restored.
 	Archived bool `json:"archived"`
 	// State: done (the tool has it so), pending (not yet: the machine offline, the agent working, an error; tried
-	// again), unsupported (the tool has no archive Persona can drive: the archive is Persona's alone).
+	// again), unsupported (the archive is Persona's alone because of a missing capability or a permanent refusal).
 	State string `json:"state"`
-	// Error is why the last try did not finish, while pending.
+	// Error is the reason for a failed attempt or an unavailable native archive.
 	Error string `json:"error,omitempty"`
 }
 

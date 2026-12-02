@@ -36,14 +36,14 @@ func stalledSessionMoved(c proto.Session) time.Time {
 	for _, w := range c.Workflows {
 		advance(w.StartedAt)
 		advance(w.UpdatedAt)
-		if w.EndedAt != nil {
-			advance(*w.EndedAt)
+		if !w.EndedAt.IsZero() {
+			advance(w.EndedAt)
 		}
 		for _, a := range w.Agents {
 			advance(a.StartedAt)
 			advance(a.UpdatedAt)
-			if a.EndedAt != nil {
-				advance(*a.EndedAt)
+			if !a.EndedAt.IsZero() {
+				advance(a.EndedAt)
 			}
 		}
 	}
@@ -92,7 +92,7 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 	if t.Supervision == nil || c.State != proto.StateWorking || c.PendingInteractions > 0 {
 		return time.Time{}, false
 	}
-	s.observeProgress(c, now)
+	s.observeProgressForTask(t, c, now)
 	if aliveBackgroundWork(c, now) {
 		return time.Time{}, false
 	}
@@ -127,7 +127,7 @@ func (s *Service) progressAfter(machine, session string, at time.Time) bool {
 // no_progress is still not progress and must not restart the wait after a transient stop failure; live background work,
 // supervisor-handled stalls, silent-stall activity and real progress count.
 func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Session, intent, now time.Time) bool {
-	s.observeProgress(c, now)
+	s.observeProgressForTask(t, c, now)
 	if aliveBackgroundWork(c, now) || s.progressAfter(c.MachineID, c.SessionID, intent) {
 		return true
 	}

@@ -1,6 +1,7 @@
 package briefing
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -45,6 +46,15 @@ func (r *runner) RenderCards(f *modapi.BriefSnapshot, label, answer, header, ope
 		title = header
 	}
 	return splitBriefAnswerCards(card, plain, title), plain, shown
+}
+
+// PostMirror keeps the briefing's page-to-delivery adaptation in the module. DeliveryPort owns the channel-specific send.
+func (r *runner) PostMirror(ctx context.Context, to assistantwire.LarkMirror, lang string, pages []modapi.BriefCardPage, key string, sent func()) {
+	cards, fallbacks := make([]*assistantwire.BotCard, len(pages)), make([]string, len(pages))
+	for i, page := range pages {
+		cards[i], fallbacks[i] = page.Card, page.Fallback
+	}
+	r.delivery.PostMirror(ctx, to, lang, cards, fallbacks, key, sent)
 }
 
 // briefCardWithHeader is briefCard with a fixed first line in place of the usual routine title. The model-failure
@@ -176,6 +186,15 @@ func (runner *runner) briefCardWithHeader(f *modapi.BriefSnapshot, label, answer
 			working = append(working, briefBlock{md: md, plain: fmt.Sprintf("%d. %s", i+1, textfmt.Clip(oneLine(p.Title), 60))})
 		}
 		room.section(c, &plain, l, i18n.T(l, "assistant-briefing.head_progress", i18n.Args{"n": f.ProgressTotal}), working, f.ProgressTotal)
+	}
+
+	if len(f.DeferredSupervision) > 0 {
+		rows := make([]briefBlock, 0, len(f.DeferredSupervision))
+		for _, row := range f.DeferredSupervision {
+			line := row.Title + " — " + row.Reason
+			rows = append(rows, briefBlock{md: botcard.EscapeMarkdown(line) + briefLink(l, deeplink.Web(f.Web, deeplink.Todo(row.TodoID.String()))), plain: line})
+		}
+		room.section(c, &plain, l, i18n.T(l, "assistant-briefing.supervision_deferred"), rows, len(rows))
 	}
 
 	// Quick capture (capture_brief.go): how many wait to be sorted and what was filed; a sensitive capture only counted.
@@ -400,14 +419,16 @@ func (b *briefBudget) section(c *botcard.Card, plain *[]string, l i18n.Lang, hea
 	}
 	body := head // the one Markdown element of a section without buttons, grown row by row
 	added := 0
-	if hasButtons {
-		if n := mdCost(head); n <= b.bytes && b.els >= 1 {
+	canAdd := false
+	if n := mdCost(head); n <= b.bytes && b.els >= 1 {
+		if hasButtons {
 			c.Markdown(head)
-			b.bytes, b.els = b.bytes-n, b.els-1
 		}
+		b.bytes, b.els = b.bytes-n, b.els-1
+		canAdd = true
 	}
 	for _, bl := range blocks {
-		if added >= RowsMax {
+		if !canAdd || added >= RowsMax {
 			break
 		}
 		if hasButtons && bl.btn == nil { // a row without one among rows with buttons (a decision with nothing recommended)
@@ -426,19 +447,19 @@ func (b *briefBudget) section(c *botcard.Card, plain *[]string, l i18n.Lang, hea
 			b.bytes, b.els = b.bytes-n, b.els-2
 			shown = append(shown, bl.todo)
 		} else {
-			n := mdCost("\n\n" + bl.md)
+			next := body + "\n\n" + bl.md
+			n := mdCost(next) - mdCost(body)
 			if n > b.bytes {
 				break
 			}
-			body += "\n\n" + bl.md
+			body = next
 			b.bytes -= n
 		}
 		*plain = append(*plain, bl.plain)
 		added++
 	}
-	if !hasButtons && b.els >= 1 {
+	if !hasButtons && canAdd {
 		c.Markdown(body)
-		b.els--
 	}
 	if more := total - added; more > 0 {
 		line := botcard.EscapeMarkdown(i18n.T(l, "assistant-feishu_cards.board_more", i18n.Args{"count": more}))

@@ -13,22 +13,24 @@
 //   codex     OpenAI Blossom, github.com/openai/openai-cookbook `chatgpt-blossom-black.svg`, as apple/…/Brands/brand-openai
 //   opencode  SI `opencode.svg`; source github.com/anomalyco/opencode packages/identity/mark.svg (the project is MIT)
 //   cursor    SI `cursor.svg`; source cursor.com/brand
-//   gemini    SI `googlegemini.svg`; source gemini.google.com (no brand kit found)
+//   gemini    Lobe Icons `gemini-color.svg`; source gemini.google.com
 //   pi        SI `pi.svg`; source pi.dev/favicon.svg (no licence text found)
-//   trae      SI `trae.svg`; source trae.ai (TRAE artwork, used for TRAE and TRAE CLI)
-//   grok, agy  Lobe Icons 1.104.0 Grok and Antigravity monochrome marks
-//   dsh, kimi, copilot  SI 16.36.0 DeepSeek, Kimi and GitHub Copilot marks
+//   trae      SI `trae.svg`; source trae.ai (TRAE artwork in light/dark green, used for TRAE and TRAE CLI)
+//   grok      Lobe Icons 1.104.0 Grok monochrome mark
+//   agy       Lobe Icons `antigravity-color.svg` (radial-gradient adaptation)
+//   dsh, kimi, copilot  SI 16.36.0 DeepSeek (#4D6BFE official blue), Kimi and GitHub Copilot marks
 // viewBoxes of opencode, cursor and trae are cropped to the glyph (CLAUDE.md: assets carry no padding); nothing else is changed.
 import { t } from "../i18n";
 import { agentLetter, agentName, isMarked, markId, sessionAgent, type AgentSurface, type MarkedAgent } from "../lib/agent-kind";
 import { cx } from "./atoms";
-import claudeMark from "./brands/claude.svg";
-import codexMark from "./brands/codex.svg";
+import { useMarkFailed } from "./mark-file";
+import claudeMark from "./brands/claude.svg?no-inline";
+import codexMark from "./brands/codex.svg?no-inline";
 import cursorMark from "./brands/cursor.svg?no-inline";
-import geminiMark from "./brands/gemini.svg";
-import opencodeMark from "./brands/opencode.svg";
-import piMark from "./brands/pi.svg";
-import traeMark from "./brands/trae.svg";
+import geminiMark from "./brands/gemini.svg?no-inline";
+import opencodeMark from "./brands/opencode.svg?no-inline";
+import piMark from "./brands/pi.svg?no-inline";
+import traeMark from "./brands/trae.svg?no-inline";
 import grokMark from "./brands/grok.svg?no-inline";
 import agyMark from "./brands/agy.svg?no-inline";
 import dshMark from "./brands/dsh.svg?no-inline";
@@ -37,20 +39,23 @@ import copilotMark from "./brands/copilot.svg?no-inline";
 
 // `fit`: the share of the box the mark is drawn at. Round and full-bleed shapes fill it; a square or a tall one is
 // pulled in so it does not look bigger than its neighbours (iOS: `Theme.Brand.optical`).
-const MARKS: Record<MarkedAgent, { src: string; template?: boolean; fit: number }> = {
+const MARKS: Record<MarkedAgent, { src: string; template?: boolean; fit: number; color?: string }> = {
   claude: { src: claudeMark, fit: 1 },
   codex: { src: codexMark, template: true, fit: 1 },
   opencode: { src: opencodeMark, template: true, fit: 0.88 },
   pi: { src: piMark, template: true, fit: 0.88 },
-  gemini: { src: geminiMark, template: true, fit: 1 },
+  gemini: { src: geminiMark, fit: 1 },
   cursor: { src: cursorMark, template: true, fit: 0.92 },
-  trae: { src: traeMark, template: true, fit: 0.92 },
+  trae: { src: traeMark, template: true, fit: 0.92, color: "var(--brand-trae)" },
   grok: { src: grokMark, template: true, fit: 1 },
-  agy: { src: agyMark, template: true, fit: 1 },
-  dsh: { src: dshMark, template: true, fit: 1 },
+  agy: { src: agyMark, fit: 1 },
+  dsh: { src: dshMark, fit: 1 },
   kimi: { src: kimiMark, template: true, fit: 0.88 },
   copilot: { src: copilotMark, template: true, fit: 1 },
 };
+
+/** The file an agent's mark is drawn from (ui/mark-file.ts watches it load). */
+export const agentMarkFile = (id: MarkedAgent): string => MARKS[id].src;
 
 /**
  * `agent` is what the node reports ("" is Claude Code); `label` the runtime's own name for an agent the app does not
@@ -61,6 +66,9 @@ const MARKS: Record<MarkedAgent, { src: string; template?: boolean; fit: number 
  */
 export function AgentMark({ agent, label, surface, size = 14, decorative, className, remote }: { agent?: string; label?: string; surface?: AgentSurface; size?: number; decorative?: boolean; className?: string; /** It runs on another computer: a signal arc at the mark's upper right (RemoteSignal). */ remote?: boolean }) {
   const id = markId(agent, label);
+  const marked = isMarked(id);
+  // a mark is a file of its own (ui/mark-file.ts): one that cannot load draws the letter, as an agent without a mark does
+  const broken = useMarkFailed(marked ? MARKS[id].src : undefined);
   const agentNamed = agentName(agent, label);
   const name = markName(id, agent, label, surface);
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img" as const, "aria-label": name };
@@ -71,7 +79,7 @@ export function AgentMark({ agent, label, surface, size = 14, decorative, classN
       {remote && <RemoteSignal size={size} />}
     </>
   );
-  if (!isMarked(id)) {
+  if (!marked || broken) {
     return (
       <span {...a11y} data-agent-mark="letter" data-agent-surface={surface} className={box} style={{ width: size, height: size }}>
         <span
@@ -85,13 +93,17 @@ export function AgentMark({ agent, label, surface, size = 14, decorative, classN
       </span>
     );
   }
-  const { src, template, fit } = MARKS[id];
+  const { src, template, fit, color } = MARKS[id];
   const px = Math.round(size * fit);
   const mask = `url("${src}") center / contain no-repeat`;
   return (
     <span {...a11y} data-agent-mark={id} data-agent-surface={surface} className={box} style={{ width: size, height: size }}>
       {template ? (
-        <span aria-hidden className="block bg-current" style={{ width: px, height: px, mask, WebkitMask: mask }} />
+        <span
+          aria-hidden
+          className={color ? "block" : "block bg-current"}
+          style={{ width: px, height: px, backgroundColor: color, mask, WebkitMask: mask }}
+        />
       ) : (
         <img src={src} alt="" aria-hidden width={px} height={px} style={{ width: px, height: px }} />
       )}
@@ -127,7 +139,7 @@ function CliBadge({ size }: { size: number }) {
  * without taking room, so a mark with it lines up with one without. Drawn on a 16-unit canvas whose lower-left 12.5 units
  * are the mark's box.
  */
-function RemoteSignal({ size }: { size: number }) {
+export function RemoteSignal({ size }: { size: number }) {
   const unit = size / 12.5;
   const band = 3.5 * unit;
   return (

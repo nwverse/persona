@@ -24,7 +24,13 @@ const (
 // to its snapshot. Because the node sends full snapshot sections on start, resume, and after compaction (and only
 // changed sections between turns), leaders deterministically receive these blocks without restarting their process.
 func (s *Service) withLeaderMemory(ctx context.Context, machine, session, snapshot string) string {
-	if !s.isLeader(ctx, session) || !s.ownersPersonal(ctx, machine, session) {
+	if !s.isLeader(ctx, session) {
+		return snapshot
+	}
+	// The managed rulebooks written for this leader (leader_rulebooks.go): their own audience check, and personal
+	// rules only where the owner's personal memory may go.
+	snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSection(ctx, machine, session))
+	if !s.ownersPersonal(ctx, machine, session) {
 		return snapshot
 	}
 	if section := s.leaderProjectMemorySection(ctx, machine, session); section != "" {
@@ -222,7 +228,7 @@ func formatLedgerUserDecision(e proto.AssistantEntry) string {
 // and decisions sourced from or relayed via this leader. For main chat, it keeps global and recent (<=14d) user
 // decisions. Results are returned newest first within maxBytes.
 func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, session string, main bool, projectSlug string, maxBytes int) []prompts.RecoveryEntry {
-	if maxBytes <= 0 || s.isWorkMachine(machine) || machine == "" || machine != s.settings(ctx).MachineID {
+	if maxBytes <= 0 || machine == "" || machine != s.settings(ctx).MachineID {
 		return nil
 	}
 	if s.isGuest(ctx, machine, session) {

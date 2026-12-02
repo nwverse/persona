@@ -163,16 +163,16 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 	var all []ranked
 	now := time.Now()
 	cfg := s.settings(ctx)
-	loc := s.location(ctx)
-	asks := s.todoAsks(ctx)
-	var blockersByTodo map[string][]todoActiveBlockerView
+	loc := zoneOf(cfg.Timezone)
+	asks := s.todoAsksInZone(ctx, loc, nil)
+	var blockersByTodo map[string][]assistantwire.TodoActiveBlocker
 	if cfg.todosV2On() && len(list) > 0 {
 		tmp := make([]listedTodo, len(list))
 		for i := range list {
 			tmp[i] = listedTodo{Todo: list[i]}
 		}
 		s.populateTodoActiveBlockers(ctx, tmp)
-		blockersByTodo = make(map[string][]todoActiveBlockerView)
+		blockersByTodo = make(map[string][]assistantwire.TodoActiveBlocker)
 		for i := range tmp {
 			if len(tmp[i].ActiveBlockers) > 0 {
 				blockersByTodo[tmp[i].ID] = tmp[i].ActiveBlockers
@@ -186,6 +186,16 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 		}
 	}
 	reposByTodo := s.loadOpenTodoRepositories(ctx, openIDs)
+	queued, err := s.queuedTodoTasks(ctx)
+	if err != nil {
+		s.logf("snapshot: read placement waits: %v", err)
+	}
+	type snapshotRow struct {
+		todo   Todo
+		agents []proto.Session
+		st     string
+	}
+	rows := make([]snapshotRow, 0, len(list))
 	lists := machineSessions{} // each machine listed once for all the tasks
 	for _, t := range list {
 		// The hold as the apps read it (currentDelivery): a parked wait or a supervisor's unreviewed hold is not the owner's.
@@ -218,14 +228,17 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 			// The hub snapshot follows the same owner / Accepted / Seen decision table as every client. In particular,
 			// dismissing a review keeps an independent delivery approval, reopening accepted work does not erase acceptance,
 			// and Seen files only an ordinary finished turn (#5707, #5732).
-			switch snapshotDoneRuleWithConfig(t, agents, ask, decision, blockersByTodo[t.ID], now, loc, cfg) {
-			case ruleOwnerDecides:
+			rule, canWait := snapshotDoneRuleWithConfig(t, agents, ask, decision, blockersByTodo[t.ID], now, loc, cfg)
+			switch {
+			case canWait:
+				st = taskStateCanWait
+			case rule == ruleOwnerDecides:
 				st = "owner_wait"
-			case ruleAccepted, ruleSeen:
+			case rule == ruleAccepted || rule == ruleSeen:
 				st = "done"
 			}
 			if st == "not_started" || st == "followup" {
-				var gate *repoGate
+				var gate *assistantwire.RepoGate
 				if bound := reposByTodo[t.ID]; len(bound) > 0 {
 					gate = snapshotRepoGate(t, bound, cfg.todosV2On())
 				}
@@ -242,6 +255,34 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 				}
 			}
 		}
+		rows = append(rows, snapshotRow{todo: t, agents: agents, st: st})
+	}
+	// Roll up active part_of subtasks onto an open parent that has no direct agents of its own so the snapshot does
+	// not describe an active parent goal as "not_started" while its subtasks are running or waiting.
+	childStateByParent := map[string]string{}
+	for _, row := range rows {
+		parentID := strings.TrimSpace(row.todo.PartOf)
+		if row.todo.DoneAt != nil || parentID == "" || parentID == row.todo.ID || strings.HasPrefix(row.todo.ID, "todo_od_") {
+			continue
+		}
+		var rolled string
+		switch {
+		case row.st == "working" || row.st == "awaiting_review" || row.st == "unread":
+			rolled = "working"
+		case row.st == "waiting" || row.st == "parked" || row.st == "usage_limit" || strings.HasPrefix(row.st, "pr_"):
+			rolled = "waiting"
+		}
+		if rolled == "working" || (rolled == "waiting" && childStateByParent[parentID] == "") {
+			childStateByParent[parentID] = rolled
+		}
+	}
+	for _, row := range rows {
+		t, agents, st := row.todo, row.agents, row.st
+		if t.DoneAt == nil && st == "not_started" {
+			if rolled := childStateByParent[t.ID]; rolled != "" {
+				st = rolled
+			}
+		}
 		if t.DoneAt != nil && st == "followup" && time.Since(t.UpdatedAt) > 24*time.Hour {
 			continue
 		}
@@ -249,12 +290,19 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 			st = "auto_done"
 		}
 		task := snapshotTask(t, st, agents, now)
+		if t.DoneAt == nil {
+			task.PlacementWait = s.placementWaitReason(ctx, queued[t.ID])
+			if task.PlacementWait != "" && (st == "not_started" || st == "followup") {
+				task.State = task.PlacementWait
+				task.PlacementWait = "" // the wait is already the task's status line
+			}
+		}
 		if st == "failed" && task.Last == "" {
 			task.Last = clip(oneLine(t.StartError), 80) // why it did not start, for the morning brief (#4124)
 		}
 		task.Link = todoLink(web, t.ID)
 		task.OriginID, task.OriginTitle, task.OriginLink = s.originAttribution(ctx, t, web)
-		if t.Supervision != nil && t.Supervision.Supervisor != "" && t.Supervision.Supervisor != s.settings(ctx).Main {
+		if t.Supervision != nil && t.Supervision.Supervisor != "" && t.Supervision.Supervisor != cfg.Main {
 			task.SupervisedElsewhere = true
 		}
 		if t.Cancelled() {
@@ -284,7 +332,10 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 			task.Health, rank = "你选了不处理这个决定", 6 // i18n-ignore: the snapshot's words, as taskHealth has them
 		}
 		if v := t.Supervision; v.state(t) == reviewParked {
-			task.Health = parkedHealth(v.parked(), s.location(ctx)) // until when, in the owner's zone (parked.go)
+			task.Health = parkedHealth(v.parked(), loc) // until when, in the owner's zone (parked.go)
+		}
+		if st == taskStateCanWait {
+			task.Health, rank = "", 6 // the state already describes the deferred wait
 		}
 		if o, ok := s.orphanOf(t.ID); ok && t.DoneAt == nil {
 			task.Orphan = o.Reason   // nobody works on it any more (tasks_orphan.go)
@@ -307,7 +358,7 @@ func (s *Service) snapshotTasks(ctx context.Context, web string) []prompts.Snaps
 				}
 				progressNewer := !p.At.IsZero() && !resultAt.IsZero() && p.At.After(resultAt)
 				if p.Kind != upReportProgress || task.Last == "" || !resultReady || progressNewer {
-					reported(&task, p, lead, now)
+					reported(&task, p, lead, loc)
 				}
 			}
 		}
@@ -371,9 +422,9 @@ func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prom
 
 // reported puts the agent's latest report p on task. A report newer than lead's plan says more than the plan's count:
 // it stands alone.
-func reported(task *prompts.SnapshotTask, p *TaskProgress, lead proto.Session, now time.Time) {
+func reported(task *prompts.SnapshotTask, p *TaskProgress, lead proto.Session, loc *time.Location) {
 	task.Reported = &prompts.SnapshotReport{Kind: p.Kind, Step: p.Step, Steps: p.Steps, Text: clip(oneLine(p.Text), 160),
-		Minutes: max(0, int(now.Sub(p.At).Minutes()))}
+		At: p.At.In(loc)}
 	if lead.Plan != nil && p.At.After(lead.Plan.At) {
 		task.Plan = nil
 	}
@@ -482,10 +533,11 @@ func taskState(t Todo, agents []proto.Session) string {
 // transitions the snapshot needs: accepted and ordinarily Seen. Working, concern, open-PR and acceptance-required rows
 // keep their existing snapshot projection instead of getting a second, divergent copy of those rules here.
 func snapshotDoneRule(t Todo, agents []proto.Session, ask *todoAsk, decision *decisionReview, now time.Time, loc *time.Location) string {
-	return snapshotDoneRuleWithConfig(t, agents, ask, decision, nil, now, loc, Settings{})
+	rule, _ := snapshotDoneRuleWithConfig(t, agents, ask, decision, nil, now, loc, Settings{})
+	return rule
 }
 
-func snapshotDoneRuleWithConfig(t Todo, agents []proto.Session, ask *todoAsk, decision *decisionReview, activeBlockers []todoActiveBlockerView, now time.Time, loc *time.Location, cfg Settings) string {
+func snapshotDoneRuleWithConfig(t Todo, agents []proto.Session, ask *todoAsk, decision *decisionReview, activeBlockers []assistantwire.TodoActiveBlocker, now time.Time, loc *time.Location, cfg Settings) (rule string, canWait bool) {
 	lookup := func(machine, session string) (proto.Session, bool) {
 		for _, c := range agents {
 			if c.MachineID == machine && c.SessionID == session {
@@ -502,9 +554,10 @@ func snapshotDoneRuleWithConfig(t Todo, agents []proto.Session, ask *todoAsk, de
 		}
 		f := projectionFacts(lt, sessions, loc)
 		applyTodosV2FactsConfig(&f, cfg)
-		return todoTriageFromProjectionView(lt, projection.View(f, now), lookup).Rule
+		view := projection.View(f, now)
+		return todoTriageFromProjectionView(lt, view, lookup).Rule, view.CanWait
 	}
-	return triageTodo(lt, lookup, now, time.Time{}, loc, false).Rule
+	return triageTodo(lt, lookup, now, time.Time{}, loc, false).Rule, false
 }
 
 // deliveryAwaitsReview is the snapshot's unaccepted live state at rest. A new working stretch is still work in
@@ -534,9 +587,12 @@ func agentWaits(c proto.Session) bool {
 		(w.On == proto.WaitAgent || w.On == proto.WaitExternal || w.On == proto.WaitTransient)
 }
 
+// taskStateCanWait is the snapshot state of a deferred owner wait: the list section's own name.
+const taskStateCanWait = string(assistantwire.TodoListSectionCanWait)
+
 func taskStateLabel(st string) string {
 	return map[string]string{"done": "已完成", "auto_done": "已完成（hub 判断做完了，自动关的）", "failed": "没开起来", "needs_you": "等用户",
-		"owner_wait": "等你处理", "awaiting_review": "已交付·待看", // i18n-ignore: the model reads these snapshot labels
+		"owner_wait": "等你处理", "awaiting_review": "已交付·待看", taskStateCanWait: "可稍后处理", // i18n-ignore: the model reads these snapshot labels
 		"interrupted": "模型服务出错，中断了（没做完，等用户让它继续）", "unread": "已交付·待看", "working": "在做",
 		"followup": "停着", "not_started": "还没开始", "timed_out": "Timed out; Continue resumes the retained session",
 		// "cancelled" shares the ignored final line: every label here is model-read prompt text, and this keeps the

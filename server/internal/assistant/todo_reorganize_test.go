@@ -29,7 +29,6 @@ func reorganizeRequest(s *Service, role, body string) *httptest.ResponseRecorder
 func TestTodoReorganizeAllStatesAndValidation(t *testing.T) {
 	ctx := context.Background()
 	s, f := transferEnv(t)
-	setBlockersTodosV2Flag(t, s, true, false)
 
 	// Active leader directions: lead0001, lead0002 (from transferEnv).
 	// Create to-dos across all states:
@@ -209,7 +208,6 @@ func TestTodoReorganizeAllStatesAndValidation(t *testing.T) {
 func TestTodoReorganizeIncludeChildrenSubtreeAndTransferSupervision(t *testing.T) {
 	ctx := context.Background()
 	s, f := transferEnv(t)
-	setBlockersTodosV2Flag(t, s, true, false)
 
 	// Build a 3-level subtree: root -> childRunning (active supervised) -> grandPersonal (personal)
 	// plus root -> childCompleted (completed supervised)
@@ -263,8 +261,8 @@ func TestTodoReorganizeIncludeChildrenSubtreeAndTransferSupervision(t *testing.T
 	if got, _ := s.todoNow(root.ID); got.DirectionID != "dir_only_root" {
 		t.Fatalf("root direction_id=%q", got.DirectionID)
 	}
-	if got, _ := s.todoNow(childRunning.ID); got.DirectionID != "" {
-		t.Fatalf("child should not change when include_children=false, got %q", got.DirectionID)
+	if got, _ := s.todoNow(childRunning.ID); got.DirectionID != childRunning.DirectionID {
+		t.Fatalf("child direction changed with include_children=false, got %q", got.DirectionID)
 	}
 
 	// 2. With include_children=true and transfer_supervision=true targeting a non-leader direction_id:
@@ -402,9 +400,7 @@ func TestTodoReorganizeTodosV2LosslessRollback(t *testing.T) {
 		return m
 	}
 
-	// Enable todos_v2, create parent + child, and reorganize via POST /api/v1/todos/reorganize.
-	setTodosV2(true, false)
-
+	// Create parent and child to-dos, then reorganize via POST /api/v1/todos/reorganize.
 	ctx := context.Background()
 	parent, err := s.createTodo(ctx, "Parent initiative", "", "", "")
 	if err != nil {

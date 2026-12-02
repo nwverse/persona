@@ -328,24 +328,42 @@ describe("a to-do's page", () => {
     expect(host.querySelector("header")?.textContent).toContain("暂无进展 0");
   });
 
-  it("shows the ask in full with its button and the conversation to answer it in", async () => {
+  it("submits an inline custom answer on the to-do's own page with immediate feedback and no navigation", async () => {
     await drawList([todo()], "t1");
     const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
     expect(panel.textContent).toContain("需要你"); // the state name (lib/state-labels.ts)
     expect(panel.textContent).toContain("推荐：先发预发环境");
     const buttons = [...panel.querySelectorAll("button")].map((b) => b.textContent);
-    expect(buttons).toEqual(["采用推荐", "前往对话回答"]);
-    act(() => [...panel.querySelectorAll("button")][1].click());
-    expect(navigate).toHaveBeenCalledWith({ name: "persona", sid: "conv1" });
-    expect(getFeedState().routes.conv1).toEqual({ todoId: "t1", askedAt: ASKED });
-    setRoute("conv1", null);
+    expect(buttons).toEqual(["采用推荐", t("assistant-decisionrow.reply_send")]);
+    expect(buttons).not.toContain(t("assistant-decisionrow.another"));
+    let finish!: (value: object) => void;
+    const route = new Promise<object>((resolve) => { finish = resolve; });
+    listed = [todo()];
+    api.mockImplementation(async (path: string) => path.endsWith("/route") ? route : path === "/todos" ? { todos: listed } : {});
+    const field = panel.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(field.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "先发给测试组。");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => panel.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    expect(panel.querySelector("[role=status]")?.textContent).toBe(t("assistant-decisionrow.reply_sending"));
+    expect(panel.querySelector<HTMLButtonElement>("button")!.disabled).toBe(true);
+    expect(api).toHaveBeenCalledWith("/assistant/conversations/conv1/route", expect.objectContaining({
+      method: "POST", json: { todo_id: "t1", asked_at: ASKED, text: "先发给测试组。" },
+    }));
+    await act(async () => finish({}));
+    expect(panel.querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-decisionrow.answer_recorded"));
+    expect(panel.querySelectorAll("button")).toHaveLength(0);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(getFeedState().routes.conv1).toBeUndefined();
   });
 
-  it("a decision with nothing recommended says where to answer it", async () => {
+  it("a decision with nothing recommended still offers a visible inline answer input", async () => {
     await drawList([todo({ ask: { ...decide, recommend: undefined } })], "t1");
     const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
-    expect(panel.textContent).toContain("暂无推荐方案");
-    expect([...panel.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["前往对话回答"]);
+    expect(panel.querySelector("[data-decision-reply] textarea")).not.toBeNull();
+    expect([...panel.querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("assistant-decisionrow.reply_send")]);
   });
 
   it("shows nothing while the to-do waits on nothing", async () => {
@@ -477,7 +495,7 @@ describe("controlled to-do ask callbacks", () => {
 });
 
 describe("default to-do ask compatibility", () => {
-  it("falls back to acceptBrief, setRoute, navigate, refreshTodos, and toast without callbacks", async () => {
+  it("falls back to acceptBrief, refreshTodos, and toast for the recommendation", async () => {
     const accept = vi.spyOn(feed, "acceptBrief").mockResolvedValue("handled");
     const route = vi.spyOn(feed, "setRoute").mockImplementation(() => {});
     const refresh = vi.spyOn(store, "refreshTodos").mockResolvedValue();
@@ -490,9 +508,199 @@ describe("default to-do ask compatibility", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(toast).toHaveBeenCalledWith("已处理过", "ok");
 
-    const conversation = [...panel.querySelectorAll("button")].find((button) => button.textContent === "前往对话回答")!;
-    act(() => conversation.click());
-    expect(route).toHaveBeenCalledWith("conv1", "t1", ASKED);
-    expect(navigate).toHaveBeenCalledWith({ name: "persona", sid: "conv1" });
+    expect(route).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+});
+
+describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345)", () => {
+  const richAsk: TodoAsk = {
+    outcome: "decide",
+    verdict: "Needs your decision: rollout strategy",
+    question: "Deploy the new login flow to staging or production?",
+    background: "Canary metrics are green on internal traffic.",
+    cost_of_waiting: "Release train slips by one day",
+    deadline: "2026-11-10T10:00:00Z",
+    default: "never",
+    recommend: "Staging first",
+    why_owner: "irreversible",
+    link: "https://github.com/acme/web/pull/321",
+    responses: ["decide_yourself", "explain_first"],
+    for_briefing: true,
+    asked_at: ASKED,
+    options: [
+      { label: "Staging first", leads_to: "Verifies edge rules before customer traffic" },
+      { label: "Production now", leads_to: "Immediate rollout to all accounts" },
+    ],
+  };
+
+  it("keeps legacy TodoAskPanel when todosV2 is off, and reuses DecisionRow with full controls when todosV2 is on", async () => {
+    const richTodo = todo({ ask: richAsk });
+
+    // todosV2=false: zero regression, does not mount DecisionRow
+    act(() => root.render(<TodoAskPanel todo={richTodo} todosV2={false} />));
+    await flush();
+    expect(host.querySelector("[data-decision-row]")).toBeNull();
+    expect(host.querySelector("[data-testid=todo-ask-panel]")?.textContent).toContain(richAsk.verdict);
+
+    // todosV2=true: mounts DecisionRow with hideTitle inside neutral bg-inset + attention ring container
+    act(() => root.render(<TodoAskPanel todo={richTodo} todosV2 />));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-decision-row=irreversible]")).not.toBeNull();
+    });
+    const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
+    expect(panel.className).toContain("bg-inset");
+    expect(panel.className).toContain("ring-attention/40");
+    const row = panel.querySelector<HTMLElement>("[data-decision-row=irreversible]")!;
+    expect(row.querySelector('[data-decision-question]')?.textContent).toBe(richAsk.question);
+    expect(row.querySelector('[data-decision-background]')?.textContent).toBe(richAsk.background);
+    expect(row.querySelector('[data-decision-cost]')?.textContent).toContain(richAsk.cost_of_waiting!);
+    expect(row.querySelector('[data-decision-default="never"]')).not.toBeNull();
+    const leads = [...row.querySelectorAll('[data-decision-leads]')].map((el) => el.textContent);
+    expect(leads[0]).toContain("Verifies edge rules before customer traffic");
+    expect(leads[1]).toContain("Immediate rollout to all accounts");
+    const link = row.querySelector<HTMLAnchorElement>('[data-decision-link="external"]')!;
+    expect(link.href).toBe("https://github.com/acme/web/pull/321");
+    expect(link.textContent).toContain("PR #321");
+
+    // Quick escape responses live in the ⋯ menu
+    const moreBtn = row.querySelector<HTMLButtonElement>(`button[aria-label="${t("assistant-decisionrow.more")}"]`)!;
+    expect(moreBtn).not.toBeNull();
+    act(() => moreBtn.click());
+    await flush();
+    expect(document.body.textContent).toContain(t("assistant-decisionrow.decide_yourself"));
+    expect(document.body.textContent).toContain(t("assistant-decisionrow.explain_first"));
+
+    // Irreversible decision requires two clicks: first arms confirmation, second posts option
+    const optButtons = [...row.querySelectorAll<HTMLButtonElement>("button")].filter((b) =>
+      b.querySelector("[data-decision-option]"),
+    );
+    expect(optButtons).toHaveLength(2);
+    act(() => optButtons[1].click());
+    await flush();
+    expect(accepts()).toHaveLength(0);
+    expect(optButtons[1].querySelector("[data-decision-armed]")).not.toBeNull();
+    expect(optButtons[1].textContent).toContain(t("assistant-decisionrow.confirm", { option: "Production now" }));
+
+    // 423 dialog_open surfaces blocker alert and jumps to terminal
+    api.mockImplementationOnce(async () => {
+      throw new ApiError(423, "dialog open", {
+        code: "dialog_open",
+        dialog: "Confirm push?",
+        machine_id: "m1",
+        session_id: "s9",
+      });
+    });
+    act(() => optButtons[1].click());
+    await flush();
+    const blocker = row.querySelector<HTMLElement>("[data-decision-blocked]")!;
+    expect(blocker).not.toBeNull();
+    expect(blocker.textContent).toContain("Confirm push?");
+    const openTermBtn = blocker.querySelector<HTMLButtonElement>("button")!;
+    act(() => openTermBtn.click());
+    expect(navigate).toHaveBeenCalledWith({ name: "session", mid: "m1", sid: "s9", view: "term" });
+
+    // Retry submit succeeds and posts selected option
+    act(() => optButtons[1].click());
+    await flush();
+    expect(accepts().at(-1)).toEqual([
+      "/todos/t1/accept",
+      { method: "POST", json: { asked_at: ASKED, option: "Production now" } },
+    ]);
+  });
+
+  it("dismisses HeldForBriefing immediately in TodosView detail without waiting for full refresh and renders no duplicate caption", async () => {
+    const heldTodo = todo({
+      ask: { ...richAsk, why_owner: "priority" },
+    });
+    // Keep GET /todos pending to prove HeldForBriefing collapses before refresh completes
+    let finishRefresh!: (v: unknown) => void;
+    const pendingRefresh = new Promise((resolve) => {
+      finishRefresh = resolve;
+    });
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/accept")) return { ok: true };
+      if (path === "/todos") return pendingRefresh;
+      return {};
+    });
+
+    seed({
+      todos: [heldTodo],
+      todosLoaded: true,
+      sessions: {},
+      interactions: [],
+      assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: true },
+    });
+    act(() => root.render(<TodosView selectedId="t1" />));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-decision-row]")).not.toBeNull();
+    });
+
+    // Only one HeldForBriefing caption is shown (no duplicate BriefingMark inside DecisionRow)
+    expect(host.querySelectorAll('[data-for-briefing="caption"]')).toHaveLength(1);
+
+    // Answer the decision -> HeldForBriefing collapses immediately even while /todos refresh is still in flight
+    const firstOpt = host.querySelector<HTMLElement>('[data-decision-option="0"]')!.closest("button")!;
+    act(() => firstOpt.click());
+    await flush();
+
+    expect(host.querySelectorAll('[data-for-briefing="caption"]')).toHaveLength(0);
+    expect(host.querySelector("[data-decision-done]")).not.toBeNull();
+
+    finishRefresh({ todos: [{ ...heldTodo, ask: undefined }] });
+    await flush();
+  });
+
+  it("dismisses HeldForBriefing immediately after submitting a custom reply in TodosView detail", async () => {
+    const heldTodo = todo({
+      ask: { ...richAsk, why_owner: "priority" },
+    });
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/route")) return {};
+      if (path === "/todos") return new Promise(() => {});
+      return {};
+    });
+
+    seed({
+      todos: [heldTodo],
+      todosLoaded: true,
+      sessions: {},
+      interactions: [],
+      assistant: { machine_id: "m1", main: "main", conversations: [], todos_v2: true },
+    });
+    act(() => root.render(<TodosView selectedId="t1" />));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-decision-row]")).not.toBeNull();
+    });
+
+    expect(host.querySelectorAll('[data-for-briefing="caption"]')).toHaveLength(1);
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(textarea).not.toBeNull();
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Hold until Monday");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('[data-decision-reply] button[type="submit"]')!.click());
+    await flush();
+
+    expect(host.querySelectorAll('[data-for-briefing="caption"]')).toHaveLength(0);
+    expect(host.querySelector("[data-decision-done]")).not.toBeNull();
+  });
+
+  it("renders the inline custom-reply composer without an empty option row when a todos_v2 decision has no options", async () => {
+    const noOptionTodo = todo({
+      ask: { outcome: "decide", verdict: "Needs custom guidance", question: "How should we proceed?", asked_at: ASKED },
+    });
+    act(() => root.render(<TodoAskPanel todo={noOptionTodo} todosV2 />));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-decision-row]")).not.toBeNull();
+    });
+    const row = host.querySelector<HTMLElement>("[data-decision-row]")!;
+    expect(row.querySelector("[data-decision-option]")).toBeNull();
+    expect(row.querySelector("div.overflow-hidden")).toBeNull();
+    const textarea = row.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    expect(textarea).not.toBeNull();
+    expect(textarea.placeholder).toBe(t("assistant-decisionrow.reply_placeholder"));
   });
 });

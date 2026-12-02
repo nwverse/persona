@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -113,6 +114,10 @@ type nodeDeployRecord struct {
 	// Fallback: the target is a fallback build (another version than the hub's), which only an explicit Redeploy
 	// sends; a record queued for the hub's own version never resumes as one.
 	Fallback bool `json:"fallback,omitempty"`
+	// Persist the capability decision so reconnects cannot silently downgrade confirmation.
+	HotUpdate        bool                 `json:"hot_update,omitempty"`
+	PreviousInstance proto.NodeInstanceID `json:"previous_instance,omitempty"`
+	RunnersBefore    int                  `json:"runners_before,omitempty"`
 }
 
 type nodeDeployWatch struct {
@@ -242,13 +247,26 @@ func (m *Machine) rpcDeploymentLocked() bool {
 	return m.residentUpdateLocked() || m.cfg.Kind == kindLink || m.cfg.Kind == kindService || m.derived || m.via == viaHub
 }
 
+func isMacBundleManaged(info proto.NodeInfo) bool {
+	return info.UpdateManagedBy == proto.UpdateManagedByPersonaLinkApp || nodeHas(info, nodeproto.MacBundleUpdate)
+}
+
 func (m *Machine) residentUpdateLocked() bool {
+	if isMacBundleManaged(m.info) {
+		return false
+	}
 	return m.info.NodeUpdate && nodeHas(m.info, nodeproto.NodeUpdate)
 }
 
 // canDeployLocked: nil when the machine's node can be updated from here, else why not (an i18n.Message, but for
 // the node's own reason, which comes in its words).
 func (m *Machine) canDeployLocked() error {
+	if isMacBundleManaged(m.info) {
+		if m.info.NodeUpdateReason != "" {
+			return errors.New(m.info.NodeUpdateReason)
+		}
+		return i18n.Err("devices-deploy.node_mac_app_bundle")
+	}
 	if m.cfg.Kind == "local" && !m.residentUpdateLocked() {
 		return i18n.Err("hub-machine.deploy_local")
 	}
@@ -304,12 +322,16 @@ func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord
 		return nil, err
 	}
 	initialPhase := "waiting_idle"
+	if nodeHas(m.info, nodeproto.NodeHotUpdate) {
+		initialPhase = "switching"
+	}
 	if saved != nil && saved.Phase != "" {
 		initialPhase = saved.Phase
 	}
 	run := m.beginDeployLocked(initialPhase)
 	m.mu.Unlock()
 	record := nodeDeployRecord{Development: pkg.development, Target: pkg.Version, State: "queued", Phase: "waiting_idle", At: time.Now().UTC(), Fallback: pkg.Fallback}
+	record.Phase = initialPhase
 	if saved != nil {
 		record = *saved
 	}
@@ -433,12 +455,19 @@ func (m *Machine) performRPCDeployment(ctx context.Context, bin string, record *
 	defer m.endUpdateHandoff()
 	for {
 		record.TransactionID = ""
-		if err := m.deploymentPhase(ctx, record, "waiting_idle"); err != nil {
-			return err
+		m.mu.Lock()
+		hot := nodeHas(m.info, nodeproto.NodeHotUpdate)
+		m.mu.Unlock()
+		if !hot {
+			if err := m.deploymentPhase(ctx, record, "waiting_idle"); err != nil {
+				return err
+			}
+			if err := m.waitNodeIdle(ctx, handoffDeadline); err != nil {
+				return err
+			}
 		}
-		if err := m.waitNodeIdle(ctx, handoffDeadline); err != nil {
-			return err
-		}
+		// A hot-update node bounds Starting and admitted RPC waits inside commit;
+		// it must refuse with node_update_busy before switching if those cannot drain.
 		// Natural idle has no deadline. After the configured grace, new headless turns are refused while current work
 		// drains. Transfer/commit has its own timeout, including a busy race at commit, which waits again.
 		// Post-commit draining and post-handover confirmation run outside the transfer timeout so legitimate long
@@ -547,18 +576,26 @@ func (m *Machine) transferAndCommitNodeUpdate(ctx context.Context, bin string, r
 	}
 	m.mu.Lock()
 	peer := m.peer
-	drainCapable := nodeHas(m.info, nodeproto.NodeUpdateDrain)
+	hot := nodeHas(m.info, nodeproto.NodeHotUpdate)
+	drainCapable := !hot && nodeHas(m.info, nodeproto.NodeUpdateDrain)
+	record.HotUpdate = hot
+	if hot {
+		record.RunnersBefore = len(m.info.Runners)
+		record.PreviousInstance = ""
+		if m.info.Instance != nil {
+			record.PreviousInstance = m.info.Instance.ID
+		}
+	}
 	m.mu.Unlock()
 	if peer == nil {
 		return nodeCommitOutcome{}, errOffline
 	}
-	var begin struct {
-		ID     string `json:"id"`
-		Offset int64  `json:"offset"`
-	}
-	if err := peer.Call(ctx, "node.update.begin", map[string]any{
-		"size": stat.Size(), "sha256": hex.EncodeToString(hash.Sum(nil)), "version": record.Target,
-	}, &begin); err != nil {
+	begin, err := buswire.Call(ctx, peer, devicewire.NodeUpdateBeginMethod, proto.NodeUpdateBeginParams{
+		Size:    stat.Size(),
+		SHA256:  hex.EncodeToString(hash.Sum(nil)),
+		Version: record.Target,
+	})
+	if err != nil {
 		return nodeCommitOutcome{}, explain(i18n.Err("devices-deploy.prepare_failed", i18n.Args{"err": err.Error()}), err)
 	}
 	if begin.ID == "" {
@@ -569,7 +606,7 @@ func (m *Machine) transferAndCommitNodeUpdate(ctx context.Context, bin string, r
 		if !committed {
 			abort, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = peer.Call(abort, "node.update.abort", map[string]any{"id": begin.ID}, nil)
+			_, _ = buswire.Call(abort, peer, devicewire.NodeUpdateAbortMethod, proto.NodeUpdateAbortParams{ID: begin.ID})
 		}
 	}()
 	if begin.Offset < 0 || begin.Offset > stat.Size() {
@@ -590,11 +627,11 @@ func (m *Machine) transferAndCommitNodeUpdate(ctx context.Context, bin string, r
 		if err != nil {
 			return nodeCommitOutcome{}, explain(i18n.Err("devices-deploy.read_package_failed", i18n.Args{"err": err.Error()}), err)
 		}
-		var chunk struct {
-			Offset int64 `json:"offset"`
-		}
 		began := time.Now()
-		if err := peer.Call(ctx, "node.update.chunk", map[string]any{"id": begin.ID, "offset": offset, "data": buf[:n]}, &chunk); err != nil {
+		chunk, err := buswire.Call(ctx, peer, devicewire.NodeUpdateChunkMethod, proto.NodeUpdateChunkParams{
+			ID: begin.ID, Offset: offset, Data: buf[:n],
+		})
+		if err != nil {
 			return nodeCommitOutcome{}, explain(i18n.Err("devices-deploy.transfer_failed", i18n.Args{"err": err.Error()}), err)
 		}
 		offset += int64(n)
@@ -610,7 +647,9 @@ func (m *Machine) transferAndCommitNodeUpdate(ctx context.Context, bin string, r
 	}
 	record.TransactionID = begin.ID
 	nextPhase := "restarting"
-	if drainCapable {
+	if hot {
+		nextPhase = "switching"
+	} else if drainCapable {
 		nextPhase = "draining"
 	}
 	if err := m.deploymentPhase(ctx, record, nextPhase); err != nil {
@@ -620,7 +659,10 @@ func (m *Machine) transferAndCommitNodeUpdate(ctx context.Context, bin string, r
 	watch := newNodeDeployWatch(begin.ID, record.Target)
 	clearWatch := m.setDeployWatch(watch)
 	commit, cancelCommit := context.WithTimeout(ctx, deployCommitWait())
-	err = peer.Call(commit, "node.update.commit", map[string]any{"id": begin.ID, "handoff_grace_seconds": handoffGraceSeconds}, nil)
+	// An explicit zero grace keeps the resident waiting for natural idle.
+	_, err = buswire.Call(commit, peer, devicewire.NodeUpdateCommitMethod, proto.NodeUpdateCommitParams{
+		ID: begin.ID, HandoffGraceSeconds: &handoffGraceSeconds,
+	})
 	cancelCommit()
 	commitLost := false
 	if err != nil {
@@ -737,7 +779,8 @@ func (m *Machine) waitNodeDrain(ctx context.Context, record *nodeDeployRecord, w
 func confirmNodeUpdate(ctx context.Context, peer *rpc.Peer, version string) error {
 	confirm, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return peer.Call(confirm, "node.update.confirm", map[string]any{"version": version}, nil)
+	_, err := buswire.Call(confirm, peer, devicewire.NodeUpdateConfirmMethod, proto.NodeUpdateConfirmParams{Version: version})
+	return err
 }
 
 func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployRecord, watch *nodeDeployWatch, allowDrainFallback bool) error {
@@ -750,7 +793,11 @@ func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployR
 		return err
 	default:
 	}
-	if err := m.deploymentPhase(ctx, record, "confirming"); err != nil {
+	phase := "confirming"
+	if record.HotUpdate {
+		phase = "switching"
+	}
+	if err := m.deploymentPhase(ctx, record, phase); err != nil {
 		return err
 	}
 	timeout := nodeUpdateConfirmTimeout
@@ -767,7 +814,24 @@ func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployR
 		m.mu.Lock()
 		peer, online, info := m.peer, m.online, m.info
 		m.mu.Unlock()
-		if online && peer != nil && info.Version == record.Target {
+		// Reattachment may finish after the replacement connects. Refresh its evidence
+		// instead of waiting on the initial handshake snapshot until the watchdog fires.
+		if record.HotUpdate && online && peer != nil && info.Version == record.Target && !hotUpdateReady(info, record) {
+			query, qcancel := context.WithTimeout(deadline, 10*time.Second)
+			refreshed, err := buswire.Call(query, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
+			qcancel()
+			if err == nil && refreshed.Version != "" {
+				m.mu.Lock()
+				if m.peer == peer && m.online {
+					m.info, info = refreshed, refreshed
+				} else {
+					online = false
+				}
+				m.mu.Unlock()
+				m.d.changed()
+			}
+		}
+		if online && peer != nil && info.Version == record.Target && hotUpdateReady(info, record) {
 			if err := m.d.CheckDevelopmentTarget(ctx, record.Development); err != nil {
 				return err
 			}
@@ -801,10 +865,31 @@ func (m *Machine) confirmNodeDeployment(ctx context.Context, record *nodeDeployR
 // unconfirmed target must never remain installed just because a worker vanished.
 func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo) {
 	cfg := m.d.config()
+	m.mu.Lock()
+	active, linked := m.deploying, m.rpcDeploymentLocked()
+	m.mu.Unlock()
+	// The active worker owns confirmation, including its handover evidence.
+	if active {
+		return
+	}
+	// Read persisted hot-update intent before any eager confirmation. A replacement
+	// that drops the capability must not accidentally disarm its rollback watchdog.
+	var record nodeDeployRecord
+	found := false
+	var err error
+	if m.d.opts.Store != nil {
+		load, cancel := context.WithTimeout(ctx, 10*time.Second)
+		found, err = m.d.opts.Store.Setting(load, m.deployRecordKey(), &record)
+		cancel()
+		if err != nil {
+			m.d.logf("[%s] read confirmation guard: %v", m.cfg.ID, err)
+			return
+		}
+	}
 	confirmedVersion := ""
 	currentTarget := m.d.nodeTarget(info)
 	matchesCurrent := info.Version != "" && (info.Version == cfg.HubVersion || (currentTarget != "" && info.Version == currentTarget))
-	if info.NodeUpdate && peer != nil && !cfg.DevelopmentHold && matchesCurrent &&
+	if info.NodeUpdate && peer != nil && !cfg.DevelopmentHold && matchesCurrent && !record.HotUpdate && !nodeHas(info, nodeproto.NodeHotUpdate) && hotUpdateReady(info, nil) &&
 		m.d.CheckDevelopmentTarget(ctx, cfg.DevelopmentTarget) == nil {
 		if err := confirmNodeUpdate(ctx, peer, info.Version); err != nil {
 			m.d.logf("[%s] confirm connected node update: %v", m.cfg.ID, err)
@@ -812,22 +897,12 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 			confirmedVersion = info.Version
 		}
 	}
-	m.mu.Lock()
-	active, linked := m.deploying, m.rpcDeploymentLocked()
-	m.mu.Unlock()
-	if active {
-		return
-	}
 	if m.d.opts.Store == nil {
 		if matchesCurrent && (!info.NodeUpdate || confirmedVersion == info.Version) {
 			m.clearDeployErr()
 		}
 		return
 	}
-	var record nodeDeployRecord
-	load, cancel := context.WithTimeout(ctx, 10*time.Second)
-	found, err := m.d.opts.Store.Setting(load, m.deployRecordKey(), &record)
-	cancel()
 	if err != nil || !found {
 		if err != nil {
 			m.d.logf("[%s] load pending node update: %v", m.cfg.ID, err)
@@ -848,7 +923,7 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 		if record.State == "failed" {
 			matchesRecord := info.Version != "" && info.Version == record.Target
 			if (matchesRecord || matchesCurrent) && !(record.Development != nil && cfg.DevelopmentHold) {
-				if info.NodeUpdate && peer != nil && confirmedVersion != info.Version {
+				if info.NodeUpdate && peer != nil && confirmedVersion != info.Version && !record.HotUpdate && hotUpdateReady(info, &record) {
 					if cerr := confirmNodeUpdate(ctx, peer, info.Version); cerr != nil {
 						m.d.logf("[%s] confirm late node update: %v", m.cfg.ID, cerr)
 					} else {
@@ -879,7 +954,7 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 		}
 		return
 	}
-	if !linked {
+	if !linked || isMacBundleManaged(info) {
 		return
 	}
 	drainingNow := record.Phase == "draining" && matchesDrainingInfo(record, info)
@@ -888,7 +963,7 @@ func (m *Machine) nodeUpdateConnected(ctx context.Context, peer *rpc.Peer, info 
 	if !m.d.config().AutoUpdateNodes && info.Version != record.Target && !drainingNow {
 		return
 	}
-	installed := record.Phase == "restarting" || record.Phase == "confirming"
+	installed := record.Phase == "restarting" || record.Phase == "confirming" || record.Phase == "switching"
 	if (installed || record.Phase == "draining") && info.Version == record.Target {
 		// Running what it was sent: confirmed, whatever the target is now (a newer one, or one not known while the
 		// release site is away, is no reason to let the node roll a working update back; updateOnConnect moves it on).
@@ -941,6 +1016,9 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 	m.mu.Lock()
 	info := m.info // as it was last connected
 	m.mu.Unlock()
+	if isMacBundleManaged(info) {
+		return nil
+	}
 	pkg, known := m.d.resolvedPackageKnown(ctx, info)
 	if !known {
 		return errors.New("which build it should run is not known now (the release site does not answer): queued on its next connection instead")
@@ -951,4 +1029,49 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 	}
 	record := nodeDeployRecord{Development: pkg.development, Target: pkg.Version, State: "queued", Phase: "waiting_idle", At: time.Now().UTC()}
 	return m.saveDeployRecord(ctx, record)
+}
+
+// TriggerBundleUpdate asks a bundle-managed macOS node (mac_bundle_update_v1) to check for a Persona Link.app update.
+func (d *Devices) TriggerBundleUpdate(ctx context.Context, id, channel string) (proto.NodeUpdateTriggerBundleResult, error) {
+	if err := ctx.Err(); err != nil {
+		return proto.NodeUpdateTriggerBundleResult{}, err
+	}
+	m := d.machineByID(id)
+	if m == nil {
+		return proto.NodeUpdateTriggerBundleResult{}, errUnknownMachine
+	}
+	m.mu.Lock()
+	online, info := m.online, m.info
+	m.mu.Unlock()
+	if !online {
+		return proto.NodeUpdateTriggerBundleResult{}, i18n.Err("hub-machine.deploy_offline")
+	}
+	if !isMacBundleManaged(info) {
+		return proto.NodeUpdateTriggerBundleResult{}, errors.New("machine updates are not bundle-managed")
+	}
+	var res proto.NodeUpdateTriggerBundleResult
+	if err := m.call(ctx, nodeproto.MethodUpdateTriggerBundle, proto.NodeUpdateTriggerBundleParams{Channel: channel}, &res); err != nil {
+		return proto.NodeUpdateTriggerBundleResult{}, err
+	}
+	return res, nil
+}
+
+// No confirmation is sent on missing, partial or mismatched reattachment evidence:
+// leaving the transaction pending lets the node watchdog restore the old binary.
+func hotUpdateReady(info proto.NodeInfo, record *nodeDeployRecord) bool {
+	hot := nodeHas(info, nodeproto.NodeHotUpdate) || record != nil && record.HotUpdate
+	if !hot {
+		return true
+	}
+	if !nodeHas(info, nodeproto.NodeHotUpdate) || !info.Instance.Valid() || info.RunnersBefore == nil || info.RunnersReattached == nil {
+		return false
+	}
+	before, attached := *info.RunnersBefore, *info.RunnersReattached
+	if before < 0 || before != attached {
+		return false
+	}
+	if record != nil && record.HotUpdate {
+		return record.PreviousInstance != "" && info.Instance.ID != record.PreviousInstance && before >= record.RunnersBefore
+	}
+	return true
 }

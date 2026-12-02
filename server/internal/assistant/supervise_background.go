@@ -129,7 +129,7 @@ func (s *Service) noMainOriginFallback(cfg Settings, conversation string, g supe
 // entry. Such an entry stays queued for main instead of inventing a background grant. Persisted positive grants and
 // successful direct empty-To legacy deliveries retain their closeout permission.
 func (s *Service) restoredLegacyBackgroundNotice(cfg Settings, conversation string, g superviseSignal) bool {
-	return g.Todo != "" && !g.OriginOnly && g.To == conversation && !s.noMainOriginFallback(cfg, conversation, g)
+	return g.Kind != sigAgentSendReplies && g.Todo != "" && !g.OriginOnly && g.To == conversation && !s.noMainOriginFallback(cfg, conversation, g)
 }
 
 // rememberLegacyBackground records the tasks whose old notices were delivered or queued for this background
@@ -162,7 +162,7 @@ func (s *Service) rememberLegacyBackground(conversation string, list []supervise
 	for _, key := range keys {
 		r.st.LegacyBackground[key] = true
 	}
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 }
 
 // followUpWords tells the caller who follows a newly handed-out task: the caller when it supervises the task itself
@@ -217,7 +217,7 @@ func (s *Service) backgroundLost(ctx context.Context, old, to, web string) []sup
 	b.setQueuedLocked(old, nil)
 	b.mu.Unlock()
 	for i := range lost {
-		if lost[i].To == old {
+		if lost[i].To == old && lost[i].Kind != sigAgentSendReplies {
 			lost[i].To = "" // regather for main; never route unread work back to the retired conversation
 		}
 	}
@@ -274,7 +274,7 @@ func (s *Service) backgroundLost(ctx context.Context, old, to, web string) []sup
 				delete(r.st.Queue, old)
 			}
 		}
-		s.saveRelayLocked()
+		s.saveRelayBestEffortLocked()
 	}
 	if !keepOld {
 		delete(r.replacing, old)
@@ -439,6 +439,9 @@ func (s *Service) backgroundNeeded(ctx context.Context, cfg Settings, list []sup
 	}
 	cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID = probe, cfg.MachineID
 	for _, g := range list {
+		if g.Kind == sigAgentSendReplies {
+			continue
+		}
 		if legacy != "" && legacy != cfg.Main && g.To == legacy {
 			return true
 		}

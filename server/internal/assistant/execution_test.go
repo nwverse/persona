@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,7 +21,7 @@ import (
 func testDecl() execDecl {
 	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
 		machines: map[string]proto.MachineReadiness{}}
-	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtimes: []string{"claude", "codex"},
+	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged,
 		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages, proto.ProtocolOpenAIResponses},
 		Models: []proto.ChannelModel{
 			{Canonical: "m1", Efforts: []string{"low", "high"}, Edges: []proto.ChannelEdge{
@@ -29,7 +30,7 @@ func testDecl() execDecl {
 			{Canonical: "m-exp", Edges: []proto.ChannelEdge{
 				{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeNative},
 				{Protocol: proto.ProtocolOpenAIResponses, Tier: proto.EdgeBridgedExperimental, Warnings: []string{"tool calls may be dropped"}}}},
-		}, Aliases: []string{"gw-claude", "gw-codex"}}
+		}}
 	d.machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude", "codex"},
 		Channels: []string{"gw"}}
 	d.machines["m2"] = proto.MachineReadiness{Machine: "m2", Online: true, Known: true, Runtimes: []string{"claude"}}
@@ -37,6 +38,7 @@ func testDecl() execDecl {
 		{name: "gw-claude", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw"}},
 		{name: "gw-codex", spec: proto.ExecutionSpec{Runtime: "codex", Channel: "gw"}},
 	}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
 	return d
 }
 
@@ -142,7 +144,7 @@ func TestEffortClampedAndSuffixFolded(t *testing.T) {
 	if models[1].Canonical != "solo-high" {
 		t.Fatalf("an id whose base is not listed is a model of its own: %+v", models[1])
 	}
-	ch := proto.ChannelSupply{Name: "s", Kind: proto.ChannelManaged, Runtimes: []string{"pi"},
+	ch := proto.ChannelSupply{Name: "s", Kind: proto.ChannelManaged, Runtime: "pi",
 		Endpoints: []proto.WireProtocol{proto.ProtocolOpenAIChat}, Models: models}
 	d.channels["s"] = ch
 	d.runtimes["pi"] = proto.RuntimeCapability{Runtime: "pi", Protocols: []proto.WireProtocol{proto.ProtocolOpenAIChat}}
@@ -150,6 +152,120 @@ func TestEffortClampedAndSuffixFolded(t *testing.T) {
 	v = d.judge(proto.ExecutionSpec{Runtime: "pi", Channel: "s", Model: "m-high"}, "")
 	if v.blocked() || v.spec.Model != "m" || v.spec.Effort != "high" || v.wireModel != "m-high" {
 		t.Fatalf("suffix model = %+v", v)
+	}
+}
+
+// A Claude model no one gave thinking levels (a gateway's list, a launcher set up only through its env, whose alias
+// names the model) is offered at every level the catalog knows for it, in any spelling, rather than once at its
+// default: the model panel offered Opus 5.5 at "Automatic" alone. A model the catalog does not know, one that takes no
+// level, a launcher that names no model and a runtime that takes no level are judged once, as before.
+func TestVerdictsOfferTheCatalogsLevelsForAModelWithoutItsOwn(t *testing.T) {
+	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
+		machines: map[string]proto.MachineReadiness{}}
+	messages := []proto.WireProtocol{proto.ProtocolAnthropicMessages}
+	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude", Endpoints: messages,
+		Models: []proto.ChannelModel{
+			{Canonical: "claude-opus-5-5[1m]", Name: "Opus 5.5"},
+			{Canonical: "vendor/claude-opus-5-5-20261101"},
+			{Canonical: "relay-large", DefaultEffort: "high"},
+			{Canonical: "claude-opus-5", EffortWire: &proto.EffortWire{Via: proto.EffortNone}},
+		}}
+	d.channels["omp-gw"] = proto.ChannelSupply{Name: "omp-gw", Kind: proto.ChannelManaged, Runtime: "omp", Endpoints: messages,
+		Models: []proto.ChannelModel{{Canonical: "claude-opus-5-5"}}}
+	for _, name := range []string{"shell:work", "shell:plain"} {
+		d.channels[name] = proto.ChannelSupply{Name: name, Kind: proto.ChannelExternalShell, Runtime: "claude"}
+	}
+	d.machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude", "omp"},
+		Channels: []string{"gw", "omp-gw", "shell:work", "shell:plain"}}
+	d.aliases = []execAlias{
+		{name: "work", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "shell:work", Model: "claude-opus-5-5[1m]"}},
+		{name: "plain", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "shell:plain"}},
+	}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
+
+	got := map[string][]string{}
+	for _, v := range d.verdicts("m1", i18n.Lang("en")) {
+		if !v.Recommended {
+			t.Fatalf("not recommended: %+v", v)
+		}
+		key := v.Spec.Channel + " " + v.Spec.Model
+		got[key] = append(got[key], v.Spec.Effort)
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5[1m]":             all,
+		"gw vendor/claude-opus-5-5-20261101": all,
+		"shell:work claude-opus-5-5[1m]":     all,
+		"gw relay-large":                     {"high"},
+		"gw claude-opus-5":                   {""},
+		"omp-gw claude-opus-5-5":             {""},
+		"shell:plain ":                       {""},
+	} {
+		if !slices.Equal(got[key], want) {
+			t.Errorf("%s: efforts %q, want %q", key, got[key], want)
+		}
+	}
+}
+
+// A managed provider model saved with NoEffort: true carries EffortWire{Via: EffortNone} into ChannelModel so verdicts
+// judge it once without catalog effort backfill and explicit effort requests warn as ignored. The reverse projection
+// (storedChannel.providerModels) preserves EffortNone as ProviderModel.NoEffort.
+func TestChannelModelsAndVerdictsHonorNoEffort(t *testing.T) {
+	models := channelModels([]proto.ProviderModel{
+		{ID: "claude-opus-5-5", NoEffort: true},
+		{ID: "claude-sonnet-5", NoEffort: true, Efforts: []string{"low"}, DefaultEffort: "low"},
+		{ID: "claude-opus-5"},
+	}, proto.ProtocolAnthropicMessages)
+	if len(models) != 3 {
+		t.Fatalf("models = %+v", models)
+	}
+	for _, idx := range []int{0, 1} {
+		m := models[idx]
+		if m.EffortWire == nil || m.EffortWire.Via != proto.EffortNone || len(m.Efforts) != 0 || m.DefaultEffort != "" {
+			t.Errorf("channelModels[%d] (%s) = %+v, want EffortWire{Via: none} and empty efforts", idx, m.Canonical, m)
+		}
+	}
+	if m := models[2]; m.EffortWire != nil || len(m.Efforts) != 0 {
+		t.Errorf("channelModels[2] (%s) = %+v, want unknown efforts (nil EffortWire)", m.Canonical, m)
+	}
+
+	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
+		machines: map[string]proto.MachineReadiness{}}
+	d.channels["gw"] = proto.ChannelSupply{Name: "gw", Kind: proto.ChannelManaged, Runtime: "claude",
+		Endpoints: []proto.WireProtocol{proto.ProtocolAnthropicMessages}, Models: models}
+	d.machines["m1"] = proto.MachineReadiness{Machine: "m1", Online: true, Known: true, Runtimes: []string{"claude"},
+		Channels: []string{"gw"}}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
+
+	got := map[string][]string{}
+	for _, v := range d.verdicts("m1", i18n.Lang("en")) {
+		key := v.Spec.Channel + " " + v.Spec.Model
+		got[key] = append(got[key], v.Spec.Effort)
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5": {""},
+		"gw claude-sonnet-5": {""},
+		"gw claude-opus-5":   all,
+	} {
+		if !slices.Equal(got[key], want) {
+			t.Errorf("%s: verdicts efforts %q, want %q", key, got[key], want)
+		}
+	}
+	if v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "claude-opus-5-5", Effort: "high"}, "m1"); v.wireEffort != "" || !slices.Contains(reasonCodes(v), proto.ReasonEffortIgnored) {
+		t.Errorf("judge explicit effort on NoEffort model = %+v, want ReasonEffortIgnored and empty wireEffort", v)
+	}
+
+	ch := storedChannel{
+		Name: "ch",
+		Models: []proto.ChannelModel{
+			{Canonical: "claude-opus-5-5", EffortWire: &proto.EffortWire{Via: proto.EffortNone}},
+			{Canonical: "claude-opus-5"},
+		},
+	}
+	pms := ch.providerModels()
+	if len(pms) != 2 || !pms[0].NoEffort || len(pms[0].Efforts) != 0 || pms[1].NoEffort {
+		t.Errorf("storedChannel.providerModels() = %+v, want [0].NoEffort=true and [1].NoEffort=false", pms)
 	}
 }
 
@@ -167,8 +283,8 @@ func TestSharedChannelAliases(t *testing.T) {
 		t.Fatal(code, raw)
 	}
 	list := s.storedLaunchers(ctx)
-	if len(list) != 2 {
-		t.Fatalf("aliases = %+v", list)
+	if len(list) != 3 || list[2].Name != "gw-omp" || list[2].Agent != "omp" {
+		t.Fatalf("aliases = %+v, want the two named ones and omp, which speaks Messages too", list)
 	}
 	for _, l := range list {
 		if l.channelAlias != "gw" || l.Channel != "gw" || l.KeySealed == "" || l.KeySealed != list[0].KeySealed || l.BaseURL != "https://gw.example.com" {
@@ -195,16 +311,22 @@ func TestSharedChannelAliases(t *testing.T) {
 	if code != 200 || strings.Contains(body, fakeKey) || strings.Contains(body, "key_sealed") || !strings.Contains(body, `"has_key":true`) {
 		t.Fatalf("channel view = %d %s", code, body)
 	}
-	// A runtime that speaks none of the channel's protocols can't be bound.
-	bad := strings.Replace(testChannel, `"runtime":"codex"`, `"runtime":"agy"`, 1)
-	if code, body := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", bad); code != 400 {
-		t.Fatalf("agy on a Messages/Responses channel = %d %s", code, body)
+	// A channel no runtime speaks runs nothing and is refused.
+	if code, body := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/acp", `{"base_url":"https://acp.example.com","endpoints":["acp_native"]}`); code != 400 {
+		t.Fatalf("a channel nothing runs on = %d %s", code, body)
+	}
+	// Saved again without bindings (a newer client), the names stay.
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", `{"base_url":"https://gw.example.com","endpoints":[{"protocol":"anthropic_messages"},{"protocol":"openai_responses"}],"models":[{"canonical":"m1","efforts":["low","high"]}]}`); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if l, ok := s.managedNamed(ctx, "gw-codex"); !ok || l.Model != "m1" {
+		t.Fatalf("gw-codex after a save without bindings = %+v %v", l, ok)
 	}
 	if code, body := launcherCall(t, mux, "GET", "/api/v1/execution/catalog", ""); code != 200 || !strings.Contains(body, `"launcher":"gw-codex"`) {
 		t.Fatalf("catalog = %d %s", code, body)
 	}
 	code, body = launcherCall(t, mux, "POST", "/api/v1/execution/validate", `{"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`)
-	if code != 200 || !strings.Contains(body, `"launcher":"gw-codex"`) || !strings.Contains(body, `"level":"allowed"`) {
+	if code != 200 || strings.Contains(body, `"launcher"`) || !strings.Contains(body, `"level":"allowed"`) {
 		t.Fatalf("validate = %d %s", code, body)
 	}
 }
@@ -268,10 +390,10 @@ func TestChannelQuotaHeadroom(t *testing.T) {
 	s, d := routingRig(t)
 	ctx := context.Background()
 	now := time.Date(2026, 11, 27, 7, 0, 0, 0, time.UTC)
-	in := proto.ChannelConfig{Name: "gw", BaseURL: "https://gw.example.com", Endpoints: []proto.WireProtocol{proto.ProtocolOpenAIResponses},
-		Quota:    &proto.ChannelQuota{Source: "pool-a", Provider: "codex"},
-		Models:   []proto.ChannelModel{{Canonical: "gpt-x", QuotaPool: "gpt"}},
-		Bindings: []proto.ChannelBinding{{Runtime: "codex", Alias: "gw-codex"}}}
+	in := proto.ChannelConfig{Name: "gw", BaseURL: "https://gw.example.com", Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+		Quota:          &proto.ChannelQuota{Source: "pool-a", Provider: "codex"},
+		Models:         []proto.ChannelModel{{Canonical: "gpt-x", QuotaPool: "gpt"}},
+		LegacyBindings: []proto.LegacyChannelBinding{{Runtime: "codex", Alias: "gw-codex"}}}
 	if err := s.saveChannel(ctx, in, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +426,7 @@ func TestFourDimensionsProjectOntoLaunchers(t *testing.T) {
 	if err := s.projectTiers(ctx, tiers); err != nil {
 		t.Fatal(err)
 	}
-	if tiers["dev"].Launcher != "gw-codex" || tiers["old"].Runtime != "" {
+	if tiers["dev"].Launcher != "gw-codex" || tiers["old"].Runtime != "" || tiers["old"].Launcher != "gw-claude" {
 		t.Fatalf("projected = %+v", tiers)
 	}
 	if err := s.projectTiers(ctx, map[string]ModelTier{"x": {Runtime: "agy", Channel: "gw"}}); err == nil {
@@ -318,9 +440,52 @@ func TestFourDimensionsProjectOntoLaunchers(t *testing.T) {
 	if w := p.wire(); w.Runtime != "codex" || w.Channel != "gw" || w.Launcher != "gw-codex" {
 		t.Fatalf("pick wire = %+v", w)
 	}
-	in, err := s.projectPick(ctx, "sid", "", proto.ModelPick{Launcher: "gw-claude", Channel: "other"})
-	if err != nil || in.Runtime != "claude" || in.Channel != "gw" {
-		t.Fatalf("a launcher wins over the dimensions given: %+v %v", in, err)
+	// The spec is the identity: given with a launcher, the dimensions win and the launcher is their alias.
+	in, err := s.projectPick(ctx, "sid", "", proto.ModelPick{Launcher: "gw-claude", Runtime: "codex", Channel: "gw"})
+	if err != nil || in.Runtime != "codex" || in.Channel != "gw" || in.Launcher != "gw-codex" {
+		t.Fatalf("the dimensions win over a launcher given: %+v %v", in, err)
+	}
+	// A launcher alone (an older client) is read as the spec it stands for.
+	if in, err = s.projectPick(ctx, "sid", "", proto.ModelPick{Launcher: "gw-claude", Model: "m1"}); err != nil ||
+		in.Runtime != "claude" || in.Channel != "gw" || in.Model != "m1" {
+		t.Fatalf("a launcher alone = %+v %v", in, err)
+	}
+	if _, err = s.projectPick(ctx, "sid", "", proto.ModelPick{Launcher: "gw-claude", Channel: "other"}); err == nil {
+		t.Fatal("an unknown channel was picked through a launcher")
+	}
+}
+
+// A spec keeps its canonical model in every record; the upstream's id (an effort carried as its suffix) and the alias
+// are made only where a turn goes out to a computer, beside the spec as "exec".
+func TestSpecGoesOutAsExecTurn(t *testing.T) {
+	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
+		machines: map[string]proto.MachineReadiness{}}
+	d.channels["ag"] = proto.ChannelSupply{Name: "ag", Kind: proto.ChannelManaged,
+		Endpoints:   []proto.WireProtocol{proto.ProtocolAnthropicMessages},
+		ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
+		Models: []proto.ChannelModel{{Canonical: "gemini-4-neon", Efforts: []string{"high", "xhigh"},
+			EffortWire: &proto.EffortWire{Via: proto.EffortModelSuffix}}}}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
+	d.aliases = []execAlias{{name: "ag", spec: proto.ExecutionSpec{Runtime: "claude", Channel: "ag"}}}
+	p, err := d.projectSpec("", proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon-xhigh"}, "")
+	if err != nil || p.spec.Model != "gemini-4-neon" || p.spec.Effort != "xhigh" || p.launcher != "ag" {
+		t.Fatalf("projected = %+v %v", p, err)
+	}
+	out, ok := d.execTurnOf(p.spec)
+	if !ok || out.launcher != "ag" || !out.folded || out.turn.WireModel != "gemini-4-neon-xhigh" || out.turn.WireEffort != "" ||
+		out.turn.Spec != (proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon", Effort: "xhigh"}) {
+		t.Fatalf("exec turn = %+v %v", out, ok)
+	}
+	if _, err := d.projectSpec("", proto.ExecutionSpec{Runtime: "codex", Channel: "ag"}, ""); err == nil {
+		t.Fatal("codex has no protocol on ag, yet projected")
+	}
+	if _, ok := d.execTurnOf(proto.ExecutionSpec{Model: "m"}); ok {
+		t.Fatal("a pick without a spec went out as one")
+	}
+	// No alias runs the pair: nothing to start it with on a computer.
+	d.aliases = nil
+	if _, err := d.projectSpec("", proto.ExecutionSpec{Runtime: "claude", Channel: "ag"}, ""); err == nil {
+		t.Fatal("a pair no alias runs was projected")
 	}
 }
 
@@ -334,10 +499,10 @@ func TestLastGoodKeptAndRestorable(t *testing.T) {
 		t.Fatalf("restore with none = %d %s", code, body)
 	}
 	at := time.Date(2026, 11, 27, 8, 0, 0, 0, time.UTC)
-	g := proto.LastGoodSpec{Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1"}, Launcher: "gw-claude", Machine: "server", At: at}
+	g := proto.LastGoodSpec{Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "m1"}, Machine: "server", At: at}
 	s.keepLastGood(ctx, "sid-1", g)
 	var stored map[string]proto.LastGoodSpec
-	if _, err := s.store().Setting(ctx, lastGoodKey, &stored); err != nil || stored["sid-1"].Launcher != "gw-claude" {
+	if _, err := s.store().Setting(ctx, lastGoodKey, &stored); err != nil || stored["sid-1"].Spec.Channel != "gw" {
 		t.Fatalf("stored = %+v %v", stored, err)
 	}
 	// The same execution a minute later is not written again.
@@ -348,7 +513,7 @@ func TestLastGoodKeptAndRestorable(t *testing.T) {
 		t.Fatalf("rewritten for the same execution: %+v", got)
 	}
 	code, body := launcherCall(t, mux, "GET", "/api/v1/assistant/conversations/sid-1/model/last-good", "")
-	if code != 200 || !strings.Contains(body, `"launcher":"gw-claude"`) {
+	if code != 200 || !strings.Contains(body, `"channel":"gw"`) || strings.Contains(body, `"launcher"`) {
 		t.Fatalf("kept = %d %s", code, body)
 	}
 	// Restoring goes through every check of a pick: sid-1 is no assistant conversation here, so nothing is picked.
@@ -378,5 +543,334 @@ func TestTheChannelsSealedFieldsAreReSealed(t *testing.T) {
 	}
 	if got := persistedLaunchers(nil); got == nil {
 		t.Fatal("persistedLaunchers(nil) must store an empty list, not null")
+	}
+}
+
+// The model policy: fixed refuses an unlisted model, passthrough runs it with a notice; an old channel without a
+// policy reads as passthrough with no models and fixed with some.
+func TestChannelModelPolicy(t *testing.T) {
+	d := testDecl()
+	if v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "other"}, ""); !v.blocked() || reasonCodes(v)[0] != proto.ReasonModelNotOffered {
+		t.Fatalf("listed models without a policy are fixed: %+v", v)
+	}
+	gw := d.channels["gw"]
+	gw.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough}
+	d.channels["gw"] = gw
+	v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "other"}, "")
+	if v.blocked() || v.level() != proto.CombinationNotice || !slices.Contains(reasonCodes(v), proto.ReasonModelUnlisted) || v.wireModel != "other" {
+		t.Fatalf("passthrough = %+v", v)
+	}
+	if got := proto.EffectiveModelPolicy(nil, nil); got != proto.ModelPolicyPassthrough {
+		t.Fatalf("no models, no policy = %s", got)
+	}
+}
+
+// Claude Code on a gateway that serves Gemini over Messages: the protocols meet, the families do not, so it is an
+// experimental bridge (allowed, with a notice); the effort travels as the model id's suffix and not as --effort.
+func TestCrossFamilyBridgeAndSuffixEffort(t *testing.T) {
+	d := execDecl{runtimes: mergeRuntimeCaps(builtinRuntimeCaps(), nil), channels: map[string]proto.ChannelSupply{},
+		machines: map[string]proto.MachineReadiness{}}
+	d.channels["ag"] = proto.ChannelSupply{Name: "ag", Kind: proto.ChannelManaged,
+		Endpoints:   []proto.WireProtocol{proto.ProtocolAnthropicMessages, proto.ProtocolOpenAIResponses, proto.ProtocolGeminiNative},
+		ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
+		Models: []proto.ChannelModel{{Canonical: "gemini-4-neon", Efforts: []string{"high", "xhigh"},
+			EffortWire: &proto.EffortWire{Via: proto.EffortModelSuffix, Map: map[string]string{"xhigh": "gemini-4-neon-xhigh"}}}}}
+	d.channels = runnableRuntimes(d.channels, d.runtimes)
+	if got := d.channels["ag"].Runtimes; !slices.Equal(got, []string{"agy", "claude", "codex", "omp"}) {
+		t.Fatalf("runtimes by protocol = %v", got)
+	}
+	v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon", Effort: "xhigh"}, "")
+	if v.blocked() || v.tier != proto.EdgeBridgedExperimental || !slices.Contains(reasonCodes(v), proto.ReasonBridgedExperimental) ||
+		v.wireModel != "gemini-4-neon-xhigh" || v.wireEffort != "" || v.launcher != "" {
+		t.Fatalf("claude running gemini = %+v", v)
+	}
+	if v := d.judge(proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon-high"}, ""); v.spec.Model != "gemini-4-neon" ||
+		v.spec.Effort != "high" || v.wireModel != "gemini-4-neon-high" {
+		t.Fatalf("a suffixed id = %+v", v)
+	}
+	if v := d.judge(proto.ExecutionSpec{Runtime: "agy", Channel: "ag", Model: "gemini-4-neon"}, ""); v.tier == proto.EdgeBridgedExperimental || v.blocked() {
+		t.Fatalf("agy running gemini = %+v", v)
+	}
+	if v := d.resolve(proto.ExecutionSpec{Channel: "ag", Model: "gemini-4-neon"}, ""); v.spec.Runtime != "agy" {
+		t.Fatalf("resolve prefers the family's own runtime: %+v", v)
+	}
+	if v := d.judge(proto.ExecutionSpec{Runtime: "pi", Channel: "ag"}, ""); reasonCodes(v)[0] != proto.ReasonRuntimeUnmanaged {
+		t.Fatalf("an unmanaged runtime = %+v", v)
+	}
+}
+
+// Four launchers of the same gateway (Claude Code, Codex, Antigravity, a direct Messages API) fold into one channel of
+// three protocols: their names stay their runtimes' aliases, their addresses their protocols'.
+func TestReplaceLaunchersMergesIntoOneMultiProtocolChannel(t *testing.T) {
+	s, mux := launcherTestService(t)
+	ctx := context.Background()
+	for _, l := range []string{
+		`{"name":"gate","base_url":"https://gate.example.com","model":"m1","small_model":"m1-small","compact_window":150000,"api_key":"` + fakeKey + `"}`,
+		`{"name":"gate-codex","agent":"codex","base_url":"https://gate.example.com/v1","model":"gpt-x","args":["--search"],"api_key":"` + fakeKey + `"}`,
+		`{"name":"agy-gate","agent":"agy","base_url":"https://gate.example.com/gemini","model":"gemini-4-neon","api_key":"` + fakeKey + `"}`,
+		`{"name":"gate_api","kind":"api","api":"messages","base_url":"https://gate.example.com","model":"m1","api_key":"` + fakeKey + `"}`,
+	} {
+		if code, raw := launcherCall(t, mux, "POST", "/api/v1/launchers", l); code != 200 {
+			t.Fatal(code, raw)
+		}
+	}
+	body := `{"base_url":"https://gate.example.com","endpoints":[{"protocol":"anthropic_messages"},{"protocol":"openai_responses"},{"protocol":"gemini_native"}],
+		"model_policy":{"mode":"passthrough"},"replace_launchers":["gate","gate-codex","agy-gate","gate_api"]}`
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gate", body); code != 200 {
+		t.Fatal(code, raw)
+	}
+	want := map[string]string{"gate": "https://gate.example.com", "gate-codex": "https://gate.example.com/v1",
+		"agy-gate": "https://gate.example.com/gemini", "gate_api": "https://gate.example.com"}
+	for name, url := range want {
+		l, ok := s.managedNamed(ctx, name)
+		if !ok || l.channelAlias != "gate" || l.BaseURL != url || l.KeySealed == "" {
+			t.Fatalf("%s = %+v %v", name, l, ok)
+		}
+	}
+	if l, _ := s.managedNamed(ctx, "gate_api"); l.Kind != "api" {
+		t.Fatalf("the direct API stays one: %+v", l)
+	}
+	// The launch tuning of each folded launcher lives on in its alias, so older computers start it as before.
+	if l, _ := s.managedNamed(ctx, "gate"); l.SmallModel != "m1-small" || l.CompactWindow != 150000 {
+		t.Fatalf("claude alias lost its tuning: %+v", l.ManagedLauncher)
+	}
+	if l, _ := s.managedNamed(ctx, "gate-codex"); !slices.Equal(l.Args, []string{"--search"}) {
+		t.Fatalf("codex alias lost its args: %+v", l.ManagedLauncher)
+	}
+	if l, _ := s.managedNamed(ctx, "gate-omp"); l.SmallModel != "" || l.CompactWindow != 0 || len(l.Args) != 0 {
+		t.Fatalf("a runtime never folded takes no other runtime's tuning: %+v", l.ManagedLauncher)
+	}
+	// Saving the channel again, as an older client does with bindings naming only the alias, keeps the tuning.
+	resave := `{"base_url":"https://gate.example.com","endpoints":[{"protocol":"anthropic_messages"},{"protocol":"openai_responses"},{"protocol":"gemini_native"}],
+		"model_policy":{"mode":"passthrough"},"bindings":[{"runtime":"claude","alias":"gate"},{"runtime":"codex","alias":"gate-codex"}]}`
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gate", resave); code != 200 {
+		t.Fatal(code, raw)
+	}
+	if l, _ := s.managedNamed(ctx, "gate"); l.SmallModel != "m1-small" || l.CompactWindow != 150000 {
+		t.Fatalf("a resave dropped claude's tuning: %+v", l.ManagedLauncher)
+	}
+	if l, _ := s.managedNamed(ctx, "gate-codex"); !slices.Equal(l.Args, []string{"--search"}) {
+		t.Fatalf("a resave dropped codex's args: %+v", l.ManagedLauncher)
+	}
+	if l, ok := s.managedNamed(ctx, "gate-omp"); !ok || l.Agent != "omp" {
+		t.Fatalf("omp speaks Messages and runs on the channel too: %+v %v", l, ok)
+	}
+	d := s.execDecl(ctx)
+	if sup := d.channels["gate"]; sup.Runtime != "" || !slices.Equal(sup.Runtimes, []string{"agy", "claude", "codex", "omp"}) {
+		t.Fatalf("one channel, every runtime by protocol: %+v", sup)
+	}
+	// A second launcher of a runtime already folded is refused.
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"gate2","base_url":"https://gate.example.com","model":"m1"}`); code != 200 {
+		t.Fatal(code, raw)
+	}
+	again := strings.Replace(body, `"replace_launchers":["gate","gate-codex","agy-gate","gate_api"]`, `"replace_launchers":["gate2"]`, 1)
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gate", strings.Replace(again, `"replace_launchers":["gate2"]`, `"replace_launchers":["gate2","gate2"]`, 1)); code != 400 {
+		t.Fatalf("folded twice = %d %s", code, raw)
+	}
+}
+
+// The alias an older computer reads carries the launch tuning kept for its slot, and keepAliasName keeps it when a
+// name without tuning replaces it.
+func TestChannelAliasKeepsLaunchTuning(t *testing.T) {
+	caps := mergeRuntimeCaps(builtinRuntimeCaps(), nil)
+	c := storedChannel{Name: "gw", BaseURL: "https://gw.example.com",
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}, {Protocol: proto.ProtocolOpenAIResponses}}}
+	c.keepAliasName(channelAliasName{Runtime: "claude", Name: "gw", SmallModel: "s", CompactWindow: 120000})
+	c.keepAliasName(channelAliasName{Runtime: "codex", Name: "gw-cx", Args: []string{"--x"}})
+	c.keepAliasName(channelAliasName{Runtime: "claude", Name: "gw", Model: "m2"})
+	got := map[string]storedLauncher{}
+	for _, r := range c.runs(caps) {
+		got[r.Name] = c.alias(r)
+	}
+	if l := got["gw"]; l.SmallModel != "s" || l.CompactWindow != 120000 || l.Model != "m2" {
+		t.Fatalf("claude alias = %+v", l.ManagedLauncher)
+	}
+	if l := got["gw-cx"]; !slices.Equal(l.Args, []string{"--x"}) || l.SmallModel != "" {
+		t.Fatalf("codex alias = %+v", l.ManagedLauncher)
+	}
+	got["gw-cx"].Args[0] = "changed"
+	if r := c.AliasNames[slices.IndexFunc(c.AliasNames, func(n channelAliasName) bool { return n.Name == "gw-cx" })]; r.Args[0] != "--x" {
+		t.Fatalf("the alias shares the channel's args: %+v", r)
+	}
+}
+
+// A channel stored with bindings (before endpoints had fields) reads as endpoints and alias names: the names, the
+// per-binding Base URL and a direct API binding all survive.
+func TestLegacyStoredBindingsRead(t *testing.T) {
+	caps := mergeRuntimeCaps(builtinRuntimeCaps(), nil)
+	var c storedChannel
+	raw := `{"name":"gw","base_url":"https://gw.example.com","endpoints":["anthropic_messages","openai_responses"],
+		"bindings":[{"runtime":"codex","alias":"gw-cx","base_url":"https://gw.example.com/v1"},{"api":"messages","alias":"gw-api","runtime":""}]}`
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	runs := c.runs(caps)
+	names := map[string]channelRun{}
+	for _, r := range runs {
+		names[r.Name] = r
+	}
+	if r := names["gw-cx"]; r.Runtime != "codex" || r.baseURL != "https://gw.example.com/v1" {
+		t.Fatalf("codex = %+v (%+v)", r, runs)
+	}
+	if r := names["gw-api"]; r.API != "messages" || r.protocol != proto.ProtocolAnthropicMessages {
+		t.Fatalf("direct API = %+v", r)
+	}
+	if _, ok := names["gw-claude"]; !ok {
+		t.Fatalf("claude speaks Messages and runs under the default name: %+v", runs)
+	}
+	v := c.view(caps)
+	if out, _ := json.Marshal(v); strings.Contains(string(out), `"bindings"`) || len(v.Aliases) != len(runs) {
+		t.Fatalf("view = %s", out)
+	}
+}
+
+func TestCatalogHydratesNativeModelsAndAssistantPurpose(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	f.devices = []Device{{ID: "server", Name: "Mac Studio", Online: true, Reachable: true, ClaudeVersion: "2.1.0"}}
+	setSeen := func(ls []proto.Launcher) {
+		s.models.zshrcMu.Lock()
+		s.models.zshrc = map[string][]proto.Launcher{"server": ls}
+		s.models.zshrcSync = map[string]LauncherSync{"server": {Machine: "server", Name: "Mac Studio"}}
+		s.models.zshrcMu.Unlock()
+	}
+	setSeen([]proto.Launcher{
+		{Name: "claude", Agent: "claude", Assistant: true},
+		{Name: "codex", Agent: "codex", Assistant: true},
+		{Name: "agy", Agent: "agy", Assistant: false},
+		{Name: "omp", Agent: "omp", Assistant: false},
+	})
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+		var req struct{ Name string }
+		_ = json.Unmarshal(raw, &req)
+		if req.Name == "codex" {
+			return proto.LauncherModels{
+				Agent: "codex",
+				Models: []proto.AgentModel{
+					{ID: "gpt-6.2-sol", Name: "GPT-6.2 Sol", Default: true, Efforts: []string{"low", "medium", "high", "ultra"}, DefaultEffort: "low"},
+					{ID: "gpt-6.1-terra", Name: "GPT-6.1 Terra", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+				},
+			}, nil
+		}
+		return proto.LauncherModels{
+			Agent: "claude",
+			Models: []proto.AgentModel{
+				{ID: "claude-opus-4-6", Name: "Claude Opus 4.6", Efforts: []string{"low", "high", "max"}},
+				{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"},
+			},
+		}, nil
+	})
+	for _, launcher := range []string{"codex", "claude"} {
+		if _, err := s.askLauncherModels(ctx, "server", launcher, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, body := launcherCall(t, s, "GET", "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	if code != 200 {
+		t.Fatalf("catalog = %d %s", code, body)
+	}
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil {
+		t.Fatal(err)
+	}
+	var nativeCodex *proto.ChannelSupply
+	for i := range cat.Channels {
+		if cat.Channels[i].Name == proto.NativeChannel("codex") {
+			nativeCodex = &cat.Channels[i]
+			break
+		}
+	}
+	if nativeCodex == nil || len(nativeCodex.Models) != 2 {
+		t.Fatalf("native:codex channel = %+v", nativeCodex)
+	}
+	if nativeCodex.Models[0].Canonical != "gpt-6.2-sol" || nativeCodex.Models[0].Name != "GPT-6.2 Sol" || nativeCodex.Models[0].DefaultEffort != "low" ||
+		!slices.Equal(nativeCodex.Models[0].Efforts, []string{"low", "medium", "high", "ultra"}) {
+		t.Fatalf("hydrated codex model = %+v", nativeCodex.Models[0])
+	}
+	if nativeCodex.ModelPolicy == nil || nativeCodex.ModelPolicy.Mode != proto.ModelPolicyPassthrough {
+		t.Fatalf("native:codex policy = %+v, want passthrough", nativeCodex.ModelPolicy)
+	}
+
+	var solEfforts []string
+	var agyVerdict, ompVerdict, claudeHaiku *proto.CombinationVerdict
+	for i := range cat.Verdicts {
+		c := &cat.Verdicts[i]
+		if c.Spec.Channel == proto.NativeChannel("codex") && c.Spec.Model == "gpt-6.2-sol" && c.Recommended {
+			solEfforts = append(solEfforts, c.Spec.Effort)
+		}
+		if c.Spec.Channel == proto.NativeChannel("claude") && c.Spec.Model == "claude-haiku-4-5" {
+			claudeHaiku = c
+		}
+		if c.Spec.Runtime == "agy" {
+			agyVerdict = c
+		}
+		if c.Spec.Runtime == "omp" {
+			ompVerdict = c
+		}
+	}
+	if !slices.Equal(solEfforts, []string{"low", "medium", "high", "ultra"}) {
+		t.Fatalf("expanded codex efforts = %v", solEfforts)
+	}
+	if claudeHaiku == nil || claudeHaiku.Level != proto.CombinationAllowed || claudeHaiku.Spec.Effort != "" {
+		t.Fatalf("claude haiku without efforts = %+v", claudeHaiku)
+	}
+	if agyVerdict == nil || agyVerdict.Level != proto.CombinationBlocked || agyVerdict.Recommended || len(agyVerdict.Reasons) == 0 || agyVerdict.Reasons[0].Code != proto.ReasonNotAssistantCapable {
+		t.Fatalf("disconnected agy in assistant catalog = %+v", agyVerdict)
+	}
+	if len(agyVerdict.Alternatives) == 0 || !slices.ContainsFunc(agyVerdict.Alternatives, func(alt proto.ExecutionSpec) bool {
+		return alt.Runtime == "codex" || alt.Runtime == "claude"
+	}) {
+		t.Fatalf("disconnected agy alternatives = %+v, want runnable assistant alternatives", agyVerdict.Alternatives)
+	}
+	if ompVerdict == nil || ompVerdict.Level != proto.CombinationBlocked || ompVerdict.Reasons[0].Code != proto.ReasonNotAssistantCapable {
+		t.Fatalf("omp in assistant catalog = %+v", ompVerdict)
+	}
+
+	// Custom unlisted model on passthrough hydrated native:codex runs with notice, not blocked as model_not_offered.
+	code, body = launcherCall(t, s, "POST", "/api/v1/execution/validate", `{"spec":{"runtime":"codex","channel":"native:codex","model":"custom-model"},"machine":"server","purpose":"assistant"}`)
+	if code != 200 {
+		t.Fatal(code, body)
+	}
+	var customVerdict proto.CombinationVerdict
+	if err := json.Unmarshal([]byte(body), &customVerdict); err != nil {
+		t.Fatal(err)
+	}
+	if customVerdict.Level == proto.CombinationBlocked {
+		t.Fatalf("unlisted model on native:codex blocked = %+v", customVerdict)
+	}
+
+	// Disconnected agy validates as blocked with assistant alternatives when purpose=assistant, allowed otherwise.
+	code, body = launcherCall(t, s, "POST", "/api/v1/execution/validate", `{"spec":{"runtime":"agy","channel":"native:agy"},"machine":"server","purpose":"assistant"}`)
+	if code != 200 {
+		t.Fatal(code, body)
+	}
+	var v proto.CombinationVerdict
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Level != proto.CombinationBlocked || len(v.Reasons) == 0 || v.Reasons[0].Code != proto.ReasonNotAssistantCapable || len(v.Alternatives) == 0 {
+		t.Fatalf("validate agy assistant = %+v", v)
+	}
+	code, body = launcherCall(t, s, "POST", "/api/v1/execution/validate", `{"spec":{"runtime":"agy","channel":"native:agy"},"machine":"server"}`)
+	if code != 200 {
+		t.Fatal(code, body)
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil || v.Level != proto.CombinationAllowed {
+		t.Fatalf("validate agy without purpose = %+v (%v)", v, err)
+	}
+
+	// When companion connects (Assistant: true), agy becomes allowed for assistant too.
+	setSeen([]proto.Launcher{
+		{Name: "claude", Agent: "claude", Assistant: true},
+		{Name: "codex", Agent: "codex", Assistant: true},
+		{Name: "agy", Agent: "agy", Assistant: true},
+	})
+	code, body = launcherCall(t, s, "POST", "/api/v1/execution/validate", `{"spec":{"runtime":"agy","channel":"native:agy"},"machine":"server","purpose":"assistant"}`)
+	if code != 200 {
+		t.Fatal(code, body)
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil || v.Level != proto.CombinationAllowed {
+		t.Fatalf("connected agy assistant = %+v (%v)", v, err)
 	}
 }

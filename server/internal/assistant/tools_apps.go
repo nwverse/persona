@@ -46,12 +46,16 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 40
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
+		var skipPath func(rel string) bool
+		if isOutwardReader(ctx) {
+			skipPath = kbDocSkipPath(e, kbDocSensitive)
+		}
 		var hits []kb.Hit
 		switch {
 		case a.Kind == "":
-			hits = e.Search(a.Query, messages, limit, profileSkip(ctx)...)
+			hits = e.SearchRankedFiltered(a.Query, messages, limit, skipPath, profileSkip(ctx)...)
 		case kbRPCKind(a.Kind):
-			hits = e.SearchKind(a.Query, a.Kind, messages, limit, profileSkip(ctx)...)
+			hits = e.SearchKindFiltered(a.Query, a.Kind, messages, limit, skipPath, profileSkip(ctx)...)
 		default:
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
@@ -78,6 +82,15 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 30
 		}
 		items := e.List(a.Kind, a.Tag)
+		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
+			filtered := items[:0]
+			for _, it := range items {
+				if !kbDocSensitive(it.Sensitive, it.Category) {
+					filtered = append(filtered, it)
+				}
+			}
+			items = filtered
+		}
 		if a.Kind == kb.KindRecording {
 			items = s.recordingLines(ctx, e, items, a.Limit)
 		}
@@ -111,6 +124,11 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if a.Kind == kb.KindProject { // a project by its name too
 			if p := e.FindProject(id); p != nil {
 				id = p.Slug
+			}
+		}
+		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
+			if it, ok := e.Store.Item(kb.KindDoc, id); ok && kbDocSensitive(it.Sensitive, it.Category) {
+				return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
 			}
 		}
 		d, err := e.Get(a.Kind, id, 12000)
@@ -180,8 +198,8 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			b.WriteString(s.recordingsAt(ctx, e, a.Kind, d.ID))
 		}
 		var trimmed struct {
-			At   *time.Time `json:"trimmed_at"`
-			Kind string     `json:"kind"`
+			At   *time.Time                  `json:"trimmed_at"`
+			Kind recordingwire.RecordingKind `json:"kind"`
 		}
 		switch {
 		case a.Kind != kb.KindRecording || json.Unmarshal(d.Meta, &trimmed) != nil || trimmed.At == nil:
@@ -314,46 +332,131 @@ func prefix(p, s string) string {
 // it is answered by answerScreenCard. Any other permission, plan
 // or terminal dialog is the user's to decide, and an assistant conversation (this one among them) is never answered by
 // the assistant.
+//
+// Admission follows the durable route as well as the live routing classification,
+// for permission cards only. A scheduled routine runs in its own Assistant
+// conversation and its permission card is handed to the main conversation by a
+// durable route (the non-owner route or the task ladder); the live activeInternalCard
+// predicate can flip after routing when the latest turn gains owner input or its
+// provenance changes. For such a route-backed unattended-routine permission card the
+// call still enters the routed checks below, which re-apply the current unattended
+// proof before an Allow and the owner-only refusal in answerApprovalCard; a denial
+// always executes nothing. Screen and question cards are deliberately outside this
+// disjunct: their answer branches apply no current unattended-input proof, so after
+// an owner-current turn they stay on the activeInternalCard boundary and reach the
+// assistant-conversation refusal below. Ordinary task agents without an
+// unattended-routine binding keep the generic app path below, whose ladder authority
+// is answerApprovalCard's routedTo check.
+//
+// A supervising conversation's own permission uses a separate route-backed disjunct.
+// A schedule can be bound to one of them, so they stay out of the unattended-routine
+// disjunct above: admitting them there would skip the unattended proof and let the
+// reviewer Allow an owner's card (#18719). Their own durable route still names the
+// reviewer after activeInternalCard flips false (the latest turn re-reads as
+// owner-started). That call enters the routed checks. An Allow of an owner-started
+// supervisor card is refused as the owner's; a denial executes nothing.
 func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Machine       string          `json:"machine"`
 		SessionID     string          `json:"session_id"`
 		InteractionID string          `json:"interaction_id"`
 		Answers       json.RawMessage `json:"answers"`
+		AnswerItems   json.RawMessage `json:"answer_items"`
 		Allow         *bool           `json:"allow"`
 		Reason        string          `json:"reason"`
 	}
 	_ = json.Unmarshal(args, &a)
-	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok && s.activeInternalCard(ix) {
+	if err := validateInteractionAnswerForms(a.Answers, a.AnswerItems); err != nil {
+		return "", err
+	}
+	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok {
 		todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
-		if !routed || self == ix.SessionID {
-			return "", errors.New("this internal interaction was not handed to you")
+		cfg := s.settings(ctx)
+		// The durable route is the reviewer's authority. activeInternalCard is the
+		// routing-time classification and can be false at answer time for a scheduled
+		// routine's own Assistant conversation even though the route still names this
+		// conversation (a later owner turn, or a task-ladder route that did not run the
+		// unattended predicate). Admit that route-backed routine *permission* card into
+		// the same routed checks; the proof gate and answerApprovalCard re-apply every
+		// current decision rule. This disjunct is permission-only on purpose (#19274):
+		// the current-unattended-input re-proof below exists only on the permission
+		// branch, so a routed terminal screen or ordinary question whose turn the owner
+		// has since joined must not enter here — those cards keep the activeInternalCard
+		// boundary and fall through to the assistant-conversation refusal. Cards of
+		// ordinary task agents stay on the generic path below.
+		// Supervisor sources stay out of the routine disjunct: their schedule bindings
+		// can match the same conversation predicate, and #18719 keeps an owner-started
+		// Allow with the owner. A permission the durable route still names is admitted
+		// on its own, so a denial is not reported as an assistant conversation the
+		// reviewer cannot answer.
+		routeBackedRoutine := routed && ix.Kind == proto.IxPermission && s.internalCard(ix) &&
+			!cfg.supervisorConversation(ix.SessionID) &&
+			s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID)
+		// The reviewer was handed this supervisor permission and the route still names
+		// them. activeInternalCard is false once the latest turn re-reads as
+		// owner-started, the same contradiction #19274 fixed for unattended routines.
+		// An Allow of that owner-started card is refused inside the permission branch.
+		routeBackedSupervisor := routed && ix.Kind == proto.IxPermission && s.internalCard(ix) &&
+			cfg.supervisorConversation(ix.SessionID)
+		if s.activeInternalCard(ix) || routeBackedRoutine || routeBackedSupervisor {
+			if !routed || self == ix.SessionID {
+				return "", errors.New("this internal interaction was not handed to you")
+			}
+			if ix.MachineID != a.Machine || ix.SessionID != a.SessionID || !time.Now().Before(ix.ExpiresAt) {
+				return "", errors.New("internal interaction source changed or expired")
+			}
+			if ix.Kind == proto.IxPermission {
+				// Routing also admits an unavailable unattended turn so it can close
+				// unanswered. An affirmative decision needs current proof again: the
+				// source may have accepted owner input or become unreadable since routing.
+				// A designated reviewer's denial still executes nothing. A supervisor
+				// source is not re-proved here: an owner-started Allow is refused just below.
+				if a.Allow != nil && *a.Allow && s.inputCardSource(ix, false) == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) {
+					if unattended, err := s.unattendedAssistantPermission(ctx, ix); err != nil || !unattended {
+						return "", errors.New("cannot approve this interaction without its current unattended input")
+					}
+				}
+				// The turn was not owner-started when this card was handed over. If it
+				// re-reads as the owner's now, Allow stays theirs (#18719). Denial
+				// executes nothing and still closes the card the route named.
+				if a.Allow != nil && *a.Allow && cfg.supervisorConversation(ix.SessionID) && s.ownerStartedSupervisorPermission(ctx, ix) {
+					return "", errors.New("that interaction belongs to an assistant conversation; only the user answers it")
+				}
+				return s.answerApprovalCard(ctx, self, ix, a.Allow, a.Reason)
+			}
+			rawAnswers, err := interactionAnswerRaw(ix, a.Answers, a.AnswerItems)
+			if err != nil {
+				return "", err
+			}
+			if ix.Kind == proto.IxScreen {
+				return s.answerScreenCard(ctx, self, ix, rawAnswers, a.Allow, a.Reason)
+			}
+			answers, err := interactionAnswers(ix, rawAnswers)
+			if err != nil {
+				return "", err
+			}
+			if err := s.resolveRemembered(ix.ID, proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: a.Reason}, false); err != nil {
+				return "", err
+			}
+			s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
+			s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "card": ix.ID, "kind": ix.Kind})
+			return "Answered as the designated supervisor.", nil
 		}
-		if ix.MachineID != a.Machine || ix.SessionID != a.SessionID || !time.Now().Before(ix.ExpiresAt) {
-			return "", errors.New("internal interaction source changed or expired")
+		// The owner is in this turn (#18627, #17771). The main conversation does not answer it for them.
+		if s.inputCardSource(ix, false) == cardOwnerTurnQuestion {
+			return "", errors.New("the owner is in this turn; only they answer this question")
 		}
-		if ix.Kind == proto.IxPermission {
-			return s.answerApprovalCard(ctx, self, ix, a.Allow, a.Reason)
-		}
-		if ix.Kind == proto.IxScreen {
-			return s.answerScreenCard(ctx, self, ix, a.Answers, a.Allow, a.Reason)
-		}
-		answers, err := interactionAnswers(ix, a.Answers)
-		if err != nil {
-			return "", err
-		}
-		if err := s.resolveRemembered(ix.ID, proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: a.Reason}, false); err != nil {
-			return "", err
-		}
-		s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
-		s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "card": ix.ID, "kind": ix.Kind})
-		return "Answered as the designated supervisor.", nil
 	}
 	am, c, err := s.findAgent(ctx, a.Machine, a.SessionID)
 	if err != nil {
 		return "", err
 	}
 	if c.Assistant || c.SessionID == self {
+		// The card may already be gone because the user resolved it. Say so, with the
+		// result, instead of telling the reviewer that only the user can answer it.
+		if err := s.reviewerClosedCard(strings.TrimSpace(a.InteractionID)); err != nil {
+			return "", err
+		}
 		return "", errors.New("that interaction belongs to an assistant conversation; only the user answers it")
 	}
 	id := strings.TrimSpace(a.InteractionID)
@@ -382,10 +485,14 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	if approval {
 		return s.answerApprovalCard(ctx, self, ix, a.Allow, a.Reason)
 	}
-	if ix.Kind == proto.IxScreen {
-		return s.answerScreenCard(ctx, self, ix, a.Answers, a.Allow, a.Reason)
+	rawAnswers, err := interactionAnswerRaw(ix, a.Answers, a.AnswerItems)
+	if err != nil {
+		return "", err
 	}
-	answers, err := interactionAnswers(ix, a.Answers)
+	if ix.Kind == proto.IxScreen {
+		return s.answerScreenCard(ctx, self, ix, rawAnswers, a.Allow, a.Reason)
+	}
+	answers, err := interactionAnswers(ix, rawAnswers)
 	if err != nil {
 		return "", err
 	}
@@ -402,6 +509,9 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	if !res.OK {
 		return "", interactionEnded(ix.ID, res.Status)
 	}
+	if res.Status == proto.AnswerQueued {
+		return "The answer is queued and will be delivered when the Agent can receive it.", nil
+	}
 	if routed {
 		s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
 	}
@@ -411,6 +521,88 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		fmt.Fprintf(&b, "- %s → %s\n", q.Question, answers[q.Question])
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// interactionAnswerValuePresent distinguishes an omitted/null field from an explicitly supplied answer value.
+func interactionAnswerValuePresent(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) > 0 && !bytes.Equal(raw, []byte("null"))
+}
+
+func validateInteractionAnswerForms(legacy, structured json.RawMessage) error {
+	if interactionAnswerValuePresent(legacy) && interactionAnswerValuePresent(structured) {
+		return errors.New("only one of answers and answer_items may be provided")
+	}
+	return nil
+}
+
+// interactionAnswerRaw normalizes answer_items into the legacy question-keyed form, so both ordinary and internal
+// question and screen cards share the existing option validation and resolution paths. Duplicate questions, unknown
+// fields, and empty options are errors rather than values that can be discarded.
+func interactionAnswerRaw(ix proto.Interaction, legacy, structured json.RawMessage) (json.RawMessage, error) {
+	if !interactionAnswerValuePresent(structured) {
+		return legacy, nil
+	}
+	var items []struct {
+		Question *string  `json:"question"`
+		Options  []string `json:"options"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(structured))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&items); err != nil {
+		return nil, errors.New("answer_items must be an array of objects with a string question and string options")
+	}
+	if len(items) == 0 {
+		return nil, errors.New("answer_items must not be empty")
+	}
+	raw := make(map[string]json.RawMessage, len(items))
+	for i, item := range items {
+		if item.Question == nil {
+			return nil, fmt.Errorf("answer_items[%d].question is required", i)
+		}
+		if _, duplicate := raw[*item.Question]; duplicate {
+			return nil, fmt.Errorf("answer_items has duplicate question %q", *item.Question)
+		}
+		if len(item.Options) == 0 {
+			return nil, fmt.Errorf("answer_items[%d].options must contain at least one string", i)
+		}
+		if ix.Kind != proto.IxScreen {
+			for _, q := range ix.Questions {
+				if q.Question != *item.Question {
+					continue
+				}
+				for j, option := range item.Options {
+					label := optionLabel(q, option)
+					valid := false
+					for _, offered := range q.Options {
+						if label == offered.Label {
+							valid = true
+							break
+						}
+					}
+					if !valid {
+						return nil, fmt.Errorf("%q is not one of %q's options: %s", label, q.Question, optionLabels(q))
+					}
+					item.Options[j] = label
+				}
+			}
+		}
+		var encoded json.RawMessage
+		var err error
+		if ix.Kind == proto.IxScreen {
+			if len(item.Options) != 1 {
+				return nil, fmt.Errorf("answer_items[%d] takes exactly one option for a terminal dialog", i)
+			}
+			encoded, err = json.Marshal(item.Options[0])
+		} else {
+			encoded, err = json.Marshal(item.Options)
+		}
+		if err != nil {
+			return nil, err
+		}
+		raw[*item.Question] = encoded
+	}
+	return json.Marshal(raw)
 }
 
 // answerApprovalCard is interaction_answer on permission or plan card ix: only the conversation supervising its task
@@ -426,6 +618,9 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 	}
 	if *allow {
 		if why := userApproval(ix); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
+			if todo == "" {
+				return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (interaction_id %s), with your recommendation", ix.ID, why, ix.ID)
+			}
 			return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (todo_id %s), with your recommendation", ix.ID, why, todo)
 		}
 	}
@@ -502,7 +697,10 @@ func screenPick(ix proto.Interaction, answers json.RawMessage, allow *bool) (scr
 		if json.Unmarshal(answers, &raw) != nil || len(raw) != 1 {
 			return screen.Option{}, fmt.Errorf("answers takes one entry for a terminal dialog: %q → one of its options (%s)", d.Question, list)
 		}
-		for _, v := range raw {
+		for k, v := range raw {
+			if d.Question != "" && k != d.Question {
+				return screen.Option{}, fmt.Errorf("%q is not the terminal dialog's question; it asks %q", k, d.Question)
+			}
 			if json.Unmarshal(v, &want) != nil {
 				return screen.Option{}, fmt.Errorf("%q takes one option label or number: %s", d.Question, list)
 			}
@@ -531,6 +729,37 @@ func screenPick(ix proto.Interaction, answers json.RawMessage, allow *bool) (scr
 		}
 	}
 	return screen.Option{}, fmt.Errorf("%q is not one of %q's options: %s", want, d.Question, list)
+}
+
+// reviewerClosedCard tells a reviewer how a card ended when it is no longer pending.
+// A user resolution names the user and the result. Any other recorded ending uses
+// interactionEnded. nil when the history has no ending, so a still-pending card keeps
+// the assistant-conversation refusal.
+func (s *Service) reviewerClosedCard(id string) error {
+	status, res, ended := s.outcome(id)
+	if !ended {
+		return nil
+	}
+	if status == "resolved" && res.AnsweredBy == "" && !res.Dismiss && !res.Cancel {
+		return fmt.Errorf("interaction %s was already handled by the user: %s", id, userHandledResult(res))
+	}
+	return interactionEnded(id, status)
+}
+
+// userHandledResult is the owner's decision on a resolved permission or plan card.
+func userHandledResult(res proto.Resolution) string {
+	switch {
+	case res.Allow != nil && *res.Allow:
+		return "allowed"
+	case res.Allow != nil:
+		return "denied"
+	case res.Approve != nil && *res.Approve:
+		return "approved"
+	case res.Approve != nil:
+		return "rejected"
+	default:
+		return "answered"
+	}
 }
 
 // interactionEnded says how an interaction that is no longer pending ended (status, from the hub's history), or that
@@ -788,7 +1017,7 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 	var at []kb.Entry
 	for _, r := range e.Store.Recordings() {
 		if matchedAt(r.Meeting, kind, id) || matchedAt(r.ImportedMeeting, kind, id) {
-			at = append(at, kb.Entry{Kind: kb.KindRecording, ID: r.ID, Name: r.Name, Updated: r.StartedAt})
+			at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
 		}
 	}
 	if len(at) == 0 {
@@ -804,7 +1033,7 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 
 // matchedAt says whether ref names calendar item kind/id (id as stored).
 func matchedAt(ref *recordingwire.MeetingRef, kind, id string) bool {
-	return ref != nil && ref.Kind == kind && kb.SafeID(ref.ID) == id
+	return ref != nil && ref.Kind == recordingwire.MeetingRefKind(kind) && kb.SafeID(string(ref.ID)) == id
 }
 
 // recordingLines is kb_list's first limit recordings newest first (what "the meeting just now" asks for), each saying
@@ -830,7 +1059,7 @@ func (s *Service) recordingLines(ctx context.Context, e *kb.Engine, items []kb.E
 		if r.Kind == kb.RecordingDay { // an all-day recording (kb_day.go): its recap, not minutes
 			extra += " all-day"
 			if r.RecapState != "" {
-				extra += " recap-" + r.RecapState
+				extra += " recap-" + string(r.RecapState)
 			}
 		}
 		if r.Trimmed() {

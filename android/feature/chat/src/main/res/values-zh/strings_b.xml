@@ -215,6 +215,15 @@
     <string name="chat_link_port_failed">打不开端口 :%1$d</string>
     <string name="chat_link_back">网页返回</string>
     <string name="chat_link_page">网页</string>
+    <string name="chat_link_video">视频</string>
+    <string name="chat_link_video_play">播放</string>
+    <string name="chat_link_video_pause">暂停</string>
+    <string name="chat_link_video_mute">静音</string>
+    <string name="chat_link_video_unmute">取消静音</string>
+    <string name="chat_link_video_fullscreen">全屏</string>
+    <string name="chat_link_video_exit_fullscreen">退出全屏</string>
+    <string name="chat_link_video_error">无法播放此视频</string>
+    <string name="chat_link_download">下载</string>
     <string name="chat_link_lark_doc">飞书文档</string>
     <string name="chat_link_moments">公司圈</string>
     <string name="chat_link_context_doc">把这篇文档作为上下文</string>
@@ -263,6 +272,7 @@
     <string name="chat_menu_share">分享</string>
     <string name="chat_menu_context">作为上下文</string>
     <string name="chat_menu_edit">编辑</string>
+    <string name="chat_menu_more_actions">更多消息操作</string>
     <string name="chat_menu_context_title">%1$s · 消息</string>
     <string name="chat_draft_read_failed">草稿没读出来。打的字先留在这一页</string>
     <string name="chat_draft_save_failed">草稿没保存上。打的字还在这一页，先别退出 App</string>
@@ -278,6 +288,7 @@
     <string name="chat_source_patrol">例行巡检</string>
     <string name="chat_source_followup">跟进</string>
     <string name="chat_source_scheduled_task">由已安排任务发送</string>
+    <string name="chat_source_extension">扩展</string>
     <string name="chat_source_supervision">督办</string>
     <string name="chat_source_unknown">来源</string>
     <string name="chat_source_expand">展开</string>
@@ -289,6 +300,8 @@
     <string name="chat_card_height_taller">调高卡片</string>
     <string name="chat_card_height_shorter">调低卡片</string>
     <string name="chat_injected_open_task">打开任务</string>
+    <string name="chat_extension_event_view_details">查看事件详情</string>
+    <string name="chat_extension_event_fallback">扩展事件</string>
     <string name="chat_injected_view_request">看任务的要求</string>
     <string name="chat_read_only_history">历史会话只读，请先继续这个会话</string>
     <string name="chat_modes_default">默认权限</string>
@@ -334,6 +347,9 @@
     <string name="chat_modes_launcher_default">跟随启动器</string>
     <string name="chat_modes_launcher_default_detail">问不问你由它自己的审批设置决定，可能本来就全部放行</string>
     <string name="chat_modes_bypass_listed_detail">什么都不问直接放行；在对话里可以切回来</string>
+    <string name="chat_modes_auto_degraded_bypass">当前 Agent 不支持自动审批，已降级为完全访问。</string>
+    <string name="chat_modes_auto_unavailable">当前 Agent 不支持自动审批，已隐藏该选项。</string>
+    <string name="chat_modes_auto_degraded_dismiss">关闭自动审批降级提示</string>
     <string name="chat_modes_effort_hint">思考%1$s</string>
     <string name="chat_modes_hint_separator">，</string>
     <string name="chat_modes_button_bypass">模式：完全访问</string>
@@ -518,4 +534,7 @@
     <string name="chat_turn_fix_tool_search_unsupported_detail">请重试。</string>
     <string name="chat_turn_fix_action">去修</string>
     <string name="chat_slash_saved_prompts">已保存的提示词</string>
+    <string name="chat_empty_response_no_response">未返回正文</string>
+    <string name="chat_empty_response_recover_failed">无法找回原消息</string>
+    <string name="chat_empty_response_retry">重试</string>
 </resources>

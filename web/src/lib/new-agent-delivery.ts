@@ -44,13 +44,29 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
   const hasFirstTurn = launchHasFirstTurn(launch);
   update({ phase: launch.session ? "uploading" : "creating", error: undefined, uncertain: false, clearable: undefined, draft: undefined });
   try {
-    const imageBytes = launch.attachments.filter((a) => a.mime.startsWith("image/")).reduce((total, a) => total + Math.ceil(a.file.size / 3) * 4, 0);
+    // Check GIFs against the actual inline limits below, so ones that need file upload can start.
+    const imageBytes = launch.attachments.filter((a) => a.mime.startsWith("image/") && a.mime !== "image/gif")
+      .reduce((total, a) => total + Math.ceil(a.file.size / 3) * 4, 0);
     if (imageBytes + new TextEncoder().encode(launch.text).byteLength > 31 * 1024 * 1024) throw new Error(t("lib-new-agent.attachments_too_large_start"));
+    const pool = launch.pool || undefined;
+    const stickyMachine = launch.stickyMachine || (pool ? launch.machineId || undefined : undefined);
+    const machineDirs = pool && launch.cwd && stickyMachine ? { [stickyMachine]: launch.cwd } : undefined;
+    const allowedMachines = pool && stickyMachine && (launch.cwd || launch.workspaceId || launch.desktopProjectId) ? [stickyMachine] : undefined;
     const target = {
-      machine_id: launch.machineId, cwd: launch.cwd, workspace_id: launch.workspaceId || undefined,
+      machine_id: pool ? undefined : launch.machineId,
+      cwd: pool ? undefined : launch.cwd,
+      machine_dirs: machineDirs,
+      allowed_machines: allowedMachines,
+      workspace_id: launch.workspaceId || undefined,
       desktop_project_id: launch.desktopProjectId || undefined,
+      runtime: launch.runtime || undefined, channel: launch.channel || undefined,
       launcher: launch.launcher || undefined, agent_type: launch.agentType, work_session: launch.workSession,
-      model: launch.model || undefined, effort: launch.effort || undefined, host: launch.host || undefined, todo_id: launch.todoId || undefined,
+      model: launch.model || undefined,
+      effort: launch.orchestrator ? undefined : (launch.effort || undefined),
+      orchestrator: launch.orchestrator,
+      host: launch.host || undefined, todo_id: launch.todoId || undefined,
+      pool,
+      sticky_machine: stickyMachine,
       launcher_default_effort: launch.launcherDefaultEffort,
       permission_mode: launch.permissionMode || undefined,
     };
@@ -99,6 +115,7 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
       update({ session, ...(hasFirstTurn ? { handoffAt: Date.now() } : {}) });
       upsertSession(session);
     }
+    const targetMid = launch.session?.machine_id || launch.machineId;
     if (!launch.outgoing) {
       update({ phase: "uploading" });
       const paths: string[] = [];
@@ -123,7 +140,7 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
         } else {
           let path = launch.uploaded[att.id];
           if (!path) {
-            path = await sendFile(launch.machineId, att.file, { name: att.name, signal: controller.signal });
+            path = await sendFile(targetMid, att.file, { name: att.name, signal: controller.signal });
             update({ uploaded: { ...launch.uploaded, [att.id]: path } });
           }
           paths.push(quotePath(path));
@@ -140,12 +157,12 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
       update({ phase: "sending" });
       const payload = { ...out, client_msg_id: launch.messageId, clear_draft: clearDraft, todo_id: launch.todoId || undefined };
       if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > 32 * 1024 * 1024) throw new Error(t("lib-new-agent.attachments_too_large_retry"));
-      await launchOp(`${sessionPath(launch.machineId, launch.session!.session_id)}/messages`, launch.messageId, controller.signal, payload);
+      await launchOp(`${sessionPath(targetMid, launch.session!.session_id)}/messages`, launch.messageId, controller.signal, payload);
     }
     releaseAttachments(launch.attachments);
     update({ phase: "ready", desktopSetupIncomplete: false, attachments: [], ...(hasFirstTurn ? { handoffAt: Date.now() } : {}) });
     const local = { name: "session" as const, mid: launch.machineId, sid: launch.id };
-    if (location.pathname === href(local)) navigate({ ...local, sid: launch.session!.session_id }, true);
+    if (location.pathname === href(local)) navigate({ name: "session", mid: targetMid, sid: launch.session!.session_id }, true);
   } catch (e) {
     const phase: AgentLaunch["phase"] = getState().launches[id]?.phase ?? "failed";
     const sending = phase === "sending";
@@ -170,7 +187,7 @@ export async function deliverLaunch(id: string, clearDraft?: string) {
     const noUltracode = creating && launch.ultracode === true && ultracodeRefused(e);
     update({ phase: "failed", handoffAt: undefined, uncertain, repeatOnly: creating && (gap || launch.workSession === true), ...(gap ? {} : launchOpIds()),
       ...(noUltracode ? { ultracode: undefined } : {}),
-      error: noUltracode ? t("ultracode.start_refused", { error: ultracodeErrorText(e) }) : t(creating ? "lib-new-agent.start_failed" : sending ? "lib-new-agent.first_message_failed" : "lib-new-agent.attachments_failed", { error: errorText(e) }),
+      error: noUltracode ? t("lib-new-agent.start_refused", { error: ultracodeErrorText(e) }) : t(creating ? "lib-new-agent.start_failed" : sending ? "lib-new-agent.first_message_failed" : "lib-new-agent.attachments_failed", { error: errorText(e) }),
       clearable: e instanceof ApiError && e.code === "input_draft" && typeof e.body.clearable === "string" ? e.body.clearable : undefined,
       draft: e instanceof ApiError && e.code === "input_draft" ? String(e.body.draft ?? "") : undefined,
       shellWaiting: e instanceof ApiError && e.code === "shell_waiting" ? e.body : undefined,

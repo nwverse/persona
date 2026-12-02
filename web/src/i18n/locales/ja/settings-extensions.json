@@ -25,6 +25,7 @@
   "new_version": "新しいバージョン {version}",
   "saved_restart": "保存しました。拡張機能が再起動します",
   "not_saved": "保存できませんでした：{error}",
+  "config_conflict_review": "別の場所で設定が変わりました。現在の設定を確認して、もう一度保存してください。編集中の内容は残っています。",
   "auto_upgrade_on": "自動アップグレードをオンにしました",
   "auto_upgrade_off": "自動アップグレードをオフにしました",
   "auto_upgrade_on_failed": "自動アップグレードをオンにできませんでした：{error}",
@@ -37,6 +38,7 @@
   "contribution_off": "オフにしました",
   "change_failed": "変更できませんでした：{error}",
   "unsaved": "未保存の変更があります",
+  "fields_to_save_other": "未保存の項目：{count} 件",
   "reload": "再読み込み",
   "loading": "読み込み中…",
   "unavailable": "読み込めません",
@@ -68,6 +70,11 @@
   "permission_network_hint": "ここにあるのは、この拡張機能が接続を宣言した外部サービスです。分離が有効なとき、この権限でほかのホストには接続できません。",
   "permission_runtimes_title": "エージェントを Agents に表示",
   "permission_runtimes_detail": "プログラムが実行するエージェントを Persona に登録し、Agents に表示できます。サンドボックス内では Persona のローカルエージェントサービスだけに接続でき、ほかのファイルは見えません。",
+  "permission_implied_events_stop": "停止",
+  "permission_implied_events_stop_title": "「{name}」へのこれらのイベントを停止しますか？",
+  "permission_implied_events_stop_body": "この拡張機能は以前から引き継いでいたイベントを受信しなくなります。ほかの権限はそのまま維持され、権限を求めるアップデートを承認しない限り再び受信することはありません。",
+  "permission_implied_events_stopped": "引き継ぎイベントを停止しました",
+  "permission_implied_events_stop_failed": "イベントを停止できませんでした：{error}",
   "source_defaults_title": "更新の扱い",
   "source_defaults_hint": "特定の To-do、方向、項目で上書きしない限り、この拡張機能の新しい項目はここで決めた既定値で処理されます。",
   "source_flows_title": "更新の送り先",
@@ -173,5 +180,7 @@
   "entry_rebind_hint": "変更したアドレスを保存すると、その項目のシークレットは消去されます。",
   "entry_remove_title": "「{entry}」を削除しますか？",
   "entry_remove_body": "保存すると、この項目と保存済みのシークレットが削除されます。",
-  "entry_remove_confirm": "項目を削除"
+  "entry_remove_confirm": "項目を削除",
+  "setup_guide_button": "セットアップガイド",
+  "setup_guide_open_link": "リンクを開く"
 }

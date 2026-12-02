@@ -403,8 +403,7 @@ func echoLines(items []proto.Item) []echoLine {
 }
 
 var echoDropped = []*lazyre.Regexp{
-	transcript.ContextRe,
-	transcript.ViewErrorsRe, // the assistant's view feedback before the message
+	transcript.ViewErrorsRe,                                  // the assistant's view feedback before the message
 	lazyre.New(`(?s)<system-reminder>.*?</system-reminder>`), // a hook's context on the user's line
 	lazyre.New(`(?s)<attached_images>.*?</attached_images>`),
 	lazyre.New(`<[\\/]*pasted_content[^>]*>`),
@@ -421,7 +420,7 @@ func echoCap(s string) string {
 
 // echoClip is what a record keeps of a text: without the notes (a cut must not leave half of one), its start.
 func echoClip(s string) string {
-	s = transcript.StripInterject(s)
+	s = transcript.StripSnapshot(transcript.StripInterject(s))
 	for _, re := range echoDropped {
 		s = re.ReplaceAllString(s, "")
 	}
@@ -430,15 +429,19 @@ func echoClip(s string) string {
 
 // echoWords is the comparable form of a text: the notes Persona and the agents add removed, no whitespace, without
 // the line the page adds where it cut a long one.
-func echoWords(s string) []rune {
-	s = transcript.StripInterject(s)
+func stripEchoDecorations(s string) string {
+	s = transcript.StripSnapshot(transcript.StripInterject(s))
 	if i := strings.LastIndex(s, "\n…（已截断"); i >= 0 {
 		s = s[:i]
 	}
 	for _, re := range echoDropped {
 		s = re.ReplaceAllString(s, "")
 	}
-	return []rune(strings.Join(strings.Fields(s), ""))
+	return s
+}
+
+func echoWords(s string) []rune {
+	return []rune(strings.Join(strings.Fields(stripEchoDecorations(s)), ""))
 }
 
 // echoRawWords is echoWords without echoDropped: the literal was the user's text, not injected context.
@@ -911,6 +914,21 @@ func (l *echoLog) known(id string) bool {
 // streams (no extra call to the runtime); otherwise the send's time alone says which lines came after it. Once its
 // row names a transcript here, its records are looked for there again (movesTo).
 
+// echoedRuntimeItems ties and tags a decoded runtime item slice in place (returning a cloned slice when tagged).
+func (n *Node) echoedRuntimeItems(id string, items []proto.Item) ([]proto.Item, bool) {
+	if !n.echoes.known(id) || len(items) == 0 {
+		return items, false
+	}
+	for _, r := range n.echoes.match(id, echoInRuntime, items) {
+		n.notifyEcho(r)
+	}
+	tagged := n.echoes.tag(id, echoInRuntime, items)
+	if &tagged[0] == &items[0] {
+		return items, false
+	}
+	return tagged, true
+}
+
 // echoedRaw ties and tags the items under field of a runtime's batch; anything that does not read as one passes as
 // it came.
 func (n *Node) echoedRaw(id string, raw json.RawMessage, field string) json.RawMessage {
@@ -922,11 +940,8 @@ func (n *Node) echoedRaw(id string, raw json.RawMessage, field string) json.RawM
 	if json.Unmarshal(raw, &batch) != nil || json.Unmarshal(batch[field], &items) != nil || len(items) == 0 {
 		return raw
 	}
-	for _, r := range n.echoes.match(id, echoInRuntime, items) {
-		n.notifyEcho(r)
-	}
-	tagged := n.echoes.tag(id, echoInRuntime, items)
-	if &tagged[0] == &items[0] {
+	tagged, changed := n.echoedRuntimeItems(id, items)
+	if !changed {
 		return raw // nothing changed
 	}
 	b, err := json.Marshal(tagged)

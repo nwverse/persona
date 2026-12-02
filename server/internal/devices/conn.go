@@ -11,9 +11,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A machine's connection to its node, over one of its paths at a time (paths.go): the run loop picks the best
@@ -295,6 +299,10 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 		"file.copy":              true,
 		"file.zip":               true,
 		nodeproto.StopIfIdle:     true,
+		"usage.windows.refresh":  true,
+	}
+	for _, rm := range devicewire.ReadCallMethods() {
+		peer.Cancels[rm] = true
 	}
 	// Every event goes on to the hub, the forwarded ports' bytes among them (the hub is their end, ports.go there).
 	c := &nodeConn{path: p, via: via, ctx: cctx, peer: peer, served: make(chan error, 1), cancel: cancel}
@@ -305,6 +313,14 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	}
 	peer.OnLost = func(err error) { m.resumeConn(c, err) } // a node that keeps it: resume.go
 	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == assistantwire.NodeMCPTools {
+			m.mu.Lock()
+			connected := m.peer == peer
+			m.mu.Unlock()
+			if !connected {
+				ctx = assistantwire.WithConnectingDiscovery(ctx)
+			}
+		}
 		if method == "state.load" {
 			var barrier struct {
 				RestartBarrier *bool `json:"restart_barrier"`
@@ -330,20 +346,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			m.mu.Unlock()
 			return
 		}
-		// Close does not wait for an admitted callback: finish it before detach, or drop it when it arrives after.
-		select {
-		case <-peer.Done():
-			return
-		default:
-		}
-		m.eventRetire.Lock()
-		defer m.eventRetire.Unlock()
-		select {
-		case <-peer.Done():
-			return
-		default:
-		}
-		m.onEvent(event, params)
+		m.dispatchPeerEvent(peer, event, params)
 	}
 	// The node's answer to rpc.lanes can come after the wait for it ran out: the switch happens then, said here.
 	var lanesLate atomic.Int32 // 1: the wait ran out; 2: said
@@ -358,7 +361,10 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	// The engine first. An explicit reload refusal or closed handshake is retried; old nodes keep their fallback.
 	err = m.useEngine(ictx, peer)
 	if !handshakeInterrupted(err) {
-		err = peer.Call(ictx, "node.info", nodeproto.NodeInfoQuery{ManagerFeatures: []string{nodeproto.SourcePermissions}}, &c.info)
+		c.info, err = buswire.Call(ictx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{
+			ManagerFeatures:  []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing},
+			RouteEpochPrefix: m.d.routeEpochs.prefixID(),
+		})
 	}
 	if off := m.lanesOff(); err == nil && nodeHas(c.info, nodeproto.NodeLanes) && !off.IsZero() {
 		m.d.logf("[%s] lanes over %s: not asked until %s (frames broke this computer's connections)", m.cfg.ID, via, off.Format(time.TimeOnly))
@@ -408,14 +414,18 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	p, via, rev := c.path, c.via, c.routeRev
 	m.d.pathConnected(p)
+	m.loadRoutePins(ctx)
+	launchersReady := make(chan struct{})
 	listed := make(chan struct{})
 	m.mu.Lock()
 	m.peer, m.info, m.online, m.err, m.lastSeen = c.peer, c.info, true, "", time.Now().UTC()
+	m.launchersReady = launchersReady
 	m.sessionsListed = false
 	m.sessionsReady = listed
 	m.reloadUntil = time.Time{}
 	m.connectedAt = m.lastSeen
 	m.forgetOpenedLocked()     // a new connection has nothing of the hub's open yet
+	m.forgetNetExposedLocked() // a new connection has not reported its exposed tunnel ports yet
 	m.herdrAsked = time.Time{} // node.info just said; this node may answer herdr.server.status where the last did not
 	m.endWarmLocked()
 	m.via, m.path = via, ""
@@ -491,15 +501,17 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		} else {
 			m.configureNode(ctx, c.peer, m.d.withOwn(ctx, m.cfg.ID, reply), true)
 		}
-		var list struct {
-			Sessions []proto.Session `json:"sessions"`
+		close(launchersReady)
+		if nodeHas(info, nodeproto.NetTunnel) {
+			m.fetchNetExposed(sctx, c.peer)
 		}
 		snapshot := &sessionSnapshot{peer: c.peer, revision: m.sessionsRevision()}
-		if err := c.peer.Call(ctx, "sessions.list", map[string]any{}, &list); err == nil {
+		if list, err := buswire.Call(ctx, c.peer, devicewire.SessionsListMethod, buswire.None{}); err == nil {
 			m.acceptSessionsList(snapshot, list.Sessions, true)
 			updates = true
 		}
 	} else {
+		close(launchersReady)
 		rewatch = nil
 		updates = true // node.update.* stays available so this node can become compatible again
 	}
@@ -519,7 +531,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	var refused []string
 	for id, since := range rewatch {
-		if c.peer.Call(ctx, "session.watch", map[string]any{"session_id": id, "since_seq": since}, nil) == nil {
+		if _, err := buswire.Call(ctx, c.peer, devicewire.SessionWatchMethod, devicewire.SessionWatchParams{SessionID: wireids.SessionID(id), SinceSeq: since}); err == nil {
 			m.mu.Lock()
 			if m.followed[id] {
 				delete(m.unsettled, id) // a Follow that failed is taken now
@@ -586,7 +598,7 @@ func (m *Machine) rewatchRefused(ctx context.Context, peer *rpc.Peer, ids []stri
 			if !want {
 				continue
 			}
-			if err := peer.Call(ctx, "session.watch", map[string]any{"session_id": id, "since_seq": since}, nil); err != nil {
+			if _, err := buswire.Call(ctx, peer, devicewire.SessionWatchMethod, devicewire.SessionWatchParams{SessionID: wireids.SessionID(id), SinceSeq: since}); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -763,11 +775,13 @@ func (m *Machine) takeNext() *nodeConn {
 // ones come back through the next connection). Unless another connection takes over at once (planned), the machine is
 // offline.
 func (m *Machine) detach(err error, planned bool) {
+	m.netOnDetach()
 	if m.stopped() {
 		// Its entry changed or went away: the machine taking its id (or none) speaks for that computer now. Reporting
 		// this connection's end would be read as the replacement's, ending the questions waiting on it (#1949).
 		m.mu.Lock()
 		m.peer, m.active, m.transport = nil, nil, ""
+		m.forgetNetExposedLocked()
 		m.mu.Unlock()
 		return
 	}
@@ -776,6 +790,7 @@ func (m *Machine) detach(err error, planned bool) {
 		// (warm.go). Telling the apps it went offline, or ending its questions, would only be noise.
 		m.mu.Lock()
 		m.peer, m.active, m.transport = nil, nil, ""
+		m.forgetNetExposedLocked()
 		m.mu.Unlock()
 		return
 	}
@@ -783,6 +798,7 @@ func (m *Machine) detach(err error, planned bool) {
 	m.mu.Lock()
 	m.peer = nil
 	m.active, m.transport = nil, ""
+	m.forgetNetExposedLocked()
 	if !planned && m.online && m.reconnectGrace > 0 && m.cfg.Kind != kindLink {
 		// A node the hub reaches itself that comes straight back (a resident node exec'ing a new binary, a relay
 		// replaced) is not news: the machine shows as it was for reconnectGrace, then offline as below if it is still
@@ -808,6 +824,7 @@ func (m *Machine) detach(err error, planned bool) {
 		if err != nil {
 			m.err = err.Error()
 		}
+		m.clearRouteLeasesLocked()
 		for i := range m.sessions {
 			if m.sessions[i].Status != proto.StatusOffline {
 				m.sessions[i].Status = proto.StatusUnknown
@@ -961,9 +978,8 @@ func (m *Machine) retryClaudeVersion(ctx context.Context, peer *rpc.Peer) {
 			return
 		case <-time.After(waits[min(i, len(waits)-1)]):
 		}
-		var info proto.NodeInfo
 		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		err := peer.Call(cctx, "node.info", map[string]any{}, &info)
+		info, err := buswire.Call(cctx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
 		cancel()
 		if err != nil || info.ClaudeVersion == "" {
 			continue

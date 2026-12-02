@@ -151,7 +151,7 @@ func (e *engine) putMeetingFields(id string, u *RecordingUpload, now time.Time) 
 	}
 	e.putTranscriptionFields(id, &m, u, now)
 	if meetingSame(before, m) {
-		if m.Room == nil && m.Private == nil && m.Followup == nil && m.Transcription == nil {
+		if m.Room == nil && m.Private == nil && m.Followup == nil && m.Transcription == nil && m.Speakers == nil {
 			return nil, nil, nil
 		}
 		return &m, nil, nil
@@ -187,7 +187,7 @@ func (e *engine) RoomMeetings() []Recording {
 		if c := a.StartedAt.Compare(b.StartedAt); c != 0 {
 			return c
 		}
-		return strings.Compare(a.ID, b.ID)
+		return strings.Compare(string(a.ID), string(b.ID))
 	})
 	return out
 }

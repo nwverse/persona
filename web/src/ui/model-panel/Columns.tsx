@@ -99,8 +99,14 @@ export function LevelColumn({ row, disabled, onLevel }: {
             className={cx(ENTRY, "disabled:opacity-50")}
           >
             <span className="shrink-0">{effortTitle(e)}</span>
-            {e === model.defaultEffort && !model.variants && <span title={t("ui-modelpanel.recommended")} className="ml-auto truncate text-submeta text-ink-3">{t("ui-modelpanel.recommended")}</span>}
-            {e === now && <Icon name="check" size={13} stroke={2.5} className="ml-auto shrink-0 text-ink" />}
+            {((e === model.defaultEffort && !model.variants) || e === now) && (
+              <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                {e === model.defaultEffort && !model.variants && (
+                  <span title={t("ui-modelpanel.recommended")} className="truncate text-submeta text-ink-3">{t("ui-modelpanel.recommended")}</span>
+                )}
+                {e === now && <Icon name="check" size={13} stroke={2.5} className="shrink-0 text-ink" />}
+              </span>
+            )}
           </button>
         ))}
       {model && !levels.length && !note && <p className="px-2.5 text-label leading-[1.4] text-ink-3">{t("ui-modelpanel.no_levels")}</p>}
@@ -134,7 +140,7 @@ export function SpeedSwitch({ options, speed, disabled, onSpeed }: {
             aria-disabled={disabled || undefined}
             onClick={() => !disabled && !selected && onSpeed(id)}
             className={cx(
-              "flex min-h-7 max-w-full shrink-0 items-center gap-1 rounded-[7px] px-2.5 text-label whitespace-nowrap transition-colors duration-150 focus-visible:-outline-offset-2! aria-disabled:cursor-not-allowed aria-disabled:opacity-50 [@media(pointer:coarse)]:min-h-11",
+              "flex min-h-7 max-w-full shrink-0 items-center gap-1 rounded-[6px] px-2.5 text-label whitespace-nowrap transition-colors duration-150 focus-visible:-outline-offset-2! aria-disabled:cursor-not-allowed aria-disabled:opacity-50 [@media(pointer:coarse)]:min-h-11",
               selected ? "bg-surface text-ink" : "text-ink-2 hover:text-ink",
             )}
           >

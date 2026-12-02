@@ -12,12 +12,14 @@ package node
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -58,6 +60,9 @@ type runtimeHello struct {
 	// Launchers are more entries for the form, each with the agent it starts and its models: a runtime running
 	// several agents (Paseo: one per provider, runtimecontrol.go). runtime.launchers replaces them later.
 	Launchers []runtimeLauncher `json:"launchers,omitempty"`
+	// HostPIDs optionally names local desktop host processes (such as Antigravity Desktop's language_server)
+	// managed as siblings of a local companion runtime so child tools/shells can be OS-lineage verified for A2A.
+	HostPIDs []int `json:"host_pids,omitempty"`
 	// Package is the code the runtime runs when this node can keep it up to date (runtimepkg, docs/integrations/runtimes.md "Auto-update"):
 	// its package name and hash. A different hash than the node's gets an update offer in the reply.
 	Package *struct {
@@ -72,6 +77,7 @@ type runtimeHello struct {
 		Close        bool `json:"close"`
 		Rewind       bool `json:"rewind"`
 		Fork         bool `json:"fork"`
+		Input        bool `json:"input"` // session.input types one line into a particular waiting command
 		QueueEdit    bool `json:"queue_edit"`
 		QueueSendNow bool `json:"queue_send_now"`
 		// Assistant: its launcher may run the Persona assistant (assistant_runtime.go; docs/integrations/runtimes.md "Assistant").
@@ -83,6 +89,13 @@ type runtimeHello struct {
 		// policy channel (separate from user messages) on session.start and session.send, and fails closed
 		// (assistant_supervision_runtime) when a nonempty policy cannot be applied (#11173).
 		SupervisionPolicy bool `json:"supervision_policy"`
+		// InboxPolicy: the built-in companion enforces Persona's Inbox origin attestation and isolation policy
+		// before exposing tools or running turns on origin:inbox.
+		InboxPolicy bool `json:"inbox_policy,omitempty"`
+		// GuestIsolation: the verified runtime enforces Persona's Guest isolation attestation and policy contract
+		// (stripped built-in tools, isolated owner setup, strict MCP tool allowlist, clean teardown) for guest
+		// conversations such as meeting.room (#20011). Opt-in; default false.
+		GuestIsolation bool `json:"guest_isolation,omitempty"`
 		// AssistantEnvironment: the local runtime applies the generic Assistant process environment (including
 		// session-scoped gate proxy addresses, never Auth-held credentials or raw upstream sockets) only to dedicated
 		// Assistant workers, including replacements, and never to shared ordinary-Agent workers.
@@ -153,6 +166,7 @@ type runtimeConn struct {
 	watchTokens    map[string]uint64
 	nextWatchToken uint64
 	assistantPIDs  map[string]int
+	attestedPIDs   map[string]attestedWorker
 	// onWatchFailed is nil in production and used by concurrency tests to observe completion after locks are released.
 	onWatchFailed func()
 	// drivenTold: sessions this connection was told the hub started through another runtime (runtime.driven).
@@ -162,13 +176,18 @@ type runtimeConn struct {
 	// session whose transcript holds a session's conversation (transcript: a runtime running Claude Code through its
 	// SDK, Paseo; runtimetranscript.go), and the Codex thread a session's conversation is (codex_thread: a runtime
 	// running Codex, Paseo; runtimecodex.go).
-	panes        map[string]string
-	resume       map[string][]string
-	transcripts  map[string]string
+	panes       map[string]string
+	resume      map[string][]string
+	transcripts map[string]string
+	// stopCauses are stop causes observed for runtime-owned sessions Persona did not start. They stay on this
+	// connection: such sessions have no node session record (see stateFile), and a reconnect loses this observation.
+	stopCauses   map[string]proto.StopCause
 	codexThreads map[string]string
 	// agyPaneBackground holds running tasks projected for a live terminal when the ACP row hides them.
 	agyPaneBackground map[string][]proto.BackgroundTask
 	agyPreviews       map[string]agyPreview
+	// inputWaits is bound to this connection, guarded by runtimeRegistry.mu.
+	inputWaits map[runtimeInputKey]*runtimeInputWait
 	// workspaces are its own workspaces, as its last runtime.workspaces said (caps.workspaces, runtimeworkspaces.go);
 	// workspacesSaid: it said them on this connection (a workspace missing from them is gone).
 	workspaces     []runtimeWorkspace
@@ -180,8 +199,9 @@ type runtimeConn struct {
 	builtinAgy bool
 	// pid is the process at the other end of the runtime socket; 0 when not known (a daemon's link, the Orca bridge,
 	// a system that does not tell). A runtime running the assistant vouches for its descendants' MCP servers
-	// (mcpAssistantOf).
-	pid int
+	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
+	pid      int
+	hostPIDs []int
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -296,6 +316,95 @@ func (h *runtimeConn) supervisionPolicy() bool {
 	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy
 }
 
+// inboxPolicyLocked reports whether h is a verified built-in Antigravity companion that satisfies Persona's full Inbox
+// isolation policy trust boundary. Callers hold h.mu.
+func (h *runtimeConn) inboxPolicyLocked() bool {
+	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID &&
+		h.hello.Caps.Assistant && h.hello.Caps.InboxPolicy && h.hello.Caps.AssistantEnvironment && !h.hello.Caps.RemoteAgent
+}
+
+// inboxPolicy reports whether the runtime is a verified built-in Antigravity companion that satisfies Persona's full
+// Inbox isolation policy trust boundary (caps.inbox_policy).
+func (h *runtimeConn) inboxPolicy() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.inboxPolicyLocked()
+}
+
+type attestedWorker struct {
+	pid    int
+	procID osproc.ProcIdentity
+}
+
+// runtimeSupportsInbox reports whether h is the node's verified built-in Antigravity companion advertising full
+// Inbox origin attestation and isolation policy support. External runtimes, daemons, remote agents, and older
+// companions without caps.inbox_policy are refused.
+func (n *Node) runtimeSupportsInbox(h *runtimeConn) bool {
+	if n == nil || !n.isBuiltinAgyRuntime(h) || !h.inboxPolicy() {
+		return false
+	}
+	if n.runtimeHost != nil {
+		h.mu.Lock()
+		inst := h.hello.Instance
+		peer := h.pid
+		h.mu.Unlock()
+		cur := n.runtimeHost.builtinAgyInstance()
+		if cur == "" || cur != inst {
+			return false
+		}
+		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// guestIsolationLocked reports whether h is a verified built-in companion that satisfies Persona's Guest isolation
+// policy trust boundary (caps.guest_isolation). Callers hold h.mu.
+func (h *runtimeConn) guestIsolationLocked() bool {
+	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID &&
+		h.hello.Caps.Assistant && h.hello.Caps.GuestIsolation && h.hello.Caps.AssistantEnvironment && !h.hello.Caps.RemoteAgent
+}
+
+// guestIsolation reports whether the runtime satisfies Persona's Guest isolation trust boundary (caps.guest_isolation).
+func (h *runtimeConn) guestIsolation() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.guestIsolationLocked()
+}
+
+// runtimeSupportsGuest reports whether h is an attested runtime advertising full Guest isolation support
+// (caps.guest_isolation). External runtimes, daemons, remote agents, and older companions are refused fail-closed.
+func (n *Node) runtimeSupportsGuest(h *runtimeConn) bool {
+	if n == nil || !n.isBuiltinAgyRuntime(h) || !h.guestIsolation() {
+		return false
+	}
+	if n.runtimeHost != nil {
+		h.mu.Lock()
+		inst := h.hello.Instance
+		peer := h.pid
+		h.mu.Unlock()
+		cur := n.runtimeHost.builtinAgyInstance()
+		if cur == "" || cur != inst {
+			return false
+		}
+		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // assistantEnvironment permits local, dedicated-worker runtimes to opt into the generic Assistant environment
 // (with session-scoped local gate proxy addresses for Auth-backed / relayed gates). A daemon or remote-agent
 // runtime can run off-machine or without local filesystem access, where local command paths and local proxy
@@ -402,6 +511,26 @@ func clipRuntimeTaskText(t string) string {
 	return t
 }
 
+// runtimePlan keeps a runtime row's plan within the PlanInfo contract (docs/integrations/agent-goal.md "Plan"):
+// positive Total, Done within [0, Total], Current on one line clipped to 120 runes, bounded valid Items, and At in UTC.
+func runtimePlan(p *proto.PlanInfo) *proto.PlanInfo {
+	if p == nil || p.Total <= 0 {
+		return nil
+	}
+	cp := *p
+	if cp.Done < 0 {
+		cp.Done = 0
+	} else if cp.Done > cp.Total {
+		cp.Done = cp.Total
+	}
+	cp.Current = proto.ClipPlanLine(cp.Current)
+	cp.Items = proto.SanitizePlanSteps(p.Items)
+	if !cp.At.IsZero() {
+		cp.At = cp.At.UTC()
+	}
+	return &cp
+}
+
 // runtimeBackground bounds and sanitizes task metadata from the runtime wire.
 func runtimeBackground(source []proto.BackgroundTask, limit int, agy bool) []proto.BackgroundTask {
 	var bg []proto.BackgroundTask
@@ -409,16 +538,16 @@ func runtimeBackground(source []proto.BackgroundTask, limit int, agy bool) []pro
 		if len(bg) == limit {
 			break
 		}
-		if strings.TrimSpace(t.ID) == "" {
+		if strings.TrimSpace(string(t.ID)) == "" {
 			continue
 		}
 		switch {
-		case t.Kind == "agent":
-		case agy && (t.Kind == "monitor" || t.Kind == "workflow"):
+		case t.Kind == proto.BackgroundTaskKindAgent:
+		case agy && (t.Kind == proto.BackgroundTaskKindMonitor || t.Kind == proto.BackgroundTaskKindWorkflow):
 		default:
-			t.Kind = "shell"
+			t.Kind = proto.BackgroundTaskKindShell
 		}
-		t.ID, t.Description, t.Command, t.OutputFile = clipRuntimeTaskText(t.ID), clipRuntimeTaskText(t.Description), clipRuntimeTaskText(t.Command), ""
+		t.ID, t.Description, t.Command, t.OutputFile = proto.BackgroundTaskID(clipRuntimeTaskText(string(t.ID))), clipRuntimeTaskText(t.Description), clipRuntimeTaskText(t.Command), ""
 		bg = append(bg, t)
 	}
 	return bg
@@ -443,6 +572,28 @@ func (h *runtimeConn) row(id string) (proto.Session, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.rowLocked(id)
+}
+
+func (h *runtimeConn) setStopCause(id string, cause proto.StopCause) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopCauses == nil {
+		h.stopCauses = map[string]proto.StopCause{}
+	}
+	h.stopCauses[id] = cause
+}
+
+func (h *runtimeConn) stopCause(id string) (proto.StopCause, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cause, ok := h.stopCauses[id]
+	return cause, ok
+}
+
+func (h *runtimeConn) clearStopCause(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.stopCauses, id)
 }
 
 // rowLocked looks up a session while the caller holds h.mu.

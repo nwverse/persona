@@ -2,7 +2,22 @@
 
 The history of the rules in `docs/design/DESIGN_SYSTEM.md`: what was decided, when, what it replaced, and where it landed. Append only; correct an entry with a new one. This file holds no rules: where it and DESIGN_SYSTEM.md differ, DESIGN_SYSTEM.md wins. The principles and their cases are in `docs/design/PRINCIPLES.md`.
 
+## 2026-12
+
+- **12-01 Web turn loading unifies transport and active execution behind a flat, zero-duplication capsule**: pre-execution transport feedback (`Sending…` / `Preparing` / `Processing…` / `Waiting for the hub to come back`) and live foreground `WorkGroup` headers on the web now share `TurnStatusCapsule` (`TurnStatusCapsuleBody`), naming the latest active unfinished work (`liveActionLabel`) without step or command counters. Agent sessions show the active tool and target while yielding both the single timer (`dockTurnClock`) and duplicate foreground verb (`hideForegroundVerb`) cleanly between stream and `RunningStatusBar`; Persona Assistant conversations display the orchestrated Agent/file/search intent with an inline timer and never expose raw shell commands (`super rules 0 and 4`). Browser-local preferences under Settings › Appearance › **Processing & working status** (`persona.turn-loading-icon` = `auto`, `persona.turn-loading-surface` = `plain`) store nothing by default and offer flat borderless/1 px container variants without bevels or drop shadows. Replaces: separate `Loading` vs `Spinner` turn states, static **Working…** / step-count summaries, and repeated foreground verbs in stream and dock bar. Rejected: step/command counter summaries (noisy on 200-command runs), beveled/shadowed pills, and exposing raw Bash commands in Persona conversations. Where: `docs/design/DESIGN_SYSTEM.md` ("Run status bar"); `docs/web/web.md` ("Chat page", "Live status and streaming", "Theme color and text size").
+
 ## 2026-11
+
+- **11-29 Routed attachments ask where to go; risky main-chat clears ask and link the archive** (#18013): the task route
+  endpoint carries text only, so an image or file sent while a `RouteChip` is active no longer falls through to Persona.
+  Every client asks **Send to Persona** or **Open task chat**, keeps the route and draft on cancellation, and never sends
+  anything before the choice. The main chat's `/clear` keeps its archive-and-new server behavior but asks in the app's
+  own dialog while a turn runs, cards wait, or attachments are staged. Clear remains in the `/` list and the top-bar menu,
+  not the `+` menu. Its eight-second toast opens the conversation just archived. This replaces the 11-12 no-confirmation
+  and no-Undo decision for these risk states. Rejected: direct attachment routing without a server contract (it would
+  guess at another computer's paths); jumping to the archived conversation automatically (it would take the user away from
+  the fresh main chat). Where: 4.4, 4.6; `docs/assistant/unified-entry.md` "Routing"; `docs/assistant/assistant.md`
+  "Clear context".
 
 - **11-24 Web's non-default looks move to Settings › Advanced › Appearance** (#13398, the Web atomic slice; iOS already has its Advanced page, Android keeps its own slice): theme color, extension theme, interface/code fonts and colored sidebar icons leave General for a new **Advanced** category, the last row under This device. They are the same components reading the same browser storage keys, so a choice made before the move still applies and the untouched default look is pixel-identical; nothing is retired and no token or baseline changes. General keeps the default appearance (Match system / Light / Dark), text size, language and the behavior rows. Rejected: moving Match system / Light / Dark or text size as well (the default appearance and content scaling are not non-default styles); retiring any little-used option here (each retirement needs the maintainer's decision in #13398). Where: `docs/web/web.md` "Settings" and "Theme color and text size"; `web/src/views/settings/nav.ts`, the `Advanced` page in `web/src/views/Settings.tsx`.
 

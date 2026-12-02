@@ -7,7 +7,7 @@ import { t } from "../i18n";
 import { api, ApiError, enc, errorText } from "./api";
 import { ago } from "./format";
 import { BUILTIN_MANAGER, chooseManager, chosenManager, clearConfirmedDefault, notePickedName, noteShownIdentity, onManagerChoice, setRosterDefault, settleRosterDefault, shownManager } from "./manager-choice";
-import { onHubEvent } from "./store";
+import { onHubEvent, syncCountsRoster } from "./store";
 
 export interface Manager {
   id: string;
@@ -38,9 +38,15 @@ export interface Manager {
   needs_update?: boolean;
   /** On-disk personad binary was replaced while this manager was busy; it will restart automatically once idle (#14963). */
   pending_restart?: boolean;
+  /** This connected assistant publishes a canonical counts view. Absent on older assistants. */
+  counts_view?: boolean;
   /** Its open inbox items that need the user (the inbox page's badge). Absent: not known (offline, installing, an
    *  older hub), counted as none. The hub pushes `managers` when it changes. */
   inbox_needs_you?: number;
+  /** The hub and this connected assistant support their own extension information-access settings. */
+  extension_info_access_scoped?: boolean;
+  /** The connected assistant advertises the read-only Integrations settings projection. */
+  integrations_projection_v1?: boolean;
 }
 
 export interface ManagerList {
@@ -256,6 +262,7 @@ export function resetRoster() {
  *  to the default when the one picked left the roster, is not installed, or is hidden from the switcher (#9055). */
 export function setRoster(next: ManagerList | null) {
   roster = next;
+  syncCountsRoster(next);
   if (next) {
     setRosterDefault(next.default);
     const chosen = chosenManager();

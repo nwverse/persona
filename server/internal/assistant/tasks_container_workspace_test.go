@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -234,20 +235,25 @@ func (m *containerWorkspaceMemStore) SaveWorkspaceNamingPlan(ctx context.Context
 	if m.rules[id].Revision != revision {
 		return nil, repository.Problem("revision_conflict")
 	}
-	ids := make([]string, 0, len(plan.Source.Repositories.Repositories))
-	for _, r := range plan.Source.Repositories.Repositories {
-		ids = append(ids, r.RepoID)
-	}
-	snapshot, err := repository.Snapshot(plan.Source.Manager, id, set.Revision, set.Repositories, ids)
-	if err != nil {
-		return nil, err
-	}
-	if snapshot.Digest != plan.Source.Repositories.Digest {
+	if !matchesMemWorkspaceSnapshot(plan, set) {
 		return nil, repository.Problem("revision_conflict")
 	}
 	m.naming[operation] = plan
 	cp := plan
 	return &cp, nil
+}
+
+func matchesMemWorkspaceSnapshot(plan workspacenaming.Plan, set repository.TaskSet) bool {
+	repos := plan.Source.Repositories.Repositories
+	if len(repos) == 1 && repos[0].Local != nil {
+		return true
+	}
+	ids := make([]string, 0, len(repos))
+	for _, r := range repos {
+		ids = append(ids, r.RepoID)
+	}
+	snapshot, err := repository.Snapshot(plan.Source.Manager, plan.Source.TodoID, set.Revision, set.Repositories, ids)
+	return err == nil && snapshot.Digest == plan.Source.Repositories.Digest
 }
 
 func cloneWorkspaceRecord(r *taskworkspace.Record) *taskworkspace.Record {
@@ -276,7 +282,7 @@ func (m *containerWorkspaceMemStore) TaskWorkspace(_ context.Context, todo, op s
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string, replacing ...*taskworkspace.Record) (*taskworkspace.Record, error) {
 	if !workspacenaming.ValidOperationID(op) {
 		return nil, taskworkspace.Failure("invalid_input", "manager", op, "", "")
 	}
@@ -299,23 +305,20 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	if plan.Source.Manager != manager {
 		return nil, taskworkspace.Failure("invalid_input", "manager", op, "", "")
 	}
-	ids := make([]string, 0, len(plan.Source.Repositories.Repositories))
-	for _, r := range plan.Source.Repositories.Repositories {
-		ids = append(ids, r.RepoID)
-	}
-	snapshot, err := repository.Snapshot(manager, todo, set.Revision, set.Repositories, ids)
-	if err != nil {
-		return nil, err
-	}
-	if snapshot.Digest != plan.Source.Repositories.Digest {
+	if !matchesMemWorkspaceSnapshot(plan, set) {
 		return nil, taskworkspace.Failure("snapshot_stale", "manager", op, "", "")
 	}
 	if head := m.heads[todo]; head != "" {
 		if cur := m.workspaces[head]; cur != nil && cur.State != "cancelled" && cur.State != "removed" {
-			if cur.InputDigest == taskworkspace.InputKey(plan) {
+			switch {
+			case len(replacing) > 0 && replacing[0].OperationID == head && replacing[0].Revision == cur.Revision &&
+				len(cur.Uses) == 0 && cur.Plan.RootPath != plan.RootPath:
+				cur.State, cur.Revision = "cancelled", cur.Revision+1
+			case cur.InputDigest == taskworkspace.InputKey(plan):
 				return cloneWorkspaceRecord(cur), nil
+			default:
+				return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 			}
-			return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 		}
 	}
 	r := &taskworkspace.Record{
@@ -328,6 +331,17 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 		Repositories:  []taskworkspace.Instance{},
 		Revision:      1,
 		Uses:          []string{},
+	}
+	// As repositorystore: a cancelled head hands its Node receipt to the new operation.
+	if cur := m.workspaces[m.heads[todo]]; cur != nil && cur.State == "cancelled" && len(replacing) == 0 {
+		if cur.Plan.Source.MachineID != plan.Source.MachineID || cur.Cleanup != nil {
+			return nil, taskworkspace.Failure("resource_conflict", "manager", op, "", "")
+		}
+		if len(cur.Uses) > 0 {
+			return nil, taskworkspace.Failure("worktree_in_use", "manager", op, "", "")
+		}
+		r.WorkspaceID = cur.WorkspaceID
+		r.PreviousOperationID = cmp.Or(cur.NodeOperationID, cur.OperationID)
 	}
 	m.workspaces[op] = r
 	m.heads[todo] = op
@@ -459,6 +473,10 @@ func newWorkspaceTestHarness(t *testing.T, st workspaceFixtureStore) *containerT
 	f.devices = []Device{{ID: "box", Name: "box", Home: "/home/example", Reachable: true, ClaudeVersion: "2.1.0"}}
 	s := newServiceOn(t, f, st)
 	s.briefsOptional = true
+	return workspaceTestHarnessOn(st, s, f)
+}
+
+func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *containerTestHarness {
 	h := &containerTestHarness{
 		s:        s,
 		f:        f,

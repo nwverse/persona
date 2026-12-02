@@ -120,6 +120,8 @@ object PersonaIcons {
     val filter: PhIcon get() = PhIcons.FunnelSimple
     /** SF Symbol `line.3.horizontal.decrease.circle.fill`. */
     val filterActive: PhIcon get() = PhIcons.FunnelSimple
+    /** SF Symbol `list.bullet`. */
+    val fixedOrder: PhIcon get() = PhIcons.List
     /** SF Symbol `folder`. */
     val folder: PhIcon get() = PhIcons.Folder
     /** SF Symbol `folder.fill`. */
@@ -330,6 +332,8 @@ object PersonaIcons {
     val space: PhIcon get() = PhIcons.Stack
     /** SF Symbol `square.stack.3d.up.fill`. */
     val spaceFilled: PhIcon get() = PhIcons.Stack
+    /** SF Symbol `bolt.fill`. */
+    val speed: PhIcon get() = PhIcons.Lightning
     /** SF Symbol `key.horizontal`. */
     val sshKey: PhIcon get() = PhIcons.Key
     /** SF Symbol `stop.circle`. */

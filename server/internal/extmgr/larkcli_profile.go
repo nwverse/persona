@@ -23,10 +23,20 @@ type larkCLIRecovery struct {
 	after             atomic.Int64
 	preferencesUnread atomic.Bool
 	publishing        atomic.Bool
+	// now is the cooldown's clock: nil is time.Now. Tests replace it before the connectors start, and it never
+	// takes a lock (a recovery is requested with bots.mu held).
+	now func() time.Time
+}
+
+func (r *larkCLIRecovery) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 func (h *Manager) deferLarkCLIRecovery() {
-	h.larkCLIRecovery.after.Store(time.Now().Add(botSettingsRetry).UnixNano())
+	h.larkCLIRecovery.after.Store(h.larkCLIRecovery.clock().Add(botSettingsRetry).UnixNano())
 	h.larkCLIRecovery.needed.Store(true)
 }
 
@@ -37,7 +47,7 @@ func (h *Manager) requestLarkCLIRecovery(ctx context.Context) {
 	if h.ctx != nil {
 		ctx = h.ctx // recovery belongs to the manager, not a completed HTTP request
 	}
-	if ctx == nil || ctx.Err() != nil || time.Now().UnixNano() < h.larkCLIRecovery.after.Load() ||
+	if ctx == nil || ctx.Err() != nil || h.larkCLIRecovery.clock().UnixNano() < h.larkCLIRecovery.after.Load() ||
 		!h.larkCLIRecovery.running.CompareAndSwap(false, true) {
 		return
 	}
@@ -278,6 +288,7 @@ func (h *Manager) newLarkCLIConnector(profile string) cliport.Connector {
 	var lc cliport.Connector
 	lc = cliport.NewConnector(cliwire.Config{Bin: cli.Bin, Profile: profile,
 		InboxPoll: cli.InboxPoll(), InboxPageLimit: cli.InboxPageLimit,
+		OwnBotAppID: h.botAppCredentialsID, // the channel config's bot: its own messages never return to Inbox
 		ResolveProfile: func(ctx context.Context) (string, error) {
 			if h.connectors.Get(cliwire.ConnectorID) != lc {
 				return "", errBotSettingsUnread // a retired instance never owns current-account calls

@@ -127,15 +127,36 @@ func LegacyURL(value string) string {
 	return value
 }
 func LegacySource(name string) string { return proto.LegacyLauncherSource(name) }
-func HeaderName(name string) string   { return strings.Replace(name, "X-Persona-", "X-Jarvis-", 1) }
+func headerPair(name string) (canonical, legacy string) {
+	canon := http.CanonicalHeaderKey(name)
+	if rest, ok := strings.CutPrefix(canon, "X-Persona-"); ok {
+		return canon, "X-Jarvis-" + rest
+	}
+	if rest, ok := strings.CutPrefix(canon, "X-Jarvis-"); ok {
+		return "X-Persona-" + rest, canon
+	}
+	return canon, canon
+}
+
+func HeaderName(name string) string {
+	canon := http.CanonicalHeaderKey(name)
+	if rest, ok := strings.CutPrefix(canon, "X-Persona-"); ok {
+		return "X-Jarvis-" + rest
+	}
+	return strings.Replace(name, "X-Persona-", "X-Jarvis-", 1)
+}
 
 // Header reads the canonical value first. Callers must reject ambiguous aliases
 // for security-sensitive headers before authorization or side-effect admission.
 func Header(h http.Header, name string) string {
-	if v := h.Get(name); v != "" {
+	if h == nil {
+		return ""
+	}
+	canonical, legacy := headerPair(name)
+	if v := h.Get(canonical); v != "" {
 		return v
 	}
-	return h.Get(HeaderName(name))
+	return h.Get(legacy)
 }
 func AdminCookieNames(secure bool) []string {
 	if secure {
@@ -143,10 +164,31 @@ func AdminCookieNames(secure bool) []string {
 	}
 	return []string{"persona_admin", "jarvis_admin"}
 }
-func DelHeader(h http.Header, name string)        { h.Del(name); h.Del(HeaderName(name)) }
-func SetHeader(h http.Header, name, value string) { h.Set(name, value); h.Set(HeaderName(name), value) }
+func DelHeader(h http.Header, name string) {
+	if h == nil {
+		return
+	}
+	canonical, legacy := headerPair(name)
+	h.Del(canonical)
+	h.Del(legacy)
+}
+func SetHeader(h http.Header, name, value string) {
+	if h == nil {
+		return
+	}
+	canonical, legacy := headerPair(name)
+	h.Set(canonical, value)
+	h.Set(legacy, value)
+}
 func HeaderConflict(h http.Header, name string) bool {
-	a, b := h.Get(name), h.Get(HeaderName(name))
+	if h == nil {
+		return false
+	}
+	canonical, legacy := headerPair(name)
+	if canonical == legacy {
+		return false
+	}
+	a, b := h.Get(canonical), h.Get(legacy)
 	return a != "" && b != "" && a != b
 }
 func ContextPattern() string { return `(?:jarvis|persona)-context` }
@@ -158,15 +200,40 @@ func IsAppScheme(scheme string) bool {
 
 // compat is also built on its own, copied without the rest of the server (scripts/test/test_persona_migration_edges.py),
 // so it uses the standard library only: its patterns compile on first use with sync.OnceValue, not internal/lazyre.
-var currentContextTags = lazy(`(</?)persona-(context|file)([[:space:]/>])`)
 
 // lazy is regexp.MustCompile(src) on first use.
 func lazy(src string) func() *regexp.Regexp {
 	return sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(src) })
 }
 
+// LegacyContextTags rewrites only outer matched protocol context block tags and standalone file tags to their
+// pre-cutover names, leaving literal context tags inside encapsulated bodies and ordinary user prose intact.
 func LegacyContextTags(s string) string {
-	return currentContextTags().ReplaceAllString(s, `${1}jarvis-${2}${3}`)
+	if !strings.Contains(s, "persona-") {
+		return s
+	}
+	blocks := FindContextBlocks(s)
+	if len(blocks) == 0 {
+		return legacyFileTagRe().ReplaceAllString(s, `${1}jarvis-${2}${3}`)
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	prev := 0
+	for _, b := range blocks {
+		if b.Start() > prev {
+			out.WriteString(legacyFileTagRe().ReplaceAllString(s[prev:b.Start()], `${1}jarvis-${2}${3}`))
+		}
+		openTag := legacyOpenTagRe().ReplaceAllString(s[b.Start():b.OpenEnd()], `<jarvis-context${1}`)
+		closeTag := legacyCloseTagRe().ReplaceAllString(s[b.CloseAt():b.End()], `</jarvis-context${1}`)
+		out.WriteString(openTag)
+		out.WriteString(s[b.OpenEnd():b.CloseAt()])
+		out.WriteString(closeTag)
+		prev = b.End()
+	}
+	if prev < len(s) {
+		out.WriteString(legacyFileTagRe().ReplaceAllString(s[prev:], `${1}jarvis-${2}${3}`))
+	}
+	return out.String()
 }
 func AssistantSuffixes() []string {
 	return []string{"--persona-assistant", "--jarvis-assistant", "--persona-health", "--jarvis-health"}

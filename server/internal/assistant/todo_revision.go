@@ -8,9 +8,11 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -20,9 +22,9 @@ import (
 // and list settings and labels. Formatting every row, its brief, lineage and runs just to answer 304 was the costly
 // part of #9590's full-list ETag. The old GET /todos response is unchanged.
 //
-// A full read emits a token only when its write revision, classes and projection inputs still match the current
-// token. A concurrent change can cost a later full read. The per-process instance prevents a restarted manager
-// from reusing a token.
+// A full read emits a token for its projection inputs when its write revision and stable classes still agree.
+// A concurrent change can cost a later full read. The per-process instance prevents a restarted manager from
+// reusing a token.
 type todoRevisionBook struct {
 	writes   atomic.Uint64
 	once     sync.Once
@@ -48,26 +50,78 @@ type todoRevisionPrefs struct {
 	FoldChildren  bool
 	PendingReview int
 	CanWait       int
+	Timezone      string
+	AutoSeen      string
+	QuietHours    string
+	DigestMinutes int
+	RestartResume bool
 }
 
 func todoRevisionPrefsOf(v Settings) todoRevisionPrefs {
-	return todoRevisionPrefs{
-		V2: v.todosV2On(), FoldChildren: v.todosV2FoldChildrenOn(),
-		PendingReview: v.todosV2PendingReviewSLAHours(), CanWait: v.todosV2CanWaitSLAHours(),
+	if !v.todosV2On() {
+		return todoRevisionPrefs{Timezone: v.Timezone, RestartResume: v.restartAutoResumeOn()}
 	}
+	return todoRevisionPrefs{
+		V2: true, FoldChildren: v.todosV2FoldChildrenOn(),
+		PendingReview: v.todosV2PendingReviewSLAHours(), CanWait: v.todosV2CanWaitSLAHours(),
+		Timezone: v.Timezone, AutoSeen: v.todosV2AutoSeenMode(), QuietHours: v.todosV2QuietHours(),
+		DigestMinutes: v.todosV2DigestWindowMinutes(), RestartResume: v.restartAutoResumeOn(),
+	}
+}
+
+func todoReadMetadataOf(v Settings) assistantwire.TodoReadMetadata {
+	raw, _ := json.Marshal(todoRevisionPrefsOf(v))
+	sum := sha256.Sum256(raw)
+	return assistantwire.TodoReadMetadata{
+		SettingsRevision: hex.EncodeToString(sum[:16]),
+		TodoContract: &assistantwire.TodoReadCapabilities{
+			Version: 1, CanonicalStates: true, ProjectGroups: true, PrimaryWait: true, PendingDecisions: true, WriteCounts: true,
+		},
+	}
+}
+
+// todoCountRevision mints the opaque revision a board-count snapshot is named by. Besides the process instance,
+// the write counter and the effective settings fingerprint, it fingerprints the board totals themselves: a
+// clock-driven projection boundary (for example a seen external run aging out of the pending-review window) can
+// change the counts without any todo write, and the old three-segment revision stayed identical across that
+// boundary, so a client could apply a write delta computed against the new projection to its stale snapshot.
+// The count segment makes every distinct board total a distinct usable revision; the client's existing
+// base-revision mismatch path refreshes the board.
+func (s *Service) todoCountRevision(writes uint64, cfg Settings, counts assistantwire.TodoBoardCounts) string {
+	raw, _ := json.Marshal(counts)
+	sum := sha256.Sum256(raw)
+	return s.trevision.id() + "." + strconv.FormatUint(writes, 10) + "." + todoReadMetadataOf(cfg).SettingsRevision +
+		"." + hex.EncodeToString(sum[:16])
+}
+
+// todoBoardCountsAt projects the complete board at now and returns its canonical totals, the same counts the
+// GET /todos board stamps into count_revision. Write receipts fingerprint these full-board totals so a base
+// revision names the snapshot the bounded write delta is applied to; the delta itself stays window-scoped.
+func (s *Service) todoBoardCountsAt(ctx context.Context, now time.Time, cfg Settings) (assistantwire.TodoBoardCounts, error) {
+	rows, err := s.collectTodoRows(ctx, false, nil, zoneOf(cfg.Timezone))
+	if err != nil {
+		return assistantwire.TodoBoardCounts{}, err
+	}
+	p := s.projectTodoRows(ctx, rows, now, nil, cfg, false)
+	if p.err != nil {
+		return assistantwire.TodoBoardCounts{}, p.err
+	}
+	applyTodoProjection(rows, p)
+	board := buildTodoBoardProjectionWithOptions(rows, nil, cfg.todosV2FoldChildrenOn(), p.counts())
+	return board.Counts, nil
 }
 
 // todoRevisionView is the comparable part of a row's view, with its id, in a JSON-encodable form.
 type todoRevisionView struct {
-	ID       string                      `json:"id"`
-	Phase    string                      `json:"phase"`
-	Section  string                      `json:"section"`
-	Reason   string                      `json:"reason"`
-	Asks     string                      `json:"asks,omitempty"`
-	Inactive int64                       `json:"inactive,omitempty"`
-	CanWait  bool                        `json:"can_wait,omitempty"`
-	Seen     bool                        `json:"seen,omitempty"`
-	Steps    assistantwire.TodoStepCount `json:"steps"`
+	ID       string                        `json:"id"`
+	Phase    assistantwire.TodoPhase       `json:"phase"`
+	Section  assistantwire.TodoListSection `json:"section"`
+	Reason   assistantwire.TodoReason      `json:"reason"`
+	Asks     string                        `json:"asks,omitempty"`
+	Inactive int64                         `json:"inactive,omitempty"`
+	CanWait  bool                          `json:"can_wait,omitempty"`
+	Seen     bool                          `json:"seen,omitempty"`
+	Steps    assistantwire.TodoStepCount   `json:"steps"`
 }
 
 func todoRevisionViewOf(id string, c todoClass) todoRevisionView {
@@ -90,24 +144,29 @@ func (s *Service) todoRevisionFor(writes uint64, views []todoRevisionView, known
 	return `W/"tr1-` + hex.EncodeToString(sum[:16]) + `"`
 }
 
+func (s *Service) todoRevisionViews() ([]todoRevisionView, bool) {
+	b := &s.tview
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	views := make([]todoRevisionView, 0, len(b.listed))
+	for id, class := range b.listed {
+		views = append(views, todoRevisionViewOf(id, class.view))
+	}
+	return views, b.listed != nil
+}
+
 // todoRevisionCurrent reads stable classes and the small set of settings and labels that can change a list
 // independently of its rows. It never loads, formats or projects the to-do list.
 func (s *Service) todoRevisionCurrent(ctx context.Context) string {
-	b := &s.tview
-	b.mu.Lock()
-	views := make([]todoRevisionView, 0, len(b.listed))
-	for id, class := range b.listed {
-		views = append(views, todoRevisionViewOf(id, class))
-	}
-	known := b.listed != nil
-	b.mu.Unlock()
+	views, known := s.todoRevisionViews()
 	cfg, _ := s.settingsLastGood(ctx)
 	labels := s.todoDirectionLabels(ctx, cfg)
 	return s.todoRevisionFor(s.trevision.writes.Load(), views, known, todoRevisionPrefsOf(cfg), labels)
 }
 
-// tagTodoRevision attaches a token for the full answer only if it also describes the current list.
-func (s *Service) tagTodoRevision(ctx context.Context, w http.ResponseWriter, writes uint64, p todoProjection, prefs todoRevisionPrefs, labels map[string]string) {
+// tagTodoRevision attaches a token only when the writes and stable view classes agree with the full answer.
+// Both hashes use the settings and labels that produced the answer.
+func (s *Service) tagTodoRevision(w http.ResponseWriter, writes uint64, p todoProjection, prefs todoRevisionPrefs, labels map[string]string) {
 	if writes != s.trevision.writes.Load() {
 		return
 	}
@@ -116,7 +175,8 @@ func (s *Service) tagTodoRevision(ctx context.Context, w http.ResponseWriter, wr
 		views = append(views, todoRevisionViewOf(p.facts[i].ID, todoClassOf(p.views[i])))
 	}
 	tag := s.todoRevisionFor(writes, views, true, prefs, labels)
-	if tag == s.todoRevisionCurrent(ctx) {
+	current, known := s.todoRevisionViews()
+	if tag == s.todoRevisionFor(writes, current, known, prefs, labels) && writes == s.trevision.writes.Load() {
 		w.Header().Set(assistantwire.TodoRevisionHeader, tag)
 	}
 }

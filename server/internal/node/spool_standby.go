@@ -45,9 +45,10 @@ func spooled(in hookInput, req sockRequest) bool {
 // answers: a `node --stdio` that serves by itself (no resident node reached in time) keeps the socket, and standby
 // takes it once that one is gone.
 type standby struct {
-	sp   *spool
-	logf func(string, ...any)
-	now  func() time.Time
+	sp     *spool
+	reload *ResidentReload
+	logf   func(string, ...any)
+	now    func() time.Time
 	// retry is how often standby looks whether it can (or still does) own node.sock while it is wanted.
 	retry time.Duration
 	// afterAsk, in tests only, runs between asking whether anything answers on node.sock and taking it.
@@ -154,6 +155,19 @@ func (s *standby) tryListen() {
 		return
 	}
 	path := nodeclient.SocketPath()
+	if ln, fi, ok := keptView(path); ok {
+		// This process keeps the socket (sockkeep.go): whatever waits in it is this node's, so standby takes it
+		// without asking (a ping would only wait in the same backlog).
+		s.mu.Lock()
+		if !s.wanted || s.ln != nil {
+			s.mu.Unlock()
+			ln.Close()
+			return
+		}
+		s.serveOn(ln, fi)
+		s.mu.Unlock()
+		return
+	}
 	asked, _ := os.Lstat(path) // nil: nothing there
 	if answers(path) {
 		return // a live node serves it
@@ -189,7 +203,13 @@ func (s *standby) tryListen() {
 		s.logf("standby: %v", err)
 		return
 	}
+	s.serveOn(keepListener(path, ln, fi), fi)
+}
+
+// serveOn makes ln (listening on the socket file fi) standby's and serves it; under s.mu.
+func (s *standby) serveOn(ln net.Listener, fi os.FileInfo) {
 	s.ln, s.lnFile = ln, fi
+	clearRestartMark()
 	// Ends when closeLocked closes ln; a transient Accept error does not end it (acceptloop.Run).
 	go acceptloop.Run(context.Background(), ln, s.logf, func(c net.Conn) {
 		s.mu.Lock()
@@ -251,12 +271,28 @@ func (s *standby) holding() bool {
 func (s *standby) serve(c net.Conn) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(2 * time.Second)) // a request is one short line; unwant waits for this
-	line, err := bufio.NewReader(c).ReadBytes('\n')
+	r := bufio.NewReader(c)
+	line, err := r.ReadBytes('\n')
 	if err != nil {
 		return
 	}
 	var req sockRequest
 	if json.Unmarshal(line, &req) != nil {
+		return
+	}
+	if strings.HasPrefix(req.Kind, "bundle_update.") {
+		_ = c.SetDeadline(time.Time{})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			_, _ = r.ReadByte()
+			cancel()
+		}()
+		resp, postWrite, _ := handleBundleSockRequest(ctx, s.reload, req)
+		b, _ := json.Marshal(resp)
+		if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 && postWrite != nil {
+			postWrite()
+		}
 		return
 	}
 	b, _ := json.Marshal(s.answer(req))
@@ -265,6 +301,9 @@ func (s *standby) serve(c net.Conn) {
 
 // answer is standby's reply to req (one line on the socket, what a Node would answer when it could).
 func (s *standby) answer(req sockRequest) any {
+	if strings.HasPrefix(req.Kind, "net.") {
+		return standbyNetAnswer(req.Kind)
+	}
 	switch req.Kind {
 	case "hook":
 		var in hookInput
@@ -281,7 +320,7 @@ func (s *standby) answer(req sockRequest) any {
 	case "hook.decided":
 		return map[string]any{"ok": true, "standby": true}
 	case "ping": // which program and build answer, as a Node's does: persona-link node switch waits for it
-		return map[string]any{"ok": true, "standby": true, "program": residentProgram.Load(), "version": residentVersion.Load()}
+		return map[string]any{"ok": true, "standby": true, "program": residentProgram.Load(), "version": residentVersion.Load(), "pid": pidPayload()}
 	case "ask":
 		if req.Attempt != "" && s.holding() {
 			return nodeclient.AskReply{Retry: true}
