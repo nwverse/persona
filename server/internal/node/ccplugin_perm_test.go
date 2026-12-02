@@ -202,6 +202,21 @@ func TestCCPluginTmuxPersonaHookRevokesActivePermission(t *testing.T) {
 func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
+	oldArgv := processArgv
+	var argvMu sync.Mutex
+	curArgv := oldArgv
+	processArgv = func(pid int) ([]string, error) {
+		argvMu.Lock()
+		fn := curArgv
+		argvMu.Unlock()
+		return fn(pid)
+	}
+	t.Cleanup(func() { processArgv = oldArgv })
+	setArgv := func(fn func(int) ([]string, error)) {
+		argvMu.Lock()
+		curArgv = fn
+		argvMu.Unlock()
+	}
 	fh := withFakeHub(t, n)
 	p := bgTranscript(t, home, home, sidA, "default")
 	inbox := newFakeInbox(t, p)
@@ -224,11 +239,9 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	}
 
 	// Custom user --settings /other/claude-settings.json or --plugin-dir /other/claude-hooks must NOT be mistaken for persona-hooks.
-	oldArgv := processArgv
-	processArgv = func(int) ([]string, error) {
+	setArgv(func(int) ([]string, error) {
 		return []string{"claude", "--settings", "/other/dir/claude-settings.json", "--plugin-dir", "/other/dir/claude-hooks"}, nil
-	}
-	t.Cleanup(func() { processArgv = oldArgv })
+	})
 
 	// New plugin with "permissions" capability gets immediate permissions: true authorization (< 500 ms even with wait_ms=5000).
 	start := time.Now()
@@ -258,9 +271,9 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	}
 
 	// Process launched with Persona's actual managed hooks path in argv is refused permissions on both /poll and /permission.
-	processArgv = func(int) ([]string, error) {
+	setArgv(func(int) ([]string, error) {
 		return []string{"claude", "--plugin-dir", filepath.Join(n.dir, "claude-hooks")}, nil
-	}
+	})
 	status, out = pluginPost(t, c, "poll", map[string]any{
 		"session_id":     sidA,
 		"plugin_version": "0.3.0",
@@ -282,9 +295,9 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	}
 
 	// Persona's actual managed claude-settings.json is also blocked.
-	processArgv = func(int) ([]string, error) {
+	setArgv(func(int) ([]string, error) {
 		return []string{"claude", "--settings=" + filepath.Join(n.dir, "claude-settings.json")}, nil
-	}
+	})
 	status, out = pluginPost(t, c, "permission", map[string]any{
 		"session_id": sidA,
 		"req_id":     "req-blocked-settings",
@@ -297,7 +310,7 @@ func TestCCPluginPollAuthorizesPermissionsAndBlocksPersonaHooks(t *testing.T) {
 	}
 
 	// Clear argv stub, re-authorize, then verify a non-ReportOnly hook dynamically revokes permissions.
-	processArgv = oldArgv
+	setArgv(oldArgv)
 	status, out = pluginPost(t, c, "poll", map[string]any{
 		"session_id":     sidA,
 		"plugin_version": "0.3.0",
