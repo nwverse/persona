@@ -97,8 +97,12 @@ func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, b
 	if appFloor <= proto.MinAppBuild {
 		appFloor = 0
 	}
-	checkDatabases := u.h != nil && u.h.cfg != nil && u.h.cfg.DatabaseURL != "" && (bin != "" || r.Development == nil)
-	if !checkDatabases && len(m.HubPreflight) == 0 && appFloor == 0 && m.MinClientProtocol <= 0 {
+	var activeHub *db.DB
+	if u.h != nil && (bin != "" || r.Development == nil) {
+		// A running Hub already has its active pool. Use its actual database for the generation check.
+		activeHub, _ = u.h.store.(*db.DB)
+	}
+	if activeHub == nil && len(m.HubPreflight) == 0 && appFloor == 0 && m.MinClientProtocol <= 0 {
 		return nil, "", plan
 	}
 	policy, err := installupgrade.ParseHubPolicy(m.HubPreflight)
@@ -110,8 +114,8 @@ func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, b
 	ctx, cancel := context.WithTimeout(ctx, updateRequestLimit)
 	defer cancel()
 	snapshot := policy.NewSnapshot(m.Build, m.Protocol)
-	if checkDatabases {
-		hub, manager, err := u.activeDatabaseGenerations(ctx)
+	if activeHub != nil {
+		hub, manager, err := u.activeDatabaseGenerations(ctx, activeHub)
 		if err != nil {
 			u.h.logf("update: cannot read active database generations: %v", err)
 			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
@@ -172,16 +176,8 @@ func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, b
 	return checks, "", plan
 }
 
-func (u *updater) activeDatabaseGenerations(ctx context.Context) (hubGen, managerGen int64, err error) {
+func (u *updater) activeDatabaseGenerations(ctx context.Context, hub *db.DB) (hubGen, managerGen int64, err error) {
 	cfg := u.h.cfg
-	hub, ok := u.h.store.(*db.DB)
-	if !ok {
-		hub, err = db.Attach(ctx, cfg.DatabaseURL, db.HubSet)
-		if err != nil {
-			return 0, 0, err
-		}
-		defer hub.Close()
-	}
 	ledger, err := db.ReadMigrationLedger(ctx, hub)
 	if err != nil {
 		return 0, 0, err

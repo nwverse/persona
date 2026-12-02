@@ -266,24 +266,29 @@ func releaseAdmissionDatabases(t *testing.T, h *Hub, advanced db.MigrationTrack)
 	}
 	hubURL, _ := drillDatabase(t, base, db.HubSet)
 	h.cfg.DatabaseURL = hubURL
+	hub, err := db.Attach(t.Context(), hubURL, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.store = hub
+	t.Cleanup(hub.Close)
 	if advanced == (db.MigrationTrack{}) {
 		return
 	}
-	active, sets := hubURL, db.HubSet
+	active := hub
 	if advanced == db.ManagerMigrationTrack() {
 		managerURL, _ := drillDatabase(t, base, db.ManagerSet)
 		own := managerconf.OwnDatabase{URL: managerURL, Container: "fixture", Moved: time.Now()}
 		if err := managerconf.WriteOwnDatabase(h.cfg.dir, own); err != nil {
 			t.Fatal(err)
 		}
-		active, sets = managerURL, db.ManagerSet
+		active, err = db.Attach(t.Context(), managerURL, db.ManagerSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer active.Close()
 	}
-	d, err := db.Attach(t.Context(), active, sets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	if err := d.Transaction(t.Context(), func(tx pgx.Tx) error {
+	if err := active.Transaction(t.Context(), func(tx pgx.Tx) error {
 		_, err := tx.Exec(t.Context(), "INSERT INTO schema_migrations (version, name, part) VALUES (-2, 'upgrade:fixture', $1)", "upgrade:"+advanced.String())
 		return err
 	}); err != nil {
