@@ -43,7 +43,7 @@ List Persona to-dos (not Feishu tasks): open/failed starts by default, due first
         "todo",
         "concern"
       ],
-      "description": "todo or concern; omitted includes both."
+      "description": "todo or concern (concern_report); omitted includes both."
     },
     "conversation_id": {
       "type": "string",

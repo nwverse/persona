@@ -43,7 +43,7 @@
           "todo",
           "concern"
         ],
-        "description": "todo or concern; omitted includes both."
+        "description": "todo or concern (concern_report); omitted includes both."
       },
       "conversation_id": {
         "type": "string",
