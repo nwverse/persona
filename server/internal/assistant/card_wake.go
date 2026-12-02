@@ -26,6 +26,28 @@ type cardWake struct {
 	Done     bool     `json:"done,omitempty"`
 }
 
+// routedWake carries the manager's route proof to both ordinary and deferred sends.
+type routedWake struct {
+	To     string    `json:"to"`
+	Card   string    `json:"card"`
+	At     time.Time `json:"at"`
+	Routed bool      `json:"routed,omitempty"`
+}
+
+type routedWakeKey struct{}
+
+func (s *Service) checkRoutedWake(ctx context.Context, method string) error {
+	w, ok := ctx.Value(routedWakeKey{}).(routedWake)
+	if method != DeviceAssistantSend || !ok {
+		return nil
+	}
+	msg := relayMsg{Card: w.Card, At: w.At, CardRouted: w.Routed}
+	if _, pending := s.pendingStandalonePermission(w.To, msg, time.Now()); !pending {
+		return errStandalonePermissionStale
+	}
+	return nil
+}
+
 func (m relayMsg) watchesCardWake() bool {
 	return m.Tool == askAnswerTool && m.Owner || m.standalonePermission()
 }
@@ -104,7 +126,27 @@ func (s *Service) keepCardWakes(ctx context.Context, wakes map[string]cardWake) 
 
 // retired preserves the identity until expiry so transport reconciliation cannot recreate a handled wake.
 func (w cardWake) retired() cardWake {
-	return cardWake{Done: true, Msg: relayMsg{At: w.Msg.At}}
+	return cardWake{Done: true, To: w.To, Msg: relayMsg{At: w.Msg.At, Card: w.Msg.Card, CardRouted: w.Msg.CardRouted}}
+}
+
+// queuedRoutedWake recovers the route proof of a wake queued by an older manager.
+// Its once_id is the key already saved before the original send entered the logical queue.
+func (s *Service) queuedRoutedWake(ctx context.Context, to string, params map[string]any) (*routedWake, error) {
+	id, _ := params["once_id"].(string)
+	if id == "" {
+		return nil, nil
+	}
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.relayLocked(ctx) {
+		return nil, errors.New("the card wake could not be read")
+	}
+	w := b.st.CardWakes[id]
+	if w.To != to || w.Msg.Card == "" || w.Msg.Owner {
+		return nil, nil
+	}
+	return &routedWake{To: to, Card: w.Msg.Card, At: w.Msg.At, Routed: w.Msg.CardRouted}, nil
 }
 
 // retireRoutedCardWakes completes only wakes for the route occurrence the reviewer just released.

@@ -2,8 +2,11 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -99,6 +102,75 @@ func TestAskEscalateResumableCardStaysWithOwner(t *testing.T) {
 	}
 	if _, routed := s2.routedTo(ix.ID, "conv1", true); routed {
 		t.Fatal("the owner card returned to the reviewer after restart")
+	}
+
+	// Exercise the hook reclaim path after the startup scan has missed this row.
+	s3 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: testLogf(t), Devices: e.d})
+	s3.fleet.restored.Do(func() {})
+	reconnect, cancelReconnect := context.WithCancel(t.Context())
+	t.Cleanup(cancelReconnect)
+	go func() { _, _ = s3.waitInteraction(reconnect, ix) }()
+	waitFor(t, "reconnected card", func() bool { _, ok := s3.pendingIx(ix.ID); return ok })
+	if shown, _ := s3.pendingIx(ix.ID); shown.Delegating || shown.Delegate == nil || shown.Delegate.Reason != "Owner choice" {
+		t.Fatalf("the reconnecting hook lost the recorded owner handoff: %+v", shown)
+	}
+}
+
+func TestAskEscalateDropsDeferredReviewerRetry(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "current queue"
+		if legacy {
+			name = "queue from previous manager"
+		}
+		t.Run(name, func(t *testing.T) { testAskEscalateDropsDeferredReviewerRetry(t, legacy) })
+	}
+}
+
+func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
+	s, f, database, _ := logicalPair(t, "codex")
+	ctx := t.Context()
+	ix := askPermission("ix_deferred_retry", "worker-1")
+	now := time.Now()
+	route := &askRoute{ladder: []string{"side-chat"}, routedAt: now, standaloneUntil: ix.ExpiresAt}
+	s.fleet.mu.Lock()
+	s.ixMapLocked()[ix.ID] = &pending{ix: ix, route: route}
+	s.fleet.mu.Unlock()
+	wake := routedWake{To: "side-chat", Card: ix.ID, At: now}
+	wakeCtx := context.WithValue(ctx, routedWakeKey{}, wake)
+	const once = "card-retry"
+	if legacy {
+		msg := relayMsg{Card: ix.ID, At: now}
+		if err := s.keepCardWakes(ctx, map[string]cardWake{once: {To: wake.To, Msg: msg}}); err != nil {
+			t.Fatal(err)
+		}
+		wakeCtx = ctx
+	}
+	params, err := json.Marshal(map[string]any{"session_id": wake.To, "once_id": once, "text": "Review the pending card"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, handled, err := s.logicalCall(wakeCtx, "server", DeviceAssistantSend, params); err != nil || !handled {
+		t.Fatalf("queue reviewer retry: handled=%v err=%v", handled, err)
+	}
+	if _, err := runJSON(t, s, wake.To, "ask_escalate", map[string]any{"interaction_id": ix.ID, "reason": "Owner choice"}); err != nil {
+		t.Fatal(err)
+	}
+	active := activatePair(t, database)
+	if err := s.drainLogicalInput(ctx, database, active); !errors.Is(err, errStandalonePermissionStale) {
+		t.Fatalf("deferred retry dispatch = %v, want stale card", err)
+	}
+	if got := f.noticesTo("target-chat"); len(got) != 0 {
+		t.Fatalf("the former reviewer received a retry after handoff: %q", got)
+	}
+	if queued, err := database.ConversationInputPending(ctx, active.MachineID, active.SessionID); err != nil || queued {
+		t.Fatalf("stale retry remained queued: pending=%v err=%v", queued, err)
+	}
+	current, err := database.LogicalConversation(ctx, active.MachineID, active.SessionID)
+	if err != nil || current == nil || current.Epoch != active.Epoch {
+		t.Fatalf("withdrawing a retry changed the active conversation: %+v %v", current, err)
+	}
+	if current.Switch == nil || current.Switch.Phase != "active" {
+		t.Fatalf("withdrawing a retry settled the conversation switch: %+v", current.Switch)
 	}
 }
 

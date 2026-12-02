@@ -597,6 +597,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		return proto.Resolution{}, err
 	}
 	again := false
+	var restoredHandoff *proto.Interaction
 	if !freshLogical {
 		restartPrepared := false
 		upgradedNoHandBack := false
@@ -707,8 +708,12 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 		s.fleet.mu.Unlock()
 		if ix.Resumable {
-			if err := s.checkRecordedInteractionOccurrence(ctx, ix); err != nil {
+			rec, err := s.recordedInteractionOccurrence(ctx, ix)
+			if err != nil {
 				return proto.Resolution{}, err
+			}
+			if rec != nil && rec.Status == "pending" {
+				restoredHandoff = &rec.Interaction
 			}
 			status, r, ended := s.outcome(ix.ID)
 			if ended {
@@ -721,6 +726,11 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		return proto.Resolution{Dismiss: true}, nil
 	}
 	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1)}
+	if restoredHandoff != nil {
+		p.restoreStandaloneHandoff(*restoredHandoff)
+		ix = p.ix
+	}
+	handed := p.handedToOwner
 	var replaced *pending
 	var dropped []*pending
 	for {
@@ -782,7 +792,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		s.recordEndBy(old.ix.ID, "cancelled", db.EndedByCleared, nil)
 		s.finished(old)
 	}
-	if again {
+	if handed {
+		s.show(ix)
+	} else if again {
 		// A card the history has as pending and this manager does not hold was left by a manager that restarted: its
 		// node may claim it before the hub's handshake restores the others (restoreInteractions), so it finds its route
 		// here too (restoreRoute), or the assistant goes on deciding on it (resumeDelegations). Any other is only shown
@@ -1006,23 +1018,36 @@ func (s *Service) orphanLocked(p *pending) bool {
 // exact call identity, and a late approval still never becomes permission to
 // replay that original hook.
 func (s *Service) checkRecordedInteractionOccurrence(ctx context.Context, ix proto.Interaction) error {
+	_, err := s.recordedInteractionOccurrence(ctx, ix)
+	return err
+}
+
+func (s *Service) recordedInteractionOccurrence(ctx context.Context, ix proto.Interaction) (*db.InteractionRecord, error) {
 	if !ix.Detachable && ix.CreatedAt.IsZero() {
-		return nil
+		return nil, nil
 	}
 	st, ok := s.store().(interactionRecorder)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
 	defer cancel()
 	rec, err := st.InteractionRecord(readCtx, ix.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if rec != nil && !sameApprovalOccurrence(ix, rec.Interaction) {
-		return fmt.Errorf("%w: %s", errInteractionIDReused, ix.ID)
+		return nil, fmt.Errorf("%w: %s", errInteractionIDReused, ix.ID)
 	}
-	return nil
+	return rec, nil
+}
+
+// restoreStandaloneHandoff copies only the display metadata written together by the explicit handoff.
+func (p *pending) restoreStandaloneHandoff(stored proto.Interaction) {
+	if stored.Delegate != nil && stored.PushLevel != "" {
+		p.handedToOwner = true
+		p.ix.Delegating, p.ix.Delegate, p.ix.PushLevel = false, stored.Delegate, stored.PushLevel
+	}
 }
 
 // checkRememberedInteractionOccurrence keeps an Always rule for a new request
@@ -2719,11 +2744,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		}
 		if rec != nil && rec.Status == "pending" && sameDurableApprovalOccurrence(ix, rec.Interaction) {
 			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			if rec.Interaction.Delegate != nil && rec.Interaction.PushLevel != "" {
-				// Only an explicit standalone handoff persists these fields together.
-				p.handedToOwner = true
-				p.ix.Delegating, p.ix.Delegate, p.ix.PushLevel = false, rec.Interaction.Delegate, rec.Interaction.PushLevel
-			}
+			p.restoreStandaloneHandoff(rec.Interaction)
 			if !s.prepareRestoredDetached(p, rec.Interaction, entry) {
 				s.fleet.mu.Unlock()
 				releaseAdmission()
