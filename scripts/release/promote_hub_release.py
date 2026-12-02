@@ -4,6 +4,7 @@ import base64
 import fcntl
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -147,13 +148,16 @@ def promote(payload):
             raise ValueError('Immutable artifact changed')
         if not destination.exists():
             temporary = releases / ('.' + name + '.next')
-            with source.open('rb') as reader, temporary.open('wb') as writer:
-                shutil.copyfileobj(reader, writer)
-                writer.flush()
-                os.fsync(writer.fileno())
-            if digest(temporary) != artifact['sha256']:
-                raise ValueError('Copied Hub artifact checksum mismatch')
-            os.replace(temporary, destination)
+            try:
+                with source.open('rb') as reader, temporary.open('wb') as writer:
+                    shutil.copyfileobj(reader, writer)
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                if digest(temporary) != artifact['sha256']:
+                    raise ValueError('Copied Hub artifact checksum mismatch')
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
         prepared = prepare_nodes(root, staged, packages) if packages else None
         downloads = prepare_downloads(root, namespace, staged, packages, prepared) if packages else None
         os.replace(staged / 'latest.json', latest)
@@ -172,7 +176,7 @@ def promote(payload):
             try:
                 health = api(root, 'health')
                 status = api(root, 'hub/update')
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 print('Waiting for slot:', type(error).__name__, flush=True)
                 time.sleep(5)
                 continue
