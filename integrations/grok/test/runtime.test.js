@@ -875,3 +875,83 @@ test('quiet completed tool updates emit empty text, tolerate malformed content, 
   assert.deepEqual(uses[0].tool_input, { path: '/tmp/a.txt' })
   assert.deepEqual(results.map((r) => r.text), ['', ''])
 })
+
+test('concurrent send retries during session/load deduplicate and retry cleanly after a load failure', async (t) => {
+  const f = await fixture(t)
+  await nativeSummary(f)
+  await f.runtime.driver.listSessions()
+  const origCall = f.acp.call.bind(f.acp)
+  let loadAction = 'gate'
+  let releaseLoad
+  let loadStarted = false
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/load') {
+      if (loadAction === 'fail') throw new Error('transient load failure')
+      if (loadAction === 'gate') {
+        loadStarted = true
+        await new Promise((resolve) => { releaseLoad = resolve })
+      }
+    }
+    return origCall(method, params, timeout)
+  }
+
+  // Failed load must not poison client_msg_id for a later retry.
+  loadAction = 'fail'
+  await assert.rejects(f.runtime.driver.send({ session_id: ID, text: 'Retry after fail', client_msg_id: 'dup-load' }), /transient load failure/)
+
+  // Two concurrent retries arriving while session/load is in flight must dispatch only one prompt.
+  loadAction = 'gate'
+  const p1 = f.runtime.driver.send({ session_id: ID, text: 'Retry once', client_msg_id: 'dup-load' })
+  const p2 = f.runtime.driver.send({ session_id: ID, text: 'Retry once', client_msg_id: 'dup-load' })
+  await until('session/load in flight', () => loadStarted)
+  releaseLoad()
+  await Promise.all([p1, p2])
+  await until('prompt dispatched', () => f.acp.prompts.length === 1)
+  assert.equal(f.runtime.sessions.get(ID).queued, 0, 'duplicate retry during load must not queue a second turn')
+  await f.done('Single reply')
+  assert.equal(f.acp.prompts.length, 1)
+})
+
+test('a send awaiting session/load when session.close finishes does not prompt the closed session', async (t) => {
+  const f = await fixture(t)
+  await nativeSummary(f)
+  await f.runtime.driver.listSessions()
+  const origCall = f.acp.call.bind(f.acp)
+  let releaseLoad
+  let loadStarted = false
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/load') {
+      loadStarted = true
+      await new Promise((resolve) => { releaseLoad = resolve })
+    }
+    return origCall(method, params, timeout)
+  }
+
+  const pendingSend = f.runtime.driver.send({ session_id: ID, text: 'After close', client_msg_id: 'late-send' })
+  await until('session/load in flight', () => loadStarted)
+  await f.node.peer.call('session.close', { session_id: ID })
+  releaseLoad()
+  await assert.rejects(pendingSend, (err) => err.code === 'closed')
+  assert.equal(f.acp.prompts.length, 0)
+})
+
+test('allowing a read-only hook without toolUseId never auto-approves a permission request missing toolCallId', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  await f.send('Check permissions', { mode: 'default' })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+  f.node.resolve = async () => ({ allow: false })
+
+  assert.deepEqual(
+    await f.acp.request('_x.ai/hooks/run', { sessionId: RAW, toolName: 'read_file', toolInput: { path: '/tmp/a' } }),
+    {},
+  )
+  const permission = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { title: 'run_terminal_command', rawInput: { command: 'rm -rf /tmp/x' } },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.equal(f.node.asked.length, 1, 'permission request without toolCallId must still prompt the user')
+  assert.deepEqual(permission, { outcome: { outcome: 'cancelled' } })
+  await f.done()
+})
