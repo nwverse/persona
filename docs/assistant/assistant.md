@@ -1194,7 +1194,9 @@ finished or failed and preserves Claude Code's reason when available. Both relea
   before unattended delivery (above) and before release. `assistant.idle_auto_compact` turns off only the former;
   compaction before release ran before it and stays. While the token setting is unset, release keeps 75% of the window,
   so a hub that never saved it behaves exactly as before. In `persona_settings`, saving the default 300000 while unset
-  is therefore a change (it gets an approval card), not "unchanged".
+  is therefore a change (it gets an approval card), not "unchanged". Post-turn main-conversation auto-compaction
+  (below) does not read `assistant.idle_auto_compact_tokens`; it uses 75% of the effective compaction window by default
+  or its own `assistant.main_auto_compact_tokens` override.
 - **Below the cache lifetime**: 55 minutes is the upper bound, so the `/compact` (sent on the reaper's next one-minute
   sweep) still reads the one-hour cache. Past an hour there is nothing left to save: the next start rewrites the
   context whatever its size, and the pre-delivery compaction covers unattended messages.
@@ -1246,9 +1248,13 @@ Because Antigravity (`agy`) and other external runtimes do not run Claude Code's
 evaluates the main conversation's context load once a turn finishes and settles idle (and re-checks if delayed
 transcript/usage updates arrive shortly after turn end while the conversation stays idle):
 
-- **Thresholds**: when `context_tokens` is reported and plausible, the trigger is 75% of the effective compaction
-  window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by default; `0`
-  follows `context_window`) — or an explicitly saved `assistant.idle_auto_compact_tokens`. When `context_tokens` is
+- **Thresholds**: when `context_tokens` is reported and plausible, the trigger defaults to 75% of the effective
+  compaction window — the smaller positive of `context_window` and `assistant.main_compact_window` (`400,000` by
+  default; `0` follows `context_window`). To override that threshold explicitly, set
+  `assistant.main_auto_compact_tokens` (`10,000`–`10,000,000` tokens; `0` or unset restores the 75% default) via
+  `persona_settings` or `PUT /api/v1/assistant` `{"main_auto_compact_tokens": N}`. This threshold is decoupled from
+  `assistant.idle_auto_compact_tokens`, which governs only idle-time compaction (unattended delivery and Antigravity
+  idle sweep) and pre-release compaction. When `context_tokens` is
   unreported or remains unchanged across turns, the fallback checks incremental steps (`160`), uncompacted item byte
   volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
   (`80,000`) since the last compaction.
@@ -1653,6 +1659,10 @@ A task often says when it is worth telling the user ("tell me only if CI fails",
 - **History**: the run's watcher records it `status: "ok"` with `quiet: true` and the `summary` (`ScheduleRun`), plus the conversation's revision and time at that turn (`quiet_rev`, `quiet_at`). The web's run history says "Nothing to report · <summary>"; older clients and the iOS and Android apps still show "Ran". The notifications log leaves quiet runs out. Streaks and missed-run checks count it as an ordinary successful run.
 - **Unread**: while the conversation is still at that turn (`rowAt`: same revision, else the same time), its row reads Idle rather than Unread (`applyQuietRunUnread`); Needs you, a card, an awaited reply or an error on the row keep it as it is, and any later turn reads as ever. The marks are rebuilt from the history when the schedule loads, so a restart keeps them.
 - **Never hidden**: an error, a usage limit, a cut-off, a stuck or blocked turn, a waiting card, a user message absorbed into the turn, a runtime that does not report its failures, or anything the hub cannot read or verify is pushed and unread as before. `inbox: "every"` still adds its row: the owner asked for one after every run.
+
+### A round whose previous round is still on its task (#20981)
+
+Under #20861's overlap rules, a scheduled round whose `task_plan` plans the same task while the schedule's previous round is still on it is refused ("existing to-do … matches this request"), and nothing starts. The round itself ran, so its run used to read `ok`. Now `taskPlanFrom` notes such a refusal (`noteRoundOverlap`, `assistant/schedule_round_overlap.go`). When the overlapping to-do was planned by an earlier round of the same schedule (its `origin` is that round's session), the round's run is recorded as skipped (`runSkipped`) with `assistant-schedule.previous_round_task_running` as its error, naming the task, as a run skipped for a busy conversation is (`busy_skipped`). Any other refusal leaves the run as it is, including a round that plans its own task twice.
 
 ### Put it in the Inbox when done (#6430)
 
@@ -2471,7 +2481,8 @@ form cards are 6; a connector's write left to the owner (mail, a chat message, a
 owner cards (such as `persona_settings`, `ask_user`, external connector writes, cloud host actions, `extension.ui`,
 native OS elicitations and owner-only terminal dialogs) stamp `proto.DecisionClass` at their producer (stripped on
 incoming runtime and node cards so untrusted callers cannot spoof it); owner-subscribed alerts and reminders (`todo_remind`,
-`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`, `weekly_review`) are kind 7; everything else —
+`health_water`, `page_alert`, `minutes_ready`, `day_recap`, `brief_fallback`, `agent_done`, `weekly_review`,
+`agent_cards_to_owner`) are kind 7; everything else —
 untagged pushes, untagged `persona_settings`, unclassified `ask_user`, internal Agent approvals, plans and questions, and
 `confirmOutbound` included — stays 0, and every push of kind 0 is a bug. An Agent question raised in a turn the owner
 started, when no open task supervises that session, is `owner_turn_question` (kind 2): only the owner knows the answer,

@@ -251,6 +251,11 @@ can select the older checkout path. An uncertain prepare or start must retain th
 Use the same path check at preview and prepare so existing symlinks cannot pass one check
 and fail the other.
 
+An Orca task terminal can use another worktree as its tab container while its Agent runs
+in the prepared checkout (#20991). Verify the process directory before handing the task
+to the Agent, while keeping the container for placement. A mismatch before the first
+message can release the launch receipt only once the terminal's close is confirmed.
+
 On hosts with a symlinked home, Git records physical worktree paths (#16305).
 Resolve the configured home prefix before deriving the task and repository paths, and
 resolve the configured state prefix before appending control directories. Checking the
@@ -1948,6 +1953,13 @@ The Assistant picker reserves a short window after shell discovery so fallback c
 A gateway can report `rate_limit` without Claude Code's subscription `quotaLimits`. Its UTC available-again prose belongs to the existing usage-limit wait; temporary account capacity is transient. Classifying the turn alone does not permit restarting a terminal Agent that exited: record narrow, node-owned stop provenance too. Never overwrite explicit user/exit provenance, or reauthorize a consumed recovery attempt from a stale transcript error.
 
 - A gateway error alone cannot prove why a terminal Agent later disappeared (#12095). Require a live observation after the failed turn and the retained original Persona pane, and recheck the pane before supervised resume. Keep cold history and externally closed terminals owner-only; a transcript error must not turn an unknown user closure into recovery permission.
+
+## Repeated rate limits need a launcher recovery path (#20987)
+
+A longer backoff still spends the generic retry budget on the same throttled launcher. Track consecutive rate-limit
+continuations separately and check the tighter budget both when scheduling and just before a due send. Keep known
+reset times and explicit account-pool exhaustion in their own recovery policies. When a coding Agent reaches the cap,
+give its supervisor or owner a launcher choice through the existing recovery flow.
 
 ## Auxiliary Assistant context must not become native commands (#12427)
 

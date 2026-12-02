@@ -103,6 +103,8 @@
   "search_page_cap": "已加载 20 页，你可以继续加载更多。",
   "search_not_found": "当前无法在对话中定位到该消息，你可以返回搜索前的位置。",
   "search_origin_changed": "原有位置已发生变化，请从当前位置继续浏览。",
+  "return_to_reading_position": "回到上次看到的位置",
+  "dismiss_reading_position": "关闭阅读位置提示",
   "search_return": "返回搜索前位置",
   "search_menu": "会话内搜索",
   "todo_completed_label": "待办（已完成）：{title}",

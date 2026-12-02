@@ -25,6 +25,7 @@
   "bad_effort": "不认识的思考强度 {effort}",
   "missed": "Persona 停机，错过了时间",
   "busy_skipped": "上一轮还在运行，这次跳过",
+  "previous_round_task_running": "上一轮的任务「{title}」还在进行，这次跳过",
   "busy_wait": "上一轮还在运行，等它跑完再试",
   "run_failed": "定时任务失败：{name}",
   "run_failed_changed": "错误变了：此前连续失败 {previous} 次，目前连续失败 {total} 次。",

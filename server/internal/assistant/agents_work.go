@@ -484,13 +484,14 @@ func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
 func retiredRetry(c proto.Session, e db.SessionWork) (db.SessionWork, bool) {
 	retry := e.Work.On == proto.WaitTransient || e.Work.On == proto.WaitUser && e.Retries > 0
 	failure, _ := latestTurnError(c)
-	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" {
+	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" || transientRateLimited(c) {
 		return e, false
 	}
 	e.TurnAt = c.UpdatedAt
 	e.Work = proto.WorkState{TurnAt: c.UpdatedAt, At: time.Now().UTC(), By: "rule"}
 	e.WakeAt, e.InteractionID = nil, ""
 	e.Retries, e.Wakes = 0, 0
+	e.RateLimitRetries, e.RateLimitLauncher = 0, ""
 	return e, true
 }
 

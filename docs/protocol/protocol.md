@@ -7938,7 +7938,7 @@ are stable and independent of transport IDs and engine workspace IDs.
 | --- | --- |
 | `task.workspace.capabilities` | Read-only probe → `{capability: "task_workspace_v1", start?, empty_repositories?, local_git?}`. |
 | `task.workspace.prepare` | Adopt or resume the exact saved naming plan and operation. Returns actual repository paths, Git locations, frozen source commits, phases and structured errors. A local source carries an optional `local` object on its preparation repository and is valid only with one repository at the root. An empty container verifies ownership of the task root before ready. |
-| `task.workspace.inspect` | Read-only physical observation. It does not fetch, reset, repair or adopt an unrelated directory. |
+| `task.workspace.inspect` | Read-only physical observation. It does not fetch, reset, repair or adopt an unrelated directory. Optional `check_idle: true` asks the Node to check root identity, running Agents and files outside planned repositories. `idle_checked: true` acknowledges the extra checks. The Manager also checks the repository results and confirms prior uses and launches are released before replacing a head on another computer. |
 | `task.workspace.cancel` | Prevent the operation from preparing again; retain physical resources. |
 | `task.workspace.cleanup` | Explicit worktree cleanup using `force?` and `delete_branch?`, both false by default. Returns removed flags and retained Git paths. |
 | `task.workspace.acquire` | Register `use_id` against ready resources after physical inspection; prevent cleanup. |

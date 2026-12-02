@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -147,7 +148,7 @@ func (s *Service) prepareBackendWorkspace(ctx context.Context, id, op string, re
 			}
 		}
 	}
-	if current != nil && current.State == "cancelled" && current.NodeOperationID == "" {
+	if len(replacing) == 0 && current != nil && current.State == "cancelled" && current.NodeOperationID == "" {
 		settled, err := s.CancelBackendWorkspace(ctx, id, current.OperationID)
 		if err != nil {
 			return settled, err
@@ -539,6 +540,24 @@ func (s *Service) toolTodoWorkspace(ctx context.Context, machine, self string, a
 	todo, ok := s.todoNow(in.ID)
 	if !ok {
 		return "", db.ErrTodoNotFound
+	}
+	if in.OperationID == "" && (in.Action == "cancel" || in.Action == "cleanup") {
+		st, err := s.backendWorkspaceStore()
+		if err != nil {
+			return "", err
+		}
+		head, err := st.TaskWorkspace(ctx, in.ID, "")
+		if err != nil {
+			return "", err
+		}
+		key := "assistant-tasks_workspace.operation_id_required"
+		var operation string
+		if head != nil && head.Plan.Source.Manager == s.managerIdentity() {
+			key = "assistant-tasks_workspace.operation_id_head"
+			operation = head.OperationID
+		}
+		return "", fmt.Errorf("%w: %s", taskworkspace.Failure("invalid_input", "tool", operation, "", ""),
+			i18n.T(s.lang(ctx), key, i18n.Args{"operation": operation}))
 	}
 	if in.Action != "inspect" {
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_workspace", "", todo.Title, args); err != nil || !ok {
