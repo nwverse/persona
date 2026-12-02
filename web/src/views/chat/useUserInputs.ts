@@ -4,16 +4,46 @@ import { validUserInputIndex, type UserInputIndex } from "../../lib/user-input-i
 import { endPull, pullKey, pullWait, startPull } from "../../lib/pull-gate";
 import { onHubEvent } from "../../lib/store";
 
+function sameStringList(a?: string[], b?: string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameUserInputIndex(a: UserInputIndex, b: UserInputIndex): boolean {
+  if (a === b) return true;
+  if (a.total !== b.total || a.history !== b.history || Boolean(a.highlights_pending) !== Boolean(b.highlights_pending) || a.inputs.length !== b.inputs.length) {
+    return false;
+  }
+  for (let i = 0; i < a.inputs.length; i++) {
+    const x = a.inputs[i];
+    const y = b.inputs[i];
+    if (
+      x.id !== y.id || x.seq !== y.seq || x.preview !== y.preview || x.answer !== y.answer ||
+      x.attachments !== y.attachments || x.origin !== y.origin || x.changed_files !== y.changed_files ||
+      !sameStringList(x.marks, y.marks)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Separate lightweight metadata from transcript loading; never fetch older bodies for a hover or a scroll frame. */
 export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void, replaceEpoch?: number, highlights = false) {
-  const [revision, refresh] = useReducer((n: number) => n + 1, 0);
-  const scope = JSON.stringify([mid, sid, history, replaceEpoch, revision, highlights]);
+  // Hard scope resets clear stale indexes/previews on conversation or history rewrites.
+  // Soft refreshes (timeline_highlights, assistant_starred, pending-card resolution) keep scope and
+  // current index intact while revalidating so NavRail never unmounts or flashes.
+  const [resetEpoch, resetScope] = useReducer((n: number) => n + 1, 0);
+  const [refreshSeq, refresh] = useReducer((n: number) => n + 1, 0);
+  const scope = JSON.stringify([mid, sid, history, replaceEpoch, resetEpoch, highlights]);
   const scopeNow = useRef(scope);
   scopeNow.current = scope;
   const reloadNow = useRef(reload);
   reloadNow.current = reload;
   const historyChanged = useCallback(() => {
-    refresh();
+    resetScope();
     reloadNow.current?.();
   }, []);
   const [state, setState] = useState<{ scope: string; index: UserInputIndex | null } | null>(null);
@@ -61,7 +91,7 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
           reloadNow.current?.();
           return;
         }
-        setState({ scope, index });
+        setState((prev) => (prev && prev.scope === scope && prev.index && sameUserInputIndex(prev.index, index) ? prev : { scope, index }));
       }).catch((e: unknown) => {
         if (!alive) return;
         // Its computer says this history is gone for good only with a reason; a detail-only answer may recover (#11470).
@@ -77,7 +107,7 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
     };
     load();
     return () => { alive = false; finish("aborted"); ctl.abort(); window.clearTimeout(timer); };
-  }, [mid, sid, history, newestInput, enabled, scope, highlights]);
+  }, [mid, sid, history, newestInput, enabled, scope, highlights, refreshSeq]);
   return {
     scope,
     index: enabled && state?.scope === scope ? state.index : null,
