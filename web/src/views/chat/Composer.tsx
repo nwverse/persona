@@ -261,7 +261,9 @@ export const Composer = memo(function Composer({
   // the + panel (#5324): open while its search box has the keys
   const [plusOpen, setPlusOpen] = useState(false);
   const panel = useRef<ComposerPanelHandle>(null);
-  const [imagePreview, setImagePreview] = useState<{ id: string; closing?: boolean } | null>(null);
+  // `dock`: the composer's height where it sits, read before the stage lifts it (and the expanded box grows): the
+  // placeholder keeps exactly that room, so the chat above neither jumps when the stage opens nor when it goes
+  const [imagePreview, setImagePreview] = useState<{ id: string; closing?: boolean; dock?: number } | null>(null);
   const imageExpanded = Boolean(imagePreview && !imagePreview.closing);
   const dockSlot = useRef<HTMLDivElement>(null);
   const stageHandle = useRef<ComposerImageStageHandle | null>(null);
@@ -347,7 +349,7 @@ export const Composer = memo(function Composer({
     preloadComposerOverlay();
     setExpanded(false);
     if (stageHandle.current && imageExpanded) stageHandle.current.select(id);
-    else setImagePreview({ id });
+    else setImagePreview({ id, dock: box.current?.offsetHeight || undefined });
   };
   const removeAttachment = (id: string) => {
     if (!canWriteDraft()) return;
@@ -1007,7 +1009,7 @@ export const Composer = memo(function Composer({
     <>
       {imagePreview && (
         <>
-          <div ref={dockSlot} aria-hidden="true" data-composer-placeholder="" className="pointer-events-none shrink-0" />
+          <div ref={dockSlot} aria-hidden="true" data-composer-placeholder="" className="pointer-events-none shrink-0" style={{ height: imagePreview.dock }} />
           <Suspense fallback={null}>
             <ComposerOverlay
               imageStage={{
