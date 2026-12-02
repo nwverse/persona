@@ -3750,6 +3750,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           loadingDraft={editingLast}
           // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
           onStop={canStopForeground ? interrupt : undefined}
+          // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
+          // the bar has none (Persona's conversations, a narrow screen)
+          stopInBar={Boolean(running && canStopForeground && runningWorking)}
           stopping={stopping}
           commands={commands}
           suggestion={session?.suggestion}

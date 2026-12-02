@@ -161,6 +161,7 @@ export const Composer = memo(function Composer({
   blocked,
   action,
   top,
+  stopInBar,
 }: {
   draftKey: string;
   commentImagesRef?: Ref<CommentImagePicker | null>;
@@ -219,6 +220,9 @@ export const Composer = memo(function Composer({
   /** A module's action (core/module-host.ts `composer.trailingAction`, ChatView useComposerAction): a primary one takes
    *  the send button's place, round, with an empty box and an idle agent; otherwise it is a plain icon before send / stop. */
   action?: ComposerAction;
+  /** The running status bar above shows its own Interrupt (Esc), on a screen wide enough for it (`sm`, 640 px): the box
+   *  then draws no stop of its own (the owner, 2026-12-02), and a narrow screen keeps it, its only stop. */
+  stopInBar?: boolean;
   /** A tab on the card's top edge, narrower than the card: the chat's queued messages (QueuePanel.tsx, cindy's pending
    *  queue, #5327; a tab since 2026-12-02). Keep it the same object while nothing in it changes, as `footer`. */
   top?: React.ReactNode;
@@ -289,6 +293,8 @@ export const Composer = memo(function Composer({
   // Cache only the measured height cap and overflow, shared by both widths; phones also offer Expand.
   const [dictating, setDictating] = useState(false);
   const compact = useMedia(COMPACT_COMPOSER);
+  // the status bar's Interrupt shows from `sm` up (RunningStatusBar)
+  const wideForBarStop = useMedia("(min-width: 640px)");
   const [grow, setGrow] = useState({ cap: 0, over: false });
   const [expanded, setExpanded] = useState(false);
   // the caret to put back in the box when the full editor closes
@@ -812,11 +818,12 @@ export const Composer = memo(function Composer({
   const typed = Boolean(draft.trim() || pastedBlocks.length || atts.length || files.length || contexts.length || quote);
   // the round button is Stop while the agent works and nothing is typed; with something typed Send queues it and a
   // second Stop sits left of the action (cindy's mainSlotIsStop / showSecondaryStop)
-  const showStop = working && !typed && onStop;
-  const secondStop = Boolean(working && typed && onStop && !blocked);
+  const barStops = Boolean(stopInBar) && wideForBarStop;
+  const showStop = working && !typed && onStop && !barStops;
+  const secondStop = Boolean(working && typed && onStop && !blocked && !barStops);
   const queues = Boolean(working || needsYou);
   // an empty box and an idle agent: a primary action takes the send button's place (it would be off anyway), as on iOS
-  const roundAction = Boolean(action?.primary) && !canSend && !showStop && !blocked && !disabled;
+  const roundAction = Boolean(action?.primary) && !canSend && !(working && onStop) && !blocked && !disabled;
 
   // `/model` alone opens the model panel (where the agent switches models), `/permissions` alone the permission menu
   // (#6476), from Enter and the send buttons alike. Where the chat has no such picker, the words are sent as typed.
