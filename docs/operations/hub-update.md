@@ -1220,9 +1220,39 @@ The journal stays on the installation when an upgrade snapshot is restored.
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
 | GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin}]` |
-| WS event | `hub_update` | Push to open Apps when state or progress changes |
+| WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
 
 `state`: `idle` / `checking` / `resolving` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`.
+
+### Shared controlled update status
+
+The optional `upgrade` object in the authorized status response and in `hub_update.update` carries the candidate
+findings and controlled install progress. The [wire schema](../../schema/wire/hub-upgrade.schema.json) owns the
+contract. Clients can show a category, severity, stable code, affected object kinds and a localized next step.
+Unknown code or action keys should be shown as a generic check or action.
+
+The Hub allocates a status `epoch` and increases `revision` within that epoch for each snapshot. The
+`candidate_id` identifies a particular artifact and source selection. On a source change, a new revision clears the
+old candidate and findings and retains any active attempt. `attempt.id` identifies the installation attempt across
+processes. A damaged local record can produce a recovery status with no readable ID. On reconnect, readers can
+establish the current epoch with the authorized HTTP response and discard earlier revisions in that epoch, or
+replayed snapshots from other epochs. An authoritative read with no `upgrade` clears cached details. Before the
+first controlled result, and on older hubs, `upgrade` is absent.
+
+| `upgrade.attempt.phase` | Legacy top-level `state` |
+| --- | --- |
+| `backing_up` | `downloading` |
+| `switching` | `restarting` |
+| `may_commit`, `confirming` | `confirming` |
+| `recovery_blocked` | `failed` |
+
+`can_update` continues to report whether the install channel supports self-update. `latest.held` remains a reason
+an update is held from automatic installation. An update check can report blockers independently of both fields.
+The phase mapping lets existing clients keep their progress and failure behavior.
+
+The shared event carries known states, version identifiers, counts and approved action keys. It gives generic
+messages for errors and holds. Fetch the authorized HTTP response for private source and backup settings, release
+notes and error details. Replay uses the same projection for events persisted by earlier hubs.
 
 ### Running since and errors
 
