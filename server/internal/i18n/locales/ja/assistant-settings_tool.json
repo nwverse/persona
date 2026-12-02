@@ -59,6 +59,8 @@
   "change_task_lessons": "「完了したタスクから学ぶ」：{before} → {after}",
   "title_close_ended_terminals": "エージェントが終了したらターミナルを閉じる",
   "change_close_ended_terminals": "「エージェントが終了したらターミナルを閉じる」：{before} → {after}",
+  "title_agent_cards_to_owner": "エージェントのカードを直接自分に届ける",
+  "change_agent_cards_to_owner": "「エージェントのカードを直接自分に届ける」：{before} → {after}",
   "title_inbox_signals": "監督付きタスクについての受信トレイの新着メッセージを監督者に知らせる",
   "change_inbox_signals": "「監督付きタスクについての受信トレイの新着メッセージを監督者に知らせる」：{before} → {after}",
   "title_auto_supervision_messages": "自動の監督メッセージ",

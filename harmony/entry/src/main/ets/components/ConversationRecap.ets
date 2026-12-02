@@ -104,8 +104,8 @@ export struct ConversationRecap {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 6 }) {
         SymbolGlyph(IconActions.symbol('restore_draft')).fontSize(Tokens.interfaceFontVp(15, nativeEnvironment.fontScale)).fontColor([Colors.link])
-        Text(tr('chat_away_recap')).fontSize(14).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.ink).maxLines(1)
-        if (items.length > 1) Text('· ' + String(items.length) + '×').fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+        Text(tr('chat_away_recap')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.ink).maxLines(1)
+        if (items.length > 1) Text('· ' + String(items.length) + '×').fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         if (this.relative(items[items.length - 1].at)) Text('· ' + this.relative(items[items.length - 1].at))
           .fontSize(Tokens.caption).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).minFontScale(Tokens.typeMinScale('caption')).fontFeature(Tokens.tabularNumerals)
           .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -121,8 +121,8 @@ export struct ConversationRecap {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
           SymbolGlyph(IconActions.symbol('restore_draft')).fontSize(Tokens.interfaceFontVp(17, nativeEnvironment.fontScale)).fontColor([Colors.interfaceAccent])
-          Text(tr('chat_away_recap')).fontSize(14).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(14)).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-          if (this.relative(item.at)) Text('· ' + this.relative(item.at)).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(13)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+          Text(tr('chat_away_recap')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+          if (this.relative(item.at)) Text('· ' + this.relative(item.at)).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
           else Blank().layoutWeight(1)
           SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.interfaceFontVp(12, nativeEnvironment.fontScale)).fontColor([Colors.secondary])
@@ -139,7 +139,7 @@ export struct ConversationRecap {
   @Builder details() {
     Column() {
       Stack({alignContent:Alignment.Center}) {
-        Text(this.sheetTitle()).fontSize(16).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(PhoneStyle.recapTitleMaxScale).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+        Text(this.sheetTitle()).fontSize(Tokens.typeSize('bodyUi', false)).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(PhoneStyle.recapTitleMaxScale).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
           .maxLines(2).textAlign(TextAlign.Center).width('100%').padding({left:54,right:54})
         Row() {
           Button({type:ButtonType.Circle}) {

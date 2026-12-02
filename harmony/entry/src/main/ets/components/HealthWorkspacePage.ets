@@ -531,6 +531,7 @@ export struct HealthWorkspacePage {
             .accessibilityLevel('no')
           Text(tr('health_kit_sync_title'))
             .fontSize(Tokens.typeHeading)
+            .minFontScale(Tokens.typeMinScale('navTitle'))
             .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading))
             .fontWeight(600)
             .fontColor(Colors.ink)
@@ -542,11 +543,13 @@ export struct HealthWorkspacePage {
           Column({ space: Tokens.spaceXxs }) {
             Text(tr('health_kit_sync_toggle'))
               .fontSize(Tokens.typeBody)
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
               .fontColor(Colors.ink)
               .width('100%')
             Text(tr('health_kit_sync_desc'))
               .fontSize(Tokens.typeCaption)
+              .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
               .fontColor(Colors.secondary)
               .width('100%')
@@ -572,6 +575,7 @@ export struct HealthWorkspacePage {
           Column({ space: Tokens.spaceXxs }) {
             Text(tr(healthKitStatusStringKey(this.healthSyncState)))
               .fontSize(Tokens.typeSecondary)
+              .minFontScale(Tokens.typeMinScale('secondary'))
               .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
               .fontColor(this.healthSyncState === 'error' ? Colors.danger : Colors.secondary)
               .id('health.kit.sync.status')
@@ -592,6 +596,7 @@ export struct HealthWorkspacePage {
 
           Button(tr('health_kit_sync_now'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.NORMAL })
             .fontSize(Tokens.typeSecondary)
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
             .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
             .fontColor(Colors.ink)
             .backgroundColor(Colors.control)
@@ -620,9 +625,9 @@ export struct HealthWorkspacePage {
       Row({space:Tokens.gap}) {
         SymbolGlyph($r('sys.symbol.checkmark_shield')).fontSize(Tokens.interfaceFontVp(17,this.environment.fontScale))
           .fontColor([Colors.ink]).accessibilityLevel('no')
-        Text(tr('privacy')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontWeight(600).fontColor(Colors.ink)
+        Text(tr('privacy')).fontSize(Tokens.typeHeading).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading)).fontWeight(600).fontColor(Colors.ink)
       }
-      Text(tr('health_privacy_note')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.secondary)
+      Text(tr('health_privacy_note')).fontSize(Tokens.typeSecondary).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(Colors.secondary)
         .width('100%').id('health.privacy.note')
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:16,bottom:16})
       .backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)

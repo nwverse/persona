@@ -204,6 +204,25 @@ describe("the sanitizer", () => {
     expect(safeCss("color: red; background: url(#g)", true)).toBe("color: red; background: url(#g)");
     // an inline style can't close its declaration block and open a rule
     expect(safeCss("color:red}b{color:blue", true)).toBe("color:redbcolor:blue");
+    // braces removed from inline styles must not re-form banned CSS functions or properties
+    expect(safeCss("background: u{rl(https://example.com/x)}", true)).not.toMatch(/url\s*\(/i);
+    expect(safeCss("-webkit-text-{security}: disc", true)).not.toContain("text-security");
+    expect(safeCss("background-image: image-{set}('https://example.com/x' 1x)", true)).not.toMatch(/image-set/i);
+    expect(safeCss("@name@import;space x 'https://example.com/ns';", false)).not.toMatch(/@namespace/i);
+  });
+
+  it("blocks CSS-escaped URLs and forbidden SMIL attributeName targets on SVG elements", () => {
+    expect(drawnAttr("rect", "svg", "fill", "\\75 rl(https://example.com/x)")).toBeNull();
+    expect(drawnAttr("rect", "svg", "filter", "u\\rl(https://example.com/x)")).toBeNull();
+    expect(drawnAttr("set", "svg", "to", "\\75 rl(https://example.com/x)")).toBeNull();
+    expect(drawnAttr("rect", "svg", "fill", "url(#grad)")).toBe("url(#grad)");
+
+    for (const target of ["href", "xlink:href", "style", "onclick", "onbegin", "attributeName"]) {
+      expect(drawnAttr("set", "svg", "attributeName", target), target).toBeNull();
+    }
+    expect(drawnAttr("animate", "svg", "attributeName", "opacity")).toBe("opacity");
+    expect(drawnAttr("animateTransform", "svg", "attributeName", "transform")).toBe("transform");
+    expect(drawnAttr("set", "svg", "attributeName", "fill")).toBe("fill");
   });
 
   it("checks a style element's sheet as a whole, whenever its text changes", () => {

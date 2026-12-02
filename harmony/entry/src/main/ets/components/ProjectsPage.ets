@@ -971,11 +971,11 @@ export struct ProjectsPage {
     Row({space:5}) {
       Row({space:5}) {
         Text(this.spaceSlotTitle(agent,paneName))
-          .fontSize(12*this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(agent.active ? this.tint(agent) : $r('app.color.project_card_secondary'))
+          .fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontWeight(FontWeight.Medium).fontColor(agent.active ? this.tint(agent) : $r('app.color.project_card_secondary'))
           .padding({left:7,right:7,top:2,bottom:2}).backgroundColor(Colors.subtle).borderRadius(Tokens.radiusCapsule)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1).constraintSize({maxWidth:'100%'})
         if (this.fitsRuntimeChip(agent,paneName)) Text(agent.runtime)
-          .fontSize(12*this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor($r('app.color.project_card_secondary')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+          .fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor($r('app.color.project_card_secondary')).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
           .padding({left:6,right:6,top:1,bottom:1}).border({width:0.5,color:Colors.divider,radius:Tokens.radiusCapsule}).flexShrink(1)
       }.layoutWeight(1).clip(true)
       this.spaceStatus(agent)
@@ -999,7 +999,7 @@ export struct ProjectsPage {
     return String(-limit*Math.min(1,(natural-available+1)/(natural-compact)))+'vp';
   }
   @Builder spaceModel(agent:ProjectAgent,measureOnly:boolean) {
-    Text(agent.model).fontSize(12*this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12))
+    Text(agent.model).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
       .fontColor($r('app.color.project_card_tertiary')).maxLines(this.narrowOutline() ? 3 : 1)
       .letterSpacing(this.spaceModelTracking(agent.model)).wordBreak(WordBreak.BREAK_ALL)
       .textOverflow({overflow:TextOverflow.Ellipsis}).visibility(measureOnly ? Visibility.Hidden : Visibility.Visible)
@@ -1021,8 +1021,8 @@ export struct ProjectsPage {
         Text(this.displayAgentTitle(agent)).fontSize(15*this.spaceCardScale()).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(600).minFontScale(Tokens.typeMinScale('secondary'))
           .fontColor(Colors.ink).maxLines(this.narrowOutline() ? 4 : 2).textOverflow({overflow:TextOverflow.Ellipsis}).id('projects.space_title.'+agent.row.id)
         Text([tr(agent.stateLabel),starter ? tr('session_space_starter') : '',this.pendingDescription(agent)]
-          .filter((part:string) => !!part).join(' · ')).fontSize(12*this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(agent.active ? this.tint(agent) : $r('app.color.project_card_secondary'))
-        if (agent.preview) Text(agent.preview).fontSize(12*this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor($r('app.color.project_card_secondary')).maxLines(this.narrowOutline() ? 5 : 3).textOverflow({overflow:TextOverflow.Ellipsis})
+          .filter((part:string) => !!part).join(' · ')).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(agent.active ? this.tint(agent) : $r('app.color.project_card_secondary'))
+        if (agent.preview) Text(agent.preview).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor($r('app.color.project_card_secondary')).maxLines(this.narrowOutline() ? 5 : 3).textOverflow({overflow:TextOverflow.Ellipsis})
         Blank().layoutWeight(1)
         // The intrinsic footer reserves room during measurement. Its visible copy follows the stretched grid row below.
         if (agent.model) this.spaceModel(agent,true)
@@ -1046,7 +1046,7 @@ export struct ProjectsPage {
           if (this.catalog.tree(this.target)?.canStart) GridCol({span:1}) {
             Column({space:8}) {
               SymbolGlyph(Symbols.plus).fontSize('22vp').fontColor([Colors.link])
-              Text(tr('new_agent')).fontSize(15*this.spaceCardScale()).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(600).fontColor(Colors.link)
+              Text(tr('new_agent')).fontSize(Tokens.typeSecondary * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(600).fontColor(Colors.link)
             }.width('100%').constraintSize({minHeight:174*this.spaceCardScale()}).justifyContent(FlexAlign.Center)
           }.align(Alignment.Center).backgroundColor(Colors.selection).border({width:1,style:BorderStyle.Dashed,color:Colors.link,radius:PhoneStyle.cardRadius})
             .accessibilityGroup(true).onClick(() => this.startFromTree(this.target)).id('projects.start')

@@ -46,3 +46,25 @@ test("reverse-proxy prefixes on one origin have separate web sessions", () => {
   assert.equal(first, hubPartition(parseHubAddress("https://hub.example/one/")));
   assert.match(first, /^persist:hub-[a-f0-9]{32}$/);
 });
+
+test("extractLinkPairURI rejects control characters, fragments, and extra paths while allowing a trailing slash", () => {
+  assert.equal(
+    extractLinkPairURI("persona://link/?url=https%3A%2F%2Fhub.example&token=example"),
+    "persona://link/?url=https%3A%2F%2Fhub.example&token=example",
+  );
+  assert.equal(
+    extractLinkPairURI("persona-link pair 'persona://link/?url=https%3A%2F%2Fhub.example&token=example'"),
+    "persona://link/?url=https%3A%2F%2Fhub.example&token=example",
+  );
+  for (const bad of [
+    "persona://link?token=example\u0000",
+    "persona://link?token=example\nextra",
+    "persona-link pair 'persona://link?token=example\u0000'",
+    "persona://link?token=example#frag",
+    "persona-link pair 'persona://link?token=example#frag'",
+    "persona://link/extra?token=example",
+  ]) {
+    assert.equal(extractLinkPairURI(bad), undefined, bad);
+    assert.equal(linkArguments({ action: "pair-active", value: bad }), undefined, bad);
+  }
+});

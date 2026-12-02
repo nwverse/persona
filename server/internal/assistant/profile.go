@@ -227,6 +227,9 @@ type Settings struct {
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
 	CloseEndedTerminals *bool `json:"close_ended_terminals,omitempty"`
+	// AgentCardsToOwner: an ordinary Agent's questions, permissions, plans and terminal dialogs go straight to the
+	// owner instead of a supervising conversation first (#20354, ask_owner.go). nil is off (the default).
+	AgentCardsToOwner *bool `json:"agent_cards_to_owner,omitempty"`
 	// AgentAutoNaming corrects recognizable placeholder names; nil is on. Manual titles are protected.
 	AgentAutoNaming *bool `json:"agent_auto_naming,omitempty"`
 	// AgentAutoNamingMax counts successful automatic title changes per session; nil is one.
@@ -1050,6 +1053,7 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 // settingsChanged: the hub learns them (the snapshot's profile) and the next message reads the time in the new zone.
 func (s *Service) settingsChanged(ctx context.Context) {
 	s.syncAutoSupervision(ctx)          // the automatic-supervision switch takes effect now (supervise_switch.go)
+	s.releaseOwnerAgentCards(ctx)       // Agents' cards a supervisor holds go to the owner once that switch is on (ask_owner.go)
 	s.transcriptionSettingsChanged(ctx) // only another contribution chosen drops the readiness answer
 	s.ProfileChanged(ctx)
 	s.syncAgyIdleCompactionToNodes(ctx)
@@ -1171,7 +1175,9 @@ type assistantView struct {
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
-	CloseEndedTerminals          bool `json:"close_ended_terminals"`
+	CloseEndedTerminals bool `json:"close_ended_terminals"`
+	// AgentCardsToOwner is in effect, like DoneNeedsDelivery.
+	AgentCardsToOwner            bool `json:"agent_cards_to_owner"`
 	AgentAutoNaming              bool `json:"agent_auto_naming"`
 	AgentAutoNamingMax           int  `json:"agent_auto_naming_max"`
 	AgentAutoNamingIntervalHours int  `json:"agent_auto_naming_interval_hours"`
@@ -1263,6 +1269,7 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		TaskLessons:                  v.TaskLessons != nil && *v.TaskLessons,
 		MemoryDreaming:               s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:          v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
+		AgentCardsToOwner:            v.AgentCardsToOwner != nil && *v.AgentCardsToOwner,
 		AgentAutoNaming:              quietOn(v.AgentAutoNaming),
 		AgentAutoNamingMax:           agentNamingLimit(v),
 		AgentAutoNamingIntervalHours: agentNamingInterval(v),

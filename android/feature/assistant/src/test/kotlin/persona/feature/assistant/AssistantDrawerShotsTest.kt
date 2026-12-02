@@ -141,25 +141,31 @@ class AssistantDrawerShotsTest {
                 }
             }
         }
-        rule.onAllNodesWithText("主对话").assertCountEquals(1)
+        // Narrow drawer 1-line header: compact search + main-chat icon buttons; inline search hidden by default.
+        rule.onNodeWithTag("sidebar-header-search").assertExists()
+        rule.onNodeWithTag("sidebar-header-main").assertExists()
+        rule.onAllNodesWithText("搜索对话").assertCountEquals(0)
+        rule.onAllNodesWithText("页面").assertCountEquals(0)
         rule.onAllNodesWithText("资料页").assertCountEquals(0)
         rule.onAllNodesWithText("认识 Persona").assertCountEquals(0)
-        rule.onAllNodesWithText("Persona").assertCountEquals(0)
-        val mainRow = rule.onNodeWithText("主对话").fetchSemanticsNode().boundsInRoot
-        val search = rule.onNodeWithText("搜索对话").fetchSemanticsNode().boundsInRoot
-        assertTrue("Main conversation is above search", mainRow.bottom <= search.top)
-        rule.onNodeWithText("主对话").performClick()
+        // Bottom giant New chat pill is removed in narrow non-merged drawer; compose icon lives on Persona 对话 header.
+        rule.onNodeWithTag("sidebar-chats-heading").assertExists()
+        rule.onNodeWithTag("sidebar-new-chat").assertExists()
+        rule.onAllNodesWithText("新对话").assertCountEquals(0)
+        rule.onNodeWithTag("sidebar-header-main").performClick()
         assertTrue(mainTapped)
         assertEquals(null, opened)
         // Engineering links (Launcher / Session info) no longer appear in everyday sidebar Places.
         rule.onAllNodesWithText("启动器").assertCountEquals(0)
         rule.onAllNodesWithText("会话信息").assertCountEquals(0)
-        rule.onNodeWithContentDescription("设置").performClick()
-        assertTrue(settingsTapped)
-        rule.onNodeWithText("收件箱").performScrollTo().performClick()
+        // Built-in pages sit in the compact horizontal NavGrid; Settings stays reachable under More.
+        rule.onNodeWithTag("sidebar-nav-grid").assertExists()
+        rule.onNodeWithText("收件箱").performClick()
         assertTrue(inboxTapped)
-        // Secondary pages (including Settings and ungrouped extensions) wait under collapsible More.
-        rule.onNodeWithTag("sidebar-more-toggle").assertExists()
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.onNodeWithTag("sidebar-more-item-settings").performClick()
+        assertTrue(settingsTapped)
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
         // The leader is the 常驻 group; every other chat waits under one row, which opens the list in place (#4331).
         rule.onNodeWithText("常驻").assertExists()
         rule.onNodeWithText("周报草稿").assertExists()
@@ -171,12 +177,11 @@ class AssistantDrawerShotsTest {
             androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
             capture("drawer-${s.name.lowercase()}-${if (d) "dark" else "light"}")
         }
-        // No main conversation yet: the same row starts one.
+        // No main conversation yet: tapping the header home button still starts one.
         style = AppStyle.Glass; dark = false
         mainTapped = false
         groups = ConversationGroups(null, emptyList(), recent)
-        rule.onAllNodesWithText("主对话").assertCountEquals(1)
-        rule.onNodeWithText("开始主对话").performClick()
+        rule.onNodeWithTag("sidebar-header-main").performClick()
         assertTrue(mainTapped)
         capture("drawer-no-main-glass-light")
     }
@@ -193,7 +198,8 @@ class AssistantDrawerShotsTest {
                 }
             }
         }
-        rule.onNodeWithText("主对话").assertExists()
+        rule.onNodeWithTag("sidebar-header-main").assertExists()
+        rule.onNodeWithText("Persona 对话").assertExists()
         capture("drawer-glass-light-large-text")
         dark = true
         androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
@@ -208,7 +214,7 @@ class AssistantDrawerShotsTest {
                     Box(Modifier.width(320.dp).height(800.dp).background(PersonaTheme.palette.background)) {
                         AssistantDrawer("", {}, ConversationGroups(null, emptyList(), emptyList()), active = null,
                             hasMain = false, onEnd = null, onMain = {}, onOpen = {}, onInfo = {}, onNew = {},
-                            onSettings = {}, onInbox = {}, inboxCount = 2, showTodos = false, pages = listOf(
+                            onSettings = {}, onInbox = {}, inboxCount = 2, showTodos = false, fullWindowSearch = true, pages = listOf(
                                 NavItem("machines", "电脑", PhIcons.Desktop, badge = 2),
                                 NavItem("extension", "扩展", PhIcons.PuzzlePiece, badge = 2),
                             ), onPage = { opened = it })
@@ -247,11 +253,12 @@ class AssistantDrawerShotsTest {
             }
         }
         rule.onNodeWithText("全部对话（1）").performClick()
-        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
+        // In the narrow drawer, long-pressing the header main button opens the main conversation's action sheet.
+        rule.onNodeWithTag("sidebar-header-main").performTouchInput { longClick() }
         rule.onNodeWithText("拷贝会话 ID").assertExists()
         rule.onAllNodesWithText("归档").assertCountEquals(0)
         rule.onNodeWithText("拷贝会话 ID").performClick()
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("归档").performClick()
         assertEquals(recent.first(), archived)
     }
@@ -273,7 +280,7 @@ class AssistantDrawerShotsTest {
         rule.waitForIdle()
         capture("drawer-persona-working-glass-light")
         rule.onAllNodesWithText("3").assertCountEquals(0)
-        rule.onAllNodesWithText("工作中").assertCountEquals(1)
+        rule.onNodeWithContentDescription("加载中").assertExists()
     }
 
     // #6230, #6626: one spinning activity mark. A lead whose own conversation is idle while something under it runs (the
@@ -610,9 +617,10 @@ class AssistantDrawerShotsTest {
         fun assertNotSelected(vararg titles: String) {
             titles.forEach { rule.onNodeWithText(it).assert(!isSelected()) }
         }
-        val retainedRows = arrayOf("主对话", "增长")
+        val retainedRows = arrayOf("增长")
 
         assertOnlySelected("Parent Agent")
+        rule.onNodeWithTag("sidebar-header-main").assert(!isSelected())
         assertNotSelected(*retainedRows, "Other Agent", "Child Agent")
 
         shadedPlace = "agent:${otherKey.path}"
@@ -765,16 +773,16 @@ class AssistantDrawerShotsTest {
         }
         style = AppStyle.Glass; dark = false
         rule.waitForIdle()
-        // The rows with a menu, top to bottom: Persona, the two recent chats, then All chats newest first, where the
-        // background supervisor (3 minutes ago) is first.
-        rule.onAllNodesWithContentDescription("对话操作")[3].performClick()
+        // The rows with a menu, top to bottom: the two recent chats, then All chats newest first, where the
+        // background supervisor (3 minutes ago) is first (main conversation's menu lives on the header home icon).
+        rule.onAllNodesWithContentDescription("对话操作")[2].performClick()
         rule.onNodeWithText("拷贝会话 ID").assertExists()
         rule.onAllNodesWithText("设为常驻").assertCountEquals(0)
         rule.onAllNodesWithText("归档").assertCountEquals(0)
         rule.onAllNodesWithText("结束…").assertCountEquals(0)
         rule.onNodeWithText("拷贝会话 ID").performClick()
         // any other chat there keeps its whole menu
-        rule.onAllNodesWithContentDescription("对话操作")[4].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[3].performClick()
         rule.onNodeWithText("设为常驻").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("结束…").assertExists()
@@ -805,7 +813,7 @@ class AssistantDrawerShotsTest {
 
     @Test fun recentBackgroundSupervisorOmitsManagementActions() {
         showRecentBackgroundSupervisor()
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("拷贝会话 ID").assertExists()
         rule.onAllNodesWithText("设为常驻").assertCountEquals(0)
         rule.onAllNodesWithText("归档").assertCountEquals(0)
@@ -814,7 +822,7 @@ class AssistantDrawerShotsTest {
         rule.onAllNodesWithText("结束…").assertCountEquals(0)
         rule.onNodeWithText("拷贝会话 ID").performClick()
         // An ordinary Recent row keeps the same management actions.
-        rule.onAllNodesWithContentDescription("对话操作")[2].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
         rule.onNodeWithText("设为常驻").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("重命名…").assertExists()

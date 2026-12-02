@@ -42,6 +42,11 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			text := ""
 			if track != "" {
 				text = s.spaceContext(ctx, track)
+				// The owner's standing memory as the assembler lets it through for this track (its own entries and the
+				// owner's general ones, never a sensitive one from elsewhere): read-only, nothing of the space goes back.
+				if text != "" {
+					text = s.withStandingMemory(ctx, p.MachineID, p.SessionID, text)
+				}
 			}
 			return s.contextResult(ctx, p, text, "", false)
 		}

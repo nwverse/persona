@@ -27,12 +27,25 @@
     "GET /api/v1/modules/task-workspace/workspace-profiles",
     "PUT /api/v1/modules/task-workspace/workspace-profiles",
     "GET /api/v1/modules/task-workspace/attention-prefs",
-    "PUT /api/v1/modules/task-workspace/attention-prefs"
+    "PUT /api/v1/modules/task-workspace/attention-prefs",
+    "GET /api/v1/modules/task-workspace/hierarchy/{task_id}",
+    "PUT /api/v1/modules/task-workspace/hierarchy/{task_id}",
+    "DELETE /api/v1/modules/task-workspace/hierarchy/{task_id}",
+    "POST /api/v1/modules/task-workspace/tasks/{id}/split",
+    "POST /api/v1/modules/task-workspace/tasks/{id}/merge",
+    "GET /api/v1/modules/task-workspace/write-conflicts",
+    "GET /api/v1/modules/task-workspace/mergetrain"
   ],
   "mcp_tools": [
     "workspace_directions",
     "workspace_repositories",
     "workspace_profiles",
-    "workspace_attention_prefs"
+    "workspace_attention_prefs",
+    "workspace_hierarchy_get",
+    "workspace_hierarchy_set",
+    "workspace_split",
+    "workspace_merge",
+    "workspace_write_conflicts",
+    "workspace_merge_train"
   ]
 }

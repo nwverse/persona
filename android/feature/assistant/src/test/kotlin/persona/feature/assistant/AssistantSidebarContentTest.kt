@@ -100,7 +100,8 @@ class AssistantSidebarContentTest {
         rule.onNodeWithText("Saved conversation").assertExists()
         rule.onNodeWithText("全部对话（1）").performClick()
         rule.onAllNodesWithText("Saved conversation").assertCountEquals(2)
-        rule.onNodeWithContentDescription("设置").performClick()
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.onNodeWithTag("sidebar-more-item-settings").performClick()
         assertTrue(settings)
         assertEquals(listOf(AssistantRoute, TodoDetailRoute("unsaved-draft")), hidden)
         rule.onAllNodesWithText("Saved conversation")[0].performClick()
@@ -243,7 +244,8 @@ class AssistantSidebarContentTest {
                 }
             }
         }
-        // Compact: type into the inline field so only Weekend trip matches.
+        // Compact: open the toggleable inline field, then type so only Weekend trip matches.
+        rule.onNodeWithTag("sidebar-header-search").performClick()
         rule.onNodeWithText("搜索对话").performTextInput("Weekend")
         rule.onNodeWithText("Weekend trip").assertExists()
         rule.onNodeWithText("Weekly report").assertDoesNotExist()
@@ -342,7 +344,7 @@ class AssistantSidebarContentTest {
                 }
             }
         }
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("归档").performClick()
         rule.waitUntil(5_000) { archived == listOf(first.key) }
         rule.waitForIdle()
@@ -353,7 +355,7 @@ class AssistantSidebarContentTest {
 
         active = second.key
         rule.waitForIdle()
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("结束…").performClick()
         rule.onNodeWithText("结束对话").performClick()
         rule.waitUntil(5_000) { ended == listOf(second.key) && retired == listOf(second.key) }
@@ -389,7 +391,7 @@ class AssistantSidebarContentTest {
                 }
             }
         }
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("重命名…").assertExists()
         rule.onNodeWithText("归档").assertExists()
         rule.onNodeWithText("拷贝会话 ID").assertExists()

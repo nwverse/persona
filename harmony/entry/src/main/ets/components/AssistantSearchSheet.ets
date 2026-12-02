@@ -270,6 +270,8 @@ export struct AssistantSearchSheet {
         .layoutWeight(1)
         .constraintSize({ minHeight: Tokens.controlBar - Tokens.spaceXs })
         .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.secondary)
         .backgroundColor(Color.Transparent)
