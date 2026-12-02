@@ -566,6 +566,22 @@ If the node is offline, too old, fails to acknowledge the reset, or the conversa
 
 Assistant-owned cards that can prepare their operation also offer **Have a question** on Web and Feishu. The question leaves the same card pending and returns a non-final Clarifying tool result; only a later fresh owner Allow can execute it once. Owner routing, stale rechecks, the 24-hour answer-time budget, terminal delivery, restart behavior, and the `fleet.ask_prepared` compatibility protocol are specified in [Approval clarification](approval-clarification.md).
 
+## Setting cards
+
+A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
+change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
+owner's own words that asked for it, and whether it can be undone (`assistant/settings_card_context.go`). The tool takes
+`reason` and `user_quote` as optional inputs; without them the card says no reason was given, and a sensitive setting's
+card never shows them (they could carry what it redacts). Everything is in the card's `summary`, the text every client
+already shows, so an app that predates it needs no update. A setting classed irreversible (`proto.SettingDecisionClass`)
+says it cannot be fully undone; any other says it can be set back.
+
+Which settings change without a card stays as it was: only the reversible allowlist behind
+`assistant.auto_approve_reversible_settings`. Settings that grant authority (`assistant.rulebooks`, whose writers then
+write rules without a card, standing authorizations), credentials, outward identity and the irreversible ones keep their
+card; the context lines make it one informed tap rather than a question back. The hub's own settings (`app.tool
+persona_settings`) ignore the two inputs and keep their own cards.
+
 ## Password card (#1137)
 
 When the main chat needs a password only the user knows (typically a computer's sudo password), the Agent never asks for it in the chat. The assistant-only tool `secret_run` (`server/internal/assistant/secret_run.go`, description in `prompts/mcp/assistant/secret_run.md`) proposes the exact commands; the user reads them in the Persona app (iPhone, Mac, Vision Pro, Android or the web), types the password into the card and taps Run. The target computer's node runs exactly those commands, giving the password to the one that runs `sudo -S`. The Agent gets exit codes and output that never held the password, never the password.

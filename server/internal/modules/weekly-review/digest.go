@@ -85,6 +85,8 @@ type digest struct {
 // weekDigests are the digests of the window's days, oldest first, read up to until. A day that cannot be digested is
 // left out; err is the last such failure.
 func (s *service) weekDigests(ctx context.Context, on contentOn, l i18n.Lang, loc *time.Location, from, until time.Time) ([]digest, error) {
+	loc = zoneOrUTC(loc)
+	from, until = from.In(loc), until.In(loc)
 	var out []digest
 	var last error
 	for day := from; day.Before(until); day = day.AddDate(0, 0, 1) {
@@ -105,6 +107,8 @@ func (s *service) weekDigests(ctx context.Context, on contentOn, l i18n.Lang, lo
 // digestFor is the digest of the local date that starts at day (a midnight in loc), read up to until: the one kept
 // when the day is over and was read with the same switches, otherwise read now (and kept when the day is over).
 func (s *service) digestFor(ctx context.Context, on contentOn, l i18n.Lang, loc *time.Location, day, until time.Time) (digest, error) {
+	loc = zoneOrUTC(loc)
+	day, until = day.In(loc), until.In(loc)
 	date := day.Format(time.DateOnly)
 	end := day.AddDate(0, 0, 1)
 	whole := !end.After(until)

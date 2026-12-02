@@ -995,6 +995,7 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		return nil
 	}
 	list = n.visibleSessions(list)
+	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -1017,6 +1018,16 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		n.sendRevs(revs)
 	}
 	return revs
+}
+
+// rememberSessionProbeList retains the node-built visible inventory for the
+// non-blocking sessions.exists probe. Rows and their referenced data are treated
+// as immutable after listing, as they are for the manager's own list copies.
+func (n *Node) rememberSessionProbeList(list []proto.Session) {
+	n.mu.Lock()
+	n.sessionProbeList = list
+	n.sessionProbeAt = time.Now()
+	n.mu.Unlock()
 }
 
 func (n *Node) canPublishSessionList() bool {

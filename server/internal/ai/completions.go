@@ -83,7 +83,7 @@ func (c *Client) chatCompletions(ctx context.Context, hc *http.Client, key strin
 			}
 			return Reply{}, false, c.newHTTPError(resp, raw, key)
 		}
-		reply, err := readCompletions(resp.Body)
+		reply, err := readCompletionsTo(resp.Body, r.OnText)
 		resp.Body.Close()
 		var limit *streamLimit
 		return reply, !errors.As(err, &limit), err
@@ -380,7 +380,10 @@ func ChatRejectsStreamOptions(raw []byte) bool {
 }
 
 // readCompletions consumes SSE events, including usage-only events after the finish reason.
-func readCompletions(body io.Reader) (Reply, error) {
+func readCompletions(body io.Reader) (Reply, error) { return readCompletionsTo(body, nil) }
+
+// readCompletionsTo is readCompletions that tells onText (Request.OnText) each piece of content as it is read.
+func readCompletionsTo(body io.Reader, onText func(string)) (Reply, error) {
 	var reply Reply
 	var text strings.Builder
 	var data []string
@@ -437,6 +440,9 @@ func readCompletions(body io.Reader) (Reply, error) {
 				continue
 			}
 			text.WriteString(choice.Delta.Content)
+			if onText != nil && choice.Delta.Content != "" {
+				onText(choice.Delta.Content)
+			}
 			if choice.FinishReason == "content_filter" {
 				refusal = "content_filter"
 			} else if choice.Delta.Refusal != "" && refusal == "" {

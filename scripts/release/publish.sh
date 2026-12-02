@@ -127,8 +127,9 @@ site_language_result() {
   return 1
 }
 
-# SITE_ONLY: no new build. The release served now (VERSION, SHA256SUMS, latest.json, SLOT and install.sh) is fetched
-# back and deployed again next to site/ as committed; its downloads stay where they are, in the bucket's served slot.
+# SITE_ONLY: no new build. The release served now (VERSION, SHA256SUMS, latest.json, SLOT and install.sh, plus
+# core-VERSION, core-SHA256SUMS and core-latest.json when the site serves the core edition) is fetched back and
+# deployed again next to site/ as committed; its downloads stay where they are, in the bucket's served slot.
 if [ -n "${SITE_ONLY:-}" ]; then
   if [ -z "${NO_DEPLOY:-}" ] && [ -n "$(git status --porcelain -- site)" ]; then
     echo "site/ has changes not committed: commit them first" >&2; exit 1
@@ -145,6 +146,25 @@ if [ -n "${SITE_ONLY:-}" ]; then
   while read -r _ name; do
     case "$name" in */*|""|.*) echo "unexpected name in the served SHA256SUMS: $name" >&2; exit 1 ;; esac
   done < "$OUT/dl/SHA256SUMS"
+  HAS_CORE=""
+  core_status="$(curl -sSL --retry 5 --retry-delay 3 --max-time 60 "$PERSONA_PUBLISH_URL/dl/core-latest.json" -o "$OUT/dl/core-latest.json" -w '%{http_code}')" \
+    || { echo "could not check served dl/core-latest.json" >&2; exit 1; }
+  case "$core_status" in
+    200)
+      HAS_CORE=1
+      for f in core-VERSION core-SHA256SUMS; do get "dl/$f" "$OUT/dl/$f"; done
+      while read -r _ name; do
+        case "$name" in */*|""|.*) echo "unexpected name in the served core-SHA256SUMS: $name" >&2; exit 1 ;; esac
+      done < "$OUT/dl/core-SHA256SUMS"
+      ;;
+    404)
+      rm -f "$OUT/dl/core-latest.json"
+      ;;
+    *)
+      echo "could not check served dl/core-latest.json (HTTP $core_status)" >&2
+      exit 1
+      ;;
+  esac
   VERSION="$(cat "$OUT/dl/VERSION")"
   cp -R site "$OUT/site"
   cp -R "$OUT/dl" "$OUT/site/public/dl"
@@ -157,6 +177,12 @@ if [ -n "${SITE_ONLY:-}" ]; then
   done
   settled "served install.sh" same_as_served install.sh "$OUT/install.sh" || exit 1
   settled "the served downloads" check_served "$OUT/dl/SHA256SUMS" "$SLOT" || exit 1
+  if [ -n "$HAS_CORE" ]; then
+    for f in core-VERSION core-SHA256SUMS core-latest.json; do
+      settled "served dl/$f" same_as_served "dl/$f" "$OUT/dl/$f" || exit 1
+    done
+    settled "the served core downloads" check_served "$OUT/dl/core-SHA256SUMS" "$SLOT" || exit 1
+  fi
   site_language_result || exit 1
   echo "site deployed with personad $VERSION unchanged: $PERSONA_PUBLISH_URL"
   exit 0

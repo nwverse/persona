@@ -466,14 +466,19 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 			continue
 		}
 		var target struct {
-			Chat     string `json:"chat"`
-			Identity string `json:"identity"`
+			Chat          string `json:"chat"`
+			Identity      string `json:"identity"`
+			ReplyTo       string `json:"reply_to"`
+			ReplyInThread string `json:"reply_in_thread"`
 		}
 		if json.Unmarshal(row.Target, &target) != nil {
 			continue
 		}
-		// Hard safety boundary: NEVER suggest standing authorization for send-as-user (identity != "bot").
-		if target.Identity != "bot" || !validMessageChat(target.Chat) {
+		// Hard safety boundary: NEVER suggest standing authorization for send-as-user (identity != "bot")
+		// or for message/thread replies (standing grants only cover plain bot group sends).
+		if target.Identity != "bot" || !validMessageChat(target.Chat) ||
+			strings.TrimSpace(target.ReplyTo) != "" ||
+			(strings.TrimSpace(target.ReplyInThread) != "" && strings.TrimSpace(target.ReplyInThread) != "false") {
 			continue
 		}
 		var through struct {

@@ -356,6 +356,10 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 	case assistantwire.InboxOutboundPrepare:
 		var a assistantwire.InboxOutboundPrepareParams
 		_ = json.Unmarshal(p.Params, &a)
+		replyTo := strings.TrimSpace(a.ReplyTo)
+		if a.ReplyInThread && replyTo == "" {
+			return nil, true, errors.New("reply_in_thread requires reply_to")
+		}
 		var res assistantwire.InboxOutboundPrepareResult
 		channel := a.Channel
 		if channel == "larkcli" {
@@ -365,22 +369,28 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 		if a.DefaultIdentity.Valid() {
 			prepCtx = connectorwire.WithPreferredOutboundIdentity(prepCtx, a.DefaultIdentity)
 		}
+		connectorFilter := strings.TrimSpace(a.Connector)
 		type phase1Entry struct {
-			conn      connector.Connector
-			sender    connector.OutboundSender
-			canonical string
-			options   []assistantwire.InboxOutboundOption
-			supported bool
+			conn         connector.Connector
+			sender       connector.OutboundSender
+			canonical    string
+			replyPreview string
+			options      []assistantwire.InboxOutboundOption
+			supported    bool
 		}
 		var entries []phase1Entry
 		for _, c := range in.conns {
+			if connectorFilter != "" && c.ID() != connectorFilter {
+				continue
+			}
 			s, ok := connector.OutboundSenderOf(c)
 			if !ok {
 				continue
 			}
+			res.HasCapOutboundSend = true
 			pr, perr := s.PrepareOutbound(prepCtx, connectorwire.OutboundPrepare{
 				Channel: channel, Target: a.Target, Text: a.Text, Mentions: a.Mentions,
-				ReplyTo: a.ReplyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
+				ReplyTo: replyTo, ReplyInThread: a.ReplyInThread, SourceAccount: a.SourceAccount,
 			})
 			if perr != nil || !pr.Supported {
 				continue
@@ -404,9 +414,19 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 				})
 			}
 			entries = append(entries, phase1Entry{
-				conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget), options: opts, supported: true,
+				conn: c, sender: s, canonical: strings.TrimSpace(pr.CanonicalTarget),
+				replyPreview: sanitizeOutboundDisplay(pr.ReplyPreview, maxOutboundReplyPreviewRunes),
+				options:      opts, supported: true,
 			})
 		}
+		seenCanon := map[string]bool{}
+		for _, e := range entries {
+			if e.canonical != "" && !seenCanon[e.canonical] {
+				seenCanon[e.canonical] = true
+				res.CanonicalTargets = append(res.CanonicalTargets, e.canonical)
+			}
+		}
+		slices.Sort(res.CanonicalTargets)
 		canonical := ""
 		conflict := false
 		for _, e := range entries {
@@ -420,7 +440,7 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 				break
 			}
 		}
-		if !conflict && canonical != "" && canonical != a.Target {
+		if connectorFilter == "" && !conflict && canonical != "" && canonical != a.Target {
 			for i := range entries {
 				hasResolved := false
 				for _, opt := range entries[i].options {
@@ -432,7 +452,7 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 				if entries[i].canonical != "" || hasResolved {
 					continue
 				}
-				phase2ReplyTo := a.ReplyTo
+				phase2ReplyTo := replyTo
 				if phase2ReplyTo != "" {
 					phase2ReplyTo = "cross-channel-reply"
 				}
@@ -470,10 +490,19 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 					})
 				}
 				entries[i].options = opts2
+				entries[i].replyPreview = ""
 			}
 		}
 		for _, e := range entries {
 			res.Options = append(res.Options, e.options...)
+			if replyTo != "" && res.ReplyPreview == "" && e.replyPreview != "" {
+				for _, opt := range e.options {
+					if !opt.Disabled {
+						res.ReplyPreview = e.replyPreview
+						break
+					}
+				}
+			}
 		}
 		out = res
 	case assistantwire.InboxOutboundSend:

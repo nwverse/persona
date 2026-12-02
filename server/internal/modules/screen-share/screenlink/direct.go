@@ -122,17 +122,27 @@ func (d *Direct) join(s *Session) Paths {
 	return d.pathsLocked(s.token)
 }
 
-// leave forgets s; the last session to go stops listening.
+// leave forgets s and any remaining flows of s; the last session to go stops listening.
 func (d *Direct) leave(s *Session) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	delete(d.sessions, tokenKey(s.token))
+	var gone []*udpFlow
+	for id, f := range d.flows {
+		if f.s == s {
+			delete(d.flows, id)
+			gone = append(gone, f)
+		}
+	}
 	if len(d.sessions) == 0 && d.stop != nil {
 		close(d.stop)
 		d.stop = nil
 		d.closeListenersLocked()
 		d.cands, d.unavailable, d.port = nil, "", 0
 		d.blockedAt = time.Time{}
+	}
+	d.mu.Unlock()
+	for _, f := range gone {
+		f.close()
 	}
 }
 
