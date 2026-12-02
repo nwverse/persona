@@ -56,8 +56,9 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
 });
-afterEach(() => {
-  act(() => root.unmount());
+afterEach(async () => {
+  await act(async () => root.unmount());
+  await flush();
   host.remove();
   vi.unstubAllGlobals();
 });
