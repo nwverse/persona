@@ -157,6 +157,9 @@ looks only at the newest review's booked meeting, at the time its to-do says now
   review, where **Call me now** rings again at once, another time can be picked, or just the document kept. The to-do
   stays: moving it books a new call at the new time.
 - **Held**: once the call ends, the meeting's to-do is done.
+- **On another device**: while the call is on, it is among the calls going on now (#21320,
+  [voice.md](voice.md) "Calls going on now"): its `answered` report lists it on the device that sent it, and `ended`
+  (or 11 minutes) takes it off, so another device shows it and can ask it to hang up.
 - **What came of it** is the meeting's `call`, for the time booked now only: `ringing`, `answered`, `missed` (or
   declined, or it could not ring), `ended`, or `notified` (a push instead of a ring). Moving the to-do starts afresh.
 - **Call me now** (`choice: "call"`) rings at once for the booked meeting, before its time too, unless a call about it

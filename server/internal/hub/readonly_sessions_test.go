@@ -834,14 +834,20 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full ws dial: %v", err)
 	}
+	defer fullConn.CloseNow()
 	_, fullHelloRaw, err := fullConn.Read(wsCtx)
-	fullConn.CloseNow()
 	if err != nil {
 		t.Fatalf("read full ws hello: %v", err)
 	}
 	if strings.Contains(string(fullHelloRaw), `"read_only"`) || strings.Contains(string(fullHelloRaw), `"expires_at"`) {
 		t.Fatalf("full ws hello unexpectedly carried read_only/expires_at: %s", fullHelloRaw)
 	}
+	// Wait for the connect notification before closing fullConn; closing immediately can let dropClient run
+	// before the connect goroutine observes h.clients, coalescing AppOnline false->true->false into a no-op.
+	eventually(t, time.Second, "full ws connect fleetClientsChanged", func() bool {
+		return fleetClientEvents.Load() >= fleetBefore+1
+	})
+	fullConn.CloseNow()
 	// Side effect ④: full WS recorded 1 InsertDeviceSession; readonly WS recorded 0 (total stays 1).
 	eventually(t, time.Second, "full ws recorded exactly one device session", func() bool {
 		return store.insertSessionN.Load() == 1
