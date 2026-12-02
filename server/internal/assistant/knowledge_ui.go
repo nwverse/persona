@@ -21,8 +21,9 @@ import (
 // page's chat lists). The core reaches it only through internal/knowledgeuihost; s.ui is nil when the module is left
 // out of the build (persona_without_knowledge_ui, persona_core_only) or switched off (the modules row), and then the
 // core offers no kb_history_* tool, runs no import and answers the selection page's chat list as a source without
-// history. The knowledge base itself stays in the core, and so do the marks of what the owner sent from Persona on a
-// knowledge base day (internal/assistant/kbsent) and an installed provider's view of an import (kb_import_checkpoint.go).
+// history, and an installed provider's kb.import_checkpoint and kb.sent_markers are refused (kb_provider.go: there is
+// no importer to report on). The knowledge base itself stays in the core, and so do the marks of what the owner sent
+// from Persona on a knowledge base day (internal/assistant/kbsent).
 
 // historyToolNames are the module's assistant tools, in the order toolNames lists them.
 var historyToolNames = []string{"kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume"}

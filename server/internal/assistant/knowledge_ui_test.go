@@ -156,7 +156,10 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 	}{{"build", nil, knowledgeuihost.InBuild(moduleswitch.Set{})}, {"switched off", []string{knowledgeuihost.ModuleID}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
-			f.hello.KB = &KBSettings{History: &assistantwire.KBHistory{Enabled: true}}
+			// An installed provider bound to the caller below: without the module only the missing importer refuses it.
+			f.hello.KB = &KBSettings{History: &assistantwire.KBHistory{Enabled: true}, ImportProvider: &assistantwire.KBImportProvider{
+				Extension: "knowledge-provider", StorageID: "install", InstalledAt: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC),
+				Connector: "chat", SourceID: "d1", FiledAs: "chat"}}
 			f.answerApp(AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) {
 				return assistantwire.Archives{Archives: []assistantwire.ArchiveSource{{ID: "chat", History: true}}}, nil
 			})
@@ -195,8 +198,15 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 				t.Errorf("sent marks (module on: %v): %+v", c.on, day)
 			}
 			if !c.on {
+				if _, _, ok := s.kbProviderBinding(context.Background(), assistantwire.KBProviderRequest{Extension: "knowledge-provider", StorageID: "install", InstalledAt: "2026-11-01T12:00:00Z"}); !ok {
+					t.Fatal("fixture: the binding does not match the caller")
+				}
 				for _, method := range []string{assistantwire.MethodKBProviderCheckpoint, assistantwire.MethodKBProviderSentMarkers} {
-					out, handled, err := s.kbRPCRequest(context.Background(), method, json.RawMessage(`{"extension":"knowledge-provider","storage_id":"install","installed_at":"2026-11-01T12:00:00Z","params":{}}`))
+					params := `{}`
+					if method == assistantwire.MethodKBProviderSentMarkers {
+						params = `{"day":"2026-11-01","approval":"any"}`
+					}
+					out, handled, err := s.kbRPCRequest(context.Background(), method, json.RawMessage(`{"extension":"knowledge-provider","storage_id":"install","installed_at":"2026-11-01T12:00:00Z","params":`+params+`}`))
 					if !handled {
 						t.Fatalf("unhandled %s", method)
 					}
