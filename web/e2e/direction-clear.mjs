@@ -250,6 +250,26 @@ try {
     results.push({ theme, confirmations: ["expired", "changed", "pending", "busy"], continuedFeed: true, expandedIndex: true, oldDeepLink: true });
     await g.context.close();
   }
+  const idle = await fixture("light");
+  await idle.open();
+  await expect(idle.page.getByText("Earlier question 3", { exact: true })).toBeVisible();
+  await expect.poll(() => idle.calls.segments).toBeGreaterThan(0);
+  idle.state.mode = "busy";
+  await idle.clear();
+  const dialog = idle.page.getByRole("dialog");
+  await expect(dialog).toContainText(idle.turnId());
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  assert.equal(idle.calls.writes.length, 1, "cancelling the confirmation sends no interruption proof");
+  idle.state.mode = "idle";
+  await idle.clear();
+  await expect(idle.earlier).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  assert.equal(idle.calls.writes.length, 2);
+  assert.notEqual(idle.calls.writes[0].operation_id, idle.calls.writes[1].operation_id);
+  assert.equal(idle.calls.writes[1].confirmation_token, undefined);
+  results.push({ cancelled: true, idleClear: true });
+  await idle.context.close();
   for (const options of [{ feature: false }, { supported: false }]) {
     const f = await fixture("light", options);
     await f.open();
@@ -260,7 +280,7 @@ try {
     if (options.feature === false) assert.equal(f.calls.segments, 0);
     await f.context.close();
   }
-  console.log("Direction clear Chromium (8 scenario groups and 2 compatibility cases) passed");
+  console.log("Direction clear Chromium (11 scenario groups) passed");
 } finally {
   await browser.close();
   await writeFile(join(output, "chromium-results.json"), JSON.stringify(results, null, 2));

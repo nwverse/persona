@@ -597,8 +597,13 @@ export async function loadFeed(conversation: string) {
   try {
     do {
       again.delete(conversation);
-      // A clear can invalidate an in-flight cursor. Still honor a newer refresh queued during that read.
-      await readFeedPages(conversation).catch(() => {});
+      const floor = feedClearFloor(conversation);
+      try {
+        await readFeedPages(conversation);
+      } catch {
+        // A clear can invalidate an in-flight cursor. Only a newer boundary needs the queued refresh.
+        if (floor === feedClearFloor(conversation)) break;
+      }
     } while (again.has(conversation));
   } finally {
     again.delete(conversation);
