@@ -94,7 +94,6 @@ internal fun SettingsHomePage(
     val context = LocalContext.current
     val resources = context.resources
     val assistant = currentAssistant()
-    val styleStore = LocalAppStyleStore.current
     val assistantSnapshot = services.assistant?.assistant?.collectAsState()?.value
     val unifiedIntegrations = integrationsV2 ?: resolveIntegrationsV2(assistantSnapshot, assistant.id, services.demo)
     SyncAssistantIntegrationsMode(services.assistant, services.demo, connection, assistant.id)
@@ -196,6 +195,16 @@ internal fun SettingsHomePage(
         services.managers?.takeUnless { services.demo }?.let { pageEntry(SettingsPage.Managers, R.string.settings_managers_title, PersonaIcons.person, R.string.settings_managers_hint) },
         pageEntry(SettingsPage.Devices, R.string.settings_devices_title, PersonaIcons.thisDevice, R.string.settings_row_devices_subtitle),
     )
+    // Standalone untitled Labs group below Hub, aligned with Web NAV_GROUPS.
+    val labsEntries = listOf(
+        pageEntry(
+            SettingsPage.Labs,
+            R.string.settings_home_labs,
+            PersonaIcons.ai,
+            R.string.settings_home_labs_detail,
+            R.string.settings_search_labs_aliases,
+        ),
+    )
     val searching = query.isNotBlank()
     fun visible(homeRows: List<HomeEntry>, nestedSearchRows: List<HomeEntry> = emptyList()): List<HomeEntry> {
         if (!searching) return homeRows
@@ -208,8 +217,7 @@ internal fun SettingsHomePage(
     val a = visible(assistantEntries, integrationsSearchEntries)
     val d = visible(deviceEntries, generalSearchEntries)
     val h = visible(hubEntries, advancedHubSearchEntries)
-    val nativeVisible = searching && styleStore != null && settingsSearchMatches(query, stringResource(R.string.settings_update_v7_native_title),
-        stringResource(R.string.settings_update_v7_native_subtitle))
+    val l = visible(labsEntries)
     JListPage(title = stringResource(R.string.settings_title), actions = {
         onClose?.let { JIconButton(PersonaIcons.close, stringResource(persona.core.designsystem.R.string.designsystem_close), it, raised = true) }
     }) {
@@ -262,21 +270,22 @@ internal fun SettingsHomePage(
                 SettingsCaption(stringResource(R.string.settings_group_assistant_footer, named.shownName), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.s))
             }
         }
-        if (d.isNotEmpty() || nativeVisible) {
+        if (d.isNotEmpty()) {
             item("device-head") { JSectionHeader(stringResource(R.string.settings_group_device)) }
             group(d)
-            if (nativeVisible) item("native-inbox-chats") { JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
-                val native by styleStore!!.nativeInboxChats.collectAsState()
-                JSwitchRow(stringResource(R.string.settings_update_v7_native_title), native, styleStore::setNativeInboxChats,
-                    subtitle = stringResource(R.string.settings_update_v7_native_subtitle))
-            } }
         }
         if (h.isNotEmpty()) {
             item("hub-head") { JSectionHeader(stringResource(R.string.settings_group_hub)) }
             group(h)
             if (!searching) item("hub-footer") { SettingsCaption(stringResource(R.string.settings_group_hub_footer), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.s)) }
         }
-        if (a.isEmpty() && d.isEmpty() && h.isEmpty() && !nativeVisible) item("settings-search-empty") {
+        if (l.isNotEmpty()) {
+            if (a.isNotEmpty() || d.isNotEmpty() || h.isNotEmpty()) {
+                item("labs-gap") { Spacer(Modifier.height(Tokens.Space.m)) }
+            }
+            group(l)
+        }
+        if (a.isEmpty() && d.isEmpty() && h.isEmpty() && l.isEmpty()) item("settings-search-empty") {
             JEmptyState(stringResource(R.string.settings_search_empty), stringResource(R.string.settings_search_empty_detail), icon = PersonaIcons.search)
         }
         if (!searching) item { footer() }

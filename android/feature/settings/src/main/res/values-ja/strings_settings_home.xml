@@ -60,8 +60,11 @@
     <string name="settings_home_general_detail">言語、サイドバー、翻訳、このアプリについて</string>
     <string name="settings_search_general_aliases">一般 言語 サイドバー ナビゲーション 翻訳 このアプリについて 更新 バージョン</string>
     <string name="settings_home_advanced">詳細</string>
-    <string name="settings_home_advanced_detail">アシスタント、デバイス、受信箱の設定</string>
-    <string name="settings_search_advanced_aliases">詳細 アシスタント 管理 デバイス ペアリング ネイティブチャット 受信箱</string>
+    <string name="settings_home_advanced_detail">アシスタントとペアリング済みデバイス</string>
+    <string name="settings_search_advanced_aliases">詳細 アシスタント 管理 デバイス ペアリング</string>
+    <string name="settings_home_labs">ラボ</string>
+    <string name="settings_home_labs_detail">試用機能</string>
+    <string name="settings_search_labs_aliases">ラボ 試用 実験的 プレビュー ネイティブチャット 受信箱 連携 拡張機能 Todo タイムライン ハイライト おすすめ Labs</string>
     <string name="settings_hide_agent_introduced_unread">エージェント開始セッションの未読通知を抑える</string>
     <string name="settings_hide_agent_introduced_unread_hint">エージェント（Codex、Antigravity、Claude、Persona）が開始したセッションの完了通知を省略し、既定で「未読」から非表示にします。承認や質問、エラーはそのまま通知されます。デバイス間で同期されます。</string>
     <string name="settings_hide_agent_introduced_unread_saving">未読フィルター設定を保存中…</string>

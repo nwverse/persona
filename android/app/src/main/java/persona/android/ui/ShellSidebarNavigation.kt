@@ -17,12 +17,15 @@ internal fun rememberShellSettingsServices(
     shellServices: SettingsServices,
     extensionSlots: ExtensionSlots?,
     session: ShellSession,
-): SettingsServices = remember(shellServices, extensionSlots, session.preferences, session.sidebarNavigation, session.assistant) {
+): SettingsServices = remember(
+    shellServices, extensionSlots, session.preferences, session.sidebarNavigation, session.assistant, session.assistantManagement,
+) {
     shellServices.copy(
         extensionSlots = extensionSlots,
         agentsDisplay = session.preferences,
         sidebarNavigation = session.sidebarNavigation,
         assistant = session.assistant.takeUnless { shellServices.demo },
+        assistantManagement = session.assistantManagement.takeUnless { shellServices.demo },
     )
 }
 

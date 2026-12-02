@@ -22,6 +22,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
+import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.InboxAssistantConnection
 import persona.core.contracts.api.InboxAssistantTransport
@@ -135,5 +136,68 @@ class AssistantIntegrationsV2RepositoryTest {
         assertEquals("work", repo.assistant.value.managerId)
         assertEquals(true, repo.assistant.value.integrationsV2)
         assertTrue(repo.assistant.value.unifiedIntegrationsEnabled)
+    }
+
+    @Test fun decodesAllFourLabsFlagsStrictlyAndAppliesConfirmedConfigPerAssistant() = runTest {
+        val payloads = mutableMapOf<String?, JsonObject>(
+            "assistant" to buildJsonObject {
+                put("machine_id", "mac")
+                put("main", "assistant-main")
+                put("integrations_v2", true)
+                put("todos_v2", false)
+                put("timeline_highlights", true)
+                put("agents_highlights", "true") // malformed string must degrade to null
+                put("conversations", buildJsonArray { })
+            },
+            "work" to buildJsonObject {
+                put("machine_id", "mac")
+                put("main", "work-main")
+                put("integrations_v2", false)
+                put("todos_v2", true)
+                put("conversations", buildJsonArray { })
+            },
+        )
+        val transport = FakeTransport { manager -> payloads.getValue(manager) }
+        val bgScope = TestScope(StandardTestDispatcher(testScheduler))
+        val repo = RealAssistantRepository(connection(transport), sessions(), bgScope)
+        bgScope.advanceUntilIdle()
+
+        repo.refresh()
+        assertEquals(true, repo.assistant.value.integrationsV2)
+        assertEquals(false, repo.assistant.value.todosV2)
+        assertEquals(true, repo.assistant.value.timelineHighlights)
+        assertNull(repo.assistant.value.agentsHighlights)
+
+        // Immediate applyAssistantConfig updates selected assistant snapshot without waiting for refresh.
+        repo.applyAssistantConfig(
+            "assistant",
+            AssistantConfig(
+                manager = "assistant",
+                integrationsV2 = false,
+                todosV2 = true,
+                timelineHighlights = false,
+                agentsHighlights = true,
+            ),
+        )
+        assertEquals(false, repo.assistant.value.integrationsV2)
+        assertFalse(repo.assistant.value.unifiedIntegrationsEnabled)
+        assertEquals(true, repo.assistant.value.todosV2)
+        assertEquals(false, repo.assistant.value.timelineHighlights)
+        assertEquals(true, repo.assistant.value.agentsHighlights)
+
+        // Applying a config for another manager must not overwrite the currently selected assistant.
+        repo.applyAssistantConfig(
+            "work",
+            AssistantConfig(
+                manager = "work",
+                integrationsV2 = true,
+                todosV2 = false,
+                timelineHighlights = true,
+                agentsHighlights = false,
+            ),
+        )
+        assertEquals("assistant", repo.assistant.value.managerId)
+        assertEquals(false, repo.assistant.value.integrationsV2)
+        assertEquals(true, repo.assistant.value.agentsHighlights)
     }
 }
