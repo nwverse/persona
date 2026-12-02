@@ -1,10 +1,8 @@
-accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task and Agent open until owner Pass. Active-work closure: accepted+user_check makes Pass confirm; needs_user never releases it. Start may opt into idle-tab cleanup after accepted done unless user_check; report closed/skipped/pending, never close tabs. Replace stopped Agents with agent_start.
+Accept after delivery_gate (default merged; park open PRs/issues). user_check keeps task/Agent open for owner Pass, including active work; needs_user never releases it. Close idle tabs only with opt-in cleanup after accepted done; report closed/skipped/pending. Stopped Agents: agent_start.
 
-For accepted (outcome=done), list each done_when once in checks (met=true, nonblank evidence); put extra work in also_done. For uncovered scope or Closeout Missing/Waiting, use needs_user or deferred_scope + open linked follow_up_todo_id. Before acceptance (including user_check), confirm findings via verdict=findings.
+accepted outcome=done: each done_when once in checks (met=true, evidence); extras in also_done. Uncovered scope/Closeout Missing/Waiting: needs_user or deferred_scope+open follow_up_todo_id. Confirm findings first (verdict=findings). Give outcome/reason/link. Read-only result must appear in original chat after latest turn (reply or reason/note). Verification automatic unless user_check.
 
-Give accepted outcome/reason/link. Bare acceptance of read-only work needs a visible reply after the latest Agent turn or the result in reason/note in its original chat. Hub passes verification unless user_check. Reversible needs_user defaults to recommend at 24h/deadline; recheck at 24h. Clarify owner replies without repeating or acting irreversibly/externally.
-
-Non-main reviewers of another supervisor's task may only accept/cancel; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.{{template "shared/mcp_language" .}}
+Reversible needs_user defaults at 24h/deadline; recheck at 24h. Clarify without repetition or irreversible/external action. Non-main reviewers only accept/cancel others' tasks; gaps via agent_send. Leader needs_user reaches main. Cancel duplicates/unwanted tasks; viewing suffices if untouched.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -77,11 +75,11 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     "headline": {
       "type": "string",
       "maxLength": 120,
-      "description": "needs_user (preferred): concise <=120-char core question for first screen; put long rationale/metrics in evidence_detail"
+      "description": "needs_user headline <=120 chars; rationale/metrics in evidence_detail"
     },
     "reason": {
       "type": "string",
-      "description": "one sentence in user's language: accepted (why; default note line 1), needs_user (legacy alias for headline; >120 chars splits to collapsed panel), parked (req: wait cause + PR link)"
+      "description": "One sentence in user's language: accepted why (defaults to note line 1); needs_user headline alias (>120 chars collapses); parked wait cause+PR link"
     },
     "evidence_detail": {
       "type": "string",
@@ -108,7 +106,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     "why_owner": {
       "type": "string",
       "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
-      "description": "needs_user (req): irreversible (delete/prod/spend), visible_to_others (external msg/comment/review), priority (whether/order), acceptance (visual), only_owner_knows (private fact); else decide yourself"
+      "description": "needs_user required: irreversible (delete/prod/spend), visible_to_others (external), priority, acceptance (visual), only_owner_knows (private fact); otherwise decide yourself"
     },
     "options": {
       "type": "array",
@@ -177,7 +175,7 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
     },
     "reversible": {
       "type": "boolean",
-      "description": "with deadline: whether recommend is undoable; false for delete/external/spend/prod (never auto-taken; required false for irreversible/visible_to_others)"
+      "description": "Deadline: recommend undoable? false for delete/external/spend/prod and irreversible/visible_to_others; never auto-taken"
     },
     "evidence": {
       "type": "object",
@@ -185,22 +183,36 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
       "properties": {
         "kind": {
           "type": "string",
-          "enum": ["person_reply", "merge_review", "external_event", "date"],
+          "enum": ["person_reply", "merge_review", "external_event", "date", "watch"],
           "description": "External wait kind"
         },
         "target": {"type": "string", "maxLength": 200, "description": "Person or external object"},
         "wake": {"type": "string", "maxLength": 600, "description": "Observable change ending wait"},
         "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party/system/time, no prior owner step; owner: use needs_user"},
-        "url": {"type": "string", "maxLength": 2000, "description": "Req for merge_review (ready PR/MR); external_event unless deploy_contains"},
-        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event only: worker pending owner request ID from agents_list"},
+        "url": {"type": "string", "maxLength": 2000, "description": "merge_review ready PR/MR; external_event unless deploy_contains"},
+        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event: worker pending request ID (agents_list)"},
         "pr_event": {
           "type": "string",
           "enum": ["merged", "terminal", "terminal_or_review"],
           "description": "GitHub PR: merged, or external_event terminal/terminal_or_review"
         },
+        "watch": {
+          "type": "object",
+          "required": ["machine", "command", "trigger"],
+          "properties": {
+            "machine": {"type": "string"},
+            "command": {"type": "string", "maxLength": 4096},
+            "interval_s": {"type": "integer", "minimum": 60, "default": 300},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+            "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
+            "exit_code": {"type": "integer", "enum": [0, 1]},
+            "match": {"type": "string", "maxLength": 2048}
+          },
+          "description": "watch only: changed starts with baseline; match is literal; hit requests review"
+        },
         "deploy_contains": {
           "type": "object",
-          "description": "external_event only (replaces url): wakes when serving build contains commit",
+          "description": "external_event: replaces url; serving build contains commit",
           "required": ["environment", "repository", "commit"],
           "properties": {
             "environment": {"type": "string", "enum": ["local_hub"]},
@@ -235,10 +247,10 @@ Non-main reviewers of another supervisor's task may only accept/cancel; send gap
             "thread_id": {"type": "string", "description": "provider topic ID, not root-message ID"},
             "request_message_id": {"type": "string"}
           },
-          "description": "person_reply: exact IDs from configured lark-cli reader (never names); contact.url must match topic AppLink. Verified reply requests supervisor review, not direct Agent delivery"
+          "description": "person_reply: exact lark-cli IDs, never names; contact.url matches topic AppLink. Verified reply requests supervisor review, never Agent delivery"
         }
       },
-      "description": "Required for parked; inspect source. recorded_by is output-only; missing legacy evidence is unverified"
+      "description": "parked requires source inspection; recorded_by is output-only; legacy missing evidence is unverified"
     }
   }
 }

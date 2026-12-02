@@ -123,6 +123,8 @@ export interface TodoWait {
    * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
    */
   step?: string;
+  /** Current parked watch, absent for other waits or older peers. */
+  watch?: TodoWaitWatch;
 }
 
 /**
@@ -203,10 +205,90 @@ export interface TodoPrimaryWait {
    * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
    */
   step?: string;
+  /** Current parked watch, absent for other waits or older peers. */
+  watch?: TodoWaitWatch;
   target_kind: TodoWaitTargetKind;
   repo_id?: TodoRepositoryID;
   repo_key?: string;
   pr_number?: number;
   todo_id?: TodoID;
   blocker_id?: TodoBlockerID;
+}
+
+export interface TodoWaitWatchResult {
+  exit_code: number;
+  output_hash?: string;
+  summary?: string;
+  matched?: boolean;
+}
+
+export interface TodoWaitWatchObservation {
+  checked_at?: string;
+  result?: TodoWaitWatchResult;
+  error?: string;
+  failures?: number;
+  hit?: boolean;
+}
+
+/**
+ * An admitted watch and its current observation. park_at is the latest review time and must be echoed unchanged to
+ * watch/check and watch/stop; never derive it on a client.
+ */
+export interface TodoWaitWatch {
+  park_at: string;
+  machine: string;
+  command: string;
+  interval_s: number;
+  timeout_s: number;
+  trigger: TodoWaitWatchTrigger;
+  exit_code: number;
+  match?: string;
+  risk: TodoWaitWatchRisk;
+  observation?: TodoWaitWatchObservation;
+  /** The owner stopped checks for this parking round; older hubs omit it. */
+  stopped?: boolean;
+}
+
+export type TodoWaitWatchTrigger = "exit_code" | "changed" | "match";
+export const TODO_WAIT_WATCH_TRIGGERS: readonly TodoWaitWatchTrigger[] = ["exit_code", "changed", "match"];
+
+/** A TodoWaitWatchTrigger this app does not know, kept as it came. */
+export interface UnknownTodoWaitWatchTrigger {
+  unknown: string;
+}
+
+/** A raw TodoWaitWatchTrigger: one this app knows, or UnknownTodoWaitWatchTrigger with the raw value. */
+export function parseTodoWaitWatchTrigger(raw: string): TodoWaitWatchTrigger | UnknownTodoWaitWatchTrigger {
+  const known = TODO_WAIT_WATCH_TRIGGERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TodoWaitWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("TodoWaitWatchTrigger", raw);
+  }
+  const unknown: UnknownTodoWaitWatchTrigger = { unknown: raw };
+  return unknown;
+}
+
+export type TodoWaitWatchRisk = "low" | "high" | "forbidden";
+export const TODO_WAIT_WATCH_RISKS: readonly TodoWaitWatchRisk[] = ["low", "high", "forbidden"];
+
+/** A TodoWaitWatchRisk this app does not know, kept as it came. */
+export interface UnknownTodoWaitWatchRisk {
+  unknown: string;
+}
+
+/** A raw TodoWaitWatchRisk: one this app knows, or UnknownTodoWaitWatchRisk with the raw value. */
+export function parseTodoWaitWatchRisk(raw: string): TodoWaitWatchRisk | UnknownTodoWaitWatchRisk {
+  const known = TODO_WAIT_WATCH_RISKS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TodoWaitWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("TodoWaitWatchRisk", raw);
+  }
+  const unknown: UnknownTodoWaitWatchRisk = { unknown: raw };
+  return unknown;
 }

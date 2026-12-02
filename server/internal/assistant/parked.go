@@ -76,12 +76,14 @@ func reparkLimitForPolicy(modelLed bool) int {
 // sentence, until when, what kind of thing it waits on, and how many times in a row it was parked with no agent turn
 // in between (1: parked once).
 type Parked struct {
-	Reason    string             `json:"reason"`
-	Until     time.Time          `json:"until"`
-	WaitingOn string             `json:"waiting_on"`
-	Count     int                `json:"count"`
-	Evidence  *ParkEvidence      `json:"evidence,omitempty"`
-	Handoff   *taskHandoffTarget `json:"handoff,omitempty"`
+	WatchStopped     bool                  `json:"watch_stopped,omitempty"`
+	WatchObservation *parkWatchObservation `json:"watch_observation,omitempty"`
+	Reason           string                `json:"reason"`
+	Until            time.Time             `json:"until"`
+	WaitingOn        string                `json:"waiting_on"`
+	Count            int                   `json:"count"`
+	Evidence         *ParkEvidence         `json:"evidence,omitempty"`
+	Handoff          *taskHandoffTarget    `json:"handoff,omitempty"`
 }
 
 // parking is what holds v parked now: its latest review, when the ledger's state is parked and that review parked it.
@@ -133,7 +135,7 @@ func (v *Supervision) parked() *Parked {
 	if r == nil {
 		return nil
 	}
-	p := &Parked{Reason: r.Reason, Until: r.Until, WaitingOn: r.WaitingOn, Count: max(1, r.Parks), Evidence: r.Evidence.clone()}
+	p := &Parked{Reason: r.Reason, Until: r.Until, WaitingOn: r.WaitingOn, Count: max(1, r.Parks), Evidence: r.Evidence.clone(), WatchObservation: r.WatchObservation, WatchStopped: r.WatchStopped}
 	if r.Handoff != nil {
 		target := r.Handoff.Target
 		p.Handoff = &target

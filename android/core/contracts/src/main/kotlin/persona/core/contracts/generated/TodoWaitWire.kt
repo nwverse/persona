@@ -213,6 +213,10 @@ data class TodoWait(
      * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
      */
     val step: String? = null,
+    /**
+     * Current parked watch, absent for other waits or older peers.
+     */
+    val watch: TodoWaitWatch? = null,
 )
 
 /**
@@ -332,6 +336,10 @@ data class TodoPrimaryWait(
      * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
      */
     val step: String? = null,
+    /**
+     * Current parked watch, absent for other waits or older peers.
+     */
+    val watch: TodoWaitWatch? = null,
     @SerialName("target_kind") val targetKind: TodoWaitTargetKind = TodoWaitTargetKind.Unknown(""),
     @SerialName("repo_id") val repoId: TodoRepositoryID? = null,
     @SerialName("repo_key") val repoKey: String? = null,
@@ -339,3 +347,126 @@ data class TodoPrimaryWait(
     @SerialName("todo_id") val todoId: TodoID? = null,
     @SerialName("blocker_id") val blockerId: TodoBlockerID? = null,
 )
+
+@Serializable
+data class TodoWaitWatchResult(
+    @SerialName("exit_code") val exitCode: Int,
+    @SerialName("output_hash") val outputHash: String? = null,
+    val summary: String? = null,
+    val matched: Boolean? = null,
+)
+
+@Serializable
+data class TodoWaitWatchObservation(
+    @SerialName("checked_at") val checkedAt: String? = null,
+    val result: TodoWaitWatchResult? = null,
+    val error: String? = null,
+    val failures: Int? = null,
+    val hit: Boolean? = null,
+)
+
+/**
+ * An admitted watch and its current observation. park_at is the latest review time and must be echoed unchanged to
+ * watch/check and watch/stop; never derive it on a client.
+ */
+@Serializable
+data class TodoWaitWatch(
+    @SerialName("park_at") val parkAt: String,
+    val machine: String,
+    val command: String,
+    @SerialName("interval_s") val intervalS: Int,
+    @SerialName("timeout_s") val timeoutS: Int,
+    val trigger: TodoWaitWatchTrigger,
+    @SerialName("exit_code") val exitCode: Int,
+    val match: String? = null,
+    val risk: TodoWaitWatchRisk,
+    val observation: TodoWaitWatchObservation? = null,
+    /**
+     * The owner stopped checks for this parking round; older hubs omit it.
+     */
+    val stopped: Boolean? = null,
+)
+
+/**
+ * TodoWaitWatchTrigger: a closed set of values. A value this app does not know decodes to Unknown with the raw value,
+ * and encodes back as it came.
+ */
+@Serializable(with = TodoWaitWatchTriggerSerializer::class)
+sealed interface TodoWaitWatchTrigger {
+    val raw: String
+
+    data object ExitCode : TodoWaitWatchTrigger { override val raw: String = "exit_code" }
+    data object Changed : TodoWaitWatchTrigger { override val raw: String = "changed" }
+    data object Match : TodoWaitWatchTrigger { override val raw: String = "match" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitWatchTrigger
+
+    companion object {
+        val ALL: List<TodoWaitWatchTrigger> = listOf(TodoWaitWatchTrigger.ExitCode, TodoWaitWatchTrigger.Changed, TodoWaitWatchTrigger.Match)
+
+        fun of(raw: String): TodoWaitWatchTrigger = when (raw) {
+            "exit_code" -> TodoWaitWatchTrigger.ExitCode
+            "changed" -> TodoWaitWatchTrigger.Changed
+            "match" -> TodoWaitWatchTrigger.Match
+            else -> TodoWaitWatchTrigger.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitWatchTriggerSerializer : KSerializer<TodoWaitWatchTrigger> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitWatchTrigger", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitWatchTrigger {
+        val raw = decoder.decodeString()
+        val value = TodoWaitWatchTrigger.of(raw)
+        if (value is TodoWaitWatchTrigger.Unknown) TodoWaitWireDefects.unknownEnum?.invoke("TodoWaitWatchTrigger", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitWatchTrigger) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * TodoWaitWatchRisk: a closed set of values. A value this app does not know decodes to Unknown with the raw value,
+ * and encodes back as it came.
+ */
+@Serializable(with = TodoWaitWatchRiskSerializer::class)
+sealed interface TodoWaitWatchRisk {
+    val raw: String
+
+    data object Low : TodoWaitWatchRisk { override val raw: String = "low" }
+    data object High : TodoWaitWatchRisk { override val raw: String = "high" }
+    data object Forbidden : TodoWaitWatchRisk { override val raw: String = "forbidden" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitWatchRisk
+
+    companion object {
+        val ALL: List<TodoWaitWatchRisk> = listOf(TodoWaitWatchRisk.Low, TodoWaitWatchRisk.High, TodoWaitWatchRisk.Forbidden)
+
+        fun of(raw: String): TodoWaitWatchRisk = when (raw) {
+            "low" -> TodoWaitWatchRisk.Low
+            "high" -> TodoWaitWatchRisk.High
+            "forbidden" -> TodoWaitWatchRisk.Forbidden
+            else -> TodoWaitWatchRisk.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitWatchRiskSerializer : KSerializer<TodoWaitWatchRisk> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitWatchRisk", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitWatchRisk {
+        val raw = decoder.decodeString()
+        val value = TodoWaitWatchRisk.of(raw)
+        if (value is TodoWaitWatchRisk.Unknown) TodoWaitWireDefects.unknownEnum?.invoke("TodoWaitWatchRisk", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitWatchRisk) {
+        encoder.encodeString(value.raw)
+    }
+}

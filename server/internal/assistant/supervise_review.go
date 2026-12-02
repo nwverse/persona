@@ -400,6 +400,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	var target parkTarget
 	if verdict == reviewParked {
+		if park.Evidence != nil && park.Evidence.Watch != nil {
+			if err := s.approveParkWatch(ctx, self, park.Evidence.Watch); err != nil {
+				return "", err
+			}
+		}
 		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
 			return "", err
 		}

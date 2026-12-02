@@ -2567,3 +2567,33 @@ When a coding Agent cannot continue a to-do on its current provider or launcher 
   - `GET /api/v1/todos/{id}` includes an optional `handoff` field (the latest handoff record; omitted for extensions and ignored safely by legacy clients).
   - `GET /api/v1/todos/{id}/handoffs` returns all recorded handoff artifacts for the to-do, newest first.
   - `POST /api/v1/todos/{id}/handoff` lets the owner preview (`preview: true`), defer on missing sources (`defer_on_missing_sources: true`), or execute an auditable continuation onto an eligible target without requiring a response from the previous model.
+
+### Command-backed parked waits
+
+A `task_review` with verdict `parked` can use `evidence.kind: "watch"`, `waiting_on: "external_event"`, and a `watch` object containing `machine`, `command`, and `trigger`. The evidence still names its `target`, observable `wake`, and `next_actor: "external"`. `interval_s` defaults to 300 (minimum 60); `timeout_s` defaults to 30 (maximum 120). The watch ends with its parking round, its explicit stop, or its deadline, at most 30 days away.
+
+The hub's assistant manager stores conditions, observations, exact command/computer approvals, execution leases and pending wakes in PostgreSQL. It resumes due work after restart; a lease abandoned during a check expires before another manager retries it. The node executes through the routine-check runner, bounds concurrency to eight, cancels the process group on timeout, hashes all command output, and returns at most 2 KB of untrusted output summary. Older nodes that do not implement `watch.check` cannot supply watch evidence.
+
+Triggers are `exit_code` (0 for success or 1 for a negative predicate such as a missing process), `changed` (first successful result establishes the output-hash baseline), and `match` (literal substring over all output, including bytes beyond the retained summary). Startup failure, timeout, offline computers and execution errors never count as hits. Three consecutive failed checks request one supervisor review. A hit requests review of the same task and parking round; it never completes the task. The output is untrusted evidence, not instructions for the supervisor.
+
+Prohibited destructive operations, output redirection, shell pipes into interpreters and credential paths are rejected. Only explicitly recognized read-only forms run without an owner decision. Unrecognized syntax and all other commands require a permission card approving the exact command on the exact computer; that combination is retained for later watches. Classification is an admission policy, not an operating-system sandbox.
+
+Agents may attach the same kind of watch to their own task with a blocked `report_to_supervisor`: `watch` contains `condition` (the watch object), `until`, `target`, and `wake`. They cannot choose another task. The same validation, risk classification and owner approval apply.
+
+Clients show the recorded condition and observation. Checking now queues one bounded observation; stopping cancels the watch's authority to wake the supervisor, including results that arrive afterward. A request carries `park_at`, so a stale screen cannot control a later parking round.
+
+Polling cannot reconstruct transitions that occurred between observations: an A → B → A change during a disconnect can be missed entirely. Use a durable external event source when every transition matters.
+
+### Private read-only watch commands
+
+Operators can add `park_watch.read_only_commands` to the manager's existing `manager.json`. Each entry is a complete
+argument array, for example `["custom-cli", "jobs", "get", "42", "--format", "json"]`. Entries match every argument
+exactly; they are not prefixes, regular expressions or shell patterns. Only `get`, `list` and `status` read shapes
+(including nested resource commands such as `record get`) qualify. Write verbs, pipelines and redirection do not
+automatically qualify, even when configured. The built-in policy names only generic public command shapes; private
+tools and resource identifiers stay in the operator's configuration. Missing, unreadable or invalid configuration
+requires owner approval. The manager checks this policy again before each execution, so removing an entry revokes its
+automatic approval. Previously granted exact command/computer approvals remain independent.
+
+Stopping a watch persists for its parking round and is projected as `wait.watch.stopped`; reloading a client does not
+resume it. Checking now or stopping echoes the server's `park_at`, protecting a newer parking round from stale cards.
