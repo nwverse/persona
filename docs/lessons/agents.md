@@ -1584,6 +1584,13 @@ can appear in the transcript before ACP streams more output. Keep checking backg
 settlement, and count each exported report once. A worker replacement stops every conversation on that process,
 so both the immediate recovery and the next request must check all loaded sessions before replacing it.
 
+## Active Antigravity turns can exhaust the transcript cache (#21350)
+
+Measure transcript bytes read as well as disk I/O. Repeated reads from the page cache still spend CPU on parsing and
+hashing. Share one export snapshot within a poll, and reuse wake detection while its steps are unchanged. Give active
+exports priority within the parsed-history weight limit so the session inventory cannot evict them on each refresh.
+Keep the periodic prefix verification and recheck the export when the watchdog expires.
+
 ## Antigravity model directories and ACP acknowledgements (#3716)
 
 Native model availability changes independently of Persona releases. Discover the authenticated CLI catalog and use its
