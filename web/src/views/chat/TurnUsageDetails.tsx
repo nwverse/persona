@@ -27,9 +27,9 @@ export function TurnUsageDetails({ usage, cost, ms, ttftMs }: { usage: UsageSumm
   return (
     <div data-usage-details className="flex flex-col gap-3 whitespace-normal">
       <div>
-        <p className="text-[11px] font-medium text-ink-3">{t("chat-replybar.details_title")}</p>
+        <p className="text-submeta font-medium text-ink-3">{t("chat-replybar.details_title")}</p>
         <p className="mt-1 flex items-baseline gap-2">
-          <span data-usage-value className="text-[22px] leading-none font-semibold text-ink tabular-nums">{formatCost(cost.total)}</span>
+          <span data-usage-value className="text-xl leading-none font-semibold text-ink tabular-nums">{formatCost(cost.total)}</span>
           <span className="text-ink-3">{t("chat-replybar.value_label")}</span>
         </p>
       </div>
