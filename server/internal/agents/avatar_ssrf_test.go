@@ -221,18 +221,18 @@ func TestDecodeAvatarBlocksPrivateAndMetadataIPs(t *testing.T) {
 		name string
 		ips  []net.IPAddr
 	}{
-		{name: "rfc1918_10", ips: []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}},
-		{name: "rfc1918_172", ips: []net.IPAddr{{IP: net.ParseIP("172.16.0.1")}}},
-		{name: "rfc1918_192", ips: []net.IPAddr{{IP: net.ParseIP("192.168.1.1")}}},
-		{name: "aws_gcp_imds", ips: []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}},
-		{name: "alibaba_imds", ips: []net.IPAddr{{IP: net.ParseIP("100.100.100.200")}}},
-		{name: "azure_wireserver", ips: []net.IPAddr{{IP: net.ParseIP("168.63.129.16")}}},
-		{name: "cgnat", ips: []net.IPAddr{{IP: net.ParseIP("100.64.0.1")}}},
+		{name: "rfc1918_10", ips: []net.IPAddr{{IP: net.IPv4(10, 0, 0, 1)}}},
+		{name: "rfc1918_172", ips: []net.IPAddr{{IP: net.IPv4(172, 16, 0, 1)}}},
+		{name: "rfc1918_192", ips: []net.IPAddr{{IP: net.IPv4(192, 168, 1, 1)}}},
+		{name: "aws_gcp_imds", ips: []net.IPAddr{{IP: net.IPv4(169, 254, 169, 254)}}},
+		{name: "alibaba_imds", ips: []net.IPAddr{{IP: net.IPv4(100, 100, 100, 200)}}},
+		{name: "azure_wireserver", ips: []net.IPAddr{{IP: net.IPv4(168, 63, 129, 16)}}},
+		{name: "cgnat", ips: []net.IPAddr{{IP: net.IPv4(100, 64, 0, 1)}}},
 		{name: "ipv6_ula_imds", ips: []net.IPAddr{{IP: net.ParseIP("fd00:ec2::254")}}},
 		{name: "ipv6_link_local_zone", ips: []net.IPAddr{{IP: net.ParseIP("fe80::1"), Zone: "en0"}}},
 		{name: "mixed_dns_rebinding", ips: []net.IPAddr{
 			{IP: net.ParseIP("93.184.216.34")},
-			{IP: net.ParseIP("127.0.0.1")},
+			{IP: net.IPv4(127, 0, 0, 1)},
 		}},
 	}
 
@@ -280,7 +280,7 @@ func TestDecodeAvatarRedirectToPrivateHostBlocked(t *testing.T) {
 			case "public.example":
 				return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 			case "internal.example":
-				return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+				return []net.IPAddr{{IP: net.IPv4(169, 254, 169, 254)}}, nil
 			default:
 				return nil, &net.DNSError{Err: "no such host", Name: host}
 			}
