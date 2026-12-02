@@ -3425,8 +3425,14 @@ final class AppModel {
     @discardableResult
     func loadEarlierDirectionHistory(_ key: SessionKey, turns: Int = 2) async -> Bool {
         let store = chat(key)
-        guard !store.isLoadingOlder, let floor = store.clearFloorSeq, floor > 0, floor < Int.max,
-              let api = api(key.group), let history = store.history,
+        guard !Task.isCancelled, !store.isLoadingOlder, let floor = store.clearFloorSeq,
+              floor >= 0, floor < Int.max else { return false }
+        if floor == 0 {
+            guard !store.showingEarlierHistory else { return false }
+            store.revealEarlierHistoryWithoutItems()
+            return true
+        }
+        guard let api = api(key.group), let history = store.history,
               let before = store.showingEarlierHistory ? store.earlierBefore : floor + 1 else { return false }
         store.isLoadingOlder = true
         defer { store.isLoadingOlder = false }

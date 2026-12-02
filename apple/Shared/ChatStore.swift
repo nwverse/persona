@@ -723,6 +723,11 @@ final class ChatStore {
         return true
     }
 
+    /// A direction can have earlier cards even when there are no earlier transcript lines.
+    func revealEarlierHistoryWithoutItems() {
+        showingEarlierHistory = true
+    }
+
     /// Older pages have a separate cursor. Neither the subscription nor the default cache resumes from this window.
     func appendEarlierHistory(_ page: APIClient.ItemsResponse, requestedBefore: Int) {
         guard let floor = clearFloorSeq, page.clearFloorSeq == floor, page.history == history else { return }

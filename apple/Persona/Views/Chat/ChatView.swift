@@ -2376,7 +2376,7 @@ struct ChatView: View {
             history: store.history,
             reloading: store.isReloadingHistory,
             config: model.api(shownKey.group)?.config,
-            includeBeforeClear: store.showingEarlierHistory
+            includeBeforeClear: store.showingEarlierHistory && (store.clearFloorSeq ?? 0) > 0
         )
     }
 
@@ -2650,7 +2650,8 @@ struct ChatView: View {
             for: key,
             fetch: { targetKey in
                 guard let api = model.api(targetKey.group) else { throw CancellationError() }
-                return try await api.userInputIndex(targetKey, includeBeforeClear: store.showingEarlierHistory)
+                let includesEarlierItems = store.showingEarlierHistory && (store.clearFloorSeq ?? 0) > 0
+                return try await api.userInputIndex(targetKey, includeBeforeClear: includesEarlierItems)
             },
             reload: { targetKey in
                 await model.reload(targetKey, shouldApply: { !Task.isCancelled && shownKey == targetKey })
@@ -3507,7 +3508,7 @@ struct ChatView: View {
                     .task(id: "\(rows.first?.id ?? "")|\(store.earlierBefore ?? 0)|\(userScrolled)") { if userScrolled { await model.loadOlder(shownKey) } }
             }
             #if os(iOS)
-            if style == .assistant, viewing == nil, let floor = store.clearFloorSeq, floor > 0,
+            if style == .assistant, viewing == nil, store.clearFloorSeq != nil,
                !store.hasMore, !store.showingEarlierHistory {
                 if store.isLoadingOlder {
                     ProgressView().frame(maxWidth: .infinity).flippedBack()

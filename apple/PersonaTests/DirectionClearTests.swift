@@ -221,6 +221,33 @@ struct DirectionClearTests {
         #expect(store.items.isEmpty)
     }
 
+    @Test func zeroTranscriptFloorStillLetsTheUserReadEarlierCards() async throws {
+        let hub = FakeHub()
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(stateFolder: root)
+        model.apiForTests = hub.client
+        hub.on("GET", items, json: #"{"items":[],"has_more":false,"history":"empty","from_seq":0,"to_seq":0,"clear_floor_seq":0}"#)
+        hub.on("GET", feed) { req in
+            let earlier = req.query["before_clear"] == "1" ? #"{"id":"earlier-card","kind":"notice","conversation":"direction","at":"2027-01-15T07:59:00Z"}"# : ""
+            return Data(#"{"items":[\#(earlier)],"next_cursor":"","clear_floor_at":"\#(floorAt)"}"#.utf8)
+        }
+        let tasks = TasksStore(toast: { _ in })
+        await model.loadInitial(key)
+        if let loading = tasks.load(key.sessionID, refreshTodos: false, api: hub.client) { await loading.value }
+        #expect(tasks.feed(key.sessionID).isEmpty)
+        #expect(hub.sent("GET", feed).allSatisfy { $0.query["before_clear"] == nil })
+        #expect(await model.loadEarlierDirectionHistory(key))
+        let store = model.chat(key)
+        #expect(store.showingEarlierHistory && store.earlierBefore == nil)
+        #expect(hub.sent("GET", items).count == 1)
+        try await tasks.loadEarlierFeed(key.sessionID, api: hub.client)
+        #expect(tasks.feed(key.sessionID, includeBeforeClear: store.showingEarlierHistory).map(\.id) == ["earlier-card"])
+        #expect(tasks.feed(key.sessionID).isEmpty)
+        store.stopCaching()
+        await CacheWrites.drain()
+    }
+
     @Test func aLegacyDeepLinkReadsATargetWithoutExpandingTheDefaultWindow() async throws {
         let hub = FakeHub()
         let old = #"{"id":"old#0","seq":9,"kind":"text","role":"assistant","text":"Earlier reply"}"#
