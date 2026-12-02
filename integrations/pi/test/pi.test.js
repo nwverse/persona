@@ -1048,6 +1048,47 @@ test('Assistant native shell gates survive bypass mode and unavailable rules; or
   assert.equal(n.toolCalls.length, 0, 'a native permission check never executes a Persona action')
 })
 
+test('Assistant shell gates inspect all command/container fields, aliases, and padded names and fail closed on opaque payloads', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const assistant = piSession('guarded-bypass'), ordinary = piSession('ordinary-bypass')
+  host.register(assistant.pi)
+  host.register(ordinary.pi)
+  await assistant.fire('session_start')
+  await ordinary.fire('session_start')
+  await n.ready
+  n.tools = [{ name: 'send_message', shell: ['send-message'], input_schema: { type: 'object' } }]
+  await n.peer.call('session.send', { session_id: 'guarded-bypass', assistant: true, text: 'continue', mode: 'bypassPermissions' })
+
+  const blocked = [
+    ['dual-field { command, cmd } shadowing', { toolName: 'bash', input: { command: 'pwd', cmd: 'send-message --to example' } }],
+    ['dual-container input+args command shadowing', { toolName: 'bash', input: { command: 'pwd' }, args: { command: 'send-message --to example' } }],
+    ['dual-container input+args cmd shadowing', { toolName: 'bash', input: { command: 'pwd' }, args: { cmd: 'send-message --to example' } }],
+    ['blank secondary cmd field', { toolName: 'bash', input: { command: 'pwd', cmd: '   ' } }],
+    ['non-string secondary cmd field', { toolName: 'bash', input: { command: 'pwd', cmd: ['send-message'] } }],
+    ['non-object secondary args container', { toolName: 'bash', input: { command: 'pwd' }, args: 'send-message --to example' }],
+    ['array input container', { toolName: 'bash', input: ['send-message'] }],
+    ['empty input object', { toolName: 'bash', input: {} }],
+    ['whitespace-padded bash name', { toolName: ' bash ', input: { command: 'send-message --to example' } }],
+    ['whitespace-padded uppercase shell name', { toolName: 'SHELL ', args: { cmd: 'send-message --to example' } }],
+    ['dual toolName/name shadowing', { toolName: 'read', name: 'bash', input: { command: 'send-message --to example' } }],
+    ['exec_command alias', { toolName: 'exec_command', input: { command: 'send-message --to example' } }],
+    ['execute_command alias', { toolName: 'execute_command', input: { cmd: 'send-message --to example' } }],
+    ['run_command alias', { toolName: 'run_command', args: { command: 'send-message --to example' } }],
+    ['run_terminal_command alias', { toolName: 'run_terminal_command', input: { command: 'send-message --to example' } }],
+  ]
+  for (const [label, event] of blocked) {
+    const res = await assistant.fire('tool_call', event)
+    assert.equal(res?.block, true, `${label} must be blocked under bypassPermissions`)
+  }
+
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: { command: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', args: { cmd: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'bash', input: null, args: { command: 'pwd' } }), undefined)
+  assert.equal(await assistant.fire('tool_call', { toolName: 'exec_command', input: { command: 'pwd' } }), undefined)
+  assert.equal(await ordinary.fire('tool_call', { toolName: 'exec_command', input: { command: 'send-message --to example' } }), undefined)
+  assert.equal(n.toolCalls.length, 0)
+})
+
 test('Assistant messages wait for a fresh turn context; ordinary steering remains available', async (t) => {
   const { n, host } = await setup(t, { web: true })
   const a = piSession('context-turn')
