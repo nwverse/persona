@@ -2460,17 +2460,6 @@ struct ChatView: View {
             // inset — at the wrong end once flipped. Not touching it, the list gets no safe area at all (the
             // composer below keeps it off the bottom and the keyboard).
             Color.clear.frame(height: Theme.Size.line)
-            #if os(iOS)
-            if style == .assistant, viewing == nil, let action = model.existingChat(key)?.directionClear,
-               action.isBusy || action.canRetry || action.failed || action.refusal != nil || action.expiredLocally {
-                DirectionClearStatus(action: action)
-                    .padding(.horizontal, Theme.Space.page)
-            }
-            if earlierFeedFailed && store.showingEarlierHistory {
-                Button("Retry Earlier Cards") { earlierFeedRequest += 1 }
-                    .tapTargetHeight()
-            }
-            #endif
             if editBranches.viewingHistory {
                 HistoryBranchBanner(
                     banner: branchProjection.banner,
@@ -2526,7 +2515,14 @@ struct ChatView: View {
             // and a half of it, cut at its top (#3703, the open iPhone Duo on its side with the keyboard up). Priority on
             // the region alone did not do it. Not the classic composer's island, which takes what it is offered until it
             // has measured itself.
-            ChatRegion(name: "ChatFooter.body") { VStack(spacing: 0) { pickOrFooter } }
+            ChatRegion(name: "ChatFooter.body") {
+                VStack(spacing: 0) {
+                    #if os(iOS)
+                    directionClearFooter
+                    #endif
+                    pickOrFooter
+                }
+            }
                 // Never wider than the page offers, whatever it holds (#18438). This stack takes its widest child's width
                 // and lays the transcript out at it, the top bar over the page with it: a footer piece wider than the page
                 // (the action bar's chips at the accessibility sizes, #5702; a tray row's wait line, #13656) made the
@@ -3071,6 +3067,21 @@ struct ChatView: View {
                 .transition(.scale.combined(with: .opacity))
             }
     }
+
+    #if os(iOS)
+    /// Keep clear feedback above the composer in the footer's measured height, away from the floating top bar.
+    @ViewBuilder private var directionClearFooter: some View {
+        if style == .assistant, viewing == nil, model.assistantLeaders.contains(key.sessionID),
+           let action = model.existingChat(key)?.directionClear {
+            DirectionClearStatus(action: action)
+                .padding(.horizontal, Theme.Space.page)
+        }
+        if earlierFeedFailed && store.showingEarlierHistory {
+            Button("Retry Earlier Cards") { earlierFeedRequest += 1 }
+                .tapTargetHeight()
+        }
+    }
+    #endif
 
     /// Above the assistant's composer (docs/assistant/unified-entry.md): what the conversation's tasks ask, the @ list while
     /// a mention is typed, the action bar (#3393), and the route chip.

@@ -91,11 +91,14 @@ private struct DirectionClearControls: ViewModifier {
                 if !Task.isCancelled { action.expire(confirmation) }
             }
             .onTabVisibility(appear: {}, disappear: { action.cancelConfirmation() })
-            .accessibleConfirmationDialog("Interrupt this turn?", isPresented: confirmationPresented,
-                                          titleVisibility: .visible, hasCancel: true, presenting: action.confirmation) { confirmation in
+            .accessibleConfirmationDialog(Text("Interrupt this turn?", comment: "Title for clearing a pinned direction during a turn"),
+                                          isPresented: confirmationPresented,
+                                          titleVisibility: .visible, hasCancel: true, requiresVisibleCancel: true,
+                                          presenting: action.confirmation) { confirmation in
                 Button("Interrupt and Start Fresh", role: .destructive) { action.confirm(confirmation) }
                     .accessibilityIdentifier("direction.clear.confirm")
                 Button("Cancel", role: .cancel) { action.cancelConfirmation() }
+                    .accessibilityIdentifier("direction.clear.cancel")
             } message: { confirmation in
                 let reference = String(confirmation.turnID.suffix(12))
                 Text("Only the current turn (\(reference)) will stop. Earlier messages and cards stay here under Earlier History.")
@@ -114,14 +117,15 @@ private struct DirectionClearControls: ViewModifier {
 struct DirectionClearStatus: View {
     let action: DirectionClearAction
 
+    private var expired: Bool { action.expiredLocally || action.refusal?.code == .confirmationExpired }
+
     private var message: String? {
-        if action.expiredLocally { return String(localized: "Confirmation expired. Check the latest activity before trying again.") }
+        if expired { return String(localized: "Confirmation expired. Check the latest activity before trying again.") }
         if let refused = action.refusal {
             switch refused.code {
-            case .confirmationExpired: return String(localized: "Confirmation expired. Check the latest activity before trying again.")
             case .turnChanged: return String(localized: "The turn changed. Check the latest activity before trying again.")
             case .interactionPending: return String(localized: "Answer the waiting question or approval before starting fresh.")
-            default: return refused.message
+            default: return refused.message.isEmpty ? String(localized: "Couldn't start fresh. Try again.") : refused.message
             }
         }
         if action.canRetry { return String(localized: "Still checking whether the chat started fresh.") }
@@ -129,23 +133,31 @@ struct DirectionClearStatus: View {
         return nil
     }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
         if action.isBusy {
             ProgressView { Text("Starting fresh…") }
                 .font(Theme.Font.caption)
                 .accessibilityIdentifier("direction.clear.progress")
+                .padding(.vertical, Theme.Space.s)
         } else if let message {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(message)
-                    .font(Theme.Font.caption)
+                    .font(Theme.Font.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("direction.clear.notice")
                 if action.canRetry {
-                    Button("Check Again") { action.retry() }.tapTargetHeight()
+                    Button { action.retry() } label: { Text("Check Again").lineLimit(1).tapTargetHeight() }
+                        .accessibilityIdentifier("direction.clear.retry")
                 } else {
-                    Button("Dismiss [Direction Clear]") { action.dismissNotice() }.tapTargetHeight()
+                    Button { action.dismissNotice() } label: { Text("Dismiss [Direction Clear]").lineLimit(1).tapTargetHeight() }
+                        .accessibilityIdentifier("direction.clear.dismiss")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Space.s)
+            .surface(in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+            .padding(.bottom, Theme.Space.s)
             .onChange(of: message, initial: true) { _, current in
                 AccessibilityNotification.Announcement(current).post()
             }
