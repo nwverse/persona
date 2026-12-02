@@ -128,6 +128,33 @@ it("reconciles an identity-preserving owner replay after an empty main-chat supe
   expect(bubbles()).toHaveLength(1);
   expect(host.textContent).toContain("Passage checked");
 });
+it("settles one main-chat owner record when its send identity is corrected", async () => {
+  captured.main = true;
+  transcript.firstRead = true;
+  captured.session = { machine_id: "hub", session_id: "c1", title: "Main", cwd: "/code", state: "working", status: "working", background_working: true };
+  const text = withQuoteBlock([{ text: "A shared passage", comment: { body: "Verify the deployed result" } }], "");
+  const render = () => root.render(<StrictMode><ChatView mid="hub" sid="c1" assistant /></StrictMode>);
+  await act(async () => render());
+  await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+  const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/messages"));
+  const id = JSON.parse(request![1]!.body as string).client_msg_id as string;
+  const at = Date.now() - 120_000;
+  const owner: Item = { id: "single-owner-record#0", seq: 1, role: "user", kind: "text", text, client_msg_id: "older-unmatched-comment", ts: new Date(at).toISOString() };
+  transcript.items = [owner, { id: "owner-work#0", seq: 2, role: "assistant", kind: "thinking", text: "Checking", ts: new Date(at + 13_000).toISOString() }];
+  const bubbles = () => [...host.querySelectorAll("[data-user-bubble]")].filter((el) => el.textContent?.includes("Verify the deployed result"));
+  await act(async () => render());
+  // A different authoritative send ID cannot settle this send by equal words.
+  // One canonical record plus its unmatched optimistic copy reproduces two rows.
+  expect(bubbles()).toHaveLength(2);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(host.textContent).toContain("未返回正文");
+  expect(host.textContent).toMatch(/已工作\s*13\s*秒/);
+  expect(bubbles().filter((el) => el.getAttribute("data-items") === owner.id)).toHaveLength(1);
+  transcript.items = [{ ...owner, client_msg_id: id }, transcript.items[1]];
+  await act(async () => render());
+  expect(bubbles()).toHaveLength(1);
+  expect(bubbles()[0].getAttribute("data-items")).toBe(owner.id);
+});
 afterEach(() => {
   act(() => root.unmount());
   host.remove();

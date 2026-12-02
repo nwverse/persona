@@ -1836,3 +1836,11 @@ blocks and the earlier work. Keep the transport items unchanged for history cove
 inputs by their visible text: two deliberate sends can contain the same quote and comment. A browser sample that
 only observes a pending bubble becoming one history row does not exercise transcript-to-transcript replay; record
 both transcript IDs and their client message IDs before attributing a reported duplicate to that path.
+
+### Quote headings are not send identities
+
+A comment starts with a shared heading and selected passage. Matching only the first twelve normalized characters
+can bind a later comment to an older unmatched send, leaving the actual send as a second optimistic bubble. Compare
+every available normalized character while preserving prefix compatibility for clipped records and pages. Exercise
+the node receipt binding as well as the Web projection: client-side reconciliation correctly rejects an authoritative
+tag naming a different send, so removing that identity check would hide independent messages.
