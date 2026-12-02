@@ -21,7 +21,8 @@
 // shell_places), standalonePages (a page drawn without the app shell, served by main.tsx; also shell_places),
 // settingsRows (rows in a core Settings page's section, SETTINGS_ROW_PLACES; also `settings`), navItems' `shown`,
 // i18nNamespaces / locales, chatSlots (#13846: ChatView,
-// Composer and Interactions draw what a module's code fills, ChatSlotOutlet), settingsTabs (Settings draws the module's
+// Composer and Interactions draw what a module's code fills, ChatSlotOutlet), shellSlots (#20622: the sidebar, the rail and
+// a narrow screen's page draw what a module keeps live away from its page, core/ShellSlots.tsx; also shell_places), settingsTabs (Settings draws the module's
 // page under its own category) and cardRenderers (a pending card of a kind the core has no card for). Declared but not
 // yet served: wants. registerModule refuses a descriptor that fills it, or that names a slot, a tab or a card kind the
 // shell does not have or keeps for itself, so nothing is silently dropped; loadModule refuses code that does not fill
@@ -59,6 +60,22 @@ export { MODULES_FEATURE, moduleFeature } from "./module-flags";
  *  where the comment on ChatSlotComponents says. */
 export type ChatSlot = "composer.trailingAction" | "chat.tail" | "chat.bar" | "interaction.asked";
 export const CHAT_SLOTS: readonly ChatSlot[] = "composer.trailingAction chat.tail chat.bar interaction.asked".split(" ") as ChatSlot[];
+
+/** The typed shell slots a module may fill: what it keeps going outside the page that started it (a voice call, #20622),
+ *  drawn by the shell on every page. A shell slot never loads a module: only code already in draws (a chat page loaded
+ *  it to start what is live), so a first screen without anything live draws and loads nothing. */
+export type ShellSlot = "shell.live";
+export const SHELL_SLOTS: readonly ShellSlot[] = ["shell.live"];
+
+/** Where the shell draws `shell.live`: the sidebar's foot (a wide screen's column and a narrow screen's drawer), the
+ *  folded rail, and a strip over a narrow screen's page. */
+export type ShellLivePlace = "sidebar" | "rail" | "top";
+
+/** The components a module's code gives for the shell slots its descriptor names: `shell.live` with its place, drawing
+ *  nothing while nothing of the module is live away from its own page. */
+export interface ShellSlotComponents {
+  "shell.live"?: ComponentType<{ place: ShellLivePlace }>;
+}
 
 /** What a chat page hands every chat slot: which conversation it shows, and what of it a slot may read or do. */
 export interface ChatPageProps {
@@ -327,6 +344,8 @@ export interface ModuleCode {
   KBDetail?: ComponentType<ModuleKBDetailProps>;
   /** What it draws in the chat slots its descriptor names (`chatSlots`). */
   chat?: ChatSlotComponents;
+  /** What it draws in the shell slots its descriptor names (`shellSlots`). */
+  shell?: ShellSlotComponents;
   /** Its Settings pages, by `settingsTabs` key. */
   settings?: Readonly<Record<string, ComponentType<ModuleSettingsProps>>>;
   /** Its Settings › Models sub-pages, by `modelsPages` key. */
@@ -391,6 +410,8 @@ export interface ModuleDescriptor {
   newAgentSlots?: readonly NewAgentSlot[];
   /** The chat slots it fills; its code's `chat` draws each. */
   chatSlots?: readonly ChatSlot[];
+  /** The shell slots it fills; its code's `shell` draws each, once a page loaded that code. */
+  shellSlots?: readonly ShellSlot[];
   /** The pending-card kinds it renders, none the core has a card for; its code's `cards` draws each. */
   cardRenderers?: readonly string[];
   /** Its namespaces (`<id>` or `<id>-…`), loaded with its code from the shared or module-local locale directory. */
@@ -480,6 +501,9 @@ export function registerModule(d: ModuleDescriptor): void {
   if (d.wants?.length) fail("contributes wants, which the web shell does not serve yet");
   for (const slot of d.chatSlots ?? []) {
     if (!CHAT_SLOTS.includes(slot)) fail(`fills the chat slot "${slot}", which the web shell does not have`);
+  }
+  for (const slot of d.shellSlots ?? []) {
+    if (!SHELL_SLOTS.includes(slot)) fail(`fills the shell slot "${slot}", which the web shell does not have`);
   }
   for (const place of d.settingsRows ?? []) {
     if (!SETTINGS_ROW_PLACES.includes(place)) throw new Error(`module "${d.id}" adds rows to the Settings place "${place}", which the web shell does not have`);
@@ -688,6 +712,7 @@ function checkCode(d: ModuleDescriptor, code: ModuleCode): ModuleCode {
   const missing = [
     ...(d.mailbox && !code.mailbox ? ["the mailbox"] : []),
     ...miss(d.chatSlots, code.chat as Readonly<Record<string, unknown>> | undefined, "chat slot"),
+    ...miss(d.shellSlots, code.shell as Readonly<Record<string, unknown>> | undefined, "shell slot"),
     ...(d.filePreviews?.length && !code.FilePreview ? ["the file preview"] : []),
     ...miss(d.settingsTabs?.map((x) => x.key), code.settings, "Settings category"),
     ...miss(d.modelsPages?.map((x) => x.key), code.modelsPages, "Models page"),
@@ -739,6 +764,16 @@ export function chatSlotFillers<S extends ChatSlot>(slot: S, s?: Pick<State, "fe
   return enabledModules(s)
     .filter((d) => d.chatSlots?.includes(slot))
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.chat?.[slot] as NonNullable<ChatSlotComponents[S]> | undefined }));
+}
+
+/** The enabled modules whose code is in and draws a shell slot (a shell slot never asks for a module's code). */
+export function shellSlotFillers<S extends ShellSlot>(slot: S, s?: Pick<State, "features" | "loaded">): { id: string; Component: NonNullable<ShellSlotComponents[S]> }[] {
+  return enabledModules(s)
+    .filter((d) => d.shellSlots?.includes(slot))
+    .flatMap((d) => {
+      const Component = loaded.get(d.id)?.shell?.[slot] as NonNullable<ShellSlotComponents[S]> | undefined;
+      return Component ? [{ id: d.id, Component }] : [];
+    });
 }
 
 export { enabledSettingsTabs } from "./module-settings";

@@ -175,10 +175,11 @@ struct ConversationTopicsSection: View {
             .presentationSizing(.page)
             #endif
         }
-        .confirmationDialog(
+        .accessibleConfirmationDialog(
             String(localized: "Delete topic? [Conversation Topics]"),
             isPresented: Binding(get: { deletingTopic != nil }, set: { if !$0 { deletingTopic = nil } }),
-            titleVisibility: .visible
+            titleVisibility: .visible,
+            hasCancel: true
         ) {
             Button(String(localized: "Delete [Conversation Topics]"), role: .destructive) {
                 if let topic = deletingTopic {
@@ -686,15 +687,10 @@ private struct AddConversationTopicSheet: View {
             .navigationTitle(String(localized: "Add Missed Topic [Conversation Topics]"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(String(localized: "Add [Conversation Topics]")) {
-                        onSubmit(title, resolved, resolution)
-                        dismiss()
-                    }
-                    .disabled(!canSubmit)
+                SheetClose { dismiss() }
+                SheetConfirm(name: String(localized: "Add [Conversation Topics]"), disabled: !canSubmit) {
+                    onSubmit(title, resolved, resolution)
+                    dismiss()
                 }
             }
         }
@@ -748,15 +744,10 @@ private struct ResolveConversationTopicSheet: View {
             .navigationTitle(String(localized: "Mark Topic Resolved [Conversation Topics]"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(String(localized: "Save [Conversation Topics]")) {
-                        onConfirm(resolution)
-                        dismiss()
-                    }
-                    .disabled(!canSave)
+                SheetClose { dismiss() }
+                SheetConfirm(name: String(localized: "Save [Conversation Topics]"), disabled: !canSave) {
+                    onConfirm(resolution)
+                    dismiss()
                 }
             }
         }

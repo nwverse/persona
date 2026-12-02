@@ -12,6 +12,7 @@ import {
 import type { UserInputPosition } from "../../lib/user-input-index";
 import { Icon } from "../../ui/icons";
 import { HighlightMarkPills, HighlightShapeGlyph, highlightOriginLabel } from "./TimelineHighlightsShape";
+import type { TurnStarControl } from "./timeline-star";
 import "./nav-rail.css";
 
 const DRAWER_FILTERS: { id: HighlightFilter; labelKey: string; mark?: HighlightMark }[] = [
@@ -30,6 +31,7 @@ export function TimelineHighlightsDrawer({
   onPreview,
   previewAt,
   pending = false,
+  turnStar,
 }: {
   open: boolean;
   onClose: () => void;
@@ -38,6 +40,7 @@ export function TimelineHighlightsDrawer({
   onPreview?: (index: number) => void;
   previewAt?: (index: number) => { excerpt?: UserInputPosition; loading: boolean } | undefined;
   pending?: boolean;
+  turnStar?: (tick: NavRailTick, nextTickSeq?: number) => TurnStarControl | undefined;
 }) {
   const [filter, setFilter] = useState<HighlightFilter>("important");
   const panelRef = useRef<HTMLDivElement>(null);
@@ -140,30 +143,48 @@ export function TimelineHighlightsDrawer({
           ) : rows.map(({ tick: base, index }) => {
             const read = previewAt?.(index);
             const tick = withInputPreview(base, read?.excerpt);
+            const nextSeq = index + 1 < ticks.length ? ticks[index + 1].seq : undefined;
+            const starControl = turnStar?.(tick, nextSeq);
             const originLabel = highlightOriginLabel(tick.origin);
             const title = tick.preview
               || (tick.comments?.length ? tick.comments.join(" · ") : "")
               || (tick.attachmentsOnly ? t("chat-navrail.attachments", { count: tick.attachmentsOnly }) : "")
               || t("chat-navrail.important_turns_turn", { index: tick.ordinal ?? index + 1 });
             return (
-              <button
-                key={tick.id}
-                type="button"
-                data-drawer-turn={tick.id}
-                className="nav-hl-drawer-row"
-                onClick={() => {
-                  onClose();
-                  void onJump(tick.id);
-                }}
-              >
-                <div className="nav-hl-drawer-row-head">
-                  <span className="nav-hl-drawer-ord">#{tick.ordinal ?? index + 1}</span>
-                  {originLabel && <span className="nav-hl-origin" style={{ marginBottom: 0 }}>{originLabel}</span>}
-                  <HighlightMarkPills marks={tick.marks} max={3} />
-                </div>
-                <p className="nav-hl-drawer-q">{title}</p>
-                {tick.answerExcerpt && <p className="nav-hl-drawer-a">{tick.answerExcerpt}</p>}
-              </button>
+              <div key={tick.id} className="nav-hl-drawer-row-wrap">
+                <button
+                  type="button"
+                  data-drawer-turn={tick.id}
+                  className="nav-hl-drawer-row"
+                  onClick={() => {
+                    onClose();
+                    void onJump(tick.id);
+                  }}
+                >
+                  <div className="nav-hl-drawer-row-head">
+                    <span className="nav-hl-drawer-ord">#{tick.ordinal ?? index + 1}</span>
+                    {originLabel && <span className="nav-hl-origin" style={{ marginBottom: 0 }}>{originLabel}</span>}
+                    <HighlightMarkPills marks={tick.marks} max={3} />
+                  </div>
+                  <p className="nav-hl-drawer-q">{title}</p>
+                  {tick.answerExcerpt && <p className="nav-hl-drawer-a">{tick.answerExcerpt}</p>}
+                </button>
+                {starControl && (
+                  <button
+                    type="button"
+                    data-drawer-star={tick.id}
+                    aria-pressed={starControl.starred}
+                    aria-busy={starControl.pending || undefined}
+                    aria-label={t(starControl.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                    title={t(starControl.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                    disabled={starControl.pending || starControl.disabled}
+                    className="nav-hl-star-btn nav-hl-drawer-star"
+                    onClick={() => starControl.toggle()}
+                  >
+                    <Icon name="star" size={14} className={starControl.starred ? "fill-current" : undefined} />
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
