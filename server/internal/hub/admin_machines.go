@@ -45,6 +45,13 @@ type adminMachine struct {
 	State string `json:"state"`
 }
 
+type adminMachinesView struct {
+	Machines []adminMachine `json:"machines"`
+	TLS      bool           `json:"tls"`
+	SSHSetup bool           `json:"ssh_setup"`
+	Restart  restartView    `json:"restart"`
+}
+
 func adminMachineFrom(m proto.Machine, state string) adminMachine {
 	a := adminMachine{ID: m.ID, Name: m.Name, Kind: m.Kind, Icon: m.Icon, SSHHost: m.SSHHost, Online: m.Online, Error: m.Error,
 		Transport: m.Transport, NodeVersion: m.NodeVersion, NodeMismatch: m.NodeMismatch, OS: m.OS, Link: m.Link,
@@ -114,7 +121,12 @@ func (h *Hub) adminMachines() []adminMachine {
 func (h *Hub) adminMachineRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/admin/machines", func(w http.ResponseWriter, r *http.Request) {
 		// "tls": whether a Persona Link can be paired (the hub's TLS port, or an HTTPS reverse proxy in front of it).
-		writeJSON(w, map[string]any{"machines": h.adminMachines(), "tls": h.linkPairable(), "ssh_setup": true, "restart": h.pendingRestart(h.requestLang(r))})
+		writeJSON(w, adminMachinesView{
+			Machines: h.adminMachines(),
+			TLS:      h.linkPairable(),
+			SSHSetup: true,
+			Restart:  h.pendingRestart(h.requestLang(r)),
+		})
 	})
 	mux.HandleFunc("POST /api/v1/admin/machines/ssh/test", func(w http.ResponseWriter, r *http.Request) {
 		h.testMachineSSH(w, r, "admin")
