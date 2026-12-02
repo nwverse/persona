@@ -345,11 +345,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
   border-radius: 9999px;
-  font-size: 10px;
+  font-size: var(--text-submeta);
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
@@ -582,7 +582,7 @@
   border: 1px solid var(--line);
   color: var(--ink-2);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
+  font-size: var(--text-submeta);
   line-height: 1.4;
   max-width: 100%;
   overflow-wrap: anywhere;
