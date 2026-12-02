@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
-import { ago } from "../../lib/format";
+import { ago, safeWebURL } from "../../lib/format";
 import { Button, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import {
@@ -38,9 +38,7 @@ export interface WorkspaceTaskOption {
 }
 
 function safeExternalUrl(raw?: string): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  return /^https?:\/\//i.test(trimmed) ? trimmed : undefined;
+  return safeWebURL(raw) ?? undefined;
 }
 
 function causeKindLabel(kind: string): string {
