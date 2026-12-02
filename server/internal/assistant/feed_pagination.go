@@ -93,7 +93,7 @@ func (s *Service) pagedFeed(ctx context.Context, conversation string, since time
 		next = base64.RawURLEncoding.EncodeToString(raw)
 	}
 	for i, item := range items {
-		items[i] = s.presentPlanFeed(ctx, readTaskNotice(item), nil)
+		items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
 	}
 	s.settleCards(ctx, items)
 	s.fileCards(ctx, items)
