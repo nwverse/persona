@@ -54,7 +54,7 @@ const otherModelButton = () => dialog().querySelector<HTMLButtonElement>('[data-
 const options = (node: HTMLSelectElement) => [...node.options].map((option) => option.value);
 const probes = () => calls.filter((call) => call.path.endsWith("/launchers/test"));
 const writes = () => calls.filter((call) => ["PUT", "PATCH", "DELETE"].includes(call.method)
-  || (call.method === "POST" && !["/api/v1/launchers/test", "/api/v1/launchers/discover"].includes(call.path)));
+  || (call.method === "POST" && !["/api/v1/launchers/test", "/api/v1/launchers/discover", "/api/v1/launchers/api-risk"].includes(call.path)));
 
 async function choose(node: HTMLSelectElement, value: string) {
   await act(async () => {
@@ -103,6 +103,7 @@ beforeEach(async () => {
     const path = String(input).split("?")[0];
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    if (path.endsWith("/launchers/api-risk")) return json({ api_warning: "" });
     calls.push({ path, method, body, headers: new Headers(init?.headers) });
     if (path.endsWith("/model-config")) return json({ purposes: [current], providers });
     if (path.endsWith("/purposes/assistant.supervise")) return json({ error: "not found" }, 404);

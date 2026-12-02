@@ -1660,6 +1660,12 @@ The task stage strip (#3380) reuses `TodoStageBar` on the task detail, home card
 
 On iOS, `TodoStageBar` goes by the measured width, not the text size (the same rule as `StackingButtonRow`): while every step name fits its sixth of the width whole, at the normal type size and never scaled down, the bar is one element saying the stage (#5892). When one does not (HIG-027: names ended in "…" or ran together at the larger sizes), it draws its six dots and their lines without the names. One line under the dots names the current step and its place, "Step 2 of 6 · Develop", in the current name's style, and wraps if it has to; a no-break space before the "·" keeps it at the end of the first line, so the second line never starts with it (in every language). VoiceOver reads each dot in full (its name, its place, and done, current step or still ahead), and the line, which says the same, is hidden from it.
 
+Direct Claude API account notices (#20835) reuse the existing neutral inset explanation and settings text tokens.
+The manager identifies a Claude model name or official API endpoint; Web draws the notice beside the provider or
+purpose draft before automatic connection checks. The notice explains subscription-backed gateways and regional
+restrictions without asking for new credential-source settings. Ordinary Claude Code execution is excluded.
+Idle cache keepalive is off by default; its existing recovery row explains replay risks for explicit opt-ins.
+
 Model configuration reuses settings `Group` / `Row` and neutral `Pill` components for execution-form groups and chips
 (`docs/assistant/model-config.md`, "Execution form"). Long explanatory pills opt into `wrap` on narrow rows; other
 pills keep their existing single-line layout. A separate, labelled 44 px **?** control expands help inline on

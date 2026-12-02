@@ -234,5 +234,6 @@
   "orchestration_policy_hint": "「原则优先」保留所有安全与审批护栏，将细碎流程规则收敛为简洁原则，并在任务结单后提示剩余待办，适合主力强模型。",
   "orchestration_policy_guided": "标准引导（默认）",
   "orchestration_policy_model_led": "原则优先",
-  "orchestration_policy_unconfirmed": "助手未能确认任务编排方式设置，请重新加载后再试。"
+  "orchestration_policy_unconfirmed": "助手未能确认任务编排方式设置，请重新加载后再试。",
+  "cache_keepalive_warning": "默认关闭。缓存保活会沿用原请求的认证信息，在 Claude Code 以外自行补发请求；订阅代理可能因此带来账号受限或封禁风险。启用前请确认服务条款和地区支持。"
 }

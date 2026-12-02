@@ -172,7 +172,7 @@ const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
   "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
 ]);
-const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: true, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
+const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 
 /** The automatic supervision mode a hub answered: its mode, else its older switch read as all / off, else none. */
 function supervisionModeOf(info: Pick<AssistantState, "auto_supervision_mode" | "auto_supervision_messages"> | null | undefined): string | undefined {
@@ -664,7 +664,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
-  const cacheKeepaliveCustomized = info?.cache_keepalive === false ||
+  const cacheKeepaliveCustomized = info?.cache_keepalive === true ||
     (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes) ||
     (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
@@ -917,7 +917,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
               )}
               {cacheKeepaliveCustomized && (
                 <Row anchor="cache-keepalive" label={t("settings-assistantsettings.cache_keepalive")}
-                  hint={t("settings-assistantsettings.cache_keepalive_current", {
+                  hint={t("settings-assistantsettings.cache_keepalive_warning") + " " + t("settings-assistantsettings.cache_keepalive_current", {
                     state: t(info.cache_keepalive === false ? "settings-configuration.off" : "settings-configuration.on"),
                     minutes: info.cache_keepalive_minutes ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes,
                     max: info.cache_keepalive_max ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max,
