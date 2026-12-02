@@ -9,7 +9,7 @@ import { Button, SECRET_INPUT } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import { useChatCardTapGuard } from "./card-tap-guard";
-import { Card, CODE_BOX, resolve, useCardKeys } from "./Interactions";
+import { CODE_BOX, Card, SECRET_COMMANDS_LABEL, resolve, useCardKeys } from "./Interactions";
 
 export function SecretRunCard({ ix }: { ix: Interaction }) {
   const [busy, setBusy] = useState<"run" | "decline" | null>(null);
@@ -56,10 +56,10 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
       }
     >
       <div className="flex flex-col gap-2">
-        {purpose && <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink">{purpose}</p>}
+        {purpose && <p className="text-meta leading-relaxed whitespace-pre-wrap text-ink">{purpose}</p>}
         {commands.length > 0 ? (
           <div>
-            <div className="mb-1 text-[11px] font-medium text-ink-3">{t("chat-interactions.secret_run_commands")}</div>
+            <div className={SECRET_COMMANDS_LABEL}>{t("chat-interactions.secret_run_commands")}</div>
             {/* one block per command: a long one that wraps never reads as two */}
             <div className="flex flex-col gap-1.5">
               {commands.map((c, i) => <pre key={i} data-secret-run-command className={CODE_BOX}>{c}</pre>)}
@@ -97,9 +97,9 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
             autoCapitalize="off"
             autoCorrect="off"
             enterKeyHint="done"
-            className="h-8 w-full min-w-0 rounded-control bg-surface px-2.5 text-[13px] text-ink shadow-btn outline-none placeholder:text-ink-3"
+            className="h-8 w-full min-w-0 rounded-control bg-surface px-2.5 text-meta text-ink shadow-btn outline-none placeholder:text-ink-3"
           />
-          <span className="text-[12px] leading-snug text-ink-3">{t("chat-interactions.secret_run_note")}</span>
+          <span className="text-label leading-snug text-ink-3">{t("chat-interactions.secret_run_note")}</span>
         </div>
       </div>
     </Card>
@@ -152,22 +152,22 @@ export function SecretHandoffCard({ ix }: { ix: Interaction }) {
       }
     >
       <div className="flex flex-col gap-2">
-        <p className="text-[13px] leading-relaxed text-ink">{store ? ix.summary : machine ? lead : t("chat-interactions.secret_handoff_lead_bare")}</p>
+        <p className="text-meta leading-relaxed text-ink">{store ? ix.summary : machine ? lead : t("chat-interactions.secret_handoff_lead_bare")}</p>
         <ul className="flex flex-col gap-1">
           {variables.map((v) => (
             <li key={v.name} data-handoff-variable className="flex min-w-0 items-baseline gap-2">
-              <code className="shrink-0 font-mono text-[12px] text-ink">{v.name}</code>
-              <span className="min-w-0 break-words text-[13px] text-ink-2">{v.title ? `${v.provider} › ${v.title}` : v.provider}</span>
+              <code className="shrink-0 font-mono text-label text-ink">{v.name}</code>
+              <span className="min-w-0 break-words text-meta text-ink-2">{v.title ? `${v.provider} › ${v.title}` : v.provider}</span>
             </li>
           ))}
         </ul>
         {(cwd || prompt) && (
-          <div className="flex flex-col gap-0.5 text-[12px] leading-snug text-ink-3">
+          <div className="flex flex-col gap-0.5 text-label leading-snug text-ink-3">
             {cwd && <span data-handoff-cwd className="truncate font-mono">{cwd}</span>}
             {prompt && <span data-handoff-prompt className="line-clamp-2">{prompt}</span>}
           </div>
         )}
-        <span className="text-[12px] leading-snug text-ink-3">
+        <span className="text-label leading-snug text-ink-3">
           {t("chat-interactions.secret_handoff_note")}
           {ix.always_label ? ` ${t("chat-interactions.secret_handoff_always_scope", { scope: ix.always_label })}` : ""}
         </span>

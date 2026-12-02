@@ -8,7 +8,7 @@ import { Button, Kbd } from "../../ui/atoms";
 import { ScrollFold } from "./fold-scroll";
 import { t } from "../../i18n";
 import { useChatCardTapGuard } from "./card-tap-guard";
-import { Card, DETAIL_FOLD, OptionLabel, resolve, useCardKeys } from "./Interactions";
+import { Card, DETAIL_FOLD, OPTION_KEY, OptionLabel, resolve, useCardKeys } from "./Interactions";
 
 /** A multi-select terminal question: ticks (starting from what the computer shows) and the free text, sent together;
  *  the computer's boxes end up as here, one key at a time (node/dialogmulti.go). */
@@ -87,13 +87,13 @@ export function MultiScreenCard({ ix }: { ix: Interaction }) {
             onClick={() => toggle(o.key)}
             className="touch-hit -mx-1.5 flex items-start gap-2 rounded-control px-1.5 py-1.5 text-left transition-colors hover:bg-hover disabled:opacity-60"
           >
-            <span className={`mt-[1px] flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-[5px] px-1 font-mono text-[10.5px] shadow-hairline ${picked.has(o.key) ? "bg-accent text-white" : "bg-field text-ink-2"}`}>
+            <span className={`mt-[1px] ${OPTION_KEY} ${picked.has(o.key) ? "bg-accent text-white" : "bg-field text-ink-2"}`}>
               {picked.has(o.key) ? "✓" : o.key}
             </span>
             {keys.focused && i < 9 && <DigitHint n={i + 1} />}
             <span className="min-w-0">
               <OptionLabel label={o.label} />
-              {o.detail && <span className="block text-[12px] text-ink-3">{o.detail}</span>}
+              {o.detail && <span className="block text-label text-ink-3">{o.detail}</span>}
             </span>
           </button>
         ))}
@@ -103,7 +103,7 @@ export function MultiScreenCard({ ix }: { ix: Interaction }) {
             onChange={(e) => setText(e.target.value)}
             placeholder={t("chat-interactions.other_answer")}
             disabled={busy !== null}
-            className="mt-1 h-8 min-w-0 rounded-control bg-surface px-2.5 text-[13px] text-ink shadow-btn outline-none placeholder:text-ink-3"
+            className="mt-1 h-8 min-w-0 rounded-control bg-surface px-2.5 text-meta text-ink shadow-btn outline-none placeholder:text-ink-3"
           />
         )}
       </div>

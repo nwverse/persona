@@ -11,7 +11,7 @@ import { Button, copyText, cx } from "../../ui/atoms";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
-import { preloadHelp, type ReadinessGate } from "./Readiness";
+import { preloadHelp, STEP_TITLE, type ReadinessGate } from "./Readiness";
 
 function stepIcon(step: ReadinessStep): IconName {
   if (step.id === "computer") return "machine";
@@ -43,16 +43,16 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
         <Icon name={stepIcon(step)} size={15} stroke={2} />
       </span>
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-[13.5px] font-semibold text-ink">{step.title || t("assistant-readiness.one_more_step")}</span>
-        {step.detail && <span className="text-[12.5px] leading-relaxed text-ink-2">{step.detail}</span>}
+        <span className={STEP_TITLE}>{step.title || t("assistant-readiness.one_more_step")}</span>
+        {step.detail && <span className="text-tree-row leading-relaxed text-ink-2">{step.detail}</span>}
         {gate.probeError && !gate.probing ? (
-          <span data-testid="readiness-probe" data-failed="" className="text-[12.5px] leading-relaxed text-red">
+          <span data-testid="readiness-probe" data-failed="" className="text-tree-row leading-relaxed text-red">
             {t("assistant-readiness.probe_failed", { error: gate.probeError })}
           </span>
         ) : (
           probe &&
           !gate.probing && (
-            <span data-testid="readiness-probe" className={cx("text-[12.5px] leading-relaxed", probe.ok ? "text-ink-2" : "text-red")}>
+            <span data-testid="readiness-probe" className={cx("text-tree-row leading-relaxed", probe.ok ? "text-ink-2" : "text-red")}>
               {probe.ok ? t("assistant-readiness.probe_ok", { answer: probe.answer ?? "" }) : t("assistant-readiness.probe_failed", { error: probe.error ?? "" })}
             </span>
           )
@@ -80,7 +80,7 @@ export function ReadinessCard({ gate }: { gate: ReadinessGate }) {
 export function ChatOnlyNote({ gate }: { gate: ReadinessGate }) {
   if (gate.readiness?.mode !== "chat_only") return null;
   return (
-    <div role="status" className="flex min-h-9 items-center gap-2 rounded-[12px] bg-accent-tint px-3 py-1.5 text-[12.5px] text-ink-2">
+    <div role="status" className="flex min-h-9 items-center gap-2 rounded-[12px] bg-accent-tint px-3 py-1.5 text-tree-row text-ink-2">
       <Icon name="chat" size={13} className="shrink-0 text-accent-ink" />
       <span className="min-w-0 flex-1">{t("assistant-readiness.chat_only")}</span>
       <Button tone="quiet" onClick={() => gate.help("add_computer")}>
@@ -126,7 +126,7 @@ export function FailureCard({ failure, onClose, onHelp, onConfirm, onRetry, retr
         raw ? (
           <div className="flex flex-col gap-1.5">
             <ErrorDetailsText text={raw} />
-            <button type="button" onClick={() => void copyText(raw)} className="touch-hit flex w-fit items-center gap-1 text-[12px] font-medium whitespace-nowrap text-accent-ink hover:underline">
+            <button type="button" onClick={() => void copyText(raw)} className="touch-hit flex w-fit items-center gap-1 text-label font-medium whitespace-nowrap text-accent-ink hover:underline">
               <Icon name="copy" size={12} />
               {t("assistant-readiness.copy_details")}
             </button>

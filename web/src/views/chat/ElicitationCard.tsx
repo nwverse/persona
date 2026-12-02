@@ -53,7 +53,7 @@ export function ElicitationCard({ ix }: { ix: Interaction }) {
   const ready = Boolean(elicitationResolution(ix, "accept", values, opened));
   const target = urlTarget(form?.url);
   const source = elicitationSource(ix);
-  const hint = "text-[12px] leading-snug text-ink-3";
+  const hint = "text-label leading-snug text-ink-3";
   // a form answers field by field; of the card's own keys it takes only Esc back to the composer
   const keys = useCardKeys();
   const tapGuard = useChatCardTapGuard(ix);
@@ -95,7 +95,7 @@ export function ElicitationCard({ ix }: { ix: Interaction }) {
             <span className="block">{t("chat-interactions.url_server", { server: ix.mcp_server_name?.trim() ? mcpServerLabel(ix.mcp_server_name.trim()) : t("chat-interactions.url_server_unknown") })}</span>
             <span className="block">{t("chat-interactions.url_host", { host: urlHost(form?.url) ?? t("chat-interactions.url_invalid") })}</span>
           </div>
-          <code className="rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[11.5px] leading-[1.5] break-all text-ink-2 shadow-hairline">{form?.url}</code>
+          <code className="rounded-[8px] bg-inset px-2.5 py-2 font-mono text-submeta leading-[1.5] break-all text-ink-2 shadow-hairline">{form?.url}</code>
           <p className={hint}>{t("chat-interactions.url_hint")}</p>
           <div className="flex items-center gap-2">
             {/* a link, not window.open: a click on it is never blocked, and the MCP server's page gets neither a handle on
@@ -107,7 +107,7 @@ export function ElicitationCard({ ix }: { ix: Interaction }) {
           </div>
         </div>
       ) : !canFill ? (
-        <p className="text-[12.5px] leading-relaxed text-ink-2">{t("chat-interactions.unsupported_form")}</p>
+        <p className="text-tree-row leading-relaxed text-ink-2">{t("chat-interactions.unsupported_form")}</p>
       ) : (
         <div className="flex flex-col gap-3">
           {fields(schema).map((f) => (
@@ -137,8 +137,8 @@ function ElicitationField({ field: f, value, error, onChange }: { field: Field; 
   const label = f.required ? t("chat-interactions.field_required", { title: f.title }) : t("chat-interactions.field_optional", { title: f.title });
   return (
     <div role={text ? undefined : "group"} aria-labelledby={text ? undefined : `${id}-label`} className="flex flex-col gap-1">
-      <label id={`${id}-label`} htmlFor={text ? id : undefined} className="text-[12.5px] font-medium text-ink">{label}</label>
-      {f.description && <span className="text-[12px] leading-snug text-ink-3">{f.description}</span>}
+      <label id={`${id}-label`} htmlFor={text ? id : undefined} className="text-tree-row font-medium text-ink">{label}</label>
+      {f.description && <span className="text-label leading-snug text-ink-3">{f.description}</span>}
       {f.type === "boolean" ? (
         <div className="flex gap-3">
           {([true, false] as const).map((b) => (
@@ -169,15 +169,15 @@ function ElicitationField({ field: f, value, error, onChange }: { field: Field; 
           {...(f.secret ? SECRET_INPUT : {})}
           aria-invalid={error ? true : undefined}
           className={cx(
-            "h-8 w-full min-w-0 rounded-control bg-surface px-2.5 text-[13px] text-ink shadow-btn outline-none placeholder:text-ink-3",
+            "h-8 w-full min-w-0 rounded-control bg-surface px-2.5 text-meta text-ink shadow-btn outline-none placeholder:text-ink-3",
             error && "ring-1 ring-red",
           )}
         />
       )}
-      {error && <span role="alert" className="text-[12px] text-red">{error}</span>}
-      {f.secret && <span className="text-[12px] leading-snug text-ink-3">{t("chat-interactions.secret_note")}</span>}
+      {error && <span role="alert" className="text-label text-red">{error}</span>}
+      {f.secret && <span className="text-label leading-snug text-ink-3">{t("chat-interactions.secret_note")}</span>}
       {!f.required && value !== undefined && (
-        <button type="button" onClick={() => onChange(undefined)} className="touch-hit self-start rounded-[5px] text-[12px] whitespace-nowrap text-ink-3 hover:text-ink">
+        <button type="button" onClick={() => onChange(undefined)} className="touch-hit self-start rounded-[5px] text-label whitespace-nowrap text-ink-3 hover:text-ink">
           {t("chat-interactions.clear_field")}
         </button>
       )}

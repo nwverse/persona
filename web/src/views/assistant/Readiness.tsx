@@ -24,6 +24,8 @@ const AddComputer = lazyDialog(() => import("../machines/AddComputer").then((m) 
 /** The help a card's button or a local example question opens (ReadinessHelp.tsx): its chunk loads once something that
  *  opens it is on screen (useReadinessGate, FailureCard), so the tap draws it at once; elsewhere on the first open. */
 export const HelpDialog = lazyOverlay(() => import("./ReadinessHelp").then((m) => m.HelpDialog));
+/** A blocking step's title (ReadinessCards.tsx): a size with no named twin, declared here where the card was (#20767). */
+export const STEP_TITLE = "text-[13.5px] font-semibold text-ink";
 export const preloadHelp = () => void HelpDialog.preload().catch(() => {});
 
 // ── the gate ────────────────────────────────────────────
