@@ -6508,6 +6508,27 @@ type TodoEventExternalRun struct {
 	UpdatedAt time.Time                  `json:"updated_at"`
 }
 
+// TodoListSectionCounts: the rows in each section of the To-dos list, every section named, 0 when empty.
+type TodoListSectionCounts struct {
+	NeedsYou     int `json:"needs_you"`
+	CanWait      int `json:"can_wait"`
+	Working      int `json:"working"`
+	Waiting      int `json:"waiting"`
+	Todo         int `json:"todo"`
+	JustFinished int `json:"just_finished"`
+	Someday      int `json:"someday"`
+	Done         int `json:"done"`
+}
+
+// TodoListCounts: the numbers of the To-dos list that GET /api/v1/todos answers with (counts): open to-dos except
+// Someday, those that need the owner, those in progress (Working and Waiting), and the rows per section.
+type TodoListCounts struct {
+	Open       int                   `json:"open"`
+	NeedsYou   int                   `json:"needs_you"`
+	InProgress int                   `json:"in_progress"`
+	Sections   TodoListSectionCounts `json:"sections"`
+}
+
 // TodoChangedEvent: event.todo.changed: a to-do was created or deleted, or its title, whether it is done (or failed
 // to start), its supervisor, the thread it is bound to, its external responsible party or its external workflow run
 // changed. Changes within about a second of each other are told once, as the to-do is at the end of them. title,
@@ -7164,11 +7185,46 @@ type AssistantRulebookWriters struct {
 	AppUI bool     `json:"app_ui,omitempty"`
 }
 
+// AssistantLedgerEntryID: an entry of the assistant's unified ledger, as assistant.entries.list and
+// assistant.entries.write name it.
+type AssistantLedgerEntryID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantLedgerEntryID) String() string { return string(v) }
+
+// AssistantRulebookComputerID: the machine id of a computer a managed rulebook names.
+type AssistantRulebookComputerID string
+
+// String returns the ID as it is on the wire.
+func (v AssistantRulebookComputerID) String() string { return string(v) }
+
+// AssistantEntryWithdrawStatus: what assistant.entries.withdraw makes of an active rule: superseded retires it, wrong
+// marks it wrong.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantEntryWithdrawStatus string
+
+const (
+	AssistantEntryWithdrawStatusSuperseded AssistantEntryWithdrawStatus = "superseded"
+	AssistantEntryWithdrawStatusWrong      AssistantEntryWithdrawStatus = "wrong"
+)
+
+// AssistantEntryWithdrawStatuses are the values of AssistantEntryWithdrawStatus, in order.
+var AssistantEntryWithdrawStatuses = []AssistantEntryWithdrawStatus{AssistantEntryWithdrawStatusSuperseded, AssistantEntryWithdrawStatusWrong}
+
+// Valid reports whether v is one of AssistantEntryWithdrawStatuses.
+func (v AssistantEntryWithdrawStatus) Valid() bool {
+	switch v {
+	case AssistantEntryWithdrawStatusSuperseded, AssistantEntryWithdrawStatusWrong:
+		return true
+	}
+	return false
+}
+
 // AssistantRulebookMaterialize: an optional read-only copy on one computer, named by slug only (never a path).
 type AssistantRulebookMaterialize struct {
-	Enabled    bool   `json:"enabled,omitempty"`
-	MachineID  string `json:"machine_id,omitempty"`
-	TargetSlug string `json:"target_slug,omitempty"`
+	Enabled    bool                        `json:"enabled,omitempty"`
+	MachineID  AssistantRulebookComputerID `json:"machine_id,omitempty"`
+	TargetSlug string                      `json:"target_slug,omitempty"`
 }
 
 // AssistantRulebookConfig: one managed rulebook the owner set up (assistant.rulebooks).
@@ -7200,38 +7256,38 @@ type AssistantRulebooksListResult struct {
 // expected_head_id must still be the newest entry of its chain; idempotency_key makes a repeat answer the first write
 // with deduplicated true.
 type AssistantEntriesWriteParams struct {
-	Entry          AssistantLedgerEntry `json:"entry"`
-	OwnerUIToken   string               `json:"owner_ui_token,omitempty"`
-	CallerSession  string               `json:"caller_session,omitempty"`
-	ReplaceIds     []string             `json:"replace_ids,omitempty"`
-	ExpectedHeadID string               `json:"expected_head_id,omitempty"`
-	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	Entry          AssistantLedgerEntry     `json:"entry"`
+	OwnerUIToken   string                   `json:"owner_ui_token,omitempty"`
+	CallerSession  string                   `json:"caller_session,omitempty"`
+	ReplaceIds     []AssistantLedgerEntryID `json:"replace_ids,omitempty"`
+	ExpectedHeadID AssistantLedgerEntryID   `json:"expected_head_id,omitempty"`
+	IdempotencyKey string                   `json:"idempotency_key,omitempty"`
 }
 
 type AssistantEntriesWriteResult struct {
-	Entry        AssistantLedgerEntry `json:"entry"`
-	ID           string               `json:"id"`
-	HeadID       string               `json:"head_id"`
-	ReplacedIds  []string             `json:"replaced_ids,omitempty"`
-	Deduplicated bool                 `json:"deduplicated,omitempty"`
+	Entry        AssistantLedgerEntry     `json:"entry"`
+	ID           AssistantLedgerEntryID   `json:"id"`
+	HeadID       AssistantLedgerEntryID   `json:"head_id"`
+	ReplacedIds  []AssistantLedgerEntryID `json:"replaced_ids,omitempty"`
+	Deduplicated bool                     `json:"deduplicated,omitempty"`
 }
 
 // AssistantEntriesWithdrawParams: assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark
 // wrong one active rule of a registered rulebook, with a reason.
 type AssistantEntriesWithdrawParams struct {
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	Reason         string `json:"reason"`
-	OwnerUIToken   string `json:"owner_ui_token,omitempty"`
-	CallerSession  string `json:"caller_session,omitempty"`
-	ExpectedHeadID string `json:"expected_head_id,omitempty"`
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	ID             AssistantLedgerEntryID       `json:"id"`
+	Status         AssistantEntryWithdrawStatus `json:"status"`
+	Reason         string                       `json:"reason"`
+	OwnerUIToken   string                       `json:"owner_ui_token,omitempty"`
+	CallerSession  string                       `json:"caller_session,omitempty"`
+	ExpectedHeadID AssistantLedgerEntryID       `json:"expected_head_id,omitempty"`
+	IdempotencyKey string                       `json:"idempotency_key,omitempty"`
 }
 
 type AssistantEntriesWithdrawResult struct {
-	Entry  AssistantLedgerEntry `json:"entry"`
-	ID     string               `json:"id"`
-	HeadID string               `json:"head_id"`
+	Entry  AssistantLedgerEntry   `json:"entry"`
+	ID     AssistantLedgerEntryID `json:"id"`
+	HeadID AssistantLedgerEntryID `json:"head_id"`
 }
 
 type AssistantEntriesChangedEvent struct {
@@ -10267,6 +10323,8 @@ var newDef = map[string]func() any{
 	"TodoEventThread":                func() any { return new(TodoEventThread) },
 	"TodoEventResponsible":           func() any { return new(TodoEventResponsible) },
 	"TodoEventExternalRun":           func() any { return new(TodoEventExternalRun) },
+	"TodoListSectionCounts":          func() any { return new(TodoListSectionCounts) },
+	"TodoListCounts":                 func() any { return new(TodoListCounts) },
 	"TodoChangedEvent":               func() any { return new(TodoChangedEvent) },
 	"TodoEventDecision":              func() any { return new(TodoEventDecision) },
 	"TodoDecisionEvent":              func() any { return new(TodoDecisionEvent) },
