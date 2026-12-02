@@ -1556,6 +1556,9 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 				Status: proto.StatusWorking, Rev: int64(200 + i), LastText: "Options", UpdatedAt: t0.Add(time.Duration(5+i) * time.Second),
 			})
 		}
+		// Wait for s.fleet.q to drain all 20 queued inOrder closures into ir.dirty[r] while the first
+		// reconcile RPC remains durably blocked on the barrier.
+		synctest.Wait()
 		close(release)
 		synctest.Wait()
 
@@ -1564,6 +1567,178 @@ func TestFleetWorkingToWorkingQueuedTurnsReconcilePriorInlineViewAndCoalesce(t *
 		}
 		if got := len(h.viewBlocks()); got != 2 {
 			t.Fatalf("burst emitted duplicate broadcasts: %+v", h.viewBlocks())
+		}
+
+		// Drain armed +4s/+20s delayed retry timers cleanly before exiting the synctest bubble.
+		elapse(20 * time.Second)
+		if got := len(h.viewBlocks()); got != 2 {
+			t.Fatalf("post-burst delayed retries emitted duplicate broadcasts: %+v", h.viewBlocks())
+		}
+		if st.errorWrites != 0 {
+			t.Fatalf("post-burst delayed retries wrote view errors %d times", st.errorWrites)
+		}
+	})
+}
+
+type gatedInlineHub struct {
+	*recordingInlineHub
+	gmu           sync.Mutex
+	started       atomic.Int32
+	active        int
+	maxConcurrent int
+	gateEntered   chan struct{}
+	gateRelease   chan struct{}
+}
+
+func (h *gatedInlineHub) DeviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error) {
+	if p.Method != DeviceSessionItems {
+		return h.recordingInlineHub.DeviceCall(ctx, p)
+	}
+	h.gmu.Lock()
+	h.active++
+	if h.active > h.maxConcurrent {
+		h.maxConcurrent = h.active
+	}
+	entered, release := h.gateEntered, h.gateRelease
+	if entered != nil {
+		h.gateEntered = nil
+	}
+	h.gmu.Unlock()
+	defer func() {
+		h.gmu.Lock()
+		h.active--
+		h.gmu.Unlock()
+	}()
+	h.started.Add(1)
+	if entered != nil {
+		close(entered)
+		<-release
+	}
+	return h.recordingInlineHub.DeviceCall(ctx, p)
+}
+
+func TestInlineViewDelayedRetryCoalescesWithInFlightWorkingScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeHub()
+		f.ownModels = true
+		f.settings = &Settings{Timezone: "Asia/Shanghai"}
+		rec := &recordingInlineHub{fakeHub: f}
+		h := &gatedInlineHub{recordingInlineHub: rec}
+		d := newFleetDevs()
+		d.add("mac", "Mac")
+		f.setSessions("mac")
+		st := newMemInlineViewStore()
+		s := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
+		ft := &fleetTest{t: t, s: s, d: d, f: f}
+		t.Cleanup(func() {
+			if q := s.fleet.q.ch; q != nil {
+				close(q)
+			}
+		})
+
+		machine, ok := s.fleetMachine("mac")
+		if !ok {
+			t.Fatal("missing fleet machine mac")
+		}
+		ctx := context.Background()
+		const sid = "agy-delayed-retry-coalesce"
+		t0 := time.Now().UTC()
+
+		u1 := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, TS: t0, Text: "turn 1"}
+		a1Temp := proto.Item{ID: "201@temp#0", Seq: 2, Role: "assistant", Kind: proto.KindText, TS: t0.Add(time.Second), Text: antigravityInlineCard}
+		a1Final := proto.Item{ID: "201@final#1", Seq: 2, Role: "assistant", Kind: proto.KindText, TS: t0.Add(time.Second), Text: antigravityInlineCard}
+		u2 := proto.Item{ID: "u2#0", Seq: 3, Role: "user", Kind: proto.KindText, TS: t0.Add(2 * time.Second), Text: "queued turn 2"}
+		a2Streaming := proto.Item{ID: "203@live#0", Seq: 4, Role: "assistant", Kind: proto.KindText, TS: t0.Add(3 * time.Second), Text: "Streaming\n```persona-view\n{\"fallback\":\"WIP\""}
+
+		var itemReads atomic.Int32
+		f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+			var p struct {
+				Turns int `json:"turns"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			n := itemReads.Add(1)
+			// RPC #1 observes the pre-export provisional ID; RPC #2+ observe the flushed final ID.
+			items := []proto.Item{u1, a1Temp, u2, a2Streaming}
+			if n >= 2 {
+				items = []proto.Item{u1, a1Final, u2, a2Streaming}
+			}
+			return map[string]any{"items": runtimePageTurns(items, p.Turns), "history": "h1"}, nil
+		})
+
+		// Poll 1: Turn 1 starts working.
+		ft.sessions("mac", proto.Session{
+			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+			Status: proto.StatusWorking, Rev: 100, UpdatedAt: t0,
+		})
+		synctest.Wait()
+
+		// Poll 2: Working -> Working schedules +4s/+20s retries and starts an in-flight reconcile
+		// held on a barrier outside fakeHub.mu so other bubble timers can advance freely.
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h.gmu.Lock()
+		h.gateEntered = entered
+		h.gateRelease = release
+		h.gmu.Unlock()
+		ft.sessions("mac", proto.Session{
+			SessionID: sid, Agent: "agy", Cwd: machine.assistantCwd(),
+			Status: proto.StatusWorking, Rev: 102, LastText: "Options", UpdatedAt: t0.Add(2 * time.Second),
+		})
+		<-entered
+		synctest.Wait()
+
+		// While RPC #1 is still in-flight, advance 4s so the +4s delayed retry timer fires.
+		// Per-session singleflight must NOT launch an overlapping RPC; it must mark dirty instead.
+		elapse(4 * time.Second)
+
+		if got := h.started.Load(); got != 1 {
+			t.Fatalf("started DeviceSessionItems RPCs while RPC #1 is held = %d, want 1 (delayed retry must coalesce)", got)
+		}
+		h.gmu.Lock()
+		gotMax := h.maxConcurrent
+		h.gmu.Unlock()
+		if gotMax != 1 {
+			t.Fatalf("max concurrent DeviceSessionItems RPCs = %d, want 1", gotMax)
+		}
+
+		// Releasing the barrier completes RPC #1 (a1Temp) and runs exactly 1 coalesced dirty rerun
+		// (a1Final) triggered by the +4s timer.
+		close(release)
+		synctest.Wait()
+
+		if got := h.started.Load(); got != 2 {
+			t.Fatalf("started RPCs after barrier release = %d, want 2 (1 in-flight + 1 coalesced delayed retry)", got)
+		}
+		if got := itemReads.Load(); got != 2 {
+			t.Fatalf("completed reads after barrier release = %d, want 2", got)
+		}
+		h.gmu.Lock()
+		gotMax = h.maxConcurrent
+		h.gmu.Unlock()
+		if gotMax != 1 {
+			t.Fatalf("max concurrent DeviceSessionItems RPCs after rerun = %d, want 1", gotMax)
+		}
+		if keys, _ := st.AssistantViewBlockKeys(ctx, sid); !slices.Equal(keys, []string{"201@final#1/0", "201@temp#0/0"}) {
+			t.Fatalf("keys after coalesced delayed retry = %v, want [201@final#1/0 201@temp#0/0]", keys)
+		}
+		if got := len(rec.viewBlocks()); got != 2 {
+			t.Fatalf("broadcast count = %d, want 2 (%+v)", got, rec.viewBlocks())
+		}
+		if st.errorWrites != 0 {
+			t.Fatalf("coalesced delayed retry wrote view errors %d times", st.errorWrites)
+		}
+
+		// The +20s late retry runs once cleanly and delayed retry callbacks must never re-arm timers.
+		elapse(16 * time.Second)
+		if got := h.started.Load(); got != 3 {
+			t.Fatalf("started RPCs after +20s retry = %d, want 3", got)
+		}
+		elapse(30 * time.Second)
+		if got := h.started.Load(); got != 3 {
+			t.Fatalf("started RPCs after extra 30s = %d, want 3 (delayed retries must not re-arm timers)", got)
+		}
+		if got := len(rec.viewBlocks()); got != 2 {
+			t.Fatalf("delayed retries emitted duplicate broadcasts: %+v", rec.viewBlocks())
 		}
 	})
 }

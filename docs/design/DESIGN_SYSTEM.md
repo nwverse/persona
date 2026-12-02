@@ -993,6 +993,15 @@ existing overview list style.
 
 ### 3.4 Lists and rows
 
+**Prose-only Assistant questions (#21083).** Everyday users see a recognized direct decision request in the existing
+Needs you question surface as **Waiting for your reply in the conversation**, with the original question and no
+invented choices. Reply in the conversation or send a replacement structured question to clear it. This inferred
+entry never authorizes work or supplies a default. Reuse the current question layout, navigation and count;
+there is no additional setting or visual style. The existing per-interaction request-home fields also surface a
+direction's fallback in Main; answering still targets the original direction. The assistant's next context asks it to
+repair a still-open question.
+
+
 - **Android Agents seen rows** (#12584): reading a visible Unread or Just finished row keeps it in place as Seen for the
   current visit. Fresh work takes its usual position and only unread work contributes to the Unread count. By state offers
   **Clear Seen (N)** for its retained rows. Pull to refresh or change the list scope to start a new visit. Appearance →
@@ -3112,6 +3121,16 @@ Claude Code's AskUserQuestion, the assistant's ask_user and Codex's questions.
 - **BeautifulUI's hook card** keeps its own ↑ n / N ↓ counter instead of capsules; a question skipped with ↓ shows in the
   review as not answered, and its main button opens the card at that question with every answer kept.
 - **The plan pill folds** while a card asks something, so it never sits over the card's buttons.
+
+### Smart Categories on Web To-dos
+
+Smart Categories (#21001) serve people organizing to-dos that span several areas of their life. An empty category list
+keeps the To-dos toolbar and detail as before. **Manage categories** opens a lazily loaded Dialog from the list's existing
+grouping menu. Rules and AI hints expand inside that dialog. This keeps the settings available without adding a toolbar
+button on a fresh install. With saved categories, a tag pill filters the list alongside its ownership choices. **By
+category** reuses folding sections and keeps **Uncategorized** last. The detail pill changes just this to-do and offers
+**Save as rule** after a manual correction. Category management, filtering and the detail pill use the existing menu,
+form, focus and light/dark tokens. [The To-dos contract](../assistant/todos.md#smart-categories) owns matching and locks.
 
 ### 4.12 Keyboard in web lists and forms
 

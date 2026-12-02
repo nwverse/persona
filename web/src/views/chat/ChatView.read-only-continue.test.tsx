@@ -137,6 +137,23 @@ it("keeps the new-Agent entry usable when the original computer is offline", asy
 });
 
 it.each([
+  ["read-only", false, true, "chat-takeover.takeover"],
+  ["fork-only", false, false, "chat-claude-takeover.fork"],
+  ["writable", true, true, "chat-takeover.takeover"],
+] as const)("keeps the %s Claude session on its takeover route", async (_label, send, canResume, action) => {
+  await open({ ...source, source_kind: "claude_cli", can_fork: true,
+    capabilities: { read: true, send, claude_takeover: { can_resume: canResume, running: false } },
+  }, { terminalAvailable: false });
+  await vi.waitFor(async () => {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const footer = host.querySelector("[data-claude-takeover-line]");
+    expect([...footer?.querySelectorAll("button") ?? []].map((button) => button.textContent)).toContain(t(action));
+  });
+  expect(line()).toBeNull();
+  expect(Boolean(host.querySelector("textarea"))).toBe(send);
+});
+
+it.each([
   ["writable", { capabilities: { read: true, send: true } }, "textarea"],
   ["stopped with a terminal view", resumable, "[data-stopped-agent]"],
   ["Codex takeover", { agent: "codex", capabilities: { read: true, takeover: { can_resume: true, running: false } } }, "[data-codex-readonly-line]"],

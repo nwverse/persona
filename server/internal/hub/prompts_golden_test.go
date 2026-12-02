@@ -199,12 +199,15 @@ func TestGoldenAssistantSnapshot(t *testing.T) {
 func TestGoldenAssistantContextMain(t *testing.T) {
 	store := testDB(t)
 	ctx := context.Background()
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"}); err != nil {
-		t.Fatal(err)
+	clearAssistantSettings(store)
+	if list, err := store.ListTodos(ctx); err == nil {
+		for _, r := range list {
+			_ = store.DeleteTodo(ctx, r.ID)
+		}
 	}
-	t.Cleanup(func() { _ = store.PutSetting(ctx, "assistant", nil) })
-	h := snapshotHub(t, false)
-	h.store = store
+	t.Cleanup(func() { clearAssistantSettings(store) })
+	h := snapshotHubOn(t, false, store)
+	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"})
 	setManagerJSON(t, h, "assistant.owner", "示例用户")
 	raw, _ := json.Marshal(map[string]string{"session_id": "main-session"})
 	res, err := nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
