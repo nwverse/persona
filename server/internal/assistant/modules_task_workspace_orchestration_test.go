@@ -1,0 +1,241 @@
+package assistant
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+func workspaceOrchestrationPostgres(t *testing.T) (*todoEnv, *repositorystore.Store) {
+	t.Helper()
+	if !taskWorkspaceCompiled() {
+		t.Skip("task-workspace is excluded from this build")
+	}
+	st := repositorystore.New(todoTestDB(t))
+	enableTaskWorkspaceConfig(t, st)
+	return taskWorkspaceEnv(t, st), st
+}
+
+func TestTaskWorkspaceHierarchyPostgres(t *testing.T) {
+	e, st := workspaceOrchestrationPostgres(t)
+	root := e.create("Roll out the service")
+	child := e.create("Verify the deployment")
+	leaf := e.create("Check the smoke tests")
+	path := func(id string) string { return taskWorkspacePrefix + "/hierarchy/" + id + "?manager=assistant" }
+	set := func(task, parent string) {
+		t.Helper()
+		e.must(http.MethodPut, path(task), fmt.Sprintf(`{"part_of":%q}`, parent))
+	}
+	read := func(id, parent string, children ...string) {
+		t.Helper()
+		out := workspaceConfigJSON[assistantwire.WorkspaceHierarchy](t, e, http.MethodGet, path(id), "")
+		if out.TaskID.String() != id || out.PartOf.String() != parent || !slices.Equal(out.Children, workspaceIDs[assistantwire.TaskID](children)) {
+			t.Fatalf("hierarchy for %s = %+v, want parent %q and children %v", id, out, parent, children)
+		}
+		row, err := st.GetTodo(t.Context(), id)
+		if err != nil || row.PartOf != parent {
+			t.Fatalf("durable parent for %s = %+v, %v", id, row, err)
+		}
+	}
+	set(child.ID, root.ID)
+	set(leaf.ID, child.ID)
+	read(root.ID, "", child.ID)
+	read(child.ID, root.ID, leaf.ID)
+	if w := e.do(http.MethodPut, path(root.ID), fmt.Sprintf(`{"part_of":%q}`, leaf.ID)); w.Code != http.StatusBadRequest {
+		t.Fatalf("hierarchy cycle = %d %s, want 400", w.Code, w.Body)
+	}
+	read(root.ID, "", child.ID)
+	if w := e.do(http.MethodPut, path(child.ID), `{"part_of":""}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty parent on PUT = %d %s, want 400", w.Code, w.Body)
+	}
+	read(child.ID, root.ID, leaf.ID)
+	e.must(http.MethodDelete, path(child.ID), "")
+	e = taskWorkspaceEnv(t, st)
+	read(root.ID, "")
+	read(child.ID, "", leaf.ID)
+	read(leaf.ID, child.ID)
+}
+
+func TestTaskWorkspaceSplitMergePostgres(t *testing.T) {
+	e, st := workspaceOrchestrationPostgres(t)
+	ctx := t.Context()
+	source := e.create("Original release plan")
+	target := e.create("Revised release plan")
+	const pr = "https://github.com/example/project/pull/41"
+	_, _, err := st.ImportTodoRepositoryLinks(ctx, source.ID, []string{pr}, "explicit")
+	mustDo(t, err)
+	blocker, err := e.s.AddTodoBlocker(ctx, source.ID, todoBlockerKindPRMerged, pr, "{}")
+	if err != nil || blocker == nil {
+		t.Fatalf("seed source blocker: %+v, %v", blocker, err)
+	}
+	setTodosV2Enabled(t, e.s, false)
+	splitPath := taskWorkspacePrefix + "/tasks/" + source.ID + "/split?manager=assistant"
+	splitBody := fmt.Sprintf(`{"children":[{"title":"Prepare changes","copy_repo_links":true},{"title":"Verify changes","after_indices":[0],"move_blocker_ids":[%q]}]}`, blocker.ID)
+	if w := e.do(http.MethodPost, "/api/v1/todos/"+source.ID+"/split", splitBody); w.Code != http.StatusConflict {
+		t.Fatalf("legacy split ignored To-dos v2 off: %d %s", w.Code, w.Body)
+	}
+	// The source blocker is cancelled after the children and their bindings are written.
+	allowSplit := rejectTopologyWrite(t, st, "todo_blockers", "workspace_split_test_active", "state <> 'cancelled'")
+	if w := e.do(http.MethodPost, splitPath, splitBody); w.Code != http.StatusInternalServerError {
+		t.Fatalf("split rollback = %d %s", w.Code, w.Body)
+	}
+	if rows, err := st.ListTodos(ctx); err != nil || len(rows) != 2 {
+		t.Fatalf("failed split left rows: %+v, %v", rows, err)
+	}
+	if edges, err := st.ListActiveTodoBlockers(ctx); err != nil || len(edges) != 1 || edges[0].ID != blocker.ID {
+		t.Fatalf("failed split changed blockers: %+v, %v", edges, err)
+	}
+	if got := workspaceConfigJSON[assistantwire.WorkspaceHierarchy](t, e, http.MethodGet, taskWorkspacePrefix+"/hierarchy/"+source.ID, ""); len(got.Children) != 0 {
+		t.Fatalf("failed split published children: %+v", got)
+	}
+	allowSplit()
+	split := workspaceConfigJSON[assistantwire.WorkspaceSplitResult](t, e, http.MethodPost, splitPath, splitBody)
+	if split.SourceID.String() != source.ID || len(split.Children) != 2 || split.MovedBlockers != 1 ||
+		!slices.Equal(split.Children[1].After, []assistantwire.TaskID{split.Children[0].ID}) {
+		t.Fatalf("split result = %+v", split)
+	}
+	e = taskWorkspaceEnv(t, st)
+	setTodosV2Enabled(t, e.s, false)
+	if retry := workspaceConfigJSON[assistantwire.WorkspaceSplitResult](t, e, http.MethodPost, splitPath, splitBody); !reflect.DeepEqual(split, retry) {
+		t.Fatalf("split retry after restart = %+v, want %+v", retry, split)
+	}
+
+	mergePath := taskWorkspacePrefix + "/tasks/" + target.ID + "/merge?manager=assistant"
+	mergeBody := fmt.Sprintf(`{"source_id":%q}`, source.ID)
+	verifyMerge := func(parent string, closed bool) {
+		t.Helper()
+		row, err := st.GetTodo(ctx, source.ID)
+		mustDo(t, err)
+		if (row.DoneAt != nil) != closed || closed && row.MergedInto != target.ID {
+			t.Fatalf("unexpected source closure: %+v", row)
+		}
+		for _, child := range split.Children {
+			row, err := st.GetTodo(ctx, child.ID.String())
+			mustDo(t, err)
+			live, _ := e.s.todoNow(child.ID.String())
+			if row.PartOf != parent || live.PartOf != parent || row.SplitFrom != source.ID {
+				t.Fatalf("merge child = %+v, live parent %q, want parent %q", row, live.PartOf, parent)
+			}
+		}
+		links, err := st.TodoRepositories(ctx, target.ID)
+		mustDo(t, err)
+		if (len(links.Repositories) > 0) != closed {
+			t.Fatalf("unexpected target links: %+v", links)
+		}
+	}
+	// Refuse the source close after the target's links and child relations are written.
+	allowMerge := rejectTopologyWrite(t, st, "todos", "workspace_merge_test_open", "done_by <> 'cancelled'")
+	if w := e.do(http.MethodPost, mergePath, mergeBody); w.Code != http.StatusInternalServerError {
+		t.Fatalf("merge rollback = %d %s", w.Code, w.Body)
+	}
+	verifyMerge(source.ID, false)
+	allowMerge()
+	merge := workspaceConfigJSON[assistantwire.WorkspaceMergeResult](t, e, http.MethodPost, mergePath, mergeBody)
+	if merge.SourceID.String() != source.ID || merge.TargetID.String() != target.ID ||
+		len(merge.ReparentedChildren) != 2 || merge.TransferredLinks != 1 {
+		t.Fatalf("merge result = %+v", merge)
+	}
+	verifyMerge(target.ID, true)
+}
+
+func TestTaskWorkspaceWriteConflictsPostgres(t *testing.T) {
+	e, st := workspaceOrchestrationPostgres(t)
+	a, b, c, other := e.create("Shared editor"), e.create("API editor"), e.create("Test editor"), e.create("Other repository")
+	now := time.Now()
+	mustDo(t, e.s.savePlan(t.Context(), &TaskPlan{
+		ID: "plan_workspace", State: planStarted, Conversation: "conv1", CreatedAt: now, UpdatedAt: now,
+		Tasks: []PlanTask{
+			{TodoID: a.ID, Machine: "box", Cwd: "/code/app", WriteScope: &planWriteScope{WritePrefixes: []string{"src"}, ChangedFiles: []string{"src/shared.go"}}},
+			{TodoID: b.ID, Machine: "box", Cwd: "/code/app", WriteScope: &planWriteScope{WritePrefixes: []string{"src/api"}, ForceParallel: true}},
+			{TodoID: c.ID, Machine: "box", Cwd: "/code/app", WriteScope: &planWriteScope{WritePrefixes: []string{"tests"}, ChangedFiles: []string{"src/shared.go"}, ForceParallel: true}},
+			{TodoID: other.ID, Machine: "box", Cwd: "/code/other", WriteScope: &planWriteScope{WritePrefixes: []string{"src"}, ChangedFiles: []string{"src/shared.go"}}},
+		},
+	}))
+	e = taskWorkspaceEnv(t, st)
+	const path = taskWorkspacePrefix + "/write-conflicts"
+	query := func(query string) []assistantwire.WorkspaceWriteConflict {
+		t.Helper()
+		return workspaceConfigJSON[assistantwire.WorkspaceWriteConflicts](t, e, http.MethodGet, path+query, "").Conflicts
+	}
+	if all := query(""); len(all) != 2 {
+		t.Fatalf("write conflicts = %+v, want exactly two pairs", all)
+	}
+	if pairs := query("?task_id=" + b.ID); len(pairs) != 1 || pairs[0].Layer != assistantwire.WorkspaceConflictStatic ||
+		pairs[0].Action != assistantwire.WorkspaceConflictWarnOverridden || !slices.Equal(pairs[0].StaticOverlaps, []string{"src/api"}) {
+		t.Fatalf("static override = %+v", pairs)
+	}
+	if pairs := query("?task_id=" + c.ID); len(pairs) != 1 || pairs[0].Layer != assistantwire.WorkspaceConflictRuntime ||
+		pairs[0].Action != assistantwire.WorkspaceConflictSerialize || !slices.Equal(pairs[0].RuntimeFiles, []string{"src/shared.go"}) {
+		t.Fatalf("runtime conflict = %+v", pairs)
+	}
+	e.must(http.MethodPatch, "/api/v1/todos/"+b.ID, `{"done":true}`)
+	if pairs := query("?task_id=" + b.ID); len(pairs) != 0 {
+		t.Fatalf("closed task still has conflicts: %+v", pairs)
+	}
+}
+
+func TestTaskWorkspaceMergeTrainPostgres(t *testing.T) {
+	e, st := workspaceOrchestrationPostgres(t)
+	ctx := t.Context()
+	observe := func(title, pr string, status TodoPRStatus) Todo {
+		t.Helper()
+		task := e.create(title)
+		e.s.setTaskStage(ctx, task.ID, "review", pr)
+		status.URL = pr
+		observeMergeTrainPR(t, e.s, todoNow(e.s, task.ID), status)
+		return task
+	}
+	approved := observe("Approved release", "https://github.com/example/project/pull/1",
+		TodoPRStatus{State: "open", Review: "approved", Checks: "success", HeadOID: "abc123"})
+	waiting := observe("Release follow-up", "https://github.com/example/project/pull/2",
+		TodoPRStatus{State: "open", Conflicts: true})
+	const ref = "https://github.com/example/project/pull/3"
+	reference := observe("Reference only", ref, TodoPRStatus{State: "open"})
+	_, _, err := st.ImportTodoRepositoryLinkDetails(ctx, reference.ID, []repository.LinkInput{
+		{URL: ref, Role: repository.LinkRoleReference},
+	}, "explicit")
+	mustDo(t, err)
+	readStored := func() ([]byte, int) {
+		t.Helper()
+		var stages json.RawMessage
+		ok, err := st.Setting(ctx, reportStagesKey, &stages)
+		if err != nil || !ok {
+			t.Fatalf("saved PR observations unavailable: %v", err)
+		}
+		outbox, err := st.OutboxCount(ctx)
+		mustDo(t, err)
+		return stages, outbox
+	}
+	before, receipts := readStored()
+	e = taskWorkspaceEnv(t, st)
+	const path = taskWorkspacePrefix + "/mergetrain"
+	first := e.must(http.MethodGet, path, "").Body.Bytes()
+	train := pureCoreJSON[assistantwire.MergeTrainSnapshot](t, first)
+	if len(train.Repos) != 1 || train.Repos[0].Head == nil || train.Repos[0].Head.TodoID.String() != approved.ID ||
+		!train.Repos[0].Head.Approved || len(train.Repos[0].Queue) != 1 ||
+		train.Repos[0].Queue[0].TodoID.String() != waiting.ID || !train.Repos[0].Queue[0].Conflicts {
+		t.Fatalf("merge train = %+v", train)
+	}
+	if legacy := e.must(http.MethodGet, "/api/v1/todos/mergetrain", "").Body.Bytes(); !bytes.Equal(legacy, first) {
+		t.Fatalf("merge train differs from the legacy projection: %s, legacy %s", first, legacy)
+	}
+	setTodosV2Enabled(t, e.s, false)
+	if repeat := e.must(http.MethodGet, path, "").Body.Bytes(); !bytes.Equal(repeat, first) {
+		t.Fatalf("the legacy flag changed the module snapshot: %s", repeat)
+	}
+	if w := e.do(http.MethodPost, path+"?manager=assistant", "{}"); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("merge train write = %d %s, want 405", w.Code, w.Body)
+	}
+	if after, outbox := readStored(); outbox != receipts || !bytes.Equal(before, after) {
+		t.Fatalf("reading the merge train changed observations or receipts, outbox %d -> %d", receipts, outbox)
+	}
+}
