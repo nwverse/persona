@@ -168,7 +168,7 @@ import { sessionMarkName } from "../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
-import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext } from "../assistant/Handoff";
+import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
@@ -3456,6 +3456,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     ...failedBefore(d.kind === "chat" ? d.id : ""),
                     d.kind === "handoff_run" ? (
                       <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} />
+                    ) : d.kind === "inbox_forward_run" ? (
+                      <InboxForwardFeedRun key={d.id} items={d.items} />
                     ) : d.kind === "feed" ? (
                       <FeedLineView key={d.id} item={d.item} simplified />
                     ) : d.kind === "quick" ? (
