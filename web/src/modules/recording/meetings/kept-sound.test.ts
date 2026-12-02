@@ -50,6 +50,41 @@ describe("kept sound", () => {
   });
 });
 
+describe("a long outage's sound", () => {
+  it("is read, sent and forgotten 300 seconds at a time, never loaded whole", async () => {
+    for (let at = 0; at < 700; at++) await kept.add("m1", second(at, 0, 16));
+    expect(await kept.bounds("m1")).toEqual({ first: 0, end: 700 + 16 / RATE - 1, count: 700 });
+    const read = vi.spyOn(kept, "read");
+    const sent: [number, number][] = [];
+    const d = { kept, uploadAudio: vi.fn(async (_id: string, at: number, pcm: Int16Array) => (sent.push([at, pcm.length]), {})), upload: vi.fn(), now: () => 0 };
+    await sendKept(d, "m1", undefined, true);
+    expect(read.mock.calls.map((c) => [c[1], c[2]])).toEqual([[0, 300], [300, 600], [600, 900]]);
+    expect(sent).toHaveLength(700); // these short chunks lie apart: each its own run
+    expect(await kept.bounds("m1")).toBeNull();
+  });
+
+  it("goes on from the window that failed when tried again", async () => {
+    for (let at = 0; at < 400; at++) await kept.add("m1", second(at, 0, 16));
+    const ats: number[] = [];
+    let down = true;
+    const uploadAudio = vi.fn(async (_id: string, at: number) => {
+      if (at === 310 && down) {
+        down = false;
+        throw new TypeError("Failed to fetch");
+      }
+      ats.push(at);
+      return {};
+    });
+    const d = { kept, uploadAudio, upload: vi.fn(), now: () => 0 };
+    await expect(sendKept(d, "m1", undefined, true)).rejects.toThrow();
+    expect((await kept.bounds("m1"))?.first).toBe(300); // the first window went up and was forgotten
+    await sendKept(d, "m1", undefined, true);
+    expect(ats.filter((at) => at < 300)).toHaveLength(300); // none of it sent twice
+    expect(ats.filter((at) => at >= 300 && at < 310)).toHaveLength(20); // the failed window's start, again
+    expect(await kept.bounds("m1")).toBeNull();
+  });
+});
+
 describe("finishing a kept meeting", () => {
   it("sends its sound, then the complete upload as long as the sound kept, and forgets it", async () => {
     for (const at of [0, 1, 2, 3]) await kept.add("m1", second(at));
