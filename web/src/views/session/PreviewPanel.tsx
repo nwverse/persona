@@ -75,15 +75,20 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
   const [manualModes, setManualModes] = useState<Record<string, PreviewMode>>({});
   const options = useMemo(() => previewOptions(servers, ports ?? []), [servers, ports]);
   const menu = useMenu();
+  const scopeGen = useRef(0);
+  const loadSeq = useRef(0);
 
   // `current` says whether the caller still wants the reply: one that comes back after the panel moved on changes nothing.
   const load = useCallback(async (current: () => boolean = () => true) => {
+    const seq = ++loadSeq.current;
+    const active = () => seq === loadSeq.current && current();
     try {
       const res = await api<PreviewServers>(`/machines/${enc(mid)}/preview/servers?cwd=${enc(cwd)}`);
-      if (current()) setServers(res);
+      if (!active()) return null;
+      setServers(res);
       return res;
     } catch (e) {
-      if (!current()) return null;
+      if (!active()) return null;
       if (e instanceof ApiError && e.code === "node_outdated") setPhase({ kind: "old" });
       else setPhase({ kind: "failed", error: errorText(e) });
       return null;
@@ -101,7 +106,11 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
   // first: the servers, then the one asked for (a link), the one shown last time, or the first running one
   useEffect(() => {
     let gone = false;
-    void load().then((res) => {
+    setServers(null);
+    setPhase({ kind: "loading" });
+    setConfirm(null);
+    setStarting(false);
+    void load(() => !gone).then((res) => {
       if (gone || !res) return;
       const opts = previewOptions(res, ports ?? []);
       const want = port ? { port, path: path ?? "/" } : remembered(mid, sid);
@@ -112,6 +121,8 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
     });
     return () => {
       gone = true;
+      scopeGen.current++;
+      loadSeq.current++;
     };
     // the session's ports change as it runs: only the first look picks
   }, [load, mid, sid, port, path, show]);
@@ -145,18 +156,21 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
 
   const start = async (o: PreviewOption) => {
     if (!startable || !session) return;
+    const gen = scopeGen.current;
     setStarting(true);
     try {
       const res = await api<{ pane: string; terminal: string; port: number }>(`/machines/${enc(mid)}/preview/start`, {
         method: "POST",
         json: { cwd, name: o.name, workspace: session.workspace_id, kind: session.space_kind || session.host || "" },
       });
+      if (scopeGen.current !== gen) return;
       setConfirm(null);
       setPhase({ kind: "starting", option: o, terminal: res.terminal, since: Date.now() });
     } catch (e) {
+      if (scopeGen.current !== gen) return;
       toast(t("preview.start_failed", { name: o.name, error: errorText(e) }), "error");
     } finally {
-      setStarting(false);
+      if (scopeGen.current === gen) setStarting(false);
     }
   };
 
@@ -230,7 +244,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       {menu.anchor && <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={260} header={t("preview.servers_header")} />}
       {live ? (
         <PreviewView
-          key={`${live.port}`}
+          key={`${mid}:${sid}:${live.port}`}
           mid={mid}
           sid={sid}
           cwd={cwd}
@@ -261,7 +275,22 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       ) : phase.kind === "old" ? (
         <Empty icon="info" title={t("preview.old_title")} detail={<Words>{t("preview.old_detail", { machine: machineName })}</Words>} />
       ) : phase.kind === "failed" ? (
-        <Empty icon="info" title={t("preview.load_failed")} detail={phase.error} action={<Button icon="retry" onClick={() => void load().then((r) => r && setPhase({ kind: "choose" }))}>{t("preview.retry")}</Button>} />
+        <Empty
+          icon="info"
+          title={t("preview.load_failed")}
+          detail={phase.error}
+          action={
+            <Button
+              icon="retry"
+              onClick={() => {
+                const gen = scopeGen.current;
+                void load(() => scopeGen.current === gen).then((r) => r && scopeGen.current === gen && setPhase({ kind: "choose" }));
+              }}
+            >
+              {t("preview.retry")}
+            </Button>
+          }
+        />
       ) : phase.kind === "starting" ? (
         <Empty
           icon="play"

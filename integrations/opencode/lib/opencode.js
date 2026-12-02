@@ -170,7 +170,9 @@ export function createOpencodeHost(deps, options = {}) {
 
   async function refreshGateRules({ throwOnError = false } = {}) {
     try {
+      if (!rt.hubConnected) throw new Error('Persona tool rules are unavailable')
       const list = await rt.tools({ assistant: true })
+      if (!rt.hubConnected) throw new Error('Persona tool rules are unavailable')
       gateShellRules = extractShellGates(list)
       gateShellRulesReady = true
     } catch (err) {
@@ -1018,8 +1020,8 @@ export function createOpencodeHost(deps, options = {}) {
     listCache.at = 0
     rt.sessionsChanged(0)
 
-    const action = String(data.action ?? '')
-    const resources = Array.isArray(data.resources) ? data.resources.map(String) : []
+    const action = String(data.action ?? '').trim().toLowerCase()
+    const rawResources = Array.isArray(data.resources) ? data.resources : []
     const asst = isAssistant(root)
     const mode = s.mode || assistants.get(root)?.mode || 'default'
     const isShell = action === 'shell' || action === 'bash'
@@ -1028,7 +1030,31 @@ export function createOpencodeHost(deps, options = {}) {
     if (asst) {
       if (isShell) {
         if (!gateShellRulesReady) await refreshGateRules()
-        const gate = matchShellGate(resources[0] ?? '', gateShellRules)
+        const shellCommands = []
+        let hasBadResource = false
+        for (let i = 0; i < rawResources.length; i++) {
+          if (typeof rawResources[i] !== 'string') {
+            hasBadResource = true
+            continue
+          }
+          if (rawResources[i].trim()) shellCommands.push(rawResources[i])
+        }
+        const meta = data.metadata
+        if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+          for (const key of ['command', 'cmd']) {
+            if (!Object.prototype.hasOwnProperty.call(meta, key) || meta[key] === undefined) continue
+            if (typeof meta[key] !== 'string') {
+              hasBadResource = true
+              continue
+            }
+            if (meta[key].trim()) shellCommands.push(meta[key])
+          }
+        }
+        let gate
+        for (const cmd of shellCommands) {
+          gate = matchShellGate(cmd, gateShellRules)
+          if (gate) break
+        }
         if (gate) {
           try {
             await ctx.permission.reply({
@@ -1043,13 +1069,15 @@ export function createOpencodeHost(deps, options = {}) {
           resolvePermission(root, data.id)
           return
         }
-        if (!gateShellRulesReady) {
+        if (!gateShellRulesReady || !rt.hubConnected || hasBadResource || shellCommands.length === 0) {
           try {
             await ctx.permission.reply({
               sessionID: data.sessionID,
               requestID: data.id,
               decision: 'reject',
-              message: '助手工具门禁尚未就绪，拒绝自动执行 shell 命令。',
+              message: !gateShellRulesReady || !rt.hubConnected
+                ? '助手工具门禁尚未就绪，拒绝自动执行 shell 命令。'
+                : '助手 shell 命令缺少可检查的命令文本，拒绝自动执行。',
             })
           } catch (err) {
             log(`persona: opencode gate fail-closed reject: ${err.message}`)

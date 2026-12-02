@@ -206,5 +206,7 @@
   "delete_group_title": "グループを削除しますか？",
   "nav_personal_todos": "個人ToDo",
   "nav_personal_todos_hint": "個人のメモ、チェックリスト、リマインダー。",
+  "module_task_workspace": "タスクワークスペース",
+  "module_task_workspace_hint": "方向・リポジトリ・停滞で絞り込めるタスクボード。",
   "tag_groups_customize": "タググループを固定…"
 }

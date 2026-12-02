@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { createRuntime, interactionId, page, RpcError, summaryOf } from '../../runtime-sdk/index.js'
 import { isAssistantDir, stateDir } from '../../runtime-sdk/lib/identity.js'
 import { contextWrapped } from '../../runtime-sdk/lib/compat.js'
+import { extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
 import { GrokAcp } from './acp.js'
 import { createMcpProxy } from './mcp.js'
 import { isMemoryWriteToolCall } from './memory-write.js'
@@ -14,6 +15,34 @@ const PREFIX = 'grok-chat-'
 const HOOKS = { pre_tool_use: [{ matcher: '.*', hookCallbackIds: ['persona-tools'], timeoutS: 600 }] }
 const READ_TOOLS = new Set(['read_file', 'list_directory', 'search_files', 'grep', 'glob', 'web_search', 'web_fetch', 'search_tool'])
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch'])
+const SHELL_TOOLS = new Set(['run_terminal_command', 'bash', 'shell', 'exec_command', 'execute_command', 'run_command'])
+
+function shellCommandsOf(...inputs) {
+  const out = []
+  for (const input of inputs) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) continue
+    for (const key of ['command', 'cmd']) {
+      if (typeof input[key] === 'string' && input[key].trim()) out.push(input[key])
+    }
+  }
+  return out
+}
+
+function checkShellGate(s, name, kind, ...inputs) {
+  const gates = extractShellGates(s.personaTools)
+  if (!gates.length) return null
+  const commands = shellCommandsOf(...inputs)
+  for (const cmd of commands) {
+    const hit = matchShellGate(cmd, gates)
+    if (hit) return { reason: `Use the Persona tool ${hit.name} for this command.` }
+  }
+  const normalized = String(name || '').trim().toLowerCase()
+  const isShell = SHELL_TOOLS.has(normalized) || toolName(name) === 'Bash' || kind === 'execute'
+  if (isShell && commands.length === 0) {
+    return { reason: 'Shell command could not be inspected against Persona tool gates.' }
+  }
+  return null
+}
 const MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
 const validRaw = (raw) => /^[a-f0-9-]{36}$/i.test(raw)
 // Conversations started in a terminal are listed for this long after their last update, like the SDK's recent window.
@@ -538,11 +567,10 @@ export function createGrokRuntime(options = {}) {
       if (!s || s.abort?.signal.aborted) return deny
       const name = params.toolName || ''
       const input = params.toolInput || {}
-      const command = input.command || ''
-      for (const t of s.personaTools || []) {
-        if (command && t.shell?.some((word) => word && command.includes(word))) return { decision: 'deny', reason: `Use the Persona tool ${t.name} for this command.` }
-      }
-      const details = s.tools.get(params.toolUseId)?._meta?.['x.ai/tool']
+      const stored = params.toolUseId ? s.tools.get(params.toolUseId) : undefined
+      const gate = checkShellGate(s, name, stored?.kind, input, stored?.rawInput)
+      if (gate) return { decision: 'deny', reason: gate.reason }
+      const details = stored?._meta?.['x.ai/tool']
       const readOnly = details?.read_only === true || READ_TOOLS.has(name)
       if (s.mode === 'plan' && !readOnly) return { decision: 'deny', reason: 'This conversation is read-only.' }
       const memoryWrite = s.assistant && isMemoryWriteToolCall(name, input, s.memoryDir, s.cwd)
@@ -555,10 +583,12 @@ export function createGrokRuntime(options = {}) {
     if (method === 'session/request_permission') {
       if (!s || s.abort?.signal.aborted) return { outcome: { outcome: 'cancelled' } }
       const call = params.toolCall || {}
-      const name = call._meta?.['x.ai/tool']?.name || call.title || ''
-      const details = call._meta?.['x.ai/tool'] || s.tools.get(call.toolCallId)?._meta?.['x.ai/tool']
-      // The native permission request is a second boundary: a missing or late hook must not make plan mode writable.
+      const stored = call.toolCallId ? s.tools.get(call.toolCallId) : undefined
+      const name = call._meta?.['x.ai/tool']?.name || stored?._meta?.['x.ai/tool']?.name || call.title || stored?.title || ''
+      const details = call._meta?.['x.ai/tool'] || stored?._meta?.['x.ai/tool']
+      // The native permission request is a second boundary: a missing or late hook must not make plan mode writable or bypass shell gates.
       if (s.mode === 'plan' && details?.read_only !== true && !READ_TOOLS.has(name)) return { outcome: { outcome: 'cancelled' } }
+      if (checkShellGate(s, name, call.kind || stored?.kind, call.rawInput, stored?.rawInput)) return { outcome: { outcome: 'cancelled' } }
       const options = params.options || []
       const allowing = options.filter((o) => o.kind?.startsWith('allow'))
       if (new Set(allowing.map((o) => o.kind)).size < allowing.length) {

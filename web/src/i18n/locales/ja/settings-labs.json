@@ -91,5 +91,11 @@
   "personal_todos_requires_kernel": "個人ToDoを使うには、まず上の Task Kernel をオンにしてください。オフにしても既存のメモ・リマインダー・データはそのまま残ります。",
   "personal_todos_restart_note": "ここでの切り替えはこのブラウザにすぐ反映されます。Manager 側の内蔵モジュール設定の変更は Manager の再起動後に反映され、既存データは常に保持されます。",
   "personal_todos_pending_restart": "Task Kernel はオンですが、この Manager ではまだ個人ToDoが読み込まれていません。Manager の内蔵モジュール設定で personal-todos を有効にして Manager を再起動してください。既存データは保持されます。",
-  "personal_todos_open": "個人ToDoを開く"
+  "personal_todos_open": "個人ToDoを開く",
+  "task_workspace_module_title": "タスクワークスペース",
+  "task_workspace_module_hint": "/tasks に複数バケットのボード、方向・リポジトリ・停滞フィルター、詳細コンテキストを追加します。",
+  "task_workspace_requires_kernel": "タスクワークスペースを使うには、まず上の Task Kernel をオンにしてください。オフにしても既存のタスクやデータはすべて保持されます。",
+  "task_workspace_restart_note": "ここでの切り替えはこのブラウザにすぐ反映されます。Manager 側の task-workspace 設定は Manager の再起動後に反映され、既存データは常に保持されます。",
+  "task_workspace_pending_restart": "Task Kernel はオンですが、この Manager ではまだタスクワークスペースが読み込まれていません。Manager の内蔵モジュール設定で task-workspace を有効にして Manager を再起動してください。既存データは保持されます。",
+  "task_workspace_open": "タスクワークスペースを開く"
 }

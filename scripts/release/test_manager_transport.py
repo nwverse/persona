@@ -387,6 +387,15 @@ class PublisherTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'rolled back'):
             promoter.promote(self.payload)
 
+    def test_controller_reports_recovery_after_the_ordinary_startup_deadline(self):
+        self.statuses = iter([{'phase': 'applied', 'controlled': True},
+                              {'phase': 'recovery_blocked', 'error': 'fixture recovery checklist'}])
+        promoter.time.monotonic.side_effect = [0, 1, 241]
+        with self.assertRaisesRegex(RuntimeError, 'local recovery: fixture recovery checklist'):
+            promoter.promote(self.payload)
+        self.assertNotIn('rollback', self.commands)
+        self.assertNotIn('confirm', self.commands)
+
     def test_original_publication_lock_excludes_manager_activation(self):
         import fcntl
         with (self.root / 'releases/hub/.publish.lock').open('r+') as lock:

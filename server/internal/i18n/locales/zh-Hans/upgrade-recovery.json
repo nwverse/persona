@@ -7,5 +7,10 @@
   "verify_snapshot": "校验清单中每个文件的 SHA-256，并确认旧程序与记录中的版本匹配。",
   "park_and_restore": "在原 PostgreSQL 集群上，对每个数据库先执行 park_command，再执行 restore_command。保留改名后的数据库以供排查。若恢复失败，请保持服务停止，检查 PostgreSQL 报错后再重试。",
   "restore_programs": "将 runtime 下的文件恢复到安装目录中的原位置，并恢复旧程序。确认每个数据库均已回到清单记录的旧代次。",
-  "retire_attempt": "验证恢复后，将 attempt.json、recovery.json 以及已有的 pending.json 或 pending.json.watch 一同移出原位置，连同恢复证据保留。启动旧程序并检查恢复的数据是否可用。"
+  "retire_attempt": "验证恢复后，将 attempt.json、recovery.json 以及已有的 pending.json 或 pending.json.watch 一同移出原位置，连同恢复证据保留。启动旧程序并检查恢复的数据是否可用。",
+  "manager_blocked": "请查看 {path} 中的本机 Manager 恢复清单。",
+  "manager_compatibility": "此 Manager 无法写入该数据库。请查看 {path}。",
+  "manager_compatibility_next_step": "请启动支持当前数据库代次的 Manager，或先恢复兼容的数据库，再启动此 Manager。",
+  "stop_standalone_writers": "停止此 Manager 及其监督器。更改安装前，保留安装日志、当前程序和本清单。",
+  "retire_standalone_attempt": "验证恢复后，将 attempt.json、recovery.json 和此 Manager 的 .manager-update-active.json（如存在）移出原位置，与恢复证据一起保留。启动恢复后的 Manager 并确认它能够提供恢复后的数据。"
 }

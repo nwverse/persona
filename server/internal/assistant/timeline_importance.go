@@ -32,7 +32,7 @@ import (
 
 const (
 	purposeTimelineImportance     = "timeline.importance"
-	timelineImportancePromptVer   = 1
+	timelineImportancePromptVer   = 2
 	timelineImportanceBackfillMax = 40
 	timelineImportanceBatchSize   = 8
 	timelineImportanceMaxParallel = 2
@@ -835,7 +835,7 @@ type timelineBatchOutput struct {
 	Results []timelineBatchItemOutput `json:"results"`
 }
 
-func (s *Service) judgeTimelineTurnSingle(ctx context.Context, turn timelineTurnMaterial, prev []string) ([]string, string, error) {
+func renderTimelineSinglePrompt(turn timelineTurnMaterial, prev []string) (string, string, error) {
 	payload, err := json.Marshal(timelineSingleInput{
 		Prev:   prev,
 		Ask:    turn.ask,
@@ -843,11 +843,75 @@ func (s *Service) judgeTimelineTurnSingle(ctx context.Context, turn timelineTurn
 		Card:   turn.card,
 	})
 	if err != nil {
+		return "", "", err
+	}
+	return prompts.RenderTimelineImportance(prompts.TimelineImportance{Batch: false}), string(payload), nil
+}
+
+func renderTimelineBatchPrompt(turns []timelineTurnMaterial, idxs []int, cached map[proto.UserInputItemID]db.TimelineTurnJudgment) (string, string, error) {
+	batch := make([]timelineBatchTurnInput, 0, len(idxs))
+	for _, idx := range idxs {
+		t := turns[idx]
+		batch = append(batch, timelineBatchTurnInput{
+			Turn:   t.item,
+			Prev:   buildTimelinePrevSummary(turns, idx, cached),
+			Ask:    t.ask,
+			Answer: t.answer,
+			Card:   t.card,
+		})
+	}
+	payload, err := json.Marshal(timelineBatchInput{Turns: batch})
+	if err != nil {
+		return "", "", err
+	}
+	return prompts.RenderTimelineImportance(prompts.TimelineImportance{Batch: true}), string(payload), nil
+}
+
+func parseTimelineSingleResponse(raw string) ([]string, string, error) {
+	obj, err := ai.FirstObject(raw)
+	if err != nil {
 		return nil, "", err
 	}
-	system := prompts.RenderTimelineImportance(prompts.TimelineImportance{Batch: false})
 	var out timelineSingleOutput
-	if err := s.callTimelineImportanceJSON(ctx, system, string(payload), timelineImportanceSingleMax, &out); err != nil {
+	if err := json.Unmarshal([]byte(obj), &out); err != nil {
+		return nil, "", err
+	}
+	marks := filterModelImportanceMarks(out.Marks)
+	reason := ""
+	if len(marks) > 0 {
+		reason = clipRunes(collapseSpaces(out.Reason), timelineReasonMaxRunes)
+	}
+	return marks, reason, nil
+}
+
+func parseTimelineBatchResponse(raw string, known map[proto.UserInputItemID]bool) (map[proto.UserInputItemID]timelineBatchItemOutput, error) {
+	obj, err := ai.FirstObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out timelineBatchOutput
+	if err := json.Unmarshal([]byte(obj), &out); err != nil {
+		return nil, err
+	}
+	if len(out.Results) == 0 {
+		return nil, ai.ErrNoObject
+	}
+	parsed := make(map[proto.UserInputItemID]timelineBatchItemOutput, len(out.Results))
+	for _, item := range out.Results {
+		if known[item.Turn] {
+			parsed[item.Turn] = item
+		}
+	}
+	return parsed, nil
+}
+
+func (s *Service) judgeTimelineTurnSingle(ctx context.Context, turn timelineTurnMaterial, prev []string) ([]string, string, error) {
+	system, user, err := renderTimelineSinglePrompt(turn, prev)
+	if err != nil {
+		return nil, "", err
+	}
+	var out timelineSingleOutput
+	if err := s.callTimelineImportanceJSON(ctx, system, user, timelineImportanceSingleMax, &out); err != nil {
 		return nil, "", err
 	}
 	marks := filterModelImportanceMarks(out.Marks)
@@ -859,26 +923,16 @@ func (s *Service) judgeTimelineTurnSingle(ctx context.Context, turn timelineTurn
 }
 
 func (s *Service) judgeTimelineTurnsBatch(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, history, modelFP string, turns []timelineTurnMaterial, idxs []int, cached map[proto.UserInputItemID]db.TimelineTurnJudgment) ([]db.TimelineTurnJudgment, error) {
-	batch := make([]timelineBatchTurnInput, 0, len(idxs))
-	byID := make(map[proto.UserInputItemID]timelineTurnMaterial, len(idxs))
+	known := make(map[proto.UserInputItemID]bool, len(idxs))
 	for _, idx := range idxs {
-		t := turns[idx]
-		batch = append(batch, timelineBatchTurnInput{
-			Turn:   t.item,
-			Prev:   buildTimelinePrevSummary(turns, idx, cached),
-			Ask:    t.ask,
-			Answer: t.answer,
-			Card:   t.card,
-		})
-		byID[t.item] = t
+		known[turns[idx].item] = true
 	}
-	payload, err := json.Marshal(timelineBatchInput{Turns: batch})
+	system, user, err := renderTimelineBatchPrompt(turns, idxs, cached)
 	if err != nil {
 		return nil, err
 	}
-	system := prompts.RenderTimelineImportance(prompts.TimelineImportance{Batch: true})
 	var out timelineBatchOutput
-	if err := s.callTimelineImportanceJSON(ctx, system, string(payload), timelineImportanceBatchMax, &out); err != nil {
+	if err := s.callTimelineImportanceJSON(ctx, system, user, timelineImportanceBatchMax, &out); err != nil {
 		return nil, err
 	}
 	if len(out.Results) == 0 {
@@ -886,7 +940,7 @@ func (s *Service) judgeTimelineTurnsBatch(ctx context.Context, machine wireids.M
 	}
 	parsed := make(map[proto.UserInputItemID]timelineBatchItemOutput, len(out.Results))
 	for _, item := range out.Results {
-		if _, known := byID[item.Turn]; known {
+		if known[item.Turn] {
 			parsed[item.Turn] = item
 		}
 	}

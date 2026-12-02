@@ -304,6 +304,8 @@ type ManagerDBOptions struct {
 	Ping     func(ctx context.Context, url string) error // nil: Postgres answering in the container is enough
 	Sleep    func(time.Duration)
 	Wait     time.Duration // how long to wait for it to answer (default 30 s)
+	// AdmitExisting checks the live database before a caller keeps its address or tries to move an existing volume.
+	AdmitExisting func(context.Context, string) error
 }
 
 // ProvisionManagerDB makes sure manager id has its own Postgres in Docker (ManagerContainer, ManagerVolume, published on
@@ -332,6 +334,12 @@ func ProvisionManagerDB(ctx context.Context, managerID string, o ManagerDBOption
 	pg := &Container{Name: ManagerContainer(managerID), Volume: ManagerVolume(managerID), Run: o.Run, Sleep: o.Sleep, Wait: o.Wait}
 	password := o.Password
 	if !pg.Exists(ctx) {
+		if o.AdmitExisting != nil {
+			out, err := o.Run(ctx, nil, "docker", "volume", "inspect", pg.Volume)
+			if err == nil || !strings.Contains(strings.ToLower(string(out)), "no such volume") {
+				return "", false, fmt.Errorf("cannot verify the existing database volume %s without its container", pg.Volume)
+			}
+		}
 		if password == "" {
 			password = RandomPassword()
 		}
@@ -355,6 +363,9 @@ func ProvisionManagerDB(ctx context.Context, managerID string, o ManagerDBOption
 	}
 	err = pg.Start(ctx, "")
 	if err != nil && !created && portTaken(err) {
+		if o.AdmitExisting != nil {
+			return "", false, fmt.Errorf("free the port of %s to check its database compatibility: %w", pg.Name, err)
+		}
 		// Its port was free when it was made and is taken now (it was stopped meanwhile): made again on another,
 		// over the same volume and with the same password; the caller keeps the new URL.
 		if out, rmErr := pg.Run(ctx, nil, "docker", "rm", "-f", pg.Name); rmErr != nil {
@@ -376,14 +387,11 @@ func ProvisionManagerDB(ctx context.Context, managerID string, o ManagerDBOption
 		return "", created, fmt.Errorf("%w: it is not one `personad manager install` made; remove it (docker rm -f %s) or give --database-url", err, pg.Name)
 	}
 	databaseURL = pg.URL(password, port)
-	if o.Ping == nil {
-		return databaseURL, created, nil
-	}
 	deadline := time.Now().Add(o.Wait)
-	for {
+	for o.Ping != nil {
 		err := o.Ping(ctx, databaseURL)
 		if err == nil {
-			return databaseURL, created, nil
+			break
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", created, fmt.Errorf("the database container %s is up but does not answer: %w", pg.Name, ctxErr)
@@ -393,6 +401,12 @@ func ProvisionManagerDB(ctx context.Context, managerID string, o ManagerDBOption
 		}
 		o.Sleep(time.Second)
 	}
+	if !created && o.AdmitExisting != nil {
+		if err := o.AdmitExisting(ctx, databaseURL); err != nil {
+			return "", false, err
+		}
+	}
+	return databaseURL, created, nil
 }
 
 // RandomPassword is a new database password: 48 hex digits.

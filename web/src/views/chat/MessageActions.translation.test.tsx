@@ -72,7 +72,7 @@ describe("one-click reply translation", () => {
     expect(translationButton().getAttribute("aria-label")).toBe(t("chat-messageactions.translate"));
     await settle(async () => translationButton().click());
     expect(request).toHaveBeenCalledExactlyOnceWith("/translate/message", expect.objectContaining({
-      json: { text: "Original reply", target: "zh-Hans" },
+      json: { text: "Original reply", target: "zh-Hans", stream: true },
       headers: { "X-Persona-Manager": "chosen-assistant" },
     }));
     expect(host.querySelector("[data-reply-translation] strong")?.textContent).toBe("reply");

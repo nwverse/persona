@@ -215,5 +215,7 @@
   "delete_group_title": "Delete group?",
   "nav_personal_todos": "Personal To-dos",
   "nav_personal_todos_hint": "Personal notes, checklists, and reminders.",
+  "module_task_workspace": "Task Workspace",
+  "module_task_workspace_hint": "Multi-bucket task board with direction, repository, and stale filters.",
   "tag_groups_customize": "Pin tag groups…"
 }

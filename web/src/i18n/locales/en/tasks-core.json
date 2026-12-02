@@ -194,5 +194,6 @@
   "readonly_notice": "This assistant only supports read-only Core Tasks right now.",
   "meta_updated": "Updated {time}",
   "meta_created": "Created {time}",
-  "meta_manager": "Assistant: {name}"
+  "meta_manager": "Assistant: {name}",
+  "view_workspace": "Board"
 }

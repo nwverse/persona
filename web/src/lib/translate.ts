@@ -6,9 +6,8 @@
 // none it can rely on, so this looks at the scripts the text is written in and, for Latin script, at common words.
 
 import { useEffect, useSyncExternalStore } from "react";
-import { t } from "../i18n";
-import { api, ApiError, credentialOwner, enc, errorText, onCredentialChange } from "./api";
-import { itemHeaders, stampedHeaders } from "./manager-choice";
+import { api, credentialOwner, enc, onCredentialChange } from "./api";
+import { itemHeaders } from "./manager-choice";
 
 // ── settings ─────────────────────────────────────────────
 
@@ -260,7 +259,6 @@ function clearCaches() {
   queued.clear();
   inFlight.clear();
   mails.clear();
-  translations.clear();
   if (flushing) {
     clearTimeout(flushing);
     flushing = null;
@@ -464,75 +462,10 @@ export function resetTranslateForTests() {
   queued.clear();
   inFlight.clear();
   mails.clear();
-  translations.clear();
   foreignMemo.clear();
   if (flushing) clearTimeout(flushing);
   flushing = null;
 }
 
-// Completed replies are translated only on a click, separately from automatic Inbox translation.
-const translations = new Map<string, Promise<string>>();
-const KEPT = 200;
-
-/** Only selected replies are sent. Pending and successful requests share a tab-local, owner-scoped cache. */
-export function translateReply(text: string, target: string, manager: string): Promise<string> {
-  watchOwner();
-  const key = JSON.stringify([currentOwner(), manager, target, text]);
-  const cached = translations.get(key);
-  if (cached) {
-    translations.delete(key);
-    translations.set(key, cached);
-    return cached;
-  }
-  const request = api<{ text: string }>("/translate/message", {
-    method: "POST",
-    json: { text, target },
-    headers: stampedHeaders(manager),
-  }).then((reply) => {
-    if (!reply.text?.trim()) throw new Error(t("chat-messageactions.translation_failed"));
-    return reply.text;
-  }).catch((error: unknown) => {
-    if (translations.get(key) === request) translations.delete(key);
-    throw error;
-  });
-  translations.set(key, request);
-  if (translations.size > KEPT) translations.delete(translations.keys().next().value!);
-  return request;
-}
-
-/** The longest Retry-After of a busy translation model that a reply's translation waits out before asking once more. */
-const BUSY_RETRY_MOST = 60;
-
-/** How long the hub said to wait when its translation model is busy for a moment (429 model_busy with Retry-After,
- * #20110), in seconds; none for any other failure, or a wait too long to keep the button busy. */
-function busyRetryAfter(error: unknown): number | undefined {
-  if (!(error instanceof ApiError) || error.code !== "model_busy" || error.retryAfter === undefined) return undefined;
-  return error.retryAfter <= BUSY_RETRY_MOST ? error.retryAfter : undefined;
-}
-
-/**
- * Both intent-loaded code and a paged source can arrive after the reply or credential has gone. A busy translation
- * model is waited out once: `busy` gets the hub's words, the reply is asked for again when Retry-After has passed, and
- * a second failure is the caller's.
- */
-export async function translateSelection(
-  source: string | (() => Promise<string>),
-  target: string,
-  manager: string,
-  active: () => boolean,
-  busy?: (notice: string) => void,
-): Promise<string | undefined> {
-  if (!active()) return;
-  const text = typeof source === "string" ? source : await source();
-  if (!active()) return;
-  try {
-    return await translateReply(text, target, manager);
-  } catch (error) {
-    const wait = busyRetryAfter(error);
-    if (wait === undefined || !busy || !active()) throw error;
-    busy(errorText(error));
-    await new Promise((done) => setTimeout(done, wait * 1000));
-    if (!active()) return;
-    return translateReply(text, target, manager);
-  }
-}
+// Completed replies are translated only on a click, separately from automatic Inbox translation: block by block, as
+// the model writes them (lib/reply-translation-stream.ts, loaded on intent).
