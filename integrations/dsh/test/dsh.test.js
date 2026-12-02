@@ -2,7 +2,7 @@ import { mcpToolNames } from '../../runtime-sdk/lib/compat.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { answerOf, createDshRuntime, launchersOfDshModels, parseDshModels } from '../lib/dsh.js'
+import { answerOf, createDshRuntime, launchersOfDshModels, parseDshModels, resolveDshModel } from '../lib/dsh.js'
 
 /** A Cordis-like event bus: emit for emit events, waterfall for the answerer chains (registration order, prepend first). */
 function bus() {
@@ -2183,4 +2183,111 @@ test('answerOf preserves multiSelect options containing commas and keeps mixed c
       { id: 'q-db', selected: [], custom: 'pg, cockroach' },
     ],
   )
+})
+
+test('session.image and session.item reject malformed item_id values with bad_request', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  ctl.add('session-img', {}, [{
+    type: 'user/message',
+    seq: 0,
+    time: 1_790_000_000_000,
+    surfaceOp: 'append',
+    data: {
+      role: 'user',
+      id: 'u0',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png' } }],
+    },
+  }])
+  rt.start()
+  await n.ready
+
+  const valid = await n.peer.call('session.image', { session_id: 'session-img', item_id: '1#0' })
+  assert.equal(valid.mime, 'image/png')
+  assert.equal((await n.peer.call('session.item', { session_id: 'session-img', item_id: '1#0' })).id, '1#0')
+
+  for (const badId of ['1#', '1#-1', '1#0#extra', '01#0', '0x1#0', '1# ', '0#0']) {
+    await assert.rejects(
+      n.peer.call('session.image', { session_id: 'session-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.image should reject ${JSON.stringify(badId)}`,
+    )
+    await assert.rejects(
+      n.peer.call('session.item', { session_id: 'session-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.item should reject ${JSON.stringify(badId)}`,
+    )
+  }
+})
+
+test('resolveDshModel resolves slash-bearing model IDs and rejects empty provider or model segments', () => {
+  const catalog = parseDshModels([
+    {
+      provider: 'openrouter',
+      name: 'OpenRouter',
+      models: [{ id: 'anthropic/claude-opus-4', name: 'Claude Opus 4' }],
+    },
+    {
+      provider: 'anthropic',
+      name: 'Anthropic',
+      models: [{ id: 'claude-sonnet-4', name: 'Claude Sonnet 4' }],
+    },
+  ])
+
+  assert.deepEqual(
+    resolveDshModel('anthropic/claude-opus-4', 'dsh', catalog),
+    { provider: 'openrouter', model: 'anthropic/claude-opus-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('openrouter:anthropic/claude-opus-4', 'dsh', catalog),
+    { provider: 'openrouter', model: 'anthropic/claude-opus-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('openrouter/anthropic/claude-opus-4', 'dsh', catalog),
+    { provider: 'openrouter', model: 'anthropic/claude-opus-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('anthropic/claude-sonnet-4', 'dsh', catalog),
+    { provider: 'anthropic', model: 'claude-sonnet-4' },
+  )
+  assert.deepEqual(
+    resolveDshModel('anthropic:claude-sonnet-4', 'dsh', catalog),
+    { provider: 'anthropic', model: 'claude-sonnet-4' },
+  )
+
+  for (const bad of ['/claude-sonnet-4', 'anthropic/', ':claude-sonnet-4', 'anthropic:']) {
+    assert.equal(resolveDshModel(bad, 'dsh', catalog), undefined, `catalog should reject ${bad}`)
+    assert.equal(resolveDshModel(bad, 'dsh', []), undefined, `empty catalog should reject ${bad}`)
+  }
+})
+
+test('listSessions handles non-finite and out-of-range timestamps without crashing', async (t) => {
+  const jobs = {
+    list: (id) => id === 'session-ts'
+      ? [{ id: 'job-bad', owner: 'session-ts', kind: 'bash', label: 'build', status: 'running', startedAt: 1e20 }]
+      : [],
+  }
+  const { n, ctl, rt } = await setup(t, { jobs })
+  ctl.add('session-ts', {
+    cwd: '/w/app',
+    updatedAt: 1e20,
+    projections: { kind: 'cached', asOfSeq: 1, values: { title: 'Bad TS', timeContext: { lastMessageTime: Number.NaN } } },
+  })
+  ctl.add('session-ts-child', {
+    cwd: '/w/app',
+    origin: 'subagent',
+    parentSessionId: 'session-ts',
+    running: true,
+    updatedAt: 1e20,
+    projections: { kind: 'cached', values: { subagentTiming: { active: { since: 1e20 } } } },
+  })
+  rt.start()
+  await n.ready
+  const { sessions } = await until('listed with bad timestamps', () => n.last('runtime.sessions'))
+  const row = sessions.find((s) => s.session_id === 'session-ts')
+  assert.ok(row, 'session should still be listed')
+  assert.ok(Number.isFinite(Date.parse(row.updated_at)), 'updated_at should be valid ISO')
+  assert.equal(row.subagents?.[0]?.started_at, undefined)
+  assert.equal(row.subagents?.[0]?.updated_at, undefined)
+  assert.equal(row.background?.[0]?.started_at, undefined)
 })
