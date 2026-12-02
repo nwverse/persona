@@ -48,3 +48,21 @@ func TestNormalizedReviewPanelLimits(t *testing.T) {
 		t.Errorf("quorum above the seat count = %d, want clamped to 3", got)
 	}
 }
+
+func TestReviewerErrorCodesClosed(t *testing.T) {
+	want := []collabwire.ReviewerErrorCode{
+		collabwire.ReviewerErrorBudgetExhausted, collabwire.ReviewerErrorTimeout,
+		collabwire.ReviewerErrorInvalidOpinion, collabwire.ReviewerErrorFailed,
+	}
+	if !slices.Equal(collabwire.ReviewerErrorCodes, want) {
+		t.Fatalf("ReviewerErrorCodes = %v, want %v", collabwire.ReviewerErrorCodes, want)
+	}
+	for _, c := range want {
+		if !c.Valid() {
+			t.Errorf("%q is not Valid", c)
+		}
+	}
+	if collabwire.ReviewerErrorCode("boom").Valid() {
+		t.Error("an unknown code is Valid")
+	}
+}

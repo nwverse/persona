@@ -87,8 +87,9 @@ appended, the verdict is `inconclusive` and the stop reason is the run's (`owner
   with every reviewer's position and model.
 - `verdict`: `inconclusive` without quorum; else `rework` when any criterion is not met; else `rework` when rework votes
   are at least the accept votes; else `accept` when anyone accepted; else `inconclusive`.
-- `reviewers`: each seat's status (`completed`, `failed`, `timed_out`, `invalid`, `cancelled`), attempts, error and
-  opinion.
+- `reviewers`: each seat's status (`completed`, `failed`, `timed_out`, `invalid`, `cancelled`), attempts and opinion;
+  a seat that did not complete carries a typed `failure`: a closed `code` (`budget_exhausted`, `timeout`,
+  `invalid_opinion`, `failed`) and a `message` for people.
 
 The group records each completed opinion as the reviewer's `statement` and the summary as a `chair_summary` from the
 Review Panel; the run converges (or stops at its guardrail) with a `recommendation` resolution whose minority

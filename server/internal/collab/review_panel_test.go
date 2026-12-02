@@ -327,10 +327,11 @@ func TestReviewPanelDegradesOnPartialTimeoutAndFailure(t *testing.T) {
 	if res.Verdict != collabwire.ReviewVerdictAccept || !res.QuorumMet || !res.Degraded || res.StopReason != collabwire.RunStopReasonCompleted {
 		t.Fatalf("verdict=%s quorum=%v degraded=%v stop=%s", res.Verdict, res.QuorumMet, res.Degraded, res.StopReason)
 	}
-	if o := outcomeOf(t, res, "p_rev_b"); o.Status != collabwire.ReviewerStatusCompleted || o.Attempts != 2 {
+	if o := outcomeOf(t, res, "p_rev_b"); o.Status != collabwire.ReviewerStatusCompleted || o.Attempts != 2 || o.Failure != nil {
 		t.Errorf("B outcome = %+v, want completed on attempt 2", o)
 	}
-	if o := outcomeOf(t, res, "p_rev_c"); o.Status != collabwire.ReviewerStatusTimedOut || o.Attempts != 2 || o.Opinion != nil {
+	if o := outcomeOf(t, res, "p_rev_c"); o.Status != collabwire.ReviewerStatusTimedOut || o.Attempts != 2 || o.Opinion != nil ||
+		o.Failure == nil || o.Failure.Code != collabwire.ReviewerErrorTimeout {
 		t.Errorf("C outcome = %+v, want timed out after 2 attempts", o)
 	}
 	if !strings.Contains(res.Summary, "2 of 3 reviewers") {
@@ -355,7 +356,8 @@ func TestReviewPanelFailingReviewerDoesNotBlockTwoSeatPanel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunReviewPanel: %v", err)
 	}
-	if o := outcomeOf(t, res, "p_rev_b"); o.Status != collabwire.ReviewerStatusFailed || o.Attempts != 3 || !strings.Contains(o.Error, "quota") {
+	if o := outcomeOf(t, res, "p_rev_b"); o.Status != collabwire.ReviewerStatusFailed || o.Attempts != 3 || o.Failure == nil ||
+		o.Failure.Code != collabwire.ReviewerErrorFailed || !strings.Contains(o.Failure.Message, "quota") {
 		t.Fatalf("B outcome = %+v", o)
 	}
 	if !res.QuorumMet || !res.Degraded || res.Verdict != collabwire.ReviewVerdictRework {
@@ -379,7 +381,8 @@ func TestReviewPanelInvalidOpinionIsExcluded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunReviewPanel: %v", err)
 	}
-	if o := outcomeOf(t, res, "p_rev_c"); o.Status != collabwire.ReviewerStatusInvalid {
+	if o := outcomeOf(t, res, "p_rev_c"); o.Status != collabwire.ReviewerStatusInvalid || o.Failure == nil ||
+		o.Failure.Code != collabwire.ReviewerErrorInvalidOpinion || !strings.Contains(o.Failure.Message, "lgtm") {
 		t.Fatalf("C outcome = %+v, want invalid", o)
 	}
 	if d := res.Dimensions[0]; d.Max != collabwire.ReviewPanelMaxScore || d.Min != 0 || d.Votes != 2 {
@@ -407,7 +410,8 @@ func TestReviewPanelStopsWhenTokenBudgetExceeded(t *testing.T) {
 		t.Fatalf("stop=%s tokens=%d, want causal_budget_exhausted/150", res.StopReason, res.TokensUsed)
 	}
 	for _, id := range []collabwire.ParticipantID{"p_rev_b", "p_rev_c"} {
-		if o := outcomeOf(t, res, id); o.Status != collabwire.ReviewerStatusCancelled || o.Attempts > 1 {
+		if o := outcomeOf(t, res, id); o.Status != collabwire.ReviewerStatusCancelled || o.Attempts > 1 ||
+			o.Failure == nil || o.Failure.Code != collabwire.ReviewerErrorBudgetExhausted {
 			t.Errorf("%s outcome = %+v, want cancelled without retries", id, o)
 		}
 	}
@@ -441,7 +445,7 @@ func TestReviewPanelTimeoutGuardrail(t *testing.T) {
 		t.Fatalf("stop=%s quorum=%v verdict=%s", res.StopReason, res.QuorumMet, res.Verdict)
 	}
 	for _, o := range res.Reviewers {
-		if o.Status != collabwire.ReviewerStatusTimedOut || o.Attempts != 1 {
+		if o.Status != collabwire.ReviewerStatusTimedOut || o.Attempts != 1 || o.Failure == nil || o.Failure.Code != collabwire.ReviewerErrorTimeout {
 			t.Errorf("outcome = %+v, want timed out on its only attempt", o)
 		}
 	}

@@ -368,17 +368,18 @@ func runReviewSeat(panelCtx context.Context, runner ReviewRunner, seat collabwir
 	switch {
 	case errors.Is(context.Cause(panelCtx), errReviewBudgetExhausted):
 		out.Status = collabwire.ReviewerStatusCancelled
-		out.Error = errReviewBudgetExhausted.Error()
+		out.Failure = &collabwire.ReviewerFailure{Code: collabwire.ReviewerErrorBudgetExhausted, Message: "the panel's token budget was spent before this reviewer finished"}
 	case panelCtx.Err() != nil, errors.Is(lastErr, errReviewAttemptTimeout):
 		out.Status = collabwire.ReviewerStatusTimedOut
-		out.Error = "reviewer did not answer before its deadline"
+		out.Failure = &collabwire.ReviewerFailure{Code: collabwire.ReviewerErrorTimeout, Message: "reviewer did not answer before its deadline"}
 	case errors.Is(lastErr, errReviewInvalidOpinion):
 		out.Status = collabwire.ReviewerStatusInvalid
-		out.Error = lastErr.Error()
+		out.Failure = &collabwire.ReviewerFailure{Code: collabwire.ReviewerErrorInvalidOpinion, Message: truncateRunes(lastErr.Error(), 300)}
 	default:
 		out.Status = collabwire.ReviewerStatusFailed
+		out.Failure = &collabwire.ReviewerFailure{Code: collabwire.ReviewerErrorFailed}
 		if lastErr != nil {
-			out.Error = truncateRunes(lastErr.Error(), 300)
+			out.Failure.Message = truncateRunes(lastErr.Error(), 300)
 		}
 	}
 	return out

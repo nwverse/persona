@@ -54,6 +54,40 @@ const (
 	ReviewerStatusCancelled ReviewerStatus = "cancelled"
 )
 
+// ReviewerErrorCode is the closed reason a seat ended without a valid opinion.
+type ReviewerErrorCode string
+
+const (
+	// ReviewerErrorBudgetExhausted: the panel's token budget was spent before this seat finished.
+	ReviewerErrorBudgetExhausted ReviewerErrorCode = "budget_exhausted"
+	// ReviewerErrorTimeout: the attempt or the panel deadline passed before an opinion arrived.
+	ReviewerErrorTimeout ReviewerErrorCode = "timeout"
+	// ReviewerErrorInvalidOpinion: the reviewer answered without a valid verdict.
+	ReviewerErrorInvalidOpinion ReviewerErrorCode = "invalid_opinion"
+	// ReviewerErrorFailed: the runner returned an error on every attempt.
+	ReviewerErrorFailed ReviewerErrorCode = "failed"
+)
+
+// ReviewerErrorCodes are the values of ReviewerErrorCode, in order.
+var ReviewerErrorCodes = []ReviewerErrorCode{
+	ReviewerErrorBudgetExhausted, ReviewerErrorTimeout, ReviewerErrorInvalidOpinion, ReviewerErrorFailed,
+}
+
+// Valid reports whether v is one of ReviewerErrorCodes.
+func (v ReviewerErrorCode) Valid() bool {
+	switch v {
+	case ReviewerErrorBudgetExhausted, ReviewerErrorTimeout, ReviewerErrorInvalidOpinion, ReviewerErrorFailed:
+		return true
+	}
+	return false
+}
+
+// ReviewerFailure is why a seat produced no opinion: a closed code callers branch on, and a message for people.
+type ReviewerFailure struct {
+	Code    ReviewerErrorCode `json:"code"`
+	Message string            `json:"message,omitempty"`
+}
+
 // ReviewDisagreementKind names what the reviewers disagreed about.
 type ReviewDisagreementKind string
 
@@ -179,13 +213,14 @@ type ReviewOpinion struct {
 
 // ReviewerOutcome is how one seat ended, with its opinion when it completed.
 type ReviewerOutcome struct {
-	Reviewer   ReviewPanelReviewer `json:"reviewer"`
-	Status     ReviewerStatus      `json:"status"`
-	Attempts   int                 `json:"attempts"`
-	Error      string              `json:"error,omitempty"`
-	Opinion    *ReviewOpinion      `json:"opinion,omitempty"`
-	StartedAt  time.Time           `json:"started_at"`
-	FinishedAt time.Time           `json:"finished_at"`
+	Reviewer ReviewPanelReviewer `json:"reviewer"`
+	Status   ReviewerStatus      `json:"status"`
+	Attempts int                 `json:"attempts"`
+	// Failure is set when the seat did not complete.
+	Failure    *ReviewerFailure `json:"failure,omitempty"`
+	Opinion    *ReviewOpinion   `json:"opinion,omitempty"`
+	StartedAt  time.Time        `json:"started_at"`
+	FinishedAt time.Time        `json:"finished_at"`
 }
 
 // ReviewCriterionTally is the panel's vote on one criterion.
