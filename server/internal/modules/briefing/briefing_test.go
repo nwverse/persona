@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -584,4 +585,113 @@ func TestFoldBriefDirectionKeepsEveryOwnerWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGapNormalizationWaitsValidationAndLaterRouteGuards(t *testing.T) {
+	// 1. Blank/whitespace and "?" coverage gap reasons merge and never push len(d.Gaps) past DayReasons;
+	// inverted gap spans (To < From) do not subtract from valid gap minutes.
+	h := newFakeHost(t)
+	now := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	start := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	h.dayRecap.recs = []modapi.BriefDayRecording{
+		{
+			ID: "r1", Part: 1, StartedAt: start, Duration: 18000, Chars: 100,
+			SpanStart: start, SpanEnd: now, HasCoverage: true, CoverageTo: 18000,
+			Gaps: []modapi.BriefDayCoverageGap{
+				{From: 0, To: 600, Reason: ""},             // 10m unknown
+				{From: 600, To: 720, Reason: "   "},        // 2m unknown
+				{From: 720, To: 840, Reason: "?"},          // 2m unknown -> total 14m, count 3
+				{From: 900, To: 1800, Reason: "offline"},   // 15m
+				{From: 2400, To: 1800, Reason: "offline"},  // inverted (-10m): must not reduce 15m to 5m
+				{From: 3000, To: 4200, Reason: "muted"},    // 20m
+				{From: 4500, To: 5400, Reason: "call"},     // 15m
+				{From: 5500, To: 6300, Reason: "sleep"},    // 13m
+				{From: 6400, To: 7060, Reason: "charging"}, // 11m
+				{From: 7200, To: 7500, Reason: "tiny"},     // 5m (7th distinct reason -> folded)
+			},
+		},
+		{
+			ID: "r2", Part: 2, StartedAt: start, Duration: 18000, Chars: 100,
+			SpanStart: start, SpanEnd: now, HasCoverage: true, CoverageTo: 18000,
+			Gaps: []modapi.BriefDayCoverageGap{
+				{From: 0, To: 600, Reason: "?"}, // duplicate of part 1's [0,600] "" gap
+			},
+		},
+	}
+	if err := (Module{}).Register(h); err != nil {
+		t.Fatal(err)
+	}
+	day := h.facts.Runner.Day(context.Background(), now, time.UTC)
+	if len(day.Gaps) > DayReasons {
+		t.Fatalf("len(day.Gaps) = %d, exceeds DayReasons (%d): %+v", len(day.Gaps), DayReasons, day.Gaps)
+	}
+	unknownCount := 0
+	offlineMin := 0
+	for _, g := range day.Gaps {
+		if g.Reason == "?" {
+			unknownCount++
+			if g.Count != 3 || g.Minutes != 14 {
+				t.Fatalf("merged '?' gap = %+v, want Count=3 Minutes=14", g)
+			}
+		}
+		if g.Reason == "offline" {
+			offlineMin = g.Minutes
+		}
+	}
+	if unknownCount != 1 || offlineMin != 15 {
+		t.Fatalf("unknownCount=%d offlineMin=%d, want 1 and 15 (gaps=%+v)", unknownCount, offlineMin, day.Gaps)
+	}
+
+	// 2. check rejects unknown fields and trailing JSON; FoldDirection breaks ties by (TodoID, InteractionID) tuple.
+	for _, bad := range []string{
+		`{"stalled_minutes":20,"silent_minutes":120,"orphan_minutes":10,"card_minutes":3,"max_rows":15,"stalled":5}`,
+		`{"stalled_minutes":20,"silent_minutes":120,"orphan_minutes":10,"card_minutes":3,"max_rows":15}{}`,
+		`null {}`,
+	} {
+		if _, err := check(json.RawMessage(bad)); err == nil {
+			t.Fatalf("check accepted invalid JSON %s", bad)
+		}
+	}
+	dir := modapi.BriefDirection{
+		Waits: []modapi.BriefWait{
+			{Kind: "stalled", Since: now, TodoID: "todo_10", InteractionID: "a"},
+			{Kind: "stalled", Since: now, TodoID: "todo_1", InteractionID: "z"},
+		},
+	}
+	Defaults().FoldDirection(&dir)
+	if dir.Waits[0].TodoID != "todo_1" {
+		t.Fatalf("FoldDirection tie-break inverted TodoID order: %+v", dir.Waits)
+	}
+
+	// 3. handleLater rejects multi-value / empty-first RoleHeader with 403 and blank IDs with 409 without hitting LaterPort.
+	called := false
+	runner := newRunner(h)
+	runner.later = laterFunc(func(_ context.Context, id string) (bool, error) {
+		called = true
+		return id == "q1", nil
+	})
+	for _, roles := range [][]string{{"", "answer"}, {"full", "answer"}} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/later/q1/handled", nil)
+		req.SetPathValue("id", "q1")
+		req.Header[assistantwire.RoleHeader] = roles
+		rec := httptest.NewRecorder()
+		runner.handleLater(rec, req)
+		if rec.Code != http.StatusForbidden || called {
+			t.Fatalf("roles=%v: status=%d called=%v, want 403 and false", roles, rec.Code, called)
+		}
+	}
+	blankReq := httptest.NewRequest(http.MethodPost, "/api/v1/later/%20/handled", nil)
+	blankReq.SetPathValue("id", "   ")
+	blankRec := httptest.NewRecorder()
+	runner.handleLater(blankRec, blankReq)
+	if blankRec.Code != http.StatusConflict || called {
+		t.Fatalf("blank id: status=%d called=%v, want 409 and false", blankRec.Code, called)
+	}
+}
+
+type laterFunc func(context.Context, string) (bool, error)
+
+func (fn laterFunc) Handle(ctx context.Context, id string) (bool, error) { return fn(ctx, id) }
+func (laterFunc) Rows(context.Context, string, string, time.Time, int) ([]modapi.BriefBoardRow, int) {
+	return nil, 0
 }
