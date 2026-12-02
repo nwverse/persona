@@ -28,7 +28,7 @@ func TestUpdatePlanTaskKeepsNotesAddedAfterPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	task.Placement = &placement{Choice: task.Machine, Reason: task.Why}
+	task.Placement = &placement{Status: placementStatusChosen, Target: task.Machine, Choice: task.Machine, SessionID: "s1", Reason: task.Why}
 	task.noteWhy("The engine used its default launcher")
 	task.noteWhy("Ultracode was skipped")
 	s.updatePlanTask(ctx, plan.ID, 0, task)
@@ -41,7 +41,7 @@ func TestUpdatePlanTaskKeepsNotesAddedAfterPlacement(t *testing.T) {
 	if got.Why != task.Why {
 		t.Fatalf("stored why = %q, want %q", got.Why, task.Why)
 	}
-	if p := got.Placement; p == nil || p.Choice != task.Machine || p.Reason != task.Placement.Reason {
+	if p := got.Placement; p == nil || p.Status != placementStatusChosen || p.Choice != task.Machine || p.SessionID != "s1" || p.Reason != task.Placement.Reason {
 		t.Fatalf("stored placement = %+v, want %+v", p, task.Placement)
 	}
 }

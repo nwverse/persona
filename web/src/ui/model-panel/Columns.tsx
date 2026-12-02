@@ -18,7 +18,7 @@ import { SpeedMark } from "./SpeedMark";
 export const SAVED_SIDE = "\nsaved";
 
 const ENTRY =
-  "flex min-h-8 w-full min-w-0 items-center gap-2 rounded-control px-2.5 py-1 text-left text-meta outline-none transition-colors duration-150 enabled:hover:bg-hover-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed";
+  "flex min-h-8 w-full min-w-0 shrink-0 items-center gap-2 rounded-control px-2.5 py-1 text-left text-meta outline-none transition-colors duration-150 enabled:hover:bg-hover-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed";
 
 export function LevelColumn({ row, disabled, onLevel, all }: {
   /** The model under the pointer, else the one that runs, else the list's first; none: nothing to show. */
@@ -129,7 +129,7 @@ export function AxisColumn({ axis, title, options, selected, frozen, saved, save
   onSelect: (id: string) => void;
 }) {
   return (
-    <div role="group" aria-label={title} data-panel-axis={axis} className="flex w-[148px] shrink-0 flex-col gap-px overflow-y-auto overscroll-contain border-r border-line p-1.5">
+    <div role="group" aria-label={title} data-panel-axis={axis} className={cx(axis === "runtime" ? "w-[160px]" : "w-[148px]", "flex shrink-0 flex-col gap-px overflow-y-auto overscroll-contain border-r border-line p-1.5")}>
       <div className="px-2.5 pt-1 pb-1.5 text-submeta text-ink-3">{title}</div>
       {saved && (
         <button type="button" data-panel-side={SAVED_SIDE} aria-pressed={Boolean(savedOn)} disabled={frozen} onClick={onSaved} className={cx(ENTRY, savedOn && "bg-hover-2 font-medium")}>

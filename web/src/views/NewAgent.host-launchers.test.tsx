@@ -46,6 +46,7 @@ const PURPOSE = { purpose: { id: "agent.new", effective: { provider: "launcher.c
 const asked: string[] = [];
 // how the list for ?host=paseo is answered: at once, after `hold` resolves, or with a failure
 let paseoReply: "ok" | "fail" | Promise<void> = "ok";
+let paseoLaunchers = PASEO;
 
 let host: HTMLDivElement;
 let root: Root;
@@ -67,6 +68,7 @@ beforeEach(() => {
   launched.length = 0;
   asked.length = 0;
   paseoReply = "ok";
+  paseoLaunchers = PASEO;
   localStorage.clear();
   localStorage.setItem("new.machine", "box");
   localStorage.setItem("new.cwd.box", "/code/app");
@@ -85,7 +87,7 @@ beforeEach(() => {
       const reply = paseoReply;
       if (reply === "fail") return json({ error: "Paseo did not answer" }, 502);
       if (reply !== "ok") await reply;
-      return json({ launchers: PASEO, default: { provider: "claude", model: "opus" } });
+      return json({ launchers: paseoLaunchers, default: { provider: "claude", model: "opus" } });
     }
     return json({ path: "/code", entries: [] });
   }));
@@ -236,6 +238,27 @@ it("opens from a read-only Agent with its folder, host-specific launcher, source
   expect(launched).toHaveLength(1);
   expect(launched[0]).toMatchObject({
     machineId: "box", cwd: "/code/checkout", launcher: "claude-sub", host: "paseo", todoId: "checkout",
+    text: expect.stringContaining('url="persona://session/box/source"'),
+  });
+});
+
+it.each([false, true])("counts the source context as a Codex first message (removed: %s)", async (removed) => {
+  paseoLaunchers = PASEO.map((entry) => entry.name === "codex-cpa" ? { ...entry, prompt_optional: false } : entry);
+  await open({ ...continuation, launcher: "codex-cpa" });
+  expect(button(t("newagent.start")).disabled).toBe(false);
+
+  if (removed) {
+    act(() => q<HTMLButtonElement>("[data-new-agent-forward] button")!.click());
+    const reason = q('[data-testid="new-agent-start-reason"]');
+    expect(reason?.getAttribute("data-blocker-code")).toBe("prompt_required");
+    expect(button(t("newagent.start")).getAttribute("aria-describedby")).toBe(reason?.id);
+    expect(button(t("newagent.start")).disabled).toBe(true);
+    return;
+  }
+
+  start();
+  expect(launched).toHaveLength(1);
+  expect(launched[0]).toMatchObject({ launcher: "codex-cpa", inlinePrompt: true, todoId: "checkout",
     text: expect.stringContaining('url="persona://session/box/source"'),
   });
 });

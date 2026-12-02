@@ -1262,9 +1262,14 @@ the old Hub's release. A built-in Manager running as a separate service drains o
 at the same journal before opening its database. While clients reconnect, the Hub replays progress with only the
 opaque attempt ID, phase, and percentage.
 
-The Hub confirms its own switch and the built-in Manager's machines independently of standalone Managers.
-Standalone Managers can then obtain the confirmed package and act on their local install journals. Their machines
-can reconnect during that separate trial. See [Standalone Manager controlled updates](../assistant/managers.md#standalone-manager-controlled-updates).
+The Hub confirms the switch once it is listening, its database answers, and the local built-in Manager has connected
+on the new version if one is configured. Node reconnects are recorded separately and can happen later. Standalone
+Managers can then obtain the confirmed package and act on their local install journals.
+See [Standalone Manager controlled updates](../assistant/managers.md#standalone-manager-controlled-updates).
+
+The Edge gives both a hot handoff and a cold controlled start the maintenance window. The candidate checks how
+much time remains after the backup and before it acquires `may_commit`, while program rollback is still available.
+A healthy committed slot keeps serving if confirmation takes longer than the Edge's confirmation timer.
 
 The private `controlled-upgrade/backups/` directory retains the three newest complete cutover backups. Each
 snapshot has one custom-format PostgreSQL archive per affected database, the local configuration and key files

@@ -1190,8 +1190,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// This path is called by the manager's delivery queue. The separate
 		// method prevents older nodes from ignoring the idle-only guard.
 		id := n.resolveSessionAlias("session.send", p.SessionID)
-		if !n.a2aIdleSession(ctx, id, p.A2AWakeOnSend, true) {
-			return nil, a2aBusy()
+		if err := n.a2aSessionReady(ctx, id, p.A2AWakeOnSend, true); err != nil {
+			return nil, err
 		}
 		return n.handleMethod(context.WithValue(ctx, a2aIdleKey{}, p.A2AWakeOnSend), "session.send", params)
 	}

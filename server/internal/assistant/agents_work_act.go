@@ -206,6 +206,11 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	if unsupportedUserWait(w) {
 		return
 	}
+	// An unlinked orphan session inside a Persona-allocated dedicated task workspace whose
+	// to-do is already closed or has another active linked agent must not open Needs-You cards.
+	if s.isSupersededWorkspaceOrphan(ctx, machine, c) {
+		return
+	}
 	// On the user: a card. Without the triage none: the session shows its error and the apps' Retry as before.
 	if w.On != proto.WaitUser || !sw.Enabled || !sw.Decide || v.isMuted(machine, c.SessionID) {
 		if w.On == proto.WaitUser && sw.Enabled && !sw.Decide && w.Link == nil && !v.isMuted(machine, c.SessionID) {

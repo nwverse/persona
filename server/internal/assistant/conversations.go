@@ -387,6 +387,7 @@ type relayBook struct {
 	st              relayState
 	saveRetry       context.Context           // a failed best-effort save, cleared by a save or reload
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
+	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
 	// drainingPhase records a working -> non-working turn transition observed while draining[id] is active so a fast
 	// turn finishing before the drain goroutine completes still triggers the next queued message. In memory.
