@@ -135,8 +135,8 @@ The app acts on it while its window is closed to the tray.
 
 - **Bridge** (`spec/desktop-bridge.d.ts`, additive): `setLive({call?: {name, muted}, recording?: {name, paused}, offers: {call,
   meeting}})` and `onLiveAction(callback)`. The page side is `web/src/lib/desktop-live.ts`: the voice module sets the call as
-  the tab title and media controls follow it (`modules/voice/outside.ts`), the recorder sets the recording
-  (`modules/recording/meetings/recorder.ts`), and the shell's `DesktopLiveOffers` sets the offers from the modules that are
+  the tab title and media controls follow it (`modules/voice/outside.ts`), the recorder sets the recording once it records
+  (`modules/recording/meetings/recorder.ts`: not while it starts, when its Stop does nothing yet), and the shell's `DesktopLiveOffers` sets the offers from the modules that are
   on (`lib/desktop-live-offers.ts`). Each is sent only on a change; a browser, and an app from before, get nothing. The app
   keeps it to the bridge's shape (`desktop/src/live.ts`: names on one line, at most 80 characters) and forgets it when the
   page's document goes (navigated, crashed, closed).
@@ -149,9 +149,12 @@ The app acts on it while its window is closed to the tray.
 - **Awake**: while a call or a recording is live, `powerSaveBlocker.start("prevent-app-suspension")` keeps the computer from
   sleeping while idle and the app from being suspended (the screen may still turn off); it stops as soon as neither is.
   Closing a MacBook's lid still puts it to sleep: nothing keeps a call or a recording going then.
-- **Quit**: while one is live, every quit (Cmd+Q, the tray, the Dock, an update's restart) asks first: "A call is on. Quit
-  Persona anyway?" (or "A meeting is being recorded…"), Quit or Cancel. Cancel keeps everything as it was: the listener is
-  the first of `before-quit` and prevents it, and the others (`quitting`, the dictation's cleanup) see `defaultPrevented`.
+- **Quit**: while one is live, every quit (Cmd+Q, the tray, the Dock) asks first: "A call is on. Quit Persona anyway?" (or
+  "A meeting is being recorded…"), Quit or Cancel. Cancel keeps everything as it was: the question (`mayQuit`) is the first
+  `before-quit` listener and prevents it, and the others (`quitting`, the dictation's cleanup, the Windows and Linux
+  installer of a downloaded update) see `defaultPrevented` and do nothing; the update installs at the quit that goes.
+  Restart to update asks the same question before it closes any window (`updater.ts`), so Cancel there keeps the call
+  and restarts nothing.
 - **Microphone prompt**: macOS asks with "Persona uses the microphone for dictation, calls and recording meetings."
   (`electron-builder.yml`); the dictation helper keeps its own.
 - **Not yet**: an incoming call as a notification with buttons, the island's call and recording rows, a tab's or the

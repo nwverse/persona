@@ -141,10 +141,11 @@ export function subscribeRecording(l: () => void): () => void {
 }
 
 // The desktop app's tray (#21379, lib/desktop-live.ts): the meeting being recorded, named as the meeting page names it,
-// and Stop Recording; nothing once it is ending, over or failed. Sent only on a change.
+// and Stop Recording, once it records (stopRecording, like the page's Stop, does nothing while it is still starting);
+// nothing once it is ending, over or failed. Sent only on a change.
 listeners.add(() => {
   const r = current;
-  const live = r && (r.phase === "starting" || r.phase === "recording" || r.phase === "paused");
+  const live = r && (r.phase === "recording" || r.phase === "paused");
   setDesktopRecording(live ? { name: r.title || t("recording.meet_meeting_now"), paused: r.phase === "paused" } : null, {
     "stop-recording": () => void stopRecording(),
   });

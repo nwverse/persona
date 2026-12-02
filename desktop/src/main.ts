@@ -75,17 +75,22 @@ function liveAction(action: DesktopLiveAction): void {
   window.webContents.send("desktop:live-action", action);
 }
 
-// First of the before-quit listeners: while a call or a recording is live, Quit asks first (Cmd+Q, the tray, the Dock,
-// an update's restart). Kept on: the others see defaultPrevented and leave everything as it was.
-app.prependListener("before-quit", event => {
-  if (quitConfirmed || !live.busy()) return;
+/** Whether the app may quit now: always, unless a call or a recording is live, when the person is asked first and Quit
+ *  is remembered (so the quit that follows does not ask again). */
+function mayQuit(): boolean {
+  if (quitConfirmed || !live.busy()) return true;
   const now = live.get();
   const words = quitWords ?? { call: "A call is on. Quit Persona anyway?", recording: "A meeting is being recorded. Quit Persona anyway?", detail: "Quitting ends it.", quit: "Quit", cancel: "Cancel" };
   const choice = dialog.showMessageBoxSync({ type: "warning", message: now.call ? words.call : words.recording, detail: words.detail, buttons: [words.quit, words.cancel], defaultId: 1, cancelId: 1 });
-  if (choice === 0) {
-    quitConfirmed = true;
-    return;
-  }
+  quitConfirmed = choice === 0;
+  return quitConfirmed;
+}
+
+// First of the before-quit listeners: while a call or a recording is live, Quit asks first (Cmd+Q, the tray, the Dock;
+// Restart to update asks before it closes anything: updater.ts). Kept on: the others see defaultPrevented and leave
+// everything as it was.
+app.prependListener("before-quit", event => {
+  if (mayQuit()) return;
   event.preventDefault();
   quitting = false;
 });
@@ -678,6 +683,7 @@ else {
     const updates = installAutoUpdate({
       changed: state => { updateItems = updateMenu(state, strings); tray?.setUpdate(updateItems); },
       prepareQuit: () => { quitting = true; },
+      mayQuit,
     });
     const saved = await store().read<{ hub?: string; island?: boolean; pins?: Record<string, string> }>();
     if (saved?.pins && typeof saved.pins === "object" && !Array.isArray(saved.pins)) {
