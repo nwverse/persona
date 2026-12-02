@@ -323,6 +323,7 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 	n.mu.Lock()
 	n.larkCfg.Gates[0].Rules = []proto.LarkRule{
 		{Method: "GET", Path: "/**", Action: "allow"},
+		{Method: "DELETE", Path: "/forbidden", Action: "deny"},
 	}
 	n.mu.Unlock()
 
@@ -455,8 +456,17 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("runtime guest never auto-allows bash or gate reads and denies non-guest MCP tools", func(t *testing.T) {
-		for _, cmd := range []string{"git status", "ex GET /me"} {
+	t.Run("runtime guest enforces gate deny rules, never auto-allows bash or gate reads, and denies non-guest MCP tools", func(t *testing.T) {
+		for _, cmd := range []string{"ex DELETE /forbidden", "cat /proc/1/environ"} {
+			res, asked := askBash(t, rtGuestSID, proto.ModeBypass, cmd)
+			if len(asked) != 0 {
+				t.Fatalf("runtime guest denied command %q got %d approval cards, want 0 (res=%+v)", cmd, len(asked), res)
+			}
+			if res.Allow == nil || *res.Allow || res.Reason != "gate_rule" {
+				t.Fatalf("runtime guest denied command %q resolution = %+v, want hard deny gate_rule", cmd, res)
+			}
+		}
+		for _, cmd := range []string{"git status", "ex GET /me", `ex POST /conversations/example/messages '{"text":"hi"}'`} {
 			_, asked := askBash(t, rtGuestSID, proto.ModeBypass, cmd)
 			if len(asked) != 1 {
 				t.Fatalf("runtime guest command %q got %d approval cards, want 1", cmd, len(asked))
