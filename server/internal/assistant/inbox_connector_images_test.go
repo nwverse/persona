@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"fmt"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"testing"
 	"time"
@@ -45,5 +46,44 @@ func TestCompletedConnectorMoveGainsPreviewWithoutReopening(t *testing.T) {
 	}
 	if changed = h.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now); len(changed) != 0 {
 		t.Fatal("same completed media changed again")
+	}
+}
+
+func TestConnectorImageDoneDelivery(t *testing.T) {
+	for _, incomingDone := range []string{connectorwire.DoneRead, connectorwire.DoneReplied} {
+		for _, alreadyDone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/completed=%t", incomingDone, alreadyDone), func(t *testing.T) {
+				h := newInboxHub(t)
+				now := time.Now()
+				h.inbox.mu.Lock()
+				defer h.inbox.mu.Unlock()
+				move := thing("om_example", now.Add(-time.Hour))
+				h.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now)
+				item := openItems(h)[0]
+				if alreadyDone {
+					item.done(now.Add(-time.Minute), "user")
+				}
+				count, read, last := item.Count, item.Read, item.Last
+				var doneAt time.Time
+				if item.DoneAt != nil {
+					doneAt = *item.DoneAt
+				}
+				move.Done = incomingDone
+				move.PreviewMedia = []connectorwire.ThreadMedia{{Kind: "image", Ref: "om_example/img_example"}}
+				changed := h.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now)
+				if len(changed) != 1 || changed[0] != item || len(item.Connector.PreviewMedia) != 1 {
+					t.Fatalf("Done delivery lost media: changed=%d media=%+v", len(changed), item.Connector.PreviewMedia)
+				}
+				if item.DoneAt == nil || item.Count != count || item.Last != last || len(openItems(h)) != 0 {
+					t.Fatal("completion or identity changed")
+				}
+				if alreadyDone && (!item.DoneAt.Equal(doneAt) || item.Read != read) {
+					t.Fatal("completed receipt was changed")
+				}
+				if got := h.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now); len(got) != 0 {
+					t.Fatal("same Done delivery changed again")
+				}
+			})
+		}
 	}
 }

@@ -35,3 +35,36 @@ it("exposes a retry after image decoding fails",async()=>{
  expect(host.querySelector("img")).toBeNull();
  await act(async()=>host.querySelector("button")!.click());expect(mocks.blob).toHaveBeenCalledTimes(2);
 });
+
+it("does not download a mounted picture until it enters the viewport",async()=>{
+ let intersect: IntersectionObserverCallback=()=>{};
+ vi.stubGlobal("IntersectionObserver",class {
+  constructor(callback: IntersectionObserverCallback){intersect=callback;}
+  observe(){} disconnect(){}
+ });
+ mocks.blob.mockResolvedValue(new Blob(["image"]));
+ try {
+  await draw();expect(mocks.blob).not.toHaveBeenCalled();
+  await act(async()=>intersect([{isIntersecting:false} as IntersectionObserverEntry],{} as IntersectionObserver));
+  expect(mocks.blob).not.toHaveBeenCalled();
+  await act(async()=>intersect([{isIntersecting:true} as IntersectionObserverEntry],{} as IntersectionObserver));
+  expect(mocks.blob).toHaveBeenCalledTimes(1);
+  expect(host.querySelector("img")?.src).toBe("blob:example-image");
+  await act(async()=>intersect([{isIntersecting:true} as IntersectionObserverEntry],{} as IntersectionObserver));
+  expect(mocks.blob).toHaveBeenCalledTimes(1);
+ } finally {vi.unstubAllGlobals();}
+});
+
+it("does not start a download when a hidden picture is unmounted",async()=>{
+ mocks.blob.mockResolvedValue(new Blob(["image"]));
+ let intersect: IntersectionObserverCallback=()=>{};
+ vi.stubGlobal("IntersectionObserver",class {
+  constructor(callback: IntersectionObserverCallback){intersect=callback;}
+  observe(){} disconnect(){}
+ });
+ try {
+  await draw();await act(async()=>root.render(null));
+  await act(async()=>intersect([{isIntersecting:true} as IntersectionObserverEntry],{} as IntersectionObserver));
+  expect(mocks.blob).not.toHaveBeenCalled();
+ } finally {vi.unstubAllGlobals();}
+});

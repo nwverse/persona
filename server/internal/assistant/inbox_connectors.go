@@ -141,6 +141,19 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 	})
 	for _, t := range things {
 		open, done := index.openFor(t.Thread)
+		// Media enriches an exact saved move even when Done or a selected recovery
+		// takes an early return below. Completion and unread/count state stay intact.
+		for _, item := range []*InboxItem{open, done, selected[move{t.Thread, t.Last}]} {
+			if item == nil || item.Connector == nil || item.Last != t.Last || len(t.PreviewMedia) == 0 ||
+				slices.Equal(item.Connector.PreviewMedia, t.PreviewMedia) {
+				continue
+			}
+			b.roundWrite(item)
+			item.Connector.PreviewMedia = slices.Clone(t.PreviewMedia)
+			if !containsItem(changed, item) {
+				changed = append(changed, item)
+			}
+		}
 		if exact := selected[move{t.Thread, t.Last}]; exact != nil {
 			if exact.Last != t.Last {
 				continue // ordinary activity already advanced this recovered row in the same batch
@@ -152,7 +165,9 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				if scoped && exact.DoneAt == nil {
 					exact.Connector.Replay = true
 				}
-				changed = append(changed, exact)
+				if !containsItem(changed, exact) {
+					changed = append(changed, exact)
+				}
 			}
 			if exact.DoneAt != nil {
 				continue // recovery must not reopen an already handled selected activity
@@ -211,10 +226,10 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 					changed = append(changed, open)
 				}
 			}
-			// Enrich the same move after an upgrade without counting it as a new message.
-			if open.Connector != nil && open.Last == t.Last && !slices.Equal(open.Connector.PreviewMedia, t.PreviewMedia) {
+			// An open move can also lose its media; positive projections were copied above.
+			if open.Connector != nil && open.Last == t.Last && len(t.PreviewMedia) == 0 && len(open.Connector.PreviewMedia) > 0 {
 				b.roundWrite(open)
-				open.Connector.PreviewMedia = slices.Clone(t.PreviewMedia)
+				open.Connector.PreviewMedia = nil
 				if !containsItem(changed, open) {
 					changed = append(changed, open)
 				}
@@ -232,16 +247,6 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				}
 			}
 			continue
-		}
-		// Completed rows also gain newly available media for their exact saved move.
-		// Do not reopen, recount or mark them unread during an upgrade.
-		if done != nil && done.Connector != nil && done.Last == t.Last && len(t.PreviewMedia) > 0 &&
-			!slices.Equal(done.Connector.PreviewMedia, t.PreviewMedia) {
-			b.roundWrite(done)
-			done.Connector.PreviewMedia = slices.Clone(t.PreviewMedia)
-			if !containsItem(changed, done) {
-				changed = append(changed, done)
-			}
 		}
 		// Nothing open: only a move not yet seen, unread, recent, starts an item.
 		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.Last == t.Last || !t.At.After(done.UpdatedAt)) {

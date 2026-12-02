@@ -147,10 +147,13 @@ One poll's search may page through a lot (tenants with many large groups): `--pa
 
 For everyday Inbox readers, standalone image messages expose typed `media` on conversation messages and
 `preview_media` on the Inbox connector block. Web shows a thumbnail and reuses the full-size image viewer.
-Loading and failure remain visible; Retry requests the image again. Older clients ignore these optional fields.
+Loading and failure remain visible; Retry requests the image again. The authenticated image download starts when
+the tile intersects the viewport, so mounted rows clipped by collapsed sections or outside the scroll view do not
+fetch images. Browsers without IntersectionObserver keep the existing immediate-load fallback. Older clients ignore these optional fields.
 The same message can gain preview media after an upgrade without increasing its unread or message count.
 Retained image placeholders are upgraded locally from their saved source projection, without replaying history or
-adding CLI reads. Completed rows also gain this metadata for the exact saved message while staying completed.
+adding CLI reads. Completed rows also gain this metadata for the exact saved message while staying completed, including deliveries
+that already carry a read/replied completion receipt. Media enrichment happens before lifecycle early returns.
 
 The hub re-reads the exact source message and verifies its image key before invoking
 `im +messages-resources-download --as user`. The CLI owns authorization. A private temporary download is removed
