@@ -3,6 +3,7 @@
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { withQuoteBlock } from "../../lib/drafts";
 import type { Item, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -108,4 +109,27 @@ it("removes the sending bubble when its transcript echo arrives under StrictMode
   expect(host.querySelectorAll("[data-user-bubble]:not([data-items])")).toHaveLength(0);
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
   expect(host.querySelector('[data-user-bubble][data-items="echo-1"]')?.textContent).toContain(text);
+});
+
+it.each([false, true])("settles a five-comment reply before dense supervision pushes it past four segments (tagged: %s)", async (tagged) => {
+  const text = withQuoteBlock(Array.from({ length: 5 }, (_, i) => ({ text: `Synthetic quote ${i + 1}`, comment: { body: `Synthetic note ${i + 1}` } })), "Apply the reviewed changes");
+  captured.session = { ...captured.session, state: "working", status: "working" };
+  const render = () => root.render(<StrictMode><ChatView mid="hub" sid="c1" assistant /></StrictMode>);
+  await act(async () => render());
+  await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+  const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/messages"));
+  expect(request).toBeDefined();
+  const id = JSON.parse(request![1]!.body as string).client_msg_id as string;
+  transcript.items = [
+    { id: "quoted#0", seq: 1, role: "user", kind: "text", text, queued: true, ts: new Date().toISOString(), ...(tagged ? { client_msg_id: id } : {}) },
+    { id: "reply#0", seq: 2, role: "assistant", kind: "text", text: "Applied the changes" },
+    ...Array.from({ length: 7 }, (_, i): Item => ({ id: `supervise-${i}#0`, seq: i + 3, role: "user", kind: "text", text: "Review a synthetic task", injected: { kind: "system", state: "supervise", line: "Review a synthetic task" } })),
+  ];
+  await act(async () => render());
+  captured.session = { ...captured.session, state: "unread", status: "done" };
+  await act(async () => render());
+  expect(host.querySelectorAll("[data-user-bubble]:not([data-items])")).toHaveLength(0);
+  expect(host.querySelectorAll('[data-user-bubble][data-items="quoted#0"]')).toHaveLength(1);
+  expect(host.textContent?.match(/Synthetic quote [1-5]/g)).toHaveLength(5);
+  expect(host.textContent).not.toContain("未返回正文");
 });

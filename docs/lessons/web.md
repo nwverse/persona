@@ -1795,3 +1795,11 @@ and use the existing message outline when the passage cannot be matched in the d
 ## Keep active rolling text in flex flow inside `<button>`
 
 In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
+
+## Reconcile queue ownership when dispatch metadata arrives (#20181)
+
+A queue push can arrive before a local send learns the queue that preceded its POST. Revisit unmatched server rows
+when the local candidates change, even if the queue snapshot is unchanged. Compare occurrence counts with the queue
+at dispatch so an older equal message never settles a new send. Transcript reconciliation must also inspect every
+loaded user segment: background supervision can push a real message beyond an arbitrary tail window before React
+observes its echo. Preserve exact `client_msg_id` matches and one-copy-per-send matching for untagged transcripts.
