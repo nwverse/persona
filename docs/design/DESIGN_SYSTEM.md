@@ -508,7 +508,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   Failed · Tap to Retry, a thin accent bar along the bottom while it waits or uploads, and the photos' ✕ at the top
   corner (hit through `tapTargetOutset(.all)`). Up to 10, three uploading at once; a tap on a failed card tries again. Send waits for them as for a video.
 - Web attachments (#15408): photos and remote files share one wrapping strip above the field with an 8 px gap.
-  The 52 px tiles use the card radius and an inset `line` border. A 1 px frame leaves the border visible around
+  The 52 px tiles use the control radius (8 px) and an inset `line` border: the strip sits on the composer card's 6 px
+  padding, so the tiles' corners are concentric with the card's 14 px ones; the picture inside its 1 px frame takes 7 px.
+  Quote, forward and pasted-text bars there take the control radius too (the 2026-12-02 radius pass). A 1 px frame leaves the border visible around
   white screenshots. Photos open in the markup editor. Remote files reuse the Files panel glyphs and show size,
   upload progress, or a retry action. Both use the tray's circular `touch-hit-corner` remove control, visible on
   hover, keyboard focus, and touch. The strip takes up no room when empty. `FileTiles` loads its tile body on the
@@ -556,9 +558,10 @@ on-demand model panel, not the everyday Assistant home (#6887).
   while waiting. Fresh results preserve the selected identity while it is available.
 - Editing state (web, #4503): editing the last message puts its words and quotes back into the box under a one-line bar at the box's top, above the context chips and quote bars. The bar has an accent pencil, **Editing last message** (`ink-2`, medium), a truncating hint (`ink-3`, precise pointers only) and a × with the quote bar's 24 px look. It is the only sign of the state, and the text field stays the same field. The irreversible step (the rewind) waits for an explicit send, which the bar's hint names. Esc or × leaves with nothing changed (`docs/web/web.md` "Pages", **Edit last message**).
 - Queued messages (web, #5327): drawn as cindy's pending queue at the owner's request (where cindy and the older design
-  differ, cindy wins for this area). They sit in the composer's `top` slot: a tab on the card's top edge (the owner, 2026-12-02),
-  16 px narrower than the card on each side, its top corners 12 px round, a `line` border on its top and sides, and its
-  foot tucked 4 px under the card's edge, so the queue reads as part of the composer without widening it. List: at
+  differ, cindy wins for this area). They sit in the composer's `top` slot: a tab on the card's top edge (the owner, 2026-12-02):
+  a surface beside the card, so its top corners take the card radius (`--radius-card`, 14 px), and one radius narrower
+  on each side, so its sides rise where the card's corners end; a `line` border on its top and sides, and its foot
+  tucked 4 px under the card's edge, so the queue reads as part of the composer without widening it. List: at
   most 196 px, then it scrolls; padding 4 px sides, 6 px top. Row: 8 px radius, 2 px vertical padding, 6 px gap, one
   line of 13 px / 1.25 text, `ink-2` at rest and `ink` with the `hover` fill while hovered or focused; no visible
   number (labels carry the index). Left, a 20 px drag handle (`grip` icon, 12 px, `ink-3`) shown with the row's actions;

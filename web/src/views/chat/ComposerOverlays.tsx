@@ -296,7 +296,7 @@ function PastedChip({ text, onRemove, onExpand }: { text: string; onRemove: () =
   const label = t("chat-composeroverlays.pasted_chip", { count: text.length });
   return (
     <span data-pasted-chip className={cx(
-      "inline-flex h-6.5 max-w-full items-center gap-1 rounded-[8px] border px-2 text-label transition-colors",
+      "inline-flex h-6.5 max-w-full items-center gap-1 rounded-control border px-2 text-label transition-colors",
       pop.open ? "border-accent/40 bg-accent-tint text-accent-ink" : "border-line bg-inset text-ink-2 hover:bg-hover",
     )}>
       <button ref={pop.anchorRef} type="button" aria-expanded={Boolean(pop.open)} aria-haspopup="dialog"

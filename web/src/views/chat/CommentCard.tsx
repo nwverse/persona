@@ -298,7 +298,7 @@ export function CommentsChip({ draftKey, comments, onRemove, onAddImages }: {
   ) : null;
 
   return (
-    <div className="flex items-center px-0.5 pt-0.5" data-comment-chip-row>
+    <div className="flex items-center" data-comment-chip-row>
       <button
         ref={chipRef}
         type="button"

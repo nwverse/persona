@@ -1064,10 +1064,11 @@ export const Composer = memo(function Composer({
 
       {pill && <Suspense fallback={null}><ComposerOverlay text={pill} onFill={() => fillSuggestion(pill)} onSend={suggestionRisky ? undefined : () => { setSentPill(pill); void submit([pill]); }} /></Suspense>}
 
-      {/* a tab on the card's top edge (the owner, 2026-12-02): narrower than the card, its top corners round, its foot
-          tucked under the card's edge; nothing drawn yet (its chunk on the way), nothing shown either */}
+      {/* a tab on the card's top edge (the owner, 2026-12-02), its foot tucked under the card's edge: a surface beside
+          the card, so its top corners take the card's radius, and it is one radius narrower on each side, so its sides
+          rise where the card's corners end; nothing drawn yet (its chunk on the way), nothing shown either */}
       {top && (
-        <div data-composer-top className="relative mx-4 -mb-1 overflow-hidden border border-b-0 border-line bg-surface/95 pb-1 backdrop-blur-md empty:hidden" style={{ borderRadius: "12px 12px 0 0" }}>
+        <div data-composer-top className="relative -mb-1 overflow-hidden border border-b-0 border-line bg-surface/95 pb-1 backdrop-blur-md empty:hidden" style={{ marginInline: "var(--radius-card)", borderRadius: "var(--radius-card) var(--radius-card) 0 0" }}>
           {top}
         </div>
       )}
@@ -1094,7 +1095,8 @@ export const Composer = memo(function Composer({
           />
         )}
         {(atts.length > 0 || files.length > 0) && (
-          <div data-composer-attachments className="flex flex-wrap items-center gap-2 px-0.5 pt-0.5 empty:hidden">
+          // on the card's 6 px padding, so a tile's control radius (8) is concentric with the card's (14)
+          <div data-composer-attachments className="flex flex-wrap items-center gap-2 empty:hidden">
             <AttachmentTiles
               attachments={atts}
               activeId={imageExpanded ? imagePreview?.id : undefined}
@@ -1106,7 +1108,7 @@ export const Composer = memo(function Composer({
           </div>
         )}
         {pastedBlocks.length > 0 && (
-          <div className="flex flex-col gap-1.5 px-0.5 pt-0.5">
+          <div className="flex flex-col gap-1.5">
             <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
               onRemove={(id) => setPastedBlocks((cur) => cur.filter((block) => block.id !== id))}
               onExpand={(id, text) => {
