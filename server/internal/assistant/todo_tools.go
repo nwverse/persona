@@ -192,6 +192,21 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 			s.logf("todo %s: read placement wait: %v", t.ID, err)
 		} else if reason := s.placementWaitReason(ctx, &task); reason != "" {
 			fmt.Fprintf(&b, "placement wait: %s\n", reason)
+		} else if task.Placement != nil && len(activeTodoAgents(t)) == 0 {
+			switch task.Placement.effectiveStatus() {
+			case placementStatusPending:
+				if target := task.Placement.attemptedMachine(); target != "" {
+					fmt.Fprintf(&b, "placement: pending on %s (no session started yet)\n", target)
+				}
+			case placementStatusFailed:
+				if t.StartError == "" {
+					if target := task.Placement.attemptedMachine(); target != "" {
+						fmt.Fprintf(&b, "placement: failed on %s (%s)\n", target, firstNonEmpty(task.Placement.Error, task.Placement.Reason, "start failed"))
+					} else {
+						fmt.Fprintf(&b, "placement: failed (%s)\n", firstNonEmpty(task.Placement.Error, task.Placement.Reason, "start failed"))
+					}
+				}
+			}
 		}
 	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))

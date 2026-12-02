@@ -345,7 +345,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	var replayCutover func()
 	if controlled != nil {
 		var err error
-		replayCutover, err = h.upd.executeControlled(*controlled)
+		replayCutover, err = h.upd.executeControlled(stop, *controlled)
 		if err != nil {
 			return err
 		}

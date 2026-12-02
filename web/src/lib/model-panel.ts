@@ -115,6 +115,8 @@ export interface PanelProvider {
   idNote?: string;
   /** Another harness that can use it too, said after the group's name ("pi can use it too"). */
   alsoNote?: string;
+  /** A direct API connection (no CLI): its channel says so, beside the gateway's CLI launcher (lib/route-axes.ts). */
+  direct?: boolean;
 }
 
 /** A setup: what a pick applies, what a favorite or a recent entry keeps. */

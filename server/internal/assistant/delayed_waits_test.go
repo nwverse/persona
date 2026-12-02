@@ -592,11 +592,11 @@ func TestReceiptRecheckRetriesReleaseFailure(t *testing.T) {
 		}
 		return nil
 	}
-	second := newServiceOn(t, f, gate)
-	copyReceiptFixtureTasks(first, second)
 	attempts, backoff, maximum := agentReachAttempts, agentReachBackoff, agentReachMax
 	agentReachAttempts, agentReachBackoff, agentReachMax = 1, time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = attempts, backoff, maximum })
+	second := newServiceOn(t, f, gate)
+	copyReceiptFixtureTasks(first, second)
 	f.mu.Lock()
 	f.sessionsFail["box"] = 100
 	f.mu.Unlock()
@@ -782,11 +782,11 @@ func TestRestoredReceiptRecheckKeepsDeadline(t *testing.T) {
 
 func TestReceiptRecheckRetainsUnreachableAgent(t *testing.T) {
 	first, f, st, w := newReceiptWaitFixture(t, time.Now().Add(-time.Second))
-	second := newServiceOn(t, f, st)
-	copyReceiptFixtureTasks(first, second)
 	attempts, backoff, maximum := agentReachAttempts, agentReachBackoff, agentReachMax
 	agentReachAttempts, agentReachBackoff, agentReachMax = 1, time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = attempts, backoff, maximum })
+	second := newServiceOn(t, f, st)
+	copyReceiptFixtureTasks(first, second)
 	f.mu.Lock()
 	f.sessionsFail["box"] = agentReachAttempts
 	f.mu.Unlock()
