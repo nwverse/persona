@@ -368,6 +368,19 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 	recalled2 := makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_recalled_group", "bot", "card", "assistant_message", "sent")
 	recalled2.RecalledAt = &recalledAt
 
+	makeReplyRow := func(at time.Time, chat, replyTo, replyInThread string) db.SentAsUser {
+		row := makeSentRow(at, "larkcli", "message_send", chat, "bot", "card", "assistant_message", "sent")
+		meta := map[string]string{"chat": chat, "identity": "bot"}
+		if replyTo != "" {
+			meta["reply_to"] = replyTo
+		}
+		if replyInThread != "" {
+			meta["reply_in_thread"] = replyInThread
+		}
+		row.Target, _ = json.Marshal(meta)
+		return row
+	}
+
 	st := &selfCheckTestStore{
 		memStore: &memStore{},
 		sentAsUser: []db.SentAsUser{
@@ -392,6 +405,11 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 			// Recalled messages -> MUST NOT recommend!
 			recalled1,
 			recalled2,
+			// Quote-reply and thread-reply rows -> MUST NOT recommend standing authorization!
+			makeReplyRow(now.Add(-1*time.Hour), "oc_reply_only_group", "om_example_parent_1", ""),
+			makeReplyRow(now.Add(-2*time.Hour), "oc_reply_only_group", "om_example_parent_2", ""),
+			makeReplyRow(now.Add(-1*time.Hour), "oc_thread_only_group", "om_example_parent_3", "true"),
+			makeReplyRow(now.Add(-2*time.Hour), "oc_thread_only_group", "", "true"),
 			// Valid verified group with BOTH assistant_message and inbox_reply -> MUST emit 2 DISTINCT recommendations!
 			makeSentRow(now.Add(-1*time.Hour), "larkcli", "message_send", "oc_dual_group", "bot", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_dual_group", "bot", "card", "assistant_message", "already_delivered"),
@@ -415,6 +433,12 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 			Connector: "larkcli", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup,
 		},
 		"oc_recalled_group": {
+			Connector: "larkcli", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup,
+		},
+		"oc_reply_only_group": {
+			Connector: "larkcli", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup,
+		},
+		"oc_thread_only_group": {
 			Connector: "larkcli", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup,
 		},
 		"oc_dual_group": {
