@@ -465,7 +465,7 @@ test('Wave 14: slab-phone contrast, sheetCard over sheetBackground, groupedTrans
 
   const todo = readEts('components/TodoWorkspacePage.ets');
   assert.match(todo, /\[Colors\.groupedTransparent,\s*0\]/);
-  assert.match(todo, /\[Colors\.grouped,\s*0\.28\]/);
+  assert.match(todo, /\[Colors\.grouped,\s*0\.48\]/);
   assert.match(todo, /\[Colors\.grouped,\s*1\]/);
 
   const exportSheet = readEts('components/ChatExportSheet.ets');
