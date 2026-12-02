@@ -48,6 +48,7 @@ type taskDetailRow struct {
 	Brief           *TaskBrief                     `json:"brief,omitempty"`
 	Supervision     *Supervision                   `json:"supervision,omitempty"`
 	Ask             *todoAsk                       `json:"ask,omitempty"`
+	DecisionReview  *decisionReview                `json:"decision_review,omitempty"`
 	Delivery        *TodoDelivery                  `json:"delivery,omitempty"`
 	Check           *TodoCheck                     `json:"check,omitempty"`
 	ResultReport    *taskResultReport              `json:"result_report,omitempty"`
@@ -129,7 +130,7 @@ func (s *Service) taskDetailRow(t listedTodo, ext bool) taskDetailRow {
 		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason,
 		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision, RuntimePhase: t.Phase, WaitState: t.WaitState,
-		Ask: t.Ask, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
+		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
 	if !ext {
 		row.Images = slices.Clone(t.Images)

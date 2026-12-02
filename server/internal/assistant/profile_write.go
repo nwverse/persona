@@ -604,6 +604,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals
 		}
+		if in.AgentCardsToOwner != nil {
+			v.AgentCardsToOwner = in.AgentCardsToOwner
+		}
 		if in.AgentAutoNaming != nil {
 			v.AgentAutoNaming = in.AgentAutoNaming
 		}

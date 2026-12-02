@@ -16,16 +16,144 @@ func conversationSendTool(name string) bool {
 	return name == "conversation_send" || slices.Contains(compat.MCPToolNames([]string{"conversation_send"}), name)
 }
 
+func conversationSendToolResult(items []proto.Item, toolUseID string) (proto.Item, bool) {
+	if strings.TrimSpace(toolUseID) == "" {
+		return proto.Item{}, false
+	}
+	for _, item := range items {
+		if item.Kind == proto.KindToolResult && item.ToolUseID == toolUseID && (item.Stored == nil || item.Stored.Complete) {
+			return item, true
+		}
+	}
+	return proto.Item{}, false
+}
+
+// parseConversationSendReceipt classifies a conversation_send tool_result text produced by toolConversationSend.
+// Only an explicit non-error "Sent to ..." receipt counts as delivered; queued, kept/Later, error, and unknown texts
+// never prove delivery.
+func parseConversationSendReceipt(res proto.Item) (delivered, queued bool, targetID string) {
+	if res.IsError {
+		return false, false, ""
+	}
+	text := strings.TrimSpace(res.Text)
+	if text == "" {
+		return false, false, ""
+	}
+	if strings.HasPrefix(text, "Kept for ") || strings.HasPrefix(text, "Queued for ") || strings.Contains(text, "is queued (") {
+		return false, true, ""
+	}
+	if !strings.HasPrefix(text, "Sent to ") {
+		return false, false, ""
+	}
+	first := text
+	if nl := strings.IndexByte(first, '\n'); nl >= 0 {
+		first = first[:nl]
+	}
+	if dot := strings.Index(first, ")."); dot > 0 {
+		if open := strings.LastIndexByte(first[:dot], '('); open >= 0 {
+			id := strings.TrimSpace(first[open+1 : dot])
+			if id != "" && !strings.ContainsAny(id, " \t\r\n") {
+				return true, false, id
+			}
+		}
+	}
+	return true, false, ""
+}
+
+func (s *Service) resolveConversationTopicTarget(ctx context.Context, resolved conversationTopicResolved, rawID string) (proto.Session, bool) {
+	rawID = strings.TrimSpace(rawID)
+	if rawID == "" || resolved.key.MachineID == "" {
+		return proto.Session{}, false
+	}
+	space := resolved.key.Space
+	target, err := s.spaceConversationOnMachine(ctx, resolved.key.MachineID, rawID, &space)
+	if err != nil || target.SessionID == "" {
+		return proto.Session{}, false
+	}
+	return target, true
+}
+
+func conversationTopicTargetMatches(rawID, fullID string) bool {
+	rawID = strings.TrimSpace(rawID)
+	fullID = strings.TrimSpace(fullID)
+	if rawID == "" || fullID == "" {
+		return false
+	}
+	return rawID == fullID || (len(rawID) >= 8 && strings.HasPrefix(fullID, rawID))
+}
+
+// normalizeConversationTopicTarget resolves a target conversation ID (including an 8+ character prefix) to its full
+// canonical session ID using the owning space's session registry or the matching conversation_send receipt.
+func (s *Service) normalizeConversationTopicTarget(ctx context.Context, resolved conversationTopicResolved, rawTarget, sourceItemID string, items []proto.Item) string {
+	rawTarget = strings.TrimSpace(rawTarget)
+	if rawTarget == "" {
+		return ""
+	}
+	if target, ok := s.resolveConversationTopicTarget(ctx, resolved, rawTarget); ok {
+		return target.SessionID
+	}
+	if sourceItemID != "" {
+		for _, item := range items {
+			if item.ID != sourceItemID || item.Kind != proto.KindToolUse || !conversationSendTool(item.ToolName) {
+				continue
+			}
+			if res, ok := conversationSendToolResult(items, item.ToolUseID); ok {
+				if delivered, _, receiptID := parseConversationSendReceipt(res); delivered && conversationTopicTargetMatches(rawTarget, receiptID) {
+					return receiptID
+				}
+			}
+			var call struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(item.ToolInput, &call) == nil {
+				if target, ok := s.resolveConversationTopicTarget(ctx, resolved, call.ID); ok && conversationTopicTargetMatches(rawTarget, target.SessionID) {
+					return target.SessionID
+				}
+			}
+			break
+		}
+	}
+	return rawTarget
+}
+
+func (s *Service) conversationTopicProofItems(ctx context.Context, resolved conversationTopicResolved, sourceItemID string) []proto.Item {
+	page, err := s.logicalHistoryPage(ctx, resolved.store, resolved.logical, historyParams{SessionID: resolved.logical.SessionID, Turns: 6, LazyImages: true})
+	if err != nil {
+		return nil
+	}
+	if sourceItemID == "" {
+		return page.Items
+	}
+	for _, item := range page.Items {
+		if item.ID == sourceItemID {
+			return page.Items
+		}
+	}
+	raw, err := s.logicalFullItem(ctx, resolved.logical, "session.item", historyParams{SessionID: resolved.logical.SessionID, ItemID: sourceItemID, LazyImages: true})
+	if err != nil {
+		return page.Items
+	}
+	var source proto.Item
+	if json.Unmarshal(raw, &source) != nil || source.Seq <= 0 {
+		return page.Items
+	}
+	from, through := source.Seq, source.Seq+10
+	scoped, err := s.logicalHistoryPage(ctx, resolved.store, resolved.logical, historyParams{
+		SessionID: resolved.logical.SessionID, From: &from, Through: &through, LazyImages: true,
+	})
+	if err != nil {
+		return page.Items
+	}
+	return scoped.Items
+}
+
 func (s *Service) conversationTopicProof(ctx context.Context, resolved conversationTopicResolved,
 	current *db.AssistantConversationTopicSnapshot, topic db.AssistantConversationTopicRow) (string, error) {
 	if topic.Status != "handed_off" {
 		return "none", nil
 	}
-	page, err := s.logicalHistoryPage(ctx, resolved.store, resolved.logical, historyParams{SessionID: resolved.logical.SessionID, Turns: 6, LazyImages: true})
-	if err != nil {
-		return "none", nil
-	}
-	return s.conversationTopicProofFromItems(ctx, resolved, current, topic, page.Items), nil
+	items := s.conversationTopicProofItems(ctx, resolved, topic.SourceItemID)
+	return s.conversationTopicProofFromItems(ctx, resolved, current, topic, items), nil
 }
 
 func (s *Service) conversationTopicProofFromItems(ctx context.Context, resolved conversationTopicResolved,
@@ -55,12 +183,12 @@ func (s *Service) conversationTopicProofFromItems(ctx context.Context, resolved 
 			}
 		}
 	}
-	if topic.TargetConversationID == "" {
+	topicTargetID := s.normalizeConversationTopicTarget(ctx, resolved, topic.TargetConversationID, topic.SourceItemID, items)
+	if topicTargetID == "" {
 		return "none"
 	}
-	space := resolved.key.Space
 	for _, item := range items {
-		if item.ID != topic.SourceItemID || item.Kind != proto.KindToolUse || !conversationSendTool(item.ToolName) || item.TS.IsZero() {
+		if item.ID != topic.SourceItemID || item.Kind != proto.KindToolUse || !conversationSendTool(item.ToolName) {
 			continue
 		}
 		var call struct {
@@ -74,13 +202,31 @@ func (s *Service) conversationTopicProofFromItems(ctx context.Context, resolved 
 		if call.Wake != nil && !*call.Wake {
 			return "queued"
 		}
-		target, err := s.spaceConversationOnMachine(ctx, resolved.key.MachineID, call.ID, &space)
-		if err != nil || target.SessionID != topic.TargetConversationID {
+		res, hasResult := conversationSendToolResult(items, item.ToolUseID)
+		if !hasResult {
 			return "none"
 		}
-		msg := relayMsg{From: resolved.logical.SessionID, Tool: "conversation_send", Text: call.Text, At: item.TS, TriedAt: item.TS}
-		arrived, err := s.relayArrived(target.MachineID, target.SessionID, msg)
-		if err == nil && arrived {
+		delivered, queued, receiptTargetID := parseConversationSendReceipt(res)
+		if queued {
+			return "queued"
+		}
+		if !delivered {
+			return "none"
+		}
+		callTarget, callOK := s.resolveConversationTopicTarget(ctx, resolved, call.ID)
+		if callOK && receiptTargetID != "" && callTarget.SessionID != receiptTargetID {
+			return "none"
+		}
+		verifiedTargetID := ""
+		switch {
+		case callOK:
+			verifiedTargetID = callTarget.SessionID
+		case receiptTargetID != "" && conversationTopicTargetMatches(call.ID, receiptTargetID):
+			verifiedTargetID = receiptTargetID
+		default:
+			return "none"
+		}
+		if verifiedTargetID == topicTargetID {
 			return "delivered"
 		}
 		return "none"

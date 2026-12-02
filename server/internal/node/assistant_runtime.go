@@ -1023,6 +1023,7 @@ func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, sess
 	if out.decision != "allow" {
 		return gateToolDenyResult(out)
 	}
+	editedApplied := editable && out.editedText != "" && (out.editedText != original || out.editedFrom != "")
 	if editable && out.editedText != "" && out.editedText != original {
 		card := out.card
 		if card.InteractionID == "" {
@@ -1034,7 +1035,38 @@ func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, sess
 	}
 	rctx, cancel := context.WithTimeout(ctx, gateToolTimeout)
 	defer cancel()
-	return runGateScript(rctx, g.Command, script, a.Args, cwd, env)
+	res := runGateScript(rctx, g.Command, script, a.Args, cwd, env)
+	if editedApplied {
+		res = appendEditedExecutionErrorNotice(res, out.editedText)
+	}
+	return res
+}
+
+func appendEditedExecutionErrorNotice(res proto.ToolResult, editedText string) proto.ToolResult {
+	if !res.IsError {
+		return res
+	}
+	notice := proto.EditedExecutionErrorNotice(editedText)
+	if notice == "" {
+		return res
+	}
+	if len(res.Content) == 0 {
+		res.Content = []proto.Content{{Type: "text", Text: notice}}
+		return res
+	}
+	res.Content = slices.Clone(res.Content)
+	for i := len(res.Content) - 1; i >= 0; i-- {
+		if res.Content[i].Type == "text" {
+			if strings.TrimSpace(res.Content[i].Text) == "" {
+				res.Content[i].Text = notice
+			} else {
+				res.Content[i].Text = strings.TrimRight(res.Content[i].Text, "\n") + "\n\n" + notice
+			}
+			return res
+		}
+	}
+	res.Content = append(res.Content, proto.Content{Type: "text", Text: notice})
+	return res
 }
 
 // gateToolDenyResult maps a non-allow larkCheckOutcome to an MCP tool result, keeping detached pending cards as

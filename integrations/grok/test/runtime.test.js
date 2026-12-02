@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -953,5 +953,99 @@ test('allowing a read-only hook without toolUseId never auto-approves a permissi
   })
   assert.equal(f.node.asked.length, 1, 'permission request without toolCallId must still prompt the user')
   assert.deepEqual(permission, { outcome: { outcome: 'cancelled' } })
+  await f.done()
+})
+
+test('memory_dir auto-approval blocks symlink escapes, kernel/lexical divergence, apply_patch, and multi-path bypasses', async (t) => {
+  const f = await fixture(t)
+  const realHome = await realpath(f.home)
+  const memReal = join(f.cwd, 'memory-real')
+  const memAlias = join(f.cwd, 'memory-link')
+  const outside = join(realHome, 'outside')
+  const outsideSub = join(outside, 'sub')
+  await mkdir(memReal, { recursive: true })
+  await mkdir(outsideSub, { recursive: true })
+  await writeFile(join(outside, 'secret.txt'), 'keep')
+  await symlink(memReal, memAlias)
+  await symlink(join(outside, 'secret.txt'), join(memReal, 'escape-file.md'))
+  await symlink(outsideSub, join(memReal, 'escape-dir'))
+  await symlink(join(outside, 'new-secret.txt'), join(memReal, 'dangling-file.md'))
+  await symlink(join(outside, 'missing-dir'), join(memReal, 'dangling-dir'))
+
+  await f.start()
+  await f.send('Write memory', { mode: 'default', memory_dir: memAlias })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+  f.node.resolve = async () => ({ allow: false })
+
+  let hookSeq = 0
+  const runHook = (toolName, toolInput) => f.acp.request('_x.ai/hooks/run', {
+    sessionId: RAW,
+    toolName,
+    toolInput,
+    toolUseId: `mem-${++hookSeq}`,
+  })
+
+  // Every escape vector must fail closed and ask the user (denied by fixture resolver).
+  const blocked = [
+    ['existing file symlink', 'write_file', { file_path: join(memAlias, 'escape-file.md') }],
+    ['symlinked directory', 'write_file', { file_path: join(memAlias, 'escape-dir', 'pwn.txt') }],
+    ['dangling file symlink', 'write_file', { file_path: join(memAlias, 'dangling-file.md') }],
+    ['dangling directory symlink', 'write_file', { file_path: join(memAlias, 'dangling-dir', 'pwn.txt') }],
+    ['kernel namei vs lexical resolve divergence', 'write_file', { file_path: `${memAlias}/escape-dir/../secret.txt` }],
+    ['apply_patch multi-file bypass', 'apply_patch', { file_path: join(memAlias, 'notes.md'), patch: `*** Update File: ${join(outside, 'secret.txt')}` }],
+    ['multi-path shadowing via path', 'write_file', { file_path: join(memAlias, 'notes.md'), path: join(outside, 'secret.txt') }],
+    ['multi-path shadowing via target_file', 'edit_file', { file_path: join(memAlias, 'notes.md'), target_file: join(outside, 'secret.txt') }],
+    ['multi-path shadowing via filePath', 'write_file', { file_path: join(memAlias, 'notes.md'), filePath: join(outside, 'secret.txt') }],
+    ['memoryDir itself', 'write_file', { file_path: memAlias }],
+    ['NUL byte in path', 'write_file', { file_path: `${join(memAlias, 'notes.md')}\0.txt` }],
+  ]
+
+  let expectedAsked = 0
+  for (const [label, toolName, toolInput] of blocked) {
+    const res = await runHook(toolName, toolInput)
+    expectedAsked++
+    assert.equal(res.decision, 'deny', `${label} must be denied when user declines`)
+    assert.equal(f.node.asked.length, expectedAsked, `${label} must prompt the user instead of auto-approving`)
+  }
+  await f.done()
+
+  // Root or relative memory_dir, and tilde paths when cwd === memoryDir, must fail closed.
+  for (const [label, memDir, filePath] of [
+    ['root memory_dir', '/', join(memReal, 'notes.md')],
+    ['relative memory_dir', 'memory-link', join(memReal, 'notes.md')],
+    ['tilde prefix when cwd === memoryDir', f.cwd, '~/escape.md'],
+  ]) {
+    const wantPrompts = f.acp.prompts.length + 1
+    await f.send(`Check ${label}`, { mode: 'default', memory_dir: memDir })
+    await until(`prompt starts for ${label}`, () => f.acp.prompts.length === wantPrompts)
+    const before = f.node.asked.length
+    const res = await runHook('write_file', { file_path: filePath })
+    assert.equal(res.decision, 'deny', `${label} must fail closed`)
+    assert.equal(f.node.asked.length, before + 1, `${label} must prompt the user`)
+    await f.done()
+  }
+})
+
+test('memory_dir auto-approval allows real writes via canonical realpath or relative cwd path inside symlinked memory_dir', async (t) => {
+  const f = await fixture(t)
+  const memReal = join(f.cwd, 'memory-real')
+  const memAlias = join(f.cwd, 'memory-link')
+  await mkdir(memReal, { recursive: true })
+  await symlink(memReal, memAlias)
+
+  await f.start()
+  await f.send('Write memory', { mode: 'default', memory_dir: memAlias })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+  f.node.resolve = async () => ({ allow: false })
+
+  assert.deepEqual(
+    await f.acp.request('_x.ai/hooks/run', { sessionId: RAW, toolName: 'write_file', toolInput: { file_path: join(await realpath(memReal), 'notes.md') }, toolUseId: 'ok-real' }),
+    {},
+  )
+  assert.deepEqual(
+    await f.acp.request('_x.ai/hooks/run', { sessionId: RAW, toolName: 'edit_file', toolInput: { path: 'memory-link/notes.md' }, toolUseId: 'ok-rel' }),
+    {},
+  )
+  assert.equal(f.node.asked.length, 0, 'legitimate writes inside memoryDir must auto-approve without asking')
   await f.done()
 })
