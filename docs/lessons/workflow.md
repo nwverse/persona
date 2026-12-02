@@ -381,3 +381,6 @@ Apple builds, where a cold build costs the most:
 - A managed checkout can have a canonical receipt path while Git retains registration through a symlinked home directory
   (#21187). Resolve only the registered path for comparison with the guarded checkout; do not relax the actual checkout
   or Git metadata path checks. Otherwise registration failure masks branch drift and prevents guarded task recovery.
+
+- Routed questions without offered options need one text answer in both structured normalization and final validation
+  (#21202). Preserve punctuation and line breaks; do not apply comma-separated option parsing to free text.
