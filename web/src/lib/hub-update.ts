@@ -4,6 +4,12 @@
 import { t } from "../i18n";
 import { MANAGER_HEADER } from "./manager-choice";
 import { api } from "./api";
+import type { HubUpgradeStatus } from "./hub-upgrade-wire";
+
+export type {
+  HubUpgradeAffected, HubUpgradeAttempt, HubUpgradeAttemptID, HubUpgradeCandidateID, HubUpgradeCategory,
+  HubUpgradeCheck, HubUpgradeCode, HubUpgradeEpoch, HubUpgradeNextStep, HubUpgradePhase, HubUpgradeSeverity, HubUpgradeStatus,
+} from "./hub-upgrade-wire";
 
 export interface BusyItem {
   machine_id: string;
@@ -29,6 +35,8 @@ export interface HubDevelopmentProgress {
 }
 
 export interface HubUpdateStatus {
+  /** Present when the hub has a controlled update result, attempt, or a revision that clears them. */
+  upgrade?: HubUpgradeStatus;
   /** The hub process (#19084): when it started and how many errors it logged in the last `errors_hours` hours. Absent from an older hub. */
   process?: { started_at: string; errors: number; errors_hours: number };
   can_cancel?: boolean;
@@ -88,6 +96,13 @@ export interface HubUpdateStatus {
   /** The source's newest release (`latest`) is older than this hub and the release its code contains: the source
    *  looks stopped (#8108). */
   source_behind?: boolean;
+}
+
+/** The shared status event omits details that are available only from the authorized HTTP response. */
+export interface HubUpdateEvent {
+  type: "hub_update";
+  event_seq?: number;
+  update: HubUpdateStatus;
 }
 
 export interface HubUpdateRecord {

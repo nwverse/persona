@@ -117,11 +117,26 @@ func TestInstallStateInterruptedWriteAndStaleAttempt(t *testing.T) {
 }
 
 func TestInstallStateInvalidAttemptRequiresRecovery(t *testing.T) {
-	for _, tc := range []struct{ name, replacement string }{
-		{"half-written", `{"version":1`},
-		{"unknown version", `{"version":2,"phase":"prepared"}`},
-		{"unknown phase", `{"version":1,"phase":"new_phase"}`},
-		{"record missing", ""},
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, path string)
+	}{
+		{"half-written", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte(`{"version":1`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unknown version", func(t *testing.T, path string) {
+			damageInstallRecord(t, path, func(r *installRecord) { r.Version++ })
+		}},
+		{"unknown phase", func(t *testing.T, path string) {
+			damageInstallRecord(t, path, func(r *installRecord) { r.Phase = "new_phase" })
+		}},
+		{"record missing", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -129,14 +144,7 @@ func TestInstallStateInvalidAttemptRequiresRecovery(t *testing.T) {
 			if _, err := store.Begin(testSwitchIntent(t, home)); err != nil {
 				t.Fatal(err)
 			}
-			path := store.path(attemptFile)
-			if tc.replacement == "" {
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-			} else if err := os.WriteFile(path, []byte(tc.replacement), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			tc.damage(t, store.path(attemptFile))
 			store = InstallStateAt(home)
 			status, err := store.Inspect()
 			if status.Phase() != RecoveryBlocked() || !errors.Is(err, ErrInstallState) {
@@ -150,6 +158,18 @@ func TestInstallStateInvalidAttemptRequiresRecovery(t *testing.T) {
 				t.Fatalf("another attempt replaced invalid evidence: %v", err)
 			}
 		})
+	}
+}
+
+func damageInstallRecord(t *testing.T, path string, f func(*installRecord)) {
+	t.Helper()
+	var record installRecord
+	if err := readInstallJSON(path, &record); err != nil {
+		t.Fatal(err)
+	}
+	f(&record)
+	if err := writeInstallJSON(path, record); err != nil {
+		t.Fatal(err)
 	}
 }
 
