@@ -1,3 +1,4 @@
+import { ConnectorPicture } from "./ConnectorPicture";
 // The inbox list (docs/assistant/inbox.md"App"): the section bar on top (Needs you, In progress, FYI, Done or All;
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
@@ -1019,6 +1020,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
       ) : (
         <a href={href(to)} onClick={(e) => onLinkClick(e, to, openedItemState())} aria-current={selected ? "page" : undefined} className={cx(lines, "outline-none!")}>{head}</a>
       )}
+      {!pick && !off && it.connector?.preview_media?.map((media, index) => <div key={media.ref || index} className="ml-12"><ConnectorPicture id={it.source} media={media} manager={it.manager} compact /></div>)}
       {/* what goes on under the row, in its text column: a document's row, the AI twin's draft, an Agent at work, a state of
           its own (a reply to confirm, the assistant on it, a failure) and where a to-do it became went */}
       {(first || draft || working || mark || forward) && (

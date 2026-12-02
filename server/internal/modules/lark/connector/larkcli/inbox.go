@@ -920,6 +920,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		Title:         title,
 		Sender:        latest.Sender.Name,
 		Preview:       firstLine(inboxMessageText(latest, lang)),
+		PreviewMedia:  messageImage(latest),
 		Context:       contextFor(currentMessages, history, me),
 		At:            messageTime(latest),
 		Last:          latest.MessageID,

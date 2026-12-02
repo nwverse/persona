@@ -143,6 +143,20 @@ User decision 2026-11-03: **@me, my direct chats, and new replies in topics I ta
 
 One poll's search may page through a lot (tenants with many large groups): `--page-limit` caps it, the rest continues in the next round, and the volume is measured in L4.
 
+### Inbox image display
+
+For everyday Inbox readers, standalone image messages expose typed `media` on conversation messages and
+`preview_media` on the Inbox connector block. Web shows a thumbnail and reuses the full-size image viewer.
+Loading and failure remain visible; Retry requests the image again. Older clients ignore these optional fields.
+The same message can gain preview media after an upgrade without increasing its unread or message count.
+
+The hub re-reads the exact source message and verifies its image key before invoking
+`im +messages-resources-download --as user`. The CLI owns authorization. A private temporary download is removed
+on every outcome; only passive raster images of at most 4 MiB enter the existing authenticated connector media
+cache. Web fetches bytes with authorization headers and renders a revocable blob URL, without putting credentials
+in image URLs. Images that exceed the limit, revoked resources and permission failures show a retry placeholder.
+This display path does not add image inference calls to Inbox triage or summaries.
+
 ## Gate (done in the first step)
 
 Every Bash call from the assistant goes through the PreToolUse gate in `node/larkgate.go`, which today only recognizes `ol`. Add a branch that recognizes `lark-cli`:
