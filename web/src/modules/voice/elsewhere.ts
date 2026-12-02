@@ -53,18 +53,20 @@ function start() {
   ];
 }
 
+// The first subscriber starts the reads (React subscribes after the render commits; a render may run twice or be
+// thrown away, so it starts nothing itself). start() is idempotent.
 function subscribe(l: () => void) {
+  start();
   listeners.add(l);
   return () => listeners.delete(l);
 }
 
 /** The calls going on now on the owner's other devices, the oldest first. */
 export function useCallsElsewhere(): readonly LiveCall[] {
-  start();
   return useSyncExternalStore(subscribe, () => elsewhere, () => elsewhere);
 }
 
-/** The calls on other devices as they are now (for a click's question). */
+/** The calls on other devices as they are now (for a click's question: an event handler, never a render). */
 export function callsElsewhere(): readonly LiveCall[] {
   start();
   return elsewhere;
