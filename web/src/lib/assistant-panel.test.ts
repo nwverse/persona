@@ -54,8 +54,14 @@ describe("the setup a Persona chat's next message runs on", () => {
     expect(assistantSetup(chat({ session: session({ model_pick: { launcher: "team-api", effort: "low" } }) }), info)).toEqual({ provider: "team-api", model: undefined, effort: "low", source: "pick" });
     expect(assistantSetup(chat({ isMain: true }), info)).toEqual({ provider: "claude", model: "opus", effort: "high", source: "default" });
     expect(assistantSetup(chat(), info)).toEqual({ provider: "relay", model: "claude-sonnet-5-5", effort: "medium", source: "own" });
-    // a launcher the list no longer offers is not what it runs on: the assistant's
-    expect(assistantSetup(chat({ session: session({ launcher: "gone", model: "kimi" }) }), info)).toEqual({ provider: "claude", model: undefined, effort: "medium", source: "own" });
+    // The catalog can omit a running launcher's entry.
+    expect(assistantSetup(chat({ session: session({ launcher: "gone", model: "kimi" }) }), info)).toEqual({ provider: "gone", model: "kimi", effort: "medium", source: "own" });
+  });
+
+  it("keeps a legacy Claude session's details only on its own engine", () => {
+    const c = chat({ session: session({ launcher: undefined }) });
+    expect(assistantSetup(c, info)).toMatchObject({ provider: "claude", model: "claude-sonnet-5-5", effort: "medium" });
+    expect(assistantSetup({ ...c, config: "agy" }, info)).toEqual({ provider: "agy", source: "own" });
   });
 
   it("names a Persona chat running an effort-suffixed id by its canonical model, at the effort the id carries", () => {

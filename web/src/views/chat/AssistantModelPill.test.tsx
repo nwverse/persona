@@ -142,6 +142,29 @@ const strip = () => document.querySelector<HTMLElement>("[data-pick-strip]");
 const sent = (method: string) => calls.filter((c) => c.method === method && c.url.includes("/assistant/conversations/c1/model")).map((c) => c.body ?? null);
 
 describe("a Persona chat's pill on a hub that keeps picks", () => {
+  it("keeps an Inbox conversation's model and effort when its launcher is absent from the Assistant picker", async () => {
+    Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
+    const original = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "agy", agent: "agy", assistant: true }],
+        default: { provider: "agy" },
+      }));
+      if (url.includes("/agy/models")) return Promise.resolve(json({ agent: "agy", models: [
+        { id: "gemini-4-carbon", name: "Gemini 4 Carbon", default: true, efforts: ["high"] },
+      ] }));
+      if (url.includes("/traex/models")) return Promise.resolve(json({ agent: "traex", models: [] }));
+      return original(input, init);
+    });
+    await show(chat({ origin: "inbox", archived: true, agent: "traex", launcher: "traex", model: "DeepSeek-V4.1-Flash", effort: "xhigh" }));
+    expect(pill().querySelector("[data-agent-mark]")?.getAttribute("data-agent-mark")).toBe("trae");
+    expect(pill().textContent).toContain("DeepSeek-V4.1-Flash");
+    expect(pill().querySelector("[data-pill-effort]")?.textContent).toBe("XHigh");
+    await open();
+    expect(panel.props!.state.current).toEqual({ provider: "traex", model: "DeepSeek-V4.1-Flash", effort: "xhigh" });
+  });
+
   it("shows what the main chat runs, opens the panel with its providers and says it follows the default", async () => {
     await show(chat());
     expect(pill().textContent).toContain("Opus 5.5");
