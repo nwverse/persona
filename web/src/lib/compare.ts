@@ -37,16 +37,27 @@ export function pairRows(ops: Op[]): (Op | RowChange)[] {
     while (a < ops.length && ops[a].kind === "add") a++;
     const dels = ops.slice(i, d);
     const adds = ops.slice(d, a);
-    // pair the k-th removed line with the k-th added one when both are rows of the same width
+    // pair the k-th removed line with the k-th added one when both are rows of the same width, preserving order
     const isRowPair = (k: number) => k < adds.length && dels[k].text.includes(ROW_SEP) && dels[k].text.split(ROW_SEP).length === adds[k].text.split(ROW_SEP).length;
-    const paired = new Set<number>();
-    dels.forEach((o, k) => {
-      if (!isRowPair(k)) return;
-      paired.add(k);
-      const after = adds[k].text.split(ROW_SEP);
-      out.push({ kind: "row", cells: o.text.split(ROW_SEP).map((b, j) => ({ old: b, new: after[j] })) });
-    });
-    out.push(...dels.filter((_, k) => !paired.has(k)), ...adds.filter((_, k) => !paired.has(k)));
+    let pendingDels: Op[] = [];
+    let pendingAdds: Op[] = [];
+    const flushPending = () => {
+      out.push(...pendingDels, ...pendingAdds);
+      pendingDels = [];
+      pendingAdds = [];
+    };
+    const n = Math.max(dels.length, adds.length);
+    for (let k = 0; k < n; k++) {
+      if (k < dels.length && isRowPair(k)) {
+        flushPending();
+        const after = adds[k].text.split(ROW_SEP);
+        out.push({ kind: "row", cells: dels[k].text.split(ROW_SEP).map((b, j) => ({ old: b, new: after[j] })) });
+      } else {
+        if (k < dels.length) pendingDels.push(dels[k]);
+        if (k < adds.length) pendingAdds.push(adds[k]);
+      }
+    }
+    flushPending();
     i = a;
   }
   return out;
@@ -97,8 +108,8 @@ export function hunks(ops: Op[], context = 2): Hunk[] {
       }
       if (isSameHeader(ops[end])) break;
       let j = end;
-      while (j < ops.length && !changed[j] && !isSameHeader(ops[j]) && j - end < context * 2) j++;
-      if (j < ops.length && changed[j] && !isSameHeader(ops[j]) && j - end < context * 2) end = j;
+      while (j < ops.length && !changed[j] && !isSameHeader(ops[j]) && j - end <= context * 2) j++;
+      if (j < ops.length && changed[j] && !isSameHeader(ops[j]) && j - end <= context * 2) end = j;
       else break;
     }
     let stop = end;
@@ -130,11 +141,45 @@ const linesOf = (s: string) =>
 
 type ParseXML = (s: string) => Document;
 
+function childElements(el: Element, localName: string): Element[] {
+  const out: Element[] = [];
+  for (let c = el.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType === 1 && (c as Element).localName === localName) out.push(c as Element);
+  }
+  return out;
+}
+
+function cellText(tc: Element): string {
+  const parts: string[] = [];
+  const collectRuns = (node: Element, buf: string[]) => {
+    for (let k = node.firstChild; k; k = k.nextSibling) {
+      if (k.nodeType !== 1) continue;
+      const ke = k as Element;
+      if (ke.localName === "t") buf.push(ke.textContent ?? "");
+      else if (ke.localName === "tab") buf.push("\t");
+      else if (ke.localName === "br") buf.push(" ");
+      else if (ke.localName !== "del" && ke.localName !== "instrText") collectRuns(ke, buf);
+    }
+  };
+  for (let k = tc.firstChild; k; k = k.nextSibling) {
+    if (k.nodeType !== 1) continue;
+    const ke = k as Element;
+    if (ke.localName === "del" || ke.localName === "instrText") continue;
+    const buf: string[] = [];
+    collectRuns(ke, buf);
+    const piece = buf.join("").trim();
+    if (piece) parts.push(piece);
+  }
+  return parts.join(" ");
+}
+
 /** A Word document's paragraphs (tables' cells one per line), split into pages where the document breaks them. */
 export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
   const f = zip.file("word/document.xml");
   if (!f) throw new Error(t("lib-compare.invalid_docx"));
   const doc = parse(await f.async("string"));
+  const root = doc.documentElement;
+  if (!root) throw new Error(t("lib-compare.invalid_docx"));
   const units: Unit[] = [{ label: t("lib-compare.page", { n: 1 }), lines: [] }];
   const walk = (el: Element) => {
     for (let c = el.firstChild; c; c = c.nextSibling) {
@@ -142,15 +187,8 @@ export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
       const e = c as Element;
       if (e.localName === "tbl") {
         // a table row reads as one line, its cells joined with " | ", so a change shows the row it is in
-        for (const tr of [...e.getElementsByTagName("w:tr")].filter((r) => r.parentNode === e)) {
-          const cells = [...tr.getElementsByTagName("w:tc")]
-            .filter((tc) => tc.parentNode === tr)
-            .map((tc) =>
-              [...tc.getElementsByTagName("w:t")]
-                .map((w) => w.textContent ?? "")
-                .join("")
-                .trim(),
-            );
+        for (const tr of childElements(e, "tr")) {
+          const cells = childElements(tr, "tc").map(cellText);
           if (cells.some(Boolean)) units[units.length - 1].lines.push(cells.join(ROW_SEP));
         }
       } else if (e.localName === "p") {
@@ -188,7 +226,7 @@ export async function docxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
       } else walk(e);
     }
   };
-  const body = doc.getElementsByTagName("w:body")[0] ?? doc.documentElement;
+  const body = childElements(root, "body")[0] ?? root;
   walk(body);
   return units
     .filter((u, i) => u.lines.length || i === 0)
@@ -216,7 +254,10 @@ export async function pptxUnits(zip: JSZip, parse: ParseXML): Promise<Unit[]> {
 
 /** A workbook's sheets as rows of tab-separated cells. */
 export function workbookUnits(XLSX: typeof import("xlsx"), wb: WorkBook): Unit[] {
-  return wb.SheetNames.map((name) => ({ label: t("lib-compare.sheet", { name }), lines: linesOf(XLSX.utils.sheet_to_csv(wb.Sheets[name], { FS: "\t", blankrows: false })) }));
+  return wb.SheetNames.filter((name) => Boolean(wb.Sheets?.[name])).map((name) => ({
+    label: t("lib-compare.sheet", { name }),
+    lines: linesOf(XLSX.utils.sheet_to_csv(wb.Sheets[name], { FS: "\t", blankrows: false })),
+  }));
 }
 
 /** A PDF's text page by page, lines as pdf.js sees them end. */
