@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -132,9 +133,8 @@ func DevelopmentReady(dir string, build update.Build, t devicewire.DevelopmentTa
 }
 
 // RunDevelopment normally runs the installed manager in process. Once it asks
-// for a development image, this process supervises the trial. Only a readiness
-// receipt advances Current. Losing the supervisor during a trial therefore
-// leaves service restart pointed at the previous binary.
+// for a development image, this process supervises the trial. Only readiness advances Current. After an interrupted
+// controlled trial, the install journal decides whether the previous program may start.
 func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.Writer, run func(context.Context) error, args ...string) error {
 	if work := workerDirectory(dir, build); work != "" {
 		// The supervisor holds the write end of stdin. Its abrupt exit must
@@ -254,6 +254,11 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 			if err := update.Save(statePath, s); err != nil {
 				s = before
 				return err
+			}
+			if cutover.active() {
+				if err := secretkey.SyncDir(filepath.Dir(statePath)); err != nil {
+					return err
+				}
 			}
 			if err := cutover.resolve(); err != nil {
 				return err

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
+	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
@@ -207,7 +208,7 @@ func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.
 				return cutover, err
 			}
 			s.RequiresCurrent = true
-			if err := update.Save(developmentStatePath(dir), s); err != nil {
+			if err := writeJSON(developmentStatePath(dir), s); err != nil {
 				return cutover, err
 			}
 			previous = s.Current.binary(dir)
@@ -220,6 +221,14 @@ func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.
 			if err := copyExclusive(exe, previous); err != nil {
 				return cutover, err
 			}
+			if err := secretkey.SyncDir(filepath.Dir(preimage)); err != nil {
+				return cutover, err
+			}
+		}
+	}
+	for _, path := range []string{developmentDir(dir), filepath.Dir(developmentDir(dir))} {
+		if err := secretkey.SyncDir(path); err != nil {
+			return cutover, err
 		}
 	}
 	id, err := beginManagerCutover(dir, plan, developmentBuild(candidate), from, candidate.binary(dir), candidate.SHA256, previous)

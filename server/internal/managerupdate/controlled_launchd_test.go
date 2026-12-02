@@ -186,3 +186,48 @@ func TestDevelopmentCutoverIgnoresAnOrdinaryPackage(t *testing.T) {
 		t.Fatalf("ordinary package wrote upgrade state: %v, %v", ok, err)
 	}
 }
+
+func TestInterruptedControlledGuardianRequiresARecordedRestore(t *testing.T) {
+	for _, phase := range []string{"applied", "previous_restored"} {
+		t.Run(phase, func(t *testing.T) {
+			c, p := fixture(t)
+			prepare(t, p)
+			if err := copyExclusive(p.Binary, filepath.Join(txDir(p), "previous")); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "applied" {
+				if err := replaceImage(c.Exe, p.Binary); err != nil {
+					t.Fatal(err)
+				}
+			}
+			saved := receipt(p, phase, nil)
+			saved.Controlled = true
+			if err := writeJSON(activePath(p), p); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeJSON(filepath.Join(txDir(p), "receipt.json"), saved); err != nil {
+				t.Fatal(err)
+			}
+			boots := 0
+			command := c.Command
+			c.Command = func(ctx context.Context, cmd string, args ...string) ([]byte, error) {
+				if cmd == "/bin/launchctl" && (args[0] == "bootstrap" || args[0] == "kickstart") {
+					boots++
+				}
+				return command(ctx, cmd, args...)
+			}
+			r, err := c.Run(t.Context(), p)
+			sum, hashErr := hashFile(p.Binary)
+			if err != nil || hashErr != nil {
+				t.Fatalf("inspect guardian: %v, %v", err, hashErr)
+			}
+			if phase == "applied" {
+				if r.Phase != "recovery_blocked" || boots != 0 || sum != p.BinarySHA256 {
+					t.Fatalf("lost journal granted rollback: %s, %d boots", r.Phase, boots)
+				}
+			} else if r.Phase != "rollback" || boots != 1 || sum != p.PreviousSHA256 {
+				t.Fatalf("recorded pre-commit restoration did not resume: %s, %d boots", r.Phase, boots)
+			}
+		})
+	}
+}

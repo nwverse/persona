@@ -71,20 +71,24 @@ func (c *Controller) guardianCutover(p Plan) (managerCutover, error) {
 	return managerCutover{state, status.AttemptID()}, nil
 }
 
-func (c *Controller) finishGuardianCutover(p Plan) error {
+func (c *Controller) finishGuardianCutover(p Plan, r Receipt) (Receipt, error) {
 	cutover, err := c.guardianCutover(p)
 	if err != nil {
-		return err
+		return r, err
 	}
 	if cutover.active() {
 		if err := retirePackageSelection(p.Dir); err != nil {
-			return err
+			return r, err
 		}
 		if err := cutover.resolve(); err != nil {
-			return err
+			return r, err
 		}
 	}
-	return clearActive(p)
+	if err := clearActive(p); err != nil {
+		return r, err
+	}
+	r.Phase = "confirmed"
+	return r, writeJSON(filepath.Join(txDir(p), "receipt.json"), r)
 }
 
 func retirePackageSelection(dir string) error {

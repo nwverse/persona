@@ -194,22 +194,17 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 	if e != nil {
 		return r, e
 	}
-	if saved.Phase == "confirmed" {
-		if saved.Controlled {
-			if e := c.finishGuardianCutover(p); e != nil {
-				return saved, e
-			}
-		}
-		return saved, nil
+	if saved.Phase == "confirming" && saved.Controlled {
+		return c.finishGuardianCutover(p, saved)
 	}
-	if saved.Phase == "rollback" || saved.Phase == "recovery_blocked" || (saved.Phase == "checked" && saved.Error != "") {
+	if saved.Phase == "confirmed" || saved.Phase == "rollback" || saved.Phase == "recovery_blocked" || (saved.Phase == "checked" && saved.Error != "") {
 		return saved, nil
 	}
 	pending, e = activePending(p)
 	if e != nil {
 		return r, e
 	}
-	if saved.Phase == "applied" || (saved.Phase == "checked" && pending) {
+	if saved.Phase == "applied" || saved.Phase == "previous_restored" || (saved.Phase == "checked" && pending) {
 		if !pending {
 			return r, errors.New("interrupted activation no longer owns the active transaction")
 		}
@@ -242,9 +237,6 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 	}
 	r = receipt(p, "applied", nil)
 	r.Controlled = !plan.Empty()
-	if e = writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
-		return r, e
-	}
 	var cutover managerCutover
 	if r.Controlled {
 		cutover.state = managerInstallState(p.Dir)
@@ -252,6 +244,11 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 		if e != nil {
 			return c.rollback(ctx, p, e)
 		}
+	}
+	if e = writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
+		return r, e
+	}
+	if cutover.active() {
 		if e = c.stopForCutover(ctx, p, cutover); e != nil {
 			return c.rollback(ctx, p, e)
 		}
@@ -311,14 +308,17 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 					return c.rollback(ctx, p, e)
 				}
 				r.Phase = "confirmed"
+				if r.Controlled {
+					r.Phase = "confirming"
+				}
 			}
 			if e = writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
 				return c.rollback(ctx, p, e)
 			}
+			if r.Phase == "confirming" {
+				return c.finishGuardianCutover(p, r)
+			}
 			if r.Phase == "confirmed" {
-				if r.Controlled {
-					return r, c.finishGuardianCutover(p)
-				}
 				if e := clearActive(p); e != nil {
 					log.Printf("manager update terminal marker cleanup: %v", e)
 				}
@@ -358,6 +358,8 @@ func (c *Controller) rollback(ctx context.Context, p Plan, cause error) (Receipt
 		if !permitted {
 			return c.blockGuardianRollback(ctx, p, cutover, errors.Join(cause, err))
 		}
+	} else if r.Controlled && saved.Phase != "previous_restored" {
+		return c.blockGuardianRollback(ctx, p, managerCutover{state: managerInstallState(p.Dir)}, cause)
 	}
 	if e := c.restoreManagerProgram(ctx, p, cutover, r.Controlled); e != nil {
 		return r, errors.Join(cause, e)
@@ -422,12 +424,27 @@ func (c *Controller) restoreManagerProgram(ctx context.Context, p Plan, cutover 
 	if e != nil || h != p.PreviousSHA256 {
 		return errors.Join(errors.New("rollback image missing or mismatched"), e)
 	}
-	if controlled && c.checkUnit(ctx, p, false) == nil {
+	if cutover.active() && c.checkUnit(ctx, p, false) == nil {
 		if _, e := c.Command(ctx, "/bin/launchctl", "bootout", c.service(p)); e != nil {
 			return e
 		}
 	}
-	return cutover.restoreGuardianProgram(func() error { return replaceImage(prev, p.Binary) })
+	if controlled && !cutover.active() {
+		if current != p.PreviousSHA256 {
+			return errors.New("the restored Manager executable changed before restart")
+		}
+		return nil
+	}
+	return cutover.restoreGuardianProgram(func() error {
+		if err := replaceImage(prev, p.Binary); err != nil || !controlled {
+			return err
+		}
+		// Persist the fact that the previous program was restored while the rollback claim is held. If the
+		// guardian stops after retirement of the journal, only this bound receipt can authorize restarting it.
+		r := receipt(p, "previous_restored", nil)
+		r.Controlled = true
+		return writeJSON(filepath.Join(txDir(p), "receipt.json"), r)
+	})
 }
 
 func (c *Controller) stop(p Plan, cause error) (Receipt, error) {
