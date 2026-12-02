@@ -1180,7 +1180,7 @@ export struct SettingsPage {
               Select(this.selectOptions([tr('schedule_push_every'), tr('schedule_push_asked')])).attributeModifier(SelectStyles.inline)
                 .selected(this.management.scheduleDraft.push === 'asked' ? 1 : 0)
                 .value(tr(this.management.scheduleDraft.push === 'asked' ? 'schedule_push_asked' : 'schedule_push_every'))
-                .flexShrink(0).constraintSize({ minHeight: Tokens.touch, maxWidth: '100%' })
+                .flexShrink(0).constraintSize({ maxWidth: '100%' })
                 .onSelect((index: number) => this.management.changeSchedule('push', index === 1 ? 'asked' : ''))
                 .id('schedule.form.push')
             }.width('100%')

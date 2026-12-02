@@ -364,7 +364,7 @@ export struct SettingsDirectory {
     ListItem() {
       Column() {
         SettingsSectionHeader({
-          resolveTitle: typeof title === 'function' ? title : (homeScope === 'hub' ? (): string => tr('phone_settings_hub') : (): string => title),
+          resolveTitle: typeof title === 'function' ? title : (): string => title,
           homeScope: homeScope
         })
         Column() {
@@ -444,7 +444,7 @@ export struct SettingsDirectory {
         }
         if (this.rows('device').length) this.section(() => tr('phone_settings_device'),this.rows('device'),this.advanced ? '' : 'device')
         if (this.rows('hub').length) {
-          this.section(tr('phone_settings_hub'),this.rows('hub'),this.advanced ? '' : 'hub')
+          this.section(() => tr('phone_settings_hub'),this.rows('hub'),this.advanced ? '' : 'hub')
           if (!this.advanced) this.directoryFootnote(() => tr('phone_settings_common_groups_footer'),'settings.hub.footer',17.5)
         }
         if (!this.advanced) {
