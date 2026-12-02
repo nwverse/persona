@@ -187,3 +187,41 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		t.Errorf("bridged claude-sonnet-5-5 EdgeTier = %q, want %q", got, proto.EdgeBridgedExperimental)
 	}
 }
+
+func TestApplyChannelModelEdgesUpgradesLegacyBindingsChannel(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+	legacy := storedChannel{
+		Name:        "legacy-relay",
+		DisplayName: "Legacy Relay",
+		BaseURL:     "https://legacy-relay.example.invalid",
+		LegacyBindings: []proto.LegacyChannelBinding{
+			{Runtime: "claude", Alias: "legacy-relay"},
+		},
+		Models: []proto.ChannelModel{
+			{Canonical: "claude-opus-5-5", Name: "Claude Opus 5.5", Family: "claude"},
+		},
+	}
+	if err := s.store().PutSetting(ctx, execChannelsKey, []storedChannel{legacy}); err != nil {
+		t.Fatalf("seed legacy channel catalog: %v", err)
+	}
+	res := s.applyChannelModelEdges(ctx, "legacy-relay", proto.LauncherModels{
+		Agent: "claude",
+		Models: []proto.AgentModel{
+			{ID: "default", Name: "Default (recommended)", Resolved: "claude-opus-5-5", Default: true},
+			{ID: "claude-opus-5-5", Name: "Opus 5.5"},
+		},
+	})
+	found := false
+	for _, m := range res.Models {
+		if m.ID == "claude-opus-5-5" {
+			found = true
+			if m.EdgeTier != "" {
+				t.Errorf("legacy native claude-opus-5-5 EdgeTier = %q, want empty", m.EdgeTier)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("legacy bindings-only channel dropped listed model: %+v", res.Models)
+	}
+}

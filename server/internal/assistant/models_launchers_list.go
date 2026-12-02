@@ -861,7 +861,7 @@ func (s *Service) applyChannelModelEdges(ctx context.Context, name string, res p
 			return res
 		}
 	}
-	ch := channels[idx].supply()
+	ch := channels[idx].upgradeLegacy(caps).supply()
 	out := make([]proto.AgentModel, 0, len(res.Models))
 	for _, m := range res.Models {
 		if m.Default || m.Custom || m.ID == "" || strings.EqualFold(m.ID, "default") {
