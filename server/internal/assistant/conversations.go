@@ -1813,12 +1813,11 @@ func (s *Service) spaceConversation(ctx context.Context, id string, in *string) 
 				machines = append(machines, m)
 			}
 		}
-		addMachine(cfg.MainMachineID)
-		for _, lm := range s.activeLeaderMachines(ctx, cfg) {
-			addMachine(lm)
-		}
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
 			addMachine(s.directionMachine(ctx, cfg, trimmed))
+		}
+		for _, m := range s.assistantMachines(ctx, cfg) {
+			addMachine(m)
 		}
 	}
 	return s.spaceConversationOnMachines(ctx, machines, id, in)
@@ -1887,7 +1886,7 @@ func (s *Service) spaceConversationOnMachines(ctx context.Context, machines []st
 	return proto.Session{}, fmt.Errorf("%q is the start of %d conversations: give more of the id", id, len(found))
 }
 
-// conversations are the assistant's conversations of space ("" its own) on its machine and active leader machines
+// conversations are the assistant's conversations of space ("" its own) across this manager's computers
 // (archived ones too when asked) and the main one.
 func (s *Service) conversations(ctx context.Context, withArchived bool, space string) (list []proto.Session, main string) {
 	here := s.settings(ctx)
@@ -1910,19 +1909,12 @@ func (s *Service) conversations(ctx context.Context, withArchived bool, space st
 			}
 		}
 	}
-	addFrom(here.MachineID)
 	if space == "" {
-		listed := map[string]bool{s.canonical(here.MachineID): true}
-		if here.MainMachineID != "" && !listed[s.canonical(here.MainMachineID)] {
-			listed[s.canonical(here.MainMachineID)] = true
-			addFrom(here.MainMachineID)
+		for _, m := range s.assistantMachines(ctx, here) {
+			addFrom(m)
 		}
-		for _, lm := range s.activeLeaderMachines(ctx, here) {
-			if canon := s.canonical(lm); canon != "" && !listed[canon] {
-				listed[canon] = true
-				addFrom(lm)
-			}
-		}
+	} else {
+		addFrom(here.MachineID)
 	}
 	return list, here.Main
 }
@@ -2151,17 +2143,26 @@ func (s *Service) toolConversationArchive(ctx context.Context, self string, args
 
 func (s *Service) toolConversationNew(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
-		Text  string   `json:"text"`
-		Tags  []string `json:"tags"`
-		Quote string   `json:"quote"`
-		Tier  string   `json:"tier"`
-		Pin   bool     `json:"pin"`
+		Text      string   `json:"text"`
+		MachineID string   `json:"machine_id"`
+		Tags      []string `json:"tags"`
+		Quote     string   `json:"quote"`
+		Tier      string   `json:"tier"`
+		Pin       bool     `json:"pin"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(a.Text) == "" {
 		return "", errors.New("text is empty")
+	}
+	targetMachine := strings.TrimSpace(a.MachineID)
+	if targetMachine != "" {
+		d, ok := s.device(ctx, targetMachine)
+		if !ok {
+			return "", fmt.Errorf("no machine %q", targetMachine)
+		}
+		targetMachine = d.ID
 	}
 	// Validate the tags before anything is started: an over-long or over-count call must not leave a conversation
 	// behind it.
@@ -2184,8 +2185,8 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	var tierChoice tierPick
 	a.Tier = strings.TrimSpace(a.Tier)
 	if a.Tier != "" {
-		// the conversation starts on the main chat's computer: the tier's candidate is picked for that one
-		tierChoice, err = s.pickTierCandidate(ctx, a.Tier, tierFacts{Machine: s.settings(ctx).MachineID})
+		// Pick the tier's candidate for the computer where the conversation will start.
+		tierChoice, err = s.pickTierCandidate(ctx, a.Tier, tierFacts{Machine: cmp.Or(targetMachine, s.settings(ctx).MachineID)})
 		if err != nil {
 			return "", err
 		}
@@ -2212,7 +2213,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), Space: space, Origin: OriginSpawned, OriginRef: self,
+	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), MachineID: targetMachine, Space: space, Origin: OriginSpawned, OriginRef: self,
 		Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
 	if err != nil {
 		return "", err

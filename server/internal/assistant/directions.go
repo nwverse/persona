@@ -288,6 +288,64 @@ func (s *Service) activeLeaderMachines(ctx context.Context, cfg Settings) []stri
 	return out
 }
 
+// assistantMachines returns distinct computers owned by this manager that may host assistant conversations,
+// always starting with cfg.MachineID when configured.
+func (s *Service) assistantMachines(ctx context.Context, cfg Settings) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(m string) {
+		if m == "" {
+			return
+		}
+		canon := s.canonical(m)
+		if seen[canon] {
+			return
+		}
+		seen[canon] = true
+		out = append(out, m)
+	}
+	add(cfg.MachineID)
+	add(cfg.MainMachineID)
+	for _, lm := range s.activeLeaderMachines(ctx, cfg) {
+		add(lm)
+	}
+	if s.devs != nil {
+		for _, m := range s.fleetMachines() {
+			add(m.ID)
+		}
+	} else {
+		for _, d := range s.devices(ctx) {
+			add(d.ID)
+		}
+	}
+	return out
+}
+
+// hasExtraViewMachines reports whether this manager has any computer besides v.MachineID that may hold
+// assistant conversations, avoiding extra allocations on single-computer setups.
+func (s *Service) hasExtraViewMachines(ctx context.Context, v Settings) bool {
+	if v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID) {
+		return true
+	}
+	if len(v.Leaders) > 0 {
+		return true
+	}
+	if s.devs != nil {
+		for _, m := range s.fleetMachines() {
+			if m.ID != "" && !s.sameMachine(m.ID, v.MachineID) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, d := range s.devices(ctx) {
+		if d.ID != "" && !s.sameMachine(d.ID, v.MachineID) {
+			return true
+		}
+	}
+	return false
+}
+
 // directionsSync brings the records up to assistant.leaders and tells the extensions what changed: a leader without a
 // record gets one; one that left the list is ended; one made a leader again is no longer ended. Each leader's title and
 // project are compared with what was last told; a difference is told once and remembered.

@@ -8,7 +8,7 @@ import { agentName, providerAgent, sessionAgent } from "../../lib/agent-kind";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import { assistantModelHost, assistantPickKey, assistantSetup, ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher, type AssistantChat, type AssistantSetup } from "../../lib/assistant-models";
 import { assistantPanel, assistantPickOf } from "../../lib/assistant-panel";
-import { pickExecutionRoute, pickEffort, pickLauncher, pickModel, pickServiceTier } from "../../lib/assistant-chat";
+import { pickExecutionRoute, pickEffort, pickLauncher, pickModel, pickServiceTier, pickStartMachine } from "../../lib/assistant-chat";
 import { conversationModelBody, conversationModelPath, dropConversationPick } from "../../lib/assistant-pick";
 import { useChosenManager } from "../../lib/manager-choice";
 import type { PanelConfig, PanelOverride } from "../../lib/model-panel";
@@ -154,6 +154,10 @@ export interface AssistantModelPanelProps {
   onRefreshAssistant?: () => void | Promise<unknown>;
   /** Controlled known computers list skips `useStore(s => s.machines)`. */
   machines?: readonly Machine[];
+  /** Assistant's default computer id when starting a new conversation on another computer. */
+  defaultMachineId?: string;
+  /** Controlled target-computer writer for a new side conversation replacing `pickStartMachine`. */
+  onPickMachine?: (machineId: string | undefined) => void;
   /** Controlled notification handler replacing global `toast`. */
   onNotice?: AssistantModelNotice;
   /** Controlled "Configure models" handler forwarded to `ModelPanel`. */
@@ -279,6 +283,8 @@ function AssistantModelPanelView({
   execution,
   launchersInfo,
   machines,
+  defaultMachineId,
+  onPickMachine,
 }: ResolvedCatalogProps) {
   // the four dimensions' catalog: read with the panel unless the caller controls the launcher catalog (or gives one)
   const exec = useExecutionCatalog(mid, launchersInfo === undefined, execution, "assistant");
@@ -327,6 +333,16 @@ function AssistantModelPanelView({
     return filtered.length > 0 ? filtered : machines;
   }, [machines, chat.session?.machine_id, mid]);
   const canChooseMachine = Boolean(switchingMode && chat.session && !chat.session.guest && eligibleMachines.length > 1);
+  const canChooseStartMachine = Boolean(!chat.session && !chat.isMain && eligibleMachines.length > 1);
+  const handlePickStartMachine = (nextId: string) => {
+    const fallbackDefault = defaultMachineId || mid;
+    const chosen = nextId === fallbackDefault ? undefined : nextId;
+    if (onPickMachine) {
+      onPickMachine(chosen);
+      return;
+    }
+    pickStartMachine(chosen);
+  };
   useEffect(() => {
     setTargetMachineId(chat.session?.machine_id ?? mid);
   }, [chat.session?.machine_id, chat.session?.session_id, mid]);
@@ -732,6 +748,24 @@ function AssistantModelPanelView({
             >
               {eligibleMachines.map((m) => (
                 <option key={m.id} value={m.id} disabled={!m.online && m.id !== chat.session?.machine_id}>
+                  {machineOptionLabel(m)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {canChooseStartMachine && (
+          <div data-testid="start-computer-bar" className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-1.5 text-xs text-ink-2">
+            <label htmlFor="assistant-start-computer" className="shrink-0">{t("chat-modelpanel.switch_computer")}</label>
+            <select
+              id="assistant-start-computer"
+              data-testid="panel-computer-select"
+              value={mid}
+              onChange={(e) => handlePickStartMachine(e.target.value)}
+              className="min-w-0 max-w-[65%] truncate rounded border border-line bg-surface px-2 py-0.5 text-xs text-ink"
+            >
+              {eligibleMachines.map((m) => (
+                <option key={m.id} value={m.id} disabled={!m.online && m.id !== mid}>
                   {machineOptionLabel(m)}
                 </option>
               ))}

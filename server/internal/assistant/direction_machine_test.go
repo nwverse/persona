@@ -518,3 +518,167 @@ func TestConversationsSwitchExplicitTargetMachine(t *testing.T) {
 		t.Fatalf("expected segment prepare on backup-a, got preparedByTarget=%v", r.preparedByTarget)
 	}
 }
+
+func TestOrdinarySideConversationOnNonHubComputer(t *testing.T) {
+	st := &memStore{}
+	e := directionEnv(t, st)
+	ctx := t.Context()
+
+	e.f.mu.Lock()
+	e.f.hello.Assistant.Machines = []string{"server", "box"}
+	e.f.devices = []Device{
+		{ID: "server", Name: "Hub", Online: true, Reachable: true},
+		{ID: "box", Name: "Workstation", Online: true, Reachable: true},
+	}
+	e.f.known["conv1"] = true
+	e.f.known["side-box-12345"] = true
+	e.f.mu.Unlock()
+
+	e.f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+	)
+	e.f.setSessions("box",
+		proto.Session{SessionID: "side-box-12345", MachineID: "box", Assistant: true, Status: proto.StatusIdle, Title: "Side Discussion", LastText: "Ready to review"},
+		proto.Session{SessionID: "agent-only", MachineID: "box", Assistant: false, Agent: "claude", Status: proto.StatusIdle},
+		proto.Session{SessionID: "health-box", MachineID: "box", Assistant: true, Space: "health", Status: proto.StatusIdle},
+	)
+	setSettings(t, e.s, func(v *Settings) {
+		v.Main = "conv1"
+		v.Leaders = nil // ordinary side conversation: not a leader
+	})
+
+	// GET /api/v1/assistant includes the non-hub ordinary side conversation (and excludes agents and other spaces).
+	rec := httptest.NewRecorder()
+	e.s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/assistant: %d %s", rec.Code, rec.Body)
+	}
+	var view assistantView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	var foundSide bool
+	for _, c := range view.Conversations {
+		if c.SessionID == "side-box-12345" && c.MachineID == "box" {
+			foundSide = true
+		}
+		if c.SessionID == "agent-only" || c.SessionID == "health-box" {
+			t.Fatalf("GET /api/v1/assistant unexpectedly included %s", c.SessionID)
+		}
+	}
+	if !foundSide {
+		t.Fatalf("GET /api/v1/assistant missing ordinary non-hub side conversation: %+v", view.Conversations)
+	}
+
+	// ownConversations (extension reads) includes the ordinary non-hub side conversation.
+	own, _, err := e.s.ownConversations(ctx, false)
+	if err != nil {
+		t.Fatalf("ownConversations: %v", err)
+	}
+	if !slices.ContainsFunc(own, func(c proto.Session) bool { return c.SessionID == "side-box-12345" && c.MachineID == "box" }) {
+		t.Fatalf("ownConversations missing side-box-12345: %+v", own)
+	}
+
+	// conversations_list MCP tool includes the ordinary non-hub side conversation.
+	listed, err := e.s.toolConversationsList(ctx, "conv1", json.RawMessage(`{}`))
+	if err != nil || !strings.Contains(listed, "side-box-12345") {
+		t.Fatalf("conversations_list = %q, err=%v", listed, err)
+	}
+
+	// conversation_tags_set routes to box.
+	if _, err := e.s.toolConversationTagsSet(ctx, "conv1", json.RawMessage(`{"id":"side-box-12345","tags":["review"]}`)); err != nil {
+		t.Fatalf("conversation_tags_set: %v", err)
+	}
+	recs, ok := e.s.conversationTagsRecords()
+	if !ok || recs["side-box-12345"] == nil || recs["side-box-12345"].MachineID != "box" {
+		t.Fatalf("tag record = %+v (ok=%v), want MachineID=box", recs["side-box-12345"], ok)
+	}
+
+	// HTTP PUT /tags also resolves the non-hub machine.
+	tagRec := httptest.NewRecorder()
+	e.s.ServeHTTP(tagRec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant/conversations/side-box-12345/tags", bytes.NewBufferString(`{"tags":["design"]}`)))
+	if tagRec.Code != http.StatusOK {
+		t.Fatalf("PUT /tags: %d %s", tagRec.Code, tagRec.Body)
+	}
+	recs, _ = e.s.conversationTagsRecords()
+	if recs["side-box-12345"] == nil || recs["side-box-12345"].MachineID != "box" {
+		t.Fatalf("HTTP tag record = %+v, want MachineID=box", recs["side-box-12345"])
+	}
+
+	// liveSideSupervisor recognizes an ordinary side conversation on a non-hub computer.
+	if !e.s.liveSideSupervisor(ctx, "side-box-12345") {
+		t.Fatal("liveSideSupervisor returned false for active non-hub ordinary side conversation")
+	}
+
+	// conversation_send routes directly to box.
+	e.f.mu.Lock()
+	e.f.calls = nil
+	e.f.mu.Unlock()
+	if _, err := e.s.toolConversationSend(ctx, "conv1", json.RawMessage(`{"id":"side-box-12345","text":"Please check the diff"}`)); err != nil {
+		t.Fatalf("conversation_send to non-hub side conversation: %v", err)
+	}
+	e.f.mu.Lock()
+	var sentToBox bool
+	for _, call := range e.f.calls {
+		if call.Device == "box" && call.Method == DeviceAssistantSend {
+			sentToBox = true
+		}
+	}
+	e.f.mu.Unlock()
+	if !sentToBox {
+		t.Fatalf("expected assistant.send on box, calls=%+v", e.f.calls)
+	}
+}
+
+func TestConversationNewExplicitMachine(t *testing.T) {
+	st := &memStore{}
+	e := directionEnv(t, st)
+	ctx := t.Context()
+
+	e.f.mu.Lock()
+	e.f.hello.Assistant.Machines = []string{"server", "box"}
+	e.f.devices = []Device{
+		{ID: "server", Name: "Hub", Online: true, Reachable: true},
+		{ID: "box", Name: "Workstation", Online: true, Reachable: true},
+	}
+	e.f.known["conv1"] = true
+	e.f.mu.Unlock()
+
+	e.f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+	)
+	e.f.setSessions("box")
+	setSettings(t, e.s, func(v *Settings) {
+		v.Main = "conv1"
+	})
+
+	// Unknown computer is refused before starting anything.
+	if _, err := e.s.toolConversationNew(ctx, "conv1", json.RawMessage(`{"text":"Check build","machine_id":"missing-box"}`)); err == nil || !strings.Contains(err.Error(), `no machine "missing-box"`) {
+		t.Fatalf("conversation_new with unknown machine err = %v", err)
+	}
+
+	// Explicit connected computer starts on that computer.
+	e.f.mu.Lock()
+	e.f.calls = nil
+	e.f.mu.Unlock()
+	if _, err := e.s.toolConversationNew(ctx, "conv1", json.RawMessage(`{"text":"Check build on workstation","machine_id":"box"}`)); err != nil {
+		t.Fatalf("conversation_new on box: %v", err)
+	}
+	e.f.mu.Lock()
+	var startedOnBox bool
+	var startedOnServer bool
+	for _, call := range e.f.calls {
+		if call.Method == DeviceAssistantSend {
+			switch call.Device {
+			case "box":
+				startedOnBox = true
+			case "server":
+				startedOnServer = true
+			}
+		}
+	}
+	e.f.mu.Unlock()
+	if !startedOnBox || startedOnServer {
+		t.Fatalf("expected conversation_new to start on box only (startedOnBox=%v, startedOnServer=%v)", startedOnBox, startedOnServer)
+	}
+}

@@ -153,15 +153,14 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 		}
 	}
 	addList(here.MachineID, all)
-	listedMachines := map[string]bool{s.canonical(here.MachineID): true}
-	for _, lm := range s.activeLeaderMachines(ctx, here) {
-		canon := s.canonical(lm)
-		if canon == "" || listedMachines[canon] {
+	primaryCanon := s.canonical(here.MachineID)
+	for _, mid := range s.assistantMachines(ctx, here) {
+		canon := s.canonical(mid)
+		if canon == "" || canon == primaryCanon {
 			continue
 		}
-		listedMachines[canon] = true
-		if extra, err := s.sessions(ctx, lm); err == nil {
-			addList(lm, extra)
+		if extra, err := s.sessions(ctx, mid); err == nil {
+			addList(mid, extra)
 		}
 	}
 	return out, here.Main, nil

@@ -1323,7 +1323,7 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 			out.Conversations = append(out.Conversations, c)
 		}
 	}
-	if sp == "" && ((v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID)) || len(v.Leaders) > 0) {
+	if sp == "" && s.hasExtraViewMachines(ctx, v) {
 		out.Conversations = s.appendExtraViewConversations(ctx, v, withArchived, out.Conversations)
 	}
 	return out
@@ -1373,25 +1373,14 @@ func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, 
 			appendConv(v.MainMachineID, c)
 		}
 	}
-	if len(v.Leaders) > 0 {
-		primaryCanon := s.canonical(v.MachineID)
-		listedMachines := map[string]bool{primaryCanon: true}
-		for _, ref := range s.leadSessions(ctx, v) {
-			if ref.MachineID == "" {
-				continue
-			}
-			if d := s.directionOf(ref.SessionID); d != nil && d.Outside != nil {
-				continue
-			}
-			canon := s.canonical(ref.MachineID)
-			if listedMachines[canon] {
-				continue
-			}
-			listedMachines[canon] = true
-			if d, ok := s.device(ctx, ref.MachineID); ok {
-				for _, c := range s.viewMachineConversations(ctx, d) {
-					appendConv(d.ID, c)
-				}
+	primaryCanon := s.canonical(v.MachineID)
+	for _, mid := range s.assistantMachines(ctx, v) {
+		if mid == "" || s.canonical(mid) == primaryCanon {
+			continue
+		}
+		if d, ok := s.device(ctx, mid); ok {
+			for _, c := range s.viewMachineConversations(ctx, d) {
+				appendConv(d.ID, c)
 			}
 		}
 	}
