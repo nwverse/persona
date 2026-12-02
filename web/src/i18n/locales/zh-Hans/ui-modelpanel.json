@@ -59,6 +59,7 @@
   "axis_runtime": "引擎",
   "axis_channel": "渠道",
   "axis_native": "原生登录",
+  "axis_direct_api": "{name}（直接 API）",
   "axis_runtime_other_channel": "当前渠道不支持此引擎，选中后会切换渠道",
   "axis_channel_not_runtime": "当前引擎不支持此渠道（可用于 {runtimes}）",
   "axis_effort_not_model": "此模型不支持该强度",

@@ -49,7 +49,7 @@ func (s *Service) armReceiptRecheck(w delayedWait, persisted bool) {
 	}
 	s.tasks.limitLooks[ref] = w.At
 	s.tasks.mu.Unlock()
-	time.AfterFunc(max(time.Until(w.At), 0), func() {
+	s.afterReceiptRecheck(time.Until(w.At), func() {
 		s.tasks.mu.Lock()
 		if s.tasks.limitLooks[ref].Equal(w.At) {
 			delete(s.tasks.limitLooks, ref)
@@ -57,6 +57,45 @@ func (s *Service) armReceiptRecheck(w delayedWait, persisted bool) {
 		s.tasks.mu.Unlock()
 		s.runReceiptRecheck(s.runCtx(), w, persisted)
 	})
+}
+
+func (s *Service) afterReceiptRecheck(d time.Duration, fn func()) {
+	s.tasks.mu.Lock()
+	if s.tasks.recheckStopped {
+		s.tasks.mu.Unlock()
+		return
+	}
+	if s.tasks.recheckTimers == nil {
+		s.tasks.recheckTimers = map[*time.Timer]struct{}{}
+	}
+	s.tasks.recheckWG.Add(1)
+	var tm *time.Timer
+	tm = time.AfterFunc(max(d, 0), func() {
+		defer s.tasks.recheckWG.Done()
+		s.tasks.mu.Lock()
+		delete(s.tasks.recheckTimers, tm)
+		stopped := s.tasks.recheckStopped
+		s.tasks.mu.Unlock()
+		if stopped {
+			return
+		}
+		fn()
+	})
+	s.tasks.recheckTimers[tm] = struct{}{}
+	s.tasks.mu.Unlock()
+}
+
+func (s *Service) stopReceiptRechecks() {
+	s.tasks.mu.Lock()
+	s.tasks.recheckStopped = true
+	for tm := range s.tasks.recheckTimers {
+		if tm.Stop() {
+			delete(s.tasks.recheckTimers, tm)
+			s.tasks.recheckWG.Done()
+		}
+	}
+	s.tasks.mu.Unlock()
+	s.tasks.recheckWG.Wait()
 }
 
 func (s *Service) runReceiptRecheck(ctx context.Context, w delayedWait, persisted bool) {
@@ -128,7 +167,7 @@ func (s *Service) rearmReceiptRecheckAfterClaimError(ctx context.Context, w dela
 	rescheduled, err := s.rescheduleDelayedWait(ctx, w, nextAt, false)
 	if err != nil {
 		s.logf("rearm receipt recheck %s: %v", w.ID, err)
-		time.AfterFunc(delayedWaitRecoveryDelay, func() { s.rearmReceiptRecheckAfterClaimError(s.runCtx(), w, why) })
+		s.afterReceiptRecheck(delayedWaitRecoveryDelay, func() { s.rearmReceiptRecheckAfterClaimError(s.runCtx(), w, why) })
 		return
 	}
 	if rescheduled {
@@ -149,7 +188,7 @@ func (s *Service) retryClaimedReceiptRecheck(ctx context.Context, w delayedWait,
 		s.logf("retain receipt recheck %s: %v", w.ID, err)
 		// This manager still owns the claim. Retry the release instead of arming a second local callback or
 		// leaving the claimed row stranded until an unrelated restart.
-		time.AfterFunc(delayedWaitRecoveryDelay, func() { s.retryClaimedReceiptRecheck(s.runCtx(), w, token) })
+		s.afterReceiptRecheck(delayedWaitRecoveryDelay, func() { s.retryClaimedReceiptRecheck(s.runCtx(), w, token) })
 		return
 	}
 	if released {

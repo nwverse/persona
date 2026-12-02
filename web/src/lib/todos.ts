@@ -130,6 +130,8 @@ export interface TaskResultReport {
 export interface Todo {
   /** Server-classified goal review; null clears it after a formal scope change. Older hubs omit it. */
   goal_review?: TodoGoalReview | null;
+  category_id?: string;
+  category_source?: "auto_rule" | "auto_ai" | "manual";
   /** The current Agent result's reporting status, supplied by the hub. */
   result_report?: TaskResultReport;
   /** Hub projection on list and detail reads. Older hubs omit it. */

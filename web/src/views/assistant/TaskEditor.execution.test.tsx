@@ -36,7 +36,7 @@ const click=async(label:string)=>{
 beforeEach(()=>{
  resetManagerChoice();setRosterDefault('assistant');
  writes=[];reject=false;catalog='available';onSaved.mockClear();onClose.mockClear();
- saved={...blankTask(),id:'job',title:'Check files',prompt:'Summarize files',model_revision:0};
+ saved={...blankTask(),id:'job',title:'Check files',prompt:'Summarize files',push:undefined,model_revision:0};
  Object.assign(getState(),{features:['task_execution'],machines:[{id:'box',name:'Computer',online:true}]});
  vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
   const path=String(input);
@@ -302,7 +302,9 @@ it.each(['missing','failed','omitted'] as const)('clears a saved launcher to inh
  if(status==='failed')expect(document.body.textContent).toContain('Launcher discovery unavailable');
  await pickAgent('');
  expect(save().disabled).toBe(false);
- expect(document.querySelector('summary')!.textContent).toContain('claude · main-model · high');
+ // the launcher's title already names the engine: it is said once (no "Claude Code · claude")
+ expect(document.querySelector('summary')!.textContent).toContain('Claude Code · main-model · high');
+ expect(document.querySelector('summary')!.textContent).not.toContain('Claude Code · claude');
  await click(t('common.save'));
  expect(writes).toEqual([expect.objectContaining({session_id:'origin',launcher:'',model:'',effort:''})]);
  expect(onSaved).toHaveBeenCalledOnce();
