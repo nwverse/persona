@@ -630,16 +630,27 @@ func (d *historyDriver) keepAnchorHits(ctx context.Context, e *kb.Engine, w hist
 	if err != nil {
 		return nil
 	}
+	cut := e.CutoffFor(w.need.Days)
 	var msgs []kb.SourceMessage
 	for _, a := range cache.Anchors {
-		if a.Chat == w.chat.ID && a.Message != nil {
-			m := *a.Message
-			if m.At.IsZero() {
-				m.At = a.At
-			}
-			m.Mine = m.Mine || a.Mine
-			msgs = append(msgs, m)
+		if a.Chat != w.chat.ID || a.Message == nil {
+			continue
 		}
+		if _, ok := historyAnchorKind(a, w.need); !ok {
+			continue
+		}
+		m := *a.Message
+		if m.At.IsZero() {
+			m.At = a.At
+		}
+		if !m.At.IsZero() && m.At.Before(cut) {
+			continue
+		}
+		m.Mine = m.Mine || a.Mine
+		if a.Mention && !historyMention(m) {
+			m.Mentioned = true
+		}
+		msgs = append(msgs, m)
 	}
 	saved := d.info.Media
 	d.info.Media = false // the chat cannot be read: nor can its images

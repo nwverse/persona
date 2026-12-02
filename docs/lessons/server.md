@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
+
+- A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
+  that flushes is buffered, so the app sees nothing until it returns. The WebSocket is no way round it either: a manager's
+  `ws.broadcast` goes to every app and into the hub's replay log (2000 events, 15 minutes), a new type needs the hub's
+  `managerMessageTypes`, and a client whose queue (512) fills is disconnected. A reply's translation streams by polling
+  the same route instead: start, then `{id, after}` held by the manager until there is more. Keep the hold under the hub's
+  slow-request log line (2 s): a longer one writes a log line per poll.
+- A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
+  the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
+  `io.ReadAll(r.Body)` first.
+- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
+  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
 - systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that

@@ -55,9 +55,9 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			writeBodyErr(w, err, err)
 			return
 		}
-		res.AnsweredBy, res.Reason = "", ""     // only the assistant's interaction_answer says it answered
-		res.Remembered = false                  // only the manager's own "Always allow" answers say so
-		res.Late = false                        // only the history's record of an answer after expiry says so
+		res.AnsweredBy, res.Reason = "", ""                         // only the assistant's interaction_answer says it answered
+		res.Remembered = false                                      // only the manager's own "Always allow" answers say so
+		res.Late = false                                            // only the history's record of an answer after expiry says so
 		res.Pending, res.ApprovalID, res.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
 		id := r.PathValue("id")
 		expected, err := requestedInteractionOccurrence(r)
