@@ -58,4 +58,3 @@ export async function renderEditedImage(
     return { ok: false, reason: "failed" };
   }
 }
-
