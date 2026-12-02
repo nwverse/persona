@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
-import { act, StrictMode, useRef } from "react";
+import { act, StrictMode, useRef, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { currentLanguage, t } from "../../i18n";
+import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
 import { textQuote } from "../../lib/comments";
-import { addQuote, removeQuote, setQuotes } from "../../lib/drafts";
+import { addQuote, getQuotes, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { LinkManager } from "../../lib/manager-choice";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
+import { landCommentPassage } from "./land-message";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,9 +45,10 @@ function makeActions(draftKey: string): ChatActions {
   };
 }
 
-function makeAnchor(itemId: string, fullText: string, target: string) {
+function makeAnchor(itemId: string, fullText: string, target: string, version?: string) {
   const host = document.createElement("div");
   host.setAttribute("data-items", itemId);
+  if (version && version !== "original") host.dataset.replyTranslation = version;
   const p = document.createElement("p");
   p.textContent = fullText;
   host.append(p);
@@ -59,23 +64,39 @@ function ChatPane({
   draftKey,
   itemId,
   text,
+  version,
+  hidden,
   jump,
+  visitMessage,
+  lightMessage,
 }: {
   draftKey: string;
   itemId: string;
   text: string;
+  version?: string;
+  hidden?: boolean;
   jump?: (words: Range, topOffset: number) => void;
+  visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
+  lightMessage?: (message: HTMLElement) => void;
 }) {
   const scroller = useRef<HTMLDivElement | null>(null);
+  const visit: NonNullable<typeof visitMessage> = (anchor, flash) => {
+    if (!anchor) return;
+    const el = scroller.current!;
+    const message = el.querySelector<HTMLElement>(`[data-items="${anchor.item}"]`);
+    if (message) landCommentPassage(message, el, anchor, (row, offset) => {
+      if (row instanceof Range) jump?.(row, offset);
+    }, lightMessage ?? (() => {}), flash);
+  };
   return (
     <ChatActionsContext.Provider value={makeActions(draftKey)}>
       <div ref={scroller} style={{ position: "relative" }}>
         <div>
-          <div data-items={itemId}>
+          {hidden ? <div data-segment-placeholder /> : <div data-items={itemId} data-reply-translation={version === "original" ? undefined : version}>
             <p>{text}</p>
-          </div>
+          </div>}
         </div>
-        <CommentMarks scroller={scroller} jump={jump} />
+        <CommentMarks scroller={scroller} jump={jump} visitMessage={visitMessage ?? visit} />
       </div>
     </ChatActionsContext.Provider>
   );
@@ -181,6 +202,84 @@ afterEach(() => {
   Range.prototype.getClientRects = origGetClientRects;
   Element.prototype.scrollTo = origScrollTo;
   document.body.innerHTML = "";
+});
+
+describe("selected transcript text actions", () => {
+  const draftKey = "selection-actions";
+  const button = (label: string) => document.querySelector<HTMLButtonElement>(`[data-comment-bar] button[aria-label="${label}"]`);
+  const translateButton = () => button(t("chat-comments.translate_selection"));
+
+  beforeEach(async () => {
+    await preloadCommentBar();
+    setToken("mock-selection-credential");
+  });
+
+  afterEach(() => {
+    setToken("");
+    document.getSelection()?.removeAllRanges();
+    vi.unstubAllGlobals();
+  });
+
+  async function select(text: string, from = 0, to = text.length) {
+    const { host } = mountPane(<LinkManager.Provider value="review-manager"><ChatPane draftKey={draftKey} itemId="reply#0" text={text} /></LinkManager.Provider>);
+    const scroller = host.firstElementChild!;
+    scroller.getBoundingClientRect = () => new DOMRect(0, 0, 600, 500);
+    const node = scroller.querySelector("p")!.firstChild!;
+    const range = document.createRange();
+    range.setStart(node, from);
+    range.setEnd(node, to);
+    await act(async () => {
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise(requestAnimationFrame);
+    });
+    return host;
+  }
+
+  it("sends only the picked words to the chat manager in the UI language and keeps the transcript intact", async () => {
+    const fetcher = vi.fn(async (path: string, _init?: RequestInit) => new Response(JSON.stringify(
+      path.endsWith("/purposes/translate") ? { purpose: { effective: { provider: "sample" } } } : { text: "Localized excerpt" },
+    )));
+    vi.stubGlobal("fetch", fetcher);
+    const original = "Read this exact sentence before clicking save.";
+    const host = await select(original, 5, 24);
+    expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
+    await vi.waitFor(() => expect(translateButton()).not.toBeNull());
+    expect(fetcher.mock.calls.some(([path]) => path.endsWith("/translate/message"))).toBe(false);
+    await act(async () => translateButton()!.click());
+    await vi.waitFor(() => expect(document.querySelector("[data-comment-translation]")?.textContent).toContain("Localized excerpt"));
+    const requests = fetcher.mock.calls.filter(([path]) => path.endsWith("/translate/message"));
+    expect(requests).toHaveLength(1);
+    const init = requests[0][1];
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("X-Persona-Manager")).toBe("review-manager");
+    expect(JSON.parse(init?.body as string)).toEqual({ text: original.slice(5, 24), target: currentLanguage() });
+    expect(host.textContent).toBe(original);
+    expect(getQuotes(draftKey).list).toHaveLength(0);
+  });
+
+  it("offers copying when the translate model has no provider", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ purpose: { effective: {} } })));
+    vi.stubGlobal("fetch", fetcher);
+    await select("Can still copy the selected words.");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
+    expect(translateButton()).toBeNull();
+  });
+
+  it.each([[32_000, true], [32_001, false]])("honors the rune limit for %i non-BMP characters", async (size, allowed) => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ purpose: { effective: { provider: "sample" } } })));
+    vi.stubGlobal("fetch", fetcher);
+    await select(String.fromCodePoint(0x1f680).repeat(size));
+    expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
+    if (allowed) await vi.waitFor(() => expect(translateButton()).not.toBeNull());
+    else {
+      expect(translateButton()).toBeNull();
+      expect(fetcher).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("CommentMarks multi-instance CSS.highlights coordination", () => {
@@ -298,6 +397,52 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
 
     unmountPane(entry);
     expect(highlightsMap.has("persona-comment")).toBe(false);
+  });
+
+  it.each([
+    ["original", "zh-Hans", "Full report is ready.", "完整报告已就绪。", "report"],
+    ["zh-Hans", "original", "完整报告已就绪。", "Full report is ready.", "报告"],
+  ])("keeps the %s quote when %s is shown and lands on the whole reply", (version, next, source, shown, quote) => {
+    const key = `test-comment-version-${version}`;
+    usedKeys.push(key);
+    const jump = vi.fn();
+    const lightMessage = vi.fn();
+    const pane = (text: string, version: string) => <ChatPane draftKey={key} itemId="m1" text={text} version={version} jump={jump} lightMessage={lightMessage} />;
+    const entry = mountPane(pane(source, version));
+    let id!: string;
+    act(() => { id = addQuote(key, textQuote(quote, makeAnchor("m1", source, quote, version)), false); });
+    expect(storedQuotes(key)[0]).toMatchObject({ text: quote, comment: { anchor: { item: "m1", version } } });
+
+    act(() => entry.root.render(pane(shown, next)));
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    expect(lightMessage).toHaveBeenCalledWith(entry.host.querySelector('[data-items="m1"]'));
+    expect(jump).not.toHaveBeenCalled();
+    expect(storedQuotes(key)[0].text).toBe(quote);
+
+    act(() => entry.root.render(pane(source, version)));
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    expect(jump.mock.calls[0][0].toString()).toBe(quote);
+    expect(highlightTexts("persona-comment-flash")).toEqual([quote]);
+  });
+
+  it("requests an unmounted reply by id before looking up and flashing its passage", () => {
+    const key = "test-deferred-comment";
+    const text = "Bring back the earlier words.";
+    const id = seedComment(key, "m1", text, "earlier words");
+    const jump = vi.fn();
+    const visit = vi.fn<NonNullable<ComponentProps<typeof CommentMarks>["visitMessage"]>>();
+    const pane = (hidden?: boolean) => <ChatPane draftKey={key} itemId="m1" text={text} hidden={hidden} jump={jump} visitMessage={visit} />;
+    const entry = mountPane(pane(true));
+    expect(entry.host.querySelector("[data-items]")).toBeNull();
+    act(() => { expect(jumpToComment(id)).toBe(true); });
+    expect(jump).not.toHaveBeenCalled();
+    expect(visit).toHaveBeenCalledWith(expect.objectContaining({ item: "m1" }), expect.any(Function), expect.any(Function), "earlier words");
+
+    act(() => entry.root.render(pane()));
+    const [anchor, flash] = visit.mock.calls[0];
+    act(() => landCommentPassage(entry.host.querySelector<HTMLElement>("[data-items]")!, entry.host.firstElementChild as HTMLElement, anchor!, jump, vi.fn(), flash));
+    expect(jump.mock.calls[0][0].toString()).toBe("earlier words");
+    expect(highlightTexts("persona-comment-flash")).toEqual(["earlier words"]);
   });
 
   it("clears flash after FLASH_MS even when the jump callback identity changes mid-flash", () => {
@@ -426,6 +571,46 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       expect(bar().querySelector("[data-comment-jump]")).not.toBeNull();
     } finally {
       window.requestAnimationFrame = origRaf;
+    }
+  });
+  it("hands the focus to the composer, caret at the end, once a comment is saved with a pointer", async () => {
+    await preloadCommentBar();
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+    const dock = document.createElement("div");
+    dock.setAttribute("data-chat-dock", "");
+    const composer = document.createElement("textarea");
+    composer.setAttribute("data-composer-input", "");
+    composer.value = "Words typed before the comment";
+    composer.getClientRects = () => [new DOMRect(0, 700, 600, 40)] as unknown as DOMRectList;
+    dock.append(composer);
+    document.body.append(dock);
+    try {
+      const key = "test-save-focuses-composer";
+      const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="A passage to comment on." />);
+      seedComment(key, "m1", "A passage to comment on.", "passage");
+      act(() => entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click());
+      const save = document.querySelector<HTMLButtonElement>("[data-comment-bar] [data-comment-save]")!;
+      expect(document.activeElement).not.toBe(composer);
+      act(() => save.click());
+      expect(document.querySelector("[data-comment-bar]")).toBeNull();
+      expect(document.activeElement).toBe(composer);
+      expect(composer.selectionStart).toBe(composer.value.length);
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      dock.remove();
     }
   });
 });

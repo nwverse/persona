@@ -55,6 +55,7 @@ type chatData struct {
 	decision    func(todoID, text, messageID string) string
 	openTodo    func(t assistantwire.ChatOpenTodo) (string, error)
 	acceptReply func(messageID, text string) bool
+	batchDecide func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
 
 	guest *guestFake
 }
@@ -433,6 +434,13 @@ func (s *Service) ClarifyInteractionAt(context.Context, string, string, string, 
 func (s *Service) AcceptAction(context.Context, *botcard.CardAction) (string, string) {
 	return "info", "accepted"
 }
+
+func (s *Service) BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
+	if f := s.ch().batchDecide; f != nil {
+		return f(ctx, a)
+	}
+	return toast("info", "batch decided")
+}
 func (s *Service) LaterHandled(context.Context, string) (bool, error)       { return true, nil }
 func (s *Service) TabName(context.Context, string) string                   { return "" }
 func (s *Service) ApplyModel(context.Context, string, map[string]any) error { return nil }
@@ -569,6 +577,7 @@ type guestFake struct {
 	starts   []guestStart
 	sends    []guestSend
 	startErr error
+	onStart  func(group string) (string, string, error)
 	gone     bool
 }
 
@@ -592,8 +601,12 @@ func (s *Service) StartGroupGuest(_ context.Context, group, text, launcher strin
 	f := s.guests()
 	f.mu.Lock()
 	f.starts = append(f.starts, guestStart{group, text, launcher, append([]string(nil), tools...)})
+	onStart := f.onStart
 	err := f.startErr
 	f.mu.Unlock()
+	if onStart != nil {
+		return onStart(group)
+	}
 	if err != nil {
 		return "", "", err
 	}

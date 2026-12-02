@@ -7,6 +7,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import type { PanelPreset, PanelProvider, PanelState } from "../../lib/model-panel";
 
 vi.hoisted(() => {
@@ -33,7 +34,7 @@ const claude: PanelProvider = {
   typable: true,
   models: [
     { id: "default", name: "默认：Opus 5.5", efforts: EFFORTS, providerDefault: true },
-    { id: "opus", name: "Opus 5.5", efforts: EFFORTS },
+    { id: "opus", name: "Opus 5.5", efforts: EFFORTS, currentDefault: true },
     { id: "gateway/glm-5.3", name: "glm-5.3", efforts: ["low", "medium", "high"] },
   ],
 };
@@ -112,6 +113,9 @@ describe("the model panel for a new Agent", () => {
     expect(groups()).toEqual(["预设", "Claude", "work_gw", "Codex"]);
     // the model that runs stays lit in its own group
     expect(row("默认：Opus 5.5", "Claude").getAttribute("aria-pressed")).toBe("true");
+    expect(row("默认：Opus 5.5", "Claude").querySelector("[data-current-default-badge]")).toBeNull();
+    expect(rows().find((r) => r.dataset.panelRow === "model:claude\nopus")!.querySelector("[data-current-default-badge]")?.textContent).toBe("当前默认");
+    expect(row("glm-5.3", "Claude").querySelector("[data-current-default-badge]")).toBeNull();
   });
 
   it("the follow row applies on a click and closes the panel; nothing goes into Recent", async () => {
@@ -170,12 +174,12 @@ describe("the model panel for a new Agent", () => {
     expect(flyout()!.querySelectorAll("[data-engine-choice]")).toHaveLength(0);
   });
 
-  it("no effort set: the slider says the model's default; a level picked applies at once", async () => {
+  it("no effort set: the slider says the launcher's or the model's default runs; a level picked applies at once", async () => {
     const { onApplyCurrent } = await open();
     key(row("默认：Opus 5.5", "Claude"), "ArrowLeft");
     await flush();
     const slider = flyout()!.querySelector<HTMLElement>('[role="slider"]')!;
-    expect(slider.getAttribute("aria-valuetext")).toBe("模型默认");
+    expect(slider.getAttribute("aria-valuetext")).toBe("启动器或模型默认");
     expect(slider.getAttribute("aria-valuenow")).toBeNull();
     key(slider, "ArrowRight");
     await flush();
@@ -192,6 +196,15 @@ describe("the model panel for a new Agent", () => {
     act(() => button("恢复推荐").click());
     await flush();
     expect(onApplyCurrent).toHaveBeenLastCalledWith({ effort: "" });
+  });
+
+  it("the default view's Auto line names the model a Default row runs, not the row's label", async () => {
+    const follow: PanelProvider = { ...claude, models: [{ id: "default", name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5", runs: "Opus 5.5", efforts: EFFORTS, providerDefault: true }, ...claude.models!.slice(1)] };
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[follow]} state={state} scope="agent" onPick={vi.fn(async () => true)} initialView="models" />));
+    await flush();
+    const auto = document.body.querySelector<HTMLElement>("[data-panel-auto-route]")!;
+    expect(auto.textContent).toContain("Opus 5.5");
+    expect(auto.textContent).not.toContain(t("lib-new-agent-panel.follow_launcher"));
   });
 
   it("Configure models goes to the caller when it takes it over", async () => {

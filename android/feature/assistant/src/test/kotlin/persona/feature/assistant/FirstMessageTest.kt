@@ -255,6 +255,50 @@ class FirstMessageTest {
         rule.onAllNodesWithTag("assistant-pending-day").assertCountEquals(0)
     }
 
+    @Test fun newChatBlankPageSupportsHardwareCtrlMetaReturnAndReturnKeySends() {
+        val store = AppStyleStore(rule.activity)
+        val hub = Hub()
+        rule.setContent {
+            PersonaTheme(reduceMotion = true, style = AppStyle.Glass) {
+                CompositionLocalProvider(
+                    LocalAppStyleStore provides store,
+                    LocalManagerRoster provides ManagerRoster(listOf(
+                        HubManager("assistant", "Helper", online = true, isDefault = true),
+                    ), "assistant"),
+                ) {
+                    AssistantScreen(navigator, hub, hub, hub::start, composerService = null, mainConversationSender = hub,
+                        chatContent = { Text("chat:${it.sessionId}") })
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("New chat").performClick()
+        rule.waitForIdle()
+
+        // 1. Hardware Cmd/Meta+Return on New chat's blank page sends even in a compact 400dp window.
+        field().performClick()
+        field().performTextReplacement("First from Cmd+Return")
+        rule.waitForIdle()
+        field().performKeyInput {
+            withKeyDown(androidx.compose.ui.input.key.Key.MetaLeft) {
+                pressKey(androidx.compose.ui.input.key.Key.Enter)
+            }
+        }
+        rule.waitUntil(5_000) { hub.sent.size == 1 }
+        assertEquals(SessionKey("mac", "new-1") to "First from Cmd+Return", hub.sent.first())
+
+        // 2. Return to New chat's blank page, enable Return Key Sends, and send with an IME-committed newline.
+        rule.runOnIdle { store.setReturnKeySends(true) }
+        rule.onNodeWithContentDescription("New chat").performClick()
+        rule.waitForIdle()
+        field().performClick()
+        field().performTextReplacement("Second from Return Key Sends")
+        rule.waitForIdle()
+        field().performTextInput("\n")
+        rule.waitUntil(5_000) { hub.sent.size == 2 }
+        assertEquals(SessionKey("mac", "new-2") to "Second from Return Key Sends", hub.sent[1])
+    }
+
     @Test fun firstMessagePendingHidesDuplicateBottomStatusLineInEveryStyle() {
         var style by mutableStateOf(AppStyle.Glass)
         val hub = Hub().apply { gate = CompletableDeferred() }
@@ -273,11 +317,12 @@ class FirstMessageTest {
     }
 
     @Test fun pendingConversationDeduplicatesTopStatusLineWhenBubblesShowSendingBadge() {
+        val queuedMsg = OutboxMessage("c1", main, "First queued message", DeliveryState.Queued, mainTarget = true)
         val sendingMsg = OutboxMessage("c1", main, "First queued message", DeliveryState.Sending, mainTarget = true)
         val sentMsg = OutboxMessage("c1", main, "First queued message", DeliveryState.Sent, mainTarget = true)
         val sendingReceipt = MessageSendReceipt(main, "c1", "sending", java.time.Instant.now())
         val unknownReceipt = MessageSendReceipt(main, "c0", "unknown", java.time.Instant.now())
-        var messages by mutableStateOf(listOf(sendingMsg))
+        var messages by mutableStateOf(listOf(queuedMsg))
         var receipts by mutableStateOf<List<MessageSendReceipt>>(emptyList())
         var style by mutableStateOf(AppStyle.Glass)
         rule.setContent {
@@ -285,11 +330,15 @@ class FirstMessageTest {
                 AssistantPendingConversation(messages, null, receipts = receipts)
             }
         }
-        // 1. Bubble in Sending state: PendingBadge renders "Sending" once, top StatusLine does not duplicate it.
-        for (s in AppStyle.entries) {
-            rule.runOnIdle { style = s }
-            rule.waitForIdle()
-            rule.onAllNodesWithText("Sending").assertCountEquals(1)
+        // 1. Bubble in Queued or Sending state: PendingBadge renders "Sending" once, top StatusLine does not duplicate it.
+        for (msg in listOf(queuedMsg, sendingMsg)) {
+            rule.runOnIdle { messages = listOf(msg) }
+            for (s in AppStyle.entries) {
+                rule.runOnIdle { style = s }
+                rule.waitForIdle()
+                rule.onAllNodesWithText("Sending").assertCountEquals(1)
+                rule.onAllNodesWithText("Sends when connected").assertCountEquals(0)
+            }
         }
         // 2. Sent bubble with "sending" receipt: PendingBadge renders "Sending" once, top StatusLine does not duplicate it.
         rule.runOnIdle { messages = listOf(sentMsg); receipts = listOf(sendingReceipt) }
@@ -330,9 +379,15 @@ class FirstMessageTest {
         assertNull(blankPageStatusLine(main, false, null, sending = true, "c1", emptyList()))
         assertNull(blankPageStatusLine(null, true, null, sending = true, "c1", emptyList()))
 
-        // Pending-conversation helper: suppresses Submitting when a bubble shows PendingStatus.Sending.
+        // Pending-conversation helper: suppresses Submitting when a bubble shows PendingStatus.Sending (Queued or Sending).
+        val queuedMsg = OutboxMessage("c1", main, "hello", DeliveryState.Queued, mainTarget = true)
         val sendingMsg = OutboxMessage("c1", main, "hello", DeliveryState.Sending, mainTarget = true)
+        assertNull(resolveStatusLine(pendingConversationStatus(null, listOf(queuedMsg))))
         assertNull(resolveStatusLine(pendingConversationStatus(null, listOf(sendingMsg))))
+        assertEquals(
+            StatusLineKind.Unconfirmed,
+            resolveStatusLine(pendingConversationStatus(null, listOf(queuedMsg), listOf(unknownReceipt)))?.kind,
+        )
         assertEquals(
             StatusLineKind.Unconfirmed,
             resolveStatusLine(pendingConversationStatus(null, listOf(sendingMsg), listOf(unknownReceipt)))?.kind,

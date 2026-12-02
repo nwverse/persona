@@ -40,6 +40,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     var preview: Bool
     var screen: Bool
     var todoHub: Bool
+    var showsLinkedTodo: Bool
     var sideCount: Int
     var hosted: Bool
     var showsSpace: Bool
@@ -48,7 +49,8 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     var terminalResume: TerminalResume
     var autoRename: Bool
     var phone: Bool
-    var paneActions: Bool
+    /// The node items its pane's host does (`NodeMenu.PaneItems`).
+    var paneActions: NodeMenu.PaneItems
     /// Move To…'s choices (#11516, `DirectionFilings.offers`): none, no Move To… (no `direction_sessions`, another
     /// manager's page, an Agent that follows its supervised task).
     var moveChoices: [DirectionFilings.Choice]
@@ -57,7 +59,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
     /// by a row or a header that holds it (#10231). Elsewhere this does not compile.
     @MainActor
     fileprivate init(session: Session, model: AppModel, currentPane: SessionPane = .chat, hosted: Bool = false,
-                     showsSpace: Bool = true, sides: SideSessions? = nil) {
+                     showsSpace: Bool = true, showsLinkedTodo: Bool = true, sides: SideSessions? = nil) {
         let moveChoices = DirectionFilings.shared.offers(session.key, in: model)
         self.init(session: session,
                   pinned: model.isPinned(session.key), muted: model.isMuted(session.key),
@@ -67,20 +69,24 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
                   preview: !model.isDemo && model.features(session.group).contains(PreviewLogic.feature) && !session.cwd.isEmpty,
                   screen: model.liveScreen?.canShow(session.key.machineRef) ?? false,
                   todoHub: TodoStore.shared.isSupported && TodosLogic.isOnTodosHub(sessionGroup: session.group, hubGroup: model.hub?.group),
+                  showsLinkedTodo: showsLinkedTodo,
                   sideCount: (sides ?? (hosted ? SideSessions() : model.sides(of: session.key))).rows.count,
                   hosted: hosted, showsSpace: showsSpace,
                   terminalResume: session.status == .offline || session.status == .unknown
                     ? session.terminalResume(on: model.machine(session.key.machineRef)) : .hidden,
                   autoRename: model.features(session.group).contains(APIClient.agentAutonameFeature),
-                  phone: AgentMenuFacts.supportsTakeover, moveChoices: moveChoices)
+                  phone: AgentMenuFacts.supportsTakeover, moveChoices: moveChoices,
+                  abilities: HostAbilityMemory.shared.abilities(for: session))
     }
 
-    /// Test and preview construction needs no live hub. Production uses the model initializer above.
+    /// Test and preview construction needs no live hub. Production uses the model initializer above. `abilities`: what
+    /// the pane's host does; nil is what a node that does not say did (`HostAbilities.fallback`).
     init(session: Session, pinned: Bool = false, muted: Bool = false, panes: [SessionPane]? = nil,
          paneBadges: [SessionPane: String] = [:], currentPane: SessionPane = .chat, review: Bool = false,
-         preview: Bool = false, screen: Bool = false, todoHub: Bool = false, sideCount: Int = 0,
+         preview: Bool = false, screen: Bool = false, todoHub: Bool = false, showsLinkedTodo: Bool = true, sideCount: Int = 0,
          hosted: Bool = false, showsSpace: Bool = true, terminalResume: TerminalResume = .hidden,
-         autoRename: Bool = false, phone: Bool = false, git: GitStatus? = nil, moveChoices: [DirectionFilings.Choice] = []) {
+         autoRename: Bool = false, phone: Bool = false, git: GitStatus? = nil, moveChoices: [DirectionFilings.Choice] = [],
+         abilities: HostAbilities? = nil) {
         key = session.key
         self.session = session
         self.pinned = pinned
@@ -92,6 +98,7 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         self.preview = preview
         self.screen = screen
         self.todoHub = todoHub
+        self.showsLinkedTodo = showsLinkedTodo
         self.sideCount = sideCount
         self.hosted = hosted
         self.showsSpace = showsSpace
@@ -100,14 +107,14 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         self.terminalResume = terminalResume
         self.autoRename = autoRename && !session.assistant
         self.phone = phone
-        paneActions = NodeMenu.offersPaneActions(session)
+        paneActions = NodeMenu.paneItems(session, abilities: abilities ?? .fallback(HostAbilities.host(of: session)))
         self.moveChoices = moveChoices
     }
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.key == b.key && a.pinned == b.pinned && a.muted == b.muted && a.panes == b.panes
             && a.paneBadges == b.paneBadges && a.currentPane == b.currentPane && a.review == b.review
-            && a.preview == b.preview && a.screen == b.screen && a.todoHub == b.todoHub && a.sideCount == b.sideCount
+            && a.preview == b.preview && a.screen == b.screen && a.todoHub == b.todoHub && a.showsLinkedTodo == b.showsLinkedTodo && a.sideCount == b.sideCount
             && a.hosted == b.hosted && a.showsSpace == b.showsSpace && a.offersTakeover == b.offersTakeover
             && a.offersContinuation == b.offersContinuation && a.terminalResume == b.terminalResume && a.phone == b.phone && a.autoRename == b.autoRename
             && a.session.state == b.session.state && a.session.status == b.session.status
@@ -155,8 +162,11 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
         add(.pin, .session)
         add(.mute, .session)
         if todoHub {
-            if session.todo != nil { add(.todo, .session); add(.moveTodo, .session); add(.unlinkTodo, .session) }
-            else { add(.linkTodo, .session) }
+            if session.todo != nil {
+                if showsLinkedTodo { add(.todo, .session) }
+                add(.moveTodo, .session)
+                add(.unlinkTodo, .session)
+            } else { add(.linkTodo, .session) }
         }
         // After the to-do's own entries, so Move To… reads apart from Move to Another To-do… (#11516).
         if !moveChoices.isEmpty { add(.moveTo, .session) }
@@ -169,15 +179,19 @@ nonisolated struct AgentActionFacts: Equatable, Sendable {
             add(.copyResume, .utilities)
         }
         if terminalResume != .hidden { add(.resume, .utilities) }
-        if paneActions {
+        // Each where the pane's host does it (`NodeMenu.PaneItems`, #17056): herdr all three, Orca Git and what its
+        // node reports.
+        if paneActions.split {
             add(.splitPane, .node)
             for direction in NodeMenu.Direction.allCases { add(direction == .right ? .splitRight : .splitDown, .node) }
+        }
+        if paneActions.git {
             add(.nodeGit, .node)
             for operation in NodeMenu.GitOp.allCases {
                 add(operation == .pull ? .gitPull : operation == .push ? .gitPush : .gitFetch, .node)
             }
-            add(.closeTab, .node)
         }
+        if paneActions.closeTab { add(.closeTab, .node) }
         if session.state.isLive, session.canClose { add(.close, .destructive) }
         if session.canDelete { add(.delete, .destructive) }
         return out
@@ -300,13 +314,14 @@ struct AgentActionMenuReader: View {
     var currentPane: SessionPane = .chat
     var hosted = false
     var showsSpace = true
+    var showsLinkedTodo = true
     var sides: SideSessions?
     var fromWorktreeSubmenu = false
     let handlers: AgentMenuHandlers
 
     var body: some View {
         AgentActionMenu(facts: AgentActionFacts(session: session, model: model, currentPane: currentPane, hosted: hosted,
-                                                showsSpace: showsSpace, sides: sides),
+                                                showsSpace: showsSpace, showsLinkedTodo: showsLinkedTodo, sides: sides),
                         fromWorktreeSubmenu: fromWorktreeSubmenu, handlers: handlers)
             .equatable()
     }

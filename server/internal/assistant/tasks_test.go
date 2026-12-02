@@ -53,13 +53,36 @@ func newTaskService(t *testing.T) (*Service, *fakeHub) {
 // newTaskServiceOn is newTaskService with st as its database (nil: none).
 func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return newTaskServiceWithOpts(t, st, Options{})
+}
+
+// newTaskServiceWithOpts is newTaskServiceOn with caller-supplied Options installed at construction.
+func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fakeHub) {
+	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	if st == nil {
-		return storelessService(t, f), f
+	return newServiceOnOpts(t, f, st, opts), f
+}
+
+func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
+	s := New(Options{Hub: newFakeHub()})
+	ctx := t.Context()
+	later, err := s.appendFeed(ctx, "conv1", feedTask, "task1", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return newServiceOn(t, f, st), f
+	earlier, err := s.appendFeedAt(ctx, "conv1", feedPlan, "plan1", nil, later.At.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.feedItems(ctx, "conv1", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != earlier.ID || items[1].ID != later.ID {
+		t.Fatalf("feed = %+v, want plan %s before task %s", items, earlier.ID, later.ID)
+	}
 }
 
 func planArgs(readonly bool) json.RawMessage {
@@ -1635,12 +1658,12 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	}
 	older := planned
 	older.ID, older.Title = "todo_4", "修横屏布局"
-	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now)
+	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now.Location())
 	if older.Plan == nil || older.Reported == nil {
 		t.Fatalf("an older report hides the plan: %+v", older)
 	}
 	newer := snapshotTask(Todo{ID: "todo_2", Title: "修竖屏"}, "working", []proto.Session{lead}, now)
-	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now)
+	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now.Location())
 	if newer.Plan != nil || newer.Reported == nil {
 		t.Fatalf("a newer report stands alone: %+v", newer)
 	}

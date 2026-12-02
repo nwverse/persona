@@ -3,9 +3,10 @@
 These are maintainer-side checks, not PR semantic review. Configuration is local
 and trusted; repository files can never add commands or relax a failed lane.
 """
+from contextlib import nullcontext
 from pathlib import Path
 
-from pr_watch_common import WatchError, checked, verification_env
+from pr_watch_common import WatchError, checked, temporary_verification_env
 from pr_watch_verify import run_check
 
 
@@ -68,22 +69,23 @@ def commands(config, worktree):
 
 def verify(worktree, config, environ=None):
     """Run every selected lane; retain all failures for one bounded repair."""
-    env = verification_env() if environ is None else environ
-    # Main is trusted local source. Keep Go's normal module behavior and never
-    # inject linker trimming from the PR-only optimized verification policy.
-    env.pop("GOFLAGS", None)
-    trusted = config.get("trusted_checkout")
-    if trusted:
-        # CI scripts are trusted implementation, never a different test target.
-        env["PERSONA_CI_SOURCE_ROOT"] = str(worktree)
-    checks = []
-    for name, argv, timeout in commands(config, worktree):
-        try:
-            checks.append(run_check(name, argv, worktree, timeout, env))
-        except WatchError as error:
-            checks.append({"name": name, "command": argv, "ok": False,
-                           "summary": str(error), "stdout": "", "stderr": str(error)})
-    return checks
+    with (nullcontext(environ) if environ is not None else temporary_verification_env()) as active_env:
+        env = dict(active_env)
+        # Main is trusted local source. Keep Go's normal module behavior and never
+        # inject linker trimming from the PR-only optimized verification policy.
+        env.pop("GOFLAGS", None)
+        trusted = config.get("trusted_checkout")
+        if trusted:
+            # CI scripts are trusted implementation, never a different test target.
+            env["PERSONA_CI_SOURCE_ROOT"] = str(worktree)
+        checks = []
+        for name, argv, timeout in commands(config, worktree):
+            try:
+                checks.append(run_check(name, argv, worktree, timeout, env))
+            except WatchError as error:
+                checks.append({"name": name, "command": argv, "ok": False,
+                               "summary": str(error), "stdout": "", "stderr": str(error)})
+        return checks
 
 
 def failures(checks):

@@ -180,6 +180,8 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 type runtimeStartParams struct {
 	Cwd, Prompt, Launcher         string
 	Model, PermissionMode, Effort string
+	PlanThen                      string // mode after approval for a Claude Desktop plan start
+	Orchestrator                  *proto.OrchestratorConfig
 	ClientMsgID                   string
 	Images                        []proto.Image
 	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
@@ -280,6 +282,9 @@ func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (
 			p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
 		} else {
 			p.Shell = true
+			if h.id() == t3codeRuntimeID { // T3 Code's bridge picks its provider of that kind (t3codebridge_models.go)
+				p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
+			}
 		}
 	}
 	return n.runtimeStartOn(ctx, h, p)

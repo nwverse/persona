@@ -117,6 +117,35 @@ Nothing is ever taken away by a failure. "No new information" means the fold cha
 - This PR's first commit (a6d5d78dfb) wrote `limit_models` without `limit_resets`. It was never merged to `main` nor deployed; the same rule happens to read it.
 - Of that draft format, a record with several families and one shared `resets_at` would read as every family resetting then. That gives a reset to a family whose reset was unknown. As the format never reached `main`, it is not handled.
 
+Before an availability decision, the manager also reconciles cached sessions that name the launcher and report
+`usage_limit` with a future reset. This covers limits already present when the hub reconnects, without another
+model request. Expired limits are ignored, and an old stopped turn cannot override a newer successful check.
+Tier dispatch records and synchronous task-plan responses include skipped candidates' reasons and known resets.
+Antigravity's `Individual quota reached` check output is a subscription limit; its `Resets in 72h` duration is
+anchored to the check time and kept within the existing maximum recovery horizon.
+
+### Account-aware tier dispatch
+
+A model profile groups model settings and tiers. Its ID is independent of the account a candidate runs on.
+A tier candidate addresses an execution through its launcher or runtime and channel. The node publishes one
+launcher per name on each computer. Configure two sign-ins as separately startable aliases or instances, or on
+different computers. Fixed tasks consider only candidates on their chosen computer. Flexible tasks can use the
+same launcher on another suitable computer if its account is available.
+
+When a node can identify the account instance on both the launcher and the turn, tier dispatch matches the
+computer and the node's opaque quota scope. A literal Claude Code configuration directory or Codex home uses
+a digest of its canonical path. A registered runtime such as the Antigravity companion uses its registration
+identity and launcher. Aliases pointing to the same known profile share its quota evidence. An older node or a
+launcher with no known scope uses the existing machine-and-launcher evidence. Subscription Usage row IDs and
+gateway sources describe reporting. They do not select credentials for a start. Provider-wide headroom cannot
+exclude a known account instance. An explicitly configured gateway pool still uses its own capacity.
+
+The hub retains observed account resets in its existing health settings even after a session closes. A
+confirmed limit with a future reset excludes that account. The dispatch card carries the localized choice and
+estimated wait at dispatch time. When every eligible candidate is unavailable and at least one reset is
+known, the refusal gives the earliest known recovery. A queued receipt may carry the estimate before
+dispatch, and the card refreshes from the actual decision.
+
 ## Error categories (`classifyLauncherError`)
 
 | Category | Matches | Automatic repair |
@@ -168,7 +197,7 @@ Health records can't catch that in time: the periodic checks are off by default,
 Every new Agent is now held to what its target computer can start before anything goes out (`launcher_fit.go`, `fitLauncher`): `task_plan`'s card and its dispatch (`startTaskAgent`, on the computer a flexible task lands on), `agent_start`, the App's New Agent (`agents.start_params`) and a message resuming an Agent started outside Persona (`agents.resume_params`).
 
 - **What the computer has**: `machineLaunchers` (its own list without the hidden ones, plus Persona-managed ones), the launchers `hub.json` names for it, plain `claude` and every managed launcher (both run anywhere). The same answer backs `launcherAvailable`, which keeps the main chat off a launcher that is gone.
-- **An implicit default it lacks** (the caller named no launcher or tier; only the `agent.new` binding or a profile gave the launcher): the start runs on `claude` when the computer has Claude Code (its node reported a version, or its list names `claude`), otherwise on the first launcher in its list that takes a prompt (not a runtime's), otherwise on `claude` anyway.
+- **An implicit default it lacks** (the caller named no launcher or tier; only the `agent.new` binding or a profile gave the launcher): the start gives way to the computer's highest-priority startable launcher (`agy` companion first, then Claude Code with plain `claude` first when present, then other non-Codex startable launchers, with Codex only as a last-resort fallback, or plain `claude` when none is listed).
   The default's model and effort are dropped (the new launcher runs its own default model; an effort the caller gave stays). An explicitly chosen model is preserved instead: the fallback starts that model rather than the replacement's default.
   The task's `why` says so in the user's language ("<launcher> isn't on <computer>, so this runs on claude with its default model"; with an explicit model, it says the chosen model is preserved), and the plan card names the launcher that will run: the plan is changed when the card is made, or, when the computer's list couldn't be read then, at dispatch (the card updates).
   `agent_start` puts the same line on its confirmation and in its answer (`Note: …`).
@@ -269,16 +298,20 @@ A direction override takes precedence over a project override. A retained comput
 (older than 30 seconds), unknown cores or ambiguous memory fails admission. Missing optional load or process readings
 skip their respective lines. A computer outside the resource layer skips machine checks.
 
-The swap line (#16757) refuses a computer whose swap is at least `max_swap_percent` used (80 by default, settable for
+The swap line (#16757, #18742) refuses a computer whose swap reaches `max_swap_percent` (80 by default, settable for
 every computer and in `machines.<id>`; a value outside 0–100 keeps the default) while less than a quarter of its memory
 is available. Past physical memory a computer falls off a cliff rather than slowing down evenly: each new Agent's
 builds swap, and load1 only crosses its line long after. The memory condition keeps a computer whose swap holds stale
-pages but whose memory is free admitting, which is common on long-running Linux machines; on macOS, where swap grows
-in files as it is needed, available memory is usually under a quarter anyway and the swap reading decides. A sample
-with no swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. The
-load multiplier stays four for every computer: memory is the swap line's job, and a load line scaled by memory size
-would also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line
-sets `machines.<id>.load_per_core`.
+pages but whose memory is free admitting, which is common on long-running Linux machines. On fixed-swap platforms
+(Linux, Windows), `max_swap_percent` compares `swap_used` against `swap_total`. On macOS (`darwin`), `sysctl vm.swapusage`
+reports dynamically sized 1 GiB swapfiles whose `total` tracks `used` closely (so `used / total` routinely exceeds 80%
+under normal pressure and can even rise when swap is freed); there, `max_swap_percent` scales a reference swap budget of
+40% of physical memory (32% of physical memory at the default 80%, e.g. 5.1 GiB on a 16 GiB Mac or 11.5 GiB on a 36 GiB
+Mac), keeping the check monotonic in `swap_used` and responsive to global and per-machine overrides. A sample with no
+swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. The load
+multiplier stays four for every computer: memory is the swap line's job, and a load line scaled by memory size would
+also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
+`machines.<id>.load_per_core`.
 
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or
@@ -293,20 +326,31 @@ written on one line, so a line break inside one cannot start a row. The list is 
 order because the card is built again when it is answered and must match what was shown. The stored JSON stays under
 the card's "Show input".
 
-A refused `machine_policy=fixed` task stays put and gets the reason plus the least-loaded reachable alternative. A `flexible` task is moved to that
-alternative when its launcher runs there and its directory exists (the same `fs.stat` and reroute-trail rules as the launcher detour); no alternative means refusal. The
-direction cap refuses either policy, since moving machines does not free a direction slot. The check and the slot reservation happen in one critical section
-(`claimIfAllowed`), so concurrent admits cannot both take the last slot; a task's claim is held from the decision until its agent is linked into the todo or the start
-fails for good. The `agent_start` tool holds its claim across the start attempt.
+A refused `machine_policy=fixed` task stays on its computer and gets the reason plus the best reachable alternative
+with healthy resource readings. A task with a pinned checkout or prepared workspace also stays on its computer.
+For portable `flexible` tasks, admission tries the ranked alternatives that meet the task's placement constraints,
+have a usable launcher, and can host its workspace. It reserves a slot on the alternative before moving the task.
+The check and reservation share one critical section (`claimIfAllowed`), so concurrent starts cannot take the same
+last slot. The task holds its claim until its Agent links to the to-do or the start fails. An `agent_start` call holds
+its claim across its start attempt. Moving computers does not free a direction or launcher group slot.
+If the search runs out of alternatives and a blocked computer satisfies the workspace, launcher and admission checks,
+placement rechecks the highest-ranked such computer and returns its active scheduler block as HTTP 422 with one audit entry.
+An explicitly justified force can override the block and is audited on the selected computer.
 
-The manager keeps each decision in `agent_placements`, including the requested machine, candidates, filter keys and
-readings, scores used to pick an alternative, choice and built-in policy version. A queued attempt has no bound machine.
-Task and session IDs link the decision to the work, including starts with no plan. The plan also carries its current
-decision for the card and receipt. Directory and leader-trust checks on alternatives apply when a plan can move.
+The manager keeps each decision in `agent_placements`, including the requested machine, attempted `target`, candidates,
+filter keys and readings, scores used to pick an alternative, lifecycle `status` (`pending`, `chosen`, or `failed`),
+confirmed `choice`, failure `error`, and built-in policy version. `choice` and `agent_placements.machine` are only set
+once a session starts with a non-empty `session_id`; queued, previewed, assigned, or in-flight attempts stay `pending`,
+and refused or errored starts are recorded as `failed` (scheduler verdict audit entries still keep their evaluated
+machine). Task and session IDs link the decision to the work, including starts with no plan. The plan also carries its
+current decision for the card and receipt.
 
-A plan task the gate refuses is not failed: it waits in the admission queue (`server/internal/assistant/task_queue.go`), its card reads waiting
-with the reason, and the hub retries it every 90 seconds. The queue record is stored in the plan, so a hub restart resumes the wait. After 10
-refusals or 30 minutes the start fails with the last reason; a refused `agent_start` tool call is answered at once, since a tool call cannot wait.
+A refused plan task waits in the admission queue (`server/internal/assistant/task_queue.go`). Its card shows the
+reason, and the hub retries after 90 seconds on the next sweep. The stored queue survives a hub restart. Each retry
+rechecks flexible alternatives through ordinary placement. After two consecutive memory, swap or load refusals for
+a pinned task with a healthy recommended computer, the task's supervisor receives one notice for that wait with the
+reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
+reason. A refused `agent_start` tool call is answered immediately.
 
 **Launcher groups** (#9674) cap tasks across launchers that draw on one shared resource, such as one subscription account pool behind several
 Claude Code compatible launchers, while other launchers stay free. Off by default: without `launcher_groups` no launcher line applies. Each

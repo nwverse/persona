@@ -54,7 +54,7 @@ final class DemoHub {
     private var made = 0
 
     private static let history = "demo-1"
-    static let reply = String(localized: "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Claude carries on on that computer.")
+    static let reply = String(localized: "This is demo mode: your message didn't actually reach a computer, and the agents here are sample data. Once you connect your own hub, Persona carries on on that computer.")
 
     /// The demo's agents and conversations (drafts typed into them go with the demo).
     var sessionKeys: Set<SessionKey> {
@@ -480,11 +480,15 @@ final class DemoHub {
             guard case .object(var t) = body else { throw refuse() }
             made += 1
             t["id"] = .string("task_demo\(made)")
+            if t["push"] == nil, (t["repeat"]?.string ?? "once") != "once" {
+                t["push"] = .string(APIClient.ScheduledTask.pushAsked)
+            }
+            if t["push"]?.string == APIClient.ScheduledTask.pushAsked { t["session_id"] = .null }
             t["next_run"] = t["at"] ?? .null
             tasks.append(.object(t))
             return ["task": .object(t)]
         case ["inbox", "refresh"]: return ["items": .array(inbox)]
-        case ["translate"], ["translate", "mail"]:
+        case ["translate"], ["translate", "mail"], ["translate", "message"]:
             throw APIError(status: 403, message: String(localized: "Translation isn't available in demo mode. Connect your own hub and try again."))
         case ["todos"]:
             made += 1

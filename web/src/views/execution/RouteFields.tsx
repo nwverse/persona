@@ -1,11 +1,13 @@
 // The "Advanced / route" fields (docs/assistant/execution-spec.md, the stage 3 contract): engine, channel, model and
-// effort, each "Automatic" (inherited) by default. The choices narrow one another: the engines are the catalog's, the
-// channels are the computer's that run the engine, the models are the channel's, the efforts the model's (else the
-// engine's). A value no longer offered stays shown, so nothing changes under the user's hand.
+// effort, each "Automatic" (inherited) by default; the effort's empty choice says what then runs, as the model panel's
+// slider does (no level is sent: the launcher's own or the model's default). The choices narrow one another: the
+// engines are the catalog's, the channels are the computer's that run the engine, the models are the channel's, the
+// efforts the model's (else the engine's). A value no longer offered stays shown, so nothing changes under the user's
+// hand.
 import { useId } from "react";
 import { t } from "../../i18n";
 import {
-  channelLabel, channelOptions, effortOptions, modelLabel, modelOptions, narrowSpec, runtimeLabel, runtimeOptions,
+  channelAllowsModelID, channelLabel, channelOptions, effortOptions, modelLabel, modelOptions, narrowSpec, runtimeLabel, runtimeOptions,
   type ExecutionCatalog, type ExecutionSpec,
 } from "../../lib/execution";
 import { effortTitle } from "../../lib/session-actions";
@@ -16,14 +18,16 @@ export const routeInputClass =
 
 export type RouteDimension = "runtime" | "channel" | "model" | "effort";
 
-function Field({ label, value, options, onChange, disabled, testId, fallbackLabel }: {
+function Field({ label, value, options, onChange, disabled, testId, fallbackLabel, unsetLabel = t("execution.automatic") }: {
   label: string;
   value: string;
-  options: { id: string; label: string }[];
+  options: { id: string; label: string; disabled?: boolean; reason?: string }[];
   onChange: (value: string) => void;
   disabled?: boolean;
   testId: string;
   fallbackLabel?: (id: string) => string;
+  /** What the empty choice is called: "Automatic" (inherited) unless the dimension says what then runs. */
+  unsetLabel?: string;
 }) {
   const id = useId();
   const shown = value && !options.some((o) => o.id === value) ? [{ id: value, label: fallbackLabel ? fallbackLabel(value) : value }, ...options] : options;
@@ -31,16 +35,18 @@ function Field({ label, value, options, onChange, disabled, testId, fallbackLabe
     <label htmlFor={id} className="block min-w-0">
       <span className="mb-1 block text-label font-medium text-ink-2">{label}</span>
       <select id={id} data-testid={testId} aria-label={label} className={routeInputClass} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
-        <option value="">{t("execution.automatic")}</option>
+        <option value="">{unsetLabel}</option>
         {shown.map((o) => (
-          <option key={o.id} value={o.id}>{o.label}</option>
+          <option key={o.id} value={o.id} disabled={o.disabled} title={o.reason}>{o.reason ? `${o.label} — ${o.reason}` : o.label}</option>
         ))}
       </select>
     </label>
   );
 }
 
-export function RouteFields({ catalog, machine, spec, onChange, dimensions = ["runtime", "channel", "model", "effort"], disabled }: {
+const DEFAULT_DIMENSIONS: RouteDimension[] = ["runtime", "channel", "model", "effort"];
+
+export function RouteFields({ catalog, machine, spec, onChange, dimensions = DEFAULT_DIMENSIONS, disabled }: {
   catalog: ExecutionCatalog | null;
   machine?: string;
   spec: ExecutionSpec;
@@ -51,9 +57,22 @@ export function RouteFields({ catalog, machine, spec, onChange, dimensions = ["r
 }) {
   const set = (patch: ExecutionSpec) => onChange(narrowSpec(catalog, machine, spec, patch));
   const runtimes = runtimeOptions(catalog).map((r) => ({ id: r, label: runtimeLabel(r) }));
-  const channels = channelOptions(catalog, machine, spec.runtime).map((c) => ({ id: c.name, label: channelLabel(catalog, c.name) }));
+  // four-dimension picker: a channel the engine doesn't run on, an effort the model doesn't take, stays listed greyed with why
+  const runnable = new Set(channelOptions(catalog, machine, spec.runtime).map((c) => c.name));
+  const channels = channelOptions(catalog, machine, undefined).map((c) => runnable.has(c.name)
+    ? { id: c.name, label: channelLabel(catalog, c.name) }
+    : { id: c.name, label: channelLabel(catalog, c.name), disabled: true, reason: t("ui-modelpanel.axis_channel_not_runtime", { runtimes: (c.runtimes ?? []).map(runtimeLabel).join(" / ") }) });
   const models = modelOptions(catalog, spec.channel).map((m) => ({ id: m.canonical, label: modelLabel(catalog, m.canonical) }));
-  const efforts = effortOptions(catalog, spec.channel, spec.model, spec.runtime).map((e) => ({ id: e, label: effortTitle(e) }));
+  const channel = catalog?.channels.find((c) => c.name === spec.channel);
+  const passthrough = channelAllowsModelID(channel);
+  const model = spec.model === "default" && !models.some((m) => m.id === "default") ? "" : spec.model ?? "";
+  const modelInputId = useId();
+  const taken = effortOptions(catalog, spec.channel, spec.model, spec.runtime);
+  const engineEfforts = catalog?.runtimes.find((r) => r.runtime === spec.runtime)?.efforts ?? [];
+  const efforts = [
+    ...taken.map((e) => ({ id: e, label: effortTitle(e) })),
+    ...(spec.model ? engineEfforts.filter((e) => !taken.includes(e)).map((e) => ({ id: e, label: effortTitle(e), disabled: true, reason: t("ui-modelpanel.axis_effort_not_model") })) : []),
+  ];
   return (
     <div data-route-fields="" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
       {dimensions.map((d) =>
@@ -62,9 +81,15 @@ export function RouteFields({ catalog, machine, spec, onChange, dimensions = ["r
         ) : d === "channel" ? (
           <Field key={d} testId="route-channel" label={t("execution.channel")} value={spec.channel ?? ""} options={channels} disabled={disabled} fallbackLabel={(id) => channelLabel(catalog, id)} onChange={(channel) => set({ channel })} />
         ) : d === "model" ? (
-          <Field key={d} testId="route-model" label={t("execution.model")} value={spec.model ?? ""} options={models} disabled={disabled} fallbackLabel={(id) => modelLabel(catalog, id)} onChange={(model) => set({ model })} />
+          <div key={d} className="min-w-0 space-y-2">
+            <Field testId="route-model" label={t(passthrough ? "execution.recommended_models" : "execution.model")} value={model} options={models} disabled={disabled} fallbackLabel={(id) => modelLabel(catalog, id)} onChange={(model) => set({ model })} />
+            {passthrough && <div>
+              <label htmlFor={modelInputId} className="mb-1 block text-label font-medium text-ink-2">{t("execution.model_id")}</label>
+              <input id={modelInputId} data-testid="route-model-id" className={routeInputClass} value={model} disabled={disabled} placeholder={t("execution.automatic")} spellCheck={false} onChange={(e) => set({ model: e.target.value })} />
+            </div>}
+          </div>
         ) : (
-          <Field key={d} testId="route-effort" label={t("execution.effort")} value={spec.effort ?? ""} options={efforts} disabled={disabled} fallbackLabel={effortTitle} onChange={(effort) => set({ effort })} />
+          <Field key={d} testId="route-effort" label={t("execution.effort")} value={spec.effort ?? ""} options={efforts} disabled={disabled} fallbackLabel={effortTitle} unsetLabel={t("ui-modelpanel.effort_unset")} onChange={(effort) => set({ effort })} />
         ),
       )}
     </div>

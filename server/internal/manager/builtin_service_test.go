@@ -285,6 +285,27 @@ var cancelAfterRestart = func() {}
 
 const goodBinary = "#!/bin/sh\necho personad test\n"
 
+func TestBuiltinControlledReplacementDrainsBeforeRestart(t *testing.T) {
+	_, write, restarts := newBinaryEnv(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var drained, askedIdle atomic.Bool
+	runAssistant = func(run context.Context, _ update.Build, _ io.Reader, hooks assistant.MainHooks) error {
+		hooks.Ready(func(context.Context) (bool, string) {
+			askedIdle.Store(true)
+			return false, "busy"
+		})
+		write(goodBinary+"# controlled candidate\n", 0o755)
+		<-run.Done()
+		drained.Store(true)
+		return run.Err()
+	}
+	err := RunBuiltinWithCutover(ctx, update.Build{}, io.Discard, func() error { return nil }, func() bool { return true })
+	if err != nil || !drained.Load() || askedIdle.Load() || restarts.Load() != 0 {
+		t.Fatalf("controlled drain: stopped=%t, asked idle=%t, exec count=%d, err=%v", drained.Load(), askedIdle.Load(), restarts.Load(), err)
+	}
+}
+
 // runBuiltin runs RunBuiltin until done is closed (or a restart worked), with main standing in for the manager:
 // it is given the idle the manager would give, and runs until its context ends. It returns the output, how many
 // times the manager ran, and RunBuiltin's error.
@@ -577,6 +598,10 @@ func TestBuiltinCheckedAgainBeforeExec(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bin, write, restarts := newBinaryEnv(t, nil)
+			// Idle changes the file before it answers. An answer later than idleCheck counts as no answer, and
+			// waitIdle's own next look would then see the change and drop the restart before the check right
+			// before the exec, the one this test is about (#18701): the production value leaves the answer time.
+			idleCheck = 10 * time.Second
 			if err := os.Link(bin, bin+".start"); err != nil { // keep the start file to put it back
 				t.Fatal(err)
 			}

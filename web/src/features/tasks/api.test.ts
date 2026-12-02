@@ -1,0 +1,497 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../../lib/api";
+import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
+import {
+  acceptTask,
+  addTaskGate,
+  addTaskLink,
+  answerTaskAsk,
+  applyTaskWrittenToCache,
+  clearTaskCache,
+  clearTaskExternalRun,
+  createTask,
+  deleteTask,
+  dismissTaskDecision,
+  doneCheckTask,
+  editTask,
+  filterTaskSummaries,
+  getCachedTaskCounts,
+  getCachedTaskDetail,
+  getCachedTaskList,
+  invalidateCachedTaskLists,
+  isNeedsYouTaskPhase,
+  isTaskManagerOfflineError,
+  isTaskNotFoundError,
+  isTasksContractsUnavailableError,
+  listTasks,
+  markTaskSeen,
+  putTaskExternalRun,
+  readTaskDetail,
+  readTaskTimeline,
+  recordTaskDecision,
+  removeTaskGate,
+  removeTaskLink,
+  resolveTasksCapability,
+  retryTaskStart,
+  satisfyTaskGate,
+  setCachedTaskDetail,
+  setCachedTaskList,
+  setTaskQuiet,
+  shouldContinueTaskPaging,
+  TASK_REVISION_HEADER,
+  taskCompositeKey,
+  taskExternalRunID,
+  taskExternalRunSource,
+  taskID,
+  taskImagePath,
+  taskListApiFilter,
+  taskManagerID,
+  unbindTaskAgent,
+  undoDismissTaskDecision,
+  unmarkTaskSeen,
+  type TaskDetailsResponse,
+  type TaskSummary,
+} from "./index";
+
+function jsonRes(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+describe("Core Task Kernel API client & capability negotiation", () => {
+  beforeEach(() => {
+    clearTaskCache();
+    resetManagerChoice();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearTaskCache();
+  });
+
+  it("fetches thin flat list with cursor, ETag and X-Persona-Tasks-Revision, never requesting board", async () => {
+    const calls: { url: string; headers: Headers }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        calls.push({ url: String(input), headers: new Headers(init?.headers) });
+        if (calls.length === 2) {
+          return Promise.resolve(
+            new Response(null, {
+              status: 304,
+              headers: { ETag: 'W/"tasks-v1-abc"', [TASK_REVISION_HEADER]: 'W/"tr-task-v1-1"' },
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonRes(
+            {
+              tasks: [
+                {
+                  id: "todo_1",
+                  manager: "assistant",
+                  title: "Ship Phase 2",
+                  phase: "working",
+                  updated_at: "2026-12-01T10:00:00Z",
+                },
+              ],
+              counts: { open: 1, closed: 0, needs_you: 0 },
+              next_cursor: "cur_next",
+            },
+            200,
+            { ETag: 'W/"tasks-v1-abc"', [TASK_REVISION_HEADER]: 'W/"tr-task-v1-1"' },
+          ),
+        );
+      }),
+    );
+
+    const first = await listTasks({ limit: 25, cursor: "cur_0", manager: "team-mgr" });
+    expect(first.notModified).toBe(false);
+    if (!first.notModified) {
+      expect(first.data.tasks).toHaveLength(1);
+      expect(first.data.counts).toEqual({ open: 1, closed: 0, needs_you: 0 });
+      expect(first.data.next_cursor).toBe("cur_next");
+      expect(first.etag).toBe('W/"tasks-v1-abc"');
+      expect(first.revision).toBe('W/"tr-task-v1-1"');
+    }
+    expect(calls[0]!.url).toContain("/api/v1/tasks?");
+    expect(calls[0]!.url).toContain("limit=25");
+    expect(calls[0]!.url).toContain("cursor=cur_0");
+    expect(calls[0]!.url).not.toContain("board");
+    expect(calls[0]!.url).not.toContain("/todos");
+    expect(calls[0]!.headers.get(MANAGER_HEADER)).toBe("team-mgr");
+
+    const revalidated = await listTasks({ etag: 'W/"tasks-v1-abc"', manager: "team-mgr" });
+    expect(revalidated.notModified).toBe(true);
+    expect(calls[1]!.headers.get("If-None-Match")).toBe('W/"tasks-v1-abc"');
+  });
+
+  it("negotiates per-manager capabilities and requires common support across multiple online managers", () => {
+    const mixedRoster = {
+      default: "assistant",
+      managers: [
+        { id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+        { id: "older", name: "Older", online: true, tasks_contracts_v1: false, tasks_write_routes_v1: false },
+      ],
+    };
+    expect(resolveTasksCapability({ roster: mixedRoster, targetManager: "assistant" })).toEqual({
+      canRead: true,
+      canWrite: true,
+      known: true,
+    });
+    expect(resolveTasksCapability({ roster: mixedRoster, targetManager: "older" })).toEqual({
+      canRead: false,
+      canWrite: false,
+      known: true,
+    });
+    // Aggregate across online managers without a single target requires common support.
+    expect(resolveTasksCapability({ roster: mixedRoster })).toEqual({
+      canRead: false,
+      canWrite: false,
+      known: true,
+    });
+    // Fallback when roster has not loaded yet:
+    expect(resolveTasksCapability({ features: ["tasks_contracts_v1"], assistant: { tasks_kernel: false } })).toEqual({
+      canRead: true,
+      canWrite: false,
+      known: true,
+    });
+  });
+
+  it("strictly distinguishes 404 task_not_found from offline, contracts-unavailable, and generic 404", () => {
+    expect(isTaskNotFoundError(new ApiError(404, "not found", { code: "task_not_found" }))).toBe(true);
+    expect(isTaskNotFoundError(new ApiError(404, "route missing", {}))).toBe(false);
+    expect(isTaskNotFoundError(new ApiError(503, "offline", { code: "assistant_offline" }))).toBe(false);
+    expect(isTaskNotFoundError(new ApiError(409, "off", { code: "tasks_contracts_unavailable" }))).toBe(false);
+    expect(isTaskManagerOfflineError(new ApiError(503, "offline", { code: "assistant_offline" }))).toBe(true);
+    expect(isTasksContractsUnavailableError(new ApiError(409, "off", { code: "tasks_contracts_unavailable" }))).toBe(true);
+  });
+
+  it("cold-reads detail & timeline by (manager, id) and executes Core write endpoints with exact paths and headers", async () => {
+    const seen: { method: string; url: string; manager: string | null; opId: string | null; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seen.push({
+          method: init?.method ?? "GET",
+          url: String(input),
+          manager: headers.get(MANAGER_HEADER),
+          opId: headers.get("X-Persona-Op-Id"),
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        const url = String(input);
+        if (url.endsWith("/timeline")) {
+          return Promise.resolve(jsonRes({ id: "todo_42", manager: "mgr-b", events: [{ kind: "created", at: "2026-12-01T00:00:00Z" }] }));
+        }
+        if (url.endsWith("/tasks/todo_42") && (init?.method ?? "GET") === "GET") {
+          return Promise.resolve(
+            jsonRes({
+              task: { id: "todo_42", manager: "mgr-b", title: "Cold task", notes: "", phase: "idle", created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", done_at: null, quiet: false, agents: [] },
+              criteria: [],
+              rounds: [],
+              decisions: [],
+            }),
+          );
+        }
+        return Promise.resolve(jsonRes({ ok: true, task: { id: "todo_42", manager: "mgr-b", title: "Cold task", notes: "", created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", quiet: false } }));
+      }),
+    );
+
+    const detail = await readTaskDetail("todo_42", { manager: "mgr-b" });
+    expect(detail.task.id).toBe("todo_42");
+    expect(detail.task.manager).toBe("mgr-b");
+    const tl = await readTaskTimeline("todo_42", { manager: "mgr-b" });
+    expect(tl.events).toHaveLength(1);
+
+    await createTask({ title: "New item", notes: "Context" }, "mgr-b", "op-1");
+    await editTask("todo_42", { title: "Renamed", done: true }, "mgr-b");
+    await setTaskQuiet("todo_42", true, "mgr-b");
+    await markTaskSeen("todo_42", "mgr-b");
+    await unmarkTaskSeen("todo_42", "mgr-b");
+    await acceptTask("todo_42", { asked_at: "2026-12-01T01:00:00Z", option: "Ship it" }, "mgr-b");
+    await answerTaskAsk("todo_42", "todo:decision@2026-12-01T01:00:00Z", { text: "Go ahead" }, "mgr-b", "op-2");
+    await dismissTaskDecision("todo_42", "2026-12-01T01:00:00Z", "mgr-b");
+    await undoDismissTaskDecision("todo_42", "2026-12-01T01:00:00Z", "dismiss_abc123", "mgr-b");
+    await doneCheckTask("todo_42", true, "mgr-b");
+    await retryTaskStart("todo_42", undefined, "mgr-b");
+    await recordTaskDecision("todo_42", { question: "Scope?", choice: "Core only" }, "mgr-b");
+    await addTaskGate("todo_42", { kind: "pr_merged", target: "https://github.com/org/repo/pull/1" }, "mgr-b");
+    await satisfyTaskGate("todo_42", "blk_1", "mgr-b");
+    await removeTaskGate("todo_42", "blk_1", "mgr-b");
+    await addTaskLink("todo_42", { kind: "github_pr", external_ref: "org/repo#1", role: "delivery" }, "mgr-b");
+    await removeTaskLink("todo_42", "link_1", "mgr-b");
+    await putTaskExternalRun(
+      "todo_42",
+      {
+        source: taskExternalRunSource("ci"),
+        run_id: taskExternalRunID("run-9"),
+        status: "running",
+        updated_at: "2026-12-01T02:00:00Z",
+      },
+      "mgr-b",
+    );
+    await clearTaskExternalRun("todo_42", "mgr-b");
+    await unbindTaskAgent("todo_42", "mac-1", "sess-1", "mgr-b");
+    await deleteTask("todo_42", "mgr-b");
+
+    expect(seen.every((s) => s.manager === "mgr-b")).toBe(true);
+    expect(seen.some((s) => s.method === "POST" && s.url.endsWith("/api/v1/tasks") && s.opId === "op-1")).toBe(true);
+    expect(seen.some((s) => s.method === "POST" && s.url.includes("/asks/todo%3Adecision%402026-12-01T01%3A00%3A00Z/answer") && s.opId === "op-2")).toBe(true);
+    expect(seen.find((s) => s.url.endsWith("/api/v1/tasks/todo_42/decision-dismiss"))?.body).toEqual({
+      review_at: "2026-12-01T01:00:00Z",
+    });
+    expect(seen.find((s) => s.url.endsWith("/api/v1/tasks/todo_42/decision-undo-dismiss"))?.body).toEqual({
+      review_at: "2026-12-01T01:00:00Z",
+      dismissal_id: "dismiss_abc123",
+    });
+    expect(seen.some((s) => s.method === "DELETE" && s.url.endsWith("/api/v1/tasks/todo_42/links?id=link_1"))).toBe(true);
+    expect(seen.some((s) => s.method === "PUT" && s.url.endsWith("/api/v1/tasks/todo_42/external-run"))).toBe(true);
+    expect(seen.some((s) => s.method === "DELETE" && s.url.endsWith("/api/v1/tasks/todo_42/agents/mac-1/sess-1"))).toBe(true);
+  });
+
+  it("keeps cache entries isolated by (manager, id), filters flat summaries, and validates task image paths", () => {
+    expect(taskCompositeKey("m1", "same")).not.toBe(taskCompositeKey("m2", "same"));
+    const makeDetail = (manager: string, title: string): TaskDetailsResponse => ({
+      task: {
+        id: taskID("same"),
+        manager: taskManagerID(manager),
+        title,
+        notes: "",
+        phase: "working",
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+        done_at: null,
+        quiet: false,
+        agents: [],
+      },
+      criteria: [],
+      rounds: [],
+      decisions: [],
+    });
+    setCachedTaskDetail("m1", "same", makeDetail("m1", "Manager 1 task"));
+    setCachedTaskDetail("m2", "same", makeDetail("m2", "Manager 2 task"));
+    expect(getCachedTaskDetail("m1", "same")?.detail.task.title).toBe("Manager 1 task");
+    expect(getCachedTaskDetail("m2", "same")?.detail.task.title).toBe("Manager 2 task");
+
+    applyTaskWrittenToCache({
+      id: taskID("same"),
+      manager: taskManagerID("m1"),
+      title: "Updated M1",
+      notes: "New note",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T01:00:00Z",
+      done_at: "2026-12-01T01:00:00Z",
+      quiet: true,
+    });
+    expect(getCachedTaskDetail("m1", "same")?.detail.task.phase).toBe("done");
+    expect(getCachedTaskDetail("m2", "same")?.detail.task.phase).toBe("working");
+
+    const rows: TaskSummary[] = [
+      { id: taskID("1"), manager: taskManagerID("m1"), title: "Alpha active", phase: "working", updated_at: "2026-12-01T00:00:00Z" },
+      { id: taskID("2"), manager: taskManagerID("m1"), title: "Beta decision", phase: "needs_you", updated_at: "2026-12-01T00:00:00Z" },
+      { id: taskID("3"), manager: taskManagerID("m1"), title: "Gamma finished", phase: "done", updated_at: "2026-12-01T00:00:00Z" },
+      { id: taskID("4"), manager: taskManagerID("m1"), title: "Delta supervisor review", phase: "pending_review", updated_at: "2026-12-01T00:00:00Z" },
+    ];
+    expect(isNeedsYouTaskPhase("needs_you")).toBe(true);
+    expect(isNeedsYouTaskPhase("pending_review")).toBe(false);
+    expect(filterTaskSummaries(rows, "active", "").map((r) => r.id)).toEqual(["1", "2", "4"]);
+    expect(filterTaskSummaries(rows, "needs_you", "").map((r) => r.id)).toEqual(["2"]);
+    expect(filterTaskSummaries(rows, "done", "").map((r) => r.id)).toEqual(["3"]);
+    expect(filterTaskSummaries(rows, "active", "beta").map((r) => r.id)).toEqual(["2"]);
+
+    expect(taskImagePath("t1", "img1", "/api/v1/tasks/t1/images/img1?manager=m1")).toBe("/tasks/t1/images/img1");
+    expect(taskImagePath("t1", "img1", "https://evil.example/img1")).toBeNull();
+  });
+
+  it("passes optional filter query param, isolates cache by (manager, filter), and guards legacy pagination", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        urls.push(String(input));
+        return Promise.resolve(jsonRes({ tasks: [], counts: { open: 1, closed: 2, needs_you: 0 } }));
+      }),
+    );
+
+    expect(taskListApiFilter("active")).toBe("active");
+    expect(taskListApiFilter("needs_you")).toBe("needs_you");
+    expect(taskListApiFilter("done")).toBe("closed");
+
+    await listTasks({ manager: "m1", filter: "active", limit: 50 });
+    await listTasks({ manager: "m1", filter: "needs_you", limit: 50 });
+    await listTasks({ manager: "m1", filter: "closed", limit: 50 });
+    await listTasks({ manager: "m1", limit: 50 });
+
+    expect(urls[0]).toContain("filter=active");
+    expect(urls[1]).toContain("filter=needs_you");
+    expect(urls[2]).toContain("filter=closed");
+    expect(urls[3]).not.toContain("filter=");
+
+    const openRow: TaskSummary = {
+      id: taskID("t_open"),
+      manager: taskManagerID("m1"),
+      title: "Open work",
+      phase: "working",
+      updated_at: "2026-12-01T10:00:00Z",
+    };
+    const doneRow: TaskSummary = {
+      id: taskID("t_done"),
+      manager: taskManagerID("m1"),
+      title: "Done work",
+      phase: "done",
+      updated_at: "2026-12-01T09:00:00Z",
+    };
+
+    setCachedTaskList(
+      "m1",
+      { tasks: [openRow], counts: { open: 1, closed: 2, needs_you: 0 }, etag: '"e-active"', fetchedAt: 100 },
+      "replace",
+      "active",
+    );
+    setCachedTaskList(
+      "m1",
+      { tasks: [doneRow], counts: { open: 1, closed: 2, needs_you: 0 }, etag: '"e-done"', fetchedAt: 200 },
+      "replace",
+      "done",
+    );
+    setCachedTaskList(
+      "m2",
+      { tasks: [], counts: { open: 0, closed: 0, needs_you: 0 }, etag: '"e-m2"', fetchedAt: 150 },
+      "replace",
+      "active",
+    );
+
+    expect(getCachedTaskList("m1", "active")?.tasks.map((r) => r.id)).toEqual(["t_open"]);
+    expect(getCachedTaskList("m1", "done")?.tasks.map((r) => r.id)).toEqual(["t_done"]);
+    expect(getCachedTaskList("m1", "needs_you")).toBeUndefined();
+    expect(getCachedTaskCounts("m1")).toEqual({ open: 1, closed: 2, needs_you: 0 });
+
+    // Invalidating m1 while keeping active clears active's etag, evicts sibling done cache, and leaves m2 intact.
+    invalidateCachedTaskLists("m1", "active");
+    expect(getCachedTaskList("m1", "active")?.tasks.map((r) => r.id)).toEqual(["t_open"]);
+    expect(getCachedTaskList("m1", "active")?.etag).toBeUndefined();
+    expect(getCachedTaskList("m1", "done")).toBeUndefined();
+    expect(getCachedTaskList("m2", "active")?.etag).toBe('"e-m2"');
+
+    // Upgraded server (homogeneous filter results) trusts nextCursor.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow],
+        counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server (mixed phases) stops active once counts.open items are collected.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow, doneRow],
+        counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server continues active when fewer than counts.open items have been found so far.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow, doneRow],
+        counts: { open: 3, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Rolling-upgrade Hub filtering an older Manager may return an empty page with a non-empty nextCursor;
+    // mixedResponse is false (0 < 0), so paging must continue.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [],
+        counts: { open: 5, closed: 500, needs_you: 2 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [],
+        counts: { open: 5, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server (mixed phases) MUST NOT stop needs_you early when matchedCount >= counts.needs_you
+    // (older counts.needs_you omits deferred/can_wait items), as long as unscanned open tasks remain.
+    const needsRow: TaskSummary = {
+      id: taskID("t_needs"),
+      manager: taskManagerID("m1"),
+      title: "Need decision",
+      phase: "needs_you",
+      updated_at: "2026-12-01T11:00:00Z",
+    };
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [needsRow, doneRow],
+        counts: { open: 3, closed: 500, needs_you: 1 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Legacy server stops needs_you once all counts.open open tasks have been scanned (avoiding closed history).
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [needsRow, openRow, doneRow],
+        counts: { open: 2, closed: 500, needs_you: 1 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server stops needs_you when counts.needs_you=0 and all open tasks have already been scanned.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [openRow, doneRow],
+        counts: { open: 1, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server stops needs_you immediately when counts.open=0.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "needs_you",
+        tasks: [doneRow],
+        counts: { open: 0, closed: 500, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(false);
+
+    // Legacy server continues done when page 1 had only open tasks and counts.closed > 0.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "done",
+        tasks: [openRow],
+        counts: { open: 1, closed: 5, needs_you: 0 },
+        nextCursor: "c2",
+      }),
+    ).toBe(true);
+
+    // Missing cursor always stops.
+    expect(
+      shouldContinueTaskPaging({
+        filter: "active",
+        tasks: [openRow],
+        counts: { open: 5, closed: 0, needs_you: 0 },
+        nextCursor: undefined,
+      }),
+    ).toBe(false);
+  });
+});

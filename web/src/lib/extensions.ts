@@ -323,8 +323,8 @@ type ListAnswer = { extensions?: HubExtension[]; plugins?: HubExtension[]; can_i
 
 export const listExtensions = () => api<ListAnswer>(extRoot()).then((r) => listOf(r));
 /** The list with what this hub allows: installing at all (a database), and markets (docs/extensions/extensions.md "Extension marketplace"). */
-export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean) =>
-  api<ListAnswer>(extRoot(), { isAuthContextCurrent }).then((r) => ({
+export const listExtensionsInfo = (isAuthContextCurrent?: () => boolean, client?: ScopedAssistantClient) =>
+  (client ? client.request<ListAnswer>(extRoot()) : api<ListAnswer>(extRoot(), { isAuthContextCurrent })).then((r) => ({
     extensions: listOf(r),
     canInstall: !!r.can_install,
     markets: !!r.markets,
@@ -370,6 +370,8 @@ export const removeHandoffRule = (id: string, rule: string, client?: ScopedAssis
   extensionWrite(id, `handoff-rules/${enc(rule)}`, { method: "DELETE" }, client).then(changed);
 export const clearExtensionSecret = (id: string, name: string, client?: ScopedAssistantClient) =>
   extensionWrite(id, `secrets/${enc(name)}`, { method: "DELETE" }, client).then(changed);
+export const revokeImpliedEvents = (id: string, client?: ScopedAssistantClient) =>
+  extensionWrite(id, "implied-events", { method: "DELETE" }, client).then(changed);
 
 export function isExtensionConfigConflict(error: unknown): error is ApiError {
   return error instanceof ApiError && error.status === 409 && error.code === "settings_moved";

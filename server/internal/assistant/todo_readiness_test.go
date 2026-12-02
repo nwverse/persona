@@ -13,17 +13,16 @@ func TestTodoReadinessPostgresProtectsApprovedPRWaitAfterLabsRollback(t *testing
 	database := todoTestDB(t)
 	s, f := workspaceQueueService(t, database)
 	ctx := t.Context()
-	setBlockersTodosV2Flag(t, s, true, false)
 	const prURL = "https://github.com/example/upstream/pull/62"
 	existing, err := s.createTodo(ctx, "Follow up once the upstream PR closes", "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, err := s.AddTodoBlocker(ctx, existing.ID, todoBlockerKindExternalPR, prURL, "")
+	old, err := s.AddTodoBlocker(ctx, existing.ID, todoBlockerKindPRMerged, prURL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.CancelTodoBlocker(ctx, old.ID, s.todoViewNow()); err != nil {
+	if _, err := s.finishExplicitBlocker(ctx, existing.ID, old.ID, false); err != nil {
 		t.Fatal(err)
 	}
 	_, plan := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
@@ -42,7 +41,7 @@ func TestTodoReadinessPostgresProtectsApprovedPRWaitAfterLabsRollback(t *testing
 		t.Fatalf("approved task did not wait on the PR: %+v", task.Queue)
 	}
 	rows, err := database.ListTodoBlockersByTodo(ctx, task.TodoID)
-	if err != nil || len(rows) != 1 || rows[0].ID != old.ID || rows[0].State != db.TodoBlockerStateActive {
+	if err != nil || len(rows) != 2 || rows[0].State != db.TodoBlockerStateCancelled || rows[1].ID == old.ID || rows[1].State != db.TodoBlockerStateActive {
 		t.Fatalf("persisted blockers = %+v, %v", rows, err)
 	}
 
@@ -63,7 +62,7 @@ func TestTodoReadinessPostgresProtectsApprovedPRWaitAfterLabsRollback(t *testing
 	}
 	waitWorkspaceStarts(t, s, f, 1)
 	rows, err = database.ListTodoBlockersByTodo(ctx, task.TodoID)
-	if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateResolved {
+	if err != nil || len(rows) != 2 || rows[1].State != db.TodoBlockerStateSatisfied {
 		t.Fatalf("PR observation did not resolve the durable blocker: rows=%+v err=%v", rows, err)
 	}
 }
@@ -82,7 +81,6 @@ func TestTodoReadinessPostgresKeepsWorkspaceQueuedOnBlockerReadError(t *testing.
 	database := todoTestDB(t)
 	s, f := workspaceQueueService(t, database)
 	ctx := t.Context()
-	setBlockersTodosV2Flag(t, s, true, false)
 	owner, err := s.createTodo(ctx, "Existing workspace owner", "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)

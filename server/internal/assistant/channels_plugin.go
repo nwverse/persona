@@ -90,7 +90,11 @@ func (e extensionSink) answer(ctx context.Context, r *channel.Run, answer, note 
 		return nil
 	}
 	text := strings.TrimSpace(strings.TrimSpace(answer) + "\n\n" + note)
-	err := e.s.channelSend(ctx, e.id, r.ID+":"+fmt.Sprint(r.Base), text, channel.OutAnswer, r.ReplyTo)
+	ref := r.ID + ":" + fmt.Sprint(r.Base)
+	if r.Held && !r.HeldAt.IsZero() {
+		ref += ":" + fmt.Sprint(r.HeldAt.UnixNano())
+	}
+	err := e.s.channelSend(ctx, e.id, ref, text, channel.OutAnswer, r.ReplyTo)
 	if errors.Is(err, errCannotSend) || errors.Is(err, errNoChannel) {
 		e.s.logf("channels: %s: an answer could not be sent: %v", e.id, err)
 		return nil
@@ -427,9 +431,9 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	}
 	sid := rt.session.SessionID
 	run.SessionID = sid
-	run.Base = s.lastSeq(ctx, rt.machine, sid)
 	cid := channel.ClientMsgID(id, m.ID)
 	run.MsgIDs = []string{cid}
+	applySessionBase(&run, s.lastBase(ctx, rt.machine, sid))
 	p := map[string]any{"session_id": sid, "text": text, "client_msg_id": cid}
 	if v.Kind == channel.KindMention {
 		p["public"] = true
@@ -454,17 +458,44 @@ func (s *Service) sendOnce(ctx context.Context, machine string, params map[strin
 	return s.call(ctx, machine, DeviceSessionSendOnce, params, nil)
 }
 
-// lastSeq is the conversation's last line now (0 when it has none yet).
-func (s *Service) lastSeq(ctx context.Context, machine, sid string) int {
+type sessionBase struct {
+	seq       int
+	history   string
+	committed bool
+}
+
+// lastBase is the conversation's tail cursor and history generation now. When the runtime reports a lower
+// committed_to_seq than to_seq (an active synthetic projection whose live steps may shrink on export), lastBase
+// anchors at committed_to_seq so queued channel turns stay ahead of Base without rescanning from seq 0.
+func (s *Service) lastBase(ctx context.Context, machine, sid string) sessionBase {
 	var res struct {
-		ToSeq int `json:"to_seq"`
+		ToSeq          int    `json:"to_seq"`
+		CommittedToSeq *int   `json:"committed_to_seq"`
+		History        string `json:"history"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "limit": 1, "lazy_images": true}, &res); err != nil {
-		return 0
+		return sessionBase{}
 	}
-	return res.ToSeq
+	if res.CommittedToSeq != nil && *res.CommittedToSeq >= 0 && *res.CommittedToSeq < res.ToSeq {
+		return sessionBase{seq: *res.CommittedToSeq, history: res.History, committed: true}
+	}
+	return sessionBase{seq: res.ToSeq, history: res.History}
+}
+
+func applySessionBase(r *channel.Run, b sessionBase) {
+	r.Base, r.BaseHistory = b.seq, b.history
+	if b.committed && len(r.MsgIDs) > 0 {
+		// Anchored before an active synthetic turn on a runtime that echoes client_msg_id: drop the text probe so
+		// the active turn cannot false-match before this message lands.
+		r.Probe = ""
+	}
+}
+
+// lastSeq is the conversation's last line now (0 when it has none yet).
+func (s *Service) lastSeq(ctx context.Context, machine, sid string) int {
+	return s.lastBase(ctx, machine, sid).seq
 }
 
 // uploadBytes saves a file on a machine (its temp directory, like the app's uploads) and returns the path.
@@ -950,6 +981,10 @@ func (s *Service) channelPushTold(parent context.Context, machine, session, titl
 // extensionMirror sends a turn that ended without being asked for in a channel: the main conversation's to those
 // with sync on, a scheduled task's own conversation's to those with pushes on.
 func (s *Service) extensionMirror(ctx context.Context, machine, session string) {
+	s.extensionMirrorChecked(ctx, machine, session, false)
+}
+
+func (s *Service) extensionMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
 	parent := ctx // what each channel's send gets its own time from (eachChannel)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -965,6 +1000,9 @@ func (s *Service) extensionMirror(ctx context.Context, machine, session string) 
 	main := s.isMainOn(ctx, machine, session)
 	task := s.taskOfConversation(ctx, machine, session)
 	if !main && task == "" {
+		return
+	}
+	if !quietCleared && s.quietTaskTurn(ctx, machine, session) {
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
@@ -1058,18 +1096,16 @@ func (s *Service) taskOfConversation(ctx context.Context, machine, session strin
 	return ""
 }
 
-// stripContext leaves out the context blocks of a message (what the user wrote is after them); a block left open
-// ends it.
+// stripContext leaves out the context blocks of a message (what the user wrote is after them); a clipped block left
+// open at the start of a line ends it, while inline literal tag mentions in the user's own words stay intact.
 func stripContext(s string) string {
-	s = contextBlockRe.ReplaceAllString(s, "")
-	if loc := contextOpenRe.FindStringIndex(s); loc != nil {
+	s = compat.StripContextBlocks(s, "", false)
+	if loc := clippedContextOpenRe.FindStringIndex(s); loc != nil {
 		s = s[:loc[0]]
 	}
 	return strings.TrimSpace(s)
 }
 
-// contextBlockRe and contextOpenRe are a <persona-context> block.
-var (
-	contextBlockRe = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>`)
-	contextOpenRe  = lazyre.New(`<` + compat.ContextPattern() + `\b`)
-)
+// clippedContextOpenRe matches an unclosed context block truncated at line start (either followed immediately by
+// a newline after '>' or cut off before '>'), never inline user prose like "请修 <persona-context> 问题".
+var clippedContextOpenRe = lazyre.New(`(?:^|\n)<` + compat.ContextPattern() + `(?:\b[^<>]*(?:>\r?\n|$)|$)`)

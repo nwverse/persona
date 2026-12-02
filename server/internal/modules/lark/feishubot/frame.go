@@ -42,9 +42,9 @@ func (f *Frame) Header(key string) string {
 	return ""
 }
 
-func (f *Frame) headerInt(key string) int {
-	n, _ := strconv.Atoi(f.Header(key))
-	return n
+func (f *Frame) headerInt(key string) (int, bool) {
+	n, err := strconv.Atoi(f.Header(key))
+	return n, err == nil
 }
 
 // Marshal encodes the frame the way the SDK does: the scalars always, the three strings always (empty or not), the

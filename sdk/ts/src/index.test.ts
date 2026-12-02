@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { connect, decodeState, encodeState, ExtError, image, isWidget, open, values, type Program } from "./index.ts";
+import { componentPage, connect, decodeState, encodeState, ExtError, image, isWidget, open, values, type Program } from "./index.ts";
+import { View } from "./components.ts";
 
 // A hub's end of connect(): send a request, wait for its answer.
 function harness(prog: Program) {
@@ -466,4 +467,181 @@ test("ui.image serves a page's pictures and refuses what has none", async () => 
   expect((await call("ui.image", { contribution: "cam", ref: "front", width: 640 })).result).toEqual({ mime: "image/png", data: "AA==", max_age: 10 });
   expect((await call("ui.image", { contribution: "plain", ref: "x" })).error.code).toBe("unknown_method");
   expect((await call("ui.image", { contribution: "nope", ref: "x" })).error.code).toBe("no_contribution");
+});
+
+test("values date, time, and datetime trim whitespace and enforce calendar and 24-hour bounds", () => {
+  const valid: any = {
+    values: {
+      paddedDate: "  2024-02-29  ",
+      paddedTime: " 23:59 ",
+      paddedDateTime: " 2024-02-29T00:00 ",
+    },
+  };
+  expect(values.date(valid, "paddedDate")).toEqual({ year: 2024, month: 2, day: 29 });
+  expect(values.time(valid, "paddedTime")).toEqual({ hour: 23, minute: 59 });
+  expect(values.datetime(valid, "paddedDateTime")).toEqual({ year: 2024, month: 2, day: 29, hour: 0, minute: 0 });
+
+  for (const badDate of ["2026-00-10", "2026-13-01", "2026-02-29", "2026-04-31", "2026-01-00", "   "]) {
+    expect(() => values.date({ values: { d: badDate } } as any, "d")).toThrow();
+  }
+  for (const badTime of ["24:00", "99:99", "12:60", "   "]) {
+    expect(() => values.time({ values: { t: badTime } } as any, "t")).toThrow();
+  }
+  for (const badDT of ["2026-02-29T12:00", "2026-03-10T24:00", "2026-03-10T10:60", "   "]) {
+    expect(() => values.datetime({ values: { dt: badDT } } as any, "dt")).toThrow();
+  }
+});
+
+test("namespaces, ui, and shortcuts ignore Object.prototype keys and handle nullish shortcut params", async () => {
+  const { conn, call } = harness({
+    id: "example",
+    version: "1.0.0",
+    namespaces: { real: () => ({ ok: true }) },
+    ui: { home: { render: () => ({ sections: [] }) } },
+    shortcuts: { run_it: (r) => ({ text: JSON.stringify(r.values) }) },
+  });
+  await call("initialize", initParams);
+  for (const proto of ["toString", "constructor", "valueOf"]) {
+    expect((await call(`${proto}.get`)).error.code).toBe("unknown_method");
+    expect((await call("ui.render", { contribution: proto })).error.code).toBe("no_contribution");
+    expect((await call("ui.image", { contribution: proto, ref: "a" })).error.code).toBe("no_contribution");
+    expect((await call("shortcut.run", { contribution: proto })).error.code).toBe("no_contribution");
+    conn.line(JSON.stringify({ event: `${proto}.ping`, params: {} }));
+  }
+  expect((await call("shortcut.run", null)).error.code).toBe("no_contribution");
+  expect((await call("shortcut.run", { contribution: "run_it" })).result).toEqual({ text: "{}" });
+});
+
+test("forOlder clones rewritten push actions without mutating shared views and tolerates header-only sections", async () => {
+  const sharedRowAction = open("open-row", "detail", "1", "Row");
+  const sharedButtonAction = open("open-btn", "detail", "2", "Btn");
+  const sharedView: any = {
+    title: "Shared",
+    sections: [
+      { title: "Header only" },
+      {
+        items: [
+          { type: "row", title: "Row", action: sharedRowAction },
+          { type: "empty", title: "Empty", button: { title: "Btn", action: sharedButtonAction } },
+        ],
+      },
+    ],
+  };
+  const { call } = harness({
+    id: "example",
+    version: "1.0.0",
+    ui: {
+      detail: { render: () => ({ sections: [] }) },
+      home: {
+        render: () => sharedView,
+        action: () => ({ view: sharedView }),
+      },
+    },
+  });
+  await call("initialize", initParams);
+  const olderRender = await call("ui.render", { contribution: "home", ui_version: 2 });
+  expect(olderRender.error).toBeUndefined();
+  expect(olderRender.result.sections[1].items[0].action.id.startsWith("ext.push.")).toBe(true);
+  expect(olderRender.result.sections[1].items[1].button.action.id.startsWith("ext.push.")).toBe(true);
+  expect(sharedRowAction.id).toBe("open-row");
+  expect(sharedButtonAction.id).toBe("open-btn");
+
+  const modernRender = await call("ui.render", { contribution: "home", ui_version: 3 });
+  expect(modernRender.result.sections[1].items[0].action.id).toBe("open-row");
+  expect(modernRender.result.sections[1].items[1].button.action.id).toBe("open-btn");
+
+  const olderAction = await call("ui.action", { contribution: "home", ui_version: 2, action: "refresh" });
+  expect(olderAction.result.view.sections[1].items[0].action.id.startsWith("ext.push.")).toBe(true);
+  expect(sharedRowAction.id).toBe("open-row");
+});
+
+test("Hub.call clears pending entries when serialization or write throws synchronously", async () => {
+  let failWrite = false;
+  const conn = connect({ id: "example", version: "1.0.0" }, () => {
+    if (failWrite) throw new Error("pipe closed");
+  });
+  await expect(conn.hub.call("bad.bigint", { n: 1n })).rejects.toThrow();
+  expect((conn.hub as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+
+  failWrite = true;
+  await expect(conn.hub.call("bad.write", { ok: true })).rejects.toThrow("pipe closed");
+  expect((conn.hub as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+  conn.close();
+});
+
+test("image() clamps non-finite maxAge to 0 and routine_facts.collect resolves prototype-backed providers", async () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  expect(image("", png, Number.NaN).max_age).toBe(0);
+  expect(image("", png, Number.POSITIVE_INFINITY).max_age).toBe(0);
+  expect(image("", png, Number.NEGATIVE_INFINITY).max_age).toBe(0);
+
+  const proto = {
+    library: ({ date, language }: { date: string; language: string }) => ({
+      facts: [date],
+      sections: [{ title: language, body: "One item." }],
+    }),
+  };
+  const { call } = harness({
+    id: "example",
+    version: "1.0.0",
+    routineFacts: Object.create(proto),
+  });
+  await call("initialize", initParams);
+  const ok = await call("routine_facts.collect", { contribution: "library", date: "2026-12-01", language: "en" });
+  expect(ok.error).toBeUndefined();
+  expect(ok.result).toEqual({ facts: ["2026-12-01"], sections: [{ title: "en", body: "One item." }] });
+  for (const bad of ["toString", "constructor", undefined, 123]) {
+    const res = await call("routine_facts.collect", { contribution: bad, date: "2026-12-01", language: "en" });
+    expect(res.error.code).toBe("no_contribution");
+    expect(res.error.message).not.toContain("undefined");
+  }
+});
+
+test("connect() does not emit an unhandled rejection when write() throws", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const failing = connect({ id: "example", version: "1.0.0" }, () => {
+      throw new Error("stdout pipe closed");
+    });
+    failing.line(JSON.stringify({ id: "w1", method: "initialize", params: initParams }));
+    await expect(failing.drain()).rejects.toThrow("stdout pipe closed");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+});
+
+test("connect().shutdown() aborts queued pageCalls waiting behind initialize", async () => {
+  let releaseInit!: () => void;
+  const initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+  let rootCalls = 0;
+  const written: any[] = [];
+  const conn = connect(
+    {
+      id: "example",
+      version: "1.0.0",
+      init: async () => { await initGate; },
+      ui: {
+        home: componentPage(() => {
+          rootCalls++;
+          return View({ key: "root" });
+        }),
+      },
+    },
+    (line) => { written.push(JSON.parse(line)); },
+  );
+  conn.line(JSON.stringify({ id: "i1", method: "initialize", params: initParams }));
+  conn.line(JSON.stringify({ id: "m1", method: "ui.page.mount", params: { session: "sess-1", params: { contribution: "home" } } }));
+  await Promise.resolve();
+
+  const shuttingDown = conn.shutdown();
+  releaseInit();
+  await shuttingDown;
+
+  expect(rootCalls).toBe(0);
+  const mountReply = written.find((msg) => msg.id === "m1");
+  expect(mountReply?.error?.message).toBe("page operation canceled");
 });

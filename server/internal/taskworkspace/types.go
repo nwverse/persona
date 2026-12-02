@@ -125,6 +125,8 @@ type Launch struct {
 	TaskDispatch      bool   `json:"task_dispatch,omitempty"`
 }
 type Record struct {
+	// IdleChecked acknowledges the strict inspection request on this reply only.
+	IdleChecked         bool                 `json:"idle_checked,omitempty"`
 	Launch              *Launch              `json:"launch,omitempty"`
 	SchemaVersion       int                  `json:"schema_version"`
 	WorkspaceID         string               `json:"workspace_id"`
@@ -141,6 +143,8 @@ type Record struct {
 	Uses                []string             `json:"uses"`
 }
 type Request struct {
+	// CheckIdle requests a fresh ownership check on inspect. Older nodes omit IdleChecked.
+	CheckIdle           bool                 `json:"check_idle,omitempty"`
 	WorkspaceID         string               `json:"workspace_id"`
 	OperationID         string               `json:"operation_id"`
 	PreviousOperationID string               `json:"previous_operation_id,omitempty"`
@@ -211,25 +215,44 @@ func ValidateReady(r Record) error {
 	if r.State != "ready" {
 		return nil
 	}
-	if len(r.Repositories) != len(r.Plan.Repositories) {
+	sources := r.Plan.Source.Repositories.Repositories
+	if len(r.Repositories) != len(r.Plan.Repositories) || len(r.Repositories) != len(sources) {
 		return Failure("result_mismatch", "manager", r.OperationID, "", r.Plan.RootPath)
 	}
-	seen := map[string]bool{}
+	planByID := make(map[string]workspacenaming.RepositoryPlan, len(r.Plan.Repositories))
+	for _, p := range r.Plan.Repositories {
+		if p.RepoID == "" {
+			return Failure("result_mismatch", "manager", r.OperationID, "", r.Plan.RootPath)
+		}
+		if _, dup := planByID[p.RepoID]; dup {
+			return Failure("result_mismatch", "manager", r.OperationID, p.RepoID, p.AbsolutePath)
+		}
+		planByID[p.RepoID] = p
+	}
+	sourceByID := make(map[string]repository.PreparationRepository, len(sources))
+	for _, s := range sources {
+		if s.RepoID == "" {
+			return Failure("result_mismatch", "manager", r.OperationID, "", r.Plan.RootPath)
+		}
+		if _, dup := sourceByID[s.RepoID]; dup {
+			return Failure("result_mismatch", "manager", r.OperationID, s.RepoID, r.Plan.RootPath)
+		}
+		sourceByID[s.RepoID] = s
+	}
+	seen := make(map[string]bool, len(r.Repositories))
 	for _, instance := range r.Repositories {
-		if seen[instance.RepoID] {
+		if instance.RepoID == "" || seen[instance.RepoID] {
 			return Failure("result_mismatch", "manager", r.OperationID, instance.RepoID, instance.Path)
 		}
 		seen[instance.RepoID] = true
-		matched := false
-		for i, p := range r.Plan.Repositories {
-			if instance.RepoID != p.RepoID {
-				continue
-			}
-			_, err := repository.NormalizeRef(repository.RequestedRef{Kind: "commit", Value: instance.ResolvedCommit})
-			matched = err == nil && instance.State == "ready" && !instance.Removed && instance.Path == p.AbsolutePath && instance.RelativePath == p.RelativePath && instance.TaskBranch == p.TaskBranch && instance.CommonDir != "" && Hash(instance.Input) == Hash(r.Plan.Source.Repositories.Repositories[i])
-			if local := instance.Input.Local; local != nil {
-				matched = matched && instance.CommonDir == local.CommonDir && instance.ResolvedCommit == local.Commit
-			}
+		p, hasPlan := planByID[instance.RepoID]
+		src, hasSrc := sourceByID[instance.RepoID]
+		_, err := repository.NormalizeRef(repository.RequestedRef{Kind: "commit", Value: instance.ResolvedCommit})
+		matched := hasPlan && hasSrc && err == nil && instance.State == "ready" && !instance.Removed &&
+			instance.Path == p.AbsolutePath && instance.RelativePath == p.RelativePath &&
+			instance.TaskBranch == p.TaskBranch && instance.CommonDir != "" && Hash(instance.Input) == Hash(src)
+		if local := instance.Input.Local; local != nil {
+			matched = matched && instance.CommonDir == local.CommonDir && instance.ResolvedCommit == local.Commit
 		}
 		if !matched {
 			return Failure("result_mismatch", "manager", r.OperationID, instance.RepoID, instance.Path)

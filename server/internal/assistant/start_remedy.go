@@ -415,6 +415,7 @@ func (s *Service) toolTaskRetry(ctx context.Context, self string, args json.RawM
 		}
 		t.RetryFromAgent, t.RetryFromAllowAll = pt.RetryFromAgent, pt.RetryFromAllowAll
 		t.Start.Attempt, t.Start.By, t.Start.At = attempt, "assistant", time.Now().UTC()
+		t.WorkspaceError = nil
 		t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", nil, nil
 	}); err != nil {
 		s.endTaskStart(todo.ID, st, proto.Session{})
@@ -476,6 +477,10 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) {
 		return
 	}
 	reason := cmp.Or(pt.Start.Reason, pt.Error)
+	if err := s.failTodo(ctx, id, reason, pt.run); err != nil {
+		s.logf("task %s: fail: %v", id, err)
+		return
+	}
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		if t.Start != nil {
 			t.Start.State, t.Start.By, t.Start.At = remedyFailed, by, time.Now().UTC()
@@ -483,9 +488,6 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) {
 	}); err != nil {
 		s.logf("task %s: give up its start: %v", id, err)
 		return
-	}
-	if err := s.failTodo(ctx, id, reason); err != nil {
-		s.logf("task %s: fail: %v", id, err)
 	}
 	s.tasks.mu.Lock()
 	s.tasks.receipted[id] = time.Now()

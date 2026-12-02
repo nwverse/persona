@@ -6,9 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -21,15 +24,23 @@ func (s *Service) todoAcceptRoute() {
 	// decisionWaitsForSupervisor) is recorded and handed to the task's supervisor: {"ok":true,"delivered":"none","reason"}
 	// (#17431). Any other failed send is 502 accept_not_taken (423 with the node's code when the node refused it, such as
 	// dialog_open, #7343), and asks that cannot be read or an acceptance that
-	// cannot be saved is 503; either way nothing was taken (conclusion.go, errAcceptStore). A send whose answer may have
+	// cannot be saved is 503. Delivery and verification-round conflicts are retryable 422 responses; no approval
+	// is consumed in either case (conclusion.go, errAcceptStore). A send whose answer may have
 	// reached the agent, or did before what followed failed, is 502 send_in_doubt (todo_write_outcome.go). A decision also takes
 	// {"option"}: the label of the option chosen (the recommended one is what the plain press takes; no such option is
 	// 400), or {"response"}: decide_yourself, not_what_i_asked or explain_first, which takes nothing and goes to the
 	// task's supervisor (decision.go; any other value is 400).
-	s.handle("POST /api/v1/todos/{id}/accept", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/accept", assistantwire.RouteTaskAccept, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change todos"))
 			return
+		}
+		ctx := r.Context()
+		if ownerFindingDropRequest(r) {
+			ctx = withOwnerFindingDrop(ctx)
+		}
+		if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
+			ctx = withoutCompositeOneShot(ctx)
 		}
 		var in struct {
 			AskedAt  string            `json:"asked_at"`
@@ -49,7 +60,7 @@ func (s *Service) todoAcceptRoute() {
 				apierr.Write(w, http.StatusBadRequest, errDecisionOption)
 				return
 			}
-			result, err = s.chooseExpiredQuestion(r.Context(), r.PathValue("id"), in.AskedAt, in.Option, in.Answers)
+			result, err = s.chooseExpiredQuestion(ctx, r.PathValue("id"), in.AskedAt, in.Option, in.Answers)
 		case in.Answers != nil:
 			apierr.Write(w, http.StatusBadRequest, errDecisionOption)
 			return
@@ -61,11 +72,17 @@ func (s *Service) todoAcceptRoute() {
 				apierr.Write(w, http.StatusBadRequest, errors.New("response must be decide_yourself, not_what_i_asked or explain_first"))
 				return
 			}
-			result.taken, err = s.ownerCannotAnswer(r.Context(), r.PathValue("id"), in.AskedAt, in.Response)
+			result.taken, err = s.ownerCannotAnswer(ctx, r.PathValue("id"), in.AskedAt, in.Response)
 		case in.Option != "":
-			result, err = s.chooseOption(r.Context(), r.PathValue("id"), in.AskedAt, in.Option)
+			result, err = s.chooseOption(ctx, r.PathValue("id"), in.AskedAt, in.Option)
 		default:
-			result, err = s.acceptTryFromApp(r.Context(), r.PathValue("id"), in.AskedAt)
+			// Brief / 1-click accept omits an explicit option and does not display the
+			// follow_up_message preview; fail closed on composite one-shot grants.
+			result, err = s.acceptTryFromApp(withoutCompositeOneShot(ctx), r.PathValue("id"), in.AskedAt)
+		}
+		if errors.Is(err, errFindingDropOwnerRequired) {
+			writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
+			return
 		}
 		if errors.Is(err, errCloseNotConfirmed) {
 			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
@@ -75,8 +92,19 @@ func (s *Service) todoAcceptRoute() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision) {
+			s.logf("task %s: acceptance delivery guard: %v", r.PathValue("id"), err)
+			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_accept_delivery_changed", i18n.Err("assistant-reports.accept_delivery_changed"))
+			return
+		}
+		if errors.Is(err, db.ErrTodoStateConflict) {
+			s.logf("task %s: acceptance round guard: %v", r.PathValue("id"), err)
+			writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_accept_round_changed", i18n.Err("assistant-reports.accept_round_changed"))
+			return
+		}
 		if errors.Is(err, errAcceptStore) { // nothing accepted: the button works again once the store answers
-			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			s.logf("task %s: acceptance store failure: %v", r.PathValue("id"), err)
+			writeTypedNothing(w, http.StatusServiceUnavailable, "todo_accept_store_unavailable", i18n.Err("assistant-reports.accept_store_unavailable"))
 			return
 		}
 		if isInvestigationGuardError(err) {
@@ -115,6 +143,9 @@ func (s *Service) todoAcceptRoute() {
 		reply := acceptRouteReply{OK: true}
 		if result.undelivered != nil {
 			reply.Delivered, reply.Reason = "none", decisionNotDeliveredReason(result.undelivered, s.requestCtxLang(r.Context()))
+		} else if result.supervisorHandled {
+			reply.Delivered = "none"
+			reply.Reason = i18n.T(s.requestCtxLang(r.Context()), "assistant-reports.finding_drop_for_supervisor")
 		}
 		apierr.WriteJSON(w, reply)
 	})
@@ -177,6 +208,7 @@ const timeKeyLayout = time.RFC3339Nano
 // decision whose recommendation did not reach the agent, or errAcceptStore (the asks cannot be read or the acceptance
 // saved), which is not "another round".
 func (s *Service) acceptReviewRound(ctx context.Context, id, askedAt string) (acceptResult, error) {
+	ctx = withoutCompositeOneShot(ctx)
 	at, err := time.Parse(timeKeyLayout, askedAt)
 	if err != nil {
 		return acceptResult{}, nil

@@ -32,6 +32,7 @@ import { countsOf, useSubscriptionSummary } from "../../../lib/subscriptions";
 import { documentPage, visiblePoll } from "../../../lib/visible-poll";
 import { Button, copyText, cx, Dialog, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
+import { scrollBehavior } from "../../../ui/stream/motion";
 import { BindSteps, ChannelTargetControls } from "../Channels";
 import { FEATURES, SOURCE_REPORT_DELAYS, STEPS, TopicGroups, useBot } from "../FeishuBot";
 import { LarkCLIDocuments, LarkCLITriage, SignInSteps, useActions } from "../HubConnector";
@@ -77,6 +78,7 @@ export const FEISHU_CORE_FEATURE_KEYS: readonly (keyof BotFeatures)[] = [
 const CORE_FEATURE_SET = new Set<keyof BotFeatures>(FEISHU_CORE_FEATURE_KEYS);
 
 const HUB_GATED_FEATURE_KEYS = new Set<keyof BotFeatures>([
+  "agent_done",
   "report_steps",
   "answer_new_card",
   "topic_cot",
@@ -106,7 +108,8 @@ function isFeatureVisible(key: keyof BotFeatures, features: BotFeatures): boolea
 function isFeatureDisabled(key: keyof BotFeatures, features: BotFeatures): boolean {
   return (
     (key === "all_cards" && !features.cards) ||
-    (key === "only_conclusions" && (features.reports === false || (features.report_steps === false && !features.only_conclusions))) ||
+    (key === "agent_done" && !features.pushes) ||
+    (key === "only_conclusions" && features.reports === false) ||
     (key === "report_steps" && features.reports === false) ||
     (key === "read_group_direct" && !features.read_group) ||
     (key === "cot_answer" && !features.dm_cot && features.topic_cot === false)
@@ -570,7 +573,7 @@ export function FeishuBotDetail({
 
   const scrollToReadCard = () => {
     const el = document.querySelector<HTMLElement>("[data-feishu-read-card]");
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    el?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
     el?.querySelector<HTMLButtonElement>("button:not([role='switch'])")?.focus({ preventScroll: true });
   };
 

@@ -8,13 +8,32 @@ import { afterPull, afterPush, FRESH_TALLY, newestItemAt, notLive as tallyNotLiv
 import { insideFold, isUserInput, mergeItems, withoutFolded } from "../../lib/turns";
 import { chosenManager } from "../../lib/manager-choice";
 import { discardFeedCache, discardMemoryPage, feedCacheScope, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache } from "../../lib/feed-cache";
-import type { Item, ItemsPage } from "../../lib/types";
+import type { BranchSummary, Item, ItemsPage } from "../../lib/types";
 import { createTextThrottle, type TextThrottle } from "../../ui/stream/throttle";
 import { unlandedLive } from "../../lib/live-text";
 import { clearLive } from "../../lib/live";
 import { endPull, pullKey as gateKeyOf, resetPullGatesForTests, startPull } from "../../lib/pull-gate";
 import { archivedNow } from "../../lib/agent-archives";
 import { createItemCoalescer, type ItemCoalescer } from "../../lib/item-coalescer";
+
+type ReconcileHistoryTail = typeof import("../../lib/transcript-reconcile").reconcileHistoryTail;
+let cachedReconcile: ReconcileHistoryTail | undefined;
+let reconcileLoad: Promise<ReconcileHistoryTail | undefined> | undefined;
+
+function preloadReconcile(): Promise<ReconcileHistoryTail | undefined> {
+  if (cachedReconcile) return Promise.resolve(cachedReconcile);
+  reconcileLoad ??= import("../../lib/transcript-reconcile").then(
+    (m) => {
+      cachedReconcile = m.reconcileHistoryTail;
+      return cachedReconcile;
+    },
+    () => {
+      reconcileLoad = undefined;
+      return undefined;
+    },
+  );
+  return reconcileLoad;
+}
 
 const PAGE = "turns=2&fold_work=1&lazy_images=1";
 /** How often a page checks whether it is behind (a pure comparison; nothing is asked unless it is, lib/stale-page.ts). */
@@ -36,14 +55,7 @@ function estimateValueBytes(value: unknown, limit: number, depth = 0): number {
   if (typeof value === "string") return value.length;
   if (typeof value !== "object" || depth >= 4) return 0;
   let total = 0;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      total += estimateValueBytes(value[i], limit - total, depth + 1);
-      if (total >= limit) return total;
-    }
-    return total;
-  }
-  for (const v of Object.values(value)) {
+  for (const v of Array.isArray(value) ? value : Object.values(value)) {
     total += estimateValueBytes(v, limit - total, depth + 1);
     if (total >= limit) return total;
   }
@@ -52,14 +64,10 @@ function estimateValueBytes(value: unknown, limit: number, depth = 0): number {
 
 export function estimateBatchBytes(batch: Item[], limit = LARGE_ITEMS_BYTES_THRESHOLD): number {
   let total = 0;
-  for (let i = 0; i < batch.length; i++) {
-    const item = batch[i];
-    if (item.text) total += item.text.length;
-    if (item.image?.data) total += item.image.data.length;
+  for (const item of batch) {
+    total += (item.text?.length ?? 0) + (item.image?.data?.length ?? 0) + (item.fold?.latest_thinking?.text?.length ?? 0);
     if (total >= limit) return total;
     if (item.tool_input) total += estimateValueBytes(item.tool_input, limit - total);
-    if (total >= limit) return total;
-    if (item.fold?.latest_thinking?.text) total += item.fold.latest_thinking.text.length;
     if (total >= limit) return total;
   }
   return total;
@@ -145,20 +153,31 @@ export interface Transcript {
   items: Item[];
   /** Identity of the currently loaded history, independent of how many earlier pages are visible. */
   history?: string;
+  clearFloorSeq?: number;
+  beforeClear?: boolean;
+  applyClear?: (history: string, floor: number) => void;
   /** Monotonic counter bumped whenever a full-page replacement commits (e.g. history rewrite or gap-fill fallback). */
   replaceEpoch?: number;
+  /** Monotonic counter bumped when a history token rotates via non-destructive tail reconciliation. */
+  reconcileEpoch?: number;
+  /** Monotonic counter bumped whenever a newest-page read without a fallback commits. */
+  pageEpoch?: number;
+  /** True when live pushes or after_seq pulls arrived/recovered after the last newest-page read without a fallback. */
+  liveUpdatedAfterPage?: boolean;
   /** A history rewrite / full-page replacement is currently in flight. */
   replacing?: boolean;
   loading: boolean;
   /** The hub's first page came or failed: until then a cached page says nothing about what went in since. */
   firstRead: boolean;
+  /** The latest page came from a degraded durable-history fallback (`ItemsPage.fallback`) and may lag behind live items. */
+  partial?: boolean;
   error: string;
   hasMore: boolean;
   loadingEarlier: boolean;
   /** Identifies the last older page applied to items. */
   earlierPage?: symbol;
   /** Returns the page's identity if older items were queued. Navigation may wait out a failed read's backoff. */
-  loadEarlier: (options?: { waitForRetry: boolean }) => Promise<symbol | undefined>;
+  loadEarlier: (options?: { waitForRetry?: boolean; beforeClear?: boolean }) => Promise<symbol | undefined>;
   expandFold: (fold: Item) => Promise<boolean | void>;
   /** The reply as it is written, before the transcript has it: the headless assistant's, or an agent's as Claude shows it
    *  (a Claude session Persona started; docs/integrations/claude-integration.md "Live replies"). "" for none. */
@@ -171,7 +190,11 @@ export interface Transcript {
   notLive: boolean;
   /** A user-triggered reload is currently in flight. */
   reloading?: boolean;
+  /** Detached rewound branches at the tail when no replacement message has been sent yet (#18238). */
+  tailBranches?: BranchSummary[];
   reload: () => void;
+  /** Silent background page read (no spinner or WS resubscribe unless history changed). */
+  refresh?: () => Promise<void> | void;
 }
 
 /** One delta: the reply so far is throttled; "" (the turn's end) goes out at once and drops what was pending. */
@@ -196,11 +219,14 @@ function cachedPage(mid: string, sid: string, cache?: TranscriptCache): FeedCach
  *  it has no rev), what the stale-page check compares; the hub's `revs` event moves the rev too.
  *  `assistant`: a Persona conversation, whose live text is the headless assistant's whole reply so far (any reply item
  *  ends it); otherwise it is an agent's message as Claude shows it, which the transcript replaces by its start. */
+const NO_TAIL_BRANCHES: BranchSummary[] = [];
+
 export function useTranscript(mid: string, sid: string, opts: { starting?: boolean; updatedAt?: string; rev?: number; cache?: TranscriptCache; assistant?: boolean; readOnly?: boolean } = {}): Transcript {
   const [initial] = useState(() => cachedPage(mid, sid, opts.cache));
   const [items, setItems] = useState<Item[]>(initial?.items ?? []);
   const [loading, setLoading] = useState(!initial);
   const [firstRead, setFirstRead] = useState(false);
+  const [partial, setPartial] = useState(false);
   const [error, setError] = useState("");
   // The latest page's read is unanswered or said its computer can't find this history (#11450): no older page is read,
   // which would answer an empty one, end paging and take the error away.
@@ -214,9 +240,12 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [earlierPage, setEarlierPage] = useState<symbol>();
   const [replaceEpoch, setReplaceEpoch] = useState(0);
+  const [reconcileEpoch, setReconcileEpoch] = useState(0);
+  const [pageEpoch, setPageEpoch] = useState(0);
+  const [liveUpdatedAfterPage, setLiveUpdatedAfterPage] = useState(false);
   const [streaming, setStreaming] = useState("");
   const [streamEndedThrough, setStreamEndedThrough] = useState<number>();
-  const reread = useRef<() => void>(() => {});
+  const reread = useRef<(silent?: boolean) => Promise<void>>(() => Promise.resolve());
   const replacing = useRef(false);
   const [isReplacing, setIsReplacing] = useState(false);
   const setReplacing = useCallback((next: boolean) => {
@@ -225,6 +254,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
   }, []);
   const [notLive, setNotLive] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [tailBranches, setTailBranches] = useState<BranchSummary[]>(NO_TAIL_BRANCHES);
   const cacheScope = opts.cache?.scope;
   const cacheManager = opts.cache?.manager ?? "";
   const memoryScope = cacheScope ? null : feedCacheScope();
@@ -236,7 +266,14 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
   rev.current = opts.rev;
   const revWatch = useRef<RevWatch | null>(null); // the shown conversation's, for the list's rev as it changes
   const covered = useRef(0); // the last transcript line we have without a gap
+  const committedWatermark = useRef<number | undefined>(undefined);
   const history = useRef("");
+  const clearFloor = useRef(initial?.clearFloorSeq);
+  const [beforeClear, setBeforeClear] = useState(false);
+  const expandedClear = useRef(false);
+  const beforeClearCursor = useRef<number | undefined>(undefined);
+  const acceptClear = useRef<(history: string, floor: number) => void>(() => {});
+  const applyClear = useCallback((history: string, floor: number) => acceptClear.current(history, floor), []);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
   const gapTimer = useRef<number | undefined>(undefined);
@@ -279,9 +316,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     after?.();
   }, []);
 
-  const invalidateHistoryReads = useCallback(() => {
+  const invalidateHistoryReads = useCallback((clearExpanded = true) => {
     generation.current++;
-    expanded.current.clear();
+    if (clearExpanded) expanded.current.clear();
     const earlier = earlierInFlight.current;
     earlierInFlight.current = null;
     earlier?.controller.abort();
@@ -324,8 +361,8 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const itemCoalescer = createItemCoalescer(apply);
     coalescer.current = itemCoalescer;
     // Older pages and folds still on their way were asked for from what is shown now: they must not land on what replaces it.
-    const disownReads = () => {
-      invalidateHistoryReads();
+    const disownReads = (clearExpanded = true) => {
+      invalidateHistoryReads(clearExpanded);
       setEarlierPage(undefined);
       setLoadingEarlier(false);
     };
@@ -343,6 +380,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       disownReads();
       snapshot.current = null;
       setItems([]);
+      setTailBranches(NO_TAIL_BRANCHES);
       setStreaming("");
       deltas.current.cancel();
       if (!readOnly) send({ type: "unsubscribe", machine_id: mid, session_id: sid });
@@ -352,8 +390,13 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const cached = cacheScope && kept?.scope === cacheScope && kept.page.machineID === mid && kept.page.sessionID === sid && (kept.page.manager ?? "") === cacheManager
       ? kept.page : cachedPage(mid, sid, opts.cache);
     setItems(cached?.items ?? []);
+    setTailBranches(NO_TAIL_BRANCHES);
     setLoading(!cached);
     setFirstRead(false);
+    setPartial(false);
+    setPageEpoch(0);
+    setReconcileEpoch(0);
+    setLiveUpdatedAfterPage(false);
     setError("");
     historyMissing.current = false;
     updateHasMore(cached?.hasMore ?? false);
@@ -361,15 +404,28 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     deltas.current.flush("");
     liveRaw.current = liveShown.current = "";
     covered.current = 0;
+    committedWatermark.current = undefined;
     history.current = cached?.history ?? "";
+    clearFloor.current = cached?.clearFloorSeq;
+    expandedClear.current = false;
+    beforeClearCursor.current = undefined;
+    setBeforeClear(false);
     setNotLive(false);
     setReloading(false);
     let tally: StaleTally = FRESH_TALLY;
     let lastArrival = Date.now();
     let visibleSince = 0;
     let reloadInFlight: Promise<void> | null = null;
+    let hasTailBranches = false;
+    const applyTailBranches = (next: BranchSummary[]) => {
+      const normalized = next.length ? next : NO_TAIL_BRANCHES;
+      hasTailBranches = normalized.length > 0;
+      setTailBranches(normalized);
+    };
     let ready = false; // the newest read has settled
     let authoritative = false; // a newest page was actually received for this history
+    let everAuthoritative = false; // stays true after any non-fallback snapshot in this mount
+    let partialPage = false; // the newest committed page came from a degraded durable fallback
     let pulling = false;
     let checkedFor: string | undefined;
     // Starts from the rev the first read below covers: a move heard while that read is on its way is asked about.
@@ -378,7 +434,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const pullKey = `${mid}/${sid}`;
     let latest = cached?.items ?? [];
     let latestMore = cached?.hasMore ?? false;
-    let pendingItems: Item[] = []; // pushes after the HTTP request started win over its answer
+    let prefixReplay: { through: number; nextFrom: number } | undefined;
+    type PendingFrame = { items: Item[]; from?: number; to?: number; first?: number; last?: number; more?: boolean };
+    let pendingFrames: PendingFrame[] = []; // pushes after the HTTP request started win over its answer
     let pendingHistory = "";
     // The first read was refused as not_loaded (isNotLoaded): the chat keeps loading until the subscribe's items come,
     // instead of showing the refusal for the second or three the load takes (#8321). It shows the refusal, with Retry,
@@ -396,12 +454,28 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       historyMissing.current = false;
       setError("");
     };
+    const markPartial = (gapFill = false) => {
+      partialPage = true;
+      setPartial(true);
+      setNotLive(true);
+      if (gapFill) {
+        cancelSave();
+        if (covered.current > 0) queueGapFill();
+      }
+    };
+    const clearPending = (nextHistory = "") => {
+      replacementReplay = undefined;
+      pendingFrames = [];
+      pendingHistory = nextHistory;
+      pendingDelta = undefined;
+      pendingEnd = false;
+    };
     // The newest page may start after everything the cached one holds, with turns missing between them: showing both
     // would hide that hole, so the page takes over and older history loads on scroll.
     const skipsCached = (page: Item[]) => page.length > 0 && page[0].seq > (cached?.items.at(-1)?.seq ?? Infinity);
     const save = () => {
       if (!cacheScope) {
-        writeMemoryPage(memoryScope, { machineID: mid, sessionID: sid, items: latest, hasMore: latestMore, history: history.current || undefined });
+        writeMemoryPage(memoryScope, { machineID: mid, sessionID: sid, items: latest, hasMore: latestMore, history: history.current || undefined, clearFloorSeq: clearFloor.current });
         return;
       }
       if ((chosenManager() ?? "") !== cacheManager) return;
@@ -435,8 +509,19 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         }
       }, FEED_CACHE_SAVE_MS);
     };
+    const recordPending = (e: Pick<ItemsEvent, "items" | "from_seq" | "to_seq" | "more_after">) => {
+      const b = e.items ?? [];
+      if (b.length || e.from_seq !== undefined || e.to_seq !== undefined || e.more_after) {
+        let first: number | undefined;
+        let last: number | undefined;
+        for (const item of b) {
+          if (first === undefined || item.seq < first) first = item.seq;
+          if (last === undefined || item.seq > last) last = item.seq;
+        }
+        pendingFrames.push({ items: b, from: e.from_seq, to: e.to_seq, first, last, more: e.more_after });
+      }
+    };
     const remember = (batch: Item[], gap = false) => {
-      if (!ready) pendingItems = mergeItems(pendingItems, batch);
       latest = mergeItems(latest, batch);
       if (gap) cancelSave();
       else if (ready) scheduleSave(); // a page with a hole is not kept: the fill saves once it is closed
@@ -444,19 +529,16 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     // Keep this session's last committed view on screen while the new history is read. Old answers to
     // page, fold and gap reads cannot join it. The socket keeps collecting pushes for the replacement.
     const rewritten = (nextHistory = "") => {
-      disownReads();
+      disownReads(false);
       cancelSave();
       itemCoalescer.cancel();
       setReplacing(true);
       authoritative = false;
       ready = false;
-      covered.current = 0;
       latest = [];
-      pendingItems = [];
-      pendingHistory = nextHistory;
-      replacementReplay = undefined;
-      pendingDelta = undefined;
-      pendingEnd = false;
+      prefixReplay = undefined;
+      clearPending(nextHistory);
+      void preloadReconcile();
       pendingGapFill = false;
       pullCtl?.abort();
       clearTimeout(gapTimer.current);
@@ -464,7 +546,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       if (cacheScope) discardFeedCache(cacheScope);
       else discardMemoryPage(memoryScope, mid, sid);
       snapshot.current = null;
-      void readPage();
+      void readPage(!subscribed);
     };
     rewrite.current = rewritten;
 
@@ -512,7 +594,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       lastArrival = Date.now();
       if (text && tally !== FRESH_TALLY) {
         tally = afterPush(tally);
-        setNotLive(false);
+        if (!partialPage) setNotLive(false);
       }
       if (!text) {
         if (!liveRaw.current || handoffTimer !== undefined) return;
@@ -540,7 +622,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
 
     const subscribe = () => {
       if (readOnly || dead || conversationDeleted(mid, sid)) return;
-      send({ type: "subscribe", machine_id: mid, session_id: sid, since_seq: covered.current || undefined, lazy_images: true, fold_work: true });
+      send({ type: "subscribe", machine_id: mid, session_id: sid, since_seq: (!replacing.current && covered.current) || undefined, lazy_images: true, fold_work: true });
       subscribed = true;
     };
 
@@ -553,7 +635,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       for (let n = 0; n < 8 && !dead && !sig.aborted; n++) {
         const p = await api<ItemsPage>(`${pageReadKey}/items?after_seq=${covered.current}&lazy_images=1`, { signal: sig, dedupe: false });
         if (dead || version !== pageRequest || sig.aborted) return fresh;
+        const isFallback = Boolean(p.fallback);
         if (p.history && history.current && p.history !== history.current) {
+          if (isFallback) { markPartial(); return fresh; }
           rewritten(p.history);
           return fresh;
         }
@@ -564,13 +648,25 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         if (got.length) {
           itemCoalescer.flush();
           apply(got);
+          setLiveUpdatedAfterPage(true);
         }
-        remember(got, Boolean(p.more_after));
+        remember(got, Boolean(p.more_after) || isFallback);
         showLive(got);
         if (p.to_seq) covered.current = Math.max(covered.current, p.to_seq);
         lastArrival = Date.now();
+        if (isFallback) { markPartial(); return fresh; }
         if (!p.more_after) {
+          const recoveredPartial = partialPage;
+          partialPage = false;
+          setPartial(false);
+          authoritative = true;
+          everAuthoritative = true;
           revs.answered(sent);
+          if (recoveredPartial) {
+            setLiveUpdatedAfterPage(true);
+            if (!got.length) scheduleSave();
+            if (!tallyNotLive(tally)) setNotLive(false);
+          }
           return fresh;
         }
       }
@@ -620,7 +716,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       const now = Date.now();
       const asked = updatedAt.current;
       if (!shouldPull({
-        updatedAt: asked, lastItemAt: newestItemAt(itemsRef.current), revUnread: revs.unread, revMovedAt: revs.movedAt, lastArrival,
+        updatedAt: asked, lastItemAt: newestItemAt(itemsRef.current), revUnread: revs.unread || partialPage, revMovedAt: revs.movedAt, lastArrival,
         visibleSince, lastPull: lastPulls.get(pullKey) ?? 0, checkedFor, now, visible: document.visibilityState === "visible", pulling,
       })) return;
       // An archived session gets no new lines: nothing to catch up on, and on a slow link every ask costs (#13677).
@@ -631,8 +727,8 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       pulling = true;
       asking
         .then((fresh) => {
-          checkedFor = asked;
-          tally = afterPull(tally, fresh > 0 ? "found" : "empty", Date.now());
+          if (!partialPage) checkedFor = asked;
+          tally = afterPull(tally, partialPage ? "failed" : fresh > 0 ? "found" : "empty", Date.now());
         })
         .catch((e) => {
           if (!isAbort(e)) tally = afterPull(tally, "failed", Date.now());
@@ -641,7 +737,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           pulling = false;
           // The next ask is timed from when this one ended: a slow ask (29.5 s) no longer lets the next go at once.
           lastPulls.set(pullKey, Date.now());
-          if (!dead) setNotLive(tallyNotLive(tally));
+          if (!dead) setNotLive(partialPage || tallyNotLive(tally));
         });
     };
     const staleTimer = window.setInterval(checkStale, STALE_TICK_MS);
@@ -652,58 +748,171 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", flushSave);
 
-    const onItems = (e: ItemsEvent) => {
+    const onItems = (event: ItemsEvent) => {
       if (dead) return;
+      let e = event;
       const known = replacing.current ? pendingHistory : history.current;
-      if (e.history && known && e.history !== known) rewritten(e.history);
+      if (clearFloor.current !== undefined && (e.clear_floor_seq ?? -1) < clearFloor.current && e.history !== known) return;
+      if (e.clear_floor_seq !== undefined && (e.clear_floor_seq !== clearFloor.current || (e.history && known && e.history !== known))) {
+        if (e.has_more === undefined || e.fallback || e.more_after) {
+          if (e.history) acceptClear.current(e.history, e.clear_floor_seq);
+          return;
+        }
+      }
+      if (e.history && known && e.history !== known) {
+        if (e.fallback && itemsRef.current.length > 0) { markPartial(true); return; }
+        if (!replacing.current && e.has_more !== undefined && !e.fallback && !e.more_after && !(e.from_seq === 0 && e.has_more)) {
+          commitPage(e, true);
+          endRefused();
+          return;
+        }
+        rewritten(e.history);
+      }
       if (replacing.current) {
         if (e.history) pendingHistory = e.history;
-        pendingItems = mergeItems(pendingItems, e.items ?? []);
-        if (e.has_more !== undefined) replacementReplay = e;
+        // A replay counted back from the end can stand in for the replacement's page, so it must name that
+        // history. Older nodes tag no span (hub itemSpan): their pre-page backlog (from_seq 0, possibly empty)
+        // may still describe the superseded file, and accepting it would flash the kept view back to old items
+        // and merge them into the replacement as pending pushes. Split at the frame budget, only the first
+        // chunk carries has_more while every chunk keeps backlog, so that flag drops the continuations too.
+        // The replacement's own page or a replay carrying its token settles the history.
+        if ((e.has_more !== undefined || e.backlog) && !e.history) return;
+        recordPending(e);
+        if (e.has_more !== undefined && !e.fallback && !e.more_after && !(e.from_seq === 0 && e.has_more)) replacementReplay = e;
         if (ready && replacementReplay) {
           // A failed/refused GET may recover from the authoritative newest page on the socket.
-          commitPage(replacementReplay);
+          commitPage(replacementReplay, true);
           endRefused();
         }
+        return;
+      }
+      if (e.has_more === undefined) {
+        // Older or un-upgraded nodes can replay the raw transcript from zero across many frames (either under the
+        // same history token or continuing a history-switch replay after the folded latest page committed). Keep the
+        // loaded partial window and folds contiguous, ignore gapped early replay frames, and accept any new tail.
+        const latestFirstSeq = latest[0]?.seq ?? itemsRef.current[0]?.seq;
+        const windowFirstSeq = itemsRef.current[0]?.seq ?? latest[0]?.seq;
+        const sameHistory = !e.history || !history.current || e.history === history.current;
+        if (sameHistory && windowFirstSeq !== undefined) {
+          const raw = e.items ?? [];
+          let rawMin: number | undefined;
+          let rawMax: number | undefined;
+          for (const item of raw) {
+            if (rawMin === undefined || item.seq < rawMin) rawMin = item.seq;
+            if (rawMax === undefined || item.seq > rawMax) rawMax = item.seq;
+          }
+          const throughBase = covered.current || latest.at(-1)?.seq || itemsRef.current.at(-1)?.seq || 0;
+          if (!e.backlog && e.from_seq === 0 && latestFirstSeq !== undefined) {
+            prefixReplay = rawMin !== undefined && rawMin < latestFirstSeq && throughBase > 0
+              ? { through: throughBase, nextFrom: 0 }
+              : undefined;
+          }
+          if (prefixReplay && e.from_seq === prefixReplay.nextFrom) {
+            const through = prefixReplay.through;
+            const tail = raw.filter((item) => item.seq > through);
+            prefixReplay = e.to_seq !== undefined && e.to_seq > e.from_seq && e.to_seq < through
+              ? { through, nextFrom: e.to_seq }
+              : undefined;
+            if (!tail.length && (e.to_seq === undefined || e.to_seq <= covered.current)) return;
+            e = { ...e, items: tail };
+          } else if (hasMoreRef.current) {
+            const frameEnd = rawMax ?? e.to_seq;
+            // While older history is unloaded (has_more=true), ignore early replay continuation frames that end
+            // strictly before the loaded window so they cannot create a middle gap or drag historyFrom backward.
+            if (frameEnd !== undefined && frameEnd < windowFirstSeq) {
+              if (e.to_seq !== undefined && e.to_seq < throughBase) {
+                prefixReplay = { through: throughBase, nextFrom: e.to_seq };
+              }
+              return;
+            }
+            if (rawMin !== undefined && rawMin < windowFirstSeq) {
+              const cutoff = e.from_seq !== undefined && e.from_seq < windowFirstSeq && throughBase > 0 ? throughBase : windowFirstSeq - 1;
+              const tail = raw.filter((item) => item.seq > cutoff);
+              if (e.to_seq !== undefined && e.to_seq < throughBase) {
+                prefixReplay = { through: throughBase, nextFrom: e.to_seq };
+              }
+              if (!tail.length && (e.to_seq === undefined || e.to_seq <= covered.current)) return;
+              e = { ...e, items: tail };
+            }
+          }
+        }
+      }
+      const batch = e.items ?? [];
+      if (e.fallback && itemsRef.current.length > 0 && e.has_more !== undefined && batch.length > 0 && batch[batch.length - 1].seq < itemsRef.current[0].seq) {
+        markPartial(true);
         return;
       }
       if (e.history) history.current = e.history;
       if (!ready && e.history) pendingHistory = e.history;
       if (refused) endRefused(); // the watch brings the chat its first read could not
-      const batch = e.items ?? [];
       let visible = batch;
       const replay = e.has_more !== undefined && authoritative;
+      let replacedCache = false;
       if (e.has_more !== undefined) {
         latestMore = e.has_more;
         recovered();
         // The first replay can stand in for a failed read. Later replays describe only the newest two turns.
-        const skips = !replay && skipsCached(batch);
+        const skips = !replay && !everAuthoritative && skipsCached(batch);
+        replacedCache = skips;
         if (skips) itemCoalescer.cancel();
         else itemCoalescer.flush();
-        if (!replay) updateHasMore(latestMore);
-        if (skips) {
-          disownReads();
-          setReplaceEpoch((n) => n + 1);
-        }
+        if (skips) disownReads();
         latest = skips ? [] : withoutFolded(latest, batch);
         if (replay) visible = keepExpanded(batch);
-        authoritative = true;
-        const folds = visible;
-        setItems(have => skips ? [] : withoutFolded(have, folds));
+        if (!e.fallback) {
+          authoritative = true;
+          everAuthoritative = true;
+          if (e.committed_to_seq !== undefined) committedWatermark.current = e.committed_to_seq;
+        }
+        if (skips || visible.length) {
+          const update = (have: Item[]) => mergeItems(skips ? [] : withoutFolded(have, visible), visible);
+          const commit = () => {
+            if (!replay) updateHasMore(latestMore);
+            if (skips) setReplaceEpoch((n) => n + 1);
+            setItems(update);
+          };
+          if (isLargeItemsBatch(visible)) startTransition(commit);
+          else commit();
+        } else if (!replay) {
+          updateHasMore(latestMore);
+        }
       }
-      const gap = covered.current > 0 && ((e.from_seq ?? covered.current) > covered.current || (replay && batch.length > 0 && batch[0].seq > covered.current + 1));
-      remember(e.items ?? [], gap);
+      const gap = !replacedCache && covered.current > 0 && ((e.from_seq ?? covered.current) > covered.current || (replay && batch.length > 0 && batch[0].seq > covered.current + 1));
+      const clearedPartial = partialPage && !e.fallback && !gap && !e.more_after && e.has_more !== undefined;
+      if (e.fallback) {
+        partialPage = true;
+        setPartial(true);
+        setNotLive(true);
+        cancelSave();
+      } else if (clearedPartial) {
+        partialPage = false;
+        setPartial(false);
+      }
+      if (!ready) recordPending(e);
+      remember(e.items ?? [], gap || partialPage);
       const prevLiveShown = liveShown.current;
       showLive(e.items ?? []);
       const liveHandoff = liveShown.current !== prevLiveShown;
       lastArrival = Date.now();
       if (e.items?.length && tally !== FRESH_TALLY) {
         tally = afterPush(tally); // the stream works
+      }
+      if (!partialPage && !gap && !tallyNotLive(tally) && (clearedPartial || e.items?.length || e.has_more !== undefined)) {
         setNotLive(false);
       }
-      itemCoalescer.push(visible, e.has_more !== undefined || liveHandoff);
-      if (!gap && e.to_seq) covered.current = Math.max(covered.current, e.to_seq);
-      if (gap || e.more_after) queueGapFill();
+      const tail = (e as ItemsPage).tail_branches;
+      if (tail !== undefined) applyTailBranches(tail);
+      else if (e.has_more === undefined && batch.some((i) => isUserInput(i) && !i.queued)) {
+        const hadTail = hasTailBranches;
+        applyTailBranches(NO_TAIL_BRANCHES);
+        if (hadTail) void reread.current(true);
+      }
+      if (e.has_more === undefined) {
+        if (batch.length) setLiveUpdatedAfterPage(true);
+        itemCoalescer.push(visible, liveHandoff);
+      }
+      if (!gap && e.to_seq && (ready || authoritative)) covered.current = Math.max(replacedCache ? 0 : covered.current, e.to_seq);
+      if (gap || e.more_after || (e.fallback && covered.current > 0)) queueGapFill();
     };
 
     const off = listenSession(mid, sid, {
@@ -715,7 +924,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       // Every hello (the first one too) resubscribes from what the chat has. Before the first page is in that is
       // nothing: a subscribe without since_seq has the hub read and send that whole page again, while the read
       // below is on its way (a page load opens the socket and reads at once). The read subscribes when it is done.
-      watchCursor: () => subscribed && !dead ? covered.current : undefined,
+      watchCursor: () => subscribed && !dead && !replacing.current ? covered.current : undefined,
       reconnected: () => {
         if (ready || replacing.current) {
           subscribe();
@@ -725,54 +934,266 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       },
     });
 
-    function commitPage(p: ItemsPage) {
+    function commitPage(p: ItemsPage, fromWs = false) {
+      const isFallback = Boolean(p.fallback);
       const batch = p.items ?? [];
       const changed = Boolean(p.history && history.current && p.history !== history.current);
-      const active = authoritative && !replacing.current && !changed;
-      const skips = !active && skipsCached(batch);
-      const replace = replacing.current || changed || !batch.length || skips;
+      if (clearFloor.current !== undefined && (p.clear_floor_seq ?? -1) < clearFloor.current && p.history !== history.current) return;
+      const clearChanged = p.clear_floor_seq !== undefined && (p.clear_floor_seq !== clearFloor.current || !isFallback && changed);
+      if (clearChanged) {
+        clearFloor.current = p.clear_floor_seq;
+        expandedClear.current = false;
+        beforeClearCursor.current = undefined;
+        setBeforeClear(false);
+        discardMemoryPage(memoryScope, mid, sid);
+      }
+      if (!clearChanged && isFallback && itemsRef.current.length > 0 && (
+        changed ||
+        (p.history && pendingHistory && p.history !== pendingHistory) ||
+        (!replacing.current && batch.length > 0 && batch[batch.length - 1].seq < itemsRef.current[0].seq)
+      )) {
+        setReplacing(false);
+        if (!latest.length) latest = itemsRef.current;
+        clearPending();
+        markPartial(true);
+        return;
+      }
+      const hadAuthoritativeHistory = authoritative || everAuthoritative;
+      const active = authoritative && !replacing.current && !changed && !clearChanged;
+      const skips = !hadAuthoritativeHistory && !active && (skipsCached(batch) || (Boolean(p.has_more) && batch.length > 0 && latest.length > 0 && batch[0].seq > latest[latest.length - 1].seq));
+      const replace = replacing.current || changed || clearChanged || (!batch.length && !isFallback && !expandedClear.current) || skips;
+      const nextHasMore = replace || !active ? Boolean(p.has_more) : hasMoreRef.current;
+      const pageFirstSeq = batch[0]?.seq;
+      let windowFirstSeq = pageFirstSeq;
+      if (!replace) {
+        const existingFirst = itemsRef.current[0]?.seq ?? latest[0]?.seq;
+        if (existingFirst !== undefined && (windowFirstSeq === undefined || existingFirst < windowFirstSeq)) {
+          windowFirstSeq = existingFirst;
+        }
+      }
+      const pageTo = p.to_seq ?? Math.max(0, ...batch.map((i) => i.seq));
+      const keepPushes = !(clearChanged || (changed && !replacing.current && pendingHistory !== p.history));
+      let pushes: Item[] = [];
+      const spans: Omit<PendingFrame, "items">[] = [];
+      let pendingReplayNext: number | undefined;
+      if (keepPushes && pendingFrames.length) {
+        if (nextHasMore && windowFirstSeq !== undefined) {
+          // A partial newest page (has_more=true) cannot merge earlier pre-window replay chunks (e.g. a multi-frame
+          // from_seq=0 replay carrying the new history): merging them opens a middle gap and pulls historyFrom back.
+          let replayNext: number | undefined;
+          for (const frame of pendingFrames) {
+            const frameEnd = frame.to ?? frame.last;
+            const startsPrefix = frame.from === 0 && ((frame.first !== undefined && frame.first < windowFirstSeq) || (frameEnd !== undefined && frameEnd < windowFirstSeq));
+            const continuesPrefix = (replayNext !== undefined && frame.from === replayNext) || (frame.from !== undefined && frame.from < windowFirstSeq);
+            if (startsPrefix || continuesPrefix) {
+              const tail = frame.items.filter((i) => i.seq > pageTo);
+              if (tail.length) pushes = mergeItems(pushes, tail);
+              if (tail.length || (frame.to !== undefined && (frame.to > pageTo || (frame.to === pageTo && frame.more)))) {
+                spans.push({ from: pageTo, to: frame.to ?? tail.at(-1)?.seq, first: tail[0]?.seq, last: tail.at(-1)?.seq, more: frame.more });
+              }
+              replayNext = frame.to !== undefined && frame.to > (frame.from ?? -1) ? frame.to : undefined;
+              continue;
+            }
+            if (frameEnd !== undefined && frameEnd < windowFirstSeq) {
+              if (frame.to !== undefined) replayNext = frame.to;
+              continue;
+            }
+            const kept = frame.items.filter((i) => i.seq >= windowFirstSeq);
+            if (kept.length) pushes = mergeItems(pushes, kept);
+            if (kept.length || (frame.to !== undefined && frame.to >= windowFirstSeq) || (frame.from !== undefined && frame.from >= windowFirstSeq)) {
+              spans.push({
+                from: frame.from !== undefined ? Math.max(frame.from, windowFirstSeq) : undefined,
+                to: frame.to,
+                first: kept[0]?.seq,
+                last: kept.at(-1)?.seq,
+                more: frame.more,
+              });
+            }
+          }
+          pendingReplayNext = replayNext;
+        } else {
+          for (const frame of pendingFrames) {
+            if (frame.items.length) pushes = mergeItems(pushes, frame.items);
+            spans.push({ from: frame.from, to: frame.to, first: frame.first, last: frame.last, more: frame.more });
+          }
+        }
+      }
+      const tailPushes = pageFirstSeq !== undefined ? pushes.filter((i) => i.seq >= pageFirstSeq) : pushes;
+      const omitCommittedFallback = fromWs || Boolean(p.history?.includes(":projected:"));
+      const incomingCommitted = !isFallback
+        ? (p.committed_to_seq ?? (!omitCommittedFallback && (batch.length || p.to_seq !== undefined) ? pageTo : undefined))
+        : undefined;
+
+      const resolveSpans = (initialCovered: number, list: Omit<PendingFrame, "items">[]): { nextCovered: number; pendingGap: boolean } => {
+        let nextCovered = initialCovered;
+        let pendingGap = false;
+        if (!list.length) return { nextCovered, pendingGap };
+        list.sort((a, b) => (a.from ?? (a.first !== undefined ? a.first - 1 : 0)) - (b.from ?? (b.first !== undefined ? b.first - 1 : 0)));
+        for (const s of list) {
+          if (s.from !== undefined) {
+            if (s.from > nextCovered) { pendingGap = true; break; }
+            if (s.to !== undefined) nextCovered = Math.max(nextCovered, s.to);
+          } else if (s.first !== undefined) {
+            if (s.first > nextCovered + 1) { pendingGap = true; break; }
+            nextCovered = Math.max(nextCovered, s.to ?? s.last ?? 0);
+          } else if (s.to !== undefined && s.to > nextCovered) {
+            pendingGap = true; break;
+          }
+          if (s.more) pendingGap = true;
+        }
+        return { nextCovered, pendingGap };
+      };
+
+      if (
+        (replacing.current || changed) &&
+        !isFallback && !clearChanged &&
+        !skips &&
+        hadAuthoritativeHistory &&
+        batch.length > 0 &&
+        itemsRef.current.length > 0
+      ) {
+        if (!cachedReconcile) void preloadReconcile();
+        const reconciled = cachedReconcile?.({
+          prevItems: itemsRef.current,
+          prevHistory: history.current,
+          prevCommittedToSeq: committedWatermark.current,
+          prevHasMore: hasMoreRef.current,
+          expanded: expanded.current,
+          page: p,
+          pushes: tailPushes,
+        });
+        if (reconciled?.reconciled) {
+          itemCoalescer.cancel();
+          for (const [foldId, fold] of [...expanded.current.entries()]) {
+            if (!fold || fold.through_seq > reconciled.overlapEnd) expanded.current.delete(foldId);
+          }
+          setItems(() => reconciled.items);
+          if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
+          else applyTailBranches(NO_TAIL_BRANCHES);
+          latest = mergeItems(batch, withoutFolded(tailPushes, batch));
+          latestMore = Boolean(p.has_more);
+          updateHasMore(reconciled.nextHasMore);
+          const nextHistory = p.history || pendingHistory || history.current;
+          const rotated = Boolean(nextHistory && history.current && nextHistory !== history.current);
+          history.current = nextHistory;
+          if (p.committed_to_seq !== undefined) committedWatermark.current = p.committed_to_seq;
+          else if (!omitCommittedFallback) committedWatermark.current = reconciled.incomingCommitted;
+          else if (rotated) committedWatermark.current = undefined;
+          setReconcileEpoch((n) => n + 1);
+          endLive();
+          setReplacing(false);
+          partialPage = false;
+          setPartial(false);
+          authoritative = true;
+          everAuthoritative = true;
+          setPageEpoch((n) => n + 1);
+          setLiveUpdatedAfterPage(false);
+          recovered();
+          const hadDelta = pendingDelta;
+          const hadEnd = pendingEnd;
+          clearPending();
+          // Graduated exported sequences can be lower than temporary synthetic tail sequences.
+          const { nextCovered, pendingGap } = resolveSpans(pageTo, spans);
+          prefixReplay = reconciled.nextHasMore && pendingReplayNext !== undefined && pendingReplayNext < nextCovered
+            ? { through: nextCovered, nextFrom: pendingReplayNext }
+            : undefined;
+          if (pendingGap) {
+            covered.current = nextCovered;
+            cancelSave();
+            queueGapFill();
+          } else {
+            pendingGapFill = false;
+            cancelSave();
+            covered.current = nextCovered;
+            save();
+            if (!tallyNotLive(tally)) setNotLive(false);
+          }
+          showLive(batch);
+          if (hadDelta) {
+            onDelta(hadDelta);
+            if (hadEnd) onDelta("");
+          }
+          return;
+        }
+      }
       const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
-      const gap = active && !replace && batch[0].seq > covered.current + 1;
+      const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
       if (replace) disownReads();
-      if (replacing.current || changed || skips || (!batch.length && itemsRef.current.length > 0)) {
+      if (replacing.current || changed || clearChanged || skips || (replace && !batch.length && !isFallback && itemsRef.current.length > 0)) {
         setReplaceEpoch((n) => n + 1);
       }
-      const pushes = changed && !replacing.current && pendingHistory !== p.history ? [] : pendingItems;
       const refreshed = (have: Item[], page: Item[]) => mergeItems(mergeItems(replace ? [] : withoutFolded(have, page), page), withoutFolded(pushes, page));
       const visible = active ? keepExpanded(batch) : batch;
       setItems(have => refreshed(buffered.length ? mergeItems(have, buffered) : have, visible));
+      if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
+      else if (replace) applyTailBranches(NO_TAIL_BRANCHES);
       latest = refreshed(latest, batch);
       latestMore = Boolean(p.has_more);
       if (replace || !active) updateHasMore(latestMore);
-      history.current = p.history || pendingHistory || history.current;
-      if (replacing.current || changed) endLive();
+      const nextHistory = p.history || pendingHistory || history.current;
+      const rotated = Boolean(nextHistory && history.current && nextHistory !== history.current);
+      history.current = nextHistory;
+      if (incomingCommitted !== undefined) committedWatermark.current = incomingCommitted;
+      else if ((replace || rotated) && !isFallback && (fromWs || p.history?.includes(":projected:"))) committedWatermark.current = undefined;
+      if (replacing.current || changed || clearChanged) endLive();
       setReplacing(false);
-      authoritative = true;
+      partialPage = isFallback;
+      setPartial(isFallback);
+      if (!isFallback) {
+        authoritative = true;
+        everAuthoritative = true;
+        setPageEpoch((n) => n + 1);
+        setLiveUpdatedAfterPage(false);
+        if (history.current && !cachedReconcile) void preloadReconcile();
+      }
       recovered();
-      replacementReplay = undefined;
-      pendingItems = [];
-      pendingHistory = "";
-      if (gap) {
+      const hadDelta = pendingDelta;
+      const hadEnd = pendingEnd;
+      clearPending();
+      const { nextCovered, pendingGap: resolvedPendingGap } = !isFallback
+        ? resolveSpans(Math.max(replace ? 0 : covered.current, pageTo), spans)
+        : { nextCovered: Math.max(replace ? 0 : covered.current, pageTo), pendingGap: false };
+      let pendingGap = resolvedPendingGap;
+      if (replace) {
+        prefixReplay = pendingReplayNext !== undefined && pendingReplayNext < nextCovered
+          ? { through: nextCovered, nextFrom: pendingReplayNext }
+          : undefined;
+      } else if (pendingReplayNext !== undefined && pendingReplayNext < nextCovered) {
+        prefixReplay = { through: nextCovered, nextFrom: pendingReplayNext };
+      }
+      if (!isFallback && !replace && !hadAuthoritativeHistory && !active && cached?.items.some((i) => i.seq <= nextCovered) && latest.some((i) => i.seq > nextCovered + 1)) pendingGap = true;
+      if (isFallback) {
+        setNotLive(true);
+        cancelSave();
+        covered.current = nextCovered;
+        if (covered.current > 0) queueGapFill();
+      } else if (gap || pendingGap) {
+        if (!gap) covered.current = nextCovered;
         cancelSave();
         queueGapFill();
       } else {
         pendingGapFill = false;
         cancelSave();
+        covered.current = nextCovered;
         save();
-        covered.current = Math.max(replace ? 0 : covered.current, p.to_seq ?? Math.max(0, ...batch.map((i) => i.seq)));
+        if (!tallyNotLive(tally)) setNotLive(false);
       }
       showLive(batch);
-      if (pendingDelta) {
-        onDelta(pendingDelta);
-        if (pendingEnd) onDelta("");
+      if (hadDelta) {
+        onDelta(hadDelta);
+        if (hadEnd) onDelta("");
       }
-      pendingDelta = undefined;
-      pendingEnd = false;
     }
 
+    acceptClear.current = (nextHistory, floor) => {
+      if (dead || (clearFloor.current !== undefined && floor < clearFloor.current) || history.current === nextHistory) return;
+      // The receipt is authoritative for the boundary. Read the live tail again in case another device has sent since.
+      commitPage({ items: [], history: nextHistory, clear_floor_seq: floor, from_seq: floor, to_seq: floor, has_more: false });
+      void readPage(true);
+    };
     const [pageHub, offPageReads] = listenPageReads(pageReadKey, (p) => {
       if (dead) return;
-      if (pendingHistory && p.history && pendingHistory !== p.history) {
+      if (!p.fallback && pendingHistory && p.history && pendingHistory !== p.history) {
         rewritten(); // Take a fresh snapshot after both conflicting observations.
         return;
       }
@@ -797,15 +1218,21 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       clearTimeout(refused);
       refused = undefined;
       if (dead) return;
+      if (replacing.current || history.current) void preloadReconcile();
       pageHub.reading.add(ctl.signal);
       try {
         const p = await api<ItemsPage>(`${pageReadKey}/items?${PAGE}`, { signal: ctl.signal, dedupe: false });
         if (dead || version !== pageRequest) return;
         publishPageRead(pageReadKey, ticket, p);
-        revs.answered(sent);
-        checkedFor = asked;
-        tally = FRESH_TALLY;
-        setNotLive(false);
+        if (dead || version !== pageRequest) return;
+        if (p.fallback) {
+          setNotLive(true);
+        } else {
+          revs.answered(sent);
+          checkedFor = asked;
+          tally = FRESH_TALLY;
+          setNotLive(false);
+        }
       } catch (e) {
         if (dead || version !== pageRequest) return;
         if (!pageReadSuperseded(pageReadKey, ticket)) {
@@ -813,13 +1240,20 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           if (opts.starting) recovered();
           // A subscribe may already have supplied the page while the HTTP read was pending.
           if (replacing.current && replacementReplay) {
-            commitPage(replacementReplay);
+            commitPage(replacementReplay, true);
             endRefused();
-          } else if (!opts.starting) {
-            const text = sessionLoadError(errorText(e));
-            historyMissing.current = sessionHistoryNotFound(e);
-            if (isNotLoaded(e)) refused = window.setTimeout(() => endRefused(text), READ_TIMEOUT_MS);
-            else setError(text);
+          } else {
+            if (replacing.current) {
+              setReplacing(false);
+              if (!latest.length && itemsRef.current.length) latest = itemsRef.current;
+              setNotLive(true);
+            }
+            if (!opts.starting) {
+              const text = sessionLoadError(errorText(e));
+              historyMissing.current = sessionHistoryNotFound(e);
+              if (isNotLoaded(e)) refused = window.setTimeout(() => endRefused(text), READ_TIMEOUT_MS);
+              else setError(text);
+            }
           }
         }
       } finally {
@@ -838,20 +1272,51 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
         subscribe();
       }
     }
-    reread.current = () => {
-      if (dead || reloadInFlight) return;
-      setReloading(true);
-      const run = readPage(true, { forceResubscribe: true }).finally(() => {
+    let pendingSilent = false;
+    let pendingSilentPromise: Promise<void> | null = null;
+    let resolvePendingSilent: (() => void) | null = null;
+    reread.current = (silent = false) => {
+      if (dead) return Promise.resolve();
+      if (reloadInFlight) {
+        if (silent) {
+          pendingSilent = true;
+          if (!pendingSilentPromise) {
+            pendingSilentPromise = new Promise<void>((resolve) => {
+              resolvePendingSilent = resolve;
+            });
+          }
+          return pendingSilentPromise;
+        }
+        return reloadInFlight;
+      }
+      if (!silent) setReloading(true);
+      const run = readPage(!silent, silent ? undefined : { forceResubscribe: true }).finally(() => {
         if (reloadInFlight === run) reloadInFlight = null;
-        if (!dead) setReloading(false);
+        if (!dead && !silent) setReloading(false);
+        if (!dead && pendingSilent) {
+          pendingSilent = false;
+          const done = resolvePendingSilent;
+          pendingSilentPromise = null;
+          resolvePendingSilent = null;
+          void reread.current(true).finally(() => done?.());
+        } else if (resolvePendingSilent) {
+          const done = resolvePendingSilent;
+          pendingSilentPromise = null;
+          resolvePendingSilent = null;
+          done();
+        }
       });
       reloadInFlight = run;
+      return run;
     };
     void readPage();
 
     return () => {
       flushSave();
       dead = true;
+      resolvePendingSilent?.();
+      pendingSilentPromise = null;
+      resolvePendingSilent = null;
       invalidateHistoryReads();
       pendingGapFill = false;
       finishPageRead(pageHub, ctl.signal);
@@ -885,7 +1350,10 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     if (replacing.current || conversationDeleted(mid, sid)) return Promise.resolve(undefined);
     if (earlierInFlight.current) return earlierInFlight.current.promise;
     const delay = earlierRetryAt.current - Date.now();
-    if (!itemsRef.current.length || !hasMoreRef.current || historyMissing.current || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
+    const floor = clearFloor.current;
+    const crossingClear = options?.beforeClear === true && floor !== undefined && !expandedClear.current && !hasMoreRef.current;
+    const before = crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : itemsRef.current[0]?.seq;
+    if (before === undefined || (!crossingClear && !hasMoreRef.current) || historyMissing.current || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
     const read: EarlierRead = { controller: new AbortController(), promise: Promise.resolve(undefined) };
     earlierInFlight.current = read;
     setLoadingEarlier(true);
@@ -894,17 +1362,30 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       const current = () => earlierInFlight.current === read && !signal.aborted && !historyMissing.current;
       try {
         if (delay > 0) await waitForEarlierRetry(delay, signal);
-        if (!current() || !hasMoreRef.current) return;
-        const first = itemsRef.current[0];
-        if (!first) return;
-        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?${PAGE}&before_seq=${first.seq}`, { signal });
+        if (!current() || (!crossingClear && !hasMoreRef.current)) return;
+        const include = crossingClear || expandedClear.current ? "include_before_clear=1&" : "";
+        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?${PAGE}&${include}before_seq=${before}`, { signal });
         if (!current()) return;
         if (p.history && history.current && p.history !== history.current) {
+          if (p.fallback) {
+            setPartial(true);
+            setNotLive(true);
+            return;
+          }
           rewrite.current(p.history);
           return;
         }
         const older = p.items ?? [];
-        const prepended = older.some((item) => item.seq < first.seq);
+        if (include) {
+          const next = p.from_seq !== undefined ? p.from_seq + 1 : older[0]?.seq;
+          if (p.has_more && (next === undefined || next >= before)) throw new Error("Transcript page did not move back");
+          beforeClearCursor.current = p.has_more ? next : undefined;
+        }
+        if (crossingClear) {
+          expandedClear.current = true;
+          setBeforeClear(true);
+        }
+        const prepended = older.some((item) => item.seq < before);
         if (prepended) read.page = Symbol();
         const commitEarlierPage = () => {
           if (read.page) setEarlierPage(read.page);
@@ -945,7 +1426,8 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       const out: Item[] = [];
       let complete = false;
       for (let n = 0; n < 20; n++) {
-        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?from_seq=${from}&through_seq=${fold.fold.through_seq}&lazy_images=1`);
+        const include = clearFloor.current !== undefined && fold.seq <= clearFloor.current ? "&include_before_clear=1" : "";
+        const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?from_seq=${from}&through_seq=${fold.fold.through_seq}&lazy_images=1${include}`);
         if (gen !== generation.current) return false;
         const batch = p.items ?? [];
         out.push(...batch);
@@ -969,6 +1451,6 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     [mid, sid, apply],
   );
 
-  return { items, history: history.current, replaceEpoch, replacing: isReplacing, loading, firstRead, error, hasMore, loadingEarlier, earlierPage,
-    loadEarlier, expandFold, streaming, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, reload: () => reread.current() };
+  return { items, history: history.current, clearFloorSeq: clearFloor.current, beforeClear, applyClear, replaceEpoch, reconcileEpoch, pageEpoch, liveUpdatedAfterPage, replacing: isReplacing, loading, firstRead, partial, error, hasMore, loadingEarlier, earlierPage,
+    loadEarlier, expandFold, streaming, streamEnded: streamEndedThrough !== undefined, streamEndedThrough, notLive, reloading, tailBranches, reload: () => { void reread.current(false); }, refresh: () => reread.current(true) };
 }

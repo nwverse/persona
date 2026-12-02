@@ -253,3 +253,150 @@ test('light is idempotent and page preserves full_size on already-lightened item
   assert.equal(clipped.full_size, PAGE_OUTPUT + 2_000)
   assert.ok(clipped.text.endsWith(`共 ${PAGE_OUTPUT + 2_000} 字节）`))
 })
+
+test('page(turns) skips automated patrol, supervise, and non-user scheduled-task prompts while preserving user provenance', () => {
+  const mk = (seq, role, text, extra = {}) => ({ id: `${seq}#0`, seq, role, kind: 'text', text, ...extra })
+  const patrolCtx = '<persona-context>\n{"kind":"patrol","conversation_id":"conv-1"}\n</persona-context>\nCheck metrics'
+  const msgSourcePatrol = '<persona-context>\nsnapshot\n</persona-context>\n<persona-context kind="message-source" title="">\n{"kind":"patrol"}\n</persona-context>\n⏰ Guardrail check（定时任务）'
+  const superviseCtx = '<persona-context>\n{"kind":"supervise"}\n</persona-context>\nReview worker'
+  const superviseCanonical = '<persona-context kind="message-source" title="">\n{"kind":"supervision"}\n</persona-context>\n📋 督办：你派出去的任务有 1 个要你处理\n（这是 Persona 的督办消息）'
+  const autoScheduled = '<scheduled-task>Run automated sweep</scheduled-task>'
+  const userScheduled = '<scheduled-task user_initiated="true">Run user-initiated check</scheduled-task>'
+
+  const all = [
+    mk(1, 'user', 'Question 1'),
+    mk(2, 'assistant', 'Answer 1'),
+    mk(3, 'user', 'Question 2'),
+    mk(4, 'assistant', 'Answer 2'),
+    mk(5, 'user', patrolCtx),
+    mk(6, 'assistant', 'Patrol ok'),
+    mk(7, 'user', msgSourcePatrol),
+    mk(8, 'assistant', 'Patrol 2 ok'),
+    mk(9, 'user', superviseCtx),
+    mk(10, 'assistant', 'Supervise ok'),
+    mk(11, 'user', superviseCanonical),
+    mk(12, 'assistant', 'Supervise 2 ok'),
+    mk(13, 'user', autoScheduled),
+    mk(14, 'assistant', 'Scheduled ok'),
+    mk(15, 'user', 'Queued follow-up', { queued: true }),
+    mk(16, 'user', 'Background wake', { wake: true }),
+    mk(17, 'user', 'Injected notice', { injected: { kind: 'system', state: 'supervise' } }),
+    mk(18, 'assistant', 'Done'),
+  ]
+
+  // Turns=2 must skip all trailing automated rounds and retain both real user turns (seq 1 and seq 3).
+  const p2 = page(all, { turns: 2 }, { history: 'h', toSeq: 18 })
+  assert.equal(p2.has_more, false)
+  assert.equal(p2.items[0].seq, 1)
+  assert.equal(p2.items.at(-1).seq, 18)
+
+  // Turns=1 starts at Question 2 (seq 3) and marks has_more=true.
+  const p1 = page(all, { turns: 1 }, { history: 'h', toSeq: 18 })
+  assert.equal(p1.has_more, true)
+  assert.equal(p1.items[0].seq, 3)
+
+  // A user_initiated <scheduled-task> counts as a user turn.
+  const withUserScheduled = [
+    mk(1, 'user', 'Earlier question'),
+    mk(2, 'assistant', 'Earlier answer'),
+    mk(3, 'user', userScheduled),
+    mk(4, 'assistant', 'Manual run answer'),
+    mk(5, 'user', patrolCtx),
+    mk(6, 'assistant', 'Patrol reply'),
+  ]
+  const pUserSched = page(withUserScheduled, { turns: 1 }, { history: 'h', toSeq: 6 })
+  assert.equal(pUserSched.has_more, true)
+  assert.equal(pUserSched.items[0].seq, 3)
+
+  // Explicit client_msg_id, from, or user-author sentinel protects quoted injected prompts.
+  for (const protectedUser of [
+    mk(3, 'user', superviseCanonical, { client_msg_id: 'msg-1' }),
+    mk(3, 'user', patrolCtx, { from: 'peer-session' }),
+    mk(3, 'user', '<persona-context kind="message-source" title="">\n{"author":"user"}\n</persona-context>\n' + superviseCanonical),
+  ]) {
+    const items = [mk(1, 'user', 'Old'), mk(2, 'assistant', 'Old reply'), protectedUser, mk(4, 'assistant', 'Reply')]
+    const paged = page(items, { turns: 1 }, { history: 'h', toSeq: 4 })
+    assert.equal(paged.items[0].seq, 3)
+    assert.equal(paged.has_more, true)
+  }
+})
+
+test('page(turns) falls back to keeping the last 1 turn when every turn is system-injected', () => {
+  const mk = (seq, role, text) => ({ id: `${seq}#0`, seq, role, kind: 'text', text })
+  const patrol = (n) => `<persona-context>\n{"kind":"patrol","round":${n}}\n</persona-context>\nCheck ${n}`
+  const all = [
+    mk(1, 'user', patrol(1)),
+    mk(2, 'assistant', 'ok 1'),
+    mk(3, 'user', patrol(2)),
+    mk(4, 'assistant', 'ok 2'),
+    mk(5, 'user', patrol(3)),
+    mk(6, 'assistant', 'ok 3'),
+  ]
+
+  const latest = page(all, { turns: 2 }, { history: 'h', toSeq: 6 })
+  assert.equal(latest.has_more, true)
+  assert.deepEqual(latest.items.map((i) => i.seq), [5, 6])
+
+  const older = page(all, { turns: 2, before_seq: 5 }, { history: 'h', toSeq: 6 })
+  assert.equal(older.has_more, true)
+  assert.deepEqual(older.items.map((i) => i.seq), [3, 4])
+
+  const oldest = page(all, { turns: 2, before_seq: 3 }, { history: 'h', toSeq: 6 })
+  assert.equal(oldest.has_more, false)
+  assert.deepEqual(oldest.items.map((i) => i.seq), [1, 2])
+})
+
+test('page(turns) skips context-resource-wrapped and nested-context automated supervision, wake, and inbox turns', () => {
+  const mk = (seq, role, text, extra = {}) => ({ id: `${seq}#0`, seq, role, kind: 'text', text, ...extra })
+  const superviseBody = '📋 督办：你派出去的任务有 1 个要你处理\n（这是 Persona 的督办消息，不是用户发的。）\n<persona-supervision level="triage" />'
+  const wrappedSupervise = `Content of persona-context:///snapshot.txt:\n<persona-context>\nClock snapshot\n</persona-context>\n\n${superviseBody}`
+  const nestedCtxSupervise = `<persona-context kind="context" title="Memory">\nNotes mentioning <persona-context>inner</persona-context> tags\n</persona-context>\n\n${superviseBody}`
+  const orphanedLabelSupervise = `Content of persona-context:///snapshot.txt:\n${superviseBody}`
+  const wrappedWakeCrlf = 'Content of persona-context:///snapshot.txt:\r\n<persona-context>\r\nSnapshot\r\n</persona-context>\r\n\r\n<persona-wake>{"title":"Build check"}</persona-wake>\r\nVerify build.'
+  const wrappedInboxViewErr = 'Content of persona-context:///snapshot.txt:\n<persona-context>\nSnapshot\n</persona-context>\n<persona-view-errors>\nBad view\n</persona-view-errors>\n<persona-inbox>{"title":"Digest"}</persona-inbox>\nNew inbox event'
+  const wrappedLimitContinueCrlf = 'Content of persona-context:///snapshot.txt:\r\n<persona-context>\r\nSnapshot\r\n</persona-context>\r\n<persona-limit-continue />\r\nResume work.'
+  const wrappedSourceSupervision = 'Content of persona-context:///snapshot.txt:\n<persona-context>\nSnapshot\n</persona-context>\n<persona-context kind="message-source" title="">\n{"kind":"supervision"}\n</persona-context>\nReview pending work'
+
+  const all = [
+    mk(1, 'user', 'Question 1'),
+    mk(2, 'assistant', 'Answer 1'),
+    mk(3, 'user', 'Content of persona-context:///snapshot.txt:\n<persona-context>\nSnapshot\n</persona-context>\n\nQuestion 2'),
+    mk(4, 'assistant', 'Answer 2'),
+    mk(5, 'user', wrappedSupervise),
+    mk(6, 'assistant', 'Silent supervision 1'),
+    mk(7, 'user', nestedCtxSupervise),
+    mk(8, 'assistant', 'Silent supervision 2'),
+    mk(9, 'user', orphanedLabelSupervise),
+    mk(10, 'assistant', 'Silent supervision 3'),
+    mk(11, 'user', wrappedWakeCrlf),
+    mk(12, 'assistant', 'Wake reply'),
+    mk(13, 'user', wrappedInboxViewErr),
+    mk(14, 'assistant', 'Inbox reply'),
+    mk(15, 'user', wrappedLimitContinueCrlf),
+    mk(16, 'assistant', 'Continue reply'),
+    mk(17, 'user', wrappedSourceSupervision),
+    mk(18, 'assistant', 'Source supervision reply'),
+  ]
+
+  const p2 = page(all, { turns: 2 }, { history: 'h', toSeq: 18 })
+  assert.equal(p2.has_more, false)
+  assert.equal(p2.items[0].seq, 1)
+  assert.equal(p2.items.at(-1).seq, 18)
+
+  const p1 = page(all, { turns: 1 }, { history: 'h', toSeq: 18 })
+  assert.equal(p1.has_more, true)
+  assert.equal(p1.items[0].seq, 3)
+
+  // Real user messages, non-persona URI schemes, user prose before labels, and protected provenance still count as visible turns.
+  for (const visibleUser of [
+    mk(3, 'user', 'Content of persona-context:///snapshot.txt:\nPlease reply OK.'),
+    mk(3, 'user', `Example: Content of persona-context:///snapshot.txt:\n<persona-context>snap</persona-context>\n${superviseBody}`),
+    mk(3, 'user', `Content of file:///snapshot.txt:\n<persona-context>snap</persona-context>\n${superviseBody}`),
+    mk(3, 'user', `Content of persona-context:///snapshot.txt:\n<persona-context>snap</persona-context>\n<persona-context kind="message-source" title="">\n{"author":"user"}\n</persona-context>\n${superviseBody}`),
+    mk(3, 'user', wrappedSupervise, { client_msg_id: 'user-msg-1' }),
+  ]) {
+    const paged = page([mk(1, 'user', 'Earlier'), mk(2, 'assistant', 'Earlier reply'), visibleUser, mk(4, 'assistant', 'Reply')], { turns: 1 }, { history: 'h', toSeq: 4 })
+    assert.equal(paged.items[0].seq, 3)
+    assert.equal(paged.has_more, true)
+  }
+})

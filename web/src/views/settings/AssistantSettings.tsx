@@ -3,12 +3,15 @@
 // ("About me" = `notes`, saved on "Save" or when leaving; "Memory" = the memories you can read, edit or delete), and where
 // it runs (read-only here). Its model is Settings › Models › Main chat, not here (#1291).
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
 import { integrationHref, integrationScope } from "./integrations-route";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
+import type { HubExtension } from "../../lib/extensions";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
@@ -23,7 +26,8 @@ import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { refreshAssistant, useStore } from "../../lib/store";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Group, Pill, Row, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { Disclosure, Group, Pill, Row, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
 import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
@@ -32,7 +36,6 @@ import { MemoryDialog, MemoryRow } from "./AssistantMemory";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { TaskTrust } from "./TaskTrust";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
-import { CacheKeepaliveSettings, type CacheKeepaliveState } from "./CacheKeepaliveSettings";
 import { PageBoundary } from "../PageBoundary";
 
 const StandingAuthorizations = lazyPage(() => import("./StandingAuthorizations").then((m) => m.StandingAuthorizations));
@@ -40,7 +43,10 @@ const OutboundMessages = lazyPage(() => import("./OutboundMessages").then((m) =>
 const Repositories = lazyPage(() => import("./Repositories").then((m) => m.Repositories));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
+interface AssistantState extends AgentAutoNamingState {
+  dictation_transcription_mode?: DictationMode;
+  dictation_transcription_extension?: string;
+  dictation_transcription_ready?: boolean;
   manager?: string;
   default_permission_mode?: string;
   readonly_mode?: "sandbox" | "prompt";
@@ -51,6 +57,15 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   launcher?: string;
   cwd?: string;
   timezone?: string;
+  /** Effective legacy values, still persisted by the hub; their defaults are true, 55, 24 and true. */
+  cache_keepalive?: boolean;
+  cache_keepalive_minutes?: number;
+  cache_keepalive_max?: number;
+  idle_auto_rotate?: boolean;
+  idle_auto_rotate_minutes?: number;
+  idle_auto_rotate_turns?: number;
+  idle_auto_rotate_days?: number;
+  work_guide?: boolean;
   /** Only once saved here (or in the app); `notes_effective` is what Persona is told (hub.json's otherwise). */
   notes?: string;
   notes_effective?: string;
@@ -71,6 +86,11 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   /** The role a meeting recording pre-selects (#2981, docs/assistant/meeting-minutes.md "Attendance fields"); only from a hub
    *  that attends meetings. */
   meeting_attendance_default?: string;
+  /** Which speech service transcribes meetings on the hub ("" Built-In) and the glossary it prefers (phase 5); only from
+   *  a hub that transcribes meetings (MeetingTranscriptionRows). */
+  meeting_transcription_extension?: string;
+  meeting_glossary?: string[];
+  meeting_transcription_ready?: boolean;
   /** How many days recordings stay (#3235), in effect; the phone drops its own older ones too. From a hub with
    *  `recording_audio_days` it is that value's old name. */
   recording_days?: number;
@@ -89,6 +109,9 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
    *  unset from a hub before it. */
   task_lessons?: boolean;
   close_ended_terminals?: boolean;
+  /** "Agents' cards come straight to me" (#20354, docs/assistant/unified-entry.md "Agents' cards to the owner"): off by
+   *  default; unset from a hub before it. */
+  agent_cards_to_owner?: boolean;
   /** "Tell supervisors about new messages" (#4293, docs/assistant/unified-entry.md "Supervision (#3124)"): off
    *  by default; unset from a hub before it. */
   inbox_signals?: boolean;
@@ -97,6 +120,8 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
   integrations_v2?: boolean;
+  /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
+  tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
    *  off by default, which means the built-in background supervisor follows up the tasks no leader supervises; unset
    *  from a hub before it. */
@@ -110,6 +135,8 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   supervision_triage?: boolean;
   /** Three-tier PR/Issue delivery closeout gate (#12034): "off", "merged" (default), or "live"; unset from a hub before it. */
   delivery_gate?: string;
+  /** Task orchestration policy: "guided" (default) or "model_led"; unset from a hub before it. */
+  orchestration_policy?: string;
   /** Days a closed session stays listed before it archives itself (#3618, docs/assistant/todos.md "Closed sessions
    *  archive themselves"): 0 is never, at most 3650; unset from a hub before it. */
   archive_closed_days?: number;
@@ -132,6 +159,9 @@ interface AssistantState extends AgentAutoNamingState, CacheKeepaliveState {
   /** How many bytes of a memory extension's always-in-context entries every chat carries (docs/assistant/health.md
    *  "Budgets"): 4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB); unset from a hub before it. */
   memory_extension_standing_bytes?: number;
+  /** Consolidate durable preferences and explicit corrections from the idle main chat into dreaming.md (#18472):
+   *  off by default (or follows manager.json); unset from a hub before it. */
+  memory_dreaming?: boolean;
 }
 
 /** `archive_closed_days`' upper bound, the hub's (assistant/profile_write.go). */
@@ -146,9 +176,22 @@ const STANDING_MEMORY_BYTES = [4096, 8192, 16384] as const;
 const MEETING_ROLES = ["off", "listener", "participant"] as const;
 /** `delivery_gate`'s values, in the picker's order. */
 const DELIVERY_GATES = ["off", "merged", "live"] as const;
+/** `orchestration_policy`'s values, in the picker's order. */
+const ORCHESTRATION_POLICIES = ["guided", "model_led"] as const;
 /** `auto_supervision_mode`'s values, in the picker's order; a hub that has only the older switch offers the first and last. */
 const SUPERVISION_MODES = ["all", "outcomes", "off"] as const;
 const LEGACY_SUPERVISION_MODES = ["all", "off"] as const;
+const ADVANCED_AUTOMATION_ANCHORS = new Set([
+  "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+  "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
+]);
+const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: true, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
+const ROTATION_LIMITS = [
+  { field: "idle_auto_rotate_minutes", max: 10080 },
+  { field: "idle_auto_rotate_turns", max: 10000 },
+  { field: "idle_auto_rotate_days", max: 365 },
+] as const;
+type RotationField = "idle_auto_rotate" | (typeof ROTATION_LIMITS)[number]["field"];
 
 /** The automatic supervision mode a hub answered: its mode, else its older switch read as all / off, else none. */
 function supervisionModeOf(info: Pick<AssistantState, "auto_supervision_mode" | "auto_supervision_messages"> | null | undefined): string | undefined {
@@ -167,12 +210,18 @@ const RETENTION = {
 } as const;
 type Retention = keyof typeof RETENTION;
 
-export function AssistantSettings({ bare, manager }: { /** Without its header (the profile page has its own). */ bare?: boolean; manager?: string } = {}) {
+export function AssistantSettings({ bare, manager, revealAnchor }: {
+  /** Without its header (the profile page has its own). */ bare?: boolean;
+  manager?: string;
+  /** A row a settings search picked: its fold opens without the address naming it. */
+  revealAnchor?: string | null;
+} = {}) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
-  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} bare={bare} />}</ConfigurationManager>;
+  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} explicitManager={manager} bare={bare} revealAnchor={revealAnchor} />}</ConfigurationManager>;
 }
 
-function AssistantSettingsForManager({ manager, owner, bare }: { manager: string; owner: string; bare?: boolean }) {
+function AssistantSettingsForManager({ manager, owner, explicitManager, bare, revealAnchor }: { manager: string; owner: string; explicitManager?: string; bare?: boolean; revealAnchor?: string | null }) {
+  useModuleStates();
   const [outboundRevision, setOutboundRevision] = useState(0);
   const outboundChanged = useCallback(() => setOutboundRevision(n => n + 1), []);
   const [notesSaves] = useState(() => aboutMeSaves(manager, owner));
@@ -183,6 +232,47 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const hasInboxSources = useInboxSourcesShown() === true;
   const machines = useStore((s) => s.machines);
   const [info, setInfo] = useState<AssistantState | null>(null);
+  const [dictationBusy, setDictationBusy] = useState(false);
+  const [speechServices, setSpeechServices] = useState<HubExtension[]>([]);
+  useEffect(() => {
+    if (info && info.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(info);
+  }, [info?.manager, info?.dictation_transcription_mode, info?.dictation_transcription_extension, info?.dictation_transcription_ready, manager, defaultId, owner]);
+  const transcriptionRows = typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_transcription_extension === "string";
+  useEffect(() => {
+    if (!transcriptionRows) return;
+    let live = true;
+    void scopedApi<{ extensions?: HubExtension[] }>("/extensions").then(r => { if (live) setSpeechServices(r.extensions ?? []); }, () => { if (live) setSpeechServices([]); });
+    return () => { live = false; };
+  // The page remounts when its manager changes.
+  }, [transcriptionRows]);
+  const [meetingTxBusy, setMeetingTxBusy] = useState(false);
+  // the meeting transcription's service and glossary: the hub's answer is what shows (it trims and drops repeats)
+  const saveMeetingTranscription = async (patch: { meeting_transcription_extension?: string; meeting_glossary?: string[] }): Promise<boolean> => {
+    setMeetingTxBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager || (patch.meeting_transcription_extension !== undefined && r.meeting_transcription_extension !== patch.meeting_transcription_extension)) {
+        throw new Error(t("settings-assistantsettings.dictation_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, meeting_transcription_extension: r.meeting_transcription_extension, meeting_glossary: r.meeting_glossary, meeting_transcription_ready: r.meeting_transcription_ready } : i);
+      return true;
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      return false;
+    } finally {
+      setMeetingTxBusy(false);
+    }
+  };
+  const setDictation = async (field: "dictation_transcription_mode" | "dictation_transcription_extension", value: string) => {
+    setDictationBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: value } });
+      if (r.manager !== manager || r[field] !== value) throw new Error(t("settings-assistantsettings.dictation_unconfirmed"));
+      setInfo(i => i ? { ...i, dictation_transcription_mode: r.dictation_transcription_mode, dictation_transcription_extension: r.dictation_transcription_extension, dictation_transcription_ready: r.dictation_transcription_ready } : i);
+      if (manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r);
+    } catch (e) { toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error"); }
+    finally { setDictationBusy(false); }
+  };
   // where and with what the main chat runs (docs/assistant/assistant.md "Main conversation execution on the web"): kept
   // here, out of the Assistant screen's line (audit item 80); nothing when the hub does not report it
   const [execution, setExecution] = useState<MainExecution | null>(null);
@@ -195,6 +285,29 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const [foldBusy, setFoldBusy] = useState(false);
   const [relayBusy, setRelayBusy] = useState(false);
   const [recentBusy, setRecentBusy] = useState(false);
+  const settingsHash = location.hash.slice(1);
+  const [advancedOpen, setAdvancedOpen] = useState(() => ADVANCED_AUTOMATION_ANCHORS.has(location.hash.slice(1))
+    || (!!revealAnchor && ADVANCED_AUTOMATION_ANCHORS.has(revealAnchor)));
+  useEffect(() => {
+    if (ADVANCED_AUTOMATION_ANCHORS.has(settingsHash)) setAdvancedOpen(true);
+  }, [settingsHash]);
+  // A settings search's result names a row here rather than in the address (Settings.tsx's scroll anchor): its fold opens,
+  // and stays as the user leaves it once the search's anchor clears.
+  useEffect(() => {
+    if (revealAnchor && ADVANCED_AUTOMATION_ANCHORS.has(revealAnchor)) setAdvancedOpen(true);
+  }, [revealAnchor]);
+  const focusedPermissionsAnchor = useRef(false);
+  useEffect(() => {
+    if (revealAnchor !== "default-permissions") {
+      focusedPermissionsAnchor.current = false;
+      return;
+    }
+    if (!info || info.manager !== manager || focusedPermissionsAnchor.current) return;
+    const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
+    if (!select) return;
+    focusedPermissionsAnchor.current = true;
+    select.focus({ preventScroll: true });
+  }, [revealAnchor, info, manager]);
   const [startBusy, setStartBusy] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
@@ -239,6 +352,18 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setDeliveryBusy(false); }
+  };
+
+  const [orchestrationBusy, setOrchestrationBusy] = useState(false);
+  const setOrchestrationPolicy = async (policy: string) => {
+    setOrchestrationBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { orchestration_policy: policy } });
+      if (r.manager !== manager || r.orchestration_policy !== policy) throw new Error(t("settings-assistantsettings.orchestration_policy_unconfirmed"));
+      setInfo((i) => i ? { ...i, orchestration_policy: r.orchestration_policy } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setOrchestrationBusy(false); }
   };
 
   const [supervisionBusy, setSupervisionBusy] = useState(false);
@@ -359,6 +484,36 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     }
   };
 
+  const [restoreBusy, setRestoreBusy] = useState<"cache" | "work" | null>(null);
+  // The permanent controls were removed, not the persisted behavior. Offer only the non-default values a way back.
+  const restoreAdvancedDefault = async (kind: "cache" | "work") => {
+    if (!info || restoreBusy) return;
+    const patch = kind === "cache" ? CACHE_KEEPALIVE_DEFAULTS : { work_guide: true, expected_work_guide: info.work_guide };
+    setRestoreBusy(kind);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      const confirmed = kind === "cache"
+        ? r.cache_keepalive === CACHE_KEEPALIVE_DEFAULTS.cache_keepalive
+          && r.cache_keepalive_minutes === CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes
+          && r.cache_keepalive_max === CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max
+        : r.work_guide === true;
+      if (r.manager !== manager || !confirmed) throw new Error(t("settings-assistantsettings.restore_unconfirmed"));
+      setInfo((i) => i ? {
+        ...i,
+        ...(kind === "cache" ? {
+          cache_keepalive: r.cache_keepalive,
+          cache_keepalive_minutes: r.cache_keepalive_minutes,
+          cache_keepalive_max: r.cache_keepalive_max,
+        } : { work_guide: r.work_guide }),
+      } : i);
+      void refreshAssistant().catch(() => {});
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setRestoreBusy(null);
+    }
+  };
+
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
   const setOwnerApproval = async (field: "owner_reply_approval" | "persistent_owner_action_cards", on: boolean) => {
     const before = info;
@@ -476,18 +631,52 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
     }
   };
 
+  const [dreamingBusy, setDreamingBusy] = useState(false);
+  const setMemoryDreaming = async (on: boolean) => {
+    const before = info?.memory_dreaming;
+    setDreamingBusy(true);
+    setInfo((i) => (i ? { ...i, memory_dreaming: on } : i));
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { memory_dreaming: on } });
+      if (r.manager !== manager || r.memory_dreaming !== on) throw new Error(t("settings-assistantsettings.memory_dreaming_unconfirmed"));
+      setInfo((i) => (i ? { ...i, memory_dreaming: r.memory_dreaming } : i));
+    } catch (e) {
+      setInfo((i) => (i && typeof before === "boolean" ? { ...i, memory_dreaming: before } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setDreamingBusy(false);
+    }
+  };
+
+  const [rotationBusy, setRotationBusy] = useState(false);
+  const setRotation = async (field: RotationField, value: boolean | number) => {
+    const before = info?.[field];
+    if (rotationBusy || info?.manager !== manager || before === undefined || before === value) return;
+    setRotationBusy(true);
+    setInfo((i) => (i ? { ...i, [field]: value } : i));
+    try {
+      const saved = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: value } });
+      if (saved.manager !== manager || saved[field] !== value) throw new Error(t("settings-assistantsettings.idle_auto_rotate_unconfirmed"));
+    } catch (e) {
+      setInfo((i) => (i ? { ...i, [field]: before } : i));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setRotationBusy(false);
+    }
+  };
+
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
-  const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
+  const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { agent_cards_to_owner: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
     const before = info;
     setAgentsBusy(true);
     setInfo((i) => (i ? { ...i, ...patch } : i));
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
       // what the hub saved, when it says
-      setInfo((i) => (i ? { ...i, agent_tasks: r.agent_tasks ?? i.agent_tasks, close_ended_terminals: r.close_ended_terminals ?? i.close_ended_terminals, inbox_signals: r.inbox_signals ?? i.inbox_signals, inbox_todo_forward: r.inbox_todo_forward ?? i.inbox_todo_forward, main_supervises_own_tasks: r.main_supervises_own_tasks ?? i.main_supervises_own_tasks, archive_closed_days: r.archive_closed_days ?? i.archive_closed_days, idle_close_hours: r.idle_close_hours ?? i.idle_close_hours } : i));
+      setInfo((i) => (i ? { ...i, agent_tasks: r.agent_tasks ?? i.agent_tasks, close_ended_terminals: r.close_ended_terminals ?? i.close_ended_terminals, agent_cards_to_owner: r.agent_cards_to_owner ?? i.agent_cards_to_owner, inbox_signals: r.inbox_signals ?? i.inbox_signals, inbox_todo_forward: r.inbox_todo_forward ?? i.inbox_todo_forward, main_supervises_own_tasks: r.main_supervises_own_tasks ?? i.main_supervises_own_tasks, archive_closed_days: r.archive_closed_days ?? i.archive_closed_days, idle_close_hours: r.idle_close_hours ?? i.idle_close_hours } : i));
     } catch (e) {
-      setInfo((i) => (i && before ? { ...i, agent_tasks: before.agent_tasks, close_ended_terminals: before.close_ended_terminals, inbox_signals: before.inbox_signals, inbox_todo_forward: before.inbox_todo_forward, main_supervises_own_tasks: before.main_supervises_own_tasks, archive_closed_days: before.archive_closed_days, idle_close_hours: before.idle_close_hours } : i));
+      setInfo((i) => (i && before ? { ...i, agent_tasks: before.agent_tasks, close_ended_terminals: before.close_ended_terminals, agent_cards_to_owner: before.agent_cards_to_owner, inbox_signals: before.inbox_signals, inbox_todo_forward: before.inbox_todo_forward, main_supervises_own_tasks: before.main_supervises_own_tasks, archive_closed_days: before.archive_closed_days, idle_close_hours: before.idle_close_hours } : i));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       setAgentsBusy(false);
@@ -521,7 +710,7 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
 
   const load = () => {
     setError("");
-    scopedApi<AssistantState>("/assistant").then(setInfo, (e) => setError(errorText(e)));
+    scopedApi<AssistantState>("/assistant").then(r => { setInfo(r); if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r); }, (e) => setError(errorText(e)));
     scopedApi<MainExecution>("/assistant?view=main-runtime").then(setExecution, () => setExecution(null));
     scopedApi<{ tasks: Task[] }>("/assistant/tasks").then((r) => setTasks(r.tasks ?? []), () => setTasks([]));
     void loadMemory();
@@ -540,9 +729,23 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
   const inboxForwardSourcesHref = `${integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow", tab: "rules" }, filter: "all" })}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
-    typeof info?.meeting_attendance_default === "string" ||
+    typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
+    typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary) ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
+  const cacheKeepaliveCustomized = info?.cache_keepalive === false ||
+    (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes) ||
+    (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
+  const workGuideCustomized = info?.work_guide === false;
+  const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
+    typeof info?.supervision_triage === "boolean" || typeof info?.delivery_gate === "string" ||
+    typeof info?.orchestration_policy === "string" || typeof info?.claude_interactive === "boolean" ||
+    cacheKeepaliveCustomized || workGuideCustomized;
+  const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
+    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true ||
+    (typeof info?.delivery_gate === "string" && info.delivery_gate !== "merged") ||
+    (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "guided") || info?.claude_interactive === true ||
+    cacheKeepaliveCustomized || workGuideCustomized;
 
   if (!info && !error) return <Loading />;
 
@@ -591,6 +794,26 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           <Switch on={info?.main_background_folded ?? true} onChange={(on) => void setFolded(on)} disabled={!info || foldBusy} label={t("settings-assistantsettings.background_folded")} />
         </Row>
       </Group>
+
+      {typeof info?.idle_auto_rotate === "boolean" && (
+        <Group anchor="main-auto-rotate" footer={t("settings-assistantsettings.idle_auto_rotate_clear")}>
+          <Row label={t("settings-assistantsettings.idle_auto_rotate")} hint={t("settings-assistantsettings.idle_auto_rotate_hint")} wrapHint>
+            <Switch on={info.idle_auto_rotate} onChange={(on) => void setRotation("idle_auto_rotate", on)}
+              disabled={rotationBusy || info.manager !== manager} label={t("settings-assistantsettings.idle_auto_rotate")} />
+          </Row>
+          {info.idle_auto_rotate && ROTATION_LIMITS.map(({ field, max }) => {
+            const value = info[field];
+            if (typeof value !== "number") return null;
+            const label = t(`settings-assistantsettings.${field}`);
+            return (
+              <Row key={field} label={label} hint={t(`settings-assistantsettings.${field}_hint`)} wrapHint>
+                <IntegerSettingField value={value} min={1} max={max} label={label} largeTarget disabled={rotationBusy || info.manager !== manager}
+                  onCommit={(limit) => void setRotation(field, limit)} />
+              </Row>
+            );
+          })}
+        </Group>
+      )}
 
       {typeof info?.fold_routine_relay_replies === "boolean" && (
         <Group footer={t("settings-assistantsettings.relay_replies_footer")} anchor="relay-replies">
@@ -645,7 +868,27 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         <TaskTrust manager={manager} machineName={(id) => machines.find((machine) => machine.id === id)?.name || id} />
       </Group>
 
-      {info?.manager === manager && info.workspace_naming_version && (
+      {info?.tasks_kernel === true && moduleOn("task-workspace") ? (
+        <Group anchor="task-workspace-settings" title={t("settings-assistantsettings.task_workspace_moved_title")}>
+          <a
+            data-settings-row="task-workspace-moved"
+            data-task-workspace-moved=""
+            href={BASE + settingsHref("task-workspace", null, false, explicitManager)}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              navigate(settingsHref("task-workspace", null, false, explicitManager));
+            }}
+            className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-meta text-ink">{t("settings-assistantsettings.task_workspace_moved_label")}</div>
+              <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-assistantsettings.task_workspace_moved_hint")}</div>
+            </div>
+            <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+          </a>
+        </Group>
+      ) : info?.manager === manager && info.workspace_naming_version && (
         <div data-settings-group="workspace-naming">
           <PageBoundary page="workspace-naming">
             <Suspense fallback={<Loading />}>
@@ -655,43 +898,11 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         </div>
       )}
 
-      {/* Who follows up the main chat's tasks (#5082), delivery closeout gate (#12034), following up agents, their tasks' new messages, stopping idle ones and tidying closed ones (#3617, #4293, #4754, #3618): each row only from a hub that has its setting */}
-      {(supportsAgentAutoNaming(info) || typeof info?.main_supervises_own_tasks === "boolean" || typeof info?.delivery_gate === "string" || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || typeof info?.inbox_signals === "boolean" || supervisionMode !== undefined || typeof info?.supervision_triage === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.archive_closed_days === "number") && info && (
+      {/* Everyday Agent follow-up and retention. Internal supervision and orchestration controls live below in Advanced automation. */}
+      {(supportsAgentAutoNaming(info) || typeof info?.agent_tasks === "boolean" || typeof info?.close_ended_terminals === "boolean" || typeof info?.agent_cards_to_owner === "boolean" || typeof info?.inbox_signals === "boolean" || typeof info?.inbox_todo_forward === "boolean" || typeof info?.idle_close_hours === "number" || typeof info?.archive_closed_days === "number") && info && (
         <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
           {supportsAgentAutoNaming(info) && <AgentAutoNaming info={info} manager={manager} owner={owner}
             onSaved={(patch) => setInfo((current) => current ? { ...current, ...patch } : current)} />}
-          {typeof info.main_supervises_own_tasks === "boolean" && (
-            <Row label={t("settings-assistantsettings.main_supervises")} hint={t("settings-assistantsettings.main_supervises_hint")} wrapHint>
-              <Switch on={info.main_supervises_own_tasks} onChange={(on) => void setAgents({ main_supervises_own_tasks: on })} disabled={agentsBusy} label={t("settings-assistantsettings.main_supervises")} />
-            </Row>
-          )}
-          {supervisionMode !== undefined && (
-            <Row label={t("settings-assistantsettings.auto_supervision_mode")} hint={t("settings-assistantsettings.auto_supervision_mode_hint")} wrapHint stackOnNarrow anchor="auto-supervision-mode">
-              <select aria-label={t("settings-assistantsettings.auto_supervision_mode")} value={supervisionMode}
-                disabled={info.manager !== manager || supervisionBusy}
-                className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
-                onChange={(e) => void setSupervisionMode(e.target.value)}>
-                {!supervisionChoices.includes(supervisionMode) && <option value={supervisionMode} disabled>{supervisionMode}</option>}
-                {supervisionChoices.map((m) => <option key={m} value={m}>{t(`settings-assistantsettings.auto_supervision_mode_${m}`)}</option>)}
-              </select>
-            </Row>
-          )}
-          {typeof info.supervision_triage === "boolean" && (
-            <Row label={t("settings-assistantsettings.supervision_triage")} hint={t("settings-assistantsettings.supervision_triage_hint")} wrapHint anchor="supervision-triage">
-              <Switch on={info.supervision_triage} onChange={(on) => void setSupervisionTriage(on)} disabled={info.manager !== manager || supervisionTriageBusy} label={t("settings-assistantsettings.supervision_triage")} />
-            </Row>
-          )}
-          {typeof info.delivery_gate === "string" && (
-            <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
-              <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
-                disabled={info.manager !== manager || deliveryBusy}
-                className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
-                onChange={(e) => void setDeliveryGate(e.target.value)}>
-                {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>}
-                {DELIVERY_GATES.map((gate) => <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>)}
-              </select>
-            </Row>
-          )}
           {typeof info.agent_tasks === "boolean" && (
             <Row label={t("settings-assistantsettings.agent_tasks")} hint={t("settings-assistantsettings.agent_tasks_hint")} wrapHint>
               <Switch on={info.agent_tasks} onChange={(on) => void setAgents({ agent_tasks: on })} disabled={agentsBusy} label={t("settings-assistantsettings.agent_tasks")} />
@@ -701,6 +912,12 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           {typeof info.close_ended_terminals === "boolean" && (
             <Row label={t("settings-assistantsettings.close_ended_terminals")} hint={t("settings-assistantsettings.close_ended_terminals_hint")} wrapHint>
               <Switch on={info.close_ended_terminals} onChange={(on) => void setAgents({ close_ended_terminals: on })} disabled={agentsBusy} label={t("settings-assistantsettings.close_ended_terminals")} />
+            </Row>
+          )}
+          {/* Agents' cards straight to the owner instead of a supervisor first (#20354): off by default, only from a hub that has it */}
+          {typeof info.agent_cards_to_owner === "boolean" && (
+            <Row anchor="agent-cards-to-owner" label={t("settings-assistantsettings.agent_cards_to_owner")} hint={t("settings-assistantsettings.agent_cards_to_owner_hint")} wrapHint>
+              <Switch on={info.agent_cards_to_owner} onChange={(on) => void setAgents({ agent_cards_to_owner: on })} disabled={agentsBusy} label={t("settings-assistantsettings.agent_cards_to_owner")} />
             </Row>
           )}
           {typeof info.inbox_signals === "boolean" && (
@@ -737,17 +954,103 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
           )}
           {typeof info.idle_close_hours === "number" && (
             <Row label={t("settings-assistantsettings.idle_close")} hint={t("settings-assistantsettings.idle_close_hint")} wrapHint>
-              <DaysField value={info.idle_close_hours} max={MAX_IDLE_HOURS} disabled={agentsBusy} label={t("settings-assistantsettings.idle_close")} onCommit={(hours) => void setAgents({ idle_close_hours: hours })} />
+              <IntegerSettingField value={info.idle_close_hours} max={MAX_IDLE_HOURS} disabled={agentsBusy} label={t("settings-assistantsettings.idle_close")} onCommit={(hours) => void setAgents({ idle_close_hours: hours })} />
               <span className="whitespace-nowrap">{t("settings-assistantsettings.idle_close_unit")}</span>
             </Row>
           )}
           {typeof info.archive_closed_days === "number" && (
             <Row label={t("settings-assistantsettings.archive_closed")} hint={t("settings-assistantsettings.archive_closed_hint")} wrapHint>
-              <DaysField value={info.archive_closed_days} disabled={agentsBusy} label={t("settings-assistantsettings.archive_closed")} onCommit={(days) => void setAgents({ archive_closed_days: days })} />
+              <IntegerSettingField value={info.archive_closed_days} disabled={agentsBusy} label={t("settings-assistantsettings.archive_closed")} onCommit={(days) => void setAgents({ archive_closed_days: days })} />
               <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_closed_unit")}</span>
             </Row>
           )}
         </Group>
+      )}
+
+      {hasAdvancedAutomation && info && (
+        <div data-settings-group="advanced-automation">
+          <Disclosure
+            title={t("settings-assistantsettings.advanced_automation")}
+            badge={advancedAutomationCustomized ? t("settings-assistantsettings.advanced_automation_customized") : undefined}
+            open={advancedOpen}
+            onToggle={() => setAdvancedOpen((open) => !open)}
+          >
+            <Group>
+              {typeof info.main_supervises_own_tasks === "boolean" && (
+                <Row anchor="main-supervises" label={t("settings-assistantsettings.main_supervises")} hint={t("settings-assistantsettings.main_supervises_hint")} wrapHint>
+                  <Switch on={info.main_supervises_own_tasks} onChange={(on) => void setAgents({ main_supervises_own_tasks: on })} disabled={agentsBusy} label={t("settings-assistantsettings.main_supervises")} />
+                </Row>
+              )}
+              {supervisionMode !== undefined && (
+                <Row label={t("settings-assistantsettings.auto_supervision_mode")} hint={t("settings-assistantsettings.auto_supervision_mode_hint")} wrapHint stackOnNarrow anchor="auto-supervision-mode">
+                  <select aria-label={t("settings-assistantsettings.auto_supervision_mode")} value={supervisionMode}
+                    disabled={info.manager !== manager || supervisionBusy}
+                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    onChange={(e) => void setSupervisionMode(e.target.value)}>
+                    {!supervisionChoices.includes(supervisionMode) && <option value={supervisionMode} disabled>{supervisionMode}</option>}
+                    {supervisionChoices.map((m) => <option key={m} value={m}>{t(`settings-assistantsettings.auto_supervision_mode_${m}`)}</option>)}
+                  </select>
+                </Row>
+              )}
+              {typeof info.supervision_triage === "boolean" && (
+                <Row label={t("settings-assistantsettings.supervision_triage")} hint={t("settings-assistantsettings.supervision_triage_hint")} wrapHint anchor="supervision-triage">
+                  <Switch on={info.supervision_triage} onChange={(on) => void setSupervisionTriage(on)} disabled={info.manager !== manager || supervisionTriageBusy} label={t("settings-assistantsettings.supervision_triage")} />
+                </Row>
+              )}
+              {typeof info.delivery_gate === "string" && (
+                <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
+                  <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
+                    disabled={info.manager !== manager || deliveryBusy}
+                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    onChange={(e) => void setDeliveryGate(e.target.value)}>
+                    {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>}
+                    {DELIVERY_GATES.map((gate) => <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>)}
+                  </select>
+                </Row>
+              )}
+              {typeof info.orchestration_policy === "string" && (
+                <Row label={t("settings-assistantsettings.orchestration_policy")} hint={t("settings-assistantsettings.orchestration_policy_hint")} wrapHint stackOnNarrow anchor="orchestration-policy">
+                  <select aria-label={t("settings-assistantsettings.orchestration_policy")} value={info.orchestration_policy}
+                    disabled={info.manager !== manager || orchestrationBusy}
+                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    onChange={(e) => void setOrchestrationPolicy(e.target.value)}>
+                    {!(ORCHESTRATION_POLICIES as readonly string[]).includes(info.orchestration_policy) && <option value={info.orchestration_policy} disabled>{info.orchestration_policy}</option>}
+                    {ORCHESTRATION_POLICIES.map((policy) => <option key={policy} value={policy}>{t(`settings-assistantsettings.orchestration_policy_${policy}`)}</option>)}
+                  </select>
+                </Row>
+              )}
+              {typeof info.claude_interactive === "boolean" && (
+                <Row anchor="claude-interactive" label={t("settings-assistantsettings.claude_interactive")} hint={t("settings-assistantsettings.claude_interactive_footer")} wrapHint stackOnNarrow>
+                  <Switch on={info.claude_interactive} onChange={(on) => void setInteractive(on)} disabled={interactiveBusy} label={t("settings-assistantsettings.claude_interactive")} />
+                </Row>
+              )}
+              {cacheKeepaliveCustomized && (
+                <Row anchor="cache-keepalive" label={t("settings-assistantsettings.cache_keepalive")}
+                  hint={t("settings-assistantsettings.cache_keepalive_current", {
+                    state: t(info.cache_keepalive === false ? "settings-configuration.off" : "settings-configuration.on"),
+                    minutes: info.cache_keepalive_minutes ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes,
+                    max: info.cache_keepalive_max ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max,
+                  })}
+                  wrapHint stackOnNarrow>
+                  <Button size="sm" className="pointer-coarse:min-h-11" busy={restoreBusy === "cache"} disabled={info.manager !== manager}
+                    aria-label={`${t("settings-assistantsettings.restore_default")}: ${t("settings-assistantsettings.cache_keepalive")}`}
+                    onClick={() => void restoreAdvancedDefault("cache")}>
+                    {t("settings-assistantsettings.restore_default")}
+                  </Button>
+                </Row>
+              )}
+              {workGuideCustomized && (
+                <Row anchor="work-guide" label={t("settings-assistantsettings.work_guide")} hint={t("settings-configuration.off")} wrapHint stackOnNarrow>
+                  <Button size="sm" className="pointer-coarse:min-h-11" busy={restoreBusy === "work"} disabled={info.manager !== manager}
+                    aria-label={`${t("settings-assistantsettings.restore_default")}: ${t("settings-assistantsettings.work_guide")}`}
+                    onClick={() => void restoreAdvancedDefault("work")}>
+                    {t("settings-assistantsettings.restore_default")}
+                  </Button>
+                </Row>
+              )}
+            </Group>
+          </Disclosure>
+        </div>
       )}
       </SettingsChapter>
 
@@ -823,6 +1126,21 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
 
       {hasMeetingsOrRecordings && (
         <SettingsChapter id="meetings-recordings" title={t("settings-toc.assistant_meetings_recordings")}>
+          {typeof info?.dictation_transcription_mode === "string" && <Group anchor="voice-dictation" title={t("settings-assistantsettings.dictation_title")}
+            footer={info.dictation_transcription_mode === "device" ? undefined : t(info.dictation_transcription_ready ? "settings-assistantsettings.dictation_ready" : info.dictation_transcription_mode === "hub" ? "settings-assistantsettings.dictation_not_ready_hub" : "settings-assistantsettings.dictation_not_ready")}>
+            <Row label={t("settings-assistantsettings.dictation_engine")}>
+              <select aria-label={t("settings-assistantsettings.dictation_engine")} className={settingsInputClass} disabled={info.manager !== manager || dictationBusy} value={info.dictation_transcription_mode} onChange={e => void setDictation("dictation_transcription_mode", e.target.value)}>
+                {(["auto", "hub", "device"] as const).map(mode => <option key={mode} value={mode}>{t(`settings-assistantsettings.dictation_${mode}`)}</option>)}
+              </select>
+            </Row>
+            {info.dictation_transcription_mode !== "device" && <Row label={t("settings-assistantsettings.dictation_service")}>
+              <select aria-label={t("settings-assistantsettings.dictation_service")} className={settingsInputClass} disabled={info.manager !== manager || dictationBusy} value={info.dictation_transcription_extension ?? ""} onChange={e => void setDictation("dictation_transcription_extension", e.target.value)}>
+                <option value="">{t("settings-assistantsettings.dictation_default")}</option>
+                {speechServices.filter(ext => !ext.manager || ext.manager === manager).flatMap(ext => (ext.contributes?.transcription ?? []).map(id => <option key={`${ext.id}/${id}`} value={`${ext.id}/${id}`}>{ext.name}{(ext.contributes?.transcription?.length ?? 0) > 1 ? ` · ${id}` : ""}</option>))}
+                {!!info.dictation_transcription_extension && !speechServices.some(ext => `${ext.id}/` === info.dictation_transcription_extension?.split("/")[0] + "/" && ext.contributes?.transcription?.includes(info.dictation_transcription_extension?.split("/")[1] ?? "")) && <option value={info.dictation_transcription_extension}>{t("settings-assistantsettings.dictation_service_missing")}</option>}
+              </select>
+            </Row>}
+          </Group>}
           {typeof info?.meeting_attendance_default === "string" && (
             <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
               <Row label={t("settings-assistantsettings.meeting_attendance")}>
@@ -834,6 +1152,18 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
                   {MEETING_ROLES.map((role) => <option key={role} value={role}>{t(`settings-assistantsettings.meeting_attendance_${role}`)}</option>)}
                 </select>
               </Row>
+            </Group>
+          )}
+          {/* the meeting transcription's service and glossary (M12): the hub's, shared with the iPhone */}
+          {(typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary)) && (
+            <Group anchor="meeting-transcription" title={t("settings-assistantsettings.meeting_transcription_title")}>
+              {typeof info?.meeting_transcription_extension === "string" && (
+                <MeetingServiceRow value={info.meeting_transcription_extension} services={speechServices} manager={manager} disabled={info.manager !== manager || meetingTxBusy}
+                  onChange={(v) => void saveMeetingTranscription({ meeting_transcription_extension: v })} />
+              )}
+              {Array.isArray(info?.meeting_glossary) && (
+                <MeetingGlossaryRow terms={info.meeting_glossary} disabled={info.manager !== manager || meetingTxBusy} onSave={(terms) => saveMeetingTranscription({ meeting_glossary: terms })} />
+              )}
             </Group>
           )}
 
@@ -879,6 +1209,19 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         )}
       </Group>
 
+      {typeof info?.memory_dreaming === "boolean" && (
+        <Group anchor="memory-dreaming" footer={t("settings-assistantsettings.memory_dreaming_footer")}>
+          <Row label={t("settings-assistantsettings.memory_dreaming")} hint={t("settings-assistantsettings.memory_dreaming_hint")} wrapHint>
+            <Switch
+              on={info.memory_dreaming}
+              onChange={(on) => void setMemoryDreaming(on)}
+              disabled={dreamingBusy || info.manager !== manager}
+              label={t("settings-assistantsettings.memory_dreaming")}
+            />
+          </Row>
+        </Group>
+      )}
+
       {/* The memory extension's always-included memory (docs/assistant/health.md "Budgets"): only from a hub that has the choice. */}
       {typeof info?.memory_extension_standing_bytes === "number" && (
         <Group anchor="standing-memory" footer={t("settings-assistantsettings.standing_memory_footer")}>
@@ -894,11 +1237,13 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         </Group>
       )}
 
-      <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
-        const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
-        select?.scrollIntoView?.({ block: "center" });
-        select?.focus({ preventScroll: true });
-      }} />
+      {!(info?.tasks_kernel === true && moduleOn("task-workspace")) && (
+        <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
+          const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
+          select?.scrollIntoView?.({ block: "center" });
+          select?.focus({ preventScroll: true });
+        }} />
+      )}
 
       {/* Learning from finished tasks (#12295): off by default, only from a hub that has it; the lessons are on each
           project's page in Knowledge */}
@@ -910,11 +1255,35 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         </Group>
       )}
 
-      <PageBoundary page="repositories">
-        <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
-          <Repositories manager={manager} owner={owner} />
-        </Suspense>
-      </PageBoundary>
+      {!(info?.tasks_kernel === true && moduleOn("task-workspace")) && (
+        <>
+          <PageBoundary page="repositories">
+            <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
+              <Repositories manager={manager} owner={owner} defaultExpanded={settingsHash === "repositories"} />
+            </Suspense>
+          </PageBoundary>
+          {typeof info?.tasks_kernel === "boolean" && (
+            <Group anchor="task-workspace-enable">
+              <a
+                data-task-workspace-enable-cta=""
+                href={`${BASE}${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  navigate(`${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`);
+                }}
+                className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-meta text-ink">{t("settings-assistantsettings.task_workspace_enable_label")}</div>
+                  <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-assistantsettings.task_workspace_enable_hint")}</div>
+                </div>
+                <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+              </a>
+            </Group>
+          )}
+        </>
+      )}
 
 
       <SkillsGroup manager={manager} />
@@ -943,20 +1312,6 @@ function AssistantSettingsForManager({ manager, owner, bare }: { manager: string
         {info?.timezone && <Row label={t("settings-assistantsettings.timezone")}>{info.timezone}</Row>}
       </Group>
 
-      {info && <CacheKeepaliveSettings value={info} save={async (patch) => {
-        const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
-        if (r.manager !== manager || Object.entries(patch).some(([key, v]) => r[key as keyof CacheKeepaliveState] !== v)) throw new Error(t("settings-cachekeepalive.unconfirmed"));
-        setInfo((current) => current ? { ...current, cache_keepalive: r.cache_keepalive, cache_keepalive_minutes: r.cache_keepalive_minutes, cache_keepalive_max: r.cache_keepalive_max } : current);
-      }} />}
-
-      {/* Interactive Claude Code instead of claude -p (#10058): an advanced, off-by-default switch, only from a hub that has it */}
-      {typeof info?.claude_interactive === "boolean" && (
-        <Group anchor="claude-interactive" footer={t("settings-assistantsettings.claude_interactive_footer")}>
-          <Row label={t("settings-assistantsettings.claude_interactive")}>
-            <Switch on={info.claude_interactive} onChange={(on) => void setInteractive(on)} disabled={interactiveBusy} label={t("settings-assistantsettings.claude_interactive")} />
-          </Row>
-        </Group>
-      )}
       </SettingsChapter>
 
       {open && (
@@ -995,7 +1350,7 @@ function OwnerApprovalPhrasesField({ value, disabled, onSave }: { value: string[
   </div>;
 }
 
-function DaysField({ value, max = MAX_ARCHIVE_DAYS, disabled, label, onCommit }: { value: number; max?: number; disabled?: boolean; label: string; onCommit: (days: number) => void }) {
+function IntegerSettingField({ value, min = 0, max = MAX_ARCHIVE_DAYS, disabled, label, largeTarget, onCommit }: { value: number; min?: number; max?: number; disabled?: boolean; label: string; largeTarget?: boolean; onCommit: (value: number) => void }) {
   const [draft, setDraft] = useState(String(value));
   const [was, setWas] = useState(value);
   if (was !== value) {
@@ -1004,15 +1359,16 @@ function DaysField({ value, max = MAX_ARCHIVE_DAYS, disabled, label, onCommit }:
     setDraft(String(value));
   }
   const commit = () => {
-    const days = Number(draft);
-    if (draft.trim() === "" || !Number.isInteger(days) || days < 0 || days > max) return setDraft(String(value));
-    if (days !== value) onCommit(days);
+    const next = Number(draft);
+    setDraft(String(value));
+    if (draft.trim() === "" || !Number.isInteger(next) || next < min || next > max) return;
+    if (next !== value) onCommit(next);
   };
   return (
     <input
       type="number"
       inputMode="numeric"
-      min={0}
+      min={min}
       max={max}
       step={1}
       aria-label={label}
@@ -1023,7 +1379,7 @@ function DaysField({ value, max = MAX_ARCHIVE_DAYS, disabled, label, onCommit }:
       onKeyDown={(e) => {
         if (e.key === "Enter") e.currentTarget.blur();
       }}
-      className={`${settingsInputClass} max-w-20 shrink-0 text-right tabular-nums`}
+      className={cx(settingsInputClass, "max-w-20 shrink-0 text-right tabular-nums", largeTarget && "min-h-11")}
     />
   );
 }

@@ -53,6 +53,12 @@ var sourceChannels = []string{channel.Feishu}
 
 // setTodoSource records where todo id came from, in the store and in memory.
 func (s *Service) setTodoSource(ctx context.Context, id string, src TodoSource) error {
+	var sourceChanged bool
+	defer func() {
+		if sourceChanged {
+			s.categoryAfterTodoWrite(ctx, id)
+		}
+	}()
 	s.todos.writing.Lock()
 	defer s.todos.writing.Unlock()
 	if st := s.todoDB(); st != nil {
@@ -66,6 +72,7 @@ func (s *Service) setTodoSource(ctx context.Context, id string, src TodoSource) 
 	if !ok {
 		return db.ErrTodoNotFound
 	}
+	sourceChanged = t.Source == nil && t.Origin == "" && t.InboxItem == ""
 	t.Source = &src
 	return nil
 }
@@ -512,8 +519,21 @@ func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key st
 func (s *Service) sendSourceReport(ctx context.Context, src TodoSource, todoID string) error {
 	switch src.Channel {
 	case channel.Feishu:
-		return s.chat().Reply(ctx, larkhost.Target{ChatID: src.ChatID, NoDetour: true}, src.MessageID, src.ReportText,
-			reportKey(todoID, src.MessageID), src.ReportFullReply)
+		if !larkhost.InBuild(s.moduleSwitch) {
+			return larkhost.ErrNoChannel
+		}
+		r := outboundReply{ID: reportKey(todoID, src.MessageID), TodoID: todoID, Text: src.ReportText,
+			Topic: "lark-message/" + src.ChatID + "/" + src.MessageID, URL: "/todos/" + todoID}
+		if src.ThreadID != "" {
+			r.Topic = "lark-bot/" + src.ChatID + "/" + src.ThreadID
+			r.URL = outboundTopicURL(src.ChatID, src.ThreadID, src.MessageID)
+		} else {
+			r.Topic = s.outboundFeishuSourceTopic(ctx, src.ChatID, src.MessageID)
+		}
+		return s.deliverOutbound(ctx, r, func() error {
+			return s.chat().Reply(ctx, larkhost.Target{ChatID: src.ChatID, NoDetour: true}, src.MessageID, src.ReportText,
+				r.ID, src.ReportFullReply)
+		})
 	}
 	return fmt.Errorf("no way back to channel %q", src.Channel)
 }

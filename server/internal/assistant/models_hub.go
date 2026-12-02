@@ -41,6 +41,8 @@ func (s *Service) modelsRequest(ctx context.Context, method string, params json.
 		return handleAssistantRequest(ctx, assistantwire.ModelsUsableMethod, decode, s.purposeModelUsability)
 	case assistantwire.MethodModelsLaunchers:
 		return handleAssistantRequest(ctx, assistantwire.ModelsLaunchersMethod, nil, s.gatewayLaunchers)
+	case assistantwire.MethodModelsExtensionChannelsChanged:
+		return handleAssistantRequest(ctx, assistantwire.ModelsExtensionChannelsChangedMethod, decode, s.syncExtensionChannels)
 	case assistantwire.MethodModelsExtensionComplete: // an extension's model.complete (model_rpc.go)
 		return handleAssistantRequest(ctx, assistantwire.ModelsExtensionCompleteMethod, func(out any) error {
 			if err := json.Unmarshal(params, out); err != nil {
@@ -123,6 +125,14 @@ func (s *Service) launcherHTTP(ctx context.Context, name, machine string, r *quo
 		}
 	}
 	if view == nil {
+		// The quota views omit launchers the Settings list hides from them (the plain built-in `claude`, whose name the
+		// zshrc merge skips, and runtime bridge launchers such as Orca's orca-* with source "orca"). The machines still
+		// advertise them with no gateway address: they are known launchers the panel polls, so answer the structured
+		// no-gateway result (HTTP 200 {unsupported:true}) instead of CodeNoLauncher → 502. A name no machine lists is
+		// still no_launcher.
+		if s.knownGatewaylessLauncher(ctx, name, machine) {
+			return nil, &rpc.Error{Code: assistantwire.CodeNoGateway, Message: i18n.T(s.lang(ctx), "assistant-models_launchers.no_gateway")}
+		}
 		return nil, &rpc.Error{Code: assistantwire.CodeNoLauncher, Message: "no such launcher"}
 	}
 	if compat.Source(view.Source) == "persona" {
@@ -166,6 +176,13 @@ func (s *Service) launcherHTTP(ctx context.Context, name, machine string, r *quo
 				return nil, errors.New(i18n.T(s.lang(ctx), "assistant-models_launchers.quota_node_outdated", i18n.Args{"name": d.Name}))
 			}
 			return nil, err
+		}
+		if gw.BaseURL == "" {
+			// The node probed the launcher and could not infer a gateway (default official API, a wrapper script, an
+			// Orca/runtime bridge): the node answers the empty metadata shape rather than an error. Present it as the
+			// same CodeNoGateway the Persona-managed empty-base path uses, so the quota route caches and renders the
+			// unsupported state and the hub's quota extensions map it to their no_gateway cause.
+			return nil, &rpc.Error{Code: assistantwire.CodeNoGateway, Message: i18n.T(s.lang(ctx), "assistant-models_launchers.no_gateway")}
 		}
 		return map[string]any{"base_url": gw.BaseURL, "machine": id}, nil
 	}

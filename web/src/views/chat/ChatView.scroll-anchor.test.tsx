@@ -86,6 +86,56 @@ const olderItems: Item[] = [
 ];
 
 describe("ChatView scroll anchor and loadEarlierNearTop guards", () => {
+  it("keeps the visible turn through consecutive inserts above it with the same history front", () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const scroller = this.closest("[data-chat-scroll]");
+      if (this === scroller) return new DOMRect(0, 0, 800, size.clientHeight);
+      const rows = [...(scroller?.querySelectorAll("[data-line]") ?? [])].map((line) => line.firstElementChild);
+      const index = rows.indexOf(this);
+      return index < 0 ? new DOMRect() : new DOMRect(0, 400 + index * 600 - top, 800, 900);
+    });
+    size = { scrollHeight: 2000, clientHeight: 800 };
+    Object.assign(transcript, { items: currentItems, history: "h1", hasMore: false, loading: false, replacing: false });
+    act(() => applyCompleteSessions([row]));
+    const draw = () => act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    draw();
+    const scroller = host.querySelector<HTMLElement>("[data-chat-scroll]")!;
+    const offset = () => [...scroller.querySelectorAll("[data-line]")]
+      .find((line) => line.textContent?.includes("current turn"))!.firstElementChild!.getBoundingClientRect().top;
+    act(() => {
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -200, bubbles: true }));
+      scroller.scrollTop = 1000;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    expect(offset()).toBe(-600);
+
+    const firstChunk: Item = { ...olderItems[0], id: "first#0", seq: 1, text: "First frame" };
+    size.scrollHeight += 600;
+    transcript.items = [firstChunk, ...currentItems];
+    draw();
+    expect(scroller.scrollTop).toBe(1600);
+    expect(offset()).toBe(-600);
+
+    // The wire's next frame sits between seq 1 and the turn on screen. The first seq stays 1.
+    size.scrollHeight += 600;
+    transcript.items = [firstChunk, ...olderItems, ...currentItems];
+    draw();
+    expect(scroller.scrollTop).toBe(2200);
+    expect(offset()).toBe(-600);
+
+    size.scrollHeight += 600;
+    transcript.items = [...transcript.items, { ...currentItems[0], id: "next#0", seq: 30, text: "New turn below" }];
+    draw();
+    expect(scroller.scrollTop).toBe(2200);
+    expect(offset()).toBe(-600);
+
+    // An out-of-order insert above, paired with removal below, leaves the total height unchanged.
+    transcript.items = [firstChunk, { ...firstChunk, id: "late#0", seq: 5, text: "Late frame" }, ...olderItems, ...currentItems];
+    draw();
+    expect(scroller.scrollTop).toBe(2800);
+    expect(offset()).toBe(-600);
+  });
+
   it("preserves scroll anchor across a deferred earlierPage commit and prevents cascading loads", async () => {
     size = { scrollHeight: 2000, clientHeight: 800 };
     const pageToken = Symbol("earlier-page");
@@ -192,6 +242,134 @@ describe("ChatView scroll anchor and loadEarlierNearTop guards", () => {
     // Once the reader manually scrolls up with the wheel, the disclosure anchor drops and loadEarlier works normally.
     act(() => { scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true })); });
     scroller.scrollTop = 40;
+    act(() => scroller.dispatchEvent(new Event("scroll")));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+  });
+  it("retains before.current across initial history resolution and intervening prepends until projectedLivePage commits", async () => {
+    size = { scrollHeight: 2000, clientHeight: 800 };
+    const pageToken = Symbol("deferred-large-page");
+    let resolveLoad!: (p: symbol | undefined) => void;
+    const loadEarlier = vi.fn(() => new Promise<symbol | undefined>((resolve) => { resolveLoad = resolve; }));
+
+    // Open with empty history ("") as occurs when rendering cached items before the first history ID arrives.
+    Object.assign(transcript, {
+      items: [],
+      history: "",
+      replaceEpoch: 0,
+      replacing: false,
+      loading: true,
+      hasMore: true,
+      loadingEarlier: false,
+      earlierPage: undefined,
+      streaming: "",
+      loadEarlier,
+    });
+    act(() => applyCompleteSessions([row]));
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    Object.assign(transcript, { items: currentItems, loading: false });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+
+    const scroller = host.querySelector<HTMLElement>("[data-chat-scroll]")!;
+    act(() => { scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true })); });
+    scroller.scrollTop = 60;
+    act(() => scroller.dispatchEvent(new Event("scroll")));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // HTTP resolves returning pageToken while startTransition has not committed projectedLivePage yet.
+    Object.assign(transcript, { loadingEarlier: true });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await act(async () => { resolveLoad(pageToken); });
+    Object.assign(transcript, { loadingEarlier: false });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+
+    // 1) Initial history ID resolves ("" -> "h1") before the transition commits: must NOT drop before.current.
+    Object.assign(transcript, { history: "h1" });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // 2) An intervening prepend (e.g. gap fill / fold expansion at seq 19) lands before pageToken commits:
+    // must offset +100px (60 -> 160) AND keep before.current alive for pageToken instead of clearing it.
+    size = { scrollHeight: 2100, clientHeight: 800 };
+    const intermediateItem: Item = { id: "mid#0", seq: 19, ts: "2026-11-21T08:01:50Z", role: "assistant", kind: "text", text: "gap fill" };
+    Object.assign(transcript, { items: [intermediateItem, ...currentItems] });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    expect(scroller.scrollTop).toBe(160);
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // 3) Finally, the deferred startTransition commits olderItems + pageToken (+1800px height):
+    // must compensate from the updated baseline (160 + 1800 = 1960) with no cascading loadEarlier.
+    size = { scrollHeight: 3900, clientHeight: 800 };
+    Object.assign(transcript, {
+      items: [...olderItems, intermediateItem, ...currentItems],
+      earlierPage: pageToken,
+      hasMore: true,
+    });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    expect(scroller.scrollTop).toBe(1960);
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins to the bottom when a non-scrollable collapse triggers automatic loadEarlierNearTop and ignores clamped scroll after rewrite", async () => {
+    size = { scrollHeight: 1600, clientHeight: 800 };
+    const pageToken = Symbol("auto-fill-page");
+    let resolveLoad!: (p: symbol | undefined) => void;
+    const loadEarlier = vi.fn(() => new Promise<symbol | undefined>((resolve) => { resolveLoad = resolve; }));
+
+    Object.assign(transcript, {
+      items: [],
+      history: "h1",
+      replaceEpoch: 0,
+      replacing: false,
+      loading: true,
+      hasMore: true,
+      loadingEarlier: false,
+      earlierPage: undefined,
+      streaming: "",
+      loadEarlier,
+    });
+    act(() => applyCompleteSessions([row]));
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    Object.assign(transcript, { items: currentItems, loading: false });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+
+    const scroller = host.querySelector<HTMLElement>("[data-chat-scroll]")!;
+    // Reader leaves the bottom while the view is tall.
+    act(() => { scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true })); });
+    scroller.scrollTop = 450;
+    act(() => scroller.dispatchEvent(new Event("scroll")));
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    // Content collapses so scrollHeight <= clientHeight (browser clamps scrollTop to 0 without an upward user scroll).
+    size = { scrollHeight: 400, clientHeight: 800 };
+    scroller.scrollTop = 0;
+    act(() => scroller.dispatchEvent(new Event("scroll")));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // Older page commits (+2000px): because the auto-load ran on a non-scrollable view, it must land
+    // pinned at the bottom (2400 - 800 = 1600), not stranded at the top (0).
+    await act(async () => { resolveLoad(pageToken); });
+    size = { scrollHeight: 2400, clientHeight: 800 };
+    Object.assign(transcript, {
+      items: [...olderItems, ...currentItems],
+      earlierPage: pageToken,
+      hasMore: true,
+    });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    expect(scroller.scrollTop).toBe(1600);
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // After a history rewrite shrinks content to non-scrollable, a browser-clamped scroll event (delta < 0)
+    // must NOT clear suppressAutoEarlier or trigger a cascade.
+    size = { scrollHeight: 350, clientHeight: 800 };
+    Object.assign(transcript, {
+      items: currentItems,
+      history: "h2",
+      replaceEpoch: 1,
+      earlierPage: undefined,
+      hasMore: true,
+    });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    scroller.scrollTop = 0;
     act(() => scroller.dispatchEvent(new Event("scroll")));
     expect(loadEarlier).toHaveBeenCalledTimes(1);
   });

@@ -5,6 +5,8 @@ import { Colors } from '../design/Colors';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Haptics } from '../platform/Haptics';
+import { SpeedOption } from '../core/ModelSpeed';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct SessionComposerModeChip {
@@ -24,7 +26,7 @@ export struct SessionComposerModeChip {
   }
   aboutToAppear():void { this.update(); }
   aboutToDisappear():void { this.close(); this.modes.clear(); }
-  @Monitor('model.selected','model.sessions','model.connected','model.profile','active') changed():void { this.update(); }
+  @Monitor('model.selected','model.sessions','model.conversations','model.connected','model.profile','active') changed():void { this.update(); }
   private close():void { if (this.opened) { this.opened=false; if (!this.custom) this.onMenu(false); } }
   private level(key:string):string { return ['auto','low','medium','high','xhigh','max'].includes(key) ? tr(key) : key; }
   private description():string {
@@ -68,6 +70,23 @@ export struct SessionComposerModeChip {
             .enabled(!this.modes.saving).id('chat.mode.effort.'+e).onClick(() => this.change('effort',e))
         },(e:string) => e)
       }
+      if (this.modes.speedOptions(this.model).length) MenuItemGroup({header:tr('session_speed')}) {
+        ForEach(this.modes.speedOptions(this.model),(opt:SpeedOption) => {
+          MenuItem({
+            content: opt.id === 'priority' ? `${tr(opt.titleKey)} · ${tr(opt.detailKey)}` : tr(opt.titleKey)
+          })
+            .selectIcon(true)
+            .selected(this.modes.currentServiceTier(this.model)===opt.id)
+            .enabled(!this.modes.saving && !this.modes.speedUnavailable(this.model))
+            .id('chat.mode.speed.'+opt.id)
+            .onClick(() => this.change('service_tier',opt.id))
+        },(opt:SpeedOption) => opt.id)
+        MenuItem({
+          content: this.modes.speedUnavailable(this.model)
+            ? tr(this.modes.speedUnavailable(this.model))
+            : tr('session_speed_applies_next_turn')
+        }).enabled(false)
+      }
       if (this.modes.modeValues(this.model).length) MenuItem({content:tr('permission_mode'),builder:this.permissions}).id('chat.mode.permissions')
     }
   }
@@ -82,8 +101,10 @@ export struct SessionComposerModeChip {
   @Builder customModel() {
     Column({space:12}) {
       TextInput({text:this.typed,placeholder:tr('model_id')}).maxLength(257).id('chat.mode.other.input')
-        .fontSize(17).onChange((value:string) => this.typed=value)
-      Button(tr('apply')).enabled(!this.modes.saving && validComposerModelID(this.typed)).id('chat.mode.other.apply')
+        .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({minHeight:Tokens.controlBar})
+        .onChange((value:string) => this.typed=value)
+      Button(tr('apply')).fontSize(Tokens.typeSize('buttonPrimary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary')).constraintSize({minHeight:Tokens.controlBar})
+        .enabled(!this.modes.saving && validComposerModelID(this.typed)).id('chat.mode.other.apply')
         .onClick(() => this.change('custom_model',this.typed))
     }.padding(16).width('100%')
   }
@@ -91,13 +112,13 @@ export struct SessionComposerModeChip {
     Row() {
       if (this.eligible()) Button({type:ButtonType.Normal}) {
         Row({space:4}) {
-          if (this.modes.modelName(this.model)) Text(this.modes.modelName(this.model)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+          if (this.modes.modelName(this.model)) Text(this.modes.modelName(this.model)).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-          if (this.modes.currentEffort(this.model)) Text(this.level(this.modes.currentEffort(this.model))).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+          if (this.modes.currentEffort(this.model)) Text(this.level(this.modes.currentEffort(this.model))).fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary).maxLines(1)
           if (this.modes.pendingEffort(this.model)) SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.secondary])
         }.constraintSize({maxWidth:'100%'}).justifyContent(FlexAlign.End)
-      }.height(40).constraintSize({maxWidth:'100%'}).padding({left:3,right:3}).backgroundColor(Color.Transparent)
+      }.constraintSize({minHeight:40,maxWidth:'100%'}).padding({left:3,right:3}).backgroundColor(Color.Transparent)
         .accessibilityText(this.description()).id('chat.composer.mode').onClick(() => this.begin())
         .bindMenu(this.opened,this.menu,{placement:Placement.TopRight,onDisappear:() => this.close()})
     }.width('100%').alignItems(VerticalAlign.Center).justifyContent(FlexAlign.End)

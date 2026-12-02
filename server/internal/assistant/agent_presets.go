@@ -40,6 +40,11 @@ func (r a2aRun) lay(params map[string]any) {
 			params[k] = v
 		}
 	}
+	if r.Model != "" {
+		// The tier names this model as concretely as a caller would (applyStartTier): a managed gateway node keeps
+		// an explicit Claude ID instead of replacing it with its non-Claude dispatch fallback (node control.go).
+		params["explicit_model"] = r.Model
+	}
 }
 
 // runs is r in a line, as a tier's is said (ModelTier.runs).
@@ -77,9 +82,18 @@ func (s *Service) agentStartTier(ctx context.Context, m Device, tier, launcher s
 	if err := s.applyModel(ctx, "agent.new", probe); err != nil {
 		return a2aRun{}, err
 	}
-	_, fit, err := s.fitLauncher(ctx, m, startPick{launcher: launcher, tier: tier}, probe)
+	own := startPick{launcher: launcher, tier: tier}
+	_, fit, err := s.fitLauncher(ctx, m, own, probe)
 	if err != nil {
 		return a2aRun{}, err
+	}
+	// The tier's model as the launcher runs it: a bare family name ("gemini") becomes its model of that family, or is
+	// left out for its own default, or the start is refused here (fitStartModel); the stored run starts with that.
+	if _, bare := bareModelFamily(run.Model); bare {
+		if err := s.fitStartModel(ctx, m, own, fit, probe); err != nil {
+			return a2aRun{}, err
+		}
+		run.Model, _ = probe["model"].(string)
 	}
 	if err := checkStartSpeed(probe, fit, ""); err != nil {
 		return a2aRun{}, err

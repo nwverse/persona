@@ -214,7 +214,12 @@ func TestTerminalResumeDeadlineRechecksTaskBeforeReminder(t *testing.T) {
 				switch state {
 				case "closed", "reopened":
 					done := state == "closed"
-					if _, err := e.s.editTodo(t.Context(), id, db.TodoEdit{Done: &done, RestartWork: !done}); err != nil {
+					edit := db.TodoEdit{Done: &done}
+					if !done {
+						at := time.Now().UTC()
+						edit.RestartWorkAt = &at
+					}
+					if _, err := e.s.editTodo(t.Context(), id, edit); err != nil {
 						t.Fatal(err)
 					}
 				case "deleted":
@@ -249,14 +254,14 @@ func TestTerminalResumeDeadlineOnOutsideDecisionReturnsChoiceToSource(t *testing
 	in := outsideFixture()
 	in.Recommend, in.Options[1].Label = legacyTerminalOption, legacyTerminalOption
 	d := raiseOutside(t, e, "release-script", in)
-	pastDeadline(t, e.s, d.AskTodoID)
-	pushes := deadlinePushes(e.f, d.AskTodoID)
+	pastDeadline(t, e.s, string(d.AskTodoID))
+	pushes := deadlinePushes(e.f, string(d.AskTodoID))
 	e.s.sweepTaskDeadlines(time.Now())
 	got := pollOutside(t, e, "release-script", d.ID)
 	if got.Answer == nil || got.Answer.Option != legacyTerminalOption || got.Answer.AnsweredBy != assistantwire.OutsideAnswerDefault {
 		t.Fatalf("outside default did not reach its caller: %+v", got)
 	}
-	if n := deadlinePushes(e.f, d.AskTodoID) - pushes; n != 0 {
+	if n := deadlinePushes(e.f, string(d.AskTodoID)) - pushes; n != 0 {
 		t.Fatalf("outside default generated %d reminders", n)
 	}
 }
@@ -271,7 +276,7 @@ func TestTerminalResumeOverduePushRechecksRoundAndTask(t *testing.T) {
 			e.s.todos.todos["task"].Origin = "conv"
 			a := e.s.accept.asks["task"]
 			a.Recommend, a.Options[0].Label, a.DueAt = legacyTerminalOption, legacyTerminalOption, time.Now().UTC()
-			checked, err := e.s.askRound("task", a.AskedAt.Format(timeKeyLayout))
+			checked, err := e.s.askRound(t.Context(), "task", a.AskedAt.Format(timeKeyLayout))
 			if err != nil || checked == nil || checked.DueAt.IsZero() {
 				t.Fatalf("fixture has no handled deadline: %+v, %v", checked, err)
 			}

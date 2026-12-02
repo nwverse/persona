@@ -89,7 +89,7 @@ func TestMinutesDaysSettingsTool(t *testing.T) {
 	approve := func(card string) {
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 				return
 			}
@@ -157,7 +157,7 @@ func TestTrimmedRecordingRoutes(t *testing.T) {
 	if recs := list["recordings"].([]any); len(recs) != 1 || recs[0].(map[string]any)["trimmed_at"] == nil || list["days"] != float64(14) {
 		t.Fatalf("reconciliation %v", list)
 	}
-	if out := m.upload(id, 2, map[string]any{"complete": true, "segments": segments}); out["status"] != recordingwire.RecordingExpired {
+	if out := m.upload(id, 2, map[string]any{"complete": true, "segments": segments}); out["status"] != string(recordingwire.RecordingExpired) {
 		t.Fatalf("an upload of a trimmed recording: %v", out)
 	}
 	if out := m.do("POST", path+"/minutes/todos", "", map[string]any{"version": 1, "actions": []string{"a1"}}, http.StatusOK); len(out["todos"].([]any)) != 1 {
@@ -266,7 +266,7 @@ func TestRecordingDaysSettingsTool(t *testing.T) {
 	approve := func(card string) {
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 				return
 			}

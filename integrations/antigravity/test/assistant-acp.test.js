@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -24,7 +24,7 @@ async function fixture(t, options = {}) {
   writeFileSync(record, '')
   writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${fake}' --record '${record}' "$@"\n`, { mode: 0o700 })
   const node = await startFakeNode(t, { features: ['assistant_pids'] })
-  const runtime = createAgyRuntime({ home, agyBin: binary, personadBin: binary, socketPath: node.path, log: () => {}, ...options })
+  const runtime = createAgyRuntime({ home, agyBin: binary, personadBin: binary, socketPath: node.path, log: () => {}, coldStartGateMs: 0, ...options })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
   await runtime.start()
   await node.ready
@@ -36,19 +36,23 @@ async function fixture(t, options = {}) {
   return { node, home, runtime, assistantDir, calls, pids, start, call, request }
 }
 
-test('Assistant context is embedded data, never a slash command appended to the first or next request', async (t) => {
+test('Assistant sends the user request before its live snapshot on the first and next turn', async (t) => {
   const { calls, start, call, request } = await fixture(t)
   const session = await start({ assistant: true })
   // Task titles in a snapshot can mention commands for completely different conversations.
-  const snapshot = '<persona-context>\n- Fix an update offer before /compact and preserve /model picks.\n</persona-context>'
-  const messages = ['Check whether this provider supports a usage source.', 'Keep the existing provider configuration.']
-  for (const [index, text] of messages.entries()) {
+  const full = '<persona-context>\n- Fix an update offer before /compact and preserve /model picks.\n</persona-context>'
+  const delta = '<persona-context>\n- Clock: 10:01\n</persona-context>'
+  const turns = [
+    ['Check whether this provider supports a usage source.', full],
+    ['Keep the existing provider configuration.', delta],
+  ]
+  for (const [index, [text, snapshot]] of turns.entries()) {
     await call('send', session, { assistant: true, text, context: snapshot })
     await until('prompt completed', () => calls().filter((entry) => entry.ended === toAgyId(session)).length === index + 1)
     const blocks = request('session/prompt', session).params.prompt
     assert.deepEqual(blocks, [
-      { type: 'resource', resource: { uri: 'persona-context:///snapshot.txt', mimeType: 'text/plain', text: snapshot } },
       { type: 'text', text },
+      { type: 'resource', resource: { uri: 'persona-context:///snapshot.txt', mimeType: 'text/plain', text: snapshot } },
     ])
     assert.equal(blocks.filter((block) => block.type === 'text').some((block) => block.text.includes('/compact')), false)
   }
@@ -94,8 +98,8 @@ test('plain Assistant snapshots are wrapped as resource content without changing
   await call('send', session, { assistant: true, text, context: '  A note about /compact in another task.  ' })
   await until('prompt completed', () => calls().some((entry) => entry.ended === toAgyId(session)))
   assert.deepEqual(request('session/prompt', session).params.prompt, [
-    { type: 'resource', resource: { uri: 'persona-context:///snapshot.txt', mimeType: 'text/plain', text: '<persona-context>\nA note about /compact in another task.\n</persona-context>' } },
     { type: 'text', text },
+    { type: 'resource', resource: { uri: 'persona-context:///snapshot.txt', mimeType: 'text/plain', text: '<persona-context>\nA note about /compact in another task.\n</persona-context>' } },
   ])
 })
 
@@ -192,6 +196,95 @@ test('an unexpected Assistant worker exit clears just its PID; the next send res
   await until('closed worker removed', () => !pids()[crashed])
   assert.deepEqual(pids(), { [stable]: stablePID })
   assert.throws(() => process.kill(restarted, 0), { code: 'ESRCH' })
+})
+
+test('resumed Assistant workers keep a private cwd across restarts and a fresh native log per process', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { home, runtime, calls, pids, start, call, request } = await fixture(t)
+  const first = await start({ assistant: true })
+  const second = await start({ assistant: true })
+  const launchOf = (session) => {
+    const pid = pids()[session]
+    return pid && calls().find((entry) => entry.started === pid)
+  }
+  const exit = async (session) => {
+    const launch = launchOf(session)
+    process.kill(launch.started, 'SIGKILL')
+    await until('worker and launch directories removed', () =>
+      !pids()[session] && !existsSync(launch.cwd) && !existsSync(dirname(launch.nativeLog)))
+  }
+  const resume = async (session) => {
+    await call('modes', session, { model: 'test-model' })
+    const launch = await until('resumed worker reported', () => launchOf(session))
+    assert.equal(request('session/resume', session).params.cwd, home)
+    return launch
+  }
+  await exit(first)
+  await exit(second)
+  const [a, b] = await Promise.all([resume(first), resume(second)])
+  assert.notEqual(a.cwd, b.cwd)
+  assert.notEqual(a.nativeLog, b.nativeLog)
+  // Files left by the old child must never seed the replacement workspace.
+  writeFileSync(join(a.cwd, 'AGENTS.md'), 'Previous process')
+  await call('send', first, { text: 'continue', restart_worker: true })
+  const restarted = await until('replacement worker reported', () => {
+    const launch = launchOf(first)
+    return launch?.started !== a.started && launch
+  })
+  await until('replacement prompt completed', () => calls().some((entry) => entry.worker === restarted.started && entry.ended))
+  assert.ok(existsSync(b.cwd) && existsSync(b.nativeLog))
+  assert.equal(existsSync(dirname(a.nativeLog)), false)
+  assert.equal(restarted.cwd, a.cwd)
+  assert.notEqual(restarted.nativeLog, a.nativeLog)
+  for (const launch of [restarted, b]) {
+    assert.equal(realpathSync(launch.cwd), launch.cwd)
+    assert.deepEqual(readdirSync(launch.cwd), [])
+    assert.equal(statSync(launch.cwd).mode & 0o777, 0o700)
+    assert.notEqual(launch.cwd, realpathSync(dirname(launch.nativeLog)))
+    assert.match(basename(dirname(launch.nativeLog)), /^persona-agy-/)
+    assert.equal(basename(launch.nativeLog), 'native.log')
+    assert.equal(statSync(launch.nativeLog).mode & 0o777, 0o600)
+  }
+
+  await exit(first)
+  const afterCrash = await resume(first)
+  assert.equal(afterCrash.cwd, a.cwd)
+  assert.notEqual(afterCrash.nativeLog, restarted.nativeLog)
+
+  await runtime.stop()
+  for (const launch of [afterCrash, b]) {
+    assert.equal(existsSync(launch.cwd), false)
+    assert.equal(existsSync(dirname(launch.nativeLog)), false)
+  }
+})
+
+test('an existing Assistant cwd path is neither opened nor removed', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { home, calls, pids, start, call } = await fixture(t)
+  const session = await start({ assistant: true })
+  const launch = () => calls().find((entry) => entry.started === pids()[session])
+  const restart = async () => {
+    process.kill(launch().started, 'SIGKILL')
+    await until('worker exited', () => !pids()[session])
+  }
+  const resume = () => call('modes', session, { model: 'test-model' })
+  await restart()
+  await resume()
+  const stable = launch().cwd
+  await restart()
+  symlinkSync(home, stable)
+  t.after(() => rmSync(stable, { force: true }))
+  await resume()
+  const fallback = launch()
+  assert.equal(fallback.cwd, realpathSync(dirname(fallback.nativeLog)))
+  assert.notEqual(fallback.cwd, realpathSync(home))
+  await restart()
+  assert.equal(realpathSync(stable), realpathSync(home))
+  rmSync(stable)
+  await resume()
+  assert.equal(launch().cwd, stable)
 })
 
 // Idle Assistant workers are reaped on their own idle timer even while a coding Agent runs on the shared worker,
@@ -360,7 +453,7 @@ test('shared Agent worker exit withdraws a pending ask even after the session is
   await until('runtime returns to idle after dead shared worker ask is withdrawn', () => runtime.idle())
 })
 
-test('assistant sessions advertise capabilities.rewind = false while ordinary sessions keep rewind enabled', async (t) => {
+test('assistant sessions keep conversation rewind enabled and refuse code_and_conversation (#18238)', async (t) => {
   const { node, home, assistantDir, call } = await fixture(t)
   const startFull = (params = {}) => node.peer.call('session.start', { cwd: home, ...params })
   const rowOf = (sid) => node.last('runtime.sessions')?.sessions.find((row) => row.session_id === sid)
@@ -369,28 +462,28 @@ test('assistant sessions advertise capabilities.rewind = false while ordinary se
   const assistantByFlag = (await startFull({ assistant: true })).session
   const ordinary = (await startFull()).session
 
-  assert.equal(assistantByDir.capabilities?.rewind, false, 'assistant dir start must advertise rewind = false')
-  assert.equal(assistantByFlag.capabilities?.rewind, false, 'explicit assistant start must advertise rewind = false')
-  assert.notEqual(ordinary.capabilities?.rewind, false, 'ordinary session start must not disable rewind')
+  assert.notEqual(assistantByDir.capabilities?.rewind, false, 'assistant dir start must keep rewind enabled')
+  assert.notEqual(assistantByFlag.capabilities?.rewind, false, 'explicit assistant start must keep rewind enabled')
+  assert.notEqual(ordinary.capabilities?.rewind, false, 'ordinary session start must keep rewind enabled')
 
   await until('all three sessions listed', () =>
     rowOf(assistantByDir.session_id) && rowOf(assistantByFlag.session_id) && rowOf(ordinary.session_id))
-  assert.equal(rowOf(assistantByDir.session_id).capabilities?.rewind, false)
-  assert.equal(rowOf(assistantByFlag.session_id).capabilities?.rewind, false)
+  assert.notEqual(rowOf(assistantByDir.session_id).capabilities?.rewind, false)
+  assert.notEqual(rowOf(assistantByFlag.session_id).capabilities?.rewind, false)
   assert.notEqual(rowOf(ordinary.session_id).capabilities?.rewind, false)
 
-  // Assistant rewind still fails closed with rewind_unsupported.
+  // Code rewind remains unsupported for assistant conversations.
   await assert.rejects(
-    call('rewind', assistantByDir.session_id, { prompt: 'hello', occurrence: 1, restore: 'conversation' }),
+    call('rewind', assistantByDir.session_id, { prompt: 'hello', occurrence: 1, restore: 'code_and_conversation' }),
     (err) => err.code === 'rewind_unsupported',
   )
 
-  // Promoting an ordinary session to Assistant updates its listed row to rewind = false.
+  // Promoting an ordinary session to Assistant keeps conversation rewind enabled.
   await call('modes', ordinary.session_id, { assistant: true, model: 'test-model' })
-  await until('promoted assistant row advertises rewind = false', () => rowOf(ordinary.session_id)?.capabilities?.rewind === false)
+  assert.notEqual(rowOf(ordinary.session_id)?.capabilities?.rewind, false)
 })
 
-test('assistant sessions discovered from disk advertise capabilities.rewind = false while ordinary sessions do not', async (t) => {
+test('assistant sessions discovered from disk keep conversation rewind enabled (#18238)', async (t) => {
   const agyDir = mkdtempSync(join(tmpdir(), 'agy-disk-rewind-'))
   t.after(() => rmSync(agyDir, { recursive: true, force: true }))
   const home = mkdtempSync(join(tmpdir(), 'agy-disk-home-'))
@@ -424,7 +517,7 @@ test('assistant sessions discovered from disk advertise capabilities.rewind = fa
   await node.ready
   const rowOf = (rawId) => node.last('runtime.sessions')?.sessions.find((row) => row.session_id === `agy-${rawId}`)
   await until('both disk sessions listed', () => rowOf(asstId) && rowOf(agentId))
-  assert.equal(rowOf(asstId).capabilities?.rewind, false)
+  assert.notEqual(rowOf(asstId).capabilities?.rewind, false)
   assert.notEqual(rowOf(agentId).capabilities?.rewind, false)
 })
 
@@ -526,4 +619,117 @@ test('idle reaping and companion restart restore the session model after session
   await until('retired-model prompt still completes', () => calls().slice(beforeRetired).some((entry) => entry.ended === rawId))
   const retiredCalls = calls().slice(beforeRetired).filter((entry) => entry.params?.sessionId === rawId)
   assert.ok(retiredCalls.some((entry) => entry.method === 'session/prompt'))
+})
+
+test('cold start waits for a different active turn, then starts promptly', async (t) => {
+  const logs = []
+  const { start, call, calls, runtime } = await fixture(t, { coldStartGateMs: 2000, log: m => logs.push(m) })
+  const busy = await start({ prompt: 'hold' })
+  const count = calls().filter(e => e.started).length
+  const next = start({ assistant: true })
+  await until('gate reports waiting', () => logs.some(m => m.includes('"outcome":"waiting"')))
+  assert.equal(calls().filter(e => e.started).length, count)
+  const ended = Date.now()
+  await call('interrupt', busy)
+  await next
+  assert.ok(Date.now() - ended < 1500)
+  await runtime.stop()
+})
+
+test('cold start deadline lets a new user message run while another turn remains active', async (t) => {
+  const logs = []
+  const { start, call, calls, request } = await fixture(t, { coldStartGateMs: 400, log: m => logs.push(m) })
+  const busy = await start({ prompt: 'hold' })
+  const since = Date.now()
+  const next = await start({ assistant: true, prompt: 'new message' })
+  await until('new message executed', () => request('session/prompt', next))
+  assert.ok(Date.now() - since >= 350)
+  assert.ok(Date.now() - since < 1800)
+  assert.ok(logs.some(m => m.includes('"outcome":"timeout"')))
+  assert.equal(calls().some(e => e.ended === toAgyId(busy)), false)
+  await call('interrupt', busy)
+})
+
+test('native RUNNING state gates a cold worker until the native session settles', async (t) => {
+  const logs = []
+  const { home, start, calls } = await fixture(t, { coldStartGateMs: 2000, log: m => logs.push(m) })
+  const dir = join(home, '.gemini', 'antigravity-cli')
+  mkdirSync(dir, { recursive: true })
+  const db = new DatabaseSync(join(dir, 'conversation_summaries.db'))
+  t.after(() => db.close())
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, 2, ?, ?, ?)').run('11111111-1111-4111-8111-111111111111', 'CASCADE_RUN_STATUS_RUNNING', '', '[]', new Date().toISOString())
+  const next = start({ assistant: true })
+  await until('native work gates startup', () => logs.some(m => m.includes('"outcome":"waiting"')))
+  assert.equal(calls().filter(e => e.started).length, 0)
+  db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE'")
+  const since = Date.now()
+  await next
+  assert.ok(Date.now() - since < 1500)
+})
+
+test('idle cap retires the oldest eligible worker and spares active work', async (t) => {
+  const { start, call, pids } = await fixture(t, { assistantAcpIdleMs: 60000, assistantAcpMaxIdle: 1 })
+  const busy = await start({ assistant: true, prompt: 'hold' })
+  const oldest = await start({ assistant: true })
+  const newest = await start({ assistant: true })
+  await until('old idle worker reaped by cap', () => !pids()[oldest], 7000)
+  assert.ok(pids()[busy])
+  assert.ok(pids()[newest])
+  await call('interrupt', busy)
+})
+
+test('configured longer retention preserves an idle worker until its deadline', async (t) => {
+  const { start, pids } = await fixture(t, { assistantAcpIdleMs: 1000 })
+  const id = await start({ assistant: true })
+  const pid = pids()[id]
+  await delay(450)
+  assert.equal(pids()[id], pid)
+  await until('idle deadline still retires the worker', () => !pids()[id], 3000)
+})
+
+test('a waiting cold wake stays visible as working and does not delay its own idle wake', async (t) => {
+  const logs = []
+  const { node, start, call, pids } = await fixture(t, { assistantAcpIdleMs: 300, coldStartGateMs: 2000, log: m => logs.push(m) })
+  const assistant = await start({ assistant: true })
+  await until('assistant is cold', () => !pids()[assistant])
+  const busy = await start({ prompt: 'hold' })
+  const waking = call('send', assistant, { text: 'wake message', assistant: true })
+  await until('wake waits at gate', () => logs.some(m => m.includes('"outcome":"waiting"')))
+  await until('waiting wake published as working', () => node.last('runtime.sessions')?.sessions.find(s => s.session_id === assistant)?.status === 'working')
+  await call('interrupt', busy)
+  const since = Date.now()
+  await waking
+  assert.ok(Date.now() - since < 1500)
+})
+
+test('a native session that never settles cannot starve a new message', async (t) => {
+  const logs = []
+  const { home, start, request } = await fixture(t, { coldStartGateMs: 300, log: m => logs.push(m) })
+  const dir = join(home, '.gemini', 'antigravity-cli')
+  mkdirSync(dir, { recursive: true })
+  const db = new DatabaseSync(join(dir, 'conversation_summaries.db'))
+  t.after(() => db.close())
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, 2, ?, ?, ?)').run('22222222-2222-4222-8222-222222222222', 'CASCADE_RUN_STATUS_RUNNING', '', '[]', new Date().toISOString())
+  const since = Date.now()
+  const session = await start({ assistant: true, prompt: 'new message' })
+  await until('message reaches fake agy', () => request('session/prompt', session))
+  assert.ok(Date.now() - since >= 250)
+  assert.ok(Date.now() - since < 1500)
+  assert.ok(logs.some(m => m.includes('"outcome":"timeout"')))
+})
+
+test('promptInactivityMs immediately recycles a wedged Assistant ACP process without waiting for the next send', async (t) => {
+  const { node, assistantDir, pids, start, call } = await fixture(t, { promptInactivityMs: 200, assistantAcpIdleMs: 60_000 })
+  const assistant = await start({ cwd: assistantDir })
+  await until('assistant worker reported', () => pids()[assistant])
+  const stuckPid = pids()[assistant]
+
+  await call('send', assistant, { text: 'hold' })
+  await until('assistant inactivity reported', () => node.last('runtime.sessions')?.sessions.some((row) => row.session_id === assistant && row.turn_error))
+  await until('wedged assistant ACP process exits immediately', () => {
+    try { process.kill(stuckPid, 0); return false } catch (error) { return error.code === 'ESRCH' }
+  })
+  await until('recycled assistant PID cleared', () => !pids()[assistant])
 })

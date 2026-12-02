@@ -189,9 +189,11 @@ func TestBusForwardsTheAssistantRoutes(t *testing.T) {
 	}
 	for _, c := range [][2]string{{"POST", "/api/v1/task-plans/p1/start"}, {"GET", "/api/v1/task-trust"},
 		{"DELETE", "/api/v1/task-trust"}, {"POST", "/api/v1/todos/t1/done-check"}, {"GET", "/api/v1/todos"},
+		{"POST", "/api/v1/todos/t1/send-result"},
 		{"POST", "/api/v1/todos/reorganize"},
 		{"POST", "/api/v1/todos/decisions/batch"},
 		{"POST", "/api/v1/todos/t1/blockers"},
+		{"POST", "/api/v1/todos/t1/blockers/blk_1/satisfy"},
 		{"POST", "/api/v1/todos/t1/backend-workspace/prepare"},
 		{"POST", "/api/v1/assistant/repositories/repo_web/mirrors/node1/sync"},
 		{"DELETE", "/api/v1/todos/t1/blockers/blk_1"},

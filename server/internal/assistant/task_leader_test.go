@@ -3,6 +3,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -70,6 +72,15 @@ func planWorker(t *testing.T, s *Service, f *fakeHub, extra map[string]any) Todo
 	known := map[string]bool{}
 	for _, o := range todosOpenedBy(s, "box/s1") {
 		known[o.ID] = true
+	}
+	if _, titled := extra["title"]; !titled && len(known) > 0 {
+		// Another worker of the same leader is other work: the same title in the same place while the first one runs
+		// would be that task again (#20861).
+		extra = maps.Clone(extra)
+		if extra == nil {
+			extra = map[string]any{}
+		}
+		extra["title"] = fmt.Sprintf("改登录页 %d", len(known)+1)
 	}
 	res := s.mcpCall(context.Background(), "box", "s1", "task_plan", workerArgs(extra), false)
 	if res.IsError {
@@ -422,8 +433,10 @@ func TestWritableTaskPlanNeedsNoExplicitPermission(t *testing.T) {
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	ctx := context.Background()
+	n := 0
 	plan := func(self string, readonly bool, permission string) (string, error) {
-		task := map[string]any{"title": "修登录崩溃", "prompt": "修好并补测试", "role": "worker", "machine": "box", "cwd": "/code/app", "readonly": readonly,
+		n++ // each plan is its own task: one title for all of them would be one task planned again (#20861)
+		task := map[string]any{"title": fmt.Sprintf("修登录崩溃 %d", n), "prompt": "修好并补测试", "role": "worker", "machine": "box", "cwd": "/code/app", "readonly": readonly,
 			"why": "这个仓库在 box 上"}
 		if permission != "" {
 			task["permission"] = permission
@@ -441,7 +454,10 @@ func TestWritableTaskPlanNeedsNoExplicitPermission(t *testing.T) {
 			t.Fatalf("%s, read-only: %v", self, err)
 		}
 	}
-	if got := len(s.tasks.plans); got != 14 {
+	s.tasks.mu.Lock()
+	got := len(s.tasks.plans)
+	s.tasks.mu.Unlock()
+	if got != 14 {
 		t.Fatalf("plans saved: %d", got)
 	}
 }
@@ -471,13 +487,14 @@ func TestTaskPlanRoleFromAnyConversation(t *testing.T) {
 	if _, err := s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("boss")); err == nil || !strings.Contains(err.Error(), `"boss" is not one`) {
 		t.Fatalf("a made-up role: %v", err)
 	}
-	if _, err := s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader")); err != nil {
+	res, err = s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader"))
+	if err != nil {
 		t.Fatalf("the main conversation's leader: %v", err)
 	}
 	// A client's edit on the card can change what the user may, never the role.
-	p := &TaskPlan{}
-	for _, pl := range s.tasks.plans {
-		p = pl
+	p, err := s.loadPlan(ctx, planIDRe.FindString(res))
+	if err != nil {
+		t.Fatal(err)
 	}
 	task := p.Tasks[0]
 	applyPlanEdit(&task, PlanTask{Role: "", Parent: "todo_x", Machine: "box"})

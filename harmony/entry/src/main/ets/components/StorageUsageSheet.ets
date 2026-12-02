@@ -47,8 +47,13 @@ export struct StorageUsageSheet {
   @Local private currentPath: string = '';
   @Local private report: StorageUsageReport | undefined = undefined;
   @Local private loading: boolean = false;
+  @Local private pullRefreshing: boolean = false;
+  @Local private pressedBarId: string = '';
   @Local private scanning: boolean = false;
   @Local private errorInfo: StorageUsageErrorInfo | undefined = undefined;
+  @Local private paneWidth: number = 0;
+
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   private mounted: boolean = false;
   private revision: number = 0;
@@ -258,7 +263,9 @@ export struct StorageUsageSheet {
             Button(row.title || row.id, { type: ButtonType.Capsule })
               .constraintSize({ minHeight: Tokens.controlBar })
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .fontSize(Tokens.typeCaption)
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontWeight(storageMachineKey(this.toRef(row)) === this.selectedMachineKey ? FontWeight.Bold : FontWeight.Medium)
               .fontColor(storageMachineKey(this.toRef(row)) === this.selectedMachineKey ? Colors.link : Colors.secondary)
               .backgroundColor(storageMachineKey(this.toRef(row)) === this.selectedMachineKey ? Colors.needsWash : Colors.control)
@@ -294,7 +301,9 @@ export struct StorageUsageSheet {
             .buttonStyle(ButtonStyleMode.TEXTUAL)
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-            .fontSize(Tokens.typeCaption)
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(crumb.path === this.currentPath ? FontWeight.Bold : FontWeight.Medium)
             .fontColor(crumb.path === this.currentPath ? Colors.ink : Colors.link)
             .backgroundColor(crumb.path === this.currentPath ? Colors.control : Color.Transparent)
@@ -313,6 +322,7 @@ export struct StorageUsageSheet {
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .align(Alignment.Start)
     .width('100%')
   }
 
@@ -340,7 +350,9 @@ export struct StorageUsageSheet {
         Column({ space: Tokens.spaceS }) {
           SymbolGlyph($r('sys.symbol.externaldrive')).fontSize('26vp').fontColor([Colors.secondary])
           Text(tr('storage_map_no_machine'))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
         }
         .width('100%')
@@ -359,7 +371,9 @@ export struct StorageUsageSheet {
           .backgroundColor(Colors.dangerWash)
 
           Text(this.errorText(this.errorInfo))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.ink)
             .textAlign(TextAlign.Center)
             .constraintSize({ maxWidth: 320 })
@@ -367,7 +381,9 @@ export struct StorageUsageSheet {
           if (this.errorInfo.retryable) {
             Button(tr('retry'), { type: ButtonType.Capsule })
               .constraintSize({ minWidth: 96, minHeight: Tokens.controlBar })
-              .fontSize(Tokens.typeSecondary)
+              .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .fontColor(Colors.link)
               .backgroundColor(Colors.needsWash)
               .onClick(() => { void this.loadUsage(this.currentPath, false); })
@@ -390,15 +406,20 @@ export struct StorageUsageSheet {
         .alignItems(HorizontalAlign.Center)
         .id('storage.map.loading')
       } else if (this.report) {
+        Refresh({ refreshing: $$this.pullRefreshing }) {
         Scroll() {
           Column({ space: Tokens.spaceM }) {
-            this.breadcrumbBar()
+            if (this.breadcrumbs().length > 1) {
+              this.breadcrumbBar()
+            }
 
             if (this.scanning) {
               Row({ space: Tokens.spaceS }) {
                 LoadingProgress().width(18).height(18).color(Colors.working)
                 Text(tr('storage_map_scanning'))
-                  .fontSize(Tokens.typeCaption)
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.working)
                   .layoutWeight(1)
                 PersonaStatusPill({ tone: 'working', label: tr('working') })
@@ -413,12 +434,17 @@ export struct StorageUsageSheet {
             if (this.errorInfo) {
               Row({ space: Tokens.spaceS }) {
                 Text(this.errorText(this.errorInfo))
-                  .fontSize(Tokens.typeCaption)
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.danger)
                   .layoutWeight(1)
                 if (this.errorInfo.retryable) {
                   Button(tr('retry'), { type: ButtonType.Normal })
                     .buttonStyle(ButtonStyleMode.TEXTUAL)
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                     .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
                     .fontColor(Colors.link)
                     .onClick(() => { void this.loadUsage(this.currentPath, false); })
@@ -436,12 +462,19 @@ export struct StorageUsageSheet {
                   Text(tr('storage_map_volume_used')
                     .replace('{used}', formatStorageBytes(this.report.volume.used_bytes))
                     .replace('{total}', formatStorageBytes(this.report.volume.total_bytes)))
-                    .fontSize(Tokens.typeSecondary)
-                    .fontWeight(FontWeight.Medium)
+                    .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.isCompact))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontWeight(600)
                     .fontColor(Colors.ink)
                     .layoutWeight(1)
                   Text(tr('storage_map_volume_free').replace('{free}', formatStorageBytes(this.report.volume.free_bytes)))
-                    .fontSize(Tokens.typeCaption)
+                    .fontSize(Tokens.typeSize('caption', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontFeature(Tokens.tabularNumerals)
                     .fontColor(Colors.positive)
                 }
                 .width('100%')
@@ -466,6 +499,7 @@ export struct StorageUsageSheet {
                 color: PhoneStyle.cardBorder(this.env.dark),
                 radius: PhoneStyle.cardRadius
               })
+              .shadow(PhoneStyle.cardElevation(this.env.dark))
               .id('storage.map.volume')
             }
 
@@ -478,7 +512,9 @@ export struct StorageUsageSheet {
               Column() {
                 if (this.childBars().length === 0) {
                   Text(tr('storage_map_empty_folder'))
-                    .fontSize(Tokens.typeSecondary)
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.secondary)
                     .width('100%')
                     .padding(Tokens.spaceL)
@@ -489,23 +525,44 @@ export struct StorageUsageSheet {
                       Column({ space: Tokens.spaceXs }) {
                         Row({ space: Tokens.spaceS }) {
                           Circle().width(8).height(8).fill(this.categoryColor(bar.node.category)).flexShrink(0)
-                          Text(bar.displayName)
-                            .fontSize(Tokens.typeBody)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(Colors.ink)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .layoutWeight(1)
-                          Text(bar.sizeText)
-                            .fontSize(Tokens.typeSecondary)
-                            .fontFeature('tnum 1')
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(Colors.ink)
-                          if (bar.zoomable) {
-                            SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                          Column({ space: Tokens.spaceXxs }) {
+                            Text(bar.displayName)
+                              .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                              .minFontScale(Tokens.typeMinScale('bodyUi'))
+                              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(Colors.ink)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            if (tr(storageCategoryLabelKey(bar.node.category)) !== bar.displayName) {
+                              Text(tr(storageCategoryLabelKey(bar.node.category)))
+                                .fontSize(Tokens.typeSize('label', this.isCompact))
+                                .minFontScale(Tokens.typeMinScale('label'))
+                                .maxFontScale(Tokens.typeMaxScale('label'))
+                                .fontColor(Colors.secondary)
+                                .maxLines(1)
+                            }
                           }
+                          .layoutWeight(1)
+                          .alignItems(HorizontalAlign.Start)
+                          Text(bar.sizeText)
+                            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('secondary'))
+                            .maxFontScale(Tokens.typeMaxScale('secondary'))
+                            .fontFeature(Tokens.tabularNumerals)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Colors.ink)
+                            .textAlign(TextAlign.End)
+                          Stack({ alignContent: Alignment.Center }) {
+                            if (bar.zoomable) {
+                              SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+                            }
+                          }
+                          .width(14)
+                          .flexShrink(0)
                         }
                         .width('100%')
+                        .alignItems(VerticalAlign.Center)
 
                         Row({ space: Tokens.spaceS }) {
                           Progress({
@@ -518,9 +575,17 @@ export struct StorageUsageSheet {
                             .style({ strokeWidth: 6 })
                             .color(this.categoryColor(bar.node.category))
                             .backgroundColor(Colors.control)
-                          Text(tr(storageCategoryLabelKey(bar.node.category)) + ' · ' + bar.percentText)
-                            .fontSize(Tokens.typeCaption)
+                          Text(bar.percentText)
+                            .constraintSize({ minWidth: 48 })
+                            .textAlign(TextAlign.End)
+                            .fontSize(Tokens.typeSize('caption', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('caption'))
+                            .maxFontScale(Tokens.typeMaxScale('caption'))
+                            .fontFeature(Tokens.tabularNumerals)
                             .fontColor(Colors.secondary)
+                            .maxLines(1)
+                            .flexShrink(0)
+                          Blank().width(14).flexShrink(0)
                         }
                         .width('100%')
                         .alignItems(VerticalAlign.Center)
@@ -531,7 +596,13 @@ export struct StorageUsageSheet {
                     }
                     .width('100%')
                     .padding(0)
-                    .backgroundColor(Color.Transparent)
+                    .backgroundColor(this.pressedBarId === bar.node.id ? Colors.pressOverlay : Color.Transparent)
+                    .onTouch((event: TouchEvent) => {
+                      if (event.type === TouchType.Down) this.pressedBarId = bar.node.id;
+                      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                        if (this.pressedBarId === bar.node.id) this.pressedBarId = '';
+                      }
+                    })
                     .onClick(() => this.drillInto(bar))
                     .id('storage.map.node.' + bar.node.id)
                   }, (bar: StorageUsageChildBar) => bar.node.id + ':' + String(bar.node.bytes))
@@ -554,13 +625,21 @@ export struct StorageUsageSheet {
           .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceS, bottom: Tokens.spaceXl })
         }
         .width('100%')
-        .layoutWeight(1)
+        .height('100%')
         .align(Alignment.TopStart)
+        }.layoutWeight(1).width('100%').onRefreshing(() => {
+          this.pullRefreshing = true;
+          this.loadUsage(this.currentPath, false).finally(() => { this.pullRefreshing = false; });
+        })
       }
     }
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .onAreaChange((_old: Area, area: Area) => {
+      const w = Number(area.width);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+    })
     .id('storage.map.sheet')
   }
 }

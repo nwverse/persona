@@ -63,6 +63,8 @@ func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 		}
 	}
 	r.SetSent(h.recordSent)
+	r.SetUserRuleUsed(h.recordUserRuleUsed)
+	r.SetLedgerGuard(h.ledgerGuard)
 	return r
 }
 
@@ -134,6 +136,17 @@ func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
 				through["protocol"] = v
 			}
 			through["owner_authorized"] = ac.OwnerAuthorized
+		}
+	case connector.ThroughLedger, connector.ThroughBatch:
+		p := s.Through
+		for k, v := range map[string]string{"ledger": p.Ledger, "resource": p.Resource, "conversation": p.Conversation,
+			"extension": p.Extension, "interaction_id": p.Card} {
+			if v = shortValue(v); v != "" {
+				through[k] = v
+			}
+		}
+		if !p.Expires.IsZero() {
+			through["expires_at"] = p.Expires.UTC().Format(time.RFC3339)
 		}
 	}
 	row.LetThrough = mustJSON(through)
@@ -228,7 +241,7 @@ func mailTarget(args json.RawMessage) (map[string]any, string, bool) {
 		target["bcc"] = emails(req.Bcc)
 	}
 	if req.AccountID != "" {
-		target["account_id"] = cutRunes(cleanText(req.AccountID), sentValueMost)
+		target["account_id"] = cutRunes(cleanText(req.AccountID.String()), sentValueMost)
 	}
 	brief := "to " + strings.Join(emails(req.To), ", ")
 	if req.Subject != "" {
@@ -238,7 +251,7 @@ func mailTarget(args json.RawMessage) (map[string]any, string, bool) {
 }
 
 // targetFields are the arguments connectors usually name their destination by, in the order a row says them.
-var targetFields = []string{"chat", "thread", "channel", "conversation", "recipient", "to", "reply_to", "subject", "repo", "number"}
+var targetFields = []string{"chat", "thread", "channel", "conversation", "session_key", "account_id", "recipient", "to", "reply_to", "subject", "repo", "number"}
 
 func genericTarget(args json.RawMessage) (map[string]any, string) {
 	var fields map[string]any

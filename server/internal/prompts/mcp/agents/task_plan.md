@@ -1,18 +1,18 @@
-Plan multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead, readonly, user_requested and preapproved tasks start now. Others and owner_step need 开始. Queued means dispatched. Reuse suitable Agents via agent_send. Keep reminders and events separate.
+Plan multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead, readonly, user_requested and preapproved tasks start now. Others and owner_step need 开始. Queued means dispatched. Reuse Agents via agent_send. Keep reminders and events apart.
 
-An explicit machine is fixed by default. Use flexible for portable work or omit machine for automatic placement. Leads own their tasks and escalate needs_user to main. Main can select a lead (agent_transfer persists). Use supervision_policy for incompatible leads. Match open issue or PR work with continues, todo_id or distinct_from. Other duplicate hints are advisory.
+Omit machine for auto placement. Leads own tasks and escalate needs_user to main. Main picks leads (agent_transfer persists). Use supervision_policy for incompatible leads. For overlap use task_scope then agent_send (restarts user_check). distinct_from needs separate scope/independent validation, not deployed/new requirements. Use todo_id for unassigned tasks.
 
-Writable tasks need done_when and read-only tasks need goal. Set completion_mode for draft or review-ready delivery. Use continues and continues_why to carry work on, task_retry for failed starts and task_scope with scope_revision for scope changes.
+Writable tasks need done_when; read-only ones need goal. Set completion_mode for draft or review-ready delivery. Use continues and continues_why to carry work on, task_retry for failed starts and task_scope with scope_revision for scope changes.
 
 Edits need readonly=false and write permission. With readonly, Claude/agy uses bypassPermissions, Codex uses plan unless assistant.readonly_mode=prompt, and pi/cursor refuse. A leader can plan and review direct workers.
 
-Use repositories_list or repository_get when needed. An explicit repository URL or path takes precedence. Set machine and cwd separately from bindings. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Only the owner can close terminals on acceptance.
+Use repository tools when needed. An explicit repository URL or path takes precedence. Set machine and cwd separately from bindings. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Only the owner can close terminals on acceptance.
 
-Pass todo_id with a saved backend or container operation_id. Repositories for a new container must be ready. Host selects an enabled engine.
+Pass todo_id with a saved backend or container operation_id. Repositories for a new container must be ready.
 
 Workspace new isolates and can name a branch (default task/<todo id>). Existing needs a clean, unused checkout. Queue waits FIFO if requested or the owner waits. Scratch uses a managed isolated dir (omit cwd). None creates nothing. Omit for none on readonly or the writable default (new if busy). Engine setup failure stops dispatch. Acceptance keeps workspaces. Respect org read-only refusals.
 
-`wait_seconds` observes up to 50 seconds after dispatch. Inline observation includes `completed` with this input's `reply`, `question` with a pending `interaction_id`, or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. Observation records known input and session ids. Observation never answers questions, accepts tasks, resends or cancels work. Normal supervision and `task_review` apply. Older nodes may time out rather than return an unrelated reply. Only an immediately dispatchable single task waits.{{template "shared/mcp_language" .}}
+`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. It records known input and session ids and never answers questions, accepts tasks, resends or cancels work. Normal supervision and `task_review` apply. Older nodes may time out instead of an unrelated reply. Only an immediately dispatchable single task waits.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -44,12 +44,6 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
           "user_requested",
           "why"
         ],
-        "anyOf": [
-          {"required": ["cwd"]},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "string", "enum": ["scratch"]}}},
-          {"type": "object", "required": ["workspace", "todo_id"], "properties": {"workspace": {"type": "object", "required": ["backend"]}}},
-          {"type": "object", "required": ["workspace"], "properties": {"workspace": {"type": "object", "required": ["container"]}}}
-        ],
         "properties": {
           "title": {
             "type": "string",
@@ -64,9 +58,13 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
             "type": "boolean",
             "description": "default false; true skips project/direction memory in prompt"
           },
+          "pool": {
+            "type": "string",
+            "description": "pool id or alias; it picks the computer"
+          },
           "machine": {
             "type": "string",
-            "description": "Machine id; omit for automatic placement."
+            "description": "Machine id."
           },
           "machine_policy": {
             "type": "string",
@@ -76,7 +74,7 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
           "placement_constraints": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Optional auto-placement constraints when machine is omitted.",
+            "description": "Auto-placement constraints when machine is omitted.",
             "properties": {
               "os": {"type": "string", "enum": ["linux", "darwin", "windows"]},
               "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
@@ -102,7 +100,7 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
           },
           "launcher": {
             "type": "string",
-            "description": "listed launcher; empty: default/fallback, claude first"
+            "description": "listed launcher; omit for Coding default"
           },
           "host": {
             "type": "string",
@@ -177,6 +175,7 @@ Workspace new isolates and can name a branch (default task/<todo id>). Existing 
             },
             "description": "{{if eq .Lang "en"}}Optional forbidden actions or areas in English, one per entry.{{else if eq .Lang "ja"}}任意の禁止事項や対象外の範囲を日本語で一項目ずつ記述します。{{else}}Optional forbidden actions/areas, in Chinese, one per entry.{{end}}"
           },
+          "due": {"type": "string", "description": "date/RFC3339 or 2h/3d; omit: kept/auto"},
           "continues": {
             "type": "string",
             "description": "Original todo id (needs continues_why); reuses todo/brief, stops prior Agents, reopens if closed."

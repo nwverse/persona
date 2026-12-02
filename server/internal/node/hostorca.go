@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,13 +36,17 @@ type orcaHost struct {
 	// scan lists the agent processes in front in Orca's terminals, by pane key (scanOrcaProcs).
 	scan              func() (map[string][]orcaProc, error)
 	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
+	// termSize reads the window size of the terminal a process runs on (hostorca_fit.go); nil: orcaTTYSize.
+	termSize func(context.Context, int) (int, int, error)
 
 	mu       sync.Mutex
 	terms    map[string]orcart.Terminal // pane key -> terminal, from the last terminal.list
+	termsAt  time.Time                  // when that list came
 	procs    map[string][]orcaProc
 	procsErr error
 	procsAt  time.Time
-	failedAt time.Time // when the last terminal.list failed (failErr), for Agents right after a failed Snapshot
+	cwds     map[string]orcaCwdObservation // macOS backend pane observations
+	failedAt time.Time                     // when the last terminal.list failed (failErr), for Agents right after a failed Snapshot
 	failErr  error
 	// The layouts (tabs) are costly for Orca: asked for only when the terminals or a worktree's topology changed, or
 	// every orcaLayoutMaxAge.
@@ -256,7 +261,12 @@ func (h *orcaHost) listTerminals(ctx context.Context, fresh bool) ([]orcart.Term
 			delete(h.agentTabs, key)
 		}
 	}
-	h.failErr, h.terms, h.rekeyed = nil, byPane, rekeyed
+	for key := range h.cwds {
+		if _, live := byPane[key]; !live {
+			delete(h.cwds, key)
+		}
+	}
+	h.failErr, h.terms, h.rekeyed, h.termsAt = nil, byPane, rekeyed, time.Now()
 	return terms, tabs, nil
 }
 
@@ -459,7 +469,8 @@ func (h *orcaHost) Spaces(ctx context.Context) ([]host.Space, error) {
 			out = append(out, host.Space{ID: w.WorktreeID, Label: orcaSpaceLabel(w.Branch, w.Path),
 				Number: len(out) + 1, Cwd: w.Path, Branch: strings.TrimPrefix(w.Branch, "refs/heads/"), ParentID: orcaParent(w.WorktreeID, w.ParentWorktreeID), DisplayName: w.DisplayName,
 				ProjectID: orcaProjectID(w), ProjectName: w.Repo, ProjectPath: projectPaths[orcaProjectID(w)], IsMain: w.IsMain,
-				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID]})
+				Unread: w.Unread, SidebarStatus: w.SidebarStatus, WorkspaceKind: w.WorkspaceKind, Head: heads[w.WorktreeID],
+				Pinned: w.IsPinned})
 		}
 	}
 	return out, nil
@@ -529,6 +540,72 @@ func (h *orcaHost) Agent(ctx context.Context, pane host.PaneRef) (*host.Agent, e
 	return nil, fmt.Errorf("%w %s", errNoOrcaTerminal, pane.ID)
 }
 
+// backendAgentCwd is the working directory to attest for a backend launch.
+// Keep Agent.Cwd as the Orca worktree path for terminal and workspace placement.
+func (n *Node) backendAgentCwd(ctx context.Context, a host.Agent, fresh bool) string {
+	pane := host.ParsePane(a.PaneID)
+	if pane.Kind != host.Orca {
+		return a.Cwd
+	}
+	if a.ForegroundCwd == "" && runtime.GOOS == "darwin" {
+		// macOS ps finds the foreground process but does not report its directory.
+		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
+			a.ForegroundCwd = h.foregroundProcessCwd(ctx, pane.ID, a.Agent, fresh)
+		}
+	}
+	if cwd := paneDir(a); cwd != "" {
+		return filepath.Clean(cwd)
+	}
+	return ""
+}
+
+type orcaCwdObservation struct {
+	birth, cwd string
+	pid        int
+	at         time.Time
+}
+
+func (h *orcaHost) foregroundProcessCwd(ctx context.Context, pane, agent string, fresh bool) string {
+	procs, err := h.agentProcs(orcaProcsMaxAge)
+	if err != nil {
+		return ""
+	}
+	ps := h.procsIn(procs, pane)
+	if len(ps) == 0 || ps[0].agent != agent || ps[0].birth == "" {
+		return ""
+	}
+	p := ps[0]
+	if procStartMark(p.pid) != p.birth || !orcaCloseForeground(p.pid) {
+		return ""
+	}
+	h.mu.Lock()
+	cached := h.cwds[pane]
+	h.mu.Unlock()
+	if !fresh && cached.pid == p.pid && cached.birth == p.birth && time.Since(cached.at) < orcaFallbackMaxAge {
+		return cached.cwd
+	}
+	cwd := orcaCloseCwd(ctx, p.pid)
+	if procStartMark(p.pid) != p.birth || !orcaCloseForeground(p.pid) {
+		return ""
+	}
+	h.mu.Lock()
+	if h.cwds == nil {
+		h.cwds = map[string]orcaCwdObservation{}
+	}
+	h.cwds[pane] = orcaCwdObservation{pid: p.pid, birth: p.birth, cwd: cwd, at: time.Now()}
+	h.mu.Unlock()
+	return cwd
+}
+
+func (n *Node) reportedAgentCwd(ctx context.Context, id string, a host.Agent) string {
+	if host.ParsePane(a.PaneID).Kind == host.Orca {
+		if st, ok := n.state.get(id); ok && st.OrcaBackendWorkspace {
+			return n.backendAgentCwd(ctx, a, false)
+		}
+	}
+	return a.Cwd
+}
+
 // orcaAgents names the agents Orca reports (agentType, agentIdentity) the way the node does.
 var orcaAgents = map[string]string{"claude": "claude", "codex": "codex"}
 
@@ -582,5 +659,24 @@ func (v *orcaView) agent(t orcart.Terminal) host.Agent {
 	} else if s := v.fallback[key]; s != "" {
 		a.AgentStatus = s
 	}
+	if current {
+		if p := v.paneKeyOf(row.ParentPaneKey); p != "" && p != key {
+			a.ParentPaneID = host.PaneRef{Kind: host.Orca, ID: p}.String()
+		}
+	}
 	return a
+}
+
+// paneKeyOf is the node's pane key for a pane key Orca reports (a worker's coordinator, AgentRow.ParentPaneKey): the
+// key this host created a terminal under when Orca re-keyed it since (#5547), else the key as reported.
+func (v *orcaView) paneKeyOf(orcaKey string) string {
+	if orcaKey == "" {
+		return ""
+	}
+	for made, now := range v.rekeyed {
+		if now == orcaKey {
+			return made
+		}
+	}
+	return orcaKey
 }

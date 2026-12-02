@@ -74,7 +74,11 @@ func ReadInputPreviews(ctx context.Context, p proto.InputPreviewRequest, history
 			if err != nil {
 				return proto.InputPreviews{}, err
 			}
-			out.Inputs = append(out.Inputs, UserInputPreviewsFor(items, positions[:end])...)
+			if p.Highlights {
+				out.Inputs = append(out.Inputs, UserInputPreviewsForWithHighlights(items, positions[:end])...)
+			} else {
+				out.Inputs = append(out.Inputs, UserInputPreviewsFor(items, positions[:end])...)
+			}
 		}
 		positions = positions[end:]
 	}
@@ -161,12 +165,19 @@ func (f *File) ensureColdInputStructure(ctx context.Context) error {
 		return err
 	}
 	defer fh.Close()
-	prefix, tree := &coldInputStructure{}, f.freshTree()
+	prefix := &coldInputStructure{}
+	needTree := f.coldHighlights == nil
+	var tree *branchTree
+	if needTree {
+		tree = f.freshTree()
+	}
 	meta := Meta{Sidechain: f.meta.Sidechain, Codex: f.win.codex}
 	if err := readNavigationLines(ctx, fh, f.win, 1, f.base, func(seq int, line []byte) {
 		items := navigationInputLine(seq, line, &meta)
-		if tl := meta.tree; tl.uuid != "" && !tl.sidechain && !meta.Sidechain && !meta.Codex {
-			tree.add(tl.rec(items))
+		if needTree {
+			if tl := meta.tree; tl.uuid != "" && !tl.sidechain && !meta.Sidechain && !meta.Codex {
+				tree.add(tl.rec(items))
+			}
 		}
 		meta.tree = treeLine{}
 		for i := range items {
@@ -178,13 +189,16 @@ func (f *File) ensureColdInputStructure(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	if f.tree != nil {
-		for _, rec := range f.tree.recs {
-			tree.add(rec)
+	if needTree {
+		if f.tree != nil {
+			for _, rec := range f.tree.recs {
+				tree.add(rec)
+			}
 		}
+		f.items = withoutLines(f.items, tree.hidden)
+		f.tree = tree
 	}
-	f.items = withoutLines(f.items, tree.hidden)
-	f.tree, f.coldInputs = tree, prefix
+	f.coldInputs = prefix
 	return nil
 }
 
@@ -245,8 +259,16 @@ func navigationInputLine(seq int, line []byte, meta *Meta) []proto.Item {
 		h.Type == "attachment" && h.Attachment != nil && h.Attachment.Type == "queued_command" {
 		return ParseLine(seq, line, meta)
 	}
-	meta.tree = treeLine{uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain, assistant: h.Type == "assistant",
-		system: h.Type == "system", turnEnd: h.Type == "system" && h.Subtype == "turn_duration"}
+	meta.tree = treeLine{
+		uuid:      h.UUID,
+		parent:    h.ParentUUID,
+		sidechain: h.IsSidechain,
+		assistant: h.Type == "assistant",
+		system:    h.Type == "system",
+		turnEnd:   h.Type == "system" && h.Subtype == "turn_duration",
+		compact:   h.Type == "system" && h.Subtype == "compact_boundary",
+		ts:        h.Timestamp,
+	}
 	return nil
 }
 

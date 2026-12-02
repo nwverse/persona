@@ -11,6 +11,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.api.*
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.isRemoteAttachmentPath
 import persona.core.designsystem.resolve
 import persona.core.domain.AttachedFile
 import persona.core.domain.ComposerMessage
@@ -187,7 +188,9 @@ class ChatComposerState(initial: ChatComposerDraft = ChatComposerDraft()) {
         val plain = masked.unmask(source.replace(composerImagePlaceholders, "").replace(composerImageTags, "")).trimEnd()
         value = TextFieldValue(plain, TextRange(plain.length))
         attachments = paths.mapIndexed { index, path ->
-            ComposerAttachment("restored-$index-$path", path.substringAfterLast('/'), "", true, path,
+            val last = path.substringAfterLast('/')
+            val name = if (path.startsWith('/') || path.startsWith("~/")) last else last.substringAfterLast('\\')
+            ComposerAttachment("restored-$index-$path", name, "", true, path,
                 uploadState = DraftUploadState.Uploaded)
         } + videos.mapIndexed { index, file ->
             ComposerAttachment("restored-video-$index-${file.path}", file.name, "", false, file.path, size = file.size.takeIf { it > 0 },
@@ -270,7 +273,6 @@ fun rememberChatComposerState(initial: ChatComposerDraft = ChatComposerDraft()):
 
 internal fun quoteComposerPath(path: String): String = ComposerMessage.quotePath(path)
 
-private val composerContextTags = ProtocolCompatibility.contextTag
 
 private data class MaskedContexts(val text: String, val blocks: List<Pair<String, String>>) {
     fun unmask(value: String): String {
@@ -283,15 +285,23 @@ private data class MaskedContexts(val text: String, val blocks: List<Pair<String
 /** Mask canonical and legacy context blocks so nested file or image tags stay inside their context, byte for byte. */
 private fun maskComposerContexts(text: String): MaskedContexts {
     if (!hasContextTag(text)) return MaskedContexts(text, emptyList())
+    val found = ProtocolCompatibility.findContextBlocks(text)
+    if (found.isEmpty()) return MaskedContexts(text, emptyList())
     val blocks = mutableListOf<Pair<String, String>>()
     var nonce = 0
-    val masked = composerContextTags.replace(text) { match ->
+    val out = StringBuilder(text.length)
+    var prev = 0
+    for (block in found) {
+        if (block.start < prev) continue
+        out.append(text, prev, block.start)
         var marker: String
         do { marker = "\u0000${nonce++}\u0000" } while (marker in text)
-        blocks += marker to match.value
-        marker
+        blocks += marker to text.substring(block.start, block.end)
+        out.append(marker)
+        prev = block.end
     }
-    return MaskedContexts(masked, blocks)
+    out.append(text, prev, text.length)
+    return MaskedContexts(out.toString(), blocks)
 }
 
 /** Parse user-visible context blocks (both canonical and legacy) while dropping internal hub metadata blocks. */
@@ -331,9 +341,10 @@ private val composerContextStandIns = setOf(
 internal fun composerPhotoCount(text: String): Int = composerImagePaths(parseComposerContexts(text).second).size
 
 private fun composerImagePaths(text: String): List<String> =
-    composerImageTags.findAll(text).flatMap { it.groupValues[1].lineSequence() }
+    composerImageTags.findAll(text).flatMap { it.groupValues[1].replace("\r\n", "\n").splitToSequence('\n') }
+        .filter { '\r' !in it }
         .map { it.trim().removePrefix("path:").trim() }
-        .filter { it.startsWith('/') || it.startsWith("~/") }.distinct().toList()
+        .filter { isRemoteAttachmentPath(it, allowHome = true) }.distinct().toList()
 
 /**
  * [text] with its context blocks stripped, its photos as one [photo] mark ("[Image]") and, given a [video] mark ("[Video]"),

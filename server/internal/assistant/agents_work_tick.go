@@ -132,7 +132,8 @@ func (s *Service) wakeWaitersOn(machine, sid string) {
 // not looked at in herdr (apart from an open task's mechanical transient retry), its machine up, and its todo not
 // completed. ownCard: the manager's card for it may be pending.
 func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.Session, string) {
-	if d, ok := v.device(e.MachineID); !ok || !d.Reachable {
+	d, devOK := v.device(e.MachineID)
+	if !devOK || !d.Reachable {
 		return proto.Session{}, "offline"
 	}
 	c, ok := v.session(e.MachineID, e.SessionID)
@@ -143,7 +144,8 @@ func (s *Service) workGuard(v *workView, e db.SessionWork, ownCard bool) (proto.
 	if err != nil {
 		return c, "todo state unavailable"
 	}
-	if closed {
+	dirKey := func(dir string) string { return homeDirKey(dir, d.Home, d.HomeReal) }
+	if closed || (ok && s.isSupersededWorkspaceOrphanWithKey(v.ctx, e.MachineID, c, dirKey)) {
 		return c, "task done"
 	}
 	if !ownCard && s.followUpsHeld(e.MachineID, e.SessionID) {
@@ -228,7 +230,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	default:
 		s.logf("work %s/%s: not woken: %s", k[0], short(k[1]), why)
 		before := e
-		e.WakeAt, e.Work.WakeAt = nil, nil
+		clearWorkWake(&e)
 		if before.Work.CI != nil {
 			e.Work.CI = nil
 			s.replaceCI(before, e)
@@ -238,31 +240,24 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		return
 	}
 	sw := s.triageSwitches(ctx)
-	if e.Work.On == proto.WaitTransient && !turnErrorTransient(c) {
-		e.WakeAt, e.Work.WakeAt = nil, nil
-		s.putWork(ctx, e)
-		return
-	}
 	if e.Work.On == proto.WaitTransient {
-		budget := s.triageCfg(ctx).AccountExhaustionMaxRetries
-		if !accountExhaustionRetryAllowed(c, e.Retries, budget) {
-			e.WakeAt, e.Work.WakeAt = nil, nil
-			e.Work.Line = stoppedTransientLine(s.lang(ctx), c, c.TurnError)
-			s.logf("work %s/%s: not continued: account pool exhausted (budget %d, sent %d)", k[0], short(k[1]), budget, e.Retries)
+		if !turnErrorTransient(c) {
+			clearWorkWake(&e)
 			s.putWork(ctx, e)
 			return
 		}
-		if !desyncRetryAllowed(c, e.Retries) {
-			e.WakeAt, e.Work.WakeAt, e.Retries = nil, nil, 0
-			e.Work.Line = desyncStoppedLine(s.lang(ctx), c.TurnError)
-			s.logf("work %s/%s: not continued: the runtime cancelled its own tool steps again", k[0], short(k[1]))
+		if stopped, backup := s.stopTransientRetry(ctx, k[0], c, &e, s.triageCfg(ctx)); stopped {
 			s.putWork(ctx, e)
+			if backup && sw.transientOn() {
+				s.tryGatewayFallback(ctx, k[0], c)
+			}
+			s.settleRateLimitStop(ctx, c, e)
 			return
 		}
 	}
 	if !sw.wakes(e.Work) && !(!sw.Enabled && sw.transientOn() && e.Work.ResetsAt != nil && s.protectedQuotaWait(ctx, k[0], c)) {
 		before := e
-		e.WakeAt, e.Work.WakeAt = nil, nil // turned off since it was set
+		clearWorkWake(&e) // turned off since it was set
 		if before.Work.CI != nil {
 			e.Work.CI = nil
 			s.replaceCI(before, e)
@@ -332,7 +327,7 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 		e.Retries++
 		text, kind = prompts.RenderAgentLimitContinue(answerLanguage(s.hello(ctx).Locale)), "limit_continued"
 	case e.Work.On == proto.WaitTransient:
-		e.Retries = min(e.Retries+1, 1<<30)
+		e.Retries++
 		text, kind = continueText, "continued"
 		if runtimeStepDesync(c) {
 			text = prompts.RenderRuntimeStepDesyncContinue(answerLanguage(s.hello(ctx).Locale), desyncTools(c.TurnError),
@@ -397,7 +392,11 @@ func (s *Service) workWake(ctx context.Context, v *workView, k [2]string, now ti
 	if kind == "continued" {
 		current, ok := s.workEntry(k)
 		if ok && current.TurnAt.Equal(e.TurnAt) && current.Work.RetiredAt == nil {
-			e.WakeAt, e.Work.WakeAt = nil, nil
+			if transientRateLimited(c) {
+				e.RateLimitRetries++
+				e.RateLimitLauncher = c.Launcher
+			}
+			clearWorkWake(&e)
 			s.putWork(ctx, e)
 		}
 	}
@@ -467,6 +466,10 @@ func (s *Service) cardBack(v *workView, e db.SessionWork, now time.Time) (*proto
 	case "task done":
 		return nil, false
 	case "moved on":
+		if e.Work.By == conversationReplyBy {
+			ix := workCard(e.MachineID, c, e.Work, e.InteractionID)
+			return &ix, true
+		}
 		if wentOn(c, e) {
 			return nil, false
 		}
@@ -529,7 +532,7 @@ func (s *Service) cardTick(ctx context.Context, v *workView, k [2]string, now ti
 	if out {
 		c, why := s.workGuard(v, e, true)
 		gone = s.cardSessionGone(e, why, now)
-		drop = now.After(e.TurnAt.Add(workCardTTL)) || why == "task done" || why == "moved on" && wentOn(c, e) || gone
+		drop = now.After(e.TurnAt.Add(workCardTTL)) || why == "task done" || why == "moved on" && e.Work.By != conversationReplyBy && wentOn(c, e) || gone
 	} else {
 		ix, keep := s.cardBack(v, e, now)
 		if ix != nil {
@@ -580,7 +583,7 @@ func (s *Service) backfillWork(ctx context.Context, v *workView, now time.Time) 
 				return
 			}
 			if c.HiddenByDirectory() || c.Assistant && !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c) || c.State != proto.StateUnread || c.Work != nil || now.Sub(c.UpdatedAt) > workBackfill ||
-				now.Sub(c.UpdatedAt) < settle || !full && (c.TurnError == "" || !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c)) {
+				now.Sub(c.UpdatedAt) < settle || !full && !turnErrorTransient(c) && !s.protectedQuotaWait(ctx, d.ID, c) {
 				continue
 			}
 			k := [2]string{d.ID, c.SessionID}

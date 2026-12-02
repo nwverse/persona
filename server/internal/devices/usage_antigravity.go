@@ -46,12 +46,21 @@ func antigravityAccountIdentity(a proto.UsageAccount) string {
 	return ""
 }
 
+func sameAntigravityAccountIdentity(a, b proto.UsageAccount) bool {
+	id := antigravityAccountIdentity(a)
+	return id != "" && id == antigravityAccountIdentity(b)
+}
+
 // sameProviderAccountConflict reports whether two samples of the same provider carry distinct explicit account
-// identities (either distinct cryptographic node AccountKeys, or distinct signed-in Antigravity emails/names of the
-// same kind). An unnamed/generic sample never conflicts here so rolling upgrades and generic external pools still reconcile.
+// identities (distinct cryptographic node AccountKeys, distinct emails a local collector reported, or distinct
+// signed-in Antigravity emails/names of the same kind). An unnamed/generic sample never conflicts here so rolling
+// upgrades and generic external pools still reconcile.
 func sameProviderAccountConflict(a, b proto.UsageAccount) bool {
 	if a.CodexAccountKey != "" && b.CodexAccountKey != "" && a.CodexAccountKey != b.CodexAccountKey {
 		return true
+	}
+	if ea, eb := usageDetailsEmail(a), usageDetailsEmail(b); ea != "" && eb != "" && ea != eb {
+		return true // two accounts a local collector named, even with a reset second in common
 	}
 	idA, idB := antigravityAccountIdentity(a), antigravityAccountIdentity(b)
 	if idA == "" || idB == "" || idA == idB {
@@ -267,6 +276,7 @@ func reconcileAntigravityUsage(accounts []proto.UsageAccount, now time.Time) []p
 				remote.Windows = slices.Clone(remote.Windows)
 			}
 			remote.Machines = uniqueSorted(slices.Concat(remote.Machines, a.Machines))
+			remote.MachineIDs = uniqueSortedMachineIDs(slices.Concat(remote.MachineIDs, a.MachineIDs))
 			if to.window < 0 {
 				remote.Windows = append(remote.Windows, w)
 			} else if reading.preferredTo(usageAccountReading(accounts[to.account], now)) {

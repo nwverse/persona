@@ -121,8 +121,14 @@ internal fun ChatPageReaderContent(
 ) {
     val horizontalPadding = pagePadding
     val res = LocalResources.current
-    // The closeout card takes the room under the top bar; the list then starts right under the card.
-    val padding = if (closeoutShown != null) PaddingValues(bottom = pagePaddingValues.calculateBottomPadding()) else pagePaddingValues
+    val branchView = LocalBranchView.current
+    val branchHistory = LocalBranchHistory.current
+    val inPlaceEdit = LocalInPlaceEdit.current
+    val showsBranchBanner = branchView?.banner != null || branchHistory?.loadingBranchId != null || branchHistory?.error != null
+    val detachedEdit = inPlaceEdit?.active?.takeIf { inPlaceEdit.hasDetachedOverlay(snapshot.items) }
+    val tailDisclosure = branchView?.tailDisclosure
+    // The closeout card or read-only branch banner takes the room under the top bar; the list then starts right below it.
+    val padding = if (closeoutShown != null || showsBranchBanner) PaddingValues(bottom = pagePaddingValues.calculateBottomPadding()) else pagePaddingValues
     val closeoutReplyId = remember(lines, closeoutShown != null) { if (closeoutShown != null) closeoutReplyId(lines) else null }
     val sourceFor = LocalOpeningMessageSource.current
     val externalSource = remember(session, renderStyle, sourceFor) {
@@ -151,9 +157,25 @@ internal fun ChatPageReaderContent(
     Column(Modifier.fillMaxSize()) {
         if (search.selected != null) ReturnChip { search.returnToOrigin(chatList) }
         search.notice?.let { Text(it, Modifier.padding(horizontal = horizontalPadding), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
+        if (showsBranchBanner && branchHistory != null) {
+            HistoryBranchBanner(
+                banner = branchView?.banner,
+                loading = branchHistory.loadingBranchId != null,
+                error = branchHistory.error,
+                onReturnToCurrent = branchHistory::returnToCurrent,
+                onRetry = branchHistory::retryLoad,
+                modifier = Modifier.padding(
+                    start = horizontalPadding,
+                    end = horizontalPadding,
+                    top = pagePaddingValues.calculateTopPadding() + Tokens.Space.s,
+                    bottom = Tokens.Space.xs,
+                ),
+            )
+        }
         closeoutShown?.let { closeout ->
             CloseoutCard(closeout, closeoutWork?.artifacts.orEmpty(), key.path, Modifier.padding(
-                start = horizontalPadding, end = horizontalPadding, top = pagePaddingValues.calculateTopPadding() + Tokens.Space.s))
+                start = horizontalPadding, end = horizontalPadding,
+                top = (if (showsBranchBanner) Tokens.Space.xs else pagePaddingValues.calculateTopPadding() + Tokens.Space.s)))
         }
         ChatReaderLayout(
             Modifier.weight(1f).then(if (foldsHeader) Modifier.nestedScroll(headerScroll) else Modifier),
@@ -170,6 +192,8 @@ internal fun ChatPageReaderContent(
                     chatList, snapshot.items, newestVisibleItem, readThrough, deferCount)
             },
         ) { listBottomInset ->
+            val sendFlight = LocalChatSendFlight.current
+            val listPlacementSpec = sendFlightListPlacementSpec(sendFlight)
             val outboxBubble: @Composable (OutboxMessage) -> Unit = { message ->
                 val delivery = composerDeliveries[message.clientMessageId]
                 val deliveryState = effectiveOutboxState(message.state, delivery?.state)
@@ -177,18 +201,22 @@ internal fun ChatPageReaderContent(
                 val onAction = onDeliveryAction?.let { action -> { messageAction: DeliveryAction -> action(message, messageAction) } }
                 val failed = deliveryState == DeliveryState.Rejected || deliveryState == DeliveryState.Refused
                 val receipt = sendReceipts.lastOrNull { it.clientMessageId == message.clientMessageId }
-                Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                val targetBounds = Modifier.sendFlightTargetBounds(sendFlight, message.clientMessageId)
+                Column(
+                    Modifier.sendFlightItem(sendFlight, message.clientMessageId),
+                    verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+                ) {
                     // Glass: iOS's bubble, its mark and small menu in place of the status line, which still says why
-                    // one did not go (#4339 C9); a delivery to check keeps the status line.
+                    // one did not go (#4339 C9); a delivery to check keeps the status line. Render raw message text so
+                    // contexts, files, quotes, and images match the transcript bubble with zero reflow on echo.
                     if (glass && drawsAsPendingBubble(deliveryState)) {
-                        // A forward keeps its block here: the bubble draws it as its card (#3901).
-                        val shown = if (carriesForward(message.text)) message.text else composerMessagePreview(message.text)
-                        OutboxBubble(shown, message.clientMessageId, deliveryState, busy,
-                            canSend = canSend, onAction = onAction)
+                        OutboxBubble(message.text, message.clientMessageId, deliveryState, busy,
+                            canSend = canSend, accepted = receipt?.processing == true,
+                            bubbleModifier = targetBounds, onAction = onAction)
                         if (failed) PendingBadge(PendingStatus.Refused, Modifier.align(Alignment.End),
                             reason = message.copy(error = delivery?.refusal?.code ?: message.error).refusalReason())
                     } else {
-                        UserBubble(message.text, message.clientMessageId, deliveryState)
+                        UserBubble(message.text, message.clientMessageId, deliveryState, bubbleModifier = targetBounds)
                         OutboxStatus(message.copy(state = deliveryState,
                             error = delivery?.refusal?.code ?: message.error),
                             busy = busy, onAction = onAction, receipt = receipt, canSend = canSend, onDetails = onStatusDetails)
@@ -206,22 +234,71 @@ internal fun ChatPageReaderContent(
                 bottom = listBottomInset + Tokens.Space.m.dense,
             )) {
                 errorLine?.let { error -> item(key = ERROR_ROW, contentType = ERROR_ROW) { ChatSystemLine(error, failed = true) } }
-                readyLine?.let { words -> item(key = READY_ROW, contentType = READY_ROW) { TypingLine(words) } }
+                readyLine?.let { words ->
+                    item(key = READY_ROW, contentType = READY_ROW) {
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            TypingLine(words)
+                        }
+                    }
+                }
+                if (tailDisclosure != null && branchHistory != null) {
+                    item(key = "branch-tail-disclosure", contentType = "branch-tail-disclosure") {
+                        RewoundTailDisclosureRow(
+                            disclosure = tailDisclosure,
+                            loading = branchHistory.loadingBranchId != null,
+                            onOpen = { branchHistory.openFirstTailBranch(snapshot.tailBranches) },
+                        )
+                    }
+                }
+                if (detachedEdit != null && inPlaceEdit != null) {
+                    item(key = "in-place-edit-detached-${detachedEdit.itemId}", contentType = "in-place-edit-detached") {
+                        when (val phase = detachedEdit.phase) {
+                            InPlaceEditPhase.Updating -> InPlaceEditUpdatingBubble(detachedEdit.draftText)
+                            is InPlaceEditPhase.SendFailed -> InPlaceEditSendFailedBubble(
+                                text = detachedEdit.draftText,
+                                error = phase.error,
+                                onRetrySend = inPlaceEdit::retrySend,
+                                onDismiss = inPlaceEdit::dismissSendFailure,
+                            )
+                            is InPlaceEditPhase.Editing -> Unit
+                        }
+                    }
+                }
                 // Newest at the bottom (reverse layout). A failed send sits above the first line written after it.
                 heldRows.asReversed().forEach { row ->
-                    item(key = "held-${row.id}", contentType = "held") { HeldAgentBubble(row, heldActions, canSend, onNotice) }
+                    item(key = "held-${row.id}", contentType = "held") {
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            HeldAgentBubble(row, heldActions, canSend, onNotice)
+                        }
+                    }
                 }
                 undeliveredRows.asReversed().forEach { row ->
                     item(key = "undelivered-${row.id}", contentType = "undelivered") {
-                        UndeliveredBubble(row, glass, row.id in undeliveredBusy, canSend,
-                            if (onUndeliveredAction == null) null else ({ action -> onUndeliveredAction(row, action) }))
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            UndeliveredBubble(row, glass, row.id in undeliveredBusy, canSend,
+                                if (onUndeliveredAction == null) null else ({ action -> onUndeliveredAction(row, action) }))
+                        }
                     }
                 }
                 placed.rest.asReversed().forEach { message ->
-                    item(key = "outbox-${message.clientMessageId}", contentType = "outbox") { outboxBubble(message) }
+                    item(key = "outbox-${message.clientMessageId}", contentType = "outbox") {
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            outboxBubble(message)
+                        }
+                    }
                 }
-                pendingDay?.let { day -> item(key = PENDING_DAY_ROW, contentType = "day") { DayLine(day, Modifier.testTag("chat-pending-day")) } }
+                pendingDay?.let { day ->
+                    item(key = PENDING_DAY_ROW, contentType = "day") {
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            DayLine(day, Modifier.testTag("chat-pending-day"))
+                        }
+                    }
+                }
                 val transcriptLine: @Composable (ChatLine) -> Unit = { line ->
+                    val transcriptClientMsgId = (line as? ChatLine.Row)
+                        ?.takeIf { it.row.type == "user" }
+                        ?.row?.item?.item?.clientMsgId
+                    Box(Modifier.fillMaxWidth().sendFlightItem(sendFlight, transcriptClientMsgId, allowFallbackRise = false)) {
                     ChatSearchHighlight(search, line.contentKey) {
                         androidx.compose.runtime.CompositionLocalProvider(LocalAssistantTaskHost provides taskHost,
                             LocalTurnErrorFixAction provides fixModel, LocalTurnErrorModelActions provides turnModelActions,
@@ -255,16 +332,21 @@ internal fun ChatPageReaderContent(
                                 closeoutReply = closeoutReplyId, hideTaskPrompts = foldsBackground, onTerminal = onTerminal)
                         }
                     }
+                    }
                 }
                 if (interleavedRows == null) {
                     items(lines, key = ChatLine::contentKey, contentType = ChatLine::contentType) { line ->
-                        transcriptLine(line)
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            transcriptLine(line)
+                        }
                     }
                 } else {
                     items(interleavedRows, key = TranscriptListRow::key, contentType = TranscriptListRow::contentType) { row ->
-                        when (row) {
-                            is TranscriptListRow.Line -> transcriptLine(row.line)
-                            is TranscriptListRow.Outbox -> outboxBubble(row.message)
+                        Box(Modifier.fillMaxWidth().animateItem(fadeInSpec = null, placementSpec = listPlacementSpec, fadeOutSpec = null)) {
+                            when (row) {
+                                is TranscriptListRow.Line -> transcriptLine(row.line)
+                                is TranscriptListRow.Outbox -> outboxBubble(row.message)
+                            }
                         }
                     }
                 }
@@ -279,13 +361,13 @@ internal fun ChatPageReaderContent(
             }
             val settling = snapshot.loading || projectedFrom == null || (snapshot.items.isNotEmpty() && projectedFrom !== snapshot.items)
             val readerPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = listBottomInset)
-            if (settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty()) {
+            if (settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && detachedEdit == null) {
                 // An Agent's chat on Glass: iOS's skeleton rows where its newest lines will be; Brief and Board keep the spinner.
                 if (glass && agentChat) ChatSkeleton(Modifier.align(Alignment.BottomCenter).padding(start = horizontalPadding, end = horizontalPadding,
                     bottom = listBottomInset + Tokens.Space.m))
                 else JLoading(Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding))
             }
-            else if (!settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && snapshot.error == null && earlierEngines == null)
+            else if (!settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && detachedEdit == null && snapshot.error == null && earlierEngines == null)
                 JEmptyState(stringResource(R.string.chat_screen_empty_title),
                     emptyChatHint(res, session, machineName, readOnly),
                     Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding))

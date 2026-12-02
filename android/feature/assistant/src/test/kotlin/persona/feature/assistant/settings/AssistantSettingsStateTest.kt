@@ -4,6 +4,7 @@ import persona.core.contracts.Machine
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AgentSkill
 import persona.core.contracts.api.AssistantRefused
@@ -84,6 +85,8 @@ class AssistantSettingsStateTest {
                     else -> config.autoSupervisionMessages
                 },
                 memoryExtensionStandingBytes = update.memoryExtensionStandingBytes ?: config.memoryExtensionStandingBytes,
+                memoryDreaming = update.memoryDreaming ?: config.memoryDreaming,
+                orchestrationPolicy = update.orchestrationPolicy ?: config.orchestrationPolicy,
             )
             return updateAnswer?.invoke(update) ?: config
         }
@@ -843,6 +846,93 @@ class AssistantSettingsStateTest {
         api.fail = true
         state.setStandingMemoryBytes(StandingMemoryBytes.Kb16)
         assertEquals(StandingMemoryBytes.Kb8, state.state.value.config?.memoryExtensionStandingBytes)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun memoryDreamingConfirmsEchoAndRejectsUnconfirmedOrAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setMemoryDreaming(true)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", memoryDreaming = false)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(false, state.state.value.config?.memoryDreaming)
+
+        state.setMemoryDreaming(true)
+        assertEquals(listOf(AssistantConfigUpdate(memoryDreaming = true)), api.updates)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps true and sets error notice.
+        api.updateAnswer = { api.config.copy(memoryDreaming = true) }
+        state.setMemoryDreaming(false)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_memory_dreaming_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also fails confirmation without mutating the confirmed value.
+        api.updateAnswer = { api.config.copy(manager = "other", memoryDreaming = false) }
+        state.setMemoryDreaming(false)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Refusal leaves true unchanged.
+        api.updateAnswer = null
+        api.fail = true
+        state.setMemoryDreaming(false)
+        assertEquals(true, state.state.value.config?.memoryDreaming)
+        assertTrue(state.state.value.notice?.error == true)
+    }
+
+    @Test fun orchestrationPolicyConfirmsEchoAndRejectsUnconfirmedUnknownOrAbsent() = runTest {
+        val absentApi = FakeApi()
+        val absentState = AssistantSettingsState(absentApi, Zone())
+        absentState.load()
+        absentState.setOrchestrationPolicy(OrchestrationPolicy.ModelLed)
+        assertTrue(absentApi.updates.isEmpty())
+
+        val api = FakeApi().apply {
+            config = config.copy(manager = "assistant", orchestrationPolicy = OrchestrationPolicy.Guided)
+        }
+        val state = AssistantSettingsState(api, Zone())
+        state.load()
+        assertEquals(OrchestrationPolicy.Guided, state.state.value.config?.effectiveOrchestrationPolicy)
+
+        // Unknown / invalid value is ignored without sending a request.
+        state.setOrchestrationPolicy(OrchestrationPolicy.Unknown("bogus"))
+        assertTrue(api.updates.isEmpty())
+
+        // Valid switch writes only orchestration_policy and updates on confirmed echo.
+        state.setOrchestrationPolicy(OrchestrationPolicy.ModelLed)
+        assertEquals(listOf(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.ModelLed)), api.updates)
+        assertEquals(OrchestrationPolicy.ModelLed, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertNull(state.state.value.notice)
+
+        // Unconfirmed echo keeps ModelLed and sets error notice.
+        api.updateAnswer = { api.config.copy(orchestrationPolicy = OrchestrationPolicy.ModelLed) }
+        state.setOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(OrchestrationPolicy.ModelLed, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+        assertEquals(res.getString(persona.feature.assistant.R.string.assistant_settings_orchestration_policy_unconfirmed),
+            state.state.value.notice?.shown)
+
+        // Manager mismatch also fails confirmation without mutating the confirmed value.
+        api.updateAnswer = { api.config.copy(manager = "other", orchestrationPolicy = OrchestrationPolicy.Guided) }
+        state.setOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(OrchestrationPolicy.ModelLed, state.state.value.config?.effectiveOrchestrationPolicy)
+        assertTrue(state.state.value.notice?.error == true)
+
+        // Refusal leaves ModelLed unchanged.
+        api.updateAnswer = null
+        api.fail = true
+        state.setOrchestrationPolicy(OrchestrationPolicy.Guided)
+        assertEquals(OrchestrationPolicy.ModelLed, state.state.value.config?.effectiveOrchestrationPolicy)
         assertTrue(state.state.value.notice?.error == true)
     }
 }

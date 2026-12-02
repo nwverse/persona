@@ -113,11 +113,12 @@ func (s *Service) saveCall(ctx context.Context, st urgentStore, c db.UrgentCall)
 }
 
 // urgentMissed: nobody answered c's ring. The first ring of a matter rings again after the retry wait; the second
-// falls back to a P0 push and reminders. A test call just ends.
+// falls back to a P0 push and reminders. A test call just ends, and so does a review meeting's (the weekly-review
+// module tells the owner, #19127).
 func (s *Service) urgentMissed(ctx context.Context, st urgentStore, c db.UrgentCall, now time.Time) {
 	c.State = callMissed
 	switch {
-	case c.Why == urgentWhyTest:
+	case c.Why == urgentWhyTest || c.Why == urgentWhyReview:
 		c.NextAt, c.Step = nil, ""
 		s.saveCall(ctx, st, c)
 	case c.Attempt == 1:
@@ -238,7 +239,7 @@ func (s *Service) reportCall(ctx context.Context, st urgentStore, id string, r c
 }
 
 // callAfter is c after report r (nil: no change), and whether the matter is pushed now (declined: the owner still has
-// to settle it).
+// to settle it; a review meeting's call is the weekly-review module's to follow up).
 func callAfter(c db.UrgentCall, r callReport, now time.Time) (*db.UrgentCall, bool, error) {
 	switch r.state {
 	case callAnswered:
@@ -258,7 +259,7 @@ func callAfter(c db.UrgentCall, r callReport, now time.Time) (*db.UrgentCall, bo
 			return nil, false, errCallState
 		}
 		c.State, c.NextAt, c.Step = callDeclined, nil, ""
-		return &c, c.Why != urgentWhyTest, nil
+		return &c, c.Why != urgentWhyTest && c.Why != urgentWhyReview, nil
 	case callMissed:
 		if c.State != callRinging {
 			return nil, false, nil // already counted missed, answered elsewhere, cancelled

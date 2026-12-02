@@ -136,6 +136,7 @@ const (
 	usage     = "personad tool: a connector's tools from the assistant's shell, through the Persona hub\n  " + usageTool + "\n  " + usageCLI +
 		"\n  from an Agent's pane: its own tools (task_spawn, todo_decisions, a task leader's task_plan, …), as its MCP server calls them" +
 		"\n  a2a_sessions, a2a_read, a2a_send, a2a_get, a2a_report, a2a_cancel: communicate through Persona A2A" +
+		"\n  onepassword_vaults, onepassword_search, onepassword_item: read-only 1Password metadata (no values, no desktop prompts)" +
 		"\n  personad tool secret_store --from-file <private metadata manifest | ->: phone-approved encrypted writes from local field files"
 )
 
@@ -247,6 +248,9 @@ func commandLine(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	}
 	res, err := call(ctx, conn+"_cli", in)
 	if err != nil {
+		if timedOut(ctx, err) {
+			return out.fail(exitUnavailable, noAnswer(conn+"_cli", callTimeout, false), 0)
+		}
 		return out.unreachable(ctx, err)
 	}
 	if res.IsError {
@@ -276,13 +280,22 @@ func commandLine(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if p.Call == nil || p.Call.Tool == "" {
 		return out.fail(exitFailed, conn+"_cli named no tool to call", 0)
 	}
-	toolArgs := p.Call.Args
-	if len(toolArgs) == 0 {
+	toolArgs := bytes.TrimSpace(p.Call.Args)
+	if len(toolArgs) == 0 || bytes.Equal(toolArgs, []byte("null")) {
 		toolArgs = json.RawMessage(`{}`)
 	}
-	res, err = call(ctx, p.Call.Tool, toolArgs)
+	if mistake := argsMistake(toolArgs); mistake != "" {
+		return out.fail(exitFailed, conn+"_cli planned invalid arguments: "+mistake, 0)
+	}
+	wait, read := deadline(p.Call.Tool)
+	callCtx, stop := context.WithTimeout(ctx, wait)
+	defer stop()
+	res, err = call(callCtx, p.Call.Tool, json.RawMessage(toolArgs))
 	if err != nil {
-		return out.unreachable(ctx, err)
+		if timedOut(callCtx, err) {
+			return out.fail(exitUnavailable, noAnswer(p.Call.Tool, wait, read), 0)
+		}
+		return out.unreachable(callCtx, err)
 	}
 	text := firstText(res)
 	if res.IsError {
@@ -294,12 +307,14 @@ func commandLine(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return exitOK
 	}
 	shown, err := call(ctx, conn+"_cli", map[string]any{"render": p.Render, "result": text})
-	if err != nil || shown.IsError {
-		why := firstText(shown)
-		if err != nil {
-			why = err.Error()
+	if err != nil {
+		if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return out.unreachable(ctx, err)
 		}
-		return out.fail(exitFailed, "the answer could not be shown as text: "+why, 0)
+		return out.fail(exitFailed, "the answer could not be shown as text: "+err.Error(), 0)
+	}
+	if shown.IsError {
+		return out.fail(exitFailed, "the answer could not be shown as text: "+firstText(shown), 0)
 	}
 	var page struct {
 		Stdout string `json:"stdout"`
@@ -320,6 +335,9 @@ func formatFlag(args []string) (format string, words []string, mistake string) {
 	format = "json"
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
+		case a == "--":
+			words = append(words, args[i:]...)
+			return format, words, mistake
 		case a == "--format" && i+1 < len(args):
 			format = args[i+1]
 			i++

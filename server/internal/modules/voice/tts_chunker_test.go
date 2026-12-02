@@ -288,3 +288,53 @@ func TestTTSChunkerFlushAndWhitespaceOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestTTSChunkerMarkdownLinkLabelsIntact(t *testing.T) {
+	t.Run("weak pause inside link label does not sever link", func(t *testing.T) {
+		c := newTTSChunker(defaultTTSChunkerConfig())
+		got := feedChunker(c, "Check out [Hello, world](https://tts.example.com/guide) now.")
+		want := []string{"Check out Hello, world now."}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("strong punctuation mid-label does not sever link", func(t *testing.T) {
+		c := newTTSChunker(defaultTTSChunkerConfig())
+		got := feedChunker(c, "See [What's new? User guide](https://tts.example.com/guide) today. Done.")
+		want := []string{"See What's new? User guide today.", "Done."}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("streamed boundary inside label and between bracket and paren", func(t *testing.T) {
+		c := newTTSChunker(defaultTTSChunkerConfig())
+		got := feedChunker(c, "Read [Click ", "here!]", "(https://tts.example.com/a?b=1) today. Thanks!")
+		want := []string{"Read Click here! today.", "Thanks!"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("length cap inside link label cuts before opening bracket", func(t *testing.T) {
+		c := newTTSChunker(defaultTTSChunkerConfig())
+		got := feedChunker(c, "Let me tell you a very detailed story about [the four changing seasons](https://tts.example.com/story) today.")
+		for _, p := range got {
+			if strings.Contains(p, "[") || strings.Contains(p, "tts.example.com") {
+				t.Fatalf("link severed into piece %q (all=%#v)", p, got)
+			}
+		}
+		if joined := strings.Join(got, " "); joined != "Let me tell you a very detailed story about the four changing seasons today." {
+			t.Fatalf("joined = %q (pieces=%#v)", joined, got)
+		}
+	})
+
+	t.Run("plain brackets not followed by paren still allow early cut", func(t *testing.T) {
+		c := newTTSChunker(defaultTTSChunkerConfig())
+		got := c.Push("[注意：请先保存文件，然后再继续] 谢谢。")
+		if len(got) == 0 || !strings.HasPrefix(got[0], "[注意：请先保存文件，") {
+			t.Fatalf("expected early weak cut inside plain non-link brackets, got %#v", got)
+		}
+	})
+}
