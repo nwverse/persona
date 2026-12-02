@@ -141,7 +141,18 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool) {
 		}
 		s.logicalChanged()
 	}
-	setSettings(t, s, func(cfg *Settings) { cfg.OrchestrationPolicy = orchestrationModelLed })
+	change := make(chan directionSettingCall, 1)
+	go func() {
+		change <- callDirectionSetting(s, "main-chat", `{"action":"set","key":"assistant.leader_acceptance_prompt","value":"Verify the current artifacts against each criterion."}`)
+	}()
+	card, ok := awaitCard(s)
+	if !ok {
+		t.Fatal("the lead guidance change did not request approval")
+	}
+	answerDirectionSettingCard(t, s, card.ID, true)
+	if result := waitDirectionSetting(t, change); result.isErr {
+		t.Fatalf("saving the lead guidance failed: %s", result.text)
+	}
 	var policies []string
 	f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
 		var p struct {
@@ -179,8 +190,8 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool) {
 	if policies[0] != want {
 		t.Error("the first input did not use the prepared supervisor policy")
 	}
-	if policies[1] == want || policies[1] == "" {
-		t.Error("the next input did not use the newly selected supervisor policy")
+	if !strings.Contains(policies[1], "Verify the current artifacts against each criterion.") {
+		t.Error("the next input did not use the approved lead guidance")
 	}
 }
 
