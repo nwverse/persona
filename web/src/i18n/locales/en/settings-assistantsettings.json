@@ -1,6 +1,6 @@
 {
   "idle_auto_rotate": "Auto-rotate main chat",
-  "idle_auto_rotate_hint": "Archive the main chat when it is idle and has reached its turn or age limit. The next chat keeps the available summary and recent messages.",
+  "idle_auto_rotate_hint": "When the main chat is idle and has reached its turn or age limit, Persona archives it and carries the available summary and recent messages into a new main chat.",
   "idle_auto_rotate_clear": "Use /clear when you want to start from scratch.",
   "idle_auto_rotate_minutes": "Minimum idle time (minutes)",
   "idle_auto_rotate_minutes_hint": "Time since the chat’s last activity.",
