@@ -69,6 +69,7 @@ func (s *Service) retireDetachedRetry(k [2]string, now time.Time) (*db.SessionWo
 			delete(s.work.gone, current.InteractionID)
 			retired.Work = proto.WorkState{TurnAt: current.TurnAt}
 			retired.WakeAt, retired.InteractionID, retired.Retries = nil, "", 0
+			retired.RateLimitRetries, retired.RateLimitLauncher = 0, ""
 		case current.WakeAt != nil || current.InteractionID != "" || current.Work.RetiredAt != nil:
 			return nil, ""
 		}
@@ -345,7 +346,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			if retired, recovered := retiredRetry(c, last); recovered {
 				last = retired
 			} else {
-				last.Retries = 0
+				last.Retries, last.RateLimitRetries, last.RateLimitLauncher = 0, 0, ""
 			}
 			s.putWork(ctx, last)
 		}
@@ -450,11 +451,14 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		if !s.putTriageWork(e, generation) {
 			return
 		}
-	} else if tryBackup {
+	} else if tryBackup || stoppedOnTransientRateLimit(c, e.Work) {
 		if !s.putTriageWork(e, generation) {
 			return
 		}
-		s.tryGatewayFallback(ctx, machine, c)
+		if tryBackup {
+			s.tryGatewayFallback(ctx, machine, c)
+		}
+		s.settleRateLimitStop(ctx, c, e)
 	} else {
 		s.putWork(ctx, e)
 	}
@@ -511,6 +515,9 @@ func carryCounts(e *db.SessionWork, last db.SessionWork, c proto.Session) {
 		if !desyncCarries(c, last.Work.Wait) {
 			e.Retries = 0
 		}
+		if w.On == proto.WaitTransient && transientRateLimited(c) && last.RateLimitLauncher == c.Launcher {
+			e.RateLimitRetries, e.RateLimitLauncher = last.RateLimitRetries, last.RateLimitLauncher
+		}
 	}
 }
 
@@ -546,7 +553,7 @@ func triageRules(c proto.Session, loc *time.Location, l i18n.Lang) (w *proto.Wor
 	if c.PendingInteractions > 0 || c.Status == proto.StatusBlocked {
 		return nil, "", true
 	}
-	if e := c.TurnError; e != "" {
+	if e := c.TurnError; e != "" || transientRateLimited(c) {
 		if proto.UnrecoverableTurnErrorCode(e) != "" || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
 			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser,
 				Line: workT(l, "conversation_invalid")}, "rule", false
@@ -567,7 +574,9 @@ func triageRules(c proto.Session, loc *time.Location, l i18n.Lang) (w *proto.Wor
 		}
 		if turnErrorTransient(c) {
 			line := workT(l, "transient_retrying")
-			if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable {
+			if transientRateLimited(c) {
+				line = workT(l, "rate_limit_retrying")
+			} else if c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable {
 				line = clip(oneLine(workT(l, "upstream_unavailable_retrying", i18n.Args{"error": e})), 120)
 			} else if runtimeStepDesync(c) {
 				line = workT(l, "runtime_step_desync_retrying")
@@ -667,7 +676,7 @@ func turnErrorTransient(c proto.Session) bool {
 	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped:
 		return false
 	}
-	return transientError(c.TurnError)
+	return transientRateLimited(c) || transientError(c.TurnError)
 }
 
 // transientError: a model API error worth a "Continue" (the service failed for a moment), not one the user must fix
@@ -689,7 +698,21 @@ func transientError(text string) bool {
 	return modelretry.Temporary(text)
 }
 
-// rateLimitError: a transient error that is a rate limit (429): its "Continue" waits longer (retryBackoff).
+// transientRateLimited is a request throttle eligible for backoff, outside the
+// subscription reset and account pool recovery policies.
+func transientRateLimited(c proto.Session) bool {
+	switch c.TurnErrorKind {
+	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped, proto.TurnErrorUnrecoverable:
+		return false
+	}
+	if c.TurnErrorResetsAt != nil || c.TurnErrorResumes || modelretry.AccountExhausted(c.TurnError) ||
+		modelretry.Permanent(c.TurnError) || runtimeStepDesync(c) {
+		return false
+	}
+	return c.TurnErrorCode == proto.TurnErrorRateLimited || rateLimitError(c.TurnError)
+}
+
+// rateLimitError recognizes rate-limit text from runtimes that do not provide a code.
 func rateLimitError(text string) bool {
 	return modelretry.RateLimited(text)
 }

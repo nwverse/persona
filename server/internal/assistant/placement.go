@@ -231,9 +231,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	launcher := s.startLauncher(ctx, t.Launcher)
 	lim := s.withPoolLimit(ctx, s.limitsFor(ctx, t.Machine, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
 	if stage == placementReport {
-		s.admission.mu.Lock()
-		s.placementViolationLocked(placementOf(ctx), t.Machine, direction, lim)
-		s.admission.mu.Unlock()
+		s.placementViolation(ctx, t.Machine, direction, lim)
 		return nil, nil
 	}
 	if stage == placementPreflight {
@@ -252,19 +250,36 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	}
 	if stage == placementPlan && t.canReroute() && !sharedAdmissionLimit(violation) {
 		if from, ok := s.machineByName(ctx, t.Machine); ok {
+			firstBlocked := ""
 			for _, alt := range s.rankedAdmissionMachines(ctx, from.ID, nil) {
 				if !s.admissionRerouteCompatible(ctx, *t, from, alt, launcher) {
 					continue
 				}
 				altLimits := s.withPoolLimit(ctx, s.limitsFor(ctx, alt.ID, direction, t.Project, cfg).withLauncher(cfg, launcher), t.Pool, launcher)
-				release, refused := s.claimIfAllowed(ctx, alt.ID, direction, altLimits)
-				if refused == nil {
-					s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
-					return release, nil
+				verdict, hasVerdict := s.currentPlacementMachineVerdict(alt.ID, s.placementNow())
+				var refused *i18n.Message
+				if hasVerdict && verdict.Level == placementMachineVerdictBlocked && t.placementForceReason() == "" {
+					placementOf(ctx).hit(alt.ID, "machine_blocked_by_scheduler", nil)
+					refused = s.placementViolation(ctx, alt.ID, direction, altLimits)
+					if refused == nil {
+						firstBlocked = firstNonEmpty(firstBlocked, alt.ID)
+					}
+				} else {
+					var release func()
+					release, refused = s.claimIfAllowed(ctx, alt.ID, direction, altLimits)
+					if refused == nil {
+						s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
+						return release, nil
+					}
 				}
-				if sharedAdmissionLimit(refused) {
-					violation = refused
-					break
+				if refused != nil && sharedAdmissionLimit(refused) {
+					return nil, s.admissionRefused(ctx, t.Machine, direction, refused)
+				}
+			}
+			// Only a block that prevents placement produces a scheduler refusal and audit.
+			if firstBlocked != "" {
+				if err := s.enforcePlacementMachineVerdict(ctx, t, firstBlocked, false); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -278,10 +293,6 @@ func sharedAdmissionLimit(violation *i18n.Message) bool {
 
 func (s *Service) admissionRerouteCompatible(ctx context.Context, task PlanTask, from, alt Device, launcher string) bool {
 	p := placementOf(ctx)
-	if verdict, ok := s.currentPlacementMachineVerdict(alt.ID, s.placementNow()); ok && verdict.Level == placementMachineVerdictBlocked {
-		p.hit(alt.ID, "machine_blocked_by_scheduler", nil)
-		return false
-	}
 	if !s.taskRerouteWorkspace(ctx, task, from, alt) {
 		return false
 	}

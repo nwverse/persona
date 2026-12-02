@@ -755,6 +755,12 @@ func (s *Service) claimIfAllowed(ctx context.Context, machineID, direction strin
 	}, nil
 }
 
+func (s *Service) placementViolation(ctx context.Context, machine, direction string, lim admissionLimits) *i18n.Message {
+	s.admission.mu.Lock()
+	defer s.admission.mu.Unlock()
+	return s.placementViolationLocked(placementOf(ctx), machine, direction, lim)
+}
+
 // placementViolationLocked runs the same lines for a reservation and a report. The
 // first refusal still determines the queue and the error seen by the caller.
 func (s *Service) placementViolationLocked(p *placement, machine, direction string, lim admissionLimits) *i18n.Message {

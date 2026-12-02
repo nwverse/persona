@@ -3680,7 +3680,8 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   until the hub has it. The hub's `ack` drops what it covers, never past the start of a hole: a gap the hub names in
   `ready.gaps`, or the stretch a reconnect after a long outage skips with `seek`. Holes go up over
   `PUT /api/v1/recordings/{id}/audio?at=` (contiguous runs, at most 300 seconds a request) while the meeting goes on, so
-  little stays kept. **End** sends what is kept before the complete upload (the hub's final pass starts once a complete
+  little stays kept. Kept sound is read and sent 300 seconds at a time, never loaded whole (an outage can keep hours of
+  it); finishing later forgets each window once it went up, so a try that fails goes on from there. **End** sends what is kept before the complete upload (the hub's final pass starts once a complete
   recording has no gap left, and audio it never got is no gap) and forgets it. Closing the tab ends the meeting there
   only when the hub holds all of it (the link up, nothing still going out, no hole: `end`, and the complete upload with
   `keepalive`, `leaveRecording`); otherwise it is left uncompleted, which the hub waits 12 hours for. A meeting this
