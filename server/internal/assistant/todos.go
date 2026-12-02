@@ -57,13 +57,18 @@ type TodoAgent struct {
 }
 
 type Todo struct {
-	assistantwire.TodoCategoryAssignment            // legacy To-dos read metadata, filled in only for the owner
-	ID                                   string     `json:"id"`
-	Title                                string     `json:"title"`
-	Notes                                string     `json:"notes"`
-	DoneAt                               *time.Time `json:"done_at"`
-	CreatedAt                            time.Time  `json:"created_at"`
-	UpdatedAt                            time.Time  `json:"updated_at"`
+	assistantwire.TodoCategoryAssignment // legacy To-dos read metadata, filled in only for the owner
+	criterionObservations                []assistantwire.CriterionArtifact
+
+	// GoalReview is read-only. Null clears an earlier goal projection when scope gains formal criteria.
+	GoalReview *assistantwire.TodoGoalReview `json:"goal_review"`
+
+	ID        string     `json:"id"`
+	Title     string     `json:"title"`
+	Notes     string     `json:"notes"`
+	DoneAt    *time.Time `json:"done_at"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 	// Origin: the assistant conversation that opened it as a task; PlanID: the plan it came from (#930,
 	// docs/assistant/unified-entry.md). Empty for a todo made by hand.
 	Origin string `json:"origin,omitempty"`
@@ -506,6 +511,24 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 		}
 	}
 
+	needsObservations := false
+	for _, task := range tmap {
+		if len(registeredDeliverables(*task)) > 0 {
+			needsObservations = true
+			break
+		}
+	}
+	if needsObservations {
+		observations, observationErr := s.criterionObservationRows(ctx)
+		if observationErr != nil {
+			return observationErr
+		}
+		for id, rows := range observations {
+			if task := tmap[id]; task != nil {
+				task.criterionObservations = rows
+			}
+		}
+	}
 	b.todos = tmap
 	b.childrenByTodo, b.closedByRelation = nil, nil
 	for _, todo := range tmap {
@@ -887,6 +910,7 @@ func copyTodoLocked(t *Todo) Todo {
 			out.Agents[i].DismissedAt = &da
 		}
 	}
+	out.criterionObservations = slices.Clone(t.criterionObservations)
 	out.Supervision = t.Supervision.clone()
 	if t.Thread != nil {
 		th := *t.Thread
@@ -967,6 +991,8 @@ func formatTodo(t Todo) Todo {
 		out.Supervision = out.Supervision.clone()
 		out.Supervision.State = "" // its old review stays in history; only a fresh review may ask the owner again
 	}
+	out.Supervision = out.Supervision.clone()
+	projectCriterionReviews(&out)
 	return out
 }
 
@@ -1157,6 +1183,7 @@ func hubClosedTask(t *Todo) bool {
 var errTodosUnavailable = errors.New("todos service unavailable")
 
 func (s *Service) todoRoutes() {
+	s.criterionReviewRoutes()
 	s.todoCategoryRoutes()
 	s.todoImageRoutes()
 	s.todoRepositoryRoutes()

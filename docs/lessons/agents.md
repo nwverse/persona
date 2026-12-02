@@ -1584,6 +1584,13 @@ can appear in the transcript before ACP streams more output. Keep checking backg
 settlement, and count each exported report once. A worker replacement stops every conversation on that process,
 so both the immediate recovery and the next request must check all loaded sessions before replacing it.
 
+## Active Antigravity turns can exhaust the transcript cache (#21350)
+
+Measure transcript bytes read as well as disk I/O. Repeated reads from the page cache still spend CPU on parsing and
+hashing. Share one export snapshot within a poll, and reuse wake detection while its steps are unchanged. Give active
+exports priority within the parsed-history weight limit so the session inventory cannot evict them on each refresh.
+Keep the periodic prefix verification and recheck the export when the watchdog expires.
+
 ## Antigravity model directories and ACP acknowledgements (#3716)
 
 Native model availability changes independently of Persona releases. Discover the authenticated CLI catalog and use its
@@ -2115,6 +2122,16 @@ context. Preserve request sampling time from the transcript and compare it with 
 boundaries. A valid below-threshold sample must suppress every output, step, and byte fallback.
 
 Automatic origin must cross the real `state.put` database adapter, SQL storage, and `state.load` boundary. A node-only JSON round trip can pass while the adapter drops the provenance on every restart. Test both the database round trip and historical display after reload; keep omitted older-peer fields distinct from explicit clearing.
+
+
+## A history scan gap is not a live turn transition (#19589)
+
+When the bounded Codex home scan cannot finish, keep known display metadata (including context and revision), but
+rebuild turn status and operations from the unique ready app-server owner using its current parent/join/turn policy.
+Replacing that owner with an unknown row made both the work indicator and composer controls oscillate. Never copy
+cached permissions: a disconnected, provisional or ambiguous owner still yields unknown with no controls, even when
+the cached row could send or open a terminal. Cover working, blocked, done, idle, ownership refusal, child/unjoined
+restrictions and the single-row invariant in the blocked-index regression.
 
 ## Keep unavailable launchers visible without making them startable
 

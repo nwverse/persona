@@ -1,0 +1,9 @@
+package assistantwire
+
+func init() {
+	Routes = append(Routes,
+		"GET /api/v1/todos/{id}/deliverables",
+		"POST /api/v1/todos/{id}/criteria/review",
+		"POST /api/v1/todos/{id}/evidence/refresh",
+	)
+}

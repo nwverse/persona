@@ -1,5 +1,29 @@
 # Lessons: web UI and interactions
 
+## A terminal already opened owns its connection state (#19589)
+
+A pane inventory read can fail while keeping its cached layout, and a session refresh can briefly project a live
+Agent as history. Recomputing the active view from either answer unmounted xterm, exposed Chat, then rebuilt the
+terminal when the metadata recovered. Keep the opened terminal mounted until the user leaves it; let its feed show
+a disconnect. Test the real ChatView across inventory loss, capability loss, recovery and an explicit switch to Chat,
+asserting the same terminal element survives. An explicit `view=term` cold visit stays on Terminal unavailable until
+capabilities arrive, rather than silently showing Chat. This preserves presentation, never grants input authority.
+
+## Repository evidence has one identity across sources (#21008)
+
+A registered link and a PR snapshot can describe the same repository item even when their kind, computer or path
+metadata differs. Deduplicate that identity before rendering products; choose the latest dated observation and preserve
+terminal merge facts. Keep report query strings distinct. A failed image thumbnail keeps its file-preview action and
+one caption, following the existing document-card fallback, rather than exposing broken-image alternate text.
+
+A manager handler is not reachable through the hub until its pattern is in `assistantwire.Routes`. Register evidence
+refresh beside criterion review, keep its route-scope snapshot full-device-only, and test the real hub-to-manager
+relay as well as the manager handler. A component refresh test alone cannot catch a missing relay registration.
+
+Evidence IDs and observed states belong to the wire schema: use shared `x-id` definitions and a named closed state
+set, then regenerate the Go and TypeScript contracts. Check legacy JSON bytes, omitted fields and unknown future
+observation round trips before updating callers; adding a weak-type exception does not repair the contract.
+
 ## Worktree creation must not require a secure context (#21315)
 
 LAN HTTP pages have `crypto.getRandomValues` but may not have `crypto.subtle`.
@@ -1829,6 +1853,29 @@ and use the existing message outline when the passage cannot be matched in the d
 ## Keep active rolling text in flex flow inside `<button>`
 
 In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
+
+## Reconcile queue ownership when dispatch metadata arrives (#20181)
+
+A queue push can arrive before a local send learns the queue that preceded its POST. Revisit unmatched server rows
+when the local candidates change, even if the queue snapshot is unchanged. Compare occurrence counts with the queue
+at dispatch so an older equal message never settles a new send. Transcript reconciliation must also inspect every
+loaded user segment: background supervision can push a real message beyond an arbitrary tail window before React
+observes its echo. Preserve exact `client_msg_id` matches and one-copy-per-send matching for untagged transcripts.
+
+Optimistic reconciliation does not reconcile two transcript records for the same send. When an accepted input is
+replayed under a different record ID, render its latest `client_msg_id`-owned record once, keeping its full set of
+blocks and the earlier work. Keep the transport items unchanged for history coverage. Never deduplicate historical
+inputs by their visible text: two deliberate sends can contain the same quote and comment. A browser sample that
+only observes a pending bubble becoming one history row does not exercise transcript-to-transcript replay; record
+both transcript IDs and their client message IDs before attributing a reported duplicate to that path.
+
+### Quote headings are not send identities
+
+A comment starts with a shared heading and selected passage. Matching only the first twelve normalized characters
+can bind a later comment to an older unmatched send, leaving the actual send as a second optimistic bubble. Compare
+every available normalized character while preserving prefix compatibility for clipped records and pages. Exercise
+the node receipt binding as well as the Web projection: client-side reconciliation correctly rejects an authoritative
+tag naming a different send, so removing that identity check would hide independent messages.
 
 ## Targeted quota checks must not fan out to other collectors (#19387)
 
