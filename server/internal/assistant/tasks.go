@@ -1468,11 +1468,16 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusNotFound, errNoSuchConversation)
 			return
 		}
+		window, err := s.feedClearWindow(r.Context(), r.PathValue("id"), query.Get("before_clear") == "1")
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
 		var items []FeedItem
 		var nextCursor string
-		var err error
-		if paginated {
-			items, nextCursor, err = s.pagedFeed(r.Context(), r.PathValue("id"), since, query.Get("cursor"))
+		if paginated || window.at != nil {
+			ctx := context.WithValue(r.Context(), feedClearWindowKey{}, window)
+			items, nextCursor, err = s.pagedFeed(ctx, r.PathValue("id"), since, query.Get("cursor"))
 		} else {
 			items, err = s.feedItems(r.Context(), r.PathValue("id"), since)
 		}
@@ -1532,17 +1537,21 @@ func (s *Service) taskRoutes() {
 		}
 		out := map[string]any{"items": items, "plans": plans, "task_cards": cards}
 		if !skipSnapshot {
-			views, err := s.conversationViews(r.Context(), r.PathValue("id"))
+			ctx := r.Context()
+			if window.at != nil {
+				ctx = db.WithAssistantViewSnapshotWindow(ctx, *window.at, window.before)
+			}
+			views, err := s.conversationViews(ctx, r.PathValue("id"))
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
-			actions, err := s.conversationViewActions(r.Context(), r.PathValue("id"))
+			actions, err := s.conversationViewActions(ctx, r.PathValue("id"))
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
-			blocks, err := s.conversationViewBlockKeys(r.Context(), r.PathValue("id"))
+			blocks, err := s.conversationViewBlockKeys(ctx, r.PathValue("id"))
 			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
@@ -1553,6 +1562,9 @@ func (s *Service) taskRoutes() {
 		}
 		if pendingIDs != nil {
 			out["pending_plan_ids"] = pendingIDs
+		}
+		if window.at != nil {
+			out["clear_floor_at"] = window.at
 		}
 		if paginated {
 			out["next_cursor"] = nextCursor

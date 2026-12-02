@@ -695,7 +695,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.logf("supervise: %d signal(s) to the main conversation", len(entries))
 	}
 	c, ok := s.session(ctx, here.MachineID, to)
-	blocked := s.directRelayBlocked(c, ok, to, msg)
+	blocked := s.directRelayBlocked(ctx, here.MachineID, c, ok, to, msg)
 	if managed && blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		s.restoreDigest(kept, now, prev)
 		return false
@@ -771,8 +771,9 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 
 // directRelayBlocked reports whether msg can't go into conversation to directly now and has to queue instead: c is
 // the node's session for to (listed: it has one).
-func (s *Service) directRelayBlocked(c proto.Session, listed bool, to string, msg relayMsg) bool {
+func (s *Service) directRelayBlocked(ctx context.Context, machine string, c proto.Session, listed bool, to string, msg relayMsg) bool {
 	return !listed || c.Starting || s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) ||
+		s.directionClearInProgress(ctx, machine, to) ||
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }
 
@@ -782,7 +783,7 @@ func (s *Service) directRelayBlocked(c proto.Session, listed bool, to string, ms
 // the session up itself.
 func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, kept []superviseSignal, now time.Time) bool {
 	c, listed := s.session(ctx, machine, to)
-	return s.directRelayBlocked(c, listed, to, digestRelayMsg(kept, now))
+	return s.directRelayBlocked(ctx, machine, c, listed, to, digestRelayMsg(kept, now))
 }
 
 // supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
