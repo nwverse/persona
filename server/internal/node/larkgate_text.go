@@ -152,7 +152,8 @@ func selfContainedCode(words []string) bool {
 // its data (a message type "system" is no system()), and builtins only undotted (re.compile, json.load are fine).
 var larkCodeRuns = lazyre.New("(?i)(?:^|[^.\\w])(?:eval|exec|compile|__import__|import|require)\\s*\\(" +
 	"|\\b(?:system|exec[a-z]+|popen[0-9]*|spawn[a-z]*|fork|getoutput|check_output)\\s*\\(" +
-	"|subprocess|importlib|runpy|child_process|ctypes|getattr|__builtins__|builtins|__dict__|globals\\s*\\(|\\bpty\\.|`|\\bqx\\W|%x[{(\\[]|open\\s*\\(\\s*[\"']\\s*\\|")
+	"|subprocess|importlib|runpy|child_process|ctypes|getattr|__builtins__|builtins|__dict__|globals\\s*\\(|\\bpty\\.|`|\\bqx\\W|%x[{(\\[]|open\\s*\\(\\s*[\"']\\s*\\|" +
+	"|\\b(?:posix_spawn\\w*|environ|putenv|unsetenv)\\b")
 
 // sedScriptReadsOnly ignores letters inside /regular-expression/ addresses and the pattern and replacement of an
 // s command. Elsewhere e executes a command and w/W writes a file, including when they are s flags. Unknown or
@@ -286,6 +287,17 @@ func larkExecutableAssignment(w string, remote bool, extraPATH larkExtraPATH) bo
 // larkSystemPath: where lark-cli and the programs it starts are installed in the usual setups.
 var larkSystemPath = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/opt/homebrew/bin"}
 
+func addTrustedDir(known map[string]bool, d string) {
+	if !filepath.IsAbs(d) {
+		return
+	}
+	c := filepath.Clean(d)
+	known[c] = true
+	if r := realPath(c); filepath.IsAbs(r) {
+		known[filepath.Clean(r)] = true
+	}
+}
+
 // trustedPATH: every directory of a PATH value is one this process's PATH, the login shell's (extraPATH) or the system
 // already has, so a command resolves among programs the gate already runs by name (an absolute lark-cli path is taken
 // as lark-cli too). The login shell's directories are where the assistant's own Bash finds an npm global install that
@@ -297,9 +309,7 @@ func trustedPATH(val string, extraPATH larkExtraPATH) bool {
 		extra = append(extra, extraPATH()...)
 	}
 	for _, d := range append(filepath.SplitList(os.Getenv("PATH")), extra...) {
-		if filepath.IsAbs(d) {
-			known[filepath.Clean(d)] = true
-		}
+		addTrustedDir(known, d)
 	}
 	home, _ := os.UserHomeDir()
 	for _, d := range strings.Split(val, ":") {
@@ -312,7 +322,8 @@ func trustedPATH(val string, extraPATH larkExtraPATH) bool {
 				break
 			}
 		}
-		if strings.ContainsAny(d, "$`~") || !known[filepath.Clean(d)] {
+		c := filepath.Clean(d)
+		if strings.ContainsAny(d, "$`~") || (!known[c] && !known[filepath.Clean(realPath(c))]) {
 			return false
 		}
 	}

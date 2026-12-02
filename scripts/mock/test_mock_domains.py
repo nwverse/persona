@@ -95,8 +95,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(events, [])
         send("POST", "/import/preview", dict(bundle, messages=[message, message]), status=400)
         item = {"machine_id": "box", "session_id": "example", "item_id": "example-message",
-                "conversation": "agent", "role": "user", "text": "Newer saved words"}
-        send("POST", body=item)
+                "conversation": "agent", "role": "user", "text": "Newer saved words", "seq": 17}
+        created = send("POST", body=item)["star"]
+        self.assertEqual(created["seq"], 17)
+        refs = send("GET", "?index=1")["refs"]
+        self.assertEqual(refs[0]["seq"], 17)
+        send("POST", body=dict(item, item_id="bad-seq", seq=-1), status=400)
         send("POST", "/import", dict(bundle, revision=first["revision"]), status=409)
 
         fresh = send("POST", "/import/preview", bundle)
@@ -188,6 +192,14 @@ class RegistryTests(unittest.TestCase):
                 self.assertTrue(r.http(hd, "POST", extension_map_mock.PAGE, json.dumps(payload).encode()))
                 items = hd.sent.pop()[1]["view"]["sections"][0]["items"]
                 self.assertFalse(any(i.get("type") == "map" for i in items))
+
+            ht = FakeHandler(extension_map_mock.TILES)
+            self.assertTrue(r.http(ht, "GET", extension_map_mock.TILES))
+            tiles = ht.sent.pop()[1]
+            self.assertEqual((tiles["tiles"], tiles["coords"]), ("/api/v1/map-tiles/{z}/{x}/{y}?v=mock", "wgs84"))
+            hz = FakeHandler(extension_map_mock.TILES + "/2/0/0")
+            self.assertTrue(r.http(hz, "GET", extension_map_mock.TILES + "/2/0/0"))
+            self.assertEqual(hz.sent.pop()[0], 404)
 
             folded = ns["fold_work"](ns["ITEMS"][extension_map_mock.ASK_MAP])
             fold_row = next(row for row in folded if row.get("kind") == "fold")
@@ -424,6 +436,7 @@ class RegistryTests(unittest.TestCase):
 # goldens): mock_hub.py then has the domain a second time, the module's routes answer first, the old copy's state goes
 # its own way, and nothing fails. A domain that moves out of mock_hub.py lists its names here.
 MOVED = {
+    "quiet_run_mock": ("#21047", ()),  # MOCK_QUIET_RUN: its help line stays out of mock_hub.py
     "health_intake_mock": ("#13176", ("HEALTH_INTAKE_ENABLED", "HEALTH_INTAKE_LOCK", "HEALTH_INTAKE_ENTRIES",
                                       "health_intake_seed", "health_intake_snapshot", "health_intake_route")),
     "desktops_mock": ("#11053", ("DESKTOPS", "DESKTOP_LOG", "DESKTOP_LOCK", "desktop_registration", "desktops_state",
@@ -447,12 +460,28 @@ MOVED = {
     "meeting_finishing_mock": ("#13537", ("MEETING_FINISHING",)),
     "extension_scene_mock": ("#12544", ("SCENE_MODE", "_HOME_DRAWS", "_home_scene_component", "_home_scene_downgrade",
                                         "_home_scene_view", "mock_home_scene")),
+    "todo_calendar_mock": ("#18961", ("_CALENDAR_TODOS", "_todo_calendar_fixture")),
     "todo_wait_reasons_mock": ("#16168", ("_wr_work_sid", "_wr_todo")),
     "command_input_mock": ("#14527", ("COMMAND_INPUT", "COMMAND_INPUT_PROMPT", "COMMAND_INPUT_CARD", "MOCK_COMMAND_INPUT")),
     "plan_start_mock": ("#18546", ()),
     "feishu_group_access_mock": ("#18546", ("FEISHU_GROUP_ACCESS",)),
     "sent_shapes_mock": ("#18546", ("SENT_SHAPE_COLORS",)),
     "viewer_shapes_mock": ("#18546", ("_viewer_shape",)),
+    "guard_switches_mock": ("#19405", ("SPACE_CLOSE_DIRTY", "SPACE_CLOSE_PLANS", "SPACE_CLOSE_UNDOS",
+                                       "space_close_route")),
+    "everyday_screens_mock": ("#19554", ("_follow_todo",)),
+    "feishu_chat_mock": ("MOCK_LARK", (
+        "MOCK_LARK", "FS_LOG", "FS_EMOJI_KEYS", "FS_EMOJI_LABELS", "_fs_png", "fs_media", "FS_USERS",
+        "_fsm", "_fst", "_fsblk", "_fsmd", "_fscol", "FS_CARD", "FS_TABLE_CARD", "FS_FORWARD",
+        "FS_MEETING", "FS_MOMENTS_LINK", "FS_MESSAGES", "FS_THREADS", "FS_CONVS",
+        "fs_page", "fs_push", "fs_find", "fs_convs", "fs_thread", "fs_get", "fs_post",
+    )),
+    "add_computer_mock": ("#287", (
+        "ADD_COMPUTER", "ADD_COMPUTER_PENDING_TEXT", "ADD_COMPUTER_ERRORS", "ADD_MANAGER_ERRORS",
+        "ADD_COMPUTER_UNLISTED", "_add_computer_push", "_add_computer_listed", "_add_computer_all",
+        "_manager_online", "_features_without_add_computer", "_add_computer_join",
+        "_add_computer_route", "_plugins_route_without_add_computer",
+    )),
 }
 
 

@@ -67,6 +67,9 @@ func hubSentTypes(t *testing.T) []string {
 	for _, typ := range proto.HubEventTypes { // the typed events the hub sends (proto/hub_events.go, #15397 P7)
 		add(string(typ))
 	}
+	for _, typ := range proto.SendStateEventTypes {
+		add(string(typ))
+	}
 	inString := func(s string) {
 		for _, part := range strings.Split(s, `"type":"`)[1:] {
 			if end := strings.IndexByte(part, '"'); end > 0 {
@@ -514,6 +517,23 @@ func TestABroadcastChecksNestedRefs(t *testing.T) {
 	}
 	if !marked(got, "B's plan") || !marked(got, "A's feed") {
 		t.Fatalf("a manager's own nested references were dropped: %v", got)
+	}
+}
+
+// The Notifications page's change event reaches the apps from a current assistant, whose report declares its
+// extensions' types and none of them is assistant_notifications (#20147): the type is the managers' own.
+func TestAssistantNotificationsReachTheApps(t *testing.T) {
+	h, a, _ := pathsHub(t, quiet, quiet)
+	h.keepExtReport(assistantwire.AssistantID, &extwire.Report{EventsDeclared: true})
+	app := wsApp(t, h)
+	msg, err := json.Marshal(assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := broadcastsTo(t, app, a, string(msg)); !slices.ContainsFunc(got, func(m map[string]json.RawMessage) bool {
+		return string(m["type"]) == `"`+string(assistantwire.EventNotificationsChanged)+`"`
+	}) {
+		t.Fatalf("assistant_notifications did not reach the app: %v", got)
 	}
 }
 

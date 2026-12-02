@@ -101,7 +101,11 @@ export function drawnAttr(tag: string, ns: string, name: string, value: string):
   if (ns === "svg") {
     if (!SVG_ATTRS.has(name)) return isAria(name) || isData(name) ? value : null;
     if (name === "style") return safeCss(value, true);
-    return hasUrl(value.replace(LOCAL_URL, "")) ? null : value;
+    if (name === "attributeName") {
+      const target = value.trim();
+      return SVG_ATTRS.has(target) && target !== "style" && target !== "attributeName" ? target : null;
+    }
+    return hasUrl(value.replace(LOCAL_URL, "")) || hasUrl(plainCss(value).replace(LOCAL_URL, "")) ? null : value;
   }
   const n = name.toLowerCase();
   if (n.startsWith("on") || n === "href" || n === "srcset" || n === "action" || n === "formaction" || n === "poster" || n === "background") return null;
@@ -146,12 +150,13 @@ function plainCss(css: string): string {
  */
 export function safeCss(css: string, inline: boolean): string {
   let out = plainCss(css);
+  if (inline) out = out.replace(/[{}]/g, "");
   out = out.replace(/@import[^;{}]*(;|$)/gi, "").replace(/@font-face\s*\{[^}]*\}?/gi, "").replace(/@namespace[^;{}]*(;|$)/gi, "");
   out = out.replace(/-webkit-text-security\s*:[^;}]*/gi, "");
   out = out.replace(/url\s*\(\s*(['"]?)(?!#[\w-]+\1\s*\))[^)]*\)?/gi, "none");
   out = out.replace(/(?:-webkit-)?image-set\s*\(|cross-fade\s*\(|element\s*\(|image\s*\(|\bsrc\s*\(/gi, "none(");
-  if (hasUrl(out.replace(LOCAL_URL, "")) || /@import|@font-face|text-security|behavior\s*:|-moz-binding/i.test(out)) return "";
-  return inline ? out.replace(/[{}]/g, "") : out;
+  if (hasUrl(out.replace(LOCAL_URL, "")) || /@import|@font-face|@namespace|text-security|behavior\s*:|-moz-binding/i.test(out)) return "";
+  return out;
 }
 
 export class LimitError extends Error {}
@@ -228,12 +233,13 @@ export class Sanitizer {
         const parent = Number(op[1]);
         const p = this.nodes.get(parent);
         if (!p || !Array.isArray(op[3])) return;
-        const tree = this.build(op[3] as unknown[], parent, p);
+        const rawBefore = Number(op[2]) || 0;
+        const before = rawBefore && this.nodes.get(rawBefore)?.parent === parent ? rawBefore : 0;
+        const tree = this.build(op[3] as unknown[], parent, p, before);
         // text added to a style element: its sheet, checked again (the text itself is never drawn)
         if (p.tag === "style") return this.restyle(parent, out);
         if (!tree) return;
-        const before = Number(op[2]) || 0;
-        out.push(["t", parent, before && this.nodes.get(before)?.parent === parent ? before : 0, tree]);
+        out.push(["t", parent, before, tree]);
         return;
       }
       case "r": {
@@ -295,7 +301,7 @@ export class Sanitizer {
   }
 
   /** A subtree as the frame will draw it, or null when its root is one it doesn't draw. */
-  private build(tree: unknown[], parent: number, p: Known): unknown[] | null {
+  private build(tree: unknown[], parent: number, p: Known, before = 0): unknown[] | null {
     const id = Number(tree[0]);
     if (!Number.isSafeInteger(id) || id <= BODY_ID || this.nodes.has(id)) return null;
     if (tree[1] === "#text") {
@@ -304,7 +310,11 @@ export class Sanitizer {
       this.countText("", text);
       this.adopt(id, { tag: "#text", ns: "", parent, kids: new Set(), text }, p);
       if (p.tag === "style") {
-        this.sheets.set(parent, [...(this.sheets.get(parent) ?? []), id]);
+        const list = [...(this.sheets.get(parent) ?? [])];
+        const at = before ? list.indexOf(before) : -1;
+        if (at >= 0) list.splice(at, 0, id);
+        else list.push(id);
+        this.sheets.set(parent, list);
         return null;
       }
       return [id, "#text", text];

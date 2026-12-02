@@ -551,30 +551,32 @@ log call; a pointer, slice, map or channel of them holds only them, a map's keys
 `prompts`' type is plain data only in what it holds: what can be called on it is read from its declaration, and the
 methods of an interface (those it embeds included), a func type, and the func- and interface-typed exported fields of
 a struct, through the types of those packages it holds, take and return only what an adapter may hand out, or the type
-is a getter one layer out (`kbwire.ItemSource`, whose `DocTitle` returns a `string`). It hands out nothing else
-through its parameters either: what it writes through a pointer, slice, map or channel, passes to a callback, writes
-into what a callback returns, or passes to an interface it declares or to a contract's, `db`'s or `prompts`'
-interface, func or func field, or to what those return, is one of those (`Act`'s `save func(Record) error` passes;
-`mailwire.Store`, whose `PutSetting` takes `any`, does not, and neither does `connectorwire.Items`, whose `ItemSource`
-returns a `kbwire.ItemSource` whose `DocTitle` takes text). It takes no parameter of type `any`, `interface{}` or a
-type parameter, which can carry a pointer to anything, and no parameter of another package's type but one it may hand
-out: a named map or slice (`http.Header`, `url.Values`), a struct with a map inside (`*http.Request`) or an interface
-whose methods take what the adapter passes them (`context.Context`'s `Value`) all reach the caller, and the rule does
-not read other packages' declarations. No exported struct of its own but `Record` has an exported field, and it has no
-exported variable (a getter any caller can also replace) or constant, and no exported alias or named slice, map,
-array, func or chan type; its named basic types are counted as application code's. It exports no type named like one
-of its core's.
+is a getter one layer out (`kbwire.ItemSource`, whose `DocTitle` returns a `string`). A field or element of type `any`
+or `interface{}` in a contract's, `db`'s or `prompts`' type (including an embedded `any` or `interface{}` in an
+interface) is refused too, as it can carry a pointer or callback; structured raw JSON passes as `json.RawMessage`. It
+hands out nothing else through its parameters either: what it writes through a pointer, slice, map or channel, passes
+to a callback, writes into what a callback returns, or passes to an interface it declares or to a contract's, `db`'s or
+`prompts`' interface, func or func field, or to what those return, is one of those (`Act`'s `save func(Record) error`
+passes; `mailwire.Store`, whose `PutSetting` takes `any`, does not, and neither does `connectorwire.Items`, whose
+`ItemSource` returns a `kbwire.ItemSource` whose `DocTitle` takes text). It takes no parameter of type `any`,
+`interface{}` or a type parameter, which can carry a pointer to anything, and no parameter of another package's type but
+one it may hand out: a named map or slice (`http.Header`, `url.Values`), a struct with a map inside (`*http.Request`) or
+an interface whose methods take what the adapter passes them (`context.Context`'s `Value`) all reach the caller, and the
+rule does not read other packages' declarations. No exported struct of its own but `Record` has an exported field, and
+it has no exported variable (a getter any caller can also replace) or constant, and no exported alias or named slice,
+map, array, func or chan type; its named basic types are counted as application code's. It exports no type named like
+one of its core's.
 
 What the rule does not read is a review's to check, and the adapter's signature still names the domain value it starts
 from: `io.Writer` and `http.ResponseWriter`, which an answer is written to (`sinks` in
 `server/internal/archguard/domainrules/outside.go`); a contract of another module that `server/go.mod` does not replace
 locally (contracts in locally replaced modules such as `sdk/go/wire` are resolved through `server/go.mod`'s `replace`
 directives and read like in-tree contracts); and, inside a contract's, `db`'s or `prompts`' type, a field or element of
-type `any` or `interface{}`, or of a type from an external package outside the tree and local `replace` directives, read
-as data (`time.Time`) unless `knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it by full
-import path (`io.Reader`, `io/fs.FS`, `net/http.RoundTripper`, …; `TestContractExternalInterfacesListed` pins that every
-external interface named by a real contract, `db` or `prompts` type is listed there), in which case it is refused (types
-from other in-tree or locally replaced packages are read like contracts). #15088 tracks reading the remaining ones.
+a type from an external package outside the tree and local `replace` directives, read as data (`time.Time`) unless
+`knownInterfaces` in `server/internal/archguard/domainrules/core.go` lists it by full import path (`io.Reader`,
+`io/fs.FS`, `net/http.RoundTripper`, …; `TestContractExternalInterfacesListed` pins that every external interface named
+by a real contract, `db` or `prompts` type is listed there), in which case it is refused (types from other in-tree or
+locally replaced packages are read like contracts). #15088 tracks reading the remaining ones.
 
 ```go
 // FromWire is the session a wire reference names.
@@ -1313,7 +1315,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
 ### Starting a session
 1. App: pick a machine → pick a folder (recent projects / browse) → pick a launcher → optional first message.
 2. hub → node `session.start`: in the herdr workspace `persona` (created if missing), create a tab (cwd=folder, label=folder name),
-   `pane run "<launcher> --session-id <uuid> --mcp-config ~/.persona/mcp.json --plugin-dir ~/.persona/agent-plugin --plugin-dir ~/.persona/claude-hooks --plugin-dir ~/.persona/claude-live-replies"`
+   `pane run "<launcher> --session-id <uuid> --mcp-config ~/.persona/mcp.json --plugin-dir ~/.persona/agent-plugin/<version> --plugin-dir ~/.persona/claude-hooks --plugin-dir ~/.persona/claude-live-replies"`
    (the last one, the live replies `MessageDisplay` hook, only while the machine's Settings › Claude Code › Live replies is on; older Claude Code: `--settings ~/.persona/claude-settings.json` instead of the plugins).
 3. The node waits for the agent to be ready (`agent wait`); if it is blocked (trust folder, etc.), the screen is pushed to the phone as a `screen` interaction. Once ready, the first message is sent.
 4. The node starts tailing the transcript, and events are pushed through the hub to subscribed apps.
@@ -1347,3 +1349,12 @@ When no iPhone is connected, the hub wakes the newest iOS registration that offe
 `catalog=1` on the paged runtime list (`docs/protocol/protocol.md`, "Projects and spaces"; `server/internal/hub/sessions_catalog.go`) names the filtered list's projects and spaces, and says each space's folder, read off the space's kept rows as its name is. The index counts the rows by machine and project and by machine and group (`sessionlist.PlaceCounts`, a scan at request time); the hub's adapter turns each directory into a project. What repository a directory holds is not on the row: the adapter asks the directory's computer (`git.status` with `identity_only`), remembers the answer in memory for 30 minutes, and falls back to the folder's name. `place` and `space` are the matching filters, sets of machine and project (or group) pairs.
 
 Why not a field on the row: `proto.Session` has no word left in its size class and `sessionlist.Item` none in a 150-row batch (`docs/lessons/server.md`, "A field that pushes a row past its size class"), and a repository's remote is a fact about a directory, the same for every row in it. Asked per directory when a client opens the view, it costs nothing on a list update, a push or a page, works with the nodes already deployed, and is lost with nothing else when the hub restarts.
+
+### Database transaction & pool boundary rules (#18578)
+
+Every database caller in the hub and managers follows four structural rules enforced by `server/internal/archguard` (`db_tx_boundary_test.go`), `server/internal/db/guardedpool.go`, and `MaxConns=1` tests:
+
+- **R1 (No I/O or same-pool re-entry under a held handle)**: Never run node/hub/bus RPCs, HTTP requests, model calls, human approval waits, or same-pool queries while holding a `pgx.Tx`, an explicit `*pgxpool.Conn`, or an open `pgx.Rows`. Session-level advisory locks (`LockKeyRotation`, `LockManagerMove`) dial a dedicated non-pooled connection.
+- **R2 (No transaction callbacks without `pgx.Tx`)**: `server/internal/db` and store adapters must never export `With*` wrappers that hold a transaction without passing `pgx.Tx` to their callback; pure in-memory commit-boundary callbacks invoked inside a transaction must never accept `context.Context` or call back into the pool.
+- **R3 (Compile-time I/O boundary & durable leases)**: Logical conversation RPCs enter `logicalPhysical` exclusively via `PhysicalCtx` (`server/internal/assistant/physical_ctx.go`) and coordinate via short-transaction `conversation_execution_leases` / `manager_background_leases` rather than held row locks.
+- **R4 (Bounded waits, pool isolation, and O(1) read loops)**: Managers isolate `:fg`, `:bg`, and `:ctl` pools with per-pool `idle_in_transaction_session_timeout` / `lock_timeout` (kill switch `PERSONA_DB_SESSION_TIMEOUTS=off`) and bounded acquire waits (`PERSONA_DB_GUARD=off`). Node event handling runs on a per-machine ordered asynchronous queue (`PERSONA_DEVICES_ASYNC_EVENT_QUEUE=0` kill switch) with a `state.load` flush barrier so `Peer.Serve` stays O(1). `/api/v1/health` remains pure in-memory 200 for the self-update watchdog; readiness and deep diagnostics live on `/api/v1/ready` and `/api/v1/health/deep`.

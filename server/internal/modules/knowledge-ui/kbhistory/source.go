@@ -17,7 +17,7 @@ import (
 // historyBlock is why a configured source does not run now ("" it can), as the selection sel reads now: "widened"
 // when it reads more than the owner approved (the caller takes the approval back). info is what the hub says the
 // connector offers (nil: not asked yet, so whether its anchors are still to gather is not known).
-func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *assistantwire.ArchiveSource, sel *kb.Selection, ret kb.Retention) (string, *Plan) {
+func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *assistantwire.ArchiveSource, e *kb.Engine, sel *kb.Selection, ret kb.Retention) (string, *Plan) {
 	if src.SearchIndexNeeded() && !d.indexed() {
 		return "needs_search_index", nil
 	}
@@ -35,15 +35,15 @@ func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *as
 	if n, unlisted := p.widened(sel, ret); n > 0 || unlisted {
 		return "widened", p
 	}
-	if d.finished(src.Name, p, info, sel, ret) {
+	if d.finished(src.Name, p, info, e, sel, ret) {
 		return "done", p
 	}
 	return "", p
 }
 
 // finished: every chat the selection reads is done, in error or unreadable, for what it reads now; and for a source
-// that can search, its anchors are gathered (they may add chats) unless no chat is read by them.
-func (d *historyDriver) finished(source string, p *Plan, info *assistantwire.ArchiveSource, sel *kb.Selection, ret kb.Retention) bool {
+// that can search, its anchors are gathered (they may add chats) and reach far enough back unless no chat is read by them.
+func (d *historyDriver) finished(source string, p *Plan, info *assistantwire.ArchiveSource, e *kb.Engine, sel *kb.Selection, ret kb.Retention) bool {
 	personal := false
 	for _, r := range p.reading(sel, ret) {
 		if !historyChatDone(d.data, kb.ChatID(r.chat.Filing(source), r.chat.ID), r.need) {
@@ -51,9 +51,13 @@ func (d *historyDriver) finished(source string, p *Plan, info *assistantwire.Arc
 		}
 		personal = personal || !r.need.Whole
 	}
-	if info != nil && info.HistoryAnchors && (personal || historyWantsUnlisted(sel, ret, source)) {
-		if cache, err := loadHistoryAnchors(d.data, source); err != nil || !cache.Done {
-			return false
+	if info != nil && info.HistoryAnchors {
+		u := Need(sel, ret, source, PlanChat{Kind: Unlisted})
+		if personal || u.Read {
+			cache, err := loadHistoryAnchors(d.data, source)
+			if err != nil || !cache.Done || (u.Read && u.Days > 0 && e != nil && !cache.covers(e.CutoffFor(u.Days))) {
+				return false
+			}
 		}
 	}
 	return true
@@ -109,7 +113,7 @@ func (d *historyDriver) runOnce(ctx context.Context) error {
 	// the selection now reads more of than was approved loses its approval, and the owner is told.
 	var approved []assistantwire.KBHistorySource
 	for _, src := range cfg.Sources {
-		why, _ := d.historyBlock(src, nil, sel, ret)
+		why, _ := d.historyBlock(src, nil, e, sel, ret)
 		if why == "widened" {
 			d.source = src.Name
 			if n, err := d.revokeWidened(src.Name, sel, ret); err == nil && n > 0 {
@@ -146,7 +150,7 @@ func (d *historyDriver) runOnce(ctx context.Context) error {
 			d.setStatus(src.Name, func(st *SourceStatus) { st.State = "unavailable" })
 			continue
 		}
-		if why, _ := d.historyBlock(src, &info, sel, ret); why == "" {
+		if why, _ := d.historyBlock(src, &info, e, sel, ret); why == "" {
 			runnable = append(runnable, src)
 		}
 	}
@@ -184,7 +188,7 @@ func (d *historyDriver) runOnce(ctx context.Context) error {
 	for _, src := range runnable {
 		info := infos[src.Name]
 		sel, ret := Selection(e)
-		if why, _ := d.historyBlock(src, &info, sel, ret); why != "" { // the plan or the selection changed while another source ran
+		if why, _ := d.historyBlock(src, &info, e, sel, ret); why != "" { // the plan or the selection changed while another source ran
 			continue
 		}
 		err := d.runSource(ctx, src, info)

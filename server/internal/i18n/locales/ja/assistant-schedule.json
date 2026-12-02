@@ -25,6 +25,7 @@
   "bad_effort": "不明な思考レベル{effort}",
   "missed": "Personaが停止していたため、時刻を過ぎました",
   "busy_skipped": "前回の実行がまだ続いているため、今回はスキップしました",
+  "previous_round_task_running": "前回の実行のタスク「{title}」がまだ続いているため、今回はスキップしました",
   "busy_wait": "前回の実行がまだ続いています。終わってからもう一度お試しください。",
   "run_failed": "定期タスクが失敗しました：{name}",
   "run_failed_changed": "エラーが変わりました。以前のエラーで {previous} 回、現在 {total} 回連続で失敗しています。",
@@ -85,5 +86,6 @@
   "unknown_space": "このスペースはタスクに使用できません。別のスペースを選ぶか、スペースなしにしてください。",
   "bad_topic_policy": "実行ごとに新しい会話を始めるか、同じ会話を続けるかを選んでください。",
   "space_owner_only": "タスクをスペースに移動したりスペースから外したりできるのは、アプリからのあなた自身だけです。",
-  "bad_delivery": "配信先には channel \"feishu\" と有効な chat_id・thread_id を指定してください。"
+  "bad_delivery": "配信先には channel \"feishu\" と有効な chat_id・thread_id を指定してください。",
+  "tier_with_model": "タスクは階層か独自のランチャー / モデル / 思考レベルのどちらかに従います。階層を指定する場合はこの3つを空にするか、階層を指定しないでください。"
 }

@@ -239,7 +239,8 @@ class ServerTestEnvironmentTests(unittest.TestCase):
             profile = remote / "live-profile"
             for path in (checkout / "scripts/test", checkout / "scripts/mock", checkout / "server/internal/hub",
                          checkout / "spec", checkout / "apple", checkout / "web/src/i18n/locales/en",
-                         checkout / "docs", checkout / "scripts/ci", checkout / "sdk/go/ext", checkout / "sdk/go/wire/schema",
+                         checkout / "docs", checkout / "scripts/ci", checkout / "scripts/release",
+                         checkout / "sdk/go/ext", checkout / "sdk/go/wire/schema",
                          checkout / "sdk/templates/go", checkout / "sdk/ts/src", checkout / "sdk/ts/node_modules/typescript",
                          checkout / "schema/extension/examples/invalid", tools, profile):
                 path.mkdir(parents=True)
@@ -253,6 +254,7 @@ class ServerTestEnvironmentTests(unittest.TestCase):
             (checkout / "scripts/ci/wire_types_baseline.json").write_text('{"metrics":{},"wide":[],"exceptions":[]}\n')
             (checkout / "scripts/deploy").mkdir()
             (checkout / "scripts/deploy/db.sh").write_text("# synthetic db script\n")
+            (checkout / "scripts/release/promote_node_release.py").write_text("# synthetic promotion script\n")
             (checkout / "sdk/templates/go/persona-extension.json").write_text('{"template":true}\n')
             sdk = checkout / "sdk/go"
             (sdk / "go.mod").write_text("module example.invalid/fixture-sdk\n")
@@ -280,6 +282,11 @@ class ServerTestEnvironmentTests(unittest.TestCase):
             (agy_fixtures / "autonomous-wake.jsonl").write_text('{"fixture":true}\n')
             agy_capture = root / "agy-fixtures-sync.json"
             remote_agy = remote / ".cache/persona-test-checkout/integrations/antigravity/test/fixtures"
+            # toolriskadapt's phone tool test reads the Android app's declarations from this directory.
+            phonetools = "android/platform/phonetools/src/main/kotlin/persona/platform/phonetools"
+            (checkout / phonetools).mkdir(parents=True)
+            (checkout / phonetools / "PhoneToolCatalog.kt").write_text('tool("phone_fixture")\n')
+            remote_phonetools = remote / ".cache/persona-test-checkout" / phonetools
             shutil.copy2(ROOT / "scripts/test/test-server.sh", checkout / "scripts/test/test-server.sh")
             shutil.copy2(ROOT / "scripts/test/server_test_env.py", checkout / "scripts/test/server_test_env.py")
             # test-server.sh stages the internal/node partition runner beside server_test_env.py (#5594).
@@ -465,6 +472,8 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                                      ["-a", "--delete", "integrations/antigravity/test/fixtures/",
                                       "fake-hub:.cache/persona-test-checkout/integrations/antigravity/test/fixtures/"])
                     self.assertFalse((remote_agy / "stale.jsonl").exists())
+                    self.assertEqual((remote_phonetools / "PhoneToolCatalog.kt").read_text(),
+                                     (checkout / phonetools / "PhoneToolCatalog.kt").read_text())
                     for record in records:
                         child = record["env"]
                         # the pinned Bun lives in the hub user's ~/.local/bin, which a non-interactive shell may lack (#1947)

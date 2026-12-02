@@ -11,12 +11,12 @@ import { OwnerMark } from "./OwnerMark";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
 import { safeLink } from "../../lib/extension-auth";
-import { ownedSub, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
+import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { isOpenBeside } from "./open-beside";
 import {
   canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorStartPollMode, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
   deleteConnectorData, deletedLine, feedsFooter, fieldInput, githubAuth, githubInboxFooter, githubMachineLine, githubMachineWarns, githubOptions, larkcliOptions,
-  githubScopeAdvice, isCalmConnectorNotice, isEnabled, isPolledStep, isSignedIn, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
+  githubScopeAdvice, isCalmConnectorNotice, isEnabled, isPolledStep, isSignedIn, needsSignIn, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
   signInFooter, signsInHere, stepView, storesData, switchFooter, switchLabel, undescribed,
   type ConnectorPrompt, type ConnectorTone, type GitHubAuth, type GitHubInboxOptions, type LarkCLIInboxOptions, type HubConnector, type IMessageStatus,
 } from "../../lib/connectors";
@@ -109,8 +109,9 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside, manager }: { onOp
   const [all, setAll] = useState<HubConnector[] | null>(null);
   const [error, setError] = useState("");
   const lark = useLarkOn();
-  const chosen = useChosenManager();
-  const picked = manager ?? chosen;
+  const currentManager = useShownManager();
+  const picked = manager ?? currentManager;
+  const routeOwner = manager === currentManager ? undefined : manager;
   useEffect(() => {
     listConnectors()
       .then((l) => {
@@ -153,7 +154,7 @@ export function ConnectorList({ onOpen, onLarkCli, openBeside, manager }: { onOp
         );
         const name = <span className={cx("min-w-0 truncate text-[13px] text-ink", openBeside !== undefined ? "block" : "flex-1")}>{c.name}</span>;
         return (
-          <button key={`${c.manager ?? ""}:${c.id}`} type="button" data-connector-row={c.id} data-manager={c.manager ?? ""} aria-current={current || undefined} onClick={() => onOpen(ownedSub(c.id, c.manager))}
+          <button key={`${c.manager ?? ""}:${c.id}`} type="button" data-connector-row={c.id} data-manager={c.manager ?? ""} aria-current={current || undefined} onClick={() => onOpen(routeOwner ? `${c.id}@${routeOwner}` : c.id)}
             className={cx("flex w-full items-center gap-3 px-4 py-2.5 text-left whitespace-nowrap transition-colors", current ? "bg-accent-tint" : "hover:bg-hover")}>
             <Mark id={c.id} size={32} />
             {openBeside !== undefined ? (
@@ -279,7 +280,7 @@ function ConnectorResource({ id, manager, onBack, onChannel, client }: Connector
       {onChannel && <ChannelLink id={id} manager={manager} onOpen={onChannel} />}
       {/* source subscriptions (#2041) are the default manager's */}
       {c && !manager && <SubscriptionsEntry pick={(l) => l.connector === id} scope={{ c: id }} />}
-      {c && <ConnectorExternalSourceSettings ids={[id]} manager={manager} />}
+      {c && !startingState && <ConnectorExternalSourceSettings ids={[id]} manager={manager} />}
       {c && showConnectorHubSideNote(c) && (
         <p className="-mt-4 mb-6 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("settings-hubconnector.hub_side_note")}</p>
       )}
@@ -648,7 +649,7 @@ function SignInSections({ c, reload, client }: { c: HubConnector; reload: () => 
   return (
     <>
       <SwitchGroup c={c} a={a} />
-      {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+      {isEnabled(c) && needsSignIn(c) && (startingState ? (
         !c.error && (
           <Group><p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
         )

@@ -4,6 +4,7 @@ import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ButtonStyles } from '../design/Controls';
 import { NativeDictation, DictationListener } from '../platform/NativeDictation';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct PhoneDictationControl {
@@ -104,15 +105,23 @@ export struct PhoneDictationControl {
         Text(tr(this.message || (this.phase === 'preparing' ? 'phone_dictation_preparing' :
           this.phase === 'finishing' ? 'phone_dictation_finishing' :
           this.phase === 'listening' ? 'phone_dictation_listening' : 'phone_dictation_review')))
-          .fontSize(Tokens.body).fontColor(Colors.ink).width('100%').id('chat.dictation.status')
-        if (this.transcript) Text(this.transcript).width('100%').fontSize(Tokens.body)
+          .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .lineHeight(Tokens.typeLineHeightVp('bodyUi', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab))
+          .fontColor(Colors.ink).width('100%').id('chat.dictation.status')
+        if (this.transcript) Text(this.transcript).width('100%')
+          .fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading'))
+          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+          .lineHeight(Tokens.typeLineHeightVp('bodyReading', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab))
           .fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice).id('chat.dictation.text')
-        if (this.phase === 'listening') Button(tr('stop')).id('chat.dictation.stop').onClick(() => {
+        if (this.phase === 'listening') Button(tr('stop')).attributeModifier(ButtonStyles.primary).id('chat.dictation.stop').onClick(() => {
           this.phase = 'finishing'; this.run?.finish();
         })
-        if (this.phase === 'complete') Button(tr('phone_dictation_insert')).id('chat.dictation.insert')
+        if (this.phase === 'complete') Button(tr('phone_dictation_insert')).attributeModifier(ButtonStyles.primary).id('chat.dictation.insert')
           .onClick(() => this.accept())
-        if (this.phase === 'error') Button(tr('phone_dictation_keyboard')).id('chat.dictation.keyboard')
+        if (this.phase === 'error') Button(tr('phone_dictation_keyboard')).attributeModifier(ButtonStyles.secondary).id('chat.dictation.keyboard')
           .onClick(() => { this.keyboardOwner = this.owner; this.close(); })
         Button(tr('cancel')).attributeModifier(ButtonStyles.quiet).id('chat.dictation.cancel').onClick(() => this.close())
       }.width('100%').padding(Tokens.page)
@@ -123,6 +132,7 @@ export struct PhoneDictationControl {
     Button({type: ButtonType.Circle}) {
       SymbolGlyph($r('sys.symbol.mic')).fontSize(String(this.symbolSize) + 'vp')
         .fontWeight(FontWeight.Medium).fontColor([this.ink])
+        .symbolEffect(new PulseSymbolEffect(), !nativeEnvironment.reduceMotion && this.shown && this.phase === 'listening')
         // The two native microphone outlines have the same height. The iPhone outline is 7% narrower.
         .scale({ x: this.resting && !this.shown ? 0.93 : 1, y: 1 })
     }

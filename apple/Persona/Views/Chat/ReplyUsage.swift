@@ -13,39 +13,62 @@ struct ReplyUsageView: Equatable {
     var actionLabel: String
 }
 
-/// The clock, then the cost or the token count. A tap opens the same lines the web's card shows.
+/// Under a finished exchange's last reply: Translate (#20662) with the menu beside it while a translation shows, then
+/// the clock and the cost or the token count. A tap on the cost opens the same lines the web's card shows.
 struct ReplyUsageFooter: View {
     var item: Item
     @Environment(\.replyUsage) private var usage
+    @Environment(\.replyAnswers) private var answers
+    @Environment(\.replyTranslationGroup) private var group
+    @Environment(\.rowMemoScope) private var memoScope
     @State private var open = false
 
     var body: some View {
-        if let view = usage[item.id] {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                if let ts = item.ts, ts.isMeaningful {
-                    Text(ts.formatted(date: .omitted, time: .shortened))
-                        .lineLimit(1)
+        let view = usage[item.id]
+        if let group, answers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let row = ReplyTranslations.shared.row(RowMemo.key(memoScope, item.id))
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                ReplyTranslationStatus(row: row, text: text)
+                HStack(spacing: Theme.Space.sm) {
+                    ReplyTranslationControl(row: row, text: text, group: group)
+                    if let view { usageLine(view) }
                 }
-                Button {
-                    open = true
-                } label: {
-                    Text(view.label).buttonLabelLine()
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(view.actionLabel)
+                // Translate's 44 pt reach past the row, which is as tall as its icon.
+                .padding(.vertical, -Theme.Space.sm)
             }
             .font(Theme.Font.caption)
             .foregroundStyle(Theme.Reply.secondaryInk)
             .padding(.top, Theme.Space.xs)
-            .accessibilityIdentifier("chat.reply-usage")
-            .onAppear {
-                #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("-showReplyUsage") { open = true }
-                #endif
+        } else if let view {
+            usageLine(view)
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.Reply.secondaryInk)
+                .padding(.top, Theme.Space.xs)
+        }
+    }
+
+    private func usageLine(_ view: ReplyUsageView) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+            if let ts = item.ts, ts.isMeaningful {
+                Text(ts.formatted(date: .omitted, time: .shortened))
+                    .lineLimit(1)
             }
-            .sheet(isPresented: $open) {
-                ReplyUsageDetails(lines: view.lines)
+            Button {
+                open = true
+            } label: {
+                Text(view.label).buttonLabelLine()
             }
+            .buttonStyle(.plain)
+            .accessibilityHint(view.actionLabel)
+        }
+        .accessibilityIdentifier("chat.reply-usage")
+        .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-showReplyUsage") { open = true }
+            #endif
+        }
+        .sheet(isPresented: $open) {
+            ReplyUsageDetails(lines: view.lines)
         }
     }
 }
@@ -79,8 +102,12 @@ struct ReplyUsageLoader: ViewModifier {
     var persona: Bool
     var hideAnswerID: String?
     var canAsk: Bool
+    /// The chat's hub group: its finished replies are translated there (#20662).
+    var group: String
     var catalog: @MainActor ([String]) async throws -> [String: ModelPrice?]
     @State private var map: [String: ReplyUsageView] = [:]
+    /// Each finished exchange's last reply: where Translate goes (the web's reply bar).
+    @State private var answers: Set<String> = []
     @State private var box = ReplyUsageBox()
     /// The model ids the catalog task asks for. Empty until the transcript's cheap signature changes.
     @State private var idsKey = ""
@@ -91,11 +118,14 @@ struct ReplyUsageLoader: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.replyUsage, map)
+            .environment(\.replyAnswers, answers)
+            .environment(\.replyTranslationGroup, canAsk ? group : nil)
             .task(id: itemKey) {
                 guard canAsk else { return }
                 prepare()
                 let exchanges = chatUsage(items)
                 box.exchanges = exchanges
+                publishAnswers()
                 let key = ReplyUsageText.catalogIDs(exchanges).joined(separator: "\n")
                 if key != idsKey { idsKey = key }
                 map = ReplyUsageText.views(box)
@@ -128,6 +158,14 @@ struct ReplyUsageLoader: ViewModifier {
     private func publish() {
         prepare()
         map = ReplyUsageText.views(box)
+        publishAnswers()
+    }
+
+    /// The exchanges' last replies, but not the one still being written.
+    private func publishAnswers() {
+        var next = Set(box.exchanges.compactMap(\.answerID))
+        if let hideAnswerID { next.remove(hideAnswerID) }
+        if next != answers { answers = next }
     }
 }
 

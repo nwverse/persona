@@ -55,11 +55,12 @@ func cleanUpload(u *RecordingUpload) error {
 	if u.StartedAt.IsZero() {
 		return badRecording("started_at is required")
 	}
-	if u.Device != "phone" && u.Device != "watch" {
-		return badRecording("device must be phone or watch")
+	// computer: a meeting recorded on the web or the desktop app (#20818's web side), which transcribes on the hub
+	if u.Device != "phone" && u.Device != "watch" && u.Device != "computer" {
+		return badRecording("device must be phone, watch or computer")
 	}
 	// A day upload over the limits is day_full, not refused here: the hub's count goes with it (recording_day.go).
-	day := strings.EqualFold(strings.TrimSpace(u.Kind), RecordingDay)
+	day := strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(RecordingDay))
 	if len(u.Segments) > maxRecordingSegments {
 		if !day {
 			return badRecording("at most %d segments", maxRecordingSegments)
@@ -99,7 +100,7 @@ func cleanUpload(u *RecordingUpload) error {
 	sort.SliceStable(u.Bookmarks, func(i, j int) bool { return u.Bookmarks[i].At < u.Bookmarks[j].At })
 	u.Title = oneLine(u.Title)
 	u.Language = strings.TrimSpace(u.Language)
-	switch u.Kind = strings.ToLower(strings.TrimSpace(u.Kind)); u.Kind {
+	switch u.Kind = recordingwire.RecordingKind(strings.ToLower(strings.TrimSpace(string(u.Kind)))); u.Kind {
 	case "", RecordingNote:
 		u.Kind = RecordingNote
 	case RecordingMeeting:
@@ -247,7 +248,7 @@ func (e *engine) putRecording(rawID string, u RecordingUpload, now time.Time) (p
 	advanced := !exists || u.Revision > r.Revision
 	prevDuration := 0.0
 	if !exists {
-		r = &Recording{ID: id}
+		r = &Recording{ID: recordingwire.ID(id)}
 	} else {
 		prevDuration = r.Duration
 	}

@@ -2,6 +2,7 @@
 // Strictly used inside `todos_v2 === true` branches; legacy mode never calls these.
 
 import { t } from "../i18n";
+import { primaryWaitMatchesPR } from "../features/todos/primary-wait";
 import { shouldShowRowRepoGate } from "../features/todos/repo-gate";
 import { serverWaitReason, waitName, waitSummary } from "./state-labels";
 import { parkedLine } from "./supervision";
@@ -10,7 +11,7 @@ import { isAgentTask } from "./todo-list-filter";
 import { isRawTodoId } from "./todo-shared-blockers";
 import { openMergePRs, type OwnerNeed, type TriageSection } from "./todo-triage";
 import type { TodoWait } from "./todo-wait-wire";
-import { askTone, heldDelivery, isCancelled, openAsk, responsibleOf, type Todo } from "./todos";
+import { askTone, heldDelivery, isCancelled, normalizedPR, openAsk, responsibleOf, type Todo } from "./todos";
 
 export type SlimCueTone = "attention" | "red" | "green" | "orange" | "muted";
 
@@ -87,6 +88,11 @@ export function sectionStartsFoldedV2(section: TriageSection): boolean {
   return section === "parked" || section === "shelved" || section === "done" || section === "cancelled";
 }
 
+/** The canonical hub keeps completed work in Needs you until the owner sees it. */
+export function isDeliveredUnseen(todo: Pick<Todo, "view">): boolean {
+  return todo.view?.section === "needs_you" && todo.view.reason === "finished_unseen";
+}
+
 /**
  * Under todos_v2 (#14830), plain personal to-dos render as a single lightweight line (checkbox + title + due date),
  * visually distinct from AI-backed work goals and tasks.
@@ -99,7 +105,7 @@ export function isPersonalSlimRow(
     effectiveSection?: TriageSection;
   },
 ): boolean {
-  if (todo.wait != null || isAgentTask(todo)) return false;
+  if (isDeliveredUnseen(todo) || todo.primary_wait || todo.wait != null || isAgentTask(todo)) return false;
   if (options.hasGoalSummary || options.hasParentGoal) return false;
   if (options.effectiveSection === "parked" || options.effectiveSection === "shelved") return false;
   if (
@@ -127,40 +133,12 @@ export function repoCountOf(todo: Todo & { repositories?: readonly unknown[] }):
   return Math.max(repos, spaces);
 }
 
-const PR_NUM_RE = /(?:#|!|\/(?:pull|merge_requests)\/)(\d+)/i;
-
-function extractPrNumber(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  return PR_NUM_RE.exec(raw)?.[1];
-}
-
-/**
- * Reports whether a wait target string merely names the same PR/MR already shown on line 1
- * (e.g. "PR #1446", "PR #1446 (nwverse/persona)", "nwverse/persona#1446", or its URL).
- */
-export function waitTargetDuplicatesLine1PR(target: string, line1PrText?: string): boolean {
-  const num = extractPrNumber(line1PrText);
-  if (!num) return false;
-  const trimmed = target.trim();
-  if (!trimmed) return false;
-  const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const matchRe = new RegExp(`(?:\\b(?:PR|MR)\\s*[#!]?${escaped}\\b|[#!]${escaped}\\b|\\/(?:pull|merge_requests)\\/${escaped}\\b)`, "i");
-  if (!matchRe.test(trimmed)) return false;
-  // Strip PR/MR label, repo slug, URL, and punctuation: if nothing substantive remains, it's a pure duplicate.
-  const remainder = trimmed
-    .replace(/https?:\/\/\S+/gi, "")
-    .replace(/\b(?:PR|MR)\s*[#!]?\d+\b/gi, "")
-    .replace(/[a-z0-9_.-]+\/[a-z0-9_.-]+(?:[#!]?\d+)?/gi, "")
-    .replace(/[#!]?\d+/g, "")
-    .replace(/[\s()[\]·,:：\-_/]+/g, "");
-  return remainder.length === 0;
-}
-
 function resolveWaitTarget(
   wait: TodoWait,
   todosById?: ReadonlyMap<string, Pick<Todo, "id" | "title">>,
+  targetTodoId?: string,
 ): { target: string; fromTodo: boolean } {
-  const handoffId = wait.handoff_todo_id?.trim();
+  const handoffId = targetTodoId ?? wait.handoff_todo_id;
   const raw = wait.waiting_on?.trim() ?? "";
 
   if (raw && !isRawTodoId(raw)) {
@@ -231,13 +209,16 @@ export function slimWaitCue(
   todo: Todo,
   wait: TodoWait,
   options: {
-    line1PrText?: string;
+    line1PrURL?: string;
     todosById?: ReadonlyMap<string, Pick<Todo, "id" | "title">>;
   } = {},
 ): SlimSecondaryCue {
   const kind = serverWaitReason(wait);
-  const { target, fromTodo } = resolveWaitTarget(wait, options.todosById);
-  const dupPR = Boolean(target && waitTargetDuplicatesLine1PR(target, options.line1PrText));
+  const primary = todo.primary_wait;
+  const { target, fromTodo } = resolveWaitTarget(wait, options.todosById, primary?.todo_id);
+  const dupPR = options.line1PrURL && (primary
+    ? primaryWaitMatchesPR(primary, options.line1PrURL)
+    : wait.url && normalizedPR(wait.url) === normalizedPR(options.line1PrURL));
   const prereq = isPrerequisiteWait(todo, wait, fromTodo);
   const reason = wait.reason?.trim() ?? "";
 
@@ -344,10 +325,13 @@ export function slimSecondaryCue(
     /** Skip the overdue due-date fallback on line 2 when line 1 already displays the red overdue date. */
     hideOverdueDue?: boolean;
     now?: number;
-    line1PrText?: string;
+    line1PrURL?: string;
     todosById?: ReadonlyMap<string, Pick<Todo, "id" | "title">>;
   },
 ): SlimSecondaryCue | null {
+  if (isDeliveredUnseen(todo)) {
+    return { tone: "muted", text: t("todos.completed_unread"), testId: "todo-slim-cue" };
+  }
   if (options.failedOpen) {
     return {
       tone: "red",
@@ -366,9 +350,10 @@ export function slimSecondaryCue(
     };
   }
 
-  if (todo.wait != null) {
-    return slimWaitCue(todo, todo.wait, {
-      line1PrText: options.line1PrText,
+  const wait = todo.primary_wait ?? todo.wait;
+  if (wait) {
+    return slimWaitCue(todo, wait, {
+      line1PrURL: options.line1PrURL,
       todosById: options.todosById,
     });
   }

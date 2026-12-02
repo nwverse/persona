@@ -2,7 +2,7 @@
 // #2602: every conversation shares one collapsed summary and one replace-in-place latest text slot.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { emptyTaskIndex } from "../../lib/tasks";
 import type { Item } from "../../lib/types";
@@ -11,6 +11,11 @@ import type { WorkLineStyle } from "../../lib/work-groups";
 import { ChatContext, type ChatContextValue } from "./chat-context";
 import { forgetExpanded, openExpanded } from "./expanded";
 import { SegmentView } from "./SegmentView";
+import { turnCapsule } from "./TurnStatusCapsule";
+
+beforeAll(async () => {
+  await turnCapsule.load();
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const T0 = Date.parse("2026-11-04T10:00:00Z");
@@ -59,7 +64,13 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     expect(detail()).toBeNull();
     expect(slot()?.textContent).toContain("Latest progress.");
     expect(host.textContent).not.toContain("First progress.");
-    expect(host.textContent).not.toContain("echo 5");
+    expect(host.textContent).not.toContain("echo 1");
+    if (style === "agents") {
+      expect(header().textContent).toContain("正在运行 echo 5");
+      expect(host.textContent).not.toContain("echo 3");
+    } else {
+      expect(host.textContent).not.toContain("echo 5");
+    }
     expect(host.querySelectorAll("[data-work-group]")).toHaveLength(1);
     expect(host.querySelector("[data-live-preview]")).toBeNull();
   });
@@ -96,13 +107,12 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     draw(style, seg([tool(1), tool(2), tool(3, false)]), true);
     expect(header().getAttribute("aria-expanded")).toBe("false");
   });
-  it("completion collapses a manually opened run and replaces progress with final text in place", () => {
+  it("completion collapses a manually opened run and restores the slot for the final reply", () => {
     draw(style, seg(running), true);
-    const originalSlot = slot();
     tap();
+    expect(slot()).toBeNull();
     draw(style, seg(finished), false);
     expect(header().getAttribute("aria-expanded")).toBe("false");
-    expect(slot()).toBe(originalSlot);
     expect(slot()?.textContent).toContain("Final result.");
     tap();
     for (const n of [1, 3, 5]) expect(detailText()).toContain(`echo ${n}`);
@@ -158,6 +168,8 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     act(() => openExpanded([`x:${id}`, "x:work-1.0"]));
     expect(header().getAttribute("aria-expanded")).toBe("true");
     expect(detailText()).toContain("echo 1");
+    expect(detailText()).toContain("Latest progress.");
+    expect(slot()).toBeNull();
     draw(style, seg(finished), false);
     expect(header().getAttribute("aria-expanded")).toBe("false");
   });

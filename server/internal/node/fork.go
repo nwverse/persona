@@ -167,6 +167,9 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 }
 
 func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.Session, at string) (string, error) {
+	if n.assistantOrigin(source.SessionID) == originInbox {
+		return "", refusal("fork_unsupported", "Inbox sessions cannot be forked", nil)
+	}
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out struct {
@@ -202,7 +205,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 		}
 		n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
 			ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
-			Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
+			RuntimeAssistant: true, Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
 	} else if !h.isDaemon() {
 		branch := out.Session
 		if branch == nil {

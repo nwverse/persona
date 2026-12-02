@@ -101,6 +101,8 @@ export interface Task {
   last_session_id?: string;
   last_status?: string;
   last_error?: string;
+  /** A briefing (the default morning and evening routines): the run's fixed part is Persona's `brief` (docs/protocol/protocol.md `/assistant/tasks`). */
+  facts?: boolean;
   next_run?: string;
   /** Permission for this manager's viewer to select or cancel a schedule skip. */
   can_skip_next?: boolean;
@@ -157,6 +159,9 @@ export interface Run {
   error?: string;
   manual?: boolean;
   owner_skipped?: boolean;
+  /** The run ended as nothing to report (#20495): status stays "ok"; summary is its one line. */
+  quiet?: boolean;
+  summary?: string;
   machine_id?: string;
   session_id?: string;
 }
@@ -661,8 +666,9 @@ export function upcoming(tasks: Task[], limit = 3): Upcoming[] {
 
 // ── runs ────────────────────────────────────────────────
 
-export function runStatusWord(r: Pick<Run, "status" | "owner_skipped">): string {
+export function runStatusWord(r: Pick<Run, "status" | "owner_skipped" | "quiet">): string {
   if (r.status === "skipped" && r.owner_skipped) return t("lib-routines.status_owner_skipped");
+  if (r.status === "ok" && r.quiet) return t("lib-routines.status_quiet");
   return r.status === "ok" ? t("lib-routines.status_ran") : r.status === "skipped" ? t("lib-routines.status_skipped") : t("lib-routines.status_failed");
 }
 
@@ -670,6 +676,7 @@ export function runStatusWord(r: Pick<Run, "status" | "owner_skipped">): string 
 export function runDetail(r: Run): string {
   let detail: string;
   if (r.status !== "ok") detail = r.owner_skipped ? runStatusWord(r) : r.error || runStatusWord(r);
+  else if (r.quiet) detail = r.summary ? `${runStatusWord(r)} · ${r.summary}` : runStatusWord(r);
   else if (r.manual) detail = t("lib-routines.run_manual");
   else {
     const at = parseTime(r.at), due = parseTime(r.due);

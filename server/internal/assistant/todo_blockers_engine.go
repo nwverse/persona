@@ -12,7 +12,7 @@ import (
 
 const (
 	todoBlockerKindTodoDone   = topology.TodoDone
-	todoBlockerKindPRMerged = topology.PRMerged
+	todoBlockerKindPRMerged   = topology.PRMerged
 	todoBlockerKindManualWait = topology.ManualWait
 )
 

@@ -112,8 +112,9 @@ func (d *Store) BeginTaskWorkspace(ctx context.Context, todo, op, manager string
 		if len(replacing) > 0 {
 			prior := replacing[0]
 			if current == nil || current.OperationID != prior.OperationID || current.Revision != prior.Revision ||
-				(current.State != "failed" && current.State != "ready") || current.Plan.Source.Manager != manager ||
-				len(current.Uses) != 0 || current.Plan.RootPath == plan.RootPath {
+				(current.State != "failed" && current.State != "ready" && current.State != "cancelled") || current.Plan.Source.Manager != manager ||
+				current.Cleanup != nil || len(current.Uses) != 0 ||
+				(current.Plan.Source.MachineID == plan.Source.MachineID && current.Plan.RootPath == plan.RootPath) {
 				return workspaceProblem("operation_conflict", op)
 			}
 			// Retire admissions to the old operation in the same transaction that

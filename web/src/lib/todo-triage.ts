@@ -3,7 +3,7 @@
 // never from what an agent says about itself. The rules are the SOP's table, in its order; the first that holds wins.
 
 import { acceptanceStands, decisionDismissed, latestReview, reviewState } from "./supervision";
-import { heldDelivery, isCancelled, normalizedPR, openAsk, openMergePRs, PR_STATUS_FRESH_MS, todoDueBy, todoStatus, waitsForOwner, type PRFacts, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { heldDelivery, isCancelled, isClosedForHistory, normalizedPR, openAsk, openMergePRs, PR_STATUS_FRESH_MS, todoDueBy, todoStatus, waitsForOwner, type PRFacts, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 export { normalizedPR, openMergePRs, PR_STATUS_FRESH_MS };
 import { TODO_LIST_SECTIONS, TODO_REASONS } from "./todo-view-wire";
 
@@ -290,6 +290,7 @@ const VIEW_REASONS: ReadonlySet<string> = new Set(TODO_REASONS);
 export function viewWaitsOnOwner(todo: Todo): OwnerWait | null | undefined {
   const v = todo.view;
   if (!v || !VIEW_SECTIONS.has(v.section) || !VIEW_REASONS.has(v.reason)) return undefined;
+  if (v.reason === "finished_unseen") return null;
   if (heldDelivery(todo)?.unblock === "user" && v.phase === "needs_you") return "delivery_ok";
   if (v.section === "can_wait") return v.reason === "can_wait" ? "owner_decides" : null;
   if (v.section !== "needs_you") return null;
@@ -317,7 +318,6 @@ export function viewWaitsOnOwner(todo: Todo): OwnerWait | null | undefined {
     case "reported":
     case "superseded":
     case "parked":
-    case "finished_unseen":
     case "finished_recent":
     case "pr_open":
     case "usage_limit":
@@ -343,7 +343,7 @@ export function viewWaitsOnOwner(todo: Todo): OwnerWait | null | undefined {
 export function hubNeedsYou(todo: Todo, open: (id: string) => boolean): boolean | undefined {
   const v = todo.view;
   if (!v || !VIEW_SECTIONS.has(v.section) || !VIEW_REASONS.has(v.reason)) return undefined;
-  if (v.section !== "needs_you" || todo.quiet) return false;
+  if (v.section !== "needs_you" || todo.quiet || isClosedForHistory(todo)) return false;
   return !(todo.part_of && todo.part_of !== todo.id && !todo.id.startsWith("todo_od_") && open(todo.part_of));
 }
 
@@ -353,6 +353,7 @@ export function openByView(todos: readonly Todo[]): (id: string) => boolean {
   return (id) => {
     const td = byId.get(id);
     if (!td) return false;
+    if (isClosedForHistory(td)) return false;
     return td.view ? td.view.phase !== "done" : !td.done_at;
   };
 }
@@ -411,7 +412,10 @@ export function ownerNeeds(todos: Todo[], lookup: SessionLookup | undefined, now
   for (const td of todos) {
     const hub = hubNeedsYou(td, open);
     if (hub !== undefined) {
-      if (hub) counted.set(td.id, viewWaitsOnOwner(td) || "owner_decides");
+      if (hub) {
+        const need = viewWaitsOnOwner(td);
+        if (need) counted.set(td.id, need);
+      }
       continue;
     }
     const t = placed.get(td.id)!;

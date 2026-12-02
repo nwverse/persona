@@ -154,6 +154,19 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	}
 	if method == "assistant.segment.retire" || method == "assistant.segment.restore" {
 		id, _ := p["session_id"].(string)
+		epoch, superseded := segmentEpochParam(p["segment_epoch"]), segmentEpochParam(p["superseded_at_epoch"])
+		if method == "assistant.segment.retire" && superseded > 0 {
+			// The seal after an activation: only the fence moves, so it never waits on the session's locks.
+			n.state.update(id, func(st *sessionState) bool {
+				st.SegmentRetired = true
+				st.MinSegmentEpoch = max(st.MinSegmentEpoch, superseded)
+				return true
+			})
+			return map[string]bool{"ok": true}, nil
+		}
+		if err := n.segmentEpochRefusal(ctx, id, epoch, method == "assistant.segment.restore"); err != nil {
+			return nil, err
+		}
 		unlock, ok := n.typing.tryLock(id)
 		if !ok {
 			return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
@@ -166,26 +179,48 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 		defer life()
 		retired := method == "assistant.segment.retire"
 		if retired {
+			if n.segmentHasInteraction(id) || !n.typing.inputIdle(id, 0) || n.runtimes.activeCompaction(id) != nil {
+				return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
+			}
 			n.mu.Lock()
 			process := n.procs[id]
 			n.mu.Unlock()
 			if process != nil {
+				process.refreshIdleCodexTasks(ctx)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				process.mu.Lock()
-				busy := process.busy || process.compacting || len(process.tasks) > 0
+				busy := process.workingLocked()
 				process.mu.Unlock()
 				if busy {
 					return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 				}
 			}
 			if h, _, _ := n.runtimes.belongs(id); h != nil {
-				status := n.runtimeStatus(h, id)
-				if status == proto.StatusWorking || status == proto.StatusBlocked {
+				row, _ := h.row(id)
+				if row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked || len(row.Queued) > 0 || len(row.Background) > 0 {
 					return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 				}
 			}
+		}
+		if err := n.segmentEpochRefusal(ctx, id, epoch, !retired); err != nil {
+			return nil, err // re-checked under the locks: a seal may have landed meanwhile
+		}
+		// A card or input can arrive while the runtime is answering the background inventory probe.
+		if retired && (n.segmentHasInteraction(id) || !n.typing.inputIdle(id, 0)) {
+			return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
+		}
+		n.state.update(id, func(st *sessionState) bool {
+			st.SegmentRetired = retired
+			if retired {
+				st.RetiredAtEpoch = max(st.RetiredAtEpoch, epoch)
+			}
+			return true
+		})
+		if retired {
 			n.cancelAssistantRecovery(id)
 		}
-		n.state.update(id, func(st *sessionState) bool { st.SegmentRetired = retired; return true })
 		return map[string]bool{"ok": true}, nil
 	}
 	if method == "assistant.segment.input" {
@@ -258,6 +293,9 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if operation == "" || len(operation) > 128 {
 		return nil, errors.New("invalid segment operation")
 	}
+	if err := n.state.loaded(ctx); err != nil {
+		return nil, err
+	}
 	if id, ok := n.segmentReceipt(operation); ok {
 		return map[string]any{"session_id": id, "prepared": true}, nil
 	}
@@ -298,8 +336,60 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if json.Unmarshal(out, &reply) != nil || strings.TrimSpace(reply.SessionID) == "" {
 		return nil, errors.New("segment start returned no identity")
 	}
-	state, _ := n.state.get(reply.SessionID)
-	state.SegmentOperation = operation
-	n.state.put(reply.SessionID, state)
+	if !n.state.update(reply.SessionID, func(st *sessionState) bool {
+		st.SegmentOperation = operation
+		return true
+	}) {
+		return nil, missingSegmentGeneration(ctx)
+	}
 	return map[string]any{"session_id": reply.SessionID, "prepared": true}, nil
+}
+
+func missingSegmentGeneration(ctx context.Context) error {
+	return refusal("missing_generation", i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation"), nil)
+}
+
+// segmentEpochParam reads an optional epoch parameter; anything but a positive whole number is none.
+func segmentEpochParam(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 && n == float64(int64(n)) {
+			return int64(n)
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i > 0 {
+			return i
+		}
+	}
+	return 0
+}
+
+// segmentEpochRefusal is the node's monotonic segment fence (#18578). A call naming an epoch below the segment's
+// MinSegmentEpoch comes from a manager that lost its lease to an activation (a GC pause, a late network packet):
+// it is refused with conversation_retired, nothing delivered. A restore also may not name an epoch below the one its
+// retirement named. A call without an epoch (an older manager) is never refused here.
+func (n *Node) segmentEpochRefusal(ctx context.Context, id string, epoch int64, restore bool) error {
+	if epoch <= 0 || id == "" {
+		return nil
+	}
+	st, ok := n.state.get(id)
+	if !ok {
+		return nil
+	}
+	if epoch < st.MinSegmentEpoch || restore && epoch < st.RetiredAtEpoch {
+		return refusal("conversation_retired", i18n.T(i18n.From(ctx), "rpc-errors.conversation_retired"), nil)
+	}
+	return nil
+}
+
+// segmentSendRefusal applies the fence to a send that names its segment epoch.
+func (n *Node) segmentSendRefusal(ctx context.Context, params json.RawMessage) error {
+	var p struct {
+		SessionID    string `json:"session_id"`
+		SegmentEpoch any    `json:"segment_epoch"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &p) != nil {
+		return nil
+	}
+	return n.segmentEpochRefusal(ctx, p.SessionID, segmentEpochParam(p.SegmentEpoch), false)
 }

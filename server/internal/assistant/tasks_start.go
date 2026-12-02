@@ -30,16 +30,30 @@ var errPlanNotOpen = errors.New("this plan was already started or dismissed")
 // planInvalid is a start the user's edits make impossible as they are (a model that is no model id): 400.
 type planInvalid struct{ error }
 
+func (e planInvalid) Unwrap() error { return e.error }
+
 // startPlan opens a todo for each task of the open plan id (edits, when given, replace the tasks' fields the user can
 // change) and starts their agents in the background; remember lets this kind start without asking next time.
 // On the owner's own Start (ownerStart) that also lets the scheduled task whose round planned it start these kinds by
 // itself from now on (scheduleGranting, #8045), each task's kind is added to that schedule's grant; never in the
 // health space.
 func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, remember bool) (*TaskPlan, error) {
-	return s.startPlanWithRelease(ctx, id, edits, remember, nil)
+	return s.startPlanWithReleaseOptions(ctx, id, edits, remember, nil, planStartOptions{})
 }
 
-func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []PlanTask, remember bool, release *TaskPlan) (*TaskPlan, error) {
+func (s *Service) startPlanWithOptions(ctx context.Context, id string, edits []PlanTask, remember bool, opts planStartOptions) (*TaskPlan, error) {
+	return s.startPlanWithReleaseOptions(ctx, id, edits, remember, nil, opts)
+}
+
+type automaticPlanRelease struct {
+	replacement *TaskPlan
+}
+
+func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []PlanTask, remember bool, automatic *automaticPlanRelease) (_ *TaskPlan, err error) {
+	return s.startPlanWithReleaseOptions(ctx, id, edits, remember, automatic, planStartOptions{})
+}
+
+func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, edits []PlanTask, remember bool, automatic *automaticPlanRelease, opts planStartOptions) (_ *TaskPlan, err error) {
 	// An automatic start and a delayed tap must share one admission and its saved result.
 	s.tasks.planStarts.acquire(id)
 	defer s.tasks.planStarts.release(id)
@@ -50,22 +64,50 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	if err != nil {
 		return nil, err
 	}
-	if ownerStarts(ctx) && p.State == planStarted {
+	if ownerStarts(ctx) && (p.State == planStarted || p.State == planDismissed && p.Resolution == planResolutionCovered) {
 		return p, nil
 	}
-	if p.State != planOpen {
+	from := p.State
+	if from != planOpen && (automatic == nil || automatic.replacement == nil || !failedAutomaticRelease(p)) {
 		return nil, errPlanNotOpen
 	}
-	if release != nil {
+	var retryVersion *time.Time
+	admitted := false
+	if automatic != nil && automatic.replacement != nil {
+		release := automatic.replacement
 		if !p.UpdatedAt.Equal(release.UpdatedAt) {
 			return nil, errPlanNotOpen
 		}
 		p.Tasks = release.Tasks
+		if from == planStarted {
+			version := p.UpdatedAt
+			retryVersion = &version
+		}
+		// Take a copy before admission resolves workspaces and fills the task's launch fields.
+		attempt := *p
+		attempt.Tasks = slices.Clone(p.Tasks)
+		defer func() {
+			if err != nil && !admitted {
+				s.recordAutomaticStartFailure(ctx, &attempt, retryVersion, err)
+			}
+		}()
 	}
 	supervisors := make([]string, len(p.Tasks))
 	for i := range p.Tasks {
 		if i < len(edits) {
 			applyPlanEdit(&p.Tasks[i], edits[i])
+		}
+	}
+	if settled, settledPlan, ovErr := s.resolvePlanStartOverlaps(ctx, p, from, retryVersion, opts); ovErr != nil {
+		return nil, ovErr
+	} else if settled {
+		admitted = true
+		return settledPlan, nil
+	}
+	rewriteSkippedIntraPlanDeps(p.Tasks)
+	for i := range p.Tasks {
+		if p.Tasks[i].Skipped {
+			continue
 		}
 		task := &p.Tasks[i]
 		task.CloseTabOnAccept = ownerStarts(ctx) && i < len(edits) && edits[i].CloseTabOnAccept
@@ -84,6 +126,9 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 		p.Tasks[i].normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		p.Tasks[i].Machine = strings.TrimSpace(p.Tasks[i].Machine)
+		if err := validatePlacementForceReason(&p.Tasks[i]); err != nil {
+			return nil, planInvalid{err}
+		}
 		if err := s.normalizePlacementConstraints(ctx, &p.Tasks[i]); err != nil {
 			return nil, planInvalid{err}
 		}
@@ -194,11 +239,28 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 	}
 	// Waiting cards may have changed, or gained a conflicting association, since planning.
-	if err := s.checkPlanRepositoryDuplicates(ctx, p.Tasks); err != nil {
-		return nil, planInvalid{err}
+	if repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, nil, s.modelLedOrchestration(ctx)); repoErr != nil {
+		return nil, planInvalid{repoErr}
+	} else if len(repoConflicts) > 0 {
+		return nil, planInvalid{&planOverlapConflictsError{
+			plan:      s.planWithSpace(ctx, p),
+			conflicts: repoConflicts,
+		}}
+	}
+	// Recheck every explicit target before the plan changes state or any to-do/session is created.
+	for i := range p.Tasks {
+		if p.Tasks[i].Skipped {
+			continue
+		}
+		if err := s.enforcePlacementMachineVerdict(ctx, &p.Tasks[i], p.Tasks[i].Machine, true); err != nil {
+			return nil, err
+		}
 	}
 	p.State = planStarted
 	for i := range p.Tasks {
+		if p.Tasks[i].Skipped {
+			continue
+		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
 		// Remembered by startTaskAgent once admission fixed the folder that runs: its repository is the kind, never
 		// the one the plan was made from when the workspace is in another (#8259).
@@ -207,7 +269,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule // added once admission fixed the folder (startTaskAgent)
 		}
 	}
-	ok, err := s.movePlan(ctx, p, planOpen)
+	ok, err := s.movePlanVersion(ctx, p, from, retryVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -223,17 +285,23 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 		return nil, errPlanNotOpen
 	}
+	s.clearPlanOverlapCache(p.ID)
+	admitted = true
 	planOwners := map[string]Todo{}
 	planQueuedKeys := map[string]bool{}
 	pendingPlacementBatchSize := 0
 	for i := range p.Tasks {
-		if p.Tasks[i].Machine == "" && p.Tasks[i].RequestGate == "" {
+		if !p.Tasks[i].Skipped && p.Tasks[i].Machine == "" && p.Tasks[i].RequestGate == "" {
 			pendingPlacementBatchSize++
 		}
 	}
 	pendingPlacementBatchIdx := 0
+	var createdTodos []Todo
 	for i := range p.Tasks {
 		t := &p.Tasks[i]
+		if t.Skipped {
+			continue
+		}
 		s.refreshSoftInbox(ctx, t)
 		if t.InboxNotice != "" {
 			if _, err := s.appendFeedOnce(ctx, p.ID+fmt.Sprintf("-inbox-%d", i), p.Conversation, feedNotice, p.ID, noticeBody{Text: i18n.T(s.lang(ctx), "assistant-tasks.inbox_link_removed")}); err != nil {
@@ -386,12 +454,14 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 				s.failPlanSupervision(ctx, todo, t, err)
 				continue
 			}
+			todo = s.applyPlanTaskDue(ctx, todo, t, time.Now()) // every supervised task has a deadline (plan_due.go)
 		}
 		if err := s.queuePlanTodo(ctx, t); err != nil {
 			t.Error = err.Error()
 			s.releaseTakenTodo(firstNonEmpty(t.ReuseTodo, t.TodoID))
 			continue
 		}
+		createdTodos = append(createdTodos, todo)
 		if t.Parent != "" { // a task leader's worker: supervised by its leader's agent, with no conversation to show a card in
 			continue
 		}
@@ -425,7 +495,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	// before goroutines reach admitTaskWorkspace.
 	for i := range p.Tasks {
 		task := p.Tasks[i]
-		if task.TodoID == "" || task.Error != "" || task.Queue != nil || task.Workspace == nil ||
+		if task.Skipped || task.TodoID == "" || task.Error != "" || task.Queue != nil || task.Workspace == nil ||
 			task.Workspace.Mode != workspaceExisting || (task.WorkspaceInferred && !task.Workspace.Queue) || task.WorkspaceResolved == nil {
 			continue
 		}
@@ -437,7 +507,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	}
 	var queuedRecheck []workspaceTarget
 	for i := range p.Tasks {
-		if task := p.Tasks[i]; task.TodoID != "" && task.Error == "" {
+		if task := p.Tasks[i]; !task.Skipped && task.TodoID != "" && task.Error == "" {
 			if task.Queue != nil && task.Placement != nil {
 				s.savePlacement(ctx, task.Placement)
 			}
@@ -483,7 +553,54 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	for _, target := range queuedRecheck {
 		s.drainWorkspaceQueue(ctx, target.machine, target.path)
 	}
+	for _, created := range createdTodos {
+		s.reconcileOpenPlansForTodo(ctx, created)
+	}
+	s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
 	return p, nil
+}
+
+// recordAutomaticStartFailure settles an attempt before it creates any to-do. Keep the result on the plan so clients
+// can show the normal failed handoff and reconnecting clients see the same outcome.
+func (s *Service) recordAutomaticStartFailure(ctx context.Context, plan *TaskPlan, previous *time.Time, cause error) {
+	if errors.Is(cause, errPlanNotOpen) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+	defer cancel()
+	from := plan.State
+	plan.State = planStarted
+	reason := automaticStartFailureText(s.lang(ctx), cause)
+	for i := range plan.Tasks {
+		plan.Tasks[i].Error = reason
+		plan.Tasks[i].automaticStartFailed = true
+	}
+	if moved, err := s.movePlanVersion(ctx, plan, from, previous); err != nil {
+		s.logf("plan %s: record automatic start failure: %v", plan.ID, err)
+	} else if moved {
+		s.publishTaskPlan(ctx, plan)
+	}
+}
+
+func automaticStartFailureText(lang i18n.Lang, err error) string {
+	var invalid planInvalid
+	if errors.As(err, &invalid) {
+		err = invalid.error
+	}
+	var overlap dispatchOverlap
+	var message *i18n.Message
+	switch {
+	case errors.As(err, &overlap):
+		return i18n.T(lang, "assistant-tasks.automatic_start_overlap")
+	case errors.Is(err, context.DeadlineExceeded):
+		return i18n.T(lang, "assistant-tasks.automatic_start_timeout")
+	case errors.As(err, &message) && len(message.Args) == 0:
+		return message.Text(lang)
+	case invalid.error != nil:
+		return i18n.T(lang, "assistant-tasks.automatic_start_invalid")
+	default:
+		return i18n.T(lang, "assistant-tasks.automatic_start_unavailable")
+	}
 }
 
 // applyTodosV2DispatchDefaults stores direction at approval and applies the Labs audience default.
@@ -721,10 +838,7 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 
 // sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
 func sessionNamesID(row proto.Session, id string) bool {
-	if row.SessionID == id {
-		return true
-	}
-	return slices.Contains(row.Aliases(), id)
+	return proto.SessionNamesID(row, id)
 }
 
 // otherTodoOwnsNamedSession reports whether an ACTIVE row id/alias the machine lists for a.SessionID is
@@ -932,7 +1046,7 @@ func runtimeCanInterruptOnly(c proto.Session) bool {
 		c.Capabilities.Interrupt
 }
 
-// runtimeSessionBusy reports whether a runtime session has active or queued work that must be interrupted before
+// runtimeSessionBusy reports whether a session has active or queued work that must be interrupted before
 // releasing its to-do link.
 func runtimeSessionBusy(c proto.Session) bool {
 	return c.Status == proto.StatusWorking ||
@@ -945,13 +1059,21 @@ func runtimeSessionBusy(c proto.Session) bool {
 		len(c.Queued) > 0
 }
 
+// After a pane is lost, an idle read-only session has nothing to stop (#19712).
+func uncontrollableIdleSession(c proto.Session) bool {
+	caps := c.Capabilities
+	return !c.Assistant && c.PaneID == "" && caps != nil &&
+		!caps.Send && !caps.Interrupt && !caps.Terminal && !caps.Attach &&
+		(caps.Close == nil || !*caps.Close) && !runtimeSessionBusy(c)
+}
+
 // stopContinuedAgent stops one active predecessor Agent during a task_plan(continues=...) handoff (#16231).
 // Terminal-backed Agents always use session.stop so their terminal pane stays open (#4754).
 // Non-terminal runtime sessions use their declared lifecycle control: session.close when Capabilities.Close is true
 // (e.g. native Antigravity companion, Paseo, Opencode companion, Grok, Orca, T3Code, Cindy, Pi Web), or
 // session.interrupt when Close is unavailable and Interrupt is true while busy (e.g. Antigravity Desktop, DSH,
-// Managed Agents, Opencode TUI). When an unlisted non-terminal session answers no_terminal to session.stop,
-// session.close is attempted only if the live session list confirmed no terminal pane exists for it.
+// Managed Agents, Opencode TUI). The legacy close fallback requires a successful list that shows no terminal
+// for the session. A listed idle read-only session needs no fallback.
 func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
 	targetID := a.SessionID
 	if listed && sess.SessionID != "" && (sess.PaneID != "" || runtimeCanClose(sess) || runtimeCanInterruptOnly(sess)) {
@@ -972,6 +1094,7 @@ func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess prot
 		canFallbackClose := listErr == nil &&
 			!sess.Assistant &&
 			sess.PaneID == "" &&
+			!(listed && uncontrollableIdleSession(sess)) &&
 			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
 		if canFallbackClose && isNoTerminalStopError(err) {
 			return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
@@ -1043,16 +1166,42 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID),
 			}
 		}
+		// A finished, view-only Codex history row has no process control to invoke. Its
+		// explicit final/idle status can settle a timed-out predecessor, but absence
+		// of capabilities alone must never release live or unknown work.
+		if todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut && listed &&
+			liveRow.SourceKind == "codex_history" && !liveRow.Assistant && !liveRow.IsSubagent &&
+			(liveRow.Status == proto.StatusDone || liveRow.Status == proto.StatusIdle) &&
+			!runtimeSessionBusy(liveRow) && liveRow.PendingInteractions == 0 && liveRow.Loop == nil &&
+			liveRow.PaneID == "" && liveRow.Capabilities != nil && liveRow.Capabilities.Read &&
+			!liveRow.Capabilities.Send && !liveRow.Capabilities.Terminal && !liveRow.Capabilities.Interrupt &&
+			(liveRow.Capabilities.Close == nil || !*liveRow.Capabilities.Close) {
+			isStopped = true
+		}
 		// A list row that is live (listed and not stopped) contradicting the stop answer stays hard.
 		// "listed but stopped" only reaches stop for the companion-uuid verification call and may be
 		// reconciled by an authoritative not_found from the node.
 		liveListed := listed && !isStopped
 		confirmedMissing := false
-		if !isStopped && !listed && listErr == nil && s.todoAgentConfirmedMissing(ctx, a) {
-			s.logf("continues: agent %s/%s on to-do %s is confirmed missing on its computer; letting its stale link go", a.MachineID, a.SessionID, todo.ID)
-			s.endSessionCards(a.MachineID, a.SessionID)
-			isStopped = true
-			confirmedMissing = true
+		if !isStopped && !listed && listErr == nil {
+			var info struct {
+				SessionID string          `json:"session_id"`
+				StopCause proto.StopCause `json:"stop_cause"`
+			}
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := s.call(cctx, a.MachineID, "session.info", map[string]any{"session_id": a.SessionID}, &info)
+			cancel()
+			confirmedMissing = sessionConfirmedMissing(err)
+			// timed_out is written only after the original stop succeeds. Pair it with
+			// the node's still-current timeout provenance: a resumed process clears that
+			// mark. Snapshot absence alone is not evidence of a stopped Agent.
+			timeoutStopped := err == nil && info.SessionID == a.SessionID && info.StopCause == proto.StopTimeout &&
+				todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut &&
+				!runtimeSessionBusy(sess) && !s.sessionUnresolvedApproval(sess) && sess.Loop == nil
+			if confirmedMissing || timeoutStopped {
+				s.endSessionCards(a.MachineID, a.SessionID)
+				isStopped = true
+			}
 		}
 		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
 		// double attribution made the node omit the alias, so presence alone cannot certify it stopped:
@@ -1066,6 +1215,10 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			err := s.stopContinuedAgent(ctx, a, target, listed, listErr)
 			switch {
 			case err == nil:
+				s.endSessionCards(a.MachineID, a.SessionID)
+			case listed && isNoTerminalStopError(err) && uncontrollableIdleSession(target):
+				s.logf("continues: agent %s/%s on to-do %s is read-only, has no terminal or launcher control, and is idle; treating it as stopped and releasing its link",
+					a.MachineID, a.SessionID, todo.ID)
 				s.endSessionCards(a.MachineID, a.SessionID)
 			case liveListed || !stopErrSaysSessionGone(err, a.SessionID):
 				// A session the list shows live, or any uncertain/refusal error, stays fail-closed: the handoff fails
@@ -1396,6 +1549,17 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}
 	}
+	if err != nil && autoRetryableStart(err) {
+		// Still failing for a passing reason: the hub retries it by itself, with a growing wait, before anyone is told
+		// (start_auto_retry.go).
+		var cancels []context.CancelFunc
+		ctx, mid, sid, err = s.autoRetryStart(ctx, &t, retry, mid, sid, err, &cancels)
+		defer func() {
+			for _, c := range cancels {
+				c()
+			}
+		}()
+	}
 	if errors.As(err, &blocked) {
 		s.deferBlockedTaskStart(ctx, t, blocked, retry)
 		return
@@ -1440,6 +1604,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	launched := err == nil
 	linkedDone := false
 	if !launched && t.Dispatch != nil {
+		if t.tierChoice == nil || !t.tierChoice.quotaBlocked {
+			t.Dispatch.QuotaNote = ""
+		}
 		// A failed start keeps its dispatch, with the candidate's failed starts in a row, for the next try to read
 		// (candidate_keep.go: three re-pick).
 		write, stop := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
@@ -1460,6 +1627,8 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if saveErr := s.patchPlanTask(linkCtx, planID, i, func(pt *PlanTask) {
 			if pt.TodoID == t.TodoID {
 				pt.Dispatch = t.Dispatch // the latest start's: a start on no tier clears an earlier one
+				pt.WorkspaceError = nil
+				pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 			}
 		}); saveErr != nil {
 			s.logf("task %s: record dispatch: %v", t.TodoID, saveErr)
@@ -2127,12 +2296,9 @@ func withoutWithdrawn(plans []*TaskPlan, events []db.WorkEvent) []*TaskPlan {
 			withdrawn[id] = true
 		}
 	}
-	if len(withdrawn) == 0 {
-		return plans
-	}
 	out := make([]*TaskPlan, 0, len(plans))
 	for _, p := range plans {
-		if !withdrawn[p.ID] {
+		if !withdrawn[p.ID] && p.Resolution != planResolutionCovered {
 			out = append(out, p)
 		}
 	}

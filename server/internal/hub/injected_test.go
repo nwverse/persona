@@ -45,6 +45,72 @@ func TestWithInjected(t *testing.T) {
 	}
 }
 
+func TestWithInjectedLogicalSupervision(t *testing.T) {
+	h := &Hub{}
+	raw := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{Kind: "review", Title: "Example task"}}})
+	text := prompts.MessageSourceText(raw, &proto.MessageSource{Kind: proto.SourceSupervision})
+	id := proto.SegmentOnceIDPrefix + "relay-000000000000000000000001"
+	item := proto.Item{Role: "user", Kind: proto.KindText, Text: text, ClientMsgID: id}
+	legacy := item
+	legacy.ClientMsgID = ""
+	delivered := legacy
+	delivered.Text = prompts.RelayMessageText(raw, &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-000000000000000000000001")
+	user := item
+	user.Text = prompts.ProtectUserMessage(text)
+	rawOnly := item
+	rawOnly.Text = raw
+	ordinaryID := item
+	ordinaryID.ClientMsgID = "example-user-input"
+	got := h.withInjected([]proto.Item{item, legacy, delivered, user, rawOnly, ordinaryID})
+
+	for i, original := range []proto.Item{item, legacy, delivered} {
+		it := got[i]
+		if it.Source == nil || it.Source.Kind != proto.SourceSupervision || it.Injected == nil || it.Injected.State != "supervise" || it.Injected.Level != "triage" || it.Text != original.Text {
+			t.Fatalf("supervision input lost its provenance or original text: %+v", it)
+		}
+	}
+	if got[0].ClientMsgID != id {
+		t.Fatal("logical delivery lost its acknowledgement ID")
+	}
+	for _, it := range got[3:] {
+		if it.Source != nil || it.Injected != nil {
+			t.Fatalf("ordinary input classified as supervision: %+v", it)
+		}
+	}
+}
+
+func TestWithInjectedApprovalResults(t *testing.T) {
+	h := &Hub{}
+	body := "Approval ix_test is denied and is no longer pending. The command did not run."
+	marked := prompts.ApprovalResultMarker("ix_test", "denied", "approval", "Terminal") + "\n" + body
+	for _, text := range []string{body, marked} {
+		item := proto.Item{Role: "user", Kind: proto.KindText, Text: text}
+		logical, user, pasted, peer := item, item, item, item
+		logical.ClientMsgID = proto.SegmentOnceIDPrefix + "relay-000000000000000000000001"
+		user.ClientMsgID = "owner-input"
+		pasted.Text = prompts.ProtectUserMessage(text)
+		peer.From = "another conversation"
+		got := h.withInjected([]proto.Item{item, logical, user, pasted, peer})
+		for _, it := range got[:2] {
+			if in := it.Injected; in == nil || in.State != "approval_denied" || in.Detail != body || it.Text != text {
+				t.Fatalf("approval result did not retain its detail: %+v", it)
+			}
+		}
+		for _, it := range got[2:] {
+			if it.Injected != nil {
+				t.Fatalf("protected message misclassified: %+v", it)
+			}
+		}
+	}
+	in := prompts.ParseInjected(marked)
+	if got := injectedLine(i18n.En, in); got != "Approval denied · Terminal" {
+		t.Fatalf("English result line = %q", got)
+	}
+	if got := injectedLine(i18n.Ja, in); got != "承認を拒否 · Terminal" {
+		t.Fatalf("Japanese result line = %q", got)
+	}
+}
+
 // The manager's note to a conversation an inbox item was handed to (#1194) is one line in the user's language; the
 // same words sent by an app (client_msg_id) stay the user's.
 func TestWithInjectedInboxNote(t *testing.T) {

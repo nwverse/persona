@@ -12,6 +12,19 @@ type Translation struct{ Language, Target string }
 func RenderTranslateTexts(in Translation) string { return render("tools/translate_texts", in) }
 func RenderTranslateMail(in Translation) string  { return render("tools/translate_mail", in) }
 
+// RenderTranslateSegments asks for a reply's blocks translated one by one, as tools/translate_segments_input writes
+// them (assistant/inbox_translate_stream.go).
+func RenderTranslateSegments(in Translation) string { return render("tools/translate_segments", in) }
+
+// TranslateSegment is one block of a reply as the translation model reads it: its id and its text, the spans it
+// must keep already replaced by ⟦n⟧.
+type TranslateSegment struct{ ID, Text string }
+
+// RenderTranslateSegmentsInput is the blocks as the translation model reads them, one <seg> per line.
+func RenderTranslateSegmentsInput(segments []TranslateSegment) string {
+	return render("tools/translate_segments_input", segments)
+}
+
 // RenderTranslateMailInput is the mail as the translation model reads it.
 func RenderTranslateMailInput(language, subject, text string) string {
 	return render("tools/translate_mail_input", struct{ Language, Subject, Text string }{language, subject, text})

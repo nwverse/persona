@@ -21,6 +21,7 @@ import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedL
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { launcherTitle } from "../../lib/provider-names";
 import { ASSISTANT_MODEL_PICK_FEATURE, ASSISTANT_START_SERVICE_TIER_FEATURE, assistantModelHost, assistantPickKey, assistantPillView, assistantSetup, canonicalLauncher, findAssistantLauncher, type AssistantChat } from "../../lib/assistant-models";
+import { isExecutionProviderId } from "../../lib/execution-id";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
@@ -360,7 +361,8 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   }, [key, picked, info, session, kept]);
   const setup = assistantSetup(chat, info);
   const catalogLauncher = findAssistantLauncher(info, setup.provider)?.name ?? canonicalLauncher(setup.provider);
-  const modelHost = assistantModelHost(session, catalogLauncher);
+  const realCatalogLauncher = Boolean(catalogLauncher) && !isExecutionProviderId(catalogLauncher);
+  const modelHost = realCatalogLauncher ? assistantModelHost(session, catalogLauncher) : undefined;
   // A hub or native catalog that can't honor the speed disarms the draft even while the lazy panel is closed. A manager
   // change disarms it in the store, before this pill or its destination catalog answers.
   useEffect(() => {
@@ -369,13 +371,14 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
       pickServiceTier(undefined);
       return;
     }
+    if (!realCatalogLauncher) return;
     const list = modelList(mid, catalogLauncher, "assistant", modelHost).list;
     if (!list) return;
     if (!startSpeedTier(currentModelRow(list.models, setup.model), speedId(tier))) pickServiceTier(undefined);
-  }, [key, mid, session, catalogLauncher, modelHost, setup.model, tier, startServiceTier, version]);
+  }, [key, mid, session, catalogLauncher, realCatalogLauncher, modelHost, setup.model, tier, startServiceTier, version]);
   useEffect(() => {
-    if (mid) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
-  }, [mid, scope, catalogLauncher, modelHost]);
+    if (mid && realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost });
+  }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost]);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setAnchor(null), []);
@@ -387,7 +390,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
   // every list again behind the one shown, once per opening
   useEffect(() => {
     if (!shown) return;
-    void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost });
+    if (realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost });
     if (isMain) void readMainDefault(mid, { again: true });
     if (supervisor) void readSuperviseDefault(mid, { again: true });
     void readAssistantLaunchers(mid, { again: true }).then(() => {
@@ -403,7 +406,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({ session, ma
     }
   }, [mid]);
   if (!mid) return null;
-  const view = assistantPillView(chat, setup, info, modelList(mid, catalogLauncher, "assistant", modelHost));
+  const view = assistantPillView(chat, setup, info, realCatalogLauncher ? modelList(mid, catalogLauncher, "assistant", modelHost) : {});
   const workflow = view.engine === "codex" && view.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>

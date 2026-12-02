@@ -94,9 +94,11 @@ import UIKit
         current = call
         away = false
         call.appInBackground(inBackground)
-        // The phone's voice chat goes on in the background, through its group's tunnels (`AppModel.callTunnelGroup`):
-        // once it ends there, they close.
-        if watchesApp, surface == .phone { call.onEnded = { [group = key.group] _ in AppModel.shared.callEnded(group: group) } }
+        // The phone's and CarPlay's voice chats go on while the phone app is in the background, through their group's
+        // tunnels (`AppModel.callTunnelGroup`): once they end there, those tunnels close.
+        if watchesApp, surface == .phone || surface == .carPlay {
+            call.onEnded = { [group = key.group] _ in AppModel.shared.callEnded(group: group) }
+        }
         await call.begin()
         return nil
     }

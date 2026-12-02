@@ -132,7 +132,9 @@ test('AGY companion clears TimerCondition-cancelled and expired one-shot timers 
   ])
 
   // 2) One-shot timer whose deadline + 60s grace passes with NO further transcript writes clears automatically.
-  const soonStart = new Date(Date.now() - 60_600).toISOString()
+  // Leave a full polling margin inside the grace window, even on a loaded CI runner; the row must first be observed
+  // running and then expire without another transcript write. The expiry assertions below stay unchanged.
+  const soonStart = new Date(Date.now() - 59_000).toISOString()
   append(
     { step_index: 4, type: 'PLANNER_RESPONSE', created_at: soonStart, tool_calls: [{ name: 'schedule', args: { DurationSeconds: 1 } }] },
     { step_index: 5, type: 'GENERIC', status: 'RUNNING', created_at: soonStart, content: `Created At: ${soonStart}\nTool is running as a background task with task id: ${taskID(3)}\nTask Description: Timer: 1s, Prompt: Quiet expiry` },
@@ -1476,6 +1478,60 @@ test('runtime pages and pushes lazy tool media, keeping Read metadata and turn p
   await assert.rejects(node.peer.call('session.image', { ...params, item_id: recent.items[0].id.replace(/#0$/, '#media0') }), { code: 'not_found' })
 })
 
+test('live synthetic steps record real wall-clock timestamps instead of turn.startedIso', { timeout: 20_000 }, async (t) => {
+  const startMs = Date.parse('2026-11-30T04:07:59.000Z')
+  t.mock.timers.enable({ apis: ['Date'], now: startMs })
+  t.after(() => t.mock.timers.reset())
+  const { node, update, chunk, promptCount, runtime } = await fixture(t)
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run multi-minute check.' })
+  await promptCount(1)
+
+  t.mock.timers.tick(12_000)
+  update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'First thought' } })
+  const firstThought = await until('initial thinking step pushed', () =>
+    node.all('session.items').flatMap((b) => b.items).find((it) => it.kind === 'thinking'))
+  assert.equal(firstThought.ts, '2026-11-30T04:08:11.000Z')
+
+  t.mock.timers.tick(5_000)
+  update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: ' continued.' } })
+  const updatedThought = await until('updated thinking step pushed in place', () =>
+    node.all('session.items').flatMap((b) => b.items).findLast((it) => it.kind === 'thinking' && it.text === 'First thought continued.'))
+  assert.equal(updatedThought.id, firstThought.id, 'in-place thought updates must preserve step identity')
+  assert.equal(updatedThought.ts, '2026-11-30T04:08:11.000Z')
+
+  t.mock.timers.tick(10_000)
+  await chunk('Checking repository.')
+
+  t.mock.timers.tick(18_000)
+  update({ sessionUpdate: 'tool_call', toolCallId: 'tool-live-ts', name: 'read_file', input: { Path: '/work/file.txt' } })
+  await until('tool_use pushed', () =>
+    node.all('session.items').flatMap((b) => b.items).some((it) => it.kind === 'tool_use'))
+
+  t.mock.timers.tick(40_000)
+  update({ sessionUpdate: 'tool_call_update', toolCallId: 'tool-live-ts', status: 'completed', rawOutput: 'contents ok' })
+  await until('tool_result pushed', () =>
+    node.all('session.items').flatMap((b) => b.items).some((it) => it.kind === 'tool_result'))
+
+  const livePage = await node.peer.call('session.items', { session_id: SESSION })
+  assert.deepEqual(
+    livePage.items.map((it) => [it.role, it.kind, it.ts]),
+    [
+      ['user', 'text', '2026-11-30T04:07:59.000Z'],
+      ['assistant', 'thinking', '2026-11-30T04:08:11.000Z'],
+      ['assistant', 'text', '2026-11-30T04:08:44.000Z'],
+      ['assistant', 'tool_use', '2026-11-30T04:08:44.000Z'],
+      ['user', 'tool_result', '2026-11-30T04:09:24.000Z'],
+    ],
+  )
+  const workItems = livePage.items.slice(1)
+  const spanMs = Date.parse(workItems.at(-1).ts) - Date.parse(workItems[0].ts)
+  assert.equal(spanMs, 73_000, 'live work steps must span real elapsed time instead of collapsing to 0ms')
+
+  update({ end: true })
+  await until('turn settles cleanly', () => runtime.idle())
+})
+
 test('runtime session.image reads only referenced local images and bounds file and inline data', { timeout: 15_000 }, async (t) => {
   const { node, directory } = await fixture(t)
   const brain = join(directory, 'config/brain', RAW)
@@ -1541,4 +1597,108 @@ test('runtime session.image reads only referenced local images and bounds file a
   const traversal = `agy-${RAW}/../${RAW}`
   await assert.rejects(fetch(imageItems[0].id, { session_id: traversal }), { code: 'not_found' })
   await assert.rejects(node.peer.call('session.items', { session_id: traversal }), { code: 'not_found' })
+})
+
+test('long conversation export rewrite emits a lightweight history-reset span instead of replaying full history', { timeout: 25_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 40, watchPollMs: 40 }, { assistant: true })
+  const prior = []
+  for (let i = 0; i < 10; i++) {
+    prior.push(
+      { ...userStep(i * 2, `Historical prompt ${i + 1}`), created_at: `2026-01-01T00:00:${String(i * 2).padStart(2, '0')}Z` },
+      { ...replyStep(i * 2 + 1, `Historical reply ${i + 1}`), created_at: `2026-01-01T00:00:${String(i * 2 + 1).padStart(2, '0')}Z` },
+    )
+  }
+  transcripts(directory, prior, prior)
+  await until('seed history pushed or settled', async () => (await node.peer.call('session.items', { session_id: SESSION, turns: 1 })).to_seq === 20)
+  // Align watcher cursor after initial seed write.
+  await until('initial watched seq synced to 20', () => node.last('session.items')?.to_seq === 20)
+  const idle = await node.peer.call('session.items', { session_id: SESSION, turns: 2 })
+  assert.equal(idle.to_seq, 20)
+  const pushedBefore = node.all('session.items').length
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Latest long-chat prompt.', assistant: true })
+  await promptCount(1)
+  await chunk('Latest long-chat reply.')
+  update({ end: true })
+  await until('settled synthetic reply pushed incrementally', () =>
+    node.all('session.items').slice(pushedBefore).some((b) => b.items.some((it) => it.text === 'Latest long-chat reply.')),
+  )
+  for (const batch of node.all('session.items').slice(pushedBefore)) {
+    assert.equal(batch.history, idle.history)
+    assert.ok(batch.from_seq >= 20, `expected incremental push from >=20, got ${batch.from_seq}`)
+  }
+
+  // Native export flushes all 22 steps (> REWRITE_INLINE_MAX_ITEMS): companion must emit a lightweight reset span, never from_seq: 0 with 22 items.
+  const flushed = [
+    ...prior,
+    { ...userStep(20, 'Latest long-chat prompt.'), created_at: '2026-01-01T00:01:00Z' },
+    { ...replyStep(21, 'Latest long-chat reply.'), created_at: '2026-01-01T00:01:01Z' },
+  ]
+  transcripts(directory, flushed, flushed)
+  await until('lightweight history-reset span emitted on native export', () => {
+    const latest = node.last('session.items')
+    return latest && latest.history !== idle.history && latest.to_seq === 22
+  })
+  const resetBatch = node.last('session.items')
+  assert.deepEqual(resetBatch.items, [], 'long-history rewrite must not replay unfolded history over WS')
+  assert.equal(resetBatch.from_seq, 22, 'lightweight history-reset span must anchor from_seq at to_seq')
+  assert.equal(resetBatch.to_seq, 22)
+
+  // Client reloads folded latest 2 turns via session.items and gets the canonical history & items.
+  const reloaded = await node.peer.call('session.items', { session_id: SESSION, turns: 2 })
+  assert.equal(reloaded.history, resetBatch.history)
+  assert.equal(reloaded.has_more, true)
+  assert.deepEqual(
+    reloaded.items.filter((it) => it.kind === 'text').map((it) => it.text),
+    ['Historical prompt 10', 'Historical reply 10', 'Latest long-chat prompt.', 'Latest long-chat reply.'],
+  )
+  assert.equal(reloaded.items.at(-1).kind, 'turn_duration')
+
+  // Subsequent incremental step continues normally under the new history.
+  const nextExport = [
+    ...flushed,
+    { ...userStep(22, 'Follow-up after reset.'), created_at: '2026-01-01T00:01:05Z' },
+  ]
+  transcripts(directory, nextExport, nextExport)
+  await until('incremental append after lightweight reset', () => node.last('session.items')?.to_seq === 23)
+  const incBatch = node.last('session.items')
+  assert.equal(incBatch.history, resetBatch.history)
+  assert.equal(incBatch.from_seq, 22)
+  assert.equal(incBatch.to_seq, 23)
+  assert.deepEqual(incBatch.items.map((it) => it.text), ['Follow-up after reset.'])
+})
+
+test('short conversation rewrite exceeding byte cap emits a lightweight history-reset span', { timeout: 25_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 40, watchPollMs: 40 }, { assistant: true })
+  const bigReply = 'R'.repeat(20 * 1024)
+  const prior = [
+    { ...userStep(0, 'First prompt'), created_at: '2026-01-01T00:00:00Z' },
+    { ...replyStep(1, bigReply), created_at: '2026-01-01T00:00:01Z' },
+    { ...userStep(2, 'Second prompt'), created_at: '2026-01-01T00:00:02Z' },
+    { ...replyStep(3, bigReply), created_at: '2026-01-01T00:00:03Z' },
+  ]
+  transcripts(directory, prior, prior)
+  await until('seed large short history synced', () => node.last('session.items')?.to_seq === 4)
+  const idle = await node.peer.call('session.items', { session_id: SESSION })
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Third prompt', assistant: true })
+  await promptCount(1)
+  await chunk('Third reply')
+  update({ end: true })
+  await until('third reply settled', () => node.last('session.items')?.items.some((it) => it.text === 'Third reply'))
+
+  const flushed = [
+    ...prior,
+    { ...userStep(4, 'Third prompt'), created_at: '2026-01-01T00:00:04Z' },
+    { ...replyStep(5, 'Third reply'), created_at: '2026-01-01T00:00:05Z' },
+  ]
+  transcripts(directory, flushed, flushed)
+  await until('oversized-bytes short rewrite emits lightweight reset', () => {
+    const latest = node.last('session.items')
+    return latest && latest.history !== idle.history && latest.to_seq === 6
+  })
+  const resetBatch = node.last('session.items')
+  assert.deepEqual(resetBatch.items, [])
+  assert.equal(resetBatch.from_seq, 6)
+  assert.equal(resetBatch.to_seq, 6)
 })

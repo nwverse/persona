@@ -1,4 +1,6 @@
-import { common, skillManager } from '@kit.AbilityKit';
+import { common, skillManager, Want } from '@kit.AbilityKit';
+import { AddFormMenuItem } from '@kit.ArkUI';
+import { toastCenter } from '../models/ToastCenter';
 import { AgentCardModel, parseAgentCardPayload } from '../core/AgentCardPayload';
 import { workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { XIAOYI_INTENT_CATALOG } from '../core/XiaoYiIntentCatalog';
@@ -19,17 +21,21 @@ struct XiaoYiInfoRow {
   @Require @Param label: string;
   @Require @Param value: string;
   @Param accent?: ResourceColor = undefined;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   build() {
-    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
       Text(this.label)
-        .fontSize(Tokens.typeBody)
-        .maxFontScale(Tokens.interfaceFontMaxScale)
+        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.ink)
         .margin({ right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
       Text(this.value)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontFeature(Tokens.tabularNumerals)
         .fontColor(this.accent || Colors.secondary)
         .margin({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
     }
@@ -185,10 +191,55 @@ export struct XiaoYiSettingsPage {
     }
   }
 
+  private isFormCapabilitySupported(): boolean {
+    try {
+      return canIUse('SystemCapability.Ability.Form');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  private widgetPinWant(): Want {
+    const ctx = this.hostContext();
+    const bundleName = ctx?.applicationInfo?.name || 'com.example.persona.harmony';
+    return {
+      bundleName: bundleName,
+      abilityName: 'PersonaFormAbility',
+      parameters: {
+        'ohos.extra.param.key.form_dimension': 2,
+        'ohos.extra.param.key.form_name': 'PersonaWidgetCard',
+        'ohos.extra.param.key.module_name': 'entry'
+      }
+    };
+  }
+
+  @Builder widgetPinMenu() {
+    Menu() {
+      AddFormMenuItem(
+        this.widgetPinWant(),
+        'settings.xiaoyi.widget.preview',
+        {
+          style: {
+            options: {
+              content: tr('xiaoyi_pin_widget_action')
+            }
+          },
+          callback: (err, formId) => {
+            if (!err && formId) {
+              Haptics.success();
+              toastCenter.success(tr('xiaoyi_pin_widget_added'));
+            }
+          }
+        }
+      )
+    }
+  }
+
   @Builder cardGroup(title: string) {
     Text(title)
-      .fontSize(Tokens.typeSectionHeader)
-      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSectionHeader))
+      .fontSize(Tokens.typeSize('sectionHeader', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('sectionHeader'))
+      .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
       .fontWeight(600)
       .fontColor(Colors.secondary)
       .width('100%')
@@ -206,8 +257,9 @@ export struct XiaoYiSettingsPage {
               Button(tr('back'), { type: ButtonType.Capsule })
                 .width('100%')
                 .constraintSize({ minHeight: Tokens.touch })
-                .fontSize(Tokens.body)
-                .maxFontScale(Tokens.interfaceFontMaxScale)
+                .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
                 .backgroundColor(Colors.control)
                 .fontColor(Colors.ink)
                 .onClick(() => { Haptics.tap(); this.cardPreviewShown = false; })
@@ -247,10 +299,12 @@ export struct XiaoYiSettingsPage {
                   label: tr('xiaoyi_agent_card_label'),
                   value: tr('xiaoyi_agent_card_ready').replace('{count}', '6')
                 })
+                Divider().color(Colors.divider).margin({ left: Tokens.page, right: Tokens.page })
                 XiaoYiInfoRow({
                   label: tr('xiaoyi_intents_count_label'),
                   value: String(XIAOYI_INTENT_CATALOG.length)
                 })
+                Divider().color(Colors.divider).margin({ left: Tokens.page, right: Tokens.page })
                 XiaoYiInfoRow({
                   label: tr('xiaoyi_skills_runtime_label'),
                   value: this.skillsSummaryText()
@@ -278,13 +332,15 @@ export struct XiaoYiSettingsPage {
                 Row({ space: Tokens.gap }) {
                   Column({ space: Tokens.fine }) {
                     Text(tr('xiaoyi_suggestions_toggle'))
-                      .fontSize(Tokens.body)
-                      .maxFontScale(Tokens.interfaceFontMaxScale)
+                      .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                       .fontColor(Colors.ink)
                       .width('100%')
                     Text(tr('xiaoyi_suggestions_hint'))
-                      .fontSize(Tokens.caption)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                      .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontColor(Colors.secondary)
                       .width('100%')
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -303,16 +359,18 @@ export struct XiaoYiSettingsPage {
                 .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: Tokens.inset })
 
                 Text(tr('xiaoyi_lock_screen_notice'))
-                  .fontSize(Tokens.caption)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.secondary)
                   .width('100%')
                   .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.inset })
 
                 if (this.statusNotice) {
                   Text(this.statusNotice)
-                    .fontSize(Tokens.caption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontColor(Colors.secondary)
                     .width('100%')
                     .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.inset })
@@ -332,6 +390,70 @@ export struct XiaoYiSettingsPage {
           }.width('100%').alignItems(HorizontalAlign.Center)
         }
 
+        if (this.isFormCapabilitySupported()) {
+          ListItem() {
+            Column() {
+              Column() {
+                this.cardGroup(tr('xiaoyi_section_widget'))
+                Column({ space: Tokens.spaceS }) {
+                  Row({ space: Tokens.spaceM }) {
+                    Stack({ alignContent: Alignment.Center }) {
+                      SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                        .fontSize('20vp')
+                        .fontColor([Colors.link])
+                    }
+                    .width(Tokens.controlBar)
+                    .height(Tokens.controlBar)
+                    .borderRadius(Tokens.radiusControl)
+                    .backgroundColor(Colors.needsWash)
+                    .id('settings.xiaoyi.widget.preview')
+
+                    Column({ space: Tokens.spaceXxs }) {
+                      Text(tr('xiaoyi_pin_widget_action'))
+                        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('bodyUi'))
+                        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(Colors.ink)
+                      Text(tr('xiaoyi_pin_widget_note'))
+                        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('caption'))
+                        .maxFontScale(Tokens.typeMaxScale('caption'))
+                        .fontColor(Colors.secondary)
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+                  }
+                  .width('100%')
+
+                  Button(tr('xiaoyi_pin_widget_action'), { type: ButtonType.Capsule })
+                    .width('100%')
+                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.onAction)
+                    .backgroundColor(Colors.action)
+                    .bindMenu(this.widgetPinMenu)
+                    .id('settings.xiaoyi.pin_widget')
+                }
+                .width('100%')
+                .padding(Tokens.spaceL)
+                .backgroundColor(Colors.card(this.elevated))
+                .borderRadius(PhoneStyle.cardRadius)
+                .border({
+                  width: PhoneStyle.surfaceEdgeWidth(0.5),
+                  color: PhoneStyle.cardBorder(this.environment.dark),
+                  radius: PhoneStyle.cardRadius
+                })
+                .shadow(PhoneStyle.cardElevation(this.environment.dark))
+                .clip(true)
+              }.width('100%').constraintSize({ maxWidth: 740 })
+            }.width('100%').alignItems(HorizontalAlign.Center)
+          }
+        }
+
         ListItem() {
           Column() {
             Column() {
@@ -343,8 +465,9 @@ export struct XiaoYiSettingsPage {
                 })
                   .width('100%')
                   .constraintSize({ minHeight: Tokens.touch })
-                  .fontSize(Tokens.body)
-                  .maxFontScale(Tokens.interfaceFontMaxScale)
+                  .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
                   .fontColor(Colors.link)
                   .enabled(!this.checking)
                   .onClick(() => { Haptics.tap(); this.runSelfCheck(); })
@@ -358,8 +481,9 @@ export struct XiaoYiSettingsPage {
                 })
                   .width('100%')
                   .constraintSize({ minHeight: Tokens.touch })
-                  .fontSize(Tokens.body)
-                  .maxFontScale(Tokens.interfaceFontMaxScale)
+                  .fontSize(Tokens.typeSize('buttonPrimary', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
                   .fontColor(Colors.link)
                   .onClick(() => { Haptics.tap(); this.cardPreviewShown = true; })
                   .id('settings.xiaoyi.cardpreview')
@@ -394,8 +518,9 @@ export struct XiaoYiSettingsPage {
                   }
                   if (this.report.errorCode) {
                     Text(tr(this.report.errorCode).replace('{host}', this.report.hubHost || ''))
-                      .fontSize(Tokens.caption)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                      .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontColor(Colors.secondary)
                       .width('100%')
                       .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.inset })

@@ -444,14 +444,16 @@ func (h *Hub) saveMachineEntries(ctx context.Context) {
 // writeMachineEntries is saveMachineEntries with d.reportedSave held.
 func (h *Hub) writeMachineEntries(ctx context.Context) {
 	d := &h.devices
-	if !h.quiesce.beginOrDefer(func() {
-		d.mu.Lock()
-		d.reportedDeferred = true
-		d.mu.Unlock()
-	}) {
-		return
+	if !quiesceHeld(ctx) {
+		if !h.quiesce.beginOrDefer(func() {
+			d.mu.Lock()
+			d.reportedDeferred = true
+			d.mu.Unlock()
+		}) {
+			return
+		}
+		defer h.quiesce.end()
 	}
-	defer h.quiesce.end()
 	d.mu.Lock()
 	if !d.keptRead {
 		// An entries read with the kept list unknown filtered those machines out. Never write that partial map back;

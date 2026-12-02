@@ -1,4 +1,4 @@
-import { type CSSProperties, Fragment, lazy, memo, type ReactNode, Suspense, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, Fragment, lazy, memo, type ReactNode, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { clock } from "../../lib/format";
 import type { stripCloseout as stripCloseoutText } from "../../lib/closeout-text";
@@ -13,11 +13,12 @@ import { exchangeSteps, segmentIdentity, isLoopTick, isOwnMessage, toolChip, typ
 import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
 import { ENGINE_SWITCH_KIND } from "../../lib/engine-switch";
-import { planCardStep, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
+import { isApprovalResult } from "../../lib/injected";
+import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
 import { NO_WORKFLOW_CALLS } from "../../lib/workflows";
 import { channelOf, useChannels } from "../../lib/channel-source";
 import { splitQuotes } from "../../lib/drafts";
-import { EASE } from "../../ui/atoms";
+import { cx, EASE } from "../../ui/atoms";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins";
 import { Markdown } from "../../ui/Markdown";
@@ -35,6 +36,7 @@ import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
+import { useChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
@@ -54,6 +56,7 @@ import { t } from "../../i18n";
 import { useMessageFeedback } from "../../lib/message-send";
 import { segmentItemIds } from "../../lib/chat-search";
 import { useReveal } from "./search-reveal";
+import { inOpenedFold, useWorkGroupExpansion } from "./expanded";
 
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
@@ -107,17 +110,75 @@ export function segmentHeight(user: UserMessage | undefined, nodes: WorkNode[], 
   return Math.round(h + gap * Math.max(0, nodes.length + (user ? 1 : 0) + (modelChange ? 1 : 0) + (engineSwitch ? 1 : 0) + (toolViews > 0 ? 1 : 0) - 1));
 }
 
+export type SendGutterState = "sending" | "waiting" | "failed" | "inDoubt";
+
+const SEND_MARK_DELAY_MS = 500;
+
+/** Quiet outer-gutter mark beside the bubble's leading edge: delayed 500ms for online sending and cleared on hub
+ *  processing receipt; immediate at 0ms for offline waiting, unconfirmed/held, and failed sends. */
+function SendGutterMark({ state, processing }: { state?: SendGutterState; processing?: boolean }) {
+  const activeSending = state === "sending" && !processing;
+  const [sendingVisible, setSendingVisible] = useState(false);
+
+  useEffect(() => {
+    if (!activeSending) {
+      setSendingVisible(false);
+      return;
+    }
+    setSendingVisible(false);
+    const timer = window.setTimeout(() => setSendingVisible(true), SEND_MARK_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeSending]);
+
+  if (!state) return null;
+  if (state === "sending") {
+    if (!activeSending || !sendingVisible) return null;
+    return (
+      <span
+        aria-hidden="true"
+        data-send-gutter="sending"
+        className="pointer-events-none absolute right-full bottom-2.5 mr-1 flex size-6 items-center justify-center text-ink-3"
+        style={{ animation: `fade-in 200ms ${EASE} both` }}
+      >
+        <Icon name="clock" size={14} />
+      </span>
+    );
+  }
+  const tone = state === "failed" ? "text-red" : state === "inDoubt" ? "text-orange" : "text-ink-2";
+  const icon = state === "failed" ? "alertCircle" : "clock";
+  const size = state === "failed" ? 15 : 14;
+  return (
+    <span
+      aria-hidden="true"
+      data-send-gutter={state}
+      className={cx(
+        "pointer-events-none absolute right-full bottom-2.5 mr-1 flex size-6 items-center justify-center transition-opacity duration-200 motion-reduce:transition-none",
+        state !== "waiting" && "[@media(hover:hover)]:group-hover/msg:opacity-0 [@media(hover:hover)]:group-focus-within/msg:opacity-0",
+        tone,
+      )}
+    >
+      <Icon name={icon} size={size} />
+    </span>
+  );
+}
+
 /** `sendState`: a message not in the transcript yet (a sending bubble, the outbox's), marked for the sync scenarios
  *  (spec/fixtures/sync); the transcript's own bubbles have none. `starting`: the first message of a conversation still
  *  starting (the new-conversation page, #1697): drawn as it will be once sent, without actions (there is nothing yet to
  *  act on) and without "Sending…" (the page says it is preparing). */
 /** `onDelete`: a message only on this device (a failed send): its menu ends in Delete, and it has no Rewind (it is not in
  *  the transcript to go back to). */
-export function UserBubble({ msg, mid, sid, pending, sendState, starting, onDelete }: { msg: UserMessage; mid: string; sid: string; pending?: boolean; sendState?: "sending" | "sent" | "failed"; starting?: boolean; onDelete?: () => void }) {
+export function UserBubble({ msg, mid, sid, pending, sendState, dimmed, gutterState, starting, onDelete }: {
+  msg: UserMessage; mid: string; sid: string; pending?: boolean; sendState?: "sending" | "sent" | "failed";
+  dimmed?: boolean; gutterState?: SendGutterState; starting?: boolean; onDelete?: () => void;
+}) {
   const own = isOwnMessage(msg);
+  const chat = useChatActions();
   const feedback = useMessageFeedback(mid, sid, msg.client_msg_id ?? msg.id?.replace(/^(pending:|outbox:)/, "") ?? "");
   // the chat's last message keeps its time on screen under the bubble (#5285); a hover shows the others' beside it
   const pinned = useIsLatestMessage(msg.ts) && !pending && !starting;
+  const editNode = !pending && !starting && !sendState && chat?.inPlaceEdit?.targetId === msg.id ? chat.inPlaceEdit.node : undefined;
+  const switcher = !pending && !starting && !sendState && !editNode ? chat?.branchSwitchers?.[msg.id] : undefined;
   // the message an extension opened the conversation with (#3758)
   const { opening } = useChatContext();
   const openedBy = opening && opening.id === msg.id ? opening : undefined;
@@ -132,30 +193,41 @@ export function UserBubble({ msg, mid, sid, pending, sendState, starting, onDele
   const render = (inline?: InlineBubbleContent) => {
     const remaining = inline?.remaining ?? contexts;
     const bubble = <BubbleText text={text} quotes={split?.quotes} forwards={forwards} blocks={msg.contexts} fromCard={fromCard?.view}
-      ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} pending={pending && !starting} inline={inline} />;
+      ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} dimmed={Boolean(dimmed && !starting)}
+      gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} />;
+    const imageOnlyRewind = !editNode && !msg.text && forwards.length === 0 && msg.images.length > 0 && !pending && !starting && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
+    const imageStrip = msg.images.length > 0 && (
+      <div className="flex flex-wrap justify-end gap-1.5">
+        {msg.images.map((im) => (
+          <Thumb key={im.id} item={im} mid={mid} sid={sid} size={96} />
+        ))}
+      </div>
+    );
     return (
       <div className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={pending || starting || sendState ? undefined : [msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
-        {msg.images.length > 0 && (
-          <div className="flex flex-wrap justify-end gap-1.5">
-            {msg.images.map((im) => (
-              <Thumb key={im.id} item={im} mid={mid} sid={sid} size={96} />
-            ))}
-          </div>
-        )}
+        {imageOnlyRewind ? (
+          <MessageActions text="" isUser imageOnly userMessage={msg} ts={msg.ts} side messageId={msg.id} images={msg.images} className="max-w-full">
+            {imageStrip}
+          </MessageActions>
+        ) : imageStrip}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
         {remaining.length > 0 && <ContextGroup contexts={remaining} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
-        {(msg.text || forwards.length > 0) &&
-          (starting || pending ? bubble : (
-            <MessageActions text={msg.text} editText={msg.inlineTrailer
-              ? `${msg.contexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${msg.text}${msg.inlineTrailer}`
-              : skillEditText(msg.contexts, msg.text)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} onDelete={onDelete}
-              starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
-              images={msg.images} photos={msg.photos} className="max-w-full">
-              {bubble}
-            </MessageActions>
-          ))}
-        {pinned && <span className="text-[11px] text-ink-3 tabular-nums" data-latest-time>{clock(msg.ts)}</span>}
+        {editNode ?? ((msg.text || forwards.length > 0) && (
+          <MessageActions text={msg.text} editText={msg.inlineTrailer
+            ? `${msg.contexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${msg.text}${msg.inlineTrailer}`
+            : skillEditText(msg.contexts, msg.text)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
+            starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
+            images={msg.images} photos={msg.photos} disabled={Boolean(starting || pending)} className="max-w-full">
+            {bubble}
+          </MessageActions>
+        ))}
+        {(switcher || pinned) && (
+          <div className="flex items-center justify-end gap-2">
+            {switcher}
+            {pinned && <span className="text-[11px] text-ink-3 tabular-nums" data-latest-time>{clock(msg.ts)}</span>}
+          </div>
+        )}
         {/* a message waiting its turn says so under it; one on its way (Sending, Processing, delivery unknown) is said once,
             by the chat's status line under the last message (ChatView's data-message-feedback), not here as well */}
         {msg.queued && !pending && !starting && feedback !== "" && <span className="text-[11px] text-ink-3 whitespace-nowrap">{t("chat-segmentview.queued")}</span>}
@@ -172,11 +244,12 @@ export function UserBubble({ msg, mid, sid, pending, sendState, starting, onDele
 }
 
 /** The bubble's words, folded to ten lines past fourteen; the fold scrolls (the wheel, a trackpad, a finger), with a
- *  fade at its bottom while there is more (fold-scroll.ts). `pending` (still being sent): dimmed, the same fold. A
- *  leading `> ` block ("Quote") is a folded quote card at its top instead of `>` lines (Quote.tsx). */
-function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, own, pending, inline }: {
+ *  fade at its bottom while there is more (fold-scroll.ts). `dimmed` (offline waiting or failed/in-doubt): 0.6 opacity,
+ *  the same fold. A leading `> ` block ("Quote") is a folded quote card at its top instead of `>` lines (Quote.tsx). */
+function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, own, dimmed, gutterState, gutterProcessing, inline }: {
   text: string; quotes?: string[]; forwards: Context[]; blocks: Context[]; fromCard?: string;
-  ts?: string; mid: string; sid: string; own: boolean; pending?: boolean; inline?: InlineBubbleContent;
+  ts?: string; mid: string; sid: string; own: boolean; dimmed?: boolean; gutterState?: SendGutterState;
+  gutterProcessing?: boolean; inline?: InlineBubbleContent;
 }) {
   const fill = own ? "bg-user-bubble" : "bg-neutral-bubble";
   const ref = useRef<HTMLDivElement>(null);
@@ -216,17 +289,20 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, ts, mid, sid, ow
           {t("ui-assistantcard.from_card")}
         </span>
       )}
-      {quotes || forwards.length ? (
-        <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${pending ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
-          {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
-          {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} />}
-          {words}
-        </div>
-      ) : (
-        <div className={`max-w-full rounded-[12px] ${fill} px-4 py-2.5 text-ink ${pending ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
-          {words}
-        </div>
-      )}
+      <div className="relative max-w-full">
+        <SendGutterMark state={gutterState} processing={gutterProcessing} />
+        {quotes || forwards.length ? (
+          <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
+            {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
+            {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} />}
+            {words}
+          </div>
+        ) : (
+          <div className={`max-w-full rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
+            {words}
+          </div>
+        )}
+      </div>
       {long && (
         <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2">
           {open ? t("chat-segmentview.collapse") : t("chat-segmentview.expand")}
@@ -296,7 +372,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, fade, st
   const cwd = mid && sid ? getSession(mid, sid)?.cwd : undefined;
   return (
     <MessageActions text={text} ts={item?.ts} itemId={item?.id} bar={bar} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined}
-      starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, fingerprint: item.source_fingerprint } : undefined}
+      starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, seq: item.seq, fingerprint: item.source_fingerprint } : undefined}
       translationSource={item?.full_size ? {
         key: JSON.stringify([mid, sid, item.id, item.text, item.full_size, item.source_fingerprint, Boolean(stripCloseout)]),
         load: async () => {
@@ -343,6 +419,7 @@ export const SegmentView = memo(function SegmentView({
   offscreen,
   busy,
   dockTurnClock,
+  liveLabel,
 }: {
   seg: Segment;
   live: boolean;
@@ -361,12 +438,13 @@ export const SegmentView = memo(function SegmentView({
   /** A finished exchange before the last two: off screen it is not drawn (the `seg-cv` class), and the chat watches its
    *  height through this (ChatView `watchSegment`, returning the unwatch) to keep the view still when it changes. */
   offscreen?: (section: HTMLElement) => () => void;
-  /** The chat's last exchange while the chat is still at work (working, a message of yours on its way or being
-   *  answered): drawn finished for a moment when a send drops the live line, its words get no reply bar yet, so the
-   *  bar does not come and go (#5314). */
+  /** The chat's last exchange while its turn is still running. A pending next prompt does not make the
+   *  completed previous exchange busy: its reply actions and displayed translation remain usable. */
   busy?: boolean;
   /** The dock owns the live turn's elapsed clock; finished exchanges never receive this state. */
   dockTurnClock?: boolean;
+  /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
+  liveLabel?: string;
 }) {
   const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, closeoutSegment, children, windowHistory, windowDrawn } = useChatContext();
   const own = useMemo(() => exchangeSteps(seg), [seg]);
@@ -395,19 +473,20 @@ export const SegmentView = memo(function SegmentView({
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), live, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, hideClock: dockTurnClock };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, dockTurnClock]);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, hideClock: dockTurnClock, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, dockTurnClock, liveLabel]);
   const identity = segmentIdentity(seg);
+  const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
   const last = steps.at(-1);
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
-    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity }),
-    [steps, live, turnStart, newWords, identity],
+    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
+    [steps, live, turnStart, newWords, identity, seg.cut, workOpen, scope],
   );
   useCallSeeker(scope, nodes);
   // the pictures the agent looked at this turn, between its work and its last words
   const images = useMemo(() => turnImages(seg, getState().machines.find((m) => m.id === mid)?.name), [seg, mid]);
-  // The text slot is fixed during the run and after completion. Streamed text replaces persisted narration.
+  // The text slot holds the collapsed preview, streamed words, and the final reply.
   let cut = nodes.length;
   const tail = nodes[cut - 1];
   if (tail?.kind === "step" && tail.step.kind === "text") cut--;
@@ -461,6 +540,7 @@ export const SegmentView = memo(function SegmentView({
   const usageMs = groups.length === 1 ? groups[0].durationMs : undefined;
   const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
   const switched = Boolean(seg.engineSwitch);
+  const approvalResult = isApprovalResult(seg.user?.injected);
   const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
   // Native browser find can still land on the raw words (content-visibility keeps them searchable); the observer then
   // mounts their rich representation. In-chat search uses `revealed` above and goes straight to the exact item instead.
@@ -468,15 +548,25 @@ export const SegmentView = memo(function SegmentView({
   // `contain-intrinsic-block-size: auto`, and the later rich mount starts from a different height than the old body did.
   const placeholder = useMemo(() => {
     if (mounted) return "";
-    const user = trace && seg.user?.rawInput ? seg.user.rawInput.map((i) => i.text) : seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
+    const user = trace && seg.user?.rawInput && !approvalResult ? seg.user.rawInput.map((i) => i.text) : seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
     return [...user, ...own.flatMap((s) => s.kind === "tool" ? [toolChip(s.use), s.result?.text] : [s.item.text])].filter(Boolean).join("\n");
-  }, [mounted, own, seg.user, trace]);
+  }, [approvalResult, mounted, own, seg.user, trace]);
   return (
-    <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment>
+    <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment data-comment-turn={seg.user?.id}>
       {mounted ? <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
       {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
-      {trace && seg.user?.rawInput && !seg.user.promptHidden && !seg.user.sourceInTrace ? <RawInjectedInput items={seg.user.rawInput} mid={mid} sid={sid} /> : seg.user && (seg.user.injected?.kind === "extension_event" ? <InjectedHint msg={seg.user} sid={sid} /> : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} /> : seg.user.injected ? <InjectedHint msg={seg.user} sid={sid} /> : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} />} /></Suspense> : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} /> : seg.user.from ? <PeerMessage msg={seg.user} /> : isLoopTick(seg.user) ? <LoopTick msg={seg.user} /> : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
+      {seg.user && (trace && seg.user.rawInput && !seg.user.promptHidden && !seg.user.sourceInTrace && !approvalResult
+        ? <RawInjectedInput items={seg.user.rawInput} mid={mid} sid={sid} />
+        : approvalResult || seg.user.injected?.kind === "extension_event"
+          ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} />} /></Suspense>
+          : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.from ? <PeerMessage msg={seg.user} />
+          : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
+          : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
       {/* Work stays collapsed above the single latest-text slot. */}
