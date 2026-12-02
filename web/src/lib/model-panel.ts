@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { formatTokens } from "./tokens";
 import { effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, matches } from "./launcher-models";
 import { cleanModelId, validModelId } from "./model-id";
+import { localizeModelDescription } from "./model-copy";
 import { isCurrentModel } from "./model-switch";
 import { familyBlocks, type PanelBlock } from "./model-families";
 import type { SpeedOption } from "./session-speed";
@@ -68,6 +69,8 @@ export interface PanelModel {
   runs?: string;
   /** A concrete catalog model currently advertised as the launcher's default: picking it pins its concrete ID. */
   currentDefault?: boolean;
+  /** Cross-protocol bridge tier when a multi-protocol channel serves this model to a different engine family/protocol. */
+  edgeTier?: "native" | "bridged_stable" | "bridged_experimental";
 }
 
 /** A model's levels listed as models of their own (PanelModel.variants). */
@@ -244,6 +247,7 @@ export function followDefaultRow(m: PanelModel, runs: string, o: { own?: boolean
   const out: PanelModel = { ...row, name: t(o.setting ? "newagent.follow_row" : "lib-new-agent-panel.follow_launcher"), providerDefault: true };
   let note = o.own ? description : undefined;
   if (note && runs && (note === runs || note.startsWith(`${runs} · `))) note = note.slice(runs.length + 3);
+  note = localizeModelDescription(note);
   const detail = [runs, note].filter(Boolean).join(" · ");
   if (detail) out.description = detail;
   if (runs) out.runs = runs;

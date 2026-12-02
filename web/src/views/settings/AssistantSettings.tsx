@@ -252,7 +252,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
       if (r.manager !== manager || (patch.meeting_transcription_extension !== undefined && r.meeting_transcription_extension !== patch.meeting_transcription_extension)) {
-        throw new Error(t("settings-assistantsettings.dictation_unconfirmed"));
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed")); // "this meeting setting", as attendance's
       }
       setInfo((i) => i ? { ...i, meeting_transcription_extension: r.meeting_transcription_extension, meeting_glossary: r.meeting_glossary, meeting_transcription_ready: r.meeting_transcription_ready } : i);
       return true;

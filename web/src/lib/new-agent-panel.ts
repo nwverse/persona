@@ -4,6 +4,7 @@
 // theirs, else the launcher's own), the profile's Agent presets, the setup that runs now, what a pick puts in the form
 // and what the pill says. Pure: views/NewAgentModel.tsx draws it, views/NewAgent.tsx holds the form.
 import { passthroughModelProviders, type ExecutionCatalog } from "./execution";
+import { localizeModelDescription } from "./model-copy";
 import { t } from "../i18n";
 import { agentId, providerAgent } from "./agent-kind";
 import {
@@ -84,7 +85,7 @@ export interface NewAgentPanel {
  * No Recommended group (a new task has none in Cindy); the presets are offered as rows of their own.
  */
 export function newAgentPanel({ launchers, listOf, choice, configured, runs, tiers, unavailable = [], startHost, catalog, machine }: NewAgentPanelInput): NewAgentPanel {
-  const providers = launchers.map((l): PanelProvider => {
+  let providers = launchers.map((l): PanelProvider => {
     const e = listOf(l.name);
     const list = e.list;
     const agent = launcherAgent(l.name, launchers, list);
@@ -134,7 +135,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
       efforts: effortChoices(list, "", followed, rule),
       providerDefault: true,
     };
-    const note = locked || folded?.description || (nativeOmp ? t("newagent.follow_launcher") : undefined);
+    const note = locked || localizeModelDescription(folded?.description) || (nativeOmp ? t("newagent.follow_launcher") : undefined);
     const detail = [runsModel, note].filter(Boolean).join(" · ");
     if (detail) first.description = detail;
     if (runsModel) first.runs = runsModel;
@@ -149,11 +150,12 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
         if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
         if (m.default && !m.custom) row.currentDefault = true;
-        if (m.description) row.description = m.description;
+        if (m.description) row.description = localizeModelDescription(m.description);
         if (m.resolved) row.resolved = m.resolved;
         if (m.aliases?.length) row.aliases = m.aliases;
         if (m.default_effort && agent !== "codex") row.defaultEffort = m.default_effort;
         if (m.custom) row.custom = true;
+        if (m.edge_tier) row.edgeTier = m.edge_tier;
         models.push(row);
       }
       if (typed && list !== null) p.typable = true;
