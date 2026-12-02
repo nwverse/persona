@@ -261,7 +261,7 @@ type Service struct {
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
-	driftCheckNow   func() time.Time
+	driftCheckNow    func() time.Time
 	driftCheckModel  driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
 	driftChecks      driftCheckBook
 	toneAdaptModel   outboundToneChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
