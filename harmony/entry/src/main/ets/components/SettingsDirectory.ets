@@ -276,13 +276,23 @@ export struct SettingsDirectory {
       }.width(38).height(38)
       Column({space:2}) {
         Text(this.currentManager() ? tr('settings_assistant_named').replace('{name}',this.account()) : tr('phone_settings_assistant'))
-          .fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+          .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Text(tr(this.model.connected ? 'online' : 'offline'))
-          .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(this.model.connected ? Colors.positive : Colors.secondary).maxLines(1)
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(this.model.connected ? Colors.positive : Colors.secondary).maxLines(1)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (this.currentManager()) {
         Row({space:4}) {
-          Text(tr('phone_settings_switch')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Medium).fontColor(Colors.link)
+          Text(tr('phone_settings_switch'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium).fontColor(Colors.link)
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
         }
         .padding({left:10,right:8,top:5,bottom:5})
@@ -301,8 +311,12 @@ export struct SettingsDirectory {
   }
   @Builder directoryFootnote(text:string, id:string, beforeNextCard:number=0) {
     ListItem() {
-      Text(text).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
-        .lineHeight(PhoneStyle.settingsExampleLineHeight(15.67,22,this.environment.fontScale))
+      Text(text)
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+        .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.environment.isCompactSlab))
         .width('100%').padding({left:20,right:18,top:this.searchSize(9,10),bottom:5})
         .id(id)
     }.margin({bottom:beforeNextCard})
@@ -311,7 +325,11 @@ export struct SettingsDirectory {
     ListItem() {
       Column() {
         if (homeScope) {
-          Text(title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(600).fontColor(Colors.secondary)
+          Text(title)
+            .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontWeight(600).fontColor(Colors.secondary)
             .width('100%').constraintSize({minHeight:this.searchSize(40.33,47.67)}).textAlign(TextAlign.Start)
             .padding({left:20,right:20,top:6,bottom:6}).id('settings.group.'+homeScope)
         } else if (title) PhoneSectionTitle({text:title})
@@ -320,7 +338,11 @@ export struct SettingsDirectory {
             PhoneSettingsRow({elevated:this.elevated,label:settingLabel(id,this.label),detail:this.subtitle(id),symbol:settingIcon(id),artwork:settingArtwork(id),tint:settingTint(id),
               identity:id==='phone_settings_advanced' ? 'settings.advanced' : 'settings.'+id,last:ix+1===(entries ?? this.results).length,action:() => this.openEntry(id)})
           },(id:string,ix:number) => id + ':' + String(ix) + ':' + this.subtitle(id) + ':' + String((entries ?? this.results).length))
-          if (!(entries ?? this.results).length) Text(tr('no_results')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.secondary).width('100%').padding(15).id('settings.no_results')
+          if (!(entries ?? this.results).length) Text(tr('no_results'))
+            .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(Colors.secondary).width('100%').padding(15).id('settings.no_results')
         }.width('100%').clip(true).backgroundColor(Colors.card(this.elevated)).borderRadius(PhoneStyle.cardRadius)
           .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -359,7 +381,8 @@ export struct SettingsDirectory {
             .fontColor([this.showDismissSearch ? Colors.ink : Colors.secondary]).accessibilityLevel('no')
           TextInput({text:this.query,placeholder:tr('phone_settings_search'),controller:this.field})
             .fontSize(this.searchTextSize()).placeholderFont({size:this.searchTextSize()})
-            .height(PhoneStyle.formSize(44,58,nativeEnvironment.fontScale)).padding(0)
+            .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .constraintSize({minHeight:PhoneStyle.formSize(44,58,this.environment.fontScale)}).padding(0)
             .layoutWeight(1).backgroundColor(Color.Transparent).cancelButton({style:this.showDismissSearch ? CancelButtonStyle.INVISIBLE : CancelButtonStyle.INPUT})
             .enterKeyType(EnterKeyType.Search).onSubmit(() => this.field.stopEditing())
             .enableKeyboardOnFocus(true).onAppear(() => this.restoreSearchFocus())
@@ -462,8 +485,11 @@ export struct PhoneSettingsOptions {
           .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.settingsGroupRadius})
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
         }.margin({top:17.5})
-        ListItem() { Text(tr('phone_agent_tools_note')).fontSize(Tokens.caption).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
-          .lineHeight(PhoneStyle.settingsExampleLineHeight(15.67,22,this.environment.fontScale)).fontColor(PhoneStyle.settingsSecondary)
+        ListItem() { Text(tr('phone_agent_tools_note'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.environment.isCompactSlab)).fontColor(PhoneStyle.settingsSecondary)
           .width('100%').padding({left:20,right:20,top:9,bottom:5}) }
       } else {
         ListItem() {
@@ -471,7 +497,10 @@ export struct PhoneSettingsOptions {
           ForEach(LANGUAGES,(lang:string,ix:number) => {
             Row({space:7}) {
               Text(lang==='default' ? tr('phone_settings_system_language').replace('{language}',languageName(i18n.getSystemLanguage())) : languageName(lang))
-                .fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.ink).layoutWeight(1)
+                .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink).layoutWeight(1)
               if (this.model.language===lang) {
                 Stack() {
                   Stack() { PhoneOutlineIcon({name:'inlinePickerCheck',color:Colors.link}) }
@@ -489,11 +518,23 @@ export struct PhoneSettingsOptions {
           .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
         }
-        ListItem() { Text(tr('phone_language_system_note')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:7,bottom:20}) }
+        ListItem() { Text(tr('phone_language_system_note'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:7,bottom:20}) }
         ListItem() {
           Row({space:8}) {
-            Text(tr('phone_dictation')).fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontColor(Colors.ink).layoutWeight(1)
-            Text(this.dictationLabel(this.dictation.choice)).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.link)
+            Text(tr('phone_dictation'))
+              .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink).layoutWeight(1)
+            Text(this.dictationLabel(this.dictation.choice))
+              .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.link)
             SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
           }.constraintSize({minHeight:PhoneStyle.groupedRowHeight(this.environment.fontScale)}).width('100%').padding({left:20,right:20,top:7,bottom:7})
             .backgroundColor(Colors.card(this.elevated)).borderRadius(PhoneStyle.cardRadius)
@@ -502,7 +543,11 @@ export struct PhoneSettingsOptions {
             .accessibilityGroup(true)
             .bindMenu(this.dictationMenu()).accessibilityRole(AccessibilityRoleType.BUTTON).id('settings.dictation.choice')
         }
-        ListItem() { Text(tr('phone_dictation_automatic_note')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:7,bottom:10}) }
+        ListItem() { Text(tr('phone_dictation_automatic_note'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary).width('100%').padding({left:20,right:20,top:7,bottom:10}) }
       }
     }.width('100%').height('100%').padding({left:16,right:16,top:this.page==='phone_agent_options' ? 0 : 35,bottom:24})
       .backgroundColor(Colors.listGroup(this.elevated))

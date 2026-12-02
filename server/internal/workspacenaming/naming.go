@@ -21,11 +21,7 @@ import (
 
 const Version = "workspace-naming/v1"
 
-type Rules struct {
-	BaseDirectory         string `json:"base_directory,omitempty"`
-	TaskDirectoryTemplate string `json:"task_directory_template,omitempty"`
-	BranchTemplate        string `json:"branch_template,omitempty"`
-}
+type Rules repositorywire.WorkspaceRules
 
 func Defaults() Rules { return Rules{"{home}/workspace", "task-{task-id}", "persona/{task-id}"} }
 func (r Rules) fields() map[string]string {

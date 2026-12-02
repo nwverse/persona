@@ -365,10 +365,10 @@ test('New sheets have zero hardcoded hex literals, P2 cleanup applied, and trili
     assert.deepEqual(matches, [], `${file} contains hardcoded hex literals: ${matches.join(', ')}`);
   }
 
-  // Wave 1 P2 cleanup check
+  // Wave 1 P2 / Wave 19 env usage check
   const primitives = readEts('design/NormalizedPrimitives.ets');
   const headerBlock = primitives.slice(primitives.indexOf('export struct PersonaSheetHeader'), primitives.indexOf('export struct PersonaStatusPill'));
-  assert.equal(headerBlock.includes('private env:'), false, 'PersonaSheetHeader should not retain unused env field');
+  assert.equal(headerBlock.includes('this.env.isCompactSlab'), true, 'PersonaSheetHeader uses env.isCompactSlab for compact typography');
 
   // Menu ordering check: export_chat and fork_continue_new_chat placed before stop in Index.ets
   const indexSrc = readEts('pages/Index.ets');

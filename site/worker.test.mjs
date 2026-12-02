@@ -94,11 +94,11 @@ test("X-Forwarded-For is not believed without the right edge secret", async () =
 });
 
 // A fake R2 bucket: objects by key, with the parts of R2's API serveDownload uses.
-function bucket(objects) {
+function bucket(objects, uploaded = new Date("2026-12-01T12:00:00Z")) {
   const meta = (key) => {
     const data = objects[key];
     return {
-      key, size: data.length, httpEtag: `"${key}"`,
+      key, size: data.length, httpEtag: `"${key}"`, uploaded,
       writeHttpMetadata(h) { h.set("content-type", "application/gzip"); },
     };
   };
@@ -109,8 +109,23 @@ function bucket(objects) {
       this.calls.push(["get", key, opts]);
       if (!(key in objects)) return null;
       const m = meta(key);
-      const inm = opts.onlyIf?.get?.("if-none-match");
-      if (inm && inm === m.httpEtag) return m; // no body: the condition did not hold
+      const onlyIf = opts.onlyIf;
+      if (onlyIf?.get) {
+        const im = onlyIf.get("if-match");
+        if (im !== null) {
+          if (im !== "*" && im !== m.httpEtag) return m;
+        } else {
+          const ius = onlyIf.get("if-unmodified-since");
+          if (ius !== null && m.uploaded.getTime() > Date.parse(ius)) return m;
+        }
+        const inm = onlyIf.get("if-none-match");
+        if (inm !== null) {
+          if (inm === "*" || inm === m.httpEtag) return m;
+        } else {
+          const ims = onlyIf.get("if-modified-since");
+          if (ims !== null && m.uploaded.getTime() <= Date.parse(ims)) return m;
+        }
+      }
       let data = objects[key];
       const header = opts.range?.get?.("range");
       if (header) {
@@ -175,8 +190,46 @@ test("/dl/*.gz serves a range so a cut download resumes", async () => {
 
 test("/dl/*.gz answers 304 when the client has it", async () => {
   const DL = bucket({ "a/x.gz": "0123456789" });
-  const r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { "if-none-match": '"a/x.gz"' } }), { ASSETS: dlAssets("a"), DL });
+  const env = { ASSETS: dlAssets("a"), DL };
+  let r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { "if-none-match": '"a/x.gz"' } }), env);
   assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" },
+  }), env);
+  assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-match": '"a/x.gz"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" },
+  }), env);
+  assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-match": '"wrong"', "if-none-match": '"a/x.gz"' },
+  }), env);
+  assert.equal(r.status, 412);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-unmodified-since": "Mon, 30 Nov 2026 00:00:00 GMT", "if-none-match": '"other"' },
+  }), env);
+  assert.equal(r.status, 412);
+});
+
+test("/relay/* returns 503 on invalid RELAY_ORIGIN and 502 on upstream fetch failure", async () => {
+  for (const origin of ["not a url", "javascript:alert(1)"]) {
+    const r = await worker.fetch(new Request("https://site.example/relay/v1/health"), {
+      ASSETS: assets, RELAY_ORIGIN: origin, RELAY_PROXY_SECRET: "s3cret",
+    });
+    assert.equal(r.status, 503, origin);
+    assert.deepEqual(await r.json(), { error: "push relay not configured" });
+  }
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => { throw new TypeError("fetch failed"); };
+    const r = await worker.fetch(new Request("https://site.example/relay/v1/push", { method: "POST", body: "{}" }), {
+      ASSETS: assets, RELAY_ORIGIN: "https://origin.example", RELAY_PROXY_SECRET: "s3cret",
+    });
+    assert.equal(r.status, 502);
+    assert.deepEqual(await r.json(), { error: "push relay unavailable" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("/dl/*.gz is 404 for a missing file or no slot, 405 for other methods", async () => {

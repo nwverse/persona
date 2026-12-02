@@ -520,3 +520,54 @@ func TestEveryKeyIsTranslated(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsNullsWeekBoundsAndStoreWhitespace(t *testing.T) {
+	base := defaultSettings().Sources
+	for _, bad := range []string{
+		`{"enabled":null,"weekday":5,"time":"17:00","sources":{"todos":true}}`,
+		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":null}}`,
+		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":true}}{"extra":1}`,
+	} {
+		if _, err := parseSettings(json.RawMessage(bad), base); err == nil {
+			t.Fatalf("parseSettings(%s) succeeded, want error", bad)
+		}
+	}
+
+	// idPattern accepts only ISO weeks 01..53, and nil *time.Location defaults to UTC without panicking.
+	for _, invalidID := range []string{"2026-W00", "2026-W54", "2026-W99"} {
+		if idPattern.MatchString(invalidID) {
+			t.Fatalf("idPattern matched out-of-range ISO week %q", invalidID)
+		}
+	}
+	for _, validID := range []string{"2026-W01", "2026-W49", "2026-W53"} {
+		if !idPattern.MatchString(validID) {
+			t.Fatalf("idPattern rejected valid ISO week %q", validID)
+		}
+	}
+	nowUTC := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	if _, _, id, wk := windowAt(nowUTC, nil); id != "2026-W49" || wk != 49 {
+		t.Fatalf("windowAt nil loc = (%s, %d), want (2026-W49, 49)", id, wk)
+	}
+	if due := dueIn(nowUTC, nil, 5, 17*60); !due.Equal(nowUTC) {
+		t.Fatalf("dueIn nil loc = %v, want %v", due, nowUTC)
+	}
+	if s := stamp(nowUTC, nil); s != "2026-12-04T17:00:00Z" {
+		t.Fatalf("stamp nil loc = %q, want 2026-12-04T17:00:00Z", s)
+	}
+
+	// Whitespace-padded "null" records from JSON/JSONB storage are treated as absent rather than zero-value found.
+	ctx := context.Background()
+	svc, port := serviceAt(t, nowUTC)
+	port.rows[reviewKey+"2026-W02"] = json.RawMessage(" null \n")
+	if got, found, err := svc.records().review(ctx, "2026-W02"); err != nil || found {
+		t.Fatalf("whitespace-padded null review = (%+v, %v, %v), want found=false, err=nil", got, found, err)
+	}
+	port.rows[indexKey] = json.RawMessage(" null \n")
+	if idx, err := svc.records().list(ctx); err != nil || len(idx.Reviews) != 0 {
+		t.Fatalf("whitespace-padded null index = (%+v, %v), want empty list", idx, err)
+	}
+	port.rows[scheduleKey] = json.RawMessage(" null \n")
+	if wk, err := svc.records().scheduled(ctx); err != nil || wk != "" {
+		t.Fatalf("whitespace-padded null schedule = (%q, %v), want empty", wk, err)
+	}
+}

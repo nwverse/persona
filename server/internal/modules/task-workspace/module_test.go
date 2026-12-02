@@ -28,6 +28,9 @@ type testTodoPort struct {
 }
 
 func (p *testTodoPort) InventoryLoaded() bool { return p.loaded }
+func (p *testTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
+	return nil // Probe and role tests never enter the configuration handlers.
+}
 func (p *testTodoPort) WorkspaceBoard(_ context.Context, q modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	return p.board(q)
 }
@@ -107,9 +110,14 @@ func TestTaskWorkspaceProbes(t *testing.T) {
 		return w
 	}
 	for _, pattern := range m.Info().HubRoutes {
-		path := strings.TrimPrefix(pattern, "GET ")
+		method, path, _ := strings.Cut(pattern, " ")
+		path = strings.ReplaceAll(path, "{id}", "example")
 		for _, role := range []string{"answer", "extension"} {
-			if w := get(path, role); w.Code != http.StatusForbidden {
+			r := httptest.NewRequest(method, path, nil)
+			r.Header.Set("X-Persona-Role", role)
+			w := httptest.NewRecorder()
+			h.mux.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
 				t.Errorf("%s for %s credentials = %d, want 403", pattern, role, w.Code)
 			}
 		}

@@ -212,7 +212,7 @@ test('NormalizedPrimitives defines PersonaSheetHeader, PersonaStatusPill, and Pe
   assert.match(src, /controlDiameter:\s*Tokens\.controlBar/);
   assert.match(src, /minWidth:\s*Tokens\.controlBar,\s*minHeight:\s*Tokens\.controlBar/);
   assert.match(src, /ButtonStyles\.touchRegion\(Tokens\.controlBar\)/);
-  assert.match(src, /Tokens\.typeHeading/);
+  assert.match(src, /Tokens\.typeSize\('navTitle'/);
   assert.match(src, /Tokens\.typeSectionHeader/);
   assert.match(src, /Tokens\.typeLabel/);
   assert.match(src, /Colors\.hairlineGlass/);

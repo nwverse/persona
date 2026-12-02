@@ -208,3 +208,20 @@ test('rejects 1-byte Close payloads and unexpected RSV bits with 1002, and bound
   assert.ok(body.length <= 125)
   assert.equal(body.subarray(2).toString('utf8'), '😀'.repeat(30))
 })
+
+test('immediately rejects fragmented or oversized (>125) control frames from their 2-byte header', () => {
+  for (const [label, header] of [
+    ['ping len=126', Buffer.from([0x89, 126])],
+    ['ping len=127', Buffer.from([0x89, 127])],
+    ['fragmented ping', Buffer.from([0x09, 10])],
+    ['close len=126', Buffer.from([0x88, 126])],
+  ]) {
+    const sock = fakeSocket()
+    const ws = new WsClient(sock)
+    let code = 0
+    ws.once('close', (c) => { code = c })
+    sock.emit('data', header)
+    assert.equal(code, 1002, `${label} should fail immediately with 1002`)
+    assert.equal(ws.closed, true, `${label} should close immediately`)
+  }
+})

@@ -71,8 +71,8 @@ func decodeAvatar(ctx context.Context, raw string) (*Avatar, error) {
 			return nil, fmt.Errorf("agents: malformed data URL")
 		}
 		parts := strings.Split(meta, ";")
-		ctype = parts[0]
-		if parts[len(parts)-1] == "base64" {
+		ctype = strings.ToLower(strings.TrimSpace(parts[0]))
+		if strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "base64") {
 			b, err := base64.StdEncoding.DecodeString(payload)
 			if err != nil {
 				if b, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(payload, "=")); err != nil {
@@ -104,9 +104,9 @@ func decodeAvatar(ctx context.Context, raw string) (*Avatar, error) {
 		if err != nil {
 			return nil, err
 		}
-		ctype = strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+		ctype = strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 		if ctype == "" || ctype == "application/octet-stream" {
-			ctype = http.DetectContentType(data)
+			ctype = strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
 		}
 	default:
 		return nil, fmt.Errorf("agents: unsupported avatar URL")
@@ -114,7 +114,7 @@ func decodeAvatar(ctx context.Context, raw string) (*Avatar, error) {
 	if len(data) > avatarMaxBytes {
 		return nil, fmt.Errorf("agents: avatar too large")
 	}
-	if ctype == "image/svg+xml" || bytes.HasPrefix(bytes.TrimSpace(data), []byte("<svg")) {
+	if ctype == "image/svg+xml" || looksLikeSVG(data) {
 		png, err := rasterizeSVG(data)
 		if err != nil {
 			return nil, err
@@ -132,6 +132,45 @@ func decodeAvatar(ctx context.Context, raw string) (*Avatar, error) {
 		return nil, fmt.Errorf("agents: avatar is %q, not an image", ctype)
 	}
 	return &Avatar{Data: data, ContentType: ctype, Version: avatarVersion(raw)}, nil
+}
+
+// looksLikeSVG reports whether data starts with an <svg root element, skipping
+// any leading UTF-8 BOM, whitespace, XML declaration, comments, or DOCTYPE.
+func looksLikeSVG(data []byte) bool {
+	b := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	for range 16 {
+		b = bytes.TrimSpace(b)
+		switch {
+		case bytes.HasPrefix(b, []byte("<?")):
+			i := bytes.Index(b[2:], []byte("?>"))
+			if i < 0 {
+				return false
+			}
+			b = b[2+i+2:]
+		case bytes.HasPrefix(b, []byte("<!--")):
+			i := bytes.Index(b[4:], []byte("-->"))
+			if i < 0 {
+				return false
+			}
+			b = b[4+i+3:]
+		case len(b) >= len("<!doctype") && strings.EqualFold(string(b[:len("<!doctype")]), "<!doctype"):
+			i := bytes.IndexByte(b, '>')
+			if i < 0 {
+				return false
+			}
+			b = b[i+1:]
+		default:
+			if len(b) < 4 || !strings.EqualFold(string(b[:4]), "<svg") {
+				return false
+			}
+			if len(b) == 4 {
+				return true
+			}
+			next := b[4]
+			return next == '>' || next == '/' || next == ' ' || next == '\t' || next == '\r' || next == '\n'
+		}
+	}
+	return false
 }
 
 func rasterizeSVG(data []byte) (out []byte, err error) {

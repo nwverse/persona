@@ -587,41 +587,6 @@ private struct SettingsDestinations: ViewModifier {
 
 }
 
-/// Settings in Demo Mode: what it is, and the two ways out.
-private struct DemoSection: View {
-    @Environment(AppModel.self) private var model
-    var pair: () -> Void
-
-    var body: some View {
-        Section {
-            Group {
-                Button(action: pair) {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Connect My Hub"), symbol: Theme.Icon.scanCode, tint: Theme.accent)
-                    } else {
-                        Label("Connect My Hub", systemImage: Theme.Icon.scanCode).lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                Button(role: .destructive) { model.unpair() } label: {
-                    if AppStyle.current.usesBeautifulUI {
-                        SettingsRow(title: String(localized: "Exit Demo Mode"), symbol: "rectangle.portrait.and.arrow.right", tint: Theme.danger)
-                    } else {
-                        Label("Exit Demo Mode", systemImage: "rectangle.portrait.and.arrow.right").lineLimit(1)
-                    }
-                }
-                .modifier(SettingsButtonLook())
-                .accessibilityIdentifier("settings.leaveDemo")
-            }
-            .bareListRow()
-        } header: {
-            SettingsHeading(String(localized: "Demo Mode"))
-        } footer: {
-            Text("The machines, agents, chats, and inbox you see are demo data. Nothing connects to a server, and messages, approvals, and other actions aren't actually sent. Connecting your own hub exits demo mode automatically.")
-        }
-    }
-}
-
 /// Settings › Connectors › This iPhone: which of the device's data Claude may use (phone_* tools). One switch per source, and
 /// the switch is the whole state: on = what the hub is offered (2026-11-01, no Allowed / Tap to Allow labels), that is turned
 /// on and allowed, or turned on and not asked yet for a source whose first use asks (`PhoneDataSource.asksWhenUsed`, #7659).

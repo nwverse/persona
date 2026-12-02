@@ -15,7 +15,7 @@ import { errorText, isAbort } from "../../lib/api";
 import { canBind, isBound, type ChannelDetail } from "../../lib/channels";
 import {
   connectorLogout, connectorState, connectorTone, deleteConnectorArchive, deleteConnectorData, deletedLine, imessageAIFooter,
-  isEnabled, isSignedIn, logoutMessage, signsInHere, storesData, undescribed, type ConnectorTone, type HubConnector,
+  isEnabled, isSignedIn, needsSignIn as connectorNeedsSignIn, logoutMessage, signsInHere, storesData, undescribed, type ConnectorTone, type HubConnector,
 } from "../../lib/connectors";
 import { authLogout, authStateText, canSignOut, needsSignIn, shownPages, signInAsked, signInLabel, takeSignIn } from "../../lib/extension-auth";
 import { marketOf } from "../../lib/extension-market";
@@ -1067,7 +1067,7 @@ function ExtensionCapabilityResource({
     if (!connReadOnly && hasConnectorEnableSwitch(c)) return true;
     if (!connReadOnly && (c.id === "imessage" || c.id === "github")) return true;
     if (!connReadOnly && c.enabled === false) return true;
-    if (!connReadOnly && isEnabled(c) && !isSignedIn(c) && (undescribed(c) || (signsInHere(c) && !showHeroAuthAction))) return true;
+    if (!connReadOnly && isEnabled(c) && connectorNeedsSignIn(c) && (undescribed(c) || (signsInHere(c) && !showHeroAuthAction))) return true;
     return false;
   });
 
