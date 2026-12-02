@@ -624,7 +624,49 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	if mode, _ := p["permission_mode"].(string); mode == "" {
 		p["permission_mode"] = a.PermissionMode
 	}
+	if err := s.finishLogicalSendModel(ctx, p, a, c.Route(a.ID)); err != nil {
+		return true, err
+	}
 	return true, nil
+}
+
+// finishLogicalSendModel checks and fingerprints the active segment's choice like a pick on a conversation that never
+// switched (applyPickFor). Without model_fingerprint a node keeps the effort it last recorded instead of the one sent
+// (UseEffort), so an effort or model changed after a cross-engine switch (epoch >= 2) was saved but did not run, and a
+// runtime and channel spec was never projected onto its channel's wire model. A binding already fingerprinted by its
+// caller (a Lark /agent purpose) is left as it is.
+func (s *Service) finishLogicalSendModel(ctx context.Context, p map[string]any, a conversationlog.Segment, route db.SegmentRoute) error {
+	if fp, _ := p["model_fingerprint"].(string); fp != "" {
+		return nil
+	}
+	launcher, _ := p["launcher"].(string)
+	if model, _ := p["model"].(string); launcher == a.Launcher && strings.TrimSpace(model) == a.Model && !proto.IsExternalLauncher(launcher) {
+		// The segment's own spec, projected as its preparation and queue project it (logical_switch.go).
+		effort, _ := p["effort"].(string)
+		s.withSwitchExec(ctx, p, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: effort})
+	}
+	return s.fingerprintSegmentTurn(ctx, p)
+}
+
+// fingerprintSegmentTurn finishes params for a segment's process the way a pick's are (finishModel): the model and
+// effort as checked, and model_fingerprint / proc_fingerprint. The preparation, the queue and a direct send all go
+// through it, so the process a switch prepared is the one its first input runs in (no restart), and a model or effort
+// changed later reaches the node as the choice it runs (UseEffort) rather than being ignored. An external launcher only
+// runs inside its own scope and is left as it is.
+func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]any) error {
+	launcher, _ := params["launcher"].(string)
+	if launcher == "" || proto.IsExternalLauncher(launcher) {
+		return nil
+	}
+	model, had := params["model"].(string)
+	if strings.TrimSpace(model) == "" {
+		delete(params, "model")
+	}
+	err := preservePermissionMode(params, func() error { return s.applyPickedModel(ctx, params) })
+	if _, set := params["model"]; had && !set {
+		params["model"] = "" // the launcher's own default, sent as before
+	}
+	return err
 }
 
 // Execution controls may only refer to the active physical source. A retired

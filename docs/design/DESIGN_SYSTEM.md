@@ -1837,11 +1837,20 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   Fast) with hover-revealed Favorite and Customize; the model that runs has a static selected fill, no
   check. One row per model: a model listed once per thinking level (Antigravity) is one row named without the level,
   its level at the right side and the levels on the effort control (#12315). A name has a tooltip only when cut
-  short. At 768 px and wider the panel is three columns (#12315, `web/src/ui/model-panel/Columns.tsx`): launchers
-  (160 px; entries 32 px high with the mark, the launcher's own name, an accent dot on the current one, the quota
-  percentage and an ⓘ whose tooltip says why one can't take a pick), the models (single-line rows, a check on the one
-  that runs, no effort word), and the thinking efforts of the model picked (156 px; one 32 px button per level, a check
-  on the one in use, "Recommended" after the default). The footer gives the model an ordered speed selector on
+  short. Four independent dimensions(four-dimension picker, `web/src/lib/route-axes.ts`): every picker opens on **model + effort**
+  with the engine and channel matched for you and said in one line on top ("Auto: engine · channel · model · effort");
+  **Engine & channel** unfolds them. At 768 px and wider that view is four columns (#12315,
+  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (148 px; real runtimes only, with
+  their marks: a gateway, a managed launcher or a computer's launcher is never an engine), **Channel** (148 px; the
+  native sign-in first, then each gateway once however many runtimes it serves), the models of the chosen engine ×
+  channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts (156 px; every
+  level the engine and channel offer, a check on the one in use, "Recommended" after the default). An option the other
+  dimensions rule out is never hidden and never pickable: it is greyed with one short reason on a line of its own
+  ("Not available for the current engine (serves Codex)", "This model doesn't support this effort"); an engine stays
+  pickable and says when choosing it switches the channel. Below 768 px the same view groups the launchers under an
+  **Engine** heading and names each by its channel, its models and effort folding out under it. Settings' preset
+  candidates and a task's execution fields choose their launcher with the same two dimensions as labelled chip groups
+  (`web/src/ui/RouteAxisFields.tsx`), the model and effort fields after them. The footer gives the model an ordered speed selector on
   `--hover-2` when the session offers choices, and Claude Code's ultracode where offered. Standard / Fast stay a
   compact pair, and Ultrafast and other advertised tiers get their own segments. A pick there keeps the panel open; outside or
   Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, an exact catalog
@@ -2412,6 +2421,8 @@ An Agent has one close action in the web's menus, **Close…** (#7125), where **
 
 Clearing the main chat's context (**Clear context** in its ⋯ menu and `/clear`, #5095; the web, Android, and iOS — on iOS the avatar menu, the sidebar main-chat long press, and `/clear`, #5100) keeps the archive-and-new behavior: the same top bar, an empty middle, and the composer at the bottom; nothing is deleted, and the old chat is archived as "Old main chat · until <date>". When a reply is running, cards are waiting, or attachments are staged, it first asks in the app's own dialog (#18013). The `+` menus do not offer it; the `/` list and top-bar menu do. Success shows an eight-second toast whose action opens the just-archived conversation. Failure is a toast with the reason, and the `/clear` goes back into the box. **New main chat…** keeps its sheet, since it has a choice to make (carry a summary).
 
+Idle auto-rotation (#20711) serves people with long-running main chats. Web Settings › Persona uses the existing settings group, switch and numeric fields. The switch is off by default and the limits appear when it is on. After the manager automatically archives a main chat, a quiet status line below the main chat header explains the change and links to the previous chat. The same link appears in the empty main composer so the archive stays reachable before the first new message. See [Idle auto-rotation](../assistant/assistant.md#idle-auto-rotation-20711).
+
 Deleting a Persona chat (#6172, web first) serves everyday people and reuses Menu, Dialog and Button without new tokens. **Delete…** appears in sidebar and History menus. The destructive one-object dialog has **Delete chat** and Cancel, with copy stating that Persona history is removed, task and Agent references and previously saved knowledge remain, and the computer transcript is retained. No physical-file checkbox is offered. It appears for ordinary and archived former main chats when the hub supports it. The main chat uses the existing Clear context action before its archived predecessor can be deleted. Cancel and repeat submission are disabled while the request is pending. Busy or waiting work is refused inline without removing the row; success removes it, while an already open reference shows **Conversation deleted** without a composer.
 
 Removing a link between two Knowledge entries serves everyday people. The web dialog (`Relationships.tsx`, #10333) and the
@@ -2506,7 +2517,9 @@ Tool execution is one summary line, never opens by itself, shows the latest text
 settled user turn without visible output shows “No response returned” there. Retry sends that turn's message again, with
 its attachments, when the conversation can send. Silent supervision keeps its existing visibility.
 
-**The opened summary** (web, #10247) is a flat sequence of narration and action groups, sharing one rail and indentation. The outer summary keeps the whole-exchange clock and collapsed default. Action headers name at most three kinds in first-seen order, with the first kind's icon; read/edit/search/command kinds have localized counts, and other kinds retain their existing labels. Earlier live groups start collapsed, the current one opens within the trace the reader manually opened, and a superseded run closes; all groups can be opened and closed by hand. Newly loaded completed groups start open; remembered disclosure choices remain available. Latest narration stays only in its text slot until superseded, and the final reply appears once. Rows lead with the file, query and target, or command; command descriptions remain in tooltips and expanded detail. Reliable per-call durations appear only from 30 seconds; the total exchange clock stays on the outer summary and run bar. The current run previews edit diffs using the existing diff renderer. The flatter layout replaces repeated time headings and nested rails so the inspected work is scannable, while preserving the top-level progressive disclosure required by super rule 2.
+**Interleaved narration** (#20988). On Web, Apple, and Android, when work follows the latest narration in a live or interrupted turn, the collapsed summary shows that narration below it as a preview. Opening the summary moves the narration into the timeline at its original position. It appears once and stays in place as newer text streams into the reply slot. The interrupted turn keeps this placement if one of its tool results arrives after the next turn starts.
+
+**The opened summary** (web, #10247) is a flat sequence of narration and action groups, sharing one rail and indentation. The outer summary keeps the whole-exchange clock and collapsed default. Action headers name at most three kinds in first-seen order, with the first kind's icon; read/edit/search/command kinds have localized counts, and other kinds retain their existing labels. Earlier live groups start collapsed, the current one opens within the trace the reader manually opened, and a superseded run closes; all groups can be opened and closed by hand. Newly loaded completed groups start open; remembered disclosure choices remain available. The final reply appears once in its text slot. Rows lead with the file, query and target, or command; command descriptions remain in tooltips and expanded detail. Reliable per-call durations appear only from 30 seconds; the total exchange clock stays on the outer summary and run bar. The current run previews edit diffs using the existing diff renderer. The flatter layout replaces repeated time headings and nested rails so the inspected work is scannable, while preserving the top-level progressive disclosure required by super rule 2.
 
 A long finished summary draws its first 60 steps with the tap and adds idle batches of 60. Live summaries, search hits and jumps draw all requested steps immediately. Search, jump-to-step and folded history continue to open the groups holding their target (`docs/web/web.md`, "A long summary opens a screenful at a time"). A thought with words is one row in the tool rows' chrome (16 px status slot
 with the sparkle, italic `thinking-ink` words on one line, the 18 px chevron slot), opening in place only when it does
@@ -3345,6 +3358,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Outward-message privacy | Existing approval cards | Owner-confirmed mode in outward-message settings | Existing approval cards | Hub applies the same send policy to every client |
 | Gated command review | Compatibility summary | Risk, tool references and full command on request | Compatibility summary | Native card parity tracked in #20160 |
 | Assistant update status | Outside scope of #15687 | Live update and idle-restart notice in Assistant | Outside scope of #15687 | web change |
+| Main chat idle auto-rotation | Manager policy applies | Settings and archive link (#20711) | Manager policy applies | Web controls |
 | Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
 

@@ -597,7 +597,8 @@ struct MessageActionBar: View {
 
     private var items: [Item] {
         var all = [Item(title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
-            UIPasteboard.general.string = text
+            // A reply copies what shows: its translation while one does (#20662).
+            UIPasteboard.general.string = isUser ? text : ReplyTranslations.shared.copied(text: text)
             Haptics.success()
         }]
         // "Select Text", not "Select": next to Copy a bare Select reads as picking messages (WeChat's multi-select); the

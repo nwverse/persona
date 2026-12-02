@@ -258,6 +258,10 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
+	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
+	driftCheckNow   func() time.Time
+	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	driftChecks     driftCheckBook
 
 	mux            *http.ServeMux
 	routes         []string
@@ -786,7 +790,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	// A write is checked and counted under conversationWrites; the lock is not held across the node call (#18578,
 	// conversation_inflight.go).
 	if conversationWrite(method) {
-		leave, err := s.admitConversationWrite(params, func() error { return s.conversationParamsAvailable(ctx, device, params) })
+		leave, err := s.admitConversationWrite(ctx, params, func() error { return s.conversationParamsAvailable(ctx, device, params) })
 		if err != nil {
 			return beforeNodeWrite(method, err)
 		}

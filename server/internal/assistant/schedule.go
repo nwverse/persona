@@ -131,6 +131,9 @@ type Task struct {
 	ModelRevision  int64  `json:"model_revision,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
 	Effort         string `json:"effort,omitempty"`
+	// Tier names a tier of the model profile in use instead of a launcher and model (schedule_tier.go): each run
+	// resolves it again, as a plan task's tier is. While it is set the task's own launcher / model / effort are empty.
+	Tier string `json:"tier,omitempty"`
 	// Space is the space of the conversation that set it up (e.g. "health", docs/assistant/health.md): a run that starts a conversation
 	// starts it there. "" is the assistant's own.
 	Space string `json:"space,omitempty"`
@@ -767,8 +770,9 @@ func stopsAt(t Task, loc *time.Location) string {
 }
 
 // scheduleHeader is the first line of a run's message (taskPrompt, prompts/assistant/task_run.md) and the notes under it. A patrol told to
-// "schedule the next one with the same prompt" copies them along; they are dropped so they don't pile up.
-var scheduleHeader = lazyre.New(`^(?:⏰[^\n]*（[^\n]*(?:跟进|定时任务)[^\n]*）|（本该[^\n]*）|（(?:Persona|Persona) 会[^\n]*）|（又到时间了[^\n]*）|（这个任务只在你用 notify_user[^\n]*）|（没有变化就立即结束，不做长汇报。）|（Saved state from this scheduled task[^\n]*）|（At the end of this run, if the task state changed,[^\n]*）)\s*`)
+// "schedule the next one with the same prompt" copies them along; they are dropped so they don't pile up. Every note
+// task_run.md can write is listed, the "nothing to report" one (schedule_run_quiet, #20495) too.
+var scheduleHeader = lazyre.New(`^(?:⏰[^\n]*（[^\n]*(?:跟进|定时任务)[^\n]*）|（本该[^\n]*）|（(?:Persona|Persona) 会[^\n]*）|（又到时间了[^\n]*）|（这个任务只在你用 notify_user[^\n]*）|（如果任务说明只在某种情况下才要告诉用户[^\n]*）|（没有变化就立即结束，不做长汇报。）|（Saved state from this scheduled task[^\n]*）|（At the end of this run, if the task state changed,[^\n]*）)\s*`)
 
 func stripScheduleHeader(p string) string {
 	p = strings.TrimSpace(p)
@@ -830,13 +834,26 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		Inbox           *string         `json:"inbox"` // left out: a new follow-up puts nothing in the Inbox, one rescheduled keeps its setting
 		Until           json.RawMessage `json:"until"`
 		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string         `json:"launcher"`
-		Model    *string         `json:"model"`
-		Effort   *string         `json:"effort"`
+		Launcher *string `json:"launcher"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
+		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	tier := ""
+	if a.Tier != nil {
+		tier = strings.TrimSpace(*a.Tier)
+		if tier != "" {
+			if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+				return "", i18n.Err("assistant-schedule.tier_with_model")
+			}
+			cleared := ""
+			a.Launcher, a.Model, a.Effort = &cleared, &cleared, &cleared // the routine's own go: the tier decides them
+		}
 	}
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
@@ -1307,13 +1324,26 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		Until        json.RawMessage `json:"until"`
 		RunIf        json.RawMessage `json:"run_if"`
 		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string         `json:"launcher"`
-		Model    *string         `json:"model"`
-		Effort   *string         `json:"effort"`
+		Launcher *string `json:"launcher"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
+		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	tier := ""
+	if a.Tier != nil {
+		tier = strings.TrimSpace(*a.Tier)
+		if tier != "" {
+			if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+				return "", i18n.Err("assistant-schedule.tier_with_model")
+			}
+			cleared := ""
+			a.Launcher, a.Model, a.Effort = &cleared, &cleared, &cleared // the routine's own go: the tier decides them
+		}
 	}
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
@@ -1391,7 +1421,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		}
 	}
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort)
-	changesRun := needsOwn || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
+	changesRun := needsOwn || a.Tier != nil || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
 		a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.Report != nil || a.RunIf != nil || a.TodoID != nil || a.PageID != nil || hasDelivery
 	title := strings.TrimSpace(a.Title)
 	requiresOwner := func(t Task) bool {
@@ -1437,6 +1467,16 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 					return "", err
 				}
 			}
+			if tier != "" {
+				if _, err := s.taskTierBinding(ctx, tier, s.taskMachine(ctx, prev)); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	if a.ID == "" && tier != "" {
+		if _, err := s.taskTierBinding(ctx, tier, s.taskMachine(ctx, Task{Space: space})); err != nil {
+			return "", err
 		}
 	}
 	if runIf != nil && !unchangedRunIf {
@@ -1522,6 +1562,11 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 	}
 	if hasDelivery {
 		t.Delivery = delivery
+	}
+	if a.Tier != nil {
+		t.Tier = tier
+	} else if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+		t.Tier = "" // a launcher, model or effort of its own replaces the tier
 	}
 	if t.PageID != "" {
 		t.Push = pushAsked
@@ -1817,6 +1862,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.kbLoop(ctx)                       // the knowledge base (kb.go)
 	go s.kbHistoryLoop(ctx)                // importing chats' older history into it, off by default (kbhistory/history.go)
 	go s.memoryDreamLoop(ctx)              // consolidating assistant memory, off by default
+	go s.mainAutoRotateLoop(ctx)           // archiving idle main chats with a summary handoff, off by default
 	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
 	go s.viewActionLoop(ctx)               // durable card reply outbox
 	go s.pagesLoop(ctx)                    // the taps on pages and the pages' upkeep (pages_actions.go)

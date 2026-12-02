@@ -62,6 +62,34 @@ func historyNode(t *testing.T, h *Hub, id string, answer func(method string, par
 	}
 }
 
+// historyRows reads sessions as a node's history rows from source, through the JSON a node sends: each session's own
+// JSON plus history_source.
+func historyRows(t *testing.T, source string, sessions ...proto.Session) []sessionhistory.Row {
+	t.Helper()
+	raw := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			t.Fatal(err)
+		}
+		row["history_source"] = source
+		raw = append(raw, row)
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []sessionhistory.Row
+	if err := json.Unmarshal(b, &rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
 // nodeHistory answers sessions.history from rows as a node does (window and order by the row's time, an offset cursor).
 func nodeHistory(rows []sessionhistory.Row) func(string, json.RawMessage) (any, error) {
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -340,10 +368,51 @@ func TestSessionsHistoryPagesPastAMachinesRowsLeftOut(t *testing.T) {
 	}
 }
 
+// nodeHistoryAnswer is a node's sessions.history answer as the node sends it, built as JSON: each session is a Claude
+// row (its own JSON plus history_source), then the cursor, whether the node read everything, and its sources' states.
+func nodeHistoryAnswer(t *testing.T, sessions []proto.Session, next string, complete bool, sources ...map[string]any) json.RawMessage {
+	t.Helper()
+	rows := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			t.Fatal(err)
+		}
+		row["history_source"] = sessionhistory.SourceClaude
+		rows = append(rows, row)
+	}
+	out, err := json.Marshal(map[string]any{"rows": rows, "next_cursor": next, "complete": complete, "sources": sources})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// historySource is one source's state in a node's answer.
+func historySource(source, runtime string, honored, complete bool, reason string) map[string]any {
+	return map[string]any{"source": source, "runtime": runtime, "honored": honored, "complete": complete, "reason": reason}
+}
+
 func TestSessionsHistoryMergesLaterPageSourceFailures(t *testing.T) {
 	t.Run("later page degraded source updates sources and marks history incomplete", func(t *testing.T) {
 		h := newTestHub(t)
 		now := time.Now().UTC().Add(-time.Minute)
+		// Page 1 has only a deleted row so Collect fetches page 2.
+		page1 := nodeHistoryAnswer(t, []proto.Session{{
+			SessionID: "del-1",
+			Status:    proto.StatusOffline,
+			UpdatedAt: now,
+			Hierarchy: &proto.SessionHierarchy{Deleted: true},
+		}}, "page-2", true,
+			historySource(sessionhistory.SourceClaude, "", true, true, ""),
+			historySource(sessionhistory.SourceRuntime, "r1", true, true, ""))
+		page2 := nodeHistoryAnswer(t, []proto.Session{{SessionID: "vis-1", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)}}, "", false,
+			historySource(sessionhistory.SourceClaude, "", true, true, ""),
+			historySource(sessionhistory.SourceRuntime, "r1", false, false, sessionhistory.ReasonFailed))
 		historyNode(t, h, "ma", func(method string, params json.RawMessage) (any, error) {
 			if method != "sessions.history" {
 				return nil, fmt.Errorf("unknown method %s", method)
@@ -351,36 +420,9 @@ func TestSessionsHistoryMergesLaterPageSourceFailures(t *testing.T) {
 			var p struct{ Cursor string }
 			_ = json.Unmarshal(params, &p)
 			if p.Cursor == "" {
-				// Page 1 has only a deleted row so Collect fetches page 2.
-				return sessionhistory.Answer{
-					Rows: []sessionhistory.Row{{
-						Session: proto.Session{
-							SessionID: "del-1",
-							Status:    proto.StatusOffline,
-							UpdatedAt: now,
-							Hierarchy: &proto.SessionHierarchy{Deleted: true},
-						},
-						Source: sessionhistory.SourceClaude,
-					}},
-					NextCursor: "page-2",
-					Complete:   true,
-					Sources: []sessionhistory.SourceState{
-						{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
-						{Source: sessionhistory.SourceRuntime, Runtime: "r1", Honored: true, Complete: true},
-					},
-				}, nil
+				return page1, nil
 			}
-			return sessionhistory.Answer{
-				Rows: []sessionhistory.Row{{
-					Session: proto.Session{SessionID: "vis-1", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)},
-					Source:  sessionhistory.SourceClaude,
-				}},
-				Complete: false,
-				Sources: []sessionhistory.SourceState{
-					{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
-					{Source: sessionhistory.SourceRuntime, Runtime: "r1", Honored: false, Complete: false, Reason: sessionhistory.ReasonFailed},
-				},
-			}, nil
+			return page2, nil
 		})
 		srv := httptest.NewServer(h.routes())
 		t.Cleanup(srv.Close)
@@ -415,37 +457,21 @@ func TestSessionsHistoryMergesLaterPageSourceFailures(t *testing.T) {
 	t.Run("later page top-level Complete=false marks history incomplete", func(t *testing.T) {
 		h := newTestHub(t)
 		now := time.Now().UTC().Add(-time.Minute)
+		page1 := nodeHistoryAnswer(t, []proto.Session{{
+			SessionID: "del-2",
+			Status:    proto.StatusOffline,
+			UpdatedAt: now,
+			Hierarchy: &proto.SessionHierarchy{Deleted: true},
+		}}, "page-2", true, historySource(sessionhistory.SourceClaude, "", true, true, ""))
+		page2 := nodeHistoryAnswer(t, []proto.Session{{SessionID: "vis-2", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)}}, "", false,
+			historySource(sessionhistory.SourceClaude, "", true, true, ""))
 		historyNode(t, h, "ma", func(method string, params json.RawMessage) (any, error) {
 			var p struct{ Cursor string }
 			_ = json.Unmarshal(params, &p)
 			if p.Cursor == "" {
-				return sessionhistory.Answer{
-					Rows: []sessionhistory.Row{{
-						Session: proto.Session{
-							SessionID: "del-2",
-							Status:    proto.StatusOffline,
-							UpdatedAt: now,
-							Hierarchy: &proto.SessionHierarchy{Deleted: true},
-						},
-						Source: sessionhistory.SourceClaude,
-					}},
-					NextCursor: "page-2",
-					Complete:   true,
-					Sources: []sessionhistory.SourceState{
-						{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
-					},
-				}, nil
+				return page1, nil
 			}
-			return sessionhistory.Answer{
-				Rows: []sessionhistory.Row{{
-					Session: proto.Session{SessionID: "vis-2", Status: proto.StatusOffline, UpdatedAt: now.Add(-time.Minute)},
-					Source:  sessionhistory.SourceClaude,
-				}},
-				Complete: false,
-				Sources: []sessionhistory.SourceState{
-					{Source: sessionhistory.SourceClaude, Honored: true, Complete: true},
-				},
-			}, nil
+			return page2, nil
 		})
 		srv := httptest.NewServer(h.routes())
 		t.Cleanup(srv.Close)

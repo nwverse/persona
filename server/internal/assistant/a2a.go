@@ -257,12 +257,30 @@ func a2aSpaceSourceVisible(session proto.Session) bool {
 		!session.Archived && !session.IsDeleted() && !session.HiddenByDirectory()
 }
 
-// a2aSessionRow is ref as its computer lists it: the node's cached row, else asked.
+// a2aSessionRow is ref as its computer lists it (the node's cached row, else asked), with the hub's Assistant flag
+// (a2aDecorated). A conversation calling its own tools before its computer has listed it (its first turn) is the
+// row its node attested with the call (callerCwd): its directory only, so it passes a2aSpaceSourceVisible only when
+// that directory is one of this manager's tracks, and it is never anything but the caller itself.
 func (s *Service) a2aSessionRow(ctx context.Context, ref a2aRef) (proto.Session, bool) {
 	if row, ok := s.nodeSession(ref.Machine, ref.Session); ok {
-		return row, true
+		return s.a2aDecorated(row), true
 	}
-	return s.session(ctx, ref.Machine, ref.Session)
+	if row, ok := s.session(ctx, ref.Machine, ref.Session); ok {
+		return s.a2aDecorated(row), true
+	}
+	if cwd := s.callerCwd(ctx, ref.Machine, ref.Session); cwd != "" {
+		return s.a2aDecorated(proto.Session{SessionID: ref.Session, MachineID: ref.Machine, Cwd: cwd}), true
+	}
+	return proto.Session{}, false
+}
+
+// a2aDecorated is row with the Assistant flag the hub's own lists carry (isAssistantRow): a node lists only the
+// directory, so its rows say Assistant=false for every assistant conversation, a space's included.
+func (s *Service) a2aDecorated(row proto.Session) proto.Session {
+	if !row.LogicalPlaceholder {
+		row.Assistant = s.isAssistantRow(row)
+	}
+	return row
 }
 
 // a2aInSpace: ref is a session in a space (runSpace), as its computer lists it.
@@ -347,6 +365,9 @@ func (s *Service) a2aSession(ctx context.Context, cfg assistantwire.A2AConfig, r
 
 func (s *Service) a2aSessionsOn(ctx context.Context, machine string) []proto.Session {
 	list, _ := s.sessions(ctx, machine)
+	for i := range list {
+		list[i] = s.a2aDecorated(list[i])
+	}
 	return list
 }
 

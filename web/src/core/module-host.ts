@@ -296,9 +296,11 @@ export interface ModuleSettingsTab {
   group: "assistant" | "device" | "hub" | "labs";
 }
 
-/** What a module's Settings page receives: which of its categories is open. */
+/** What a module's Settings page receives: which of its categories is open, and an optional deep-linked manager. */
 export interface ModuleSettingsProps {
   tab: string;
+  /** Explicit owning manager from a deep link (`?manager=`); omitted follows the current assistant. */
+  manager?: string;
 }
 
 /** What a module's card renderer receives: the pending card (its `kind` is one the module names in `cardRenderers`). */

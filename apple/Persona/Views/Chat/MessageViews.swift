@@ -30,26 +30,13 @@ extension MarkdownUI.Theme {
             }
             .strong { FontWeight(.semibold) }
             .link { ForegroundColor(Theme.accent) }
-            .heading1 { config in
-                config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
-                    .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
-            }
-            .heading2 { config in
-                config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
-                    .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
-            }
-            .heading3 { config in
-                config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
-                    .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
-            }
+            .heading1 { config in personaHeading1(config) }
+            .heading2 { config in personaHeading2(config) }
+            .heading3 { config in personaHeading3(config) }
             .heading4 { config in minorHeading(config) }
             .heading5 { config in minorHeading(config) }
             .heading6 { config in minorHeading(config) }
-            .paragraph { config in
-                // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
-                config.label.lookUpWords(config.content).runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
-                    .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
-            }
+            .paragraph { config in personaParagraph(config) }
             .listItem { config in config.label.markdownMargin(top: .em(ReplyMetrics.itemTop)) }
             .codeBlock { config in
                 // A run of pictures (`ReplyImages`, #9474): one, or squares, the viewer on all of the reply's.
@@ -121,6 +108,28 @@ extension MarkdownUI.Theme {
         }
         .clipped() // not past the block into the safe area beside it (`ReplyCodeBlock`, #8212)
         .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+
+    /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it).
+    @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
+        // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
+        config.label.lookUpWords(config.content).runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+            .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
+    }
+
+    @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+            .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
+    }
+
+    @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+            .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
+    }
+
+    @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+            .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     /// H4–H6 (#3863): MarkdownUI's own were the bare text, so `#### Notes` read as the next paragraph's first line. A step
@@ -844,7 +853,13 @@ struct AssistantText: View, Equatable {
 
     /// The answer's words, in their box when there is one (also what a long press lifts).
     private func answer(_ d: AssistantRowText) -> some View {
-        AssistantRichMarkdown(text: item.text ?? "", itemID: item.id, memo: d, memoKey: RowMemo.key(memoScope, item.id))
+        let key = RowMemo.key(memoScope, item.id)
+        // Its translation in its place, or under its blocks, while one shows (#20662).
+        return ReplyTranslationSwitch(row: ReplyTranslations.shared.row(key), text: item.text ?? "") { entry in
+            ReplyTranslationWords(entry: entry, itemID: item.id, memoKey: key)
+        } original: {
+            AssistantRichMarkdown(text: item.text ?? "", itemID: item.id, memo: d, memoKey: key)
+        }
             // Inside the theme (applied first), or the theme's text style wins (docs/lessons/ios.md).
             .modifier(QuietMarkdown(on: quiet))
             .markdownTheme(.persona)

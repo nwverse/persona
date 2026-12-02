@@ -448,3 +448,43 @@ describe("non-ID display names advertised in launcher.model (#18503)", () => {
     expect(assistantPickOf({ provider: "agy", model: "gemini-4-neon-xhigh" }, corrupted, null)).toEqual({ launcher: "agy", model: "gemini-4-neon-xhigh" });
   });
 });
+
+describe("synthetic execution provider IDs and runtime alias matching", () => {
+  it("skips listOf and provider_gone synthesis for execution:<channel>:<runtime> setups and renders pill metadata cleanly", () => {
+    const requested: string[] = [];
+    const trackedListOf = (name: string): ModelList => {
+      requested.push(name);
+      return listOf(name);
+    };
+    const picked = chat({
+      session: session({ model_pick: { launcher: "", runtime: "claude", channel: "gw", model: "claude-sonnet-5-5" } }),
+    });
+    const setup = assistantSetup(picked, info);
+    expect(setup.provider).toBe("execution:gw:claude");
+    const panel = assistantPanel(setup, info, trackedListOf, { running: true, engine: "claude", switching: true });
+    expect(requested).not.toContain("execution:gw:claude");
+    expect(panel.providers.some((p) => p.id === "execution:gw:claude")).toBe(false);
+    expect(assistantPillView(picked, setup, info, {})).toMatchObject({ engine: "claude", provider: "gw", model: "sonnet 5.5" });
+  });
+
+  it("folds antigravity and agy together when evaluating cross-engine availability", () => {
+    const agyCatalog: AssistantLaunchers = {
+      launchers: [
+        { name: "agy", source: "agy", agent: "antigravity", assistant: true },
+        { name: "claude", source: "builtin", agent: "claude" },
+      ],
+      def: { provider: "agy" },
+      unavailable: [],
+    };
+    const agySetup = { provider: "agy", model: "gemini-4-neon", source: "own" as const };
+    const panel = assistantPanel(agySetup, agyCatalog, () => ({ list: { agent: "agy", models: [] } }), {
+      running: true,
+      engine: "agy",
+      switching: false,
+    });
+    expect(panel.providers.find((p) => p.id === "agy")?.unavailable).toBeUndefined();
+    expect(panel.providers.find((p) => p.id === "claude")?.unavailable).toBe(
+      t("chat-modelpanel.other_engine", { from: agentName("agy"), to: agentName("claude") }),
+    );
+  });
+});

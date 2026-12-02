@@ -307,22 +307,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("notify_user is not available to a dashboard routine; update the dashboard with page patch and Persona handles alerts")
 		}
-		var a struct {
-			Title      string `json:"title"`
-			Body       string `json:"body"`
-			PushLevel  string `json:"push_level"`
-			RelatedKey string `json:"related_key"`
-		}
-		if err := json.Unmarshal(args, &a); err != nil || strings.TrimSpace(a.Title+a.Body) == "" {
-			return "", fmt.Errorf("title and body are required")
-		}
-		// An empty level is passed through, not normalised to P1: with ln mode on the hub decides by conversation
-		// (the main conversation's ordinary notices still interrupt, fleet_link.go pushGradingNotifyLevel); with it off the
-		// hub derives P1 for a NotifyPush anyway (hub/push_grading.go levelFor), so delivery there is unchanged.
-		switch a.PushLevel {
-		case "", assistantwire.LevelP0, assistantwire.LevelP1:
-		default:
-			return "", fmt.Errorf("push_level must be P0 or P1")
+		a, err := parseNotifyUserArgs(args)
+		if err != nil {
+			return "", err
 		}
 		if s.justMeNow(machine, self) {
 			// A Just me turn (meeting_justme.go): no push and no copy anywhere; the text stays in the conversation,
@@ -2500,4 +2487,29 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 		return nil
 	}
 	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+}
+
+// notifyUserArgs is what notify_user is called with.
+type notifyUserArgs struct {
+	Title      string `json:"title"`
+	Body       string `json:"body"`
+	PushLevel  string `json:"push_level"`
+	RelatedKey string `json:"related_key"`
+}
+
+// parseNotifyUserArgs reads and checks a notify_user call. An empty level is passed through, not normalised to P1: with
+// push grading on the hub decides by conversation (the main conversation's ordinary notices still interrupt,
+// fleet_link.go pushGradingNotifyLevel); with it off the hub derives P1 for a NotifyPush anyway (hub/push_grading.go
+// levelFor), so delivery there is unchanged. The notify judgment evaluation reads the model's calls with it too.
+func parseNotifyUserArgs(args json.RawMessage) (notifyUserArgs, error) {
+	var a notifyUserArgs
+	if err := json.Unmarshal(args, &a); err != nil || strings.TrimSpace(a.Title+a.Body) == "" {
+		return a, fmt.Errorf("title and body are required")
+	}
+	switch a.PushLevel {
+	case "", assistantwire.LevelP0, assistantwire.LevelP1:
+	default:
+		return a, fmt.Errorf("push_level must be P0 or P1")
+	}
+	return a, nil
 }

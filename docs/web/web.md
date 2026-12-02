@@ -3617,6 +3617,85 @@ recognition when available. The microphone is hidden where dictation is unavaila
 - **Outside the tab** (#20700, `modules/voice/outside.ts`): while a call is live the tab title is led by "● On call 03:12" (`setTitleLead` in `lib/attention-signals.ts`, before the waiting count: `tabTitle`), so the tab strip and the window list show it. Where the browser has Document Picture-in-Picture (Chrome and Edge 116+), the bar's ⋯ offers **Picture in Picture**: a small always-on-top window with who, what the voice does and for how long, Mute and End (`chat/PipCall.tsx`, its own chunk, drawn into the window's own document with the page's styles, theme and text size copied in); the Media Session `enterpictureinpicture` action opens it too where the browser offers that when the tab is left, and it closes when the call ends. The Media Session gets who and "On call" with the `hangup` and `togglemicrophone` actions and the microphone's state, where the browser uses them; each action a browser does not know is skipped. Other browsers keep the title.
 - **Not on the web yet**: the model sheet in ⋯ (Settings › Model configuration › `plugin.<id>` sets it), haptics.
 
+## Incoming calls (#20818)
+
+An urgent call rings this page too when the owner lets the computers ring ([urgent-call.md](../assistant/urgent-call.md)
+"Who rings"; Settings › Notifications › **Urgent Calls** › **Ring Computers Too**, the manager's `ring_computers`,
+`views/settings/UrgentCallRingSettings.tsx`, shown only where the hub has it and the device may change it). The page
+declares `urgent_call_ring` (`CLIENT_FEATURES` in `lib/api.ts`: its `client_hello` and its Web Push subscription), so the
+hub counts it, and pushes a browser with no page open a `kind: "call"` notification.
+
+- **The card** (`views/assistant/IncomingCall.tsx`, its own chunk; `IncomingCallHost.tsx` in `App` is all the first screen
+  has): when the manager's `urgent_call` event says `ringing`, or a call notification's link opened the page
+  (`?call=<id>`, taken out of the address), the page reads the call (`GET /api/v1/assistant/calls/{id}`) and, while it
+  rings, shows at its top who calls and about what (**Urgent call**, or **Weekly review meeting** for a review call),
+  **Decline** and **Answer** (the green one). It rings (two short notes every 2.5 s, where the page may make sound: it
+  has had a gesture; at most 50 s) and posts a system notification when the page is not in front.
+- **First answer wins**: Answer and Decline report to the manager (`POST …/calls/{id}/state`); another device's answer
+  turns the card into **Answered on another device** for two seconds, any other end takes it away, and an answer that
+  came second (409) says the same. Answer opens the call's conversation, where its matter and its card are, and asks
+  for a voice call there (`lib/voice-request.ts`: the voice module's composer entry takes the request when the page shows
+  that conversation and can call; the request waits 20 s).
+- **With no page open** the service worker shows the push (`lib/sw-push.ts`): tag `call:<id>`, kept on screen until
+  handled where the browser does (`requireInteraction`), its click opening the call's conversation with `?call=<id>`.
+- **A missed call** (its row in the conversation, `UrgentCallLine.tsx`) has **Call Back**: the reminders stop (`seen`)
+  and a voice call starts in that conversation, inside the click.
+- The mock hub rings on demand: `MOCK_URGENT_RING=1` (`scripts/mock/urgent_ring_mock.py`) and
+  `GET /mock/urgent_ring?state=ringing|answered|declined|missed|cancelled[&kind=review]`.
+
+## Meetings (the web calls plan, slice 5)
+
+The iPhone's Meetings page on the web: the recording module adds a **Meetings** entry to the sidebar (under **More** until
+the user moves it, as every module's page; the iPhone keeps it first) and its page at `/meetings`
+(`modules/recording/meetings/MeetingsPage.tsx`, loaded with the module). A meeting is recorded in this browser and
+transcribed on the hub only: the browser has no transcription of its own the owner would rely on, so a web recording's
+sound goes through the hub to its transcription service and is deleted once the minutes are written (decided before
+the work; the page says so, and the first meeting on a computer asks once, `persona.meetings.consented`).
+
+- **The quick start**: the meeting's name (empty: the hub names it), **Sound** (a menu: this computer's microphone; a
+  browser tab with the microphone; the whole screen's sound with the microphone, remembered in `persona.meetings.source`;
+  a tab's or the screen's sound only in Chrome and Edge, and not yet in the desktop app, each source this browser can't
+  record greyed with why, `meeting-parts.ts` `sourceSupport`), who transcribes (on the hub; "isn't ready" from
+  `meeting_transcription_ready` disables the start) and **Start Meeting**. The share is asked for inside that click
+  (`recorder-audio.ts`): the browser's own picker, then the microphone; both are mixed into one 16 kHz mono PCM16
+  stream. A share without sound records the microphone and says so.
+- **Recording** (`meetings/recorder.ts`, one at a time, the page's): a full-state upload creates it
+  (`PUT /api/v1/recordings/{id}`, `device: "computer"`, `kind: "meeting"`, `transcription: "hub"`, no segments, every 30
+  seconds and once `complete`); a hub that would not take it in hub mode fails the start with why. Its sound goes over
+  `…/audio` (start, then 100 ms frames from `ready.from`, then `end` with the last second) and the hub's captions
+  (`interim`) and sentences (`line`) show as it speaks; the last 60 seconds stay in memory and are sent again after a
+  reconnect (1, 4, 10, 30 s), from the hub's own sample, with a `seek` to the oldest sound kept when the hub's end is
+  older than that (as the phone's `MeetingAudioRing.ready`: the hub writes each frame where the last ended). The page
+  shows the clock, the source with what the microphone hears beside it (the dictation bar's wave, never a bar that could
+  pass for progress), what was said, **Bookmark**, **Pause** and **End** (asked first); a dropped link or a
+  transcription problem shows as an orange chip. Closing the tab asks first (what follows: Kept sound below). The level stays out of the recording's state (`meterLevel`, read by the wave every frame): the page and the
+  shell's panel are told once per whole 100 ms frame, not for every block the browser hands on.
+- **Away from the page** the shell's live panel shows it (`meetings/LiveRecording.tsx`, `shell.live`): its name, the
+  clock, Pause and **Back to Meeting**; a strip over a narrow screen's page, a button on the folded rail.
+- **After End**: Saved, then Writing the minutes, with **Open Meeting** (its knowledge page, where the minutes appear)
+  and **Start Another**. **All Meetings** lists the knowledge base's meeting recordings; a computer's says Computer as its
+  device.
+- **Kept sound** (#20998, `meetings/kept-sound.ts`): every second is also written to this browser's IndexedDB
+  (`persona-meetings`: a row per meeting with what its complete upload needs, and the sound by the second) and kept
+  until the hub has it. The hub's `ack` drops what it covers, never past the start of a hole: a gap the hub names in
+  `ready.gaps`, or the stretch a reconnect after a long outage skips with `seek`. Holes go up over
+  `PUT /api/v1/recordings/{id}/audio?at=` (contiguous runs, at most 300 seconds a request) while the meeting goes on, so
+  little stays kept. Kept sound is read and sent 300 seconds at a time, never loaded whole (an outage can keep hours of
+  it); finishing later forgets each window once it went up, so a try that fails goes on from there. **End** sends what is kept before the complete upload (the hub's final pass starts once a complete
+  recording has no gap left, and audio it never got is no gap) and forgets it. Closing the tab ends the meeting there
+  only when the hub holds all of it (the link up, nothing still going out, no hole: `end`, and the complete upload with
+  `keepalive`, `leaveRecording`); otherwise it is left uncompleted, which the hub waits 12 hours for. A meeting this
+  browser did not finish (a tab closed, a crash, the hub out of reach at the end) is finished the next time the
+  recording module's code loads
+  (`finishKeptMeetings`, from the Meetings page and the shell's live panel, again when the browser is back online): its
+  sound, then the complete upload. A meeting another tab still records is left alone (the recording tab holds the
+  browser lock `persona-meeting-<id>`; without locks, a meeting not ended and written in the last 10 minutes). The
+  Meetings page says what happens in a line each: sending, waiting for the hub, sent, or too late (the hub's final pass
+  started, 30 minutes after a complete upload that left gaps or 12 hours after an uncompleted meeting's last upload, or
+  the recording is gone: the copy is dropped, and how much could not be added is said). Where the browser keeps no IndexedDB the sound lives in memory only, as before.
+- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), photos from
+  the shared screen, and the phone's meeting shown on the computer.
+
 ## On phones (#1996)
 
 How narrow screens (below `lg`) and touch screens work; wide desktop screens stay as they were:

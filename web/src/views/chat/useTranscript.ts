@@ -395,6 +395,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     const pullKey = `${mid}/${sid}`;
     let latest = cached?.items ?? [];
     let latestMore = cached?.hasMore ?? false;
+    let prefixReplay: { through: number; nextFrom: number } | undefined;
     let pendingItems: Item[] = []; // pushes after the HTTP request started win over its answer
     let pendingSpans: { from?: number; to?: number; first?: number; last?: number; more?: boolean }[] = [];
     let pendingHistory = "";
@@ -492,6 +493,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       authoritative = false;
       ready = false;
       latest = [];
+      prefixReplay = undefined;
       clearPending(nextHistory);
       pendingGapFill = false;
       pullCtl?.abort();
@@ -701,8 +703,9 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", flushSave);
 
-    const onItems = (e: ItemsEvent) => {
+    const onItems = (event: ItemsEvent) => {
       if (dead) return;
+      let e = event;
       const known = replacing.current ? pendingHistory : history.current;
       if (e.history && known && e.history !== known) {
         if (e.fallback && itemsRef.current.length > 0) { markPartial(true); return; }
@@ -730,6 +733,24 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
           endRefused();
         }
         return;
+      }
+      if (!e.backlog && e.has_more === undefined && e.history && e.history === history.current) {
+        // Older nodes can replay the raw transcript from zero under the same history token. Keep the newest
+        // page's window and folds, including through consecutive frames of that replay, and accept any new tail.
+        const front = latest[0];
+        if (e.from_seq === 0) {
+          prefixReplay = front && e.items?.some((item) => item.seq < front.seq)
+            ? { through: covered.current || latest.at(-1)!.seq, nextFrom: 0 }
+            : undefined;
+        }
+        if (prefixReplay && e.from_seq === prefixReplay.nextFrom) {
+          const through = prefixReplay.through;
+          const items = (e.items ?? []).filter((item) => item.seq > through);
+          prefixReplay = e.to_seq !== undefined && e.to_seq > e.from_seq && e.to_seq < through
+            ? { through, nextFrom: e.to_seq }
+            : undefined;
+          e = { ...e, items };
+        }
       }
       const batch = e.items ?? [];
       if (e.fallback && itemsRef.current.length > 0 && e.has_more !== undefined && batch.length > 0 && batch[batch.length - 1].seq < itemsRef.current[0].seq) {
@@ -842,6 +863,7 @@ export function useTranscript(mid: string, sid: string, opts: { starting?: boole
       const active = authoritative && !replacing.current && !changed;
       const skips = !active && skipsCached(batch);
       const replace = replacing.current || changed || (!batch.length && !isFallback) || skips;
+      if (replace) prefixReplay = undefined;
       const buffered = replace ? (itemCoalescer.cancel(), []) : itemCoalescer.drain();
       const gap = active && !replace && batch.length > 0 && batch[0].seq > covered.current + 1;
       if (replace) disownReads();

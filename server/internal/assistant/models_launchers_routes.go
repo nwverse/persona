@@ -584,6 +584,9 @@ func (s *Service) machineLauncherRoutes() {
 			}
 			j := slices.IndexFunc(stored, func(m storedLauncher) bool { return m.Name == l.Name })
 			if j >= 0 && proto.CanonicalLauncherSource(l.Source) == "persona" {
+				if stored[j].channelAlias != "" {
+					return channelAliasTitle(stored[j])
+				}
 				return stored[j].DisplayName
 			}
 			return l.DisplayName

@@ -484,7 +484,7 @@ final class DemoHub {
             tasks.append(.object(t))
             return ["task": .object(t)]
         case ["inbox", "refresh"]: return ["items": .array(inbox)]
-        case ["translate"], ["translate", "mail"]:
+        case ["translate"], ["translate", "mail"], ["translate", "message"]:
             throw APIError(status: 403, message: String(localized: "Translation isn't available in demo mode. Connect your own hub and try again."))
         case ["todos"]:
             made += 1
