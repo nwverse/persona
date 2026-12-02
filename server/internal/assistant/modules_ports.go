@@ -226,6 +226,10 @@ func (p briefTodoPort) InventoryLoaded() bool { return p.s.todosLoaded() }
 
 func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
 
+func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
+	return workspaceConfigPort{s: p.s}
+}
+
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}

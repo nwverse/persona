@@ -54,6 +54,7 @@ type TodoPort interface {
 	InventoryLoaded() bool
 	Personal() PersonalTodoPort
 	WorkspaceBoard(ctx context.Context, query WorkspaceBoardQuery) (*WorkspaceBoard, error)
+	WorkspaceConfig() WorkspaceConfigPort
 	OpenProgressTodos(ctx context.Context) []BriefTodoProgress
 	TodoTitle(id string) (string, bool)
 	StalePRFollowups(ctx context.Context, at time.Time, lang string) []BriefPRFollowup
