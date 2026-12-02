@@ -23,9 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rexcli"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/terncli"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
 
@@ -42,6 +40,8 @@ func TestMain(m *testing.M) {
 	// The tests make, commit to and add worktrees to repositories of their own: none of that may reach the repository
 	// this run was started from (`git bisect run` exports GIT_DIR; #13610).
 	testhome.ClearGit()
+	// No test moves a real shell into a systemd scope of the machine running it; agentscope_test.go sets its own.
+	agentScopeSupport = func() (bool, int) { return false, 0 }
 	if os.Getenv("NODE_TEST_TASK_TERMINAL_IDLE") == "1" {
 		fmt.Println("ready")
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -95,10 +95,8 @@ func TestMain(m *testing.M) {
 	orcaBookPath = func() string { return "" }
 	// Nor the user's botmux: a node registers no botmux host unless a test gives it one.
 	botmuxBin = func() string { return "" }
-	// Nor the user's Tern: no tern binary is found (a test that wants one gives its client a fake).
-	ternClient = func() *terncli.Client { return &terncli.Client{Bin: func() string { return "" }} }
-	// Nor the user's Rex: no rex binary is found (a test that wants one gives its client a fake).
-	rexClient = func() *rexcli.Client { return &rexcli.Client{Bin: func() string { return "" }} }
+	// Nor the user's Tern or Rex: node.info skips external binary probing unless a test opts in.
+	probeExtraEngines = false
 	// Nor the user's gh outside the test's PATH (ghpath.go).
 	ghFallbackDirs = func() []string { return nil }
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants

@@ -156,3 +156,49 @@ func TestKBSentProviderReferencesStayInTheirSource(t *testing.T) {
 		}
 	}
 }
+
+func TestKBSentAmbiguousWindowIsolationAndNilZoneSafety(t *testing.T) {
+	zone, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. A repeated DST minute at 01:59 must NOT poison an unambiguous send hours later at 08:00.
+	messages := []kb.DayMessage{
+		{N: 1, Text: "01:59 我: same"}, // i18n-ignore: archive owner data
+		{N: 2, Text: "08:00 我: same"}, // i18n-ignore: archive owner data
+	}
+	lines := kbSentLines(messages, kb.DayIdentity{Zone: zone, Messages: map[int]kb.MessageIdentity{}}, "2026-04-05")
+	laterAt, err := time.Parse(time.RFC3339, "2026-04-05T08:00:15+10:30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := &kb.Chat{Source: "example", SourceID: "thread"}
+	kbMarkSent(lines, chat, []connectorwire.SentAsUser{
+		{ID: 9, At: laterAt, Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "same"},
+	})
+	if messages[0].SentBy != "" || messages[1].SentBy != "assistant" || messages[1].SentLedgerID != 9 {
+		t.Fatalf("distant unambiguous send poisoned by earlier DST minute: %+v", messages)
+	}
+
+	// 2. An explicit MessageIdentity{Ambiguous: true} on an earlier hour/day must NOT poison a distant unambiguous send,
+	// while still blocking a nearby send within kbSentSlack.
+	dayMsgs := []kb.DayMessage{{N: 1, Text: "09:00 Alice: ok"}, {N: 2, Text: "14:00 我: ok"}, {N: 3, Text: "09:01 我: ok"}} // i18n-ignore: archive owner data
+	dayLines := kbSentLines(dayMsgs, kb.DayIdentity{
+		Zone:     time.UTC,
+		Messages: map[int]kb.MessageIdentity{1: {Ambiguous: true}},
+	}, "2026-01-02")
+	kbMarkSent(dayLines, chat, []connectorwire.SentAsUser{
+		{ID: 11, At: time.Date(2026, 1, 2, 9, 0, 30, 0, time.UTC), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "ok"},
+		{ID: 12, At: time.Date(2026, 1, 2, 14, 0, 30, 0, time.UTC), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "ok"},
+	})
+	if dayMsgs[0].SentBy != "" || dayMsgs[2].SentBy != "" || dayMsgs[1].SentBy != "assistant" || dayMsgs[1].SentLedgerID != 12 {
+		t.Fatalf("explicit ambiguous identity scoping failed: %+v", dayMsgs)
+	}
+
+	// 3. Nil Zone in DayIdentity / kbSentRepeatedMinute must default safely to UTC instead of panicking.
+	nilZoneMsgs := []kb.DayMessage{{N: 1, Text: "12:00 我: hello"}} // i18n-ignore: archive owner data
+	gotLines := kbSentLines(nilZoneMsgs, kb.DayIdentity{}, "2026-01-02")
+	if len(gotLines) != 1 || !gotLines[0].mine {
+		t.Fatalf("nil Zone kbSentLines = %+v", gotLines)
+	}
+}

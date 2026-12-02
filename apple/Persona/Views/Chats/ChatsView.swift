@@ -288,10 +288,11 @@ nonisolated enum AgentFilter: String, CaseIterable, Identifiable, Sendable {
     }
     /// A muted agent that is working or finished unread is not counted or listed under Unread / Working (it sits under
     /// Muted); one that needs you still is, the same as the list's order (`AgentListOrder.rank`).
-    func matches(_ s: Session, muted: Bool = false) -> Bool {
+    func matches(_ s: Session, muted: Bool = false, hideAgentIntroducedUnread: Bool = false) -> Bool {
         if let source { return s.source == source }
         if self == .backgroundWaiting { return s.waitsInBackground && !muted }
         guard let state else { return true }
+        if self == .unread && hideAgentIntroducedUnread && s.isAgentIntroduced { return false }
         // One that only waits in the background is not Working (#6045).
         return s.countedState == state && (state == .needsYou || !muted)
     }
@@ -1074,6 +1075,8 @@ private struct AgentsList: View {
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State private var kept = Set<SessionKey>()
+    /// Per-visit inline toggle inside Unread to temporarily reveal hidden agent-introduced sessions.
+    @State private var showHiddenAgentIntroduced = false
     @State private var expandedQuiet = Set<String>()
     @State private var expandedIdle = Set<String>()
     /// The agents whose Subtasks are open (`CodexTasks`), and, searching, those whose found subtasks were folded.
@@ -1193,7 +1196,9 @@ private struct AgentsList: View {
                      pinnedOnly: pinnedOnly, showEmptyWorkspaces: showEmptyWorkspaces, hub: hubFilter, multiHub: model.isMultiHub, kept: kept,
                      held: model.heldInList, heldJustFinished: model.heldJustFinished, heldSeen: heldSeen, preferences: preferences,
                      pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
-                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders)
+                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders,
+                     hideAgentIntroducedUnreadGroups: model.hideAgentIntroducedUnreadGroups,
+                     revealAgentIntroducedUnread: showHiddenAgentIntroduced)
     }
 
     private func listProjection() -> AgentListProjection {
@@ -1398,7 +1403,10 @@ private struct AgentsList: View {
         // update, so the list keeps its identity and state. `MainPagesStackTests` measures the page.
         observedAgentList(
             AnyView(agentList(base: base, filtered: filtered, unpinned: unpinned, pinnedAgents: pinnedAgents,
-                              needsYou: needsYou, unreadShown: unreadShown, active: active, quiet: quiet,
+                              needsYou: needsYou, unreadShown: unreadShown,
+                              agentIntroducedUnreadCount: projection.agentIntroducedUnreadCount,
+                              hiddenAgentIntroducedUnreadCount: projection.hiddenAgentIntroducedUnreadCount,
+                              active: active, quiet: quiet,
                               tree: tree, byHost: byHost, hasSearchResults: projection.hasSearchResults,
                               holdsSeen: !projection.heldSeen.isEmpty)),
             base: base, interactions: interactions, quiet: quiet, matching: matching, needsSeen: projection.needsSeen)
@@ -1428,7 +1436,8 @@ private struct AgentsList: View {
     // Opaque helper boundaries keep the same List/modifier tree while allowing
     // the minimum compiler to solve each expression independently.
     private func agentList(base: [Session], filtered: [Session], unpinned: [Session], pinnedAgents: [Session],
-                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], active: [SpaceGroup], quiet: [SpaceGroup],
+                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], agentIntroducedUnreadCount: Int, hiddenAgentIntroducedUnreadCount: Int,
+                           active: [SpaceGroup], quiet: [SpaceGroup],
                            tree: [RepoTree.Host], byHost: Bool, hasSearchResults: Bool, holdsSeen: Bool) -> some View {
         List {
             // The Sidebar layout (#6332): the pages and Persona's chats first, as the web sidebar has them over its Agents.
@@ -1490,6 +1499,8 @@ private struct AgentsList: View {
             } else {
                 // By Status draws it after its Error section, in the phases' order (#19617); every other grouping first.
                 if grouping != .state { needsYouSection(needsYou) }
+
+                if quick == .unread && agentIntroducedUnreadCount > 0 { AgentIntroducedUnreadSection(count: agentIntroducedUnreadCount, hiddenCount: hiddenAgentIntroducedUnreadCount, showing: $showHiddenAgentIntroduced, selectedHub: selectedHub, compact: compact, floating: floating) }
 
                 if quick == .unread && !unreadShown.isEmpty {
                     Section {
@@ -1785,6 +1796,8 @@ private struct AgentsList: View {
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
         .onChange(of: matching) { _, now in kept.formUnion(now) }
+        .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
+        .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
         .onChange(of: query.isEmpty, initial: true) { _, empty in feed.searching = !empty }
         .onChange(of: grouping, initial: true) { _, mode in feed.recent = mode == .recent }
@@ -1884,7 +1897,8 @@ private struct AgentsList: View {
         Haptics.tap()
         storedHighlightsSelected = false
         quick = f
-        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0)) }.map(\.key))
+        if f != .unread { showHiddenAgentIntroduced = false }
+        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0), hideAgentIntroducedUnread: f == .unread && !showHiddenAgentIntroduced && model.hidesAgentIntroducedUnread(for: $0)) }.map(\.key))
         releaseSeenRows()
     }
 

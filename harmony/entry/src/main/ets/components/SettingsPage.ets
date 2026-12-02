@@ -904,10 +904,12 @@ export struct SettingsPage {
         Row({space:10}) {
           Button({type:ButtonType.Normal}) {
             Row({space:7}) { SymbolGlyph(Symbols.plus).fontSize(16).fontColor([Colors.link]); Text(tr('create')).fontSize(15).fontWeight(FontWeight.Medium).fontColor(Colors.link) }
-          }.height(38).padding({left:13,right:13}).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.surface).bindMenu(this.scheduleCreateMenu).id('schedules.create')
+          }.height(38).padding({left:13,right:13}).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.surface)
+            .responseRegion({ x: 0, y: -3, width: '100%', height: Tokens.controlBar }).bindMenu(this.scheduleCreateMenu).id('schedules.create')
           Blank().layoutWeight(1)
           Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.refresh).fontSize(16).fontColor([Colors.ink]) }
             .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('refresh'))
+            .responseRegion(ButtonStyles.touchRegion(38))
             .onClick(() => this.management.load('schedules',this.model)).id('schedules.refresh')
         }.width('100%')
       }
@@ -925,7 +927,8 @@ export struct SettingsPage {
               Toggle({type:ToggleType.Switch,isOn:Wire.bool(binding.value.raw,'enabled')}).selectedColor(Colors.positive)
                 .onChange((enabled:boolean) => { Haptics.tap(); this.management.setScheduleEnabled(this.model,binding.value,enabled); }).accessibilityText(binding.value.title)
               Button({type:ButtonType.Circle}) { Image(Symbols.more).width(18).height(18).fillColor(Colors.secondary) }
-                .width(31).height(31).padding(0).backgroundColor(Colors.control).accessibilityText(tr('more')).bindMenu(this.scheduleMenu(binding.value))
+                .width(31).height(31).padding(0).backgroundColor(Colors.control).accessibilityText(tr('more'))
+                .responseRegion(ButtonStyles.touchRegion(31)).bindMenu(this.scheduleMenu(binding.value))
                 .id('schedule.menu.' + binding.value.id)
             }.width('100%')
           }.width('100%').padding(12).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
@@ -1007,7 +1010,7 @@ export struct SettingsPage {
         ForEach(Wire.rows(this.management.operation, 'steps'), (step: Record<string, Object>) => {
           Text(Wire.text(step, 'id') + ' · ' + Wire.text(step, 'state') + (Wire.bool(step, 'cached') ? ' · ' + tr('cached') : ''))
             .fontSize(Tokens.meta).padding(Tokens.inset)
-        }, (step: Record<string, Object>, index: number) => JSON.stringify([index, step]))
+        }, (step: Record<string, Object>, index: number) => String(index) + ':' + Wire.text(step, 'id') + ':' + Wire.text(step, 'state') + ':' + String(Wire.bool(step, 'cached')))
         Row() {
           if (['running', 'needs_consent'].includes(Wire.text(this.management.operation, 'state')))
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => this.refreshOperation())
@@ -1515,6 +1518,18 @@ export struct SettingsPage {
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
     }
   }
+  @Builder agentsDisplayToggle(titleKey: string, hintKey: string, isOn: boolean, saving: boolean, isHerdr: boolean, onChange: (v: boolean) => void) {
+    Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+    Row({ space: Tokens.inset }) {
+      Column({ space: Tokens.fine }) {
+        Text(tr(titleKey)).fontSize(Tokens.body).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.ink).width('100%')
+        Text(tr(hintKey)).fontSize(Tokens.caption).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).width('100%')
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      if (isHerdr) { Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.action).enabled(!saving && this.model.connected && !this.model.demo).onChange((v: boolean) => { if (v !== isOn) { Haptics.selection(); onChange(v); } }).accessibilityText(tr(titleKey)).id('appearance.use-herdr-tab-name') }
+      else { Toggle({ type: ToggleType.Switch, isOn }).selectedColor(Colors.action).enabled(!saving && this.model.connected && !this.model.demo).onChange((v: boolean) => { if (v !== isOn) { Haptics.selection(); onChange(v); } }).accessibilityText(tr(titleKey)).id('appearance.hide-agent-introduced-unread') }
+    }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
+  }
+
   @Builder appearancePage() {
     List() {
       if (!this.agentLayoutOnly) this.appearanceGeneral()
@@ -1569,31 +1584,37 @@ export struct SettingsPage {
             }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
           }
           if (this.model.agentsDisplaySupported) {
+            this.agentsDisplayToggle('agents_use_herdr_tab_name', 'agents_use_herdr_tab_name_hint', this.model.useHerdrTabName, this.model.agentsDisplaySaving, true, (v: boolean) => { this.model.setUseHerdrTabName(v); })
+          }
+          if (this.model.hideAgentIntroducedUnreadSupported) {
+            this.agentsDisplayToggle('agents_hide_agent_introduced_unread', 'agents_hide_agent_introduced_unread_hint', this.model.hideAgentIntroducedUnread, this.model.hideAgentIntroducedUnreadSaving, false, (v: boolean) => { this.model.setHideAgentIntroducedUnread(v); })
+          }
+          if (this.model.keepSeenUnreadSupported) {
             Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
             Row({ space: Tokens.inset }) {
               Column({ space: Tokens.fine }) {
-                Text(tr('agents_use_herdr_tab_name'))
+                Text(tr('agents_keep_seen_unread'))
                   .fontSize(Tokens.body)
                   .maxFontScale(Tokens.interfaceFontMaxScale)
                   .fontColor(Colors.ink)
                   .width('100%')
-                Text(tr('agents_use_herdr_tab_name_hint'))
+                Text(tr('agents_keep_seen_unread_hint'))
                   .fontSize(Tokens.caption)
                   .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
                   .fontColor(Colors.secondary)
                   .width('100%')
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Toggle({ type: ToggleType.Switch, isOn: this.model.useHerdrTabName })
+              Toggle({ type: ToggleType.Switch, isOn: this.model.keepSeenUnread })
                 .selectedColor(Colors.action)
-                .enabled(!this.model.agentsDisplaySaving && this.model.connected && !this.model.demo)
+                .enabled(!this.model.agentsDisplaySaving && (this.model.connected || this.model.demo))
                 .onChange((value: boolean) => {
-                  if (value !== this.model.useHerdrTabName) {
+                  if (value !== this.model.keepSeenUnread) {
                     Haptics.selection();
-                    this.model.setUseHerdrTabName(value);
+                    this.model.setKeepSeenUnread(value).catch(() => undefined);
                   }
                 })
-                .accessibilityText(tr('agents_use_herdr_tab_name'))
-                .id('appearance.use-herdr-tab-name')
+                .accessibilityText(tr('agents_keep_seen_unread'))
+                .id('appearance.keep-seen-unread')
             }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.fine, bottom: Tokens.fine })
           }
         }

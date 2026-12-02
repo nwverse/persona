@@ -268,6 +268,44 @@ Link/release semantics:
 - If an Agent previously involved in this to-do is manually linked back, clear `released_at`/`dismissed_at`, and refresh `linked_at` and snapshot information.
 - When the user removes an Agent from a to-do, set that row's `released_at`/`dismissed_at` (soft removal, excluded from API results).
 
+## Core Task read API
+
+The Core Task reads serve people following individual tasks. They use the same
+Manager ledger as the existing to-do reads. Enable `tasks_kernel` on the target
+Manager to use the API. The Hub advertises `tasks_contracts_v1` for each Manager
+with the experiment enabled and the routes available. Its common feature
+requires support from every Manager participating in the merged read.
+The Manager handshake advertises route support separately from wire decoding support.
+Core reads report saved execution gates even when `todos_v2` is disabled.
+
+| Read | Response |
+| --- | --- |
+| `GET /api/v1/tasks` | Flat `tasks` summaries with `counts` and an optional `next_cursor`. Pages have 50 rows by default. Set `limit` to 1–200 and pass `next_cursor` as `cursor` on the next read. Order is `updated_at` descending, then Manager and task ID ascending. |
+| `GET /api/v1/tasks/revision` | Lightweight `{"revision": tag}` validator for the visible device list. |
+| `GET /api/v1/tasks/{id}` | The task and its brief, acceptance criteria, retained conversation rounds and decisions. Full credentials also see stored links, gates and handoff history. |
+| `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
+| `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
+
+Counts describe all visible matches before pagination. `open` counts each
+nonterminal task, including deferred tasks. `closed` counts each done or
+cancelled task. `needs_you` counts open tasks in Needs you, excluding quiet
+tasks and decisions that can wait.
+
+Use `X-Persona-Manager` or `?manager=` to choose one Manager. A detail, timeline
+or image read without a selector uses the default Manager. Unqualified device
+list and revision reads aggregate the participating Managers. If any
+participant lacks the contract, the Hub returns `409 tasks_contracts_unavailable`.
+A failed participant prevents the Hub from issuing a cursor for an incomplete
+page. A missing or hidden task returns `404 task_not_found`.
+
+The list's `ETag` identifies one page. `X-Persona-Tasks-Revision`, when present,
+identifies the full snapshot and can be reused in `If-None-Match` on the revision
+route. The Hub includes the participant identities in the merged revision. An
+extension granted `todos.read` can list and read visible tasks and timeline
+events on its own Manager. Its list uses a scoped `ETag`. If a task's visibility
+is still being resolved, the list returns `503 todo_not_told_yet` with
+`Retry-After`. The revision and image routes require device credentials.
+
 ## API overview
 
 `/api/v1/todos…` are assistant APIs, forwarded unchanged by hub (`503 assistant_offline` when assistant is disconnected); the last two rows are hub's own APIs, asking assistant for the `todo_id` part.
@@ -1240,10 +1278,11 @@ For an owner decision, add a child to-do with `part_of` set to the investigation
 that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
 answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
 as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
-`owner_drop_decision_id`. An authenticated owner app answering that card through `/accept`, the to-do ask route or the
-batch route mints the required owner provenance; `task_decided`, extensions, automatic defaults and unverified callers
-do not. Finding-drop answers are never forwarded to the worker Agent: the decision is recorded for the supervisor, the
-card says so, and an immediate handoff carries its ID and chosen option.
+`owner_drop_decision_id`. An authenticated owner app can answer through `/accept`, the to-do ask route or the explicit
+batch route. An individual Feishu or Lark button works when the active bot connection uses verified TLS from the
+official platform and the server verifies the paired owner and chat. Grouped bot confirmation excludes these cards.
+Unverified answers, chat replies, extensions, `task_decided` and automatic defaults leave the decision open for a
+direct answer. The decision is recorded for the supervisor, and an immediate handoff carries its ID and chosen option.
 
 Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
 new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
@@ -1660,6 +1699,79 @@ keeps it out of the battery budget (#1633). A batch the hub already took (same h
 (`apple/Persona/PhoneTools/RemindersImport.swift`). A request takes at most 1000 reminders; the phone sends more in
 several requests, in a stable order, and counts the set as sent only once every request was taken.
 
+## Personal to-dos module
+
+Personal to-dos serves people who keep their own quick notes, checklists and reminders. During the Tasks Kernel
+experiment (#19908), the manager loads it at startup when its saved `tasks_kernel` setting is on and the standard
+`modules` setting lists `personal-todos` in `enabled`. It is off by default and publishes `module.personal-todos`
+while loaded. Requests go to the selected manager, with the default manager used when none is selected. The routes
+require full device credentials and answer 404 on a connected manager with the module off.
+
+Routes under `/api/v1/modules/personal-todos`:
+
+| Request | Input and response |
+| --- | --- |
+| `GET /items` | Personal checklist items in newest-first order, as `{"items": [...]}`. |
+| `POST /items` | Title, optional notes, and the legacy `due_at`, `due_date`, `remind_at` and `priority` fields. Returns 201 with `{"item": ...}`. |
+| `GET /items/{id}` | One item by its original to-do ID. |
+| `PATCH /items/{id}` | Edit supported fields, including `done`. Omitted fields keep their values. To clear a due date or reminder, send null. |
+| `DELETE /items/{id}` | Delete the item. Returns 204. |
+| `PUT /items/{id}/someday`, `DELETE /items/{id}/someday`, `PUT /items/{id}/restored` | Set or clear the same owner marks the legacy API uses. |
+| `POST /items/{id}/delegate` | Hand the item off to AI. Takes the item ID from the path and returns 200 with `{"task_id": "todo_…"}` for the task on that manager. |
+| `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | Due entries on civil dates in the manager's configured time zone, from inclusive to exclusive. All-day dates keep their written date. `show_done=true` includes completed items. |
+| `POST /import/reminders` | The Apple Reminders batch and result documented above. Both routes share the same per-field fingerprints and deletion tombstones. |
+
+Historical rows with both task work and a personal schedule can appear in the calendar under the same to-do ID.
+Their detail carries `schedule_only`, so clients can edit the schedule here and open the task to edit its content or
+completion. The manager's `pt_items` table records membership for a note captured through the module in the same
+transaction as its to-do. Membership preserves scheduling access if an older client later takes that note up as a task.
+The `todos` row keeps the content, completion and schedule. Deleting it removes the membership.
+
+Delegating a personal checklist item copies its title and notes into a new Core Task. Each item keeps its own
+completion and schedule. The manager commits the task and its `personal_todo` reference in one transaction. The
+reference can be looked up from either ID and a repeat request returns the same task while it exists. A historical mixed item
+uses its existing ID, including when its execution history exists only in a linked brief. The reference has no
+delivery state. The existing planning and approval flow starts execution on the returned task. New handoffs from
+the route use the manager's main conversation when configured. Handoffs from an Assistant tool use the calling
+conversation.
+
+The module exposes `personal_todo_list`, `personal_todo_create`, `personal_todo_update`, `personal_todo_complete`
+and `personal_todo_delegate` while enabled. They are deferred by default in Assistant sessions with tool discovery,
+use the same checklist operations as the routes, and share the `persona-work` guide with the legacy tools.
+
+Both APIs use one reminder loop with the existing `reminded_at` claim. When the module is off, the manager still runs
+the loop, and older clients can still view and edit their to-dos and import Reminders.
+
+## Task Workspace module
+
+Task Workspace serves people coordinating multiple Agent tasks. It starts off. During the Tasks Kernel experiment
+(#19908), a manager loads it on restart when `tasks_kernel` is on and the standard `modules.enabled` list includes
+`task-workspace`. The manager announces `module.task-workspace` while loaded.
+
+The Hub forwards these full-device routes to the selected manager, or to the default manager when none is selected.
+A connected manager with the module off returns 404 for every route under `/api/v1/modules/task-workspace`.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/v1/modules/task-workspace/board` | `200` with the to-do v2 board projection for tasks. |
+| `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
+| `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
+
+The board is fetched on demand. It uses the same status buckets, child folding, direction and project groups,
+and pending decisions as the v2 to-do list. Rows with execution work stay on the board even if they have
+personal reminder fields. The flat Core task list and the legacy to-do list have their own read contracts.
+
+- `direction` matches the task's effective direction, including inherited membership on older rows.
+- `repository` matches a saved repository binding by ID, including on a task grouped under a project.
+- `stale=true` keeps open tasks whose last progress is more than 72 hours old. Progress comes from reports or visible
+  Agent activity, then notes on an externally assigned task or task creation when there is no report. Supply a positive
+  `stale_hours` to use that age instead. An explicit `stale=false` leaves staleness unfiltered.
+
+Filters combine and the counts and folding reflect the matches. Invalid Stale values return `400`.
+
+The manager migration adds `tw_attention_prefs` for a future workspace digest window. The table starts empty.
+The existing Assistant settings continue to govern notifications, and legacy to-do clients keep using the same ledger.
+
 ## Calendar
 
 #2029. The to-dos page switches between the list and a calendar (List | Calendar at its top, kept per device; the calendar's Day | Week | Month too). The calendar shows the to-dos that have a due date, from the same list the page already has: `GET /api/v1/todos` keeps returning them all by default, so switching needs no request and works offline from the cache. The Web alone opts into `closed_limit`. Show Done uses the history the Web list has already loaded, including any older rows fetched from Done or Cancelled.
@@ -1742,12 +1854,16 @@ Turning off To-dos v2 keeps approved prerequisite and PR waits in force.
 A repeat that matches an existing to-do reports a conflict when that to-do lacks a requested binding. An active
 edge is satisfied by a current fact observed at or after the edge's creation. A PR wait requires an observed merge.
 A manual wait can be confirmed with `POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy`. The v1 API still accepts
-and emits `external_pr` for PR bindings and `resolved` for the satisfied state. An explicit removal cancels an active edge. When a closed upstream to-do
-reopens, a satisfied edge for a downstream to-do that has yet to start returns to active with a new epoch. Removing or
+and emits `external_pr` for PR bindings and `resolved` for the satisfied state. An explicit removal cancels an active edge.
+Deleting a prerequisite leaves the waiting to-do's binding in place. A missing, cancelled or failed-to-start prerequisite
+holds the gate. Deletion, cancellation, launch failure and reopening return a previously satisfied edge for an unstarted
+dependent to active in the same transaction, with a new epoch and its earlier wake receipt cleared. Removing or
 demoting the delivery link that satisfied a still-open prerequisite applies the same rule: only an unfinished, unstarted
 dependent returns to active with a new epoch and has its old readiness wake marker cleared. A completed prerequisite,
 or a started or completed dependent, is unchanged. Open prerequisites are revalidated against current delivery roles at
 readiness and delivery boundaries, and reference or removed PRs never appear as upstream delivery evidence.
+Queued dispatch claims lock the affected to-dos and check the saved graph in the same transaction as the queue update.
+The manager checks the gate again before sending a launch to the node.
 Satisfaction commits its wake receipt with the edge. After commit or after restart, the manager rechecks the
 receipt and hands it to the supervision outbox. A stale observation or an old receipt cannot settle the new epoch.
 
@@ -1874,7 +1990,9 @@ earlier round's accepted or cancelled review stays in the ledger's history. The 
 and its rework count to 0, so no client shows the earlier acceptance on the new work (`docs/assistant/todo-status-sop.md`,
 "Accepted tasks").
 The waiting plan card leaves Agents and task completion unchanged. A refused stop fails the handoff without making
-a new to-do. Existing historical successor chains are still guarded against duplicate continuation.
+a new to-do. If the computer reports no terminal for a read-only session with no terminal or launcher control (for
+example, after its pane is lost), the session counts as stopped when idle and still blocks the handoff when busy.
+Existing historical successor chains are still guarded against duplicate continuation.
 
 ## Known limitations
 

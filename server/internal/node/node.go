@@ -393,10 +393,12 @@ type Node struct {
 	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
 	keptStarts map[string]keptStart
 	// finishedSince: when each finished Agent's terminal was first seen at rest, with its screen; agentTerms: the
-	// terminals opened for Agents on engines without marks of their own (finished_close.go); n.mu.
+	// terminals opened for Agents on engines without marks of their own (finished_close.go); herdrTabMarks: server-scoped
+	// fallback ownership for herdr tabs whose initial persona_tab metadata report failed (personatab.go); n.mu.
 	finishedSince map[string]finishedClock
-	agentTerms    map[string]string // pane -> the session it was opened for ("agent": not known yet)
-	agentRoots    map[string]bool   // first shells of Agent worktrees on engines without tokens (personatab.go)
+	agentTerms    map[string]string       // pane -> the session it was opened for ("agent": not known yet)
+	agentRoots    map[string]bool         // first shells of Agent worktrees on engines without tokens (personatab.go)
+	herdrTabMarks map[string]herdrTabMark // pane -> {serverID, id} when herdr ReportMetadata failed transiently
 
 	expectedTokensMu sync.Mutex
 	expectedTokens   map[string]map[string]string
@@ -696,6 +698,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	go n.runCodex(ctx)
 	var adopted []*assistantProc
 	if n.keeper != nil { // before the state loads: a conversation taken over has lost no background task
+		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
 		adopted = n.keeper.adopt(n)
 	}
 	n.startState(ctx, adopted)
@@ -1114,7 +1117,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ClientMsgID      string                        `json:"client_msg_id"`
 		AtItemID         string                        `json:"at_item_id"`     // session.fork: the reply to branch off at
 		Side             bool                          `json:"side"`           // session.fork: a side chat with text as its question (fork_side.go)
-		Lang             string                        `json:"lang"`           // session.fork with side: the owner's interface language
+		Lang             string                        `json:"lang"`           // session.fork with side and assistant.compact: the interface language
 		Refresh          bool                          `json:"refresh"`        // launchers.models/list: ask again, not the kept list
 		CacheOnly        bool                          `json:"cache_only"`     // launchers.list: read the last completed shell discovery without waiting
 		Purpose          string                        `json:"purpose"`        // launchers.models/check: assistant runs outside the Agent engine
@@ -1686,7 +1689,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.setExtraPath(*c.ExtraPath)
 		}
 		if c.HubFeatures != nil { // the modules the hub's manager switched off (modules.go); a partial update says nothing of them
-			setHubModules(*c.HubFeatures)
+			n.applyHubModules(*c.HubFeatures) // Tern/Rex hosts follow the engines-extra switch at once (engine.go)
 		}
 		if c.HubFeatures != nil || c.MachineID != "" {
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
@@ -1925,7 +1928,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		list := n.sessionList(ctx, true)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		busy := updateWouldCut(AssistantsBusy(), list, n.starts.listed(nil))
+		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
 		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
@@ -2309,6 +2312,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if n.knowsConversation(p.NewSessionID) {
 				return map[string]any{"session_id": p.NewSessionID, "existed": true}, nil
 			}
+			if existing := n.findGuestRoomSession(p.NewSessionID); existing != "" {
+				return map[string]any{"session_id": existing, "existed": true, "guest_runtime": true}, nil
+			}
 			sctx = withNewID(sctx, p.NewSessionID)
 		}
 		if p.Guest != nil {
@@ -2434,7 +2440,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return answer, nil
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
-		return ok(n.assistantCompact(ctx, p.SessionID, p.OnlyRunning))
+		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning))
 	case "assistant.handoff": // what a new main conversation is told about the old one
 		return n.assistantHandoff(ctx, p.SessionID)
 	case "assistant.warm":
@@ -3608,6 +3614,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 	hv := n.herdrVersion(ctx)
 	canUpdate, updateReason := n.updater.Capability()
 	running, runningKnown := n.herdrRunning(ctx)
+	before, reattached := n.runnerCounts()
 	return proto.NodeInfo{
 		Protocol:           nodeproto.Version,
 		Program:            n.Program,
@@ -3640,6 +3647,9 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),
+		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
+		RunnersBefore:      before,
+		RunnersReattached:  reattached,
 	}
 }
 

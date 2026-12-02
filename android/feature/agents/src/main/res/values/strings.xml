@@ -605,6 +605,7 @@
     <string name="agents_menu_sort">Sort: %1$s</string>
     <string name="agents_sort_state">Status first</string>
     <string name="agents_sort_updated">Recently updated</string>
+    <string name="agents_sort_structural">Fixed order</string>
     <string name="agents_empty_search_title">Nothing found for “%1$s”</string>
     <string name="agents_empty_search_hint">Spaces, tabs, and session titles and contents are all searched. Try another word.</string>
     <string name="agents_empty_first_title">Start your first coding session</string>
@@ -847,4 +848,20 @@
     <string name="agents_orch_custom_placeholder">Model ID (optional)</string>
     <string name="agents_orch_err_recursive">Planner and Executor cannot use an Orchestrator model.</string>
     <string name="agents_orch_err_model_id">Orchestrator role model ID is invalid.</string>
+    <plurals name="agents_agent_introduced_unread_hidden">
+        <item quantity="one">%d agent-introduced hidden</item>
+        <item quantity="other">%d agent-introduced hidden</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_shown">
+        <item quantity="one">Showing %d agent-introduced</item>
+        <item quantity="other">Showing %d agent-introduced</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_hint">
+        <item quantity="one">%d unread session was started by an Agent.</item>
+        <item quantity="other">%d unread sessions were started by Agents.</item>
+    </plurals>
+    <string name="agents_agent_introduced_unread_show">Show</string>
+    <string name="agents_agent_introduced_unread_hide">Hide</string>
+    <string name="agents_agent_introduced_unread_enable">Quiet in Unread</string>
+    <string name="agents_agent_introduced_unread_dismiss">Dismiss tip</string>
 </resources>

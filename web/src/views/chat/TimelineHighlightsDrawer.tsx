@@ -135,6 +135,7 @@ export function TimelineHighlightsDrawer({
             const tick = withInputPreview(base, read?.excerpt);
             const originLabel = highlightOriginLabel(tick.origin);
             const title = tick.preview
+              || (tick.comments?.length ? tick.comments.join(" · ") : "")
               || (tick.attachmentsOnly ? t("chat-navrail.attachments", { count: tick.attachmentsOnly }) : "")
               || t("chat-navrail.important_turns_turn", { index: tick.ordinal ?? index + 1 });
             return (

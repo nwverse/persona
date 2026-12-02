@@ -673,7 +673,8 @@ test('existing edits restore and persist only the matching group, manager, and T
   assert.equal(workspace.notesDraft, 'Local notes');
   workspace.setTitleDraft('New local title');
   workspace.setNotesDraft('New local notes');
-  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(state.views.get(draftKey)), { title: 'Local title', notes: 'Local notes' }, 'draft writes are debounced before 350ms');
+  await workspace.flushSelectedDraft();
   assert.deepEqual(JSON.parse(state.views.get(draftKey)), { title: 'New local title', notes: 'New local notes' });
   workspace.close();
 });
@@ -743,6 +744,72 @@ test('a parent list refresh shows independently completed, renamed, and deleted 
   detail.close();
 });
 
+test('TodoWorkspace debounces rapid draft edits by 350ms and flushes immediately on hide() or openRow()', async () => {
+  const draftKey1 = 'hub:work:todo:draft:["profile-1","work","t1"]';
+  const draftKey2 = 'hub:work:todo:draft:["profile-1","work","t2"]';
+  const { workspace, state } = await opened({ todos: [todo('t1'), todo('t2')] });
+  await workspace.openRow(workspace.items[0]);
+
+  workspace.setTitleDraft('Typing 1');
+  workspace.setTitleDraft('Typing 12');
+  workspace.setNotesDraft('Note A');
+  assert.equal(state.views.has(draftKey1), false, 'no synchronous write before 350ms debounce');
+
+  // Switching to another todo flushes the previous todo draft immediately.
+  await workspace.openRow(workspace.items[1]);
+  await workspace.draftWrites;
+  assert.deepEqual(JSON.parse(state.views.get(draftKey1)), { title: 'Typing 12', notes: 'Note A' });
+
+  workspace.setTitleDraft('Second draft');
+  assert.equal(state.views.has(draftKey2), false);
+  workspace.hide();
+  await workspace.draftWrites;
+  assert.deepEqual(JSON.parse(state.views.get(draftKey2)), { title: 'Second draft', notes: '' });
+  workspace.close();
+});
+
+test('rapid A -> B -> A Todo switching awaits draft flush before loadView, and profile switch flushes under the old scope', async () => {
+  const harness = makeHarness({ todos: [todo('t1'), todo('t2')] });
+  const workspace = createTodoWorkspace();
+  const flushers = new Set();
+  harness.client.registerBackgroundFlush = (fn) => flushers.add(fn);
+  harness.client.unregisterBackgroundFlush = (fn) => flushers.delete(fn);
+
+  let releaseSave;
+  const origSaveView = harness.client.saveView.bind(harness.client);
+  let delayNextSave = false;
+  harness.client.saveView = async (key, value, epoch) => {
+    if (delayNextSave) {
+      delayNextSave = false;
+      await new Promise((r) => { releaseSave = r; });
+    }
+    return origSaveView(key, value, epoch);
+  };
+
+  await workspace.open(harness.client);
+  await workspace.openRow(workspace.items[0]);
+  workspace.setTitleDraft('Flushed before A->B->A');
+  delayNextSave = true;
+
+  // Rapid A -> B -> A: openRow(B) starts slow saveView, then openRow(A) must await that flush before reading loadView(A)!
+  const openB = workspace.openRow(workspace.items[1]);
+  const openA = workspace.openRow(workspace.items[0]);
+  releaseSave();
+  await openB;
+  await openA;
+  assert.equal(workspace.titleDraft, 'Flushed before A->B->A');
+
+  // Pending debounced draft flushes synchronously under the old hub scope when background flushers run before profile change.
+  workspace.setTitleDraft('Old hub pending draft');
+  const oldScopeKey = 'hub:work:todo:draft:["profile-1","work","t1"]';
+  const flushing = Promise.all([...flushers].map((fn) => fn()));
+  harness.state.profile = { id: 'profile-2', manager: 'other' };
+  harness.state.scope = 'hub:other';
+  await flushing;
+  assert.deepEqual(JSON.parse(harness.state.views.get(oldScopeKey)), { title: 'Old hub pending draft', notes: '' });
+  workspace.close();
+});
+
 for (const editorOpen of [false, true]) {
   test(`a deleted Todo detail stays selected, keeps its draft, and blocks writes when editorOpen=${editorOpen}`, async () => {
     const linked = todo('t1', {
@@ -755,7 +822,7 @@ for (const editorOpen of [false, true]) {
     await workspace.open(harness.client, row, false);
     workspace.setTitleDraft('Keep title draft');
     workspace.setNotesDraft('Keep notes draft');
-    await workspace.draftWrites;
+    await workspace.flushSelectedDraft();
     workspace.editorOpen = editorOpen;
     harness.state.todos = [];
 
@@ -995,7 +1062,7 @@ test('a Todo detail restored before the first connection binds after the owner b
 });
 
 test('a same-owner reconnect rebinds reads while retaining and saving an offline Todo editor draft',async()=>{
- const {workspace,client,state}=await opened({todos:[todo('t1')]});await workspace.openRow(workspace.items[0]);workspace.editorOpen=true;state.connected=false;state.generation++;workspace.setTitleDraft('Offline draft');workspace.setNotesDraft('Keep after reconnect');await workspace.draftWrites;
+ const {workspace,client,state}=await opened({todos:[todo('t1')]});await workspace.openRow(workspace.items[0]);workspace.editorOpen=true;state.connected=false;state.generation++;workspace.setTitleDraft('Offline draft');workspace.setNotesDraft('Keep after reconnect');await workspace.flushSelectedDraft();
  assert.ok([...state.views.values()].some(value=>value.includes('Offline draft')));state.connected=true;await workspace.refresh();assert.equal(workspace.error,'');assert.equal(workspace.editorOpen,true);assert.equal(workspace.titleDraft,'Offline draft');assert.equal(workspace.notesDraft,'Keep after reconnect');workspace.close();
 });
 

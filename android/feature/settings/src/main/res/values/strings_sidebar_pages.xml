@@ -6,7 +6,6 @@
     <string name="settings_sidebar_pages_default_group">Pages</string>
     <string name="settings_sidebar_pages_reset">Reset</string>
     <string name="settings_sidebar_pages_reset_done">Sidebar reset to defaults</string>
-    <string name="settings_sidebar_pages_locked">Always in the sidebar</string>
     <string name="settings_sidebar_pages_in_list">In the sidebar</string>
     <string name="settings_sidebar_pages_in_more">Under More</string>
     <string name="settings_sidebar_pages_move_up">Move %1$s up</string>
@@ -24,7 +23,7 @@
     <string name="settings_sidebar_pages_group_name">Group name</string>
     <string name="settings_sidebar_pages_group_empty">No pages here yet. Move a page into this group from its menu.</string>
     <string name="settings_sidebar_pages_save">Save</string>
-    <string name="settings_sidebar_pages_footer">Use the arrows to reorder pages, switch pages off to move them under More, or group related pages together. Up to %1$d extension pages appear in the sidebar by default; extra ones wait under More until you turn them on.</string>
+    <string name="settings_sidebar_pages_footer">Use the arrows to reorder pages, switch pages on or off to move them between the sidebar and More, or group related pages together. Everyday pages stay in the sidebar by default; other pages and up to %1$d grouped extension pages follow your arrangement, while unplaced pages wait under More.</string>
     <string name="settings_sidebar_pages_synced_footer">All your devices follow this arrangement.</string>
     <string name="settings_sidebar_pages_local_only">Saved on this device only. Update your Hub to sync across devices.</string>
     <string name="settings_sidebar_pages_readonly_title">Read-only device</string>
