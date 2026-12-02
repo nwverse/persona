@@ -115,7 +115,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   // what can't run it, a Paseo provider among them: that provider is its engine, never "paseo" (#8142)
   for (const u of info?.unavailable ?? []) {
     if (providers.some((p) => p.id === u.name)) continue;
-    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason });
+    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason, ...(u.kind === "api" ? { direct: true } : {}) });
   }
 
   const own = providers.find((p) => p.id === setup.provider);

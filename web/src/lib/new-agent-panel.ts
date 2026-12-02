@@ -171,7 +171,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
   // with why, after the ones that start here: the panel says it rather than leaving it missing
   for (const u of unavailable) {
     if (providers.some((p) => p.id === u.name)) continue;
-    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(u.agent || "claude"), models: null, unavailable: u.reason });
+    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(u.agent || "claude"), models: null, unavailable: u.reason, ...(u.kind === "api" ? { direct: true } : {}) });
   }
 
   // the row lit: the model picked, else the launcher's Default row (which says what it runs)

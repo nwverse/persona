@@ -1849,11 +1849,16 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   short. Four independent dimensions(four-dimension picker, `web/src/lib/route-axes.ts`): every picker opens on **model + effort**
   with the engine and channel matched for you and said in one line on top ("Auto: engine · channel · model · effort");
   **Engine & channel** unfolds them. At 768 px and wider that view is four columns (#12315,
-  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (148 px; real runtimes only, with
+  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (160 px; real runtimes only, with
   their marks: a gateway, a managed launcher or a computer's launcher is never an engine), **Channel** (148 px; the
-  native sign-in first, then each gateway once however many runtimes it serves), the models of the chosen engine ×
-  channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts (156 px; every
-  level the engine and channel offer, a check on the one in use, "Recommended" after the default). An option the other
+  native sign-in first, then each gateway once however many runtimes it serves: a launcher and the hub's
+  `execution:<channel>:<runtime>` route for the same engine × channel are one option, the launcher chosen; a direct API
+  connection is its own option named "<gateway> (Direct API)"; no two options ever read the same), the models of the
+  chosen engine × channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts
+  (156 px; every level the engine and channel offer, a check on the one in use, "Recommended" after the default; after
+  a switch to a route whose models don't include the one that runs, the new route's default model's levels, never a
+  blank column). Every entry in these scrolling columns keeps its own height (`shrink-0`): a greyed option's reason
+  wraps onto more lines and the column scrolls, never overlapping the next option. An option the other
   dimensions rule out is never hidden and never pickable: it is greyed with one short reason on a line of its own
   ("Not available for the current engine (serves Codex)", "This model doesn't support this effort"); an engine stays
   pickable and says when choosing it switches the channel. Below 768 px the same view groups the launchers under an
