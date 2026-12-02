@@ -3687,6 +3687,12 @@ transcribed on the hub only: the browser has no transcription of its own the own
 sound goes through the hub to its transcription service and is deleted once the minutes are written (decided before
 the work; the page says so, and the first meeting on a computer asks once, `persona.meetings.consented`).
 
+- **Settings** (Settings › Assistant › Meeting Transcription, `views/settings/MeetingTranscriptionRows.tsx`): the speech service that
+  transcribes meetings on the hub (`meeting_transcription_extension`: Built-In, or an installed `transcription`
+  contribution of this manager) and the glossary it prefers (`meeting_glossary`, edited in a dialog: added without
+  repeats, removed, saved as the hub answers it; at most 200 terms of 40 characters), the hub's settings shared with the
+  iPhone, each only where the hub's settings carry it. The sound a meeting records is remembered by the page on each
+  computer (the quick start's Sound).
 - **The quick start**: the meeting's name (empty: the hub names it), **Sound** (a menu: this computer's microphone; a
   browser tab with the microphone; the whole screen's sound with the microphone, remembered in `persona.meetings.source`;
   a tab's or the screen's sound only in Chrome and Edge, and not yet in the desktop app, each source this browser can't
