@@ -17,8 +17,100 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The production store captures scoped events, unlike the in-memory Inbox fixture.
-// A conflict must finish source admission before either forwarding path can own it.
+// A persisted publication must resume forwarding after the process-local kick is lost.
+func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
+	ctx := t.Context()
+	f := newExternalRoutingFixture(t)
+	target := f.todo(t, "todo_restart_conflict", "restart_agent")
+	const url = "https://github.com/example/repo/pull/304"
+	if _, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+	f.followStagePRs(ctx, string(target.ID), []string{url})
+	turnInboxTodoForwardOn(t, f.Service)
+	f.collect(t, w.InboxSource{ID: "github", Extension: true})
+	status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "restart-head", BaseOID: "base", CheckedAt: time.Now()}
+	// Crash boundary: the row and head receipt commit, but the forwarding
+	// goroutine never starts. No process-local kick survives in the next Service.
+	f.inbox.forwarding.Lock()
+	err := f.publishReviewConflict(ctx, string(target.ID), status)
+	f.inbox.forwarding.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.sent(); len(got) != 0 {
+		t.Fatalf("sent before simulated restart: %v", got)
+	}
+	stored := 0
+	if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
+		var it InboxItem
+		if err := json.Unmarshal(raw, &it); err != nil {
+			return err
+		}
+		if it.Kind == "review_conflict" && it.Last == status.HeadOID {
+			stored++
+			if it.TodoForward != nil {
+				t.Error("undelivered row already has a forwarding receipt")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 1 {
+		t.Fatalf("stored work before restart = %d, want 1", stored)
+	}
+	restart := func() {
+		f.Service = New(Options{Hub: f.hub, Store: func() Store { return f.store }, Logf: testLogf(t)})
+		f.hub.inbox.svc = f.Service
+		if err := f.ensureTodosLoaded(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restart()
+	// Only the existing PR observer runs: no new Inbox collection or direct
+	// manual forwarding call is allowed to conceal a lost wake.
+	status.CheckedAt = time.Now().Add(deployRecheck)
+	if err := f.publishReviewConflict(ctx, string(target.ID), status); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "persisted conflict delivery after restart", func() bool { return len(f.sent()) > 0 })
+	f.inbox.forwarding.Lock()
+	f.inbox.forwarding.Unlock()
+	if got := f.sent(); len(got) != 1 || got[0] != "restart_agent" {
+		t.Fatalf("recovered sends: %v", got)
+	}
+	queued := false
+	if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
+		var it InboxItem
+		if err := json.Unmarshal(raw, &it); err != nil {
+			return err
+		}
+		if it.Last == status.HeadOID && it.TodoForward != nil {
+			queued = it.TodoForward.Status == TodoForwardQueued && it.TodoForward.SessionID == "restart_agent"
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !queued {
+		t.Fatal("working Agent's accepted queue receipt was not persisted")
+	}
+	// A second process restart must load the completed/queued ledger instead
+	// of duplicating the accepted input while the bound Agent is working.
+	restart()
+	for range 3 {
+		if err := f.publishReviewConflict(ctx, string(target.ID), status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.inbox.forwarding.Lock()
+	f.inbox.forwarding.Unlock()
+	if got := f.sent(); len(got) != 1 {
+		t.Fatalf("restart replayed a queued delivery: %v", got)
+	}
+}
+
 func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 	for _, tc := range []struct{ scoped, collected, extension bool }{
 		{false, true, false}, {true, true, false}, {true, false, false},

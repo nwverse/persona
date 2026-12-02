@@ -60,6 +60,12 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 		return err
 	}
 	if !receipt.IsZero() {
+		// Publication is durable, but its asynchronous forwarding kick is not.
+		// Re-observation resumes pending rows after restart; the persisted
+		// forwarding receipt still prevents duplicate accepted deliveries.
+		if s.inboxTodoForwardOn(ctx) {
+			s.forwardInboxSoon(ctx)
+		}
 		return nil
 	}
 	source := identity.Provider
