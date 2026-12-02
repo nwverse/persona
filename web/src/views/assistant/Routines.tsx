@@ -391,12 +391,12 @@ function RoutinesPage({ scope, viewKey, onToggleSidebar }: { scope: number; view
             <section>
               <SectionTitle right={
                 <span className="inline-flex items-center gap-2.5">
-                  {runs && runs.length > 0 && <span className="text-[11px] text-ink-3 tabular-nums">{t("assistant-routines.run_count", { count: runs.length })}</span>}
+                  {runs && runs.length > 0 && <span className="text-submeta text-ink-3 tabular-nums">{t("assistant-routines.run_count", { count: runs.length })}</span>}
                   <a
                     data-routines-notifications-link
                     href={href({ name: "notifications" })}
                     onClick={(e) => onLinkClick(e, { name: "notifications" })}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-2 transition-colors hover:text-ink"
+                    className="inline-flex items-center gap-1 text-submeta font-medium text-ink-2 transition-colors hover:text-ink"
                   >
                     <span>{t("notifications.entry_link")}</span>
                     <Icon name="arrowRight" size={11} stroke={2.2} />
