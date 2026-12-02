@@ -31,8 +31,8 @@ class HubRestartTest {
     @Test fun theSocketUrlCarriesTheResumePoint() {
         Fixture().use { fixture ->
             val base = "https://hub.example:8443/".toHttpUrl()
-            assertEquals("https://hub.example:8443/api/v1/ws?features=sessions_list%2Csessions_hierarchy%2Cextension_ui_stream_v1%2Capproval_mirrors%2Cpersona_contracts_v1%2Ctool_views", (fixture.connection.socketUrl(base, null).toString()).zhAny())
-            assertEquals("https://hub.example:8443/api/v1/ws?features=sessions_list%2Csessions_hierarchy%2Cextension_ui_stream_v1%2Capproval_mirrors%2Cpersona_contracts_v1%2Ctool_views&event_stream=s%201&event_seq=42",
+            assertEquals("https://hub.example:8443/api/v1/ws?features=sessions_list%2Csessions_hierarchy%2Cextension_ui_stream_v1%2Capproval_mirrors%2Cpersona_contracts_v1%2Ctool_views%2Ccounts_view", (fixture.connection.socketUrl(base, null).toString()).zhAny())
+            assertEquals("https://hub.example:8443/api/v1/ws?features=sessions_list%2Csessions_hierarchy%2Cextension_ui_stream_v1%2Capproval_mirrors%2Cpersona_contracts_v1%2Ctool_views%2Ccounts_view&event_stream=s%201&event_seq=42",
                 (fixture.connection.socketUrl(base, "s 1" to 42L).toString()).zhAny())
         }
     }
@@ -41,7 +41,7 @@ class HubRestartTest {
         Fixture().use { fixture ->
             fixture.hello = { """{"type":"hello","hub_id":"test-hub","event_stream":"s1","event_seq":5,"resumed":false}""" }
             val first = fixture.start()
-            assertEquals("sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,persona_contracts_v1,tool_views", first.request.url.queryParameter("features"))
+            assertEquals("sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,persona_contracts_v1,tool_views,counts_view", first.request.url.queryParameter("features"))
             assertNull(first.request.url.queryParameter("event_stream"))
             assertFalse(fixture.connection.resumed)
             assertEquals("s1" to 5L, (fixture.connection.resumePoint).zhAny())
@@ -295,10 +295,19 @@ class HubRestartTest {
             fixture.reachable = false
             first.fail()
             fixture.scheduler.runCurrent()
+            assertTrue(fixture.connection.canWaitToSend())
+            assertTrue(fixture.connection.sendGraceRemainingMillis(messageAgeMillis = 0) > 7_000)
             fixture.pump(7_900)
             assertEquals(ConnectionState.Online, fixture.connection.state.value)
             fixture.pump(100)
             assertEquals(ConnectionState.Connecting, fixture.connection.state.value)
+            // After the 8s Online drop grace ends, a freshly created message still gets the 5s connecting grace,
+            // while a message older than 5s has 0 grace left; explicit offline network drops grace to 0 immediately.
+            assertEquals(5_000, fixture.connection.sendGraceRemainingMillis(messageAgeMillis = 0))
+            assertEquals(0, fixture.connection.sendGraceRemainingMillis(messageAgeMillis = 5_000))
+            fixture.connection.updateNetwork(HubNetwork("offline", available = false))
+            assertFalse(fixture.connection.canWaitToSend())
+            assertEquals(0, fixture.connection.sendGraceRemainingMillis(messageAgeMillis = 0))
         }
     }
 

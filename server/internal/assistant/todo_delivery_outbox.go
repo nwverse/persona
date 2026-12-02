@@ -35,6 +35,8 @@ func wakeDeliveryKey(g superviseSignal) todoruntime.Key {
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.PRMergeWake())
 	case sigRecovered:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.RestartRecovery())
+	case sigInbox:
+		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.InboxForwardWake())
 	default:
 		return todoruntime.NewKey(g.Todo, g.Kind+"\n"+g.Key, todoruntime.PRStatusWake())
 	}
@@ -106,6 +108,9 @@ func (s *Service) todoSignalLive(ctx context.Context, g superviseSignal) (bool, 
 		return false, errors.New("to-do delivery store unavailable")
 	}
 	for _, key := range g.Deliveries {
+		if key.Purpose() == todoruntime.ExternalRunFollowUp() && !s.externalRunFollowUpCurrent(g) {
+			continue
+		}
 		e, found, err := box.Lookup(ctx, key)
 		if err != nil {
 			return false, err
@@ -253,12 +258,15 @@ func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e 
 			return box.Ack(ctx, e)
 		}
 	}
-	_, valid, retry := s.digestEntryChecked(ctx, g, "")
+	_, valid, retry := s.digestEntryForCurrentSignal(ctx, g, "")
 	if retry {
 		return nil
 	}
 	if !valid || !s.supervisionAllowed(ctx, g) {
 		return box.Discard(ctx, e)
+	}
+	if s.externalRunFollowUpPaused(ctx, g) {
+		return nil // the durable follow-up can resume once delivery is enabled again
 	}
 	b := &s.supervise
 	b.digestMu.Lock()

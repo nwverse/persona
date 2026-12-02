@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,7 @@ func todoTestDB(t testing.TB) *db.DB {
 	if err := database.TruncateForTest(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	limitTestPool(t, database)
 	return database
 }
 
@@ -294,6 +296,58 @@ func TestTodoSnapshotAsyncUpdateAndDedupe(t *testing.T) {
 	agents, err := database.ListAllTodoAgents(context.Background())
 	if err != nil || len(agents) != 1 || agents[0].Title != "新 Agent 标题" || agents[0].StartError != "start failed reason" {
 		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+// A working agent's terminal title turns its status mark several times a second. The frames are one title: the link
+// is written once, with the title without its mark, and the lists that follow neither write nor push the to-dos.
+func TestTodoSnapshotIgnoresTitleStatusMarks(t *testing.T) {
+	database := todoTestDB(t)
+	cStore := &countingStore{DB: database}
+	e := newTodoEnv(t, cStore)
+	e.f.setSessions("macbook", proto.Session{SessionID: "s1", Title: "Claude Code", Cwd: "/code", Agent: "claude"})
+	todo := e.create("Spinner")
+	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/macbook/s1", "")
+	todosTold(t, e.s) // the link's own event is out
+	linked := todosSent(e)
+	e.sessions("macbook", proto.Session{SessionID: "s1", Title: "◐ Fix the build", Cwd: "/code", Agent: "claude"})
+	waitFor(t, "the title", func() bool {
+		a := agentOf(*e.get(todo.ID), "s1")
+		return a != nil && a.Title == "Fix the build"
+	})
+	waitFor(t, "the first write", func() bool { return cStore.snapshotCalls.Load() == 1 })
+	waitFor(t, "the first write's event", func() bool { return todosSent(e) > linked })
+	todosTold(t, e.s)
+	before := todosSent(e)
+	for _, frame := range []string{"◓ Fix the build", "◑ Fix the build", "◒ Fix the build", "⠋ Fix the build", "✳ Fix the build", "Fix the build"} {
+		e.sessions("macbook", proto.Session{SessionID: "s1", Title: frame, Cwd: "/code", Agent: "claude"})
+	}
+	// A session list decides at once whether a link's snapshot needs writing: a write it scheduled is either still
+	// marked syncing or has already reached the store, so nothing scheduled can be missed here.
+	e.s.todos.mu.Lock()
+	syncing := len(e.s.todos.snapshotSyncing)
+	e.s.todos.mu.Unlock()
+	if calls := cStore.snapshotCalls.Load(); calls != 1 || syncing != 0 {
+		t.Fatalf("%d title writes (%d under way) for one title's animation frames, want 1", calls, syncing)
+	}
+	todosTold(t, e.s) // any event the frames armed goes out before it is counted
+	if after := todosSent(e); after != before {
+		t.Fatalf("animation frames pushed %d to-do events, want none", after-before)
+	}
+	agents, err := database.ListAllTodoAgents(context.Background())
+	if err != nil || len(agents) != 1 || agents[0].Title != "Fix the build" {
+		t.Fatalf("stored: %+v %v", agents, err)
+	}
+}
+
+func TestTodoAgentTitleDropsStatusMark(t *testing.T) {
+	for in, want := range map[string]string{
+		"◐ Claude Code": "Claude Code", "⠙ fix": "fix", "✳ waiting": "waiting", " ◑  spaced ": "spaced",
+		"Claude Code": "Claude Code", "a fix": "a fix", "1 step": "1 step", "中 文": "中 文", "◐": "◐", "": "",
+	} {
+		if got := todoAgentTitle(in); got != want {
+			t.Errorf("todoAgentTitle(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -1025,5 +1079,22 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 	got := todoNow(s, "t_done")
 	if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "s_exact" {
 		t.Fatalf("done creation after the guarded store write = %+v", got)
+	}
+}
+
+// limitTestPool caps database's pool at PERSONA_TEST_DB_MAX_CONNS connections when it is set (#18578): with 1, any
+// path that holds a transaction across a node call or re-enters the store fails at once instead of only under load.
+func limitTestPool(t testing.TB, database *db.DB) {
+	t.Helper()
+	raw := os.Getenv("PERSONA_TEST_DB_MAX_CONNS")
+	if raw == "" {
+		return
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		t.Fatalf("PERSONA_TEST_DB_MAX_CONNS=%q", raw)
+	}
+	if err := database.LimitPoolForTest(context.Background(), int32(n)); err != nil {
+		t.Fatal(err)
 	}
 }

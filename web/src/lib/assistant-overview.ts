@@ -1,11 +1,14 @@
 import { t } from "../i18n";
-import type { RunningItem } from "./assistant-entries";
+import { isInternalPrerequisiteHandoff, unmetPrerequisiteIds, type RunningItem } from "./assistant-entries";
 import { backgroundWorkLine, type BackgroundWork } from "./background-work";
+import { startInFlight, type TaskPlan } from "./feed";
 import { activityOf } from "./format";
 import { taskMeter } from "./task-cards";
-import { isCancelled, makeSessionLookup, mostUrgentAgent, type SessionLookup, type Todo } from "./todos";
+import { triage } from "./todo-triage";
+import { waitReason } from "./todo-wait-reason";
+import { isCancelled, makeSessionLookup, mostUrgentAgent, todoStatus, type SessionLookup, type Todo } from "./todos";
 import type { TodoWaitKind, TodoWaitPRBlocker } from "./todo-wait-wire";
-import type { Session } from "./types";
+import type { PlanInfo, PlanStep, PlanStepStatus, Session } from "./types";
 
 export type RunningTrayMode = "overview" | "details";
 
@@ -31,7 +34,17 @@ const EXTERNAL_REPO_GATE_STATES = new Set<string>([
   "blocked_ci",
 ]);
 
+const NON_QUEUED_STATUSES = new Set<string>([
+  "needs_you",
+  "interrupted",
+  "failed",
+  "usage_limit",
+  "done",
+]);
+
 const MAX_SUMMARY_LEN = 96;
+const MAX_OVERVIEW_PLAN_ITEMS = 12;
+const PLAN_STEP_STATUSES = new Set<PlanStepStatus>(["pending", "in_progress", "done", "skipped", "failed"]);
 
 /** Patterns that look like raw internal IDs we should never surface in concise user-facing summaries. */
 const RAW_ID_PATTERN = /\b(?:ses_[a-zA-Z0-9_-]{4,}|agy-[a-zA-Z0-9_-]{4,}|todo_[a-zA-Z0-9_-]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
@@ -52,7 +65,7 @@ export interface OverviewProgress {
 export interface OverviewStep {
   todoId: string;
   title: string;
-  state: "done" | "working" | "waiting" | "open";
+  state: "done" | "working" | "queued" | "waiting" | "open";
   statusText?: string;
   waitingOnTitles: string[];
   agent?: OverviewAgentLink;
@@ -64,11 +77,15 @@ export interface OverviewGroup {
   title: string;
   isConcern: boolean;
   hasActiveAgent: boolean;
+  queued: boolean;
   externalWaiting: boolean;
+  waitingOnTitles: string[];
   progress?: OverviewProgress;
   summary?: string;
   agent?: OverviewAgentLink;
   steps: OverviewStep[];
+  /** Live checklist steps from the bound active agent when there are no `part_of` child to-dos. */
+  planItems?: PlanStep[];
 }
 
 export interface OverviewStandaloneAgent {
@@ -79,14 +96,29 @@ export interface OverviewStandaloneAgent {
 
 export interface RunningOverview {
   active: OverviewGroup[];
+  queued: OverviewGroup[];
   external: OverviewGroup[];
   standaloneAgents: OverviewStandaloneAgent[];
 }
 
 export interface BuildRunningOverviewInput {
   running: readonly RunningItem[];
+  shelved?: readonly RunningItem[];
   todos: readonly Todo[];
   sessions: readonly Session[];
+  plans?: Record<string, TaskPlan>;
+  now?: number;
+}
+
+export interface QueuedRunningTask {
+  item: Extract<RunningItem, { kind: "task" }>;
+  waitingOnTitles: string[];
+  waitingAfter?: string;
+}
+
+export interface RunningDetailsPartition {
+  working: RunningItem[];
+  queued: QueuedRunningTask[];
 }
 
 /** Reads the persisted running-tray view mode from localStorage, defaulting to "details" for backward compatibility. */
@@ -180,6 +212,19 @@ function findBestAgentLink(todo: Todo, lookup: SessionLookup): OverviewAgentLink
   };
 }
 
+function extractPlanItems(plan: PlanInfo | undefined): PlanStep[] {
+  if (!plan?.items?.length) return [];
+  const out: PlanStep[] = [];
+  for (const item of plan.items) {
+    if (out.length >= MAX_OVERVIEW_PLAN_ITEMS) break;
+    if (!item || typeof item.text !== "string") continue;
+    const text = item.text.trim();
+    if (!text || !PLAN_STEP_STATUSES.has(item.status)) continue;
+    out.push({ text, status: item.status });
+  }
+  return out;
+}
+
 function liveLeadSession(todo: Todo, lookup: SessionLookup): Session | undefined {
   const valid = (todo.agents ?? []).filter((a) => !a.dismissed_at && !a.start_error && !a.released_at);
   const urgent = mostUrgentAgent({ ...todo, agents: valid }, lookup);
@@ -198,12 +243,13 @@ function todoHasActiveAgent(todo: Todo, runningItem: Extract<RunningItem, { kind
   for (const agent of todo.agents ?? []) {
     if (agent.dismissed_at || agent.released_at || agent.start_error) continue;
     const session = lookup(agent.machine_id, agent.session_id);
-    if (session && activityOf(session) === "working") return true;
+    if (session && (activityOf(session) === "working" || session.starting)) return true;
   }
   return false;
 }
 
-function unmetPrerequisiteTitles(todo: Todo, byId: ReadonlyMap<string, Todo>): string[] {
+/** Returns clean, deduplicated titles of unmet prerequisite to-dos blocking `todo`. */
+export function unmetPrerequisiteTitles(todo: Todo, byId: ReadonlyMap<string, Todo>): string[] {
   if (isTodoDone(todo) || isCancelled(todo)) return [];
   const titles: string[] = [];
   const seen = new Set<string>();
@@ -223,10 +269,18 @@ function unmetPrerequisiteTitles(todo: Todo, byId: ReadonlyMap<string, Todo>): s
   for (const blocker of todo.active_blockers ?? []) {
     if (blocker.target_title) add(blocker.target_title);
   }
+  if (!titles.length && isInternalPrerequisiteHandoff(todo, byId) && todo.wait?.waiting_on) {
+    add(todo.wait.waiting_on);
+  }
   return titles;
 }
 
-function formatWaitingAfter(titles: readonly string[]): string | undefined {
+function hasUnmetPrerequisites(todo: Todo, byId: ReadonlyMap<string, Todo>): boolean {
+  return unmetPrerequisiteIds(todo, byId).length > 0 || unmetPrerequisiteTitles(todo, byId).length > 0;
+}
+
+/** Formats unmet prerequisite titles into a concise single-line waiting hint. */
+export function formatWaitingAfter(titles: readonly string[]): string | undefined {
   if (!titles.length) return undefined;
   if (titles.length === 1) return t("assistant-tasks.overview_waiting_after", { title: titles[0] });
   return t("assistant-tasks.overview_waiting_after_more", { title: titles[0], count: titles.length - 1 });
@@ -278,16 +332,110 @@ function externalPrOrWaitSummary(todo: Todo): string | undefined {
   return undefined;
 }
 
-function isExternallyWaitingTodo(todo: Todo): boolean {
+function isNeedsStartTodo(todo: Todo, plans?: Record<string, TaskPlan>): boolean {
+  if (todo.view?.reason === "steps_proposed") return true;
+  if (todo.plan_id && plans?.[todo.plan_id]?.state === "open") return true;
+  return false;
+}
+
+function planTaskQueue(todo: Todo, plans?: Record<string, TaskPlan>): { key?: string; reason: string } | undefined {
+  if (!plans) return undefined;
+  const matchInPlan = (plan: TaskPlan | undefined) => {
+    if (!plan || plan.state !== "started") return undefined;
+    for (const task of plan.tasks) {
+      if (task.todo_id !== todo.id || task.error || !task.queue) continue;
+      if (task.queue.reason?.trim() || task.queue.key?.trim()) return task.queue;
+    }
+    return undefined;
+  };
+  if (todo.plan_id) return matchInPlan(plans[todo.plan_id]);
+  for (const plan of Object.values(plans)) {
+    const found = matchInPlan(plan);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function hasLegacyExternalAgentBlock(todo: Todo, lookup?: SessionLookup): boolean {
+  if (!lookup) return false;
+  for (const agent of todo.agents ?? []) {
+    if (agent.dismissed_at || agent.released_at || agent.start_error) continue;
+    const session = lookup(agent.machine_id, agent.session_id);
+    if (session?.work?.phase === "blocked" && session.work.on === "external") return true;
+  }
+  return false;
+}
+
+function isShelvedTodo(
+  todo: Todo,
+  runningItem: Extract<RunningItem, { kind: "task" }> | undefined,
+  lookup: SessionLookup,
+  shelvedIds?: ReadonlySet<string>,
+  now = Date.now(),
+): boolean {
+  if (shelvedIds?.has(todo.id)) return true;
+  if (runningItem) return false;
+  return triage(todo, lookup, now).section === "shelved";
+}
+
+function isExternallyWaitingTodo(
+  todo: Todo,
+  byId: ReadonlyMap<string, Todo>,
+  lookup?: SessionLookup,
+  now = Date.now(),
+): boolean {
   if (isTodoDone(todo) || isCancelled(todo)) return false;
+  if (hasLegacyExternalAgentBlock(todo, lookup)) return true;
   if (todo.supervision?.state === "parked" || Boolean(todo.supervision?.parked)) return true;
   if (todo.supervision?.state === "pending_review") return true;
-  if (todo.wait && EXTERNAL_WAIT_KINDS.has(todo.wait.kind)) return true;
   if (todo.pr_status?.state === "open") return true;
   if (todo.other_prs?.some((p) => p.state === "open")) return true;
   if (todo.repo_gate?.state && EXTERNAL_REPO_GATE_STATES.has(todo.repo_gate.state)) return true;
-  if (todo.view?.section === "waiting" || todo.view?.section === "can_wait") return true;
+  if (todo.view?.section === "can_wait") return true;
+  if (isInternalPrerequisiteHandoff(todo, byId)) return false;
+  if (todo.wait && EXTERNAL_WAIT_KINDS.has(todo.wait.kind)) return true;
+  if (todo.view?.section === "waiting" && todo.view?.reason !== "queued") return true;
+  if (todo.wait == null && lookup && todoStatus(todo, lookup) === "waiting" && waitReason(todo, lookup, undefined, now) === "external") {
+    return true;
+  }
   return false;
+}
+
+export interface QueuedCheckOptions {
+  runningItem?: Extract<RunningItem, { kind: "task" }>;
+  byId: ReadonlyMap<string, Todo>;
+  lookup: SessionLookup;
+  plans?: Record<string, TaskPlan>;
+  shelvedIds?: ReadonlySet<string>;
+  now?: number;
+}
+
+/**
+ * Classifies whether an open to-do is natively Queued in the In progress drawer:
+ * open, no active running agent, not waiting for the user to click Start (`needs_start`),
+ * not parked / externally waiting / shelved, and either waiting on unmet prerequisites,
+ * queued on an execution slot (`PlanTask.queue` or `view.reason === "queued"`), or a non-external `waiting` status.
+ * A bare `not_started` to-do nobody dispatched is Not started, not Queued (#7552).
+ */
+export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans, shelvedIds, now }: QueuedCheckOptions): boolean {
+  if (isTodoDone(todo) || isCancelled(todo)) return false;
+  if (todoHasActiveAgent(todo, runningItem, lookup)) return false;
+  if (isNeedsStartTodo(todo, plans)) return false;
+  if (isExternallyWaitingTodo(todo, byId, lookup, now)) return false;
+  if (isShelvedTodo(todo, runningItem, lookup, shelvedIds, now)) return false;
+
+  const status = runningItem?.status ?? todoStatus(todo, lookup);
+  if (NON_QUEUED_STATUSES.has(status)) return false;
+
+  if (hasUnmetPrerequisites(todo, byId)) return true;
+  if (todo.view?.reason === "queued") return true;
+  if (planTaskQueue(todo, plans)) return true;
+  if (plans && startInFlight(todo, plans)) return false;
+  // A concern without a queue signal tracks a matter; it is not waiting for a slot.
+  if (todo.kind === "concern") return false;
+  // A bare not_started is a to-do nobody dispatched (todo_create, a leader's piece, one made by hand): it says Not
+  // started, not Queued, since nothing will start it (#7552, docs/assistant/unified-entry.md).
+  return status === "waiting";
 }
 
 function activeActivitySummary(
@@ -335,19 +483,60 @@ function stepOrder(state: OverviewStep["state"]): number {
       return 0;
     case "working":
       return 1;
-    case "waiting":
+    case "queued":
       return 2;
-    case "open":
+    case "waiting":
       return 3;
+    case "open":
+      return 4;
   }
 }
 
 /**
- * Aggregates running tray items by top-level open goal/concern (`part_of`), calculates real child-task or
- * single-agent step progress, derives a sanitized one-line status/blocker summary, and separates quiet /
- * externally waiting initiatives into a collapsible group.
+ * Partitions In progress Details items into active/working items and natively Queued tasks,
+ * preserving order within each group and attaching concise unmet `after` prerequisite hints.
  */
-export function buildRunningOverview({ running, todos, sessions }: BuildRunningOverviewInput): RunningOverview {
+export function partitionRunningDetails({ running, shelved, todos, sessions, plans, now }: BuildRunningOverviewInput): RunningDetailsPartition {
+  const byId = new Map<string, Todo>();
+  for (const td of todos) byId.set(td.id, td);
+  for (const item of running) {
+    if (item.kind === "task" && !byId.has(item.todo.id)) byId.set(item.todo.id, item.todo);
+  }
+  const shelvedIds = new Set<string>();
+  for (const item of shelved ?? []) {
+    if (item.kind === "task") shelvedIds.add(item.todo.id);
+  }
+  const lookup = makeSessionLookup([...sessions]);
+  const working: RunningItem[] = [];
+  const queued: QueuedRunningTask[] = [];
+
+  for (const item of running) {
+    if (item.kind === "agent") {
+      working.push(item);
+      continue;
+    }
+    const todo = byId.get(item.todo.id) ?? item.todo;
+    if (isQueuedTodo(todo, { runningItem: item, byId, lookup, plans, shelvedIds, now })) {
+      const waitingOnTitles = unmetPrerequisiteTitles(todo, byId);
+      queued.push({
+        item,
+        waitingOnTitles,
+        waitingAfter: formatWaitingAfter(waitingOnTitles),
+      });
+    } else {
+      working.push(item);
+    }
+  }
+
+  return { working, queued };
+}
+
+/**
+ * Aggregates running tray items by top-level open goal/concern (`part_of`), calculates real child-task or
+ * single-agent step progress, derives a sanitized one-line status/blocker summary, separates natively queued
+ * work, and separates quiet / externally waiting initiatives into a collapsible group.
+ */
+export function buildRunningOverview({ running, shelved, todos, sessions, plans, now }: BuildRunningOverviewInput): RunningOverview {
   const byId = new Map<string, Todo>();
   for (const td of todos) byId.set(td.id, td);
 
@@ -365,12 +554,18 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
     if (!byId.has(item.todo.id)) byId.set(item.todo.id, item.todo);
   }
 
+  const shelvedIds = new Set<string>();
+  for (const item of shelved ?? []) {
+    if (item.kind === "task") shelvedIds.add(item.todo.id);
+  }
   const lookup = makeSessionLookup([...sessions]);
 
-  // Index all non-cancelled descendant todos under their top-level open goal.
+  // Index all non-cancelled descendant todos under their top-level open goal,
+  // excluding inactive/shelved children so Overview and Details share the same entry boundary.
   const descendantsByRoot = new Map<string, Todo[]>();
   for (const td of byId.values()) {
     if (isCancelled(td)) continue;
+    if (!isTodoDone(td) && isShelvedTodo(td, runningByTodoId.get(td.id), lookup, shelvedIds, now)) continue;
     const rootId = resolveTopLevelOpenTodoId(td.id, byId);
     if (!rootId || rootId === td.id) continue;
     const list = descendantsByRoot.get(rootId);
@@ -388,6 +583,7 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
   }
 
   const active: OverviewGroup[] = [];
+  const queuedGroups: OverviewGroup[] = [];
   const external: OverviewGroup[] = [];
 
   for (const [rootId, bucket] of groupBuckets) {
@@ -400,16 +596,22 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
     const rootActive = todoHasActiveAgent(rootTodo, runningByTodoId.get(rootTodo.id), lookup);
     const hasActiveAgent = rootActive || activeChildren.length > 0;
 
-    // Progress: prefer real child task completion counts; fall back to single-agent step counts.
+    // Progress: prefer real child task completion counts; fall back to single-agent step counts and checklist items.
     let progress: OverviewProgress | undefined;
+    let planItems: PlanStep[] | undefined;
     if (children.length > 0) {
       const done = children.filter(isTodoDone).length;
       const total = children.length;
       progress = { done, total, ratio: total > 0 ? done / total : 0, source: "children" };
     } else {
-      const meter = taskMeter(rootTodo, liveLeadSession(rootTodo, lookup));
+      const lead = liveLeadSession(rootTodo, lookup);
+      const meter = taskMeter(rootTodo, lead);
       if (meter) {
         progress = { done: meter.value, total: meter.total, ratio: meter.value / meter.total, source: "steps" };
+      }
+      const extracted = extractPlanItems(lead?.plan);
+      if (extracted.length > 0) {
+        planItems = extracted;
       }
     }
 
@@ -420,8 +622,9 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
         const done = isTodoDone(child);
         const working = !done && todoHasActiveAgent(child, childRunning, lookup);
         const waitingOnTitles = done ? [] : unmetPrerequisiteTitles(child, byId);
-        const waiting = !done && !working && (waitingOnTitles.length > 0 || isExternallyWaitingTodo(child));
-        const state: OverviewStep["state"] = done ? "done" : working ? "working" : waiting ? "waiting" : "open";
+        const stepExternal = !done && !working && isExternallyWaitingTodo(child, byId, lookup, now);
+        const stepQueued = !done && !working && !stepExternal && isQueuedTodo(child, { runningItem: childRunning, byId, lookup, plans, shelvedIds, now });
+        const state: OverviewStep["state"] = done ? "done" : working ? "working" : stepQueued ? "queued" : stepExternal ? "waiting" : "open";
         return {
           todoId: child.id,
           title: child.title,
@@ -440,6 +643,18 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
         return timeDiff || a.todoId.localeCompare(b.todoId);
       });
 
+    // Collect deduplicated unmet prerequisite titles across open units and root.
+    const groupWaitingOnTitles: string[] = [];
+    const seenPrereqs = new Set<string>();
+    const prereqCandidates = openChildren.length > 0 ? [...openChildren, rootTodo] : [rootTodo];
+    for (const td of prereqCandidates) {
+      for (const title of unmetPrerequisiteTitles(td, byId)) {
+        if (seenPrereqs.has(title)) continue;
+        seenPrereqs.add(title);
+        groupWaitingOnTitles.push(title);
+      }
+    }
+
     // Derive concise one-line status/blocker following strict priority:
     // 1. Active running child/task latest activity
     // 2. Waiting on prerequisite `after` task title
@@ -455,20 +670,12 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
       summary = activeActivitySummary(rootTodo, runningByTodoId.get(rootTodo.id), lookup, false);
     }
 
-    if (!summary) {
-      const candidates = openChildren.length > 0 ? [...openChildren, rootTodo] : [rootTodo];
-      for (const td of candidates) {
-        const depTitles = unmetPrerequisiteTitles(td, byId);
-        if (depTitles.length > 0) {
-          summary = formatWaitingAfter(depTitles);
-          break;
-        }
-      }
+    if (!summary && groupWaitingOnTitles.length > 0) {
+      summary = formatWaitingAfter(groupWaitingOnTitles);
     }
 
     if (!summary) {
-      const candidates = openChildren.length > 0 ? [...openChildren, rootTodo] : [rootTodo];
-      for (const td of candidates) {
+      for (const td of prereqCandidates) {
         summary = externalPrOrWaitSummary(td);
         if (summary) break;
       }
@@ -486,7 +693,16 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
 
     // Quiet / externally waiting routing: no active agent AND every open unit is externally waiting/parked.
     const openUnits = openChildren.length > 0 ? openChildren : [rootTodo];
-    const externalWaiting = !hasActiveAgent && openUnits.every(isExternallyWaitingTodo);
+    const externalWaiting = !hasActiveAgent && openUnits.every((td) => isExternallyWaitingTodo(td, byId, lookup, now));
+    const queued =
+      !hasActiveAgent &&
+      !externalWaiting &&
+      openUnits.some((td) => isQueuedTodo(td, { runningItem: runningByTodoId.get(td.id), byId, lookup, plans, shelvedIds, now })) &&
+      openUnits.every(
+        (td) =>
+          isQueuedTodo(td, { runningItem: runningByTodoId.get(td.id), byId, lookup, plans, shelvedIds, now }) ||
+          isExternallyWaitingTodo(td, byId, lookup, now),
+      );
 
     const group: OverviewGroup = {
       key: `overview:${rootId}`,
@@ -494,16 +710,20 @@ export function buildRunningOverview({ running, todos, sessions }: BuildRunningO
       title: rootTodo.title,
       isConcern: rootTodo.kind === "concern",
       hasActiveAgent,
+      queued,
       externalWaiting,
+      waitingOnTitles: groupWaitingOnTitles,
       progress,
       summary,
       agent: findBestAgentLink(rootTodo, lookup),
       steps,
+      ...(planItems ? { planItems } : {}),
     };
 
     if (externalWaiting) external.push(group);
+    else if (queued) queuedGroups.push(group);
     else active.push(group);
   }
 
-  return { active, external, standaloneAgents };
+  return { active, queued: queuedGroups, external, standaloneAgents };
 }

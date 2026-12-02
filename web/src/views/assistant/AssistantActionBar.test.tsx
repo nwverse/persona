@@ -5,17 +5,21 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { formatDate, t } from "../../i18n";
 import { getFeedState, loadFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster, setRoster } from "../../lib/managers";
 import { setAgentOpenMode } from "../../lib/agent-open";
 import { closePanel, getPanel } from "../../lib/panel";
 import { loadPages } from "../../lib/lazy-page";
-import { getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
+import { getSession, getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
 import { interactionID } from "../../lib/ids-wire";
 import type { Todo } from "../../lib/todos";
 import { stateName } from "../../lib/state-labels";
+import { ago } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
-import { AssistantActionBar, DOCK_CAPSULE, FeedLineView, TaskDock } from "./Tasks";
+import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
+import { AssistantActionBar, DOCK_CAPSULE, FeedLineView } from "./Tasks";
+import { TaskDock } from "./TaskRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(() => loadPages(), 60_000);
@@ -34,6 +38,9 @@ let moreTodos: Todo[];
 let moreSessions: Session[];
 let moreInteractions: Interaction[];
 let mainChat: string | undefined;
+/** The assistant's conversations and other fields of GET /assistant, answered once a test sets `mainChat`. */
+let moreConversations: Session[];
+let assistantExtra: Record<string, unknown>;
 const feed: FeedItem[] = [
   { id: "tray-plan-event", conversation, at, kind: "plan", ref: plan.id },
   { id: "tray-task-event", conversation, at, kind: "task", ref: "tray-task" },
@@ -49,11 +56,13 @@ beforeEach(async () => {
   moreSessions = [];
   moreInteractions = [];
   mainChat = undefined;
+  moreConversations = [];
+  assistantExtra = {};
   todo = { id: "tray-task", title: "Demo task", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, pr_url: "https://github.com/example/demo/pull/42", agents: [{ machine_id: "demo", session_id: "worker", linked_at: at }], supervision: { supervisor: conversation, progress: { kind: "progress", step: 2, steps: 5, text: "Run the checks", at } } };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
     if (init?.method && init.method !== "GET") writes.push(path);
-    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: [] } : {};
+    const body = path.includes("/push/ln-mode") ? { enabled: false } : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [{ id: `plan:${plan.id}:0`, plan_id: plan.id, index: 0, todo_id: todo.id, at, updated_at: at, state: "accepted" }] } : path.includes("/todos") ? { todos: [todo, ...moreTodos] } : path.includes("/sessions") ? { sessions: [{ machine_id: "demo", session_id: "worker", title: "Demo agent", state: "working", status: "working", updated_at: at }, ...moreSessions] } : path.includes("/interactions") ? { interactions: moreInteractions } : /\/assistant(\?|$)/.test(path) && mainChat ? { machine_id: "demo", main: mainChat, conversations: moreConversations, ...assistantExtra } : {};
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
   await act(async () => {
@@ -74,6 +83,8 @@ afterEach(() => {
   setAgentOpenMode("panel");
   closePanel();
   reset();
+  resetRoster();
+  resetManagerChoice();
   delete getFeedState().plans[plan.id];
   delete getFeedState().feeds[conversation];
   delete getFeedState().taskCards[conversation];
@@ -92,6 +103,71 @@ const opened = () => location.pathname + location.search;
 const trays = () => host.querySelector("[data-assistant-actionbar]")!.textContent;
 
 describe("Assistant Needs you / In progress trays", () => {
+  it("shows the same held result and send outcome on the task card and In Progress row", async () => {
+    const report = { id: "report-1", state: "waiting", can_send: true } as const;
+    await act(async () => {
+      todo = { ...todo, result_report: report };
+      putTodo(todo);
+      entry("running").click();
+    });
+    const actions = () => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((button) => button.textContent === t("assistant-tasks.send_result_now"));
+    await expect.poll(() => actions().length).toBe(2);
+    expect(host.querySelector('[data-task-result-surface="card"]')?.textContent).toContain(t("assistant-tasks.result_waiting"));
+    expect(trays()).toContain(t("assistant-tasks.result_waiting"));
+
+    let complete: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => { complete = resolve; });
+    const hubFetch = vi.mocked(fetch).getMockImplementation()!;
+    const send = vi.mocked(fetch).mockImplementation((url, init) => {
+      if (String(url).endsWith("/send-result")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ result_id: report.id });
+        writes.push(String(url));
+        return pending;
+      }
+      return hubFetch(url, init);
+    });
+    act(() => { actions()[0].click(); });
+    expect(writes.filter((path) => path.endsWith("/send-result"))).toHaveLength(1);
+    expect(host.querySelector('[data-task-result-surface="card"]')?.textContent).toContain(t("assistant-tasks.result_sending"));
+    expect(trays()).toContain(t("assistant-tasks.result_sending"));
+    expect(actions()).toHaveLength(0);
+
+    const acknowledged = { ...report, state: "sending", can_send: false } as const;
+    await act(async () => {
+      todo = { ...todo, result_report: acknowledged };
+      complete(new Response(JSON.stringify(acknowledged), { status: 202 }));
+      await refreshTodos();
+    });
+    expect(trays()).toContain(t("assistant-tasks.result_sending"));
+    expect(actions()).toHaveLength(0);
+
+    await act(async () => {
+      todo = { ...todo, result_report: { ...report, state: "delivered", can_send: false } };
+      await refreshTodos();
+    });
+    expect(host.querySelector('[data-task-result-surface="card"]')?.textContent).toContain(t("assistant-tasks.result_delivered"));
+    expect(trays()).toContain(t("assistant-tasks.result_delivered"));
+    expect(actions()).toHaveLength(0);
+    send.mockImplementation(hubFetch);
+  });
+
+  it("shows a retry only while the hub offers one for the current result", async () => {
+    await act(async () => { entry("running").click(); });
+    const card = () => host.querySelector('[data-task-result-surface="card"]');
+    const hasButton = (parent: Element | null, caption: string) =>
+      [...parent?.querySelectorAll("button") ?? []].some((button) => button.textContent === caption);
+    expect(card()).toBeNull();
+    const retry = { id: "report-1", state: "retryable", can_send: true } as const;
+    await act(async () => { putTodo({ ...todo, result_report: retry }); });
+    expect(card()?.textContent).toContain(t("assistant-tasks.result_retryable"));
+    expect(trays()).toContain(t("assistant-tasks.result_retryable"));
+    expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(true);
+    await act(async () => { putTodo({ ...todo, result_report: { id: retry.id, state: "unconfirmed" } }); });
+    expect(card()?.textContent).toContain(t("assistant-tasks.result_unconfirmed"));
+    expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(false);
+  });
+
   it.each([false, true])("puts a quiet verification with Pass in its current supervisor's Needs you (main=%s)", async (main) => {
     const title = "Check the new layout";
     const verification: Todo = {
@@ -125,7 +201,7 @@ describe("Assistant Needs you / In progress trays", () => {
   it("shows and answers the step behind a direction's rolled-up Needs you row", async () => {
     const ask = {
       outcome: "decide" as const, asked_at: at, verdict: "Release approval needed", question: "Which release should go out?",
-      recommend: "Preview", options: [{ label: "Preview" }, { label: "Stable" }],
+      recommend: "Preview", options: [{ label: "Preview", leads_to: "" }, { label: "Stable", leads_to: "" }],
     };
     const projectedAsk = { id: `todo:decision@${at}`, home: "todo" as const, kind: "decision" as const, round: at };
     const view = { phase: "needs_you" as const, section: "needs_you" as const, reason: "owner_decides" as const, rank: 0 };
@@ -193,7 +269,7 @@ describe("Assistant Needs you / In progress trays", () => {
       id: "release-review", title: "Release review", origin: "dispatch-chat", quiet: true, created_at: at, updated_at: at,
       supervision: { state: "needs_user", supervisor },
       ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "How should the fix be released?",
-        recommend: "Release and verify", options: [{ label: "Release and verify" }, { label: "Release only" }, { label: "Wait" }] },
+        recommend: "Release and verify", options: [{ label: "Release and verify", leads_to: "" }, { label: "Release only", leads_to: "" }, { label: "Wait", leads_to: "" }] },
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
     };
     moreTodos = [release, { ...release, id: "dismissed-review", decision_review: { review_at: at, dismissal_id: "dismissed" } },
@@ -871,6 +947,66 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(writes.filter((path) => path.includes("message"))).toEqual([]);
   });
 
+  it("tells on a folded Needs you row when it was asked and its deadline, amber before it and red past it (#18758)", async () => {
+    const row = () => host.querySelector<HTMLElement>('button[data-needs-row="task:tray-task"] [data-needs-time]');
+    const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
+    // half an hour left on a decision asked an hour ago
+    todo = { ...todo, ask: { ...ask, deadline: "2026-11-10T09:30:00Z", default: "taken" }, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const asked = t("assistant-tasks.time_asked", { when: ago(at, now.getTime()) });
+    expect(row()?.textContent).toBe(`${asked} · ${t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 30 }) })}`);
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.className).toContain("text-orange");
+    // past its deadline, one that is never taken by default says it still waits, in red
+    todo = { ...todo, ask: { ...ask, deadline: "2026-11-10T07:00:00Z", default: "never" } };
+    await act(async () => putTodo(todo));
+    expect(row()?.textContent).toBe(`${asked} · ${t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 2 }) })} · ${t("assistant-tasks.time_still_waiting")}`);
+    expect([...row()!.querySelectorAll('[data-time-tone="overdue"]')].every((el) => el.className.includes("text-red"))).toBe(true);
+    // an opened row answers in place: its time line is folded away with its summary line
+    await openRows("task:tray-task");
+    expect(host.querySelector("[data-needs-time]")).toBeNull();
+    // folded again later, it reads the clock at once rather than a minute later
+    vi.setSystemTime(new Date("2026-11-10T11:00:00Z"));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-needs-open] button[aria-expanded="true"]')!.click());
+    expect(row()?.textContent).toContain(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_hours", { count: 4 }) }));
+  });
+
+  it("turns a folded row's last minute to past due when its deadline passes, without reopening it (#18758)", async () => {
+    const row = () => host.querySelector<HTMLElement>('button[data-needs-row="task:tray-task"] [data-needs-time]');
+    // 61 s before: a whole minute left; it turns to under a minute at the minute's turn, not at the next tick
+    todo = { ...todo, ask: { outcome: "decide" as const, verdict: "Choose", recommend: "A", asked_at: at, deadline: "2026-11-10T09:01:00.300Z", default: "never" }, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => entry("needs").click());
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.textContent).toBe(t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 1 }) }));
+    vi.setSystemTime(new Date("2026-11-10T09:00:10Z"));
+    await act(() => new Promise((done) => setTimeout(done, 600)));
+    expect(row()?.querySelector('[data-time-tone="soon"]')?.textContent).toBe(t("assistant-tasks.time_left_under_minute"));
+    // and at the deadline itself to past due (a deadline 0.3 s ahead, so the turn's timer fires within the test)
+    todo = { ...todo, ask: { ...todo.ask!, deadline: "2026-11-10T09:00:10.300Z" } };
+    await act(async () => putTodo(todo));
+    vi.setSystemTime(new Date("2026-11-10T09:00:11Z"));
+    await act(() => new Promise((done) => setTimeout(done, 600)));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_just_overdue"));
+    // a refresh that brings a deadline already passed reads the clock then, not at the last minute's tick
+    todo = { ...todo, ask: { ...todo.ask!, asked_at: "2026-11-10T08:30:00Z", deadline: "2026-11-10T08:55:00Z" } };
+    vi.setSystemTime(new Date("2026-11-10T09:10:00Z"));
+    await act(async () => putTodo(todo));
+    expect(row()?.querySelector('[data-time-tone="overdue"]')?.textContent).toBe(t("assistant-tasks.time_overdue", { span: t("assistant-tasks.time_minutes", { count: 15 }) }));
+  });
+
+  it("dates a Needs you row by its card, and an expired question by when it was asked, not when it became a to-do (#18758)", async () => {
+    moreInteractions = [{ id: "ix-1", machine_id: "demo", session_id: "worker", kind: "permission", created_at: "2026-11-10T08:48:00Z", tool_name: "Bash", summary: "npm test" } as Interaction];
+    const question = { id: "todo_ask_q1", title: "Merge the release PR now?", origin: conversation, created_at: "2026-11-10T08:55:00Z", updated_at: "2026-11-10T08:55:00Z",
+      ask: { outcome: "decide" as const, verdict: "Merge the release PR now?", question: "Merge the release PR now?", asked_at: "2026-11-08T14:05:00Z", questions: [{ question: "Merge the release PR now?" }] } } as Todo;
+    moreTodos = [question];
+    await act(async () => { await refresh(); await refreshTodos(); });
+    await act(async () => entry("needs").click());
+    const time = (key: string) => host.querySelector(`button[data-needs-row="${key}"] [data-needs-time]`)?.textContent;
+    expect(time("task:tray-task")).toBe(ago("2026-11-10T08:48:00Z", now.getTime()));
+    const yesterday = formatDate(Date.parse("2026-11-08T14:05:00Z"), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    expect(time("task:todo_ask_q1")).toBe(t("assistant-tasks.time_asked", { when: yesterday }));
+  });
+
   it("removes a directly finished decision from Needs you without sending or accepting anything", async () => {
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
@@ -1140,6 +1276,37 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(writes).toEqual([]);
   });
 
+  it.each([
+    { configuration: "one manager", manager: "assistant", search: "?machine=review-box" },
+    { configuration: "two managers", manager: "review-manager", search: "?machine=review-box&manager=review-manager" },
+  ])("opens the background supervisor outside the paged sessions list with $configuration", async ({ manager, search }) => {
+    const sid = "background-supervisor";
+    const mid = "review-box";
+    const managers = [{ id: "assistant", name: "Persona", online: true }];
+    if (manager !== "assistant") managers.push({ id: manager, name: "Review assistant", online: true });
+    mainChat = conversation;
+    assistantExtra = { background_supervisor: sid };
+    moreInteractions = [{
+      id: "ix-supervisor", machine_id: mid, session_id: sid, manager, kind: "question", created_at: at,
+      questions: [{ question: "Which change should be reviewed?", options: null }],
+    }];
+    await act(async () => {
+      setRoster({ managers, default: "assistant" });
+      chooseManager(manager);
+      Object.assign(getState(), { features: ["sessions_list"] });
+      await refresh();
+    });
+    expect(getState().sessionSummaries.map((session) => session.session_id)).toEqual(["worker"]);
+    expect(getSession(mid, sid)).toBeUndefined();
+
+    const key = `agent:${mid}/${sid}`;
+    act(() => entry("needs").click());
+    await openRows(key);
+    const title = host.querySelector<HTMLButtonElement>(`[data-needs-row="${key}"] button[data-needs-title]`)!;
+    act(() => title.click());
+    expect(opened()).toBe(`/persona/${sid}${search}`);
+  });
+
   it("keeps an expanded task question's free-text draft editable without sending it", async () => {
     moreSessions = [{ machine_id: "demo", session_id: "worker", title: "Demo agent", cwd: "/demo", state: "needs_you", status: "blocked", updated_at: at } as Session];
     moreInteractions = [{ id: "ix-draft", machine_id: "demo", session_id: "worker", kind: "question", questions: [{ question: "Which port?", options: null }] } as Interaction];
@@ -1191,7 +1358,8 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(needs.disabled).toBe(false);
     expect(needs.classList).toContain("text-ink-3");
     expect(needs.querySelector("[aria-hidden]")?.classList).toContain("bg-ink-3");
-    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-accent");
+    // In progress with work going on draws the agents' working arc, not a dot
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
     act(() => needs.click());
     expect(host.textContent).toContain(t("assistant-tasks.tray_empty_pending"));
   });
@@ -1211,9 +1379,10 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(emptyHost.textContent).toContain(t("assistant-tasks.tray_empty_progress"));
     act(() => emptyRoot.unmount());
     emptyHost.remove();
-    // one with work going on is drawn as before
+    // one with work going on is drawn as before: its working arc, never the quiet grey dot
     expect(entry("running").classList).toContain("text-ink");
-    expect(entry("running").querySelector("[aria-hidden]")?.classList).toContain("bg-accent");
+    expect(entry("running").querySelector('[aria-hidden][data-shape="arc"]')?.getAttribute("data-state")).toBe("working");
+    expect(entry("running").querySelector(".bg-ink-3")).toBeNull();
   });
 
   it("closes an open tray on Esc, from its entry or from inside it, with the focus back on the entry and the chat's Esc untouched", () => {
@@ -1654,6 +1823,146 @@ describe("Assistant Needs you / In progress trays", () => {
       act(() => dockRoot.unmount());
       dockHost.remove();
       act(() => resetManagerChoice());
+    }
+  });
+});
+
+describe("Task rows opened by another conversation (#18618)", () => {
+  const side = { machine_id: "demo", session_id: "side-chat", title: "Quarterly pricing research", cwd: "/demo", state: "idle", status: "idle", updated_at: at, assistant: true } as Session;
+  const shortName = "Quarterly p…";
+  const sources = (row: Element) => [...row.querySelectorAll<HTMLElement>("[data-task-source]")];
+  const slot = (title: string) => [...host.querySelectorAll("[data-task-slot]")].find((r) => r.querySelector(".font-semibold")?.textContent === title)!;
+  const needsRow = (id: string) => host.querySelector(`[data-needs-row="task:${id}"]`)!;
+  const decision = (id: string, origin: string, supervisor = origin): Todo => ({
+    id, title: `Decide ${id}`, origin, quiet: true, created_at: at, updated_at: at,
+    supervision: { state: "needs_user", supervisor },
+    ask: { outcome: "decide", asked_at: at, verdict: "Needs your decision", question: "Which one?", options: [{ label: "A", leads_to: "" }, { label: "B", leads_to: "" }] },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  });
+
+  it("labels the main chat's In progress rows another conversation opened, before the To-do chip, and opens it there", async () => {
+    mainChat = conversation;
+    const trip = { ...side, session_id: "trip-chat", title: "Trip", space: "trips" } as Session;
+    moreConversations = [side, trip];
+    const agents = [{ machine_id: "demo", session_id: "quiet-worker", linked_at: at }];
+    moreTodos = [
+      { ...todo, id: "side-task", title: "Rank tuning", origin: "side-chat", plan_id: undefined, stage: "merge", agents, supervision: undefined },
+      // no origin: the supervising conversation is the source
+      { ...todo, id: "supervised-task", title: "Supervised elsewhere", origin: undefined, plan_id: undefined, agents, supervision: { supervisor: "side-chat" } },
+      { ...todo, id: "trip-task", title: "Book the trip", origin: "trip-chat", plan_id: undefined, agents, supervision: undefined },
+    ];
+    await act(async () => {
+      await refresh();
+      await refreshTodos();
+      upsertSession({ machine_id: "demo", session_id: "quiet-worker", title: "Quiet agent", cwd: "/demo", state: "idle", status: "idle", updated_at: at });
+    });
+    act(() => entry("running").click());
+    const row = slot("Rank tuning");
+    // one beside the title, one leading the subtitle line; the row's width shows one of them
+    const [inline, narrow] = sources(row);
+    expect(sources(row)).toHaveLength(2);
+    expect(inline.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    expect(inline.title).toBe(t("assistant-tasks.source_from", { name: side.title }));
+    expect(inline.getAttribute("role")).toBe("link");
+    expect(narrow.textContent).toBe(inline.textContent);
+    const chip = row.querySelector("[data-task-todo-state]")!;
+    expect(chip.textContent).toBe(t("assistant-tasks.todo_chip", { state: t("assistant-tasks.todo_waiting_merge") }));
+    expect(inline.parentElement).toBe(chip.parentElement);
+    expect(inline.compareDocumentPosition(chip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(narrow.parentElement).not.toBe(chip.parentElement);
+    // the row's width shows one of the two (a container query jsdom does not evaluate)
+    expect(inline.className).toContain(SOURCE_INLINE);
+    expect(narrow.className).toContain(SOURCE_NARROW);
+    expect(sources(slot("Supervised elsewhere"))[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    // this conversation's own task says nothing
+    expect(sources(slot("Demo task"))).toHaveLength(0);
+    act(() => inline.click());
+    expect(opened()).toContain("/side-chat");
+    expect(getPanel()).toBeNull();
+    // a space's conversation opens on its track, where its tasks show
+    act(() => sources(slot("Book the trip"))[0].click());
+    expect(opened()).toContain("/tracks/trips/trip-chat");
+    expect(getPanel()).toBeNull();
+  });
+
+  it.each([true, false])("does not repeat the source inside a Needs you group headed by it (grouping on=%s)", async (folded) => {
+    mainChat = conversation;
+    moreConversations = [side];
+    assistantExtra = { main_background_folded: folded };
+    // the third is supervised by another conversation than the one that opened it: its heading names the supervisor
+    moreTodos = [decision("side-review", "side-chat"), decision("gone-review", "gone-chat"), decision("handed-review", "side-chat", "gone-chat")];
+    await act(async () => refresh());
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const row = needsRow("side-review");
+    expect(row).not.toBeNull();
+    const gone = needsRow("gone-review");
+    const handed = needsRow("handed-review");
+    expect(sources(handed)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+    if (folded) {
+      expect(row.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("side-chat");
+      expect(sources(row)).toHaveLength(0);
+      expect(sources(gone)).toHaveLength(0);
+      expect(handed.closest("[data-needs-supervisor]")?.getAttribute("data-needs-supervisor")).toBe("gone-chat");
+    } else {
+      expect(row.closest("[data-needs-supervisor]")).toBeNull();
+      expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: shortName }));
+      // a conversation the page knows nothing of: the groups' word, and nothing to open
+      const unknown = sources(gone)[0];
+      expect(unknown?.textContent).toBe(t("assistant-tasks.source_from", { name: t("assistant-tasks.needs_group_another") }));
+      expect(unknown?.getAttribute("role")).toBeNull();
+    }
+  });
+
+  it("labels a verification the main chat opened in the conversation supervising it", async () => {
+    mainChat = "main-chat";
+    moreTodos = [{
+      id: "verify-from-main", title: "Check the main chat's work", quiet: true, origin: "main-chat", created_at: at, updated_at: at,
+      supervision: { state: "user_check", supervisor: conversation },
+      ask: { verdict: "Please verify the result", asked_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 },
+    }];
+    await act(async () => refresh());
+    await act(async () => entry("needs").click());
+    const row = needsRow("verify-from-main");
+    expect(row.closest("[data-needs-supervisor]")).toBeNull();
+    expect(sources(row)[0]?.textContent).toBe(t("assistant-tasks.source_from", { name: t("sidebar.main_chat") }));
+  });
+
+  it.each([true, false])("surfaces a cross-direction card-less review-only needs_user task with its direction name and review reason (folded=%s)", async (folded) => {
+    mainChat = conversation;
+    assistantExtra = { main_background_folded: folded };
+    moreTodos = [{
+      id: "dir-nocard-review",
+      title: "Approve 50% traffic switch",
+      origin: conversation,
+      quiet: true,
+      effective_direction_id: "dir-release",
+      effective_direction_name: "Release Pipeline",
+      created_at: at,
+      updated_at: at,
+      supervision: {
+        supervisor: "dir-release",
+        state: "needs_user",
+        reviews: [{ at, verdict: "needs_user", reason: "Supervisor escalated without a chat card" }],
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    }];
+    await act(async () => refresh());
+    expect(entry("needs").textContent).toBe(`${label.needs}1`);
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    const row = needsRow("dir-nocard-review");
+    expect(row).not.toBeNull();
+    expect(row.textContent).toContain("Supervisor escalated without a chat card");
+    if (folded) {
+      const group = row.closest('[data-needs-supervisor="dir-release"]')!;
+      expect(group).not.toBeNull();
+      expect(group.getAttribute("aria-label")).toBe("Release Pipeline");
+      expect(group.querySelector("h3")?.textContent).toBe("Release Pipeline");
+    } else {
+      expect(row.closest("[data-needs-supervisor]")).toBeNull();
+      const pill = row.querySelector('[data-needs-direction="dir-release"]');
+      expect(pill?.textContent).toBe("Release Pip…");
+      expect(pill?.getAttribute("title")).toBe("Release Pipeline");
     }
   });
 });

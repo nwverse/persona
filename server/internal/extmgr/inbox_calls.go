@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -89,10 +90,13 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 	var err error
 	switch p.AppID + " " + p.Method {
 	case assistantwire.AppInbox + " " + assistantwire.InboxCollect:
-		var a struct {
-			Round string `json:"round"`
-		}
+		var a assistantwire.InboxCollectRequest
 		if err = json.Unmarshal(p.Params, &a); err == nil {
+			if a.LarkReplay != nil {
+				err = h.replayLarkInbox(ctx, *a.LarkReplay)
+				out = map[string]any{}
+				break
+			}
 			round := roundFull
 			switch a.Round {
 			case assistantwire.RoundPoll:
@@ -120,6 +124,29 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxMessagePolicy:
 		out = map[string]bool{"sender_identity": true}
+	case assistantwire.AppInbox + " " + assistantwire.InboxChatTitle:
+		var a assistantwire.InboxChatTitleParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			var res assistantwire.InboxChatTitleResult
+			if h.connectors != nil && h.connectors.Enabled(a.Source) {
+				if reader, ok := connector.ChatTitleReaderOf(h.connectorOf(a.Source)); ok {
+					if title, lookupErr := reader.ChatTitle(ctx, a.Target); lookupErr == nil {
+						res.Title = strings.TrimSpace(title)
+					}
+				}
+			}
+			out = res
+		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundPrepare:
+		var a assistantwire.InboxOutboundPrepareParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.outboundPrepare(ctx, a)
+		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundSend:
+		var a assistantwire.InboxOutboundSendParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.outboundSend(ctx, a)
+		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxReplyMail:
 		var a struct {
 			assistantwire.InboxMailRef
@@ -159,9 +186,19 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 			if a.SenderIdentity != "" && (a.Source != "larkcli" || a.SenderIdentity != "bot" && a.SenderIdentity != "user") {
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
+			var messageRef string
 			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, a.Source, func(ctx context.Context) error {
-				return in.Reply(connectorwire.WithSendIdentity(ctx, a.SenderIdentity), a.Reply)
+				rctx := connectorwire.WithSendIdentity(ctx, a.SenderIdentity)
+				if ri, ok := in.(connector.RefInbox); ok {
+					var refErr error
+					messageRef, refErr = ri.ReplyRef(rctx, a.Reply)
+					return refErr
+				}
+				return in.Reply(rctx, a.Reply)
 			})
+			if err == nil && !sent.Already {
+				sent.MessageRef = proto.CleanMessageRef(messageRef)
+			}
 			out = sent
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxSettle:

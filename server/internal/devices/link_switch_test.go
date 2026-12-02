@@ -257,6 +257,9 @@ func newLSHarness(t *testing.T, o lsOptions) *lsHarness {
 	}
 	mustWrite(t, filepath.Join(root, "linger", me.Username), "", 0o644)
 	mustWrite(t, filepath.Join(h.binOf, "personad"), "#!/bin/sh\nexit 0\n", 0o755)
+	// The probe asks uname what the computer is: answer as the Linux x86_64 computer h.node describes, whatever runs
+	// the test (the mac and riscv refusal cases write their own).
+	mustWrite(t, filepath.Join(h.stubs, "uname"), "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo x86_64;; esac\n", 0o755)
 	mustWrite(t, filepath.Join(h.stubs, "systemctl"), "#!/bin/sh\nif [ -e \"$HOME/.no-systemd\" ]; then exit 1; fi\nexit 0\n", 0o755)
 	mustWrite(t, h.pkg, o.stub, 0o755)
 	h.node = &testNode{info: &proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Home: "/home/me",
@@ -1647,7 +1650,10 @@ func TestLinkSwitchRefusesUnsafePermissions(t *testing.T) {
 // no link can come, so the rollback starts without waiting for one. One that paired, or whose ssh failed, may still
 // connect and is waited for.
 func TestLinkSwitchInstallerThatNeverPairedFailsAtOnce(t *testing.T) {
-	const connect = 4 * time.Second
+	// The cases that wait sit out the link's whole time; the ones that must not are given one far longer than the
+	// switch takes up to its rollback (probe, staging, the installer: real processes a loaded runner can take
+	// seconds for), so "it did not wait" is told from "it waited" without timing how fast the machine is (#18703).
+	const connect, never = 4 * time.Second, time.Minute
 	for _, c := range []struct {
 		name  string
 		setup func(h *lsHarness)
@@ -1662,6 +1668,10 @@ func TestLinkSwitchInstallerThatNeverPairedFailsAtOnce(t *testing.T) {
 		{"the installer, after pairing", func(h *lsHarness) { mustWrite(t, filepath.Join(h.home, ".fail-install"), "", 0o644) }, true, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			connect := connect
+			if !c.wait {
+				connect = never
+			}
 			h := newLSHarness(t, lsOptions{setup: func(h *lsHarness) {
 				h.d.switches.times.Connect = connect
 				c.setup(h)
@@ -1669,7 +1679,7 @@ func TestLinkSwitchInstallerThatNeverPairedFailsAtOnce(t *testing.T) {
 			begun := time.Now()
 			h.start()
 			var took time.Duration // until the rollback began
-			eventually(t, 30*time.Second, "the rollback begins", func() bool {
+			eventually(t, connect+30*time.Second, "the rollback begins", func() bool {
 				r := h.d.linkSwitchRecordOf("box")
 				took = time.Since(begun)
 				return r != nil && (r.Phase == proto.LinkSwitchPhaseRollingBack || r.finished())

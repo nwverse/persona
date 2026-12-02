@@ -46,6 +46,7 @@ type logicalInput struct {
 	Method    string               `json:"method"`
 	Params    map[string]any       `json:"params"`
 	Transport *devicewire.NodeCall `json:"transport,omitempty"`
+	Wake      *routedWake          `json:"card_wake,omitempty"`
 }
 type segmentTarget struct {
 	Registered        bool   `json:"registered"`
@@ -64,7 +65,7 @@ func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (
 	if err := s.launcherScopeErr(ctx, machine, launcher); err != nil {
 		return target, err
 	}
-	raw, err := s.logicalPhysical(ctx, machine, "assistant.segment.check", map[string]any{"launcher": launcher})
+	raw, err := s.logicalPhysical(switchProtocolPhysical(ctx, 0), machine, "assistant.segment.check", map[string]any{"launcher": launcher})
 	if err != nil {
 		return target, err
 	}
@@ -296,6 +297,9 @@ func (s *Service) beginLogicalSwitch(ctx context.Context, machine, id string, p 
 	if err != nil {
 		return nil, err
 	}
+	if health, bad := s.launcherUnusable(ctx, p.MachineID, p.Launcher); bad {
+		return nil, s.logicalUnhealthyTargetRefusal(ctx, p.MachineID, p.Launcher, health)
+	}
 	p.ConfigDir, err = s.conversationSwitchConfigDir(ctx, target.Engine, p.ConfigDir)
 	if err != nil {
 		return nil, err
@@ -389,6 +393,7 @@ const logicalSweepAdvanceLimit = 4
 // The loop is independent of the switch-enable setting: disabling new switches
 // must not strand existing routing, queued messages or deferred closures.
 func (s *Service) logicalSweep(ctx context.Context) {
+	ctx = db.Background(ctx) // the manager's own work: the background pool (#18578)
 	st, ok := s.store().(logicalSwitchStore)
 	if !ok {
 		return
@@ -423,7 +428,7 @@ func (s *Service) logicalSweep(ctx context.Context) {
 			continue
 		}
 		closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err = s.logicalPhysical(closeCtx, candidate.MachineID, "session.close", map[string]any{"session_id": candidate.SessionID})
+		_, err = s.logicalPhysical(switchProtocolPhysical(closeCtx, 0), candidate.MachineID, "session.close", map[string]any{"session_id": candidate.SessionID})
 		cancel()
 		if err == nil {
 			_ = st.ConversationPreparedCandidateDone(ctx, candidate.MachineID, candidate.SessionID)
@@ -489,7 +494,7 @@ func (s *Service) logicalSweep(ctx context.Context) {
 	}
 	for _, key := range closures {
 		closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err = s.logicalPhysical(closeCtx, key[0], "session.close", map[string]any{"session_id": key[1]})
+		_, err = s.logicalPhysical(switchProtocolPhysical(closeCtx, 0), key[0], "session.close", map[string]any{"session_id": key[1]})
 		cancel()
 		if err == nil {
 			_ = st.ConversationClosureDone(ctx, key[0], key[1])
@@ -658,11 +663,21 @@ func (s *Service) restoreLogicalSource(ctx context.Context, c *db.LogicalConvers
 			case <-time.After(200 * time.Millisecond):
 			}
 		}
-		if _, err = s.logicalPhysical(ctx, a.MachineID, "assistant.segment.restore", map[string]any{"session_id": a.SessionID}); err == nil {
+		if _, err = s.logicalPhysical(switchProtocolPhysical(ctx, c.Epoch), a.MachineID, "assistant.segment.restore", map[string]any{"session_id": a.SessionID}); err == nil {
 			return
 		}
 	}
 	s.logf("assistant: %s/%s keeps its retirement until its next send: %v", c.MachineID, short(c.SessionID), err)
+}
+
+// sealLogicalSource tells the node of a segment an activation retired that the conversation moved on to epoch: from
+// then on it refuses a restore or a send from an earlier epoch (its MinSegmentEpoch), such as one a manager paused
+// past its lease's TTL sends late. Best effort: a node from before treats it as the retire it already applied, and
+// an unreachable node keeps the retirement mark, which refuses sends anyway.
+func (s *Service) sealLogicalSource(ctx context.Context, source conversationlog.Segment, epoch int64) {
+	sealCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, _ = s.logicalPhysical(switchProtocolPhysical(sealCtx, epoch), source.MachineID, "assistant.segment.retire", map[string]any{"session_id": source.SessionID, "superseded_at_epoch": epoch})
 }
 
 func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation) error {
@@ -681,7 +696,7 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 	for _, seg := range c.Segments {
 		if seg.ClosePending {
 			closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_, err := s.logicalPhysical(closeCtx, seg.MachineID, "session.close", map[string]any{"session_id": seg.SessionID})
+			_, err := s.logicalPhysical(switchProtocolPhysical(closeCtx, 0), seg.MachineID, "session.close", map[string]any{"session_id": seg.SessionID})
 			cancel()
 			if err == nil {
 				_ = st.ConversationSegmentClosed(ctx, seg.ID)
@@ -716,13 +731,16 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 				if err != nil {
 					return err
 				}
-				handoff, err = json.Marshal(h)
+				handoff, err = json.Marshal(boundLogicalHandoffSummary(h))
 				if err != nil {
 					return err
 				}
 			}
 			if err = st.PutConversationHandoff(ctx, c.MachineID, c.SessionID, op.OperationID, handoff); err != nil {
 				return err
+			}
+			if source, fallback := handoffSummaryMeta(handoff); source != "" || fallback != "" {
+				s.recordConversationSwitchSummary(ctx, c.MachineID, c.SessionID, op.OperationID, source, fallback)
 			}
 		}
 		method := "assistant.segment.receipt"
@@ -771,7 +789,7 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 			return err
 		}
 		if targetSession == "" {
-			raw, err := s.logicalPhysical(ctx, p.MachineID, method, params)
+			raw, err := s.logicalPhysical(switchProtocolPhysical(ctx, c.Epoch), p.MachineID, method, params)
 			if err != nil {
 				// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
 				// a definite failure of the initial prepare can reject it here.
@@ -860,7 +878,7 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 			}
 		}
 		if source, ok := c.Active(); ok {
-			_, err := s.logicalPhysical(ctx, source.MachineID, "assistant.segment.retire", map[string]any{"session_id": source.SessionID})
+			_, err := s.logicalPhysical(switchProtocolPhysical(ctx, c.Epoch), source.MachineID, "assistant.segment.retire", map[string]any{"session_id": source.SessionID, "operation_id": op.OperationID})
 			if err != nil && !errors.Is(err, apierr.ErrOffline) && !errors.Is(busError(err), apierr.ErrOffline) && !errors.Is(busError(err), rpc.ErrClosed) {
 				// The retire may still have landed on the node.
 				s.restoreAfterCancelledRetire(ctx, st, c.MachineID, c.SessionID, op.OperationID)
@@ -873,12 +891,20 @@ func (s *Service) advanceLogicalConversation(ctx context.Context, st logicalSwit
 			}
 			return err
 		}
+		retiredEpoch := c.Epoch
+		source, hadSource := c.Active()
 		var err error
 		c, err = st.LogicalConversation(ctx, c.MachineID, c.SessionID)
 		if err != nil {
 			return err
 		}
+		if hadSource && c != nil {
+			s.sealLogicalSource(ctx, source, retiredEpoch+1)
+		}
 		s.logicalRebind(ctx, c)
+		if c != nil && s.supervises(ctx, c.SessionID) {
+			s.syncAgyIdleCompactionToNodes(ctx)
+		}
 	}
 	if c == nil {
 		return nil
@@ -1038,6 +1064,15 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 	if queued.Transport != nil {
 		ctx = context.WithValue(ctx, logicalTransportKey{}, *queued.Transport)
 	}
+	if queued.Method == DeviceAssistantSend && queued.Wake == nil {
+		queued.Wake, err = s.queuedRoutedWake(ctx, c.SessionID, queued.Params)
+		if err != nil {
+			return err
+		}
+	}
+	if queued.Wake != nil {
+		ctx = context.WithValue(ctx, routedWakeKey{}, *queued.Wake)
+	}
 	if err = s.putSupervisionInstructions(ctx, c.MachineID, c.SessionID, queued.Params); err != nil {
 		return err
 	}
@@ -1085,24 +1120,36 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		text, _ := queued.Params["text"].(string)
 		queued.Params["text"] = renderLogicalHandoff(string(s.lang(ctx)), h, text)
 	}
+	// Claim -> lease -> RPC -> settle (#18578): the input_drain lease fences activation and the input's expiry while
+	// it goes, and no transaction is open during the node call.
 	var sendErr error
-	err = st.WithConversationEpoch(ctx, c.MachineID, c.SessionID, c.Epoch, func(current *db.LogicalConversation) error {
+	lease, current, err := s.acquireLogicalLease(ctx, st, c.MachineID, c.SessionID, c.Epoch, db.LeaseInputDrain, queued.Method, input.ClientMsgID, false)
+	if err != nil {
+		return err
+	}
+	err = func() error {
+		defer lease.release()
 		active, ok := current.Active()
 		if !ok || active.ID != a.ID {
 			return db.ErrConversationEpoch
 		}
-		valid, err := delivery.ConversationInputClaimCurrent(ctx, c.MachineID, c.SessionID, c.Epoch, *input)
+		valid, err := delivery.ConversationInputClaimCurrent(lease.ctx, c.MachineID, c.SessionID, c.Epoch, *input)
 		if err != nil {
 			return err
 		}
 		if !valid {
 			return db.ErrConversationEpoch
 		}
-		if vanishedActiveTarget && current.Switch != nil && current.Switch.Phase == "active" && s.physicalSegmentMissing(ctx, active) {
+		if err := s.checkRoutedWake(lease.ctx, queued.Method); err != nil {
+			// Withdrawal is independent of the activated target's ability to receive input.
+			dispatched, sendErr = true, err
+			return nil
+		}
+		if vanishedActiveTarget && current.Switch != nil && current.Switch.Phase == "active" && s.physicalSegmentMissing(lease.ctx, active) {
 			return logicalRefusal(ctx, "unavailable")
 		}
 		if logicalSourceMayBeRetired(current) {
-			if _, err := s.logicalPhysical(ctx, a.MachineID, "assistant.segment.restore", map[string]any{"session_id": a.SessionID}); err != nil {
+			if _, err := s.logicalPhysical(lease.physical(), a.MachineID, "assistant.segment.restore", map[string]any{"session_id": a.SessionID}); err != nil {
 				return err
 			}
 		}
@@ -1111,26 +1158,26 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 			if !ok {
 				return logicalRefusal(ctx, "unavailable")
 			}
-			if err := marker.MarkConversationSegmentDispatched(ctx, c.MachineID, c.SessionID, active.ID); err != nil {
+			if err := marker.MarkConversationSegmentDispatched(lease.ctx, c.MachineID, c.SessionID, active.ID); err != nil {
 				return err
 			}
 		}
 		dispatched = true
-		_, sendErr = s.logicalPhysical(ctx, a.MachineID, queued.Method, cloneLogicalParams(queued.Params, a))
+		_, sendErr = s.logicalPhysical(lease.physical(), a.MachineID, queued.Method, cloneLogicalParams(queued.Params, a))
 		return nil
-	})
+	}()
 	if err != nil {
 		return err
 	}
 	outcome := "accepted"
 	if sendErr != nil {
 		outcome = "in_doubt"
-		if logicalNotTaken(sendErr) {
+		if errors.Is(sendErr, errStandalonePermissionStale) || logicalNotTaken(sendErr) {
 			outcome = "rejected"
 		}
 	}
 	operation := ""
-	if c.Switch != nil {
+	if c.Switch != nil && !errors.Is(sendErr, errStandalonePermissionStale) {
 		operation = c.Switch.OperationID
 	}
 	if err = delivery.ResolveClaimedConversationDelivery(ctx, c.MachineID, c.SessionID, c.Epoch, *input, operation, outcome); err != nil {
@@ -1240,9 +1287,14 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 		// degrade to a partial handoff carrying any persisted summary instead of blocking failover.
 		if a, ok := c.Active(); ok && (errors.Is(busError(err), apierr.ErrOffline) || errors.Is(busError(err), rpc.ErrClosed) || s.machinePhysicallyOffline(ctx, a.MachineID)) {
 			h.Partial = true
+			h.SummarySource = proto.HandoffSummaryNone
+			h.SummaryFallback = "source machine offline"
 			if history, ok := s.store().(conversationHistoryStore); ok {
 				if source, herr := history.ConversationHistory(ctx, a.MachineID, a.SessionID); herr == nil && source != nil && source.SummaryKnown {
 					h.Summary = strings.TrimSpace(source.Summary)
+					if h.Summary != "" {
+						h.SummarySource = proto.HandoffSummaryPersisted
+					}
 				}
 			}
 			return h, nil
@@ -1264,20 +1316,24 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 			}
 			if source != nil && source.SummaryKnown && strings.TrimSpace(source.Summary) != "" {
 				h.Summary = source.Summary
+				h.SummarySource = proto.HandoffSummaryPersisted
 				return h, nil
 			}
 		}
 	}
 	// The source engine's own compaction result is always preferred. The logical
-	// handoff already reads persisted summaries; ask its active source once too.
+	// handoff already reads persisted summaries; ask its active source live once too,
+	// bypassing any stale empty database summary cache.
 	if a, ok := c.Active(); ok {
 		var source mainHandoff
-		if err = s.physicalHistoryCall(ctx, a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil && strings.TrimSpace(source.Summary) != "" {
+		if err = s.physicalHistoryCall(withLiveHistoryRead(ctx), a.MachineID, DeviceAssistantHandoff, map[string]any{"session_id": a.SessionID}, &source); err == nil && strings.TrimSpace(source.Summary) != "" {
 			h.Summary = source.Summary
+			h.SummarySource = proto.HandoffSummaryRuntime
 			return h, nil
 		}
 	}
 	if len(h.Recent) == 0 {
+		h.SummarySource = proto.HandoffSummaryNone
 		return h, nil
 	}
 	page, err := s.logicalHistoryPage(ctx, st, c, historyParams{Limit: 500, LazyImages: true})
@@ -1327,9 +1383,22 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalSwitchStor
 	return h, nil
 }
 
+// logicalHandoffSummaryMaxBytes keeps the generated continuation summary to one bounded page even if a model
+// ignores its output-token budget. Recent turns retain their own existing collection bounds.
+const logicalHandoffSummaryMaxBytes = 12000
+
+func boundLogicalHandoffSummary(h mainHandoff) mainHandoff {
+	if len(h.Summary) > logicalHandoffSummaryMaxBytes {
+		h.Summary = clipUTF8Bytes(h.Summary, logicalHandoffSummaryMaxBytes)
+		h.Partial = true
+	}
+	return h
+}
+
 // logicalSummaryTimeout bounds the one attempt a switch makes at a new handoff summary. The summary is a nicety: a
-// switch never waits on the knowledge-processing model past it. A variable so tests can shorten it.
-var logicalSummaryTimeout = 20 * time.Second
+// switch never waits on the knowledge-processing model past it, while giving large histories enough room to finish.
+// A variable so tests can shorten it.
+var logicalSummaryTimeout = 60 * time.Second
 
 // summarizeLogicalHandoff asks run once, within logicalSummaryTimeout, for the handoff's summary. The switch never
 // depends on that model: when it is paused, not set up, fails, answers nothing or does not answer in time, the
@@ -1342,14 +1411,24 @@ func summarizeLogicalHandoff(ctx context.Context, h mainHandoff, previousSummary
 	result, err := waitLogicalSummary(ctx, run)
 	if err == nil && strings.TrimSpace(result.Text) != "" {
 		h.Summary = result.Text
+		h.SummarySource = proto.HandoffSummaryModel
+		h.SummaryFallback = ""
+		h = boundLogicalHandoffSummary(h)
 		return h, "", nil
 	}
 	if ctx.Err() != nil {
 		return h, "", ctx.Err()
 	}
+	fallback := logicalSummaryFallback(err)
 	h.Summary = previousSummary
+	if strings.TrimSpace(previousSummary) != "" {
+		h.SummarySource = proto.HandoffSummaryPrevious
+	} else {
+		h.SummarySource = proto.HandoffSummaryNone
+	}
+	h.SummaryFallback = fallback
 	h.Partial = true
-	return h, logicalSummaryFallback(err), nil
+	return h, fallback, nil
 }
 
 // logicalSummaryFallback says, for the log, why a handoff went without a new summary.
@@ -1396,4 +1475,50 @@ func logicalNodeOperation(c *db.LogicalConversation, operation string) string {
 	data, _ := json.Marshal([3]string{c.MachineID, c.SessionID, operation})
 	digest := sha256.Sum256(data)
 	return "segment-" + hex.EncodeToString(digest[:])
+}
+
+func (s *Service) healthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	b := &s.health
+	b.mu.Lock()
+	s.healthLoadLocked(ctx)
+	var names []string
+	seen := map[string]bool{exclude: true}
+	for _, r := range b.recs {
+		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
+			continue
+		}
+		if r.State == healthOK && !r.unusable() {
+			seen[r.Launcher] = true
+			names = append(names, r.Launcher)
+		}
+	}
+	b.mu.Unlock()
+	slices.Sort(names)
+	if len(names) > 3 {
+		names = names[:3]
+	}
+	return names
+}
+
+func (s *Service) logicalUnhealthyTargetRefusal(ctx context.Context, machine, launcher string, health LauncherHealth) error {
+	lang := i18n.From(ctx)
+	reason := ""
+	if detail := strings.TrimSpace(clip(oneLine(health.Error), 120)); detail != "" {
+		reason = " (" + detail + ")"
+	}
+	args := i18n.Args{
+		"launcher": launcher,
+		"state":    health.State,
+		"reason":   reason,
+	}
+	key := "assistant-conversation_segments.target_unhealthy"
+	if alts := s.healthyLauncherAlternatives(ctx, machine, launcher); len(alts) > 0 {
+		args["alternatives"] = strings.Join(alts, ", ")
+		key = "assistant-conversation_segments.target_unhealthy_alternatives"
+	}
+	return &rpc.Error{
+		Code:    CodeBadRequest,
+		Message: i18n.T(lang, key, args),
+		Data:    json.RawMessage(`{"delivered":"none","reason":"launcher_unhealthy"}`),
+	}
 }
