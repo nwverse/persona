@@ -4897,8 +4897,8 @@ struct Index {
         this.finishComputerFullscreen(); this.computerReturnOrientation = undefined;
       } if (this.pendingInboxHandoff === this.childKey(name, param)) this.pendingInboxHandoff = ''; if (this.activeChild === this.childKey(name, param)) { this.activeChild = ''; this.dismissChatActions(); } if ((name === 'session' || name === 'conversation') && this.routeRow(param).key() === this.detailModel.selected.key()) this.detailModel.hideConversation(false); if (name === 'assistant') this.detailModel.watchDecisions(false); if (name === 'tools') this.detailModel.releaseTerminal(); })
       .onBackPressed((): boolean => {
-        if (this.immersiveComputer(name, param)) { this.exitComputerFullscreen(); return true; }
         if (this.dismissTopOverlay()) return true;
+        if (this.immersiveComputer(name, param)) { this.exitComputerFullscreen(); return true; }
         if (this.returnToPhoneSettings()) return true;
         if (this.pendingInboxHandoff === this.childKey(name, param)) this.pendingInboxHandoff = '';
         this.phoneBack();

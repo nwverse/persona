@@ -958,8 +958,8 @@ export struct SettingsPage {
               DeviceMark({ family: this.selectedPlatform.family, fallback: Symbols.machine })
                 .id('machines.os.' + (this.selectedPlatform.family || 'unknown'))
               Column({ space: Tokens.fine }) {
-                Text(tr('platform')).fontSize(Tokens.body).fontColor(Colors.ink)
-                if (this.selectedPlatform.detail) Text(this.selectedPlatform.detail).fontSize(Tokens.meta).fontColor(Colors.secondary)
+                Text(tr('platform')).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink)
+                if (this.selectedPlatform.detail) Text(this.selectedPlatform.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             }.width('100%').padding(Tokens.page)
           }
