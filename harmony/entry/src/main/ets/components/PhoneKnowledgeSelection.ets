@@ -352,6 +352,7 @@ export struct PhoneKnowledgeSelection {
       Search({value:this.query,placeholder:tr('search')})
         .textFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)})
         .placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)})
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
         .maxFontScale(Tokens.typeMaxScale('bodyUi')).onChange((v:string)=>this.query=v).id('settings.knowledge.search')
       this.note(tr(this.kind==='chat' ? 'ks_list_chats' : 'ks_list_docs'))
       if (this.form.pickerBusy) LoadingProgress().width(24).height(24)

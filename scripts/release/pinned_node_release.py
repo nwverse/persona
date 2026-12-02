@@ -17,6 +17,19 @@ from node_artifacts import verify_binary
 
 NODE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
 COMMIT_RE = re.compile(r'[0-9a-f]{40}')
+# Production builds are minted by hub_release.py as strftime('%Y%m%d%H%M'),
+# i.e. a 12-digit decimal string, and build_hub_release.validate_inputs enforces
+# isinstance(build, str) with this same pattern. Integer builds only appear in
+# unit fixtures/legacy receipts; manager_manifest normalizes both via str().
+BUILD_RE = re.compile(r'[0-9]{12}')
+
+
+def _valid_receipt_build(raw):
+    if isinstance(raw, bool):
+        return False
+    if isinstance(raw, int):
+        return 10**11 <= raw <= 10**12 - 1
+    return isinstance(raw, str) and bool(BUILD_RE.fullmatch(raw))
 
 
 def _valid_executable(raw):
@@ -45,7 +58,7 @@ def validated_artifact(directory, commit):
     receipt = json.loads((directory / 'worker-receipt.json').read_text())
     if (not isinstance(receipt, dict) or receipt.get('sha') != commit
             or receipt.get('scope') != 'manager' or receipt.get('result') != 'validated'
-            or type(receipt.get('build')) is not int):
+            or not _valid_receipt_build(receipt.get('build'))):
         raise ValueError('An existing complete manager validation receipt is required; no rebuild is permitted')
     manifest = manager_manifest(directory, commit, receipt.get('build'))
     if manifest is None:

@@ -706,3 +706,111 @@ func TestOfficeCLIAndOOXMLEdges(t *testing.T) {
 		}
 	}
 }
+
+func TestDocxNestedOrderedListStart(t *testing.T) {
+	md := "- Outer bullet\n\n" +
+		"  5. Fifth item\n" +
+		"  6. Sixth item\n\n" +
+		"     9. Ninth sub-item\n\n" +
+		"3. Top-level third\n\n" +
+		"   7. Nested seventh\n"
+
+	data, err := Docx([]byte(md), t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parts(t, data)
+
+	var numbering struct {
+		Abstract []struct {
+			ID     int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main abstractNumId,attr"`
+			Levels []struct {
+				Ilvl  int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main ilvl,attr"`
+				Start struct {
+					Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+				} `xml:"start"`
+			} `xml:"lvl"`
+		} `xml:"abstractNum"`
+		Nums []struct {
+			ID       int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main numId,attr"`
+			Abstract struct {
+				Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+			} `xml:"abstractNumId"`
+		} `xml:"num"`
+	}
+	if err := xml.Unmarshal([]byte(p["word/numbering.xml"]), &numbering); err != nil {
+		t.Fatalf("unmarshal numbering.xml: %v", err)
+	}
+
+	absByNum := map[int]int{}
+	for _, n := range numbering.Nums {
+		absByNum[n.ID] = n.Abstract.Val
+	}
+	startOf := map[[2]int]int{}
+	for _, a := range numbering.Abstract {
+		for _, lvl := range a.Levels {
+			startOf[[2]int{a.ID, lvl.Ilvl}] = lvl.Start.Val
+		}
+	}
+
+	var doc struct {
+		Body struct {
+			Paras []struct {
+				PPr struct {
+					NumPr *struct {
+						Ilvl struct {
+							Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+						} `xml:"ilvl"`
+						NumID struct {
+							Val int `xml:"http://schemas.openxmlformats.org/wordprocessingml/2006/main val,attr"`
+						} `xml:"numId"`
+					} `xml:"numPr"`
+				} `xml:"pPr"`
+				Runs []struct {
+					T string `xml:"t"`
+				} `xml:"r"`
+			} `xml:"p"`
+		} `xml:"body"`
+	}
+	if err := xml.Unmarshal([]byte(p["word/document.xml"]), &doc); err != nil {
+		t.Fatalf("unmarshal document.xml: %v", err)
+	}
+
+	want := map[string]struct{ ilvl, start int }{
+		"Fifth item":      {ilvl: 1, start: 5},
+		"Sixth item":      {ilvl: 1, start: 5},
+		"Ninth sub-item":  {ilvl: 2, start: 9},
+		"Top-level third": {ilvl: 0, start: 3},
+		"Nested seventh":  {ilvl: 1, start: 7},
+	}
+	seen := map[string]bool{}
+	for _, para := range doc.Body.Paras {
+		var text strings.Builder
+		for _, r := range para.Runs {
+			text.WriteString(r.T)
+		}
+		key := text.String()
+		w, ok := want[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		if para.PPr.NumPr == nil {
+			t.Fatalf("%q missing numPr", key)
+		}
+		if para.PPr.NumPr.Ilvl.Val != w.ilvl {
+			t.Fatalf("%q ilvl = %d, want %d", key, para.PPr.NumPr.Ilvl.Val, w.ilvl)
+		}
+		absID, ok := absByNum[para.PPr.NumPr.NumID.Val]
+		if !ok {
+			t.Fatalf("%q unknown numId %d", key, para.PPr.NumPr.NumID.Val)
+		}
+		if got := startOf[[2]int{absID, w.ilvl}]; got != w.start {
+			t.Fatalf("%q (numId=%d abstractNumId=%d ilvl=%d) start = %d, want %d",
+				key, para.PPr.NumPr.NumID.Val, absID, w.ilvl, got, w.start)
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("matched %d/%d items: %v", len(seen), len(want), seen)
+	}
+}

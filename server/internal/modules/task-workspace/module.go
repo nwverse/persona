@@ -14,7 +14,7 @@ import (
 //go:embed module.json
 var manifest []byte
 
-// Module contributes the Task Workspace board, configuration, and capability and readiness probes.
+// Module contributes the Task Workspace board, configuration, orchestration and probes.
 type Module struct{}
 
 func (Module) Info() modapi.Info {
@@ -53,28 +53,27 @@ func (m Module) Register(h modapi.Host) error {
 		}
 	}
 	var config modapi.WorkspaceConfigPort
+	var orchestration modapi.WorkspaceOrchestrationPort
 	if todos != nil {
 		config = todos.WorkspaceConfig()
+		orchestration = todos.WorkspaceOrchestration()
 	}
-	for _, route := range configRoutes(config) {
-		pattern := route.method + " " + modapi.TaskWorkspacePath + route.path
-		if err := h.AddHubRoute(pattern, ownerRoute(func(w http.ResponseWriter, r *http.Request) {
-			if config == nil {
-				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-				return
-			}
-			if config.CheckTarget(w, r) {
-				route.handle(w, r)
-			}
-		})); err != nil {
-			return err
-		}
+	if err := addWorkspaceRoutes(h, config, configRoutes(config)); err != nil {
+		return err
 	}
+	if err := addWorkspaceRoutes(h, orchestration, orchestrationRoutes(orchestration)); err != nil {
+		return err
+	}
+	var tools []modapi.MCPTool
 	if config != nil {
-		for _, tool := range workspaceTools(config, h.Prompts()) {
-			if err := h.AddMCPTool(tool); err != nil {
-				return err
-			}
+		tools = workspaceTools(config, h.Prompts())
+	}
+	if orchestration != nil {
+		tools = append(tools, orchestrationTools(orchestration, h.Prompts())...)
+	}
+	for _, tool := range tools {
+		if err := h.AddMCPTool(tool); err != nil {
+			return err
 		}
 	}
 	return nil

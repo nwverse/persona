@@ -61,7 +61,7 @@ export struct TaskStartFailureSheet {
   }
   @Builder action(key:string, label:string, prominent:boolean) {
     Button({type:ButtonType.Capsule}) {
-      Text(label).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium)
+      Text(label).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium)
         .fontColor(prominent ? Color.White : Colors.link).maxLines(1)
     }.padding({left:12,right:12}).constraintSize({minWidth:ReadinessStyle.metric(50,62),minHeight:ReadinessStyle.metric(30,37)})
       .backgroundColor(prominent ? Colors.action : Colors.readinessControl)
@@ -143,7 +143,7 @@ export struct TaskStartFailureSheet {
               Row() { this.action('retry',tr('retry'),!this.recovery.alternative) }.layoutWeight(1)
               Row() { this.action('remove',tr('remove'),false) }.layoutWeight(1)
             }.width('100%')
-            if (this.recovery.statusMessage()) Text(tr(this.recovery.statusMessage())).fontSize(13).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).id('task.failure.error')
+            if (this.recovery.statusMessage()) Text(tr(this.recovery.statusMessage())).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).id('task.failure.error')
             if (this.recovery.state==='stale' || this.recovery.state==='unknown')
               Button(tr('refresh')).fontSize(Tokens.typeSize('buttonSecondary', false)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link).backgroundColor(Color.Transparent).enabled(!this.recovery.busy).onClick(()=>this.recovery.refresh()).id('task.failure.refresh')
           }

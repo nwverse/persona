@@ -40,7 +40,7 @@ var (
 	errReviewNotFound  = errors.New("no such review")
 	errMeetingNotReady = errors.New("the review is not ready")
 	errSlotGone        = errors.New("that time is no longer free")
-	errPickInvalid     = errors.New(`choice must be "slot" (with at), "document" or "skip"`)
+	errPickInvalid     = errors.New(`choice must be "slot" (with at), "document", "skip" or "call"`)
 )
 
 func meetingDuration() time.Duration { return meetingMinutes * time.Minute }
@@ -71,9 +71,11 @@ func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 		}
 	}
 	loc := s.port.Location(ctx)
+	m.Call = "" // never kept with the review: what the clock says now
 	if m.State == assistantwire.WeeklyReviewMeetingStateBooked {
 		if t, ok := todoOf(todos, m.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
 			m.At = stamp(t.Due, loc)
+			m.Call = s.callState(ctx, r, m.At)
 		} else {
 			// The to-do is gone (deleted, cancelled, or no longer timed): the meeting is cancelled, and times are
 			// offered again while this is the newest review.
@@ -210,8 +212,14 @@ func (s *service) usualHours(ctx context.Context, loc *time.Location) []int {
 }
 
 // pick applies the owner's pick to review id: a slot books (or moves) the meeting's to-do; document or skip cancels a
-// booked one. It answers the review as a client reads it.
+// booked one; call rings now for the booked one (callNow). It answers the review as a client reads it.
 func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p assistantwire.WeeklyReviewMeetingPick) (assistantwire.WeeklyReview, error) {
+	if p.Choice == assistantwire.WeeklyReviewMeetingChoiceCall {
+		if p.At != "" {
+			return assistantwire.WeeklyReview{}, errPickInvalid
+		}
+		return s.pickCall(ctx, id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, found, err := s.records().review(ctx, id)
@@ -299,6 +307,22 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	}
 	todos, _ = s.port.Todos(ctx) // the booked to-do as it is now; nil on a failure reads them again
 	return s.withMeeting(ctx, r, newest, todos), nil
+}
+
+// pickCall is the owner's Call me now: it rings without holding the records' lock (a ring takes a while), then answers
+// the review as a client reads it, its call ringing.
+func (s *service) pickCall(ctx context.Context, id assistantwire.WeeklyReviewID) (assistantwire.WeeklyReview, error) {
+	r, found, err := s.records().review(ctx, id)
+	if err != nil {
+		return r, err
+	}
+	if !found {
+		return r, errReviewNotFound
+	}
+	if err := s.callNow(ctx, id); err != nil {
+		return r, err
+	}
+	return s.withMeeting(ctx, r, true, nil), nil
 }
 
 // newestReady says whether id is the newest review in the index (the one a meeting is offered for once it is ready;

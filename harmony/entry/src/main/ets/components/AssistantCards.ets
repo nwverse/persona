@@ -882,7 +882,7 @@ export struct AssistantCards {
             .width(36).height(36).responseRegion(ButtonStyles.touchRegion(36)).backgroundColor(Colors.sheetControl).accessibilityText(tr('close')).onClick(() => this.boardOpen=false).id('tasks-board-close')
           Blank()
         }.width('100%')
-      }.width('100%').height(56).padding({left:20,right:20})
+      }.width('100%').constraintSize({minHeight:56}).padding({left:20,right:20,top:8,bottom:8})
       if (!this.boardRows.length) {
         Blank()
         Text(tr('tray_empty_tasks'))
@@ -957,7 +957,7 @@ export struct AssistantCards {
   @Builder pinnedPlanActions(entry:TaskTrayRow, owner:string) {
     Column() {
       Divider().strokeWidth(Tokens.hairline).color(Colors.divider).padding({left:12,right:12})
-      Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
+      Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(8)}}) {
         Button(Wire.rows(entry.data,'tasks').length>1 ? tr('tray_plan_start_many').replace('{count}',String(Wire.rows(entry.data,'tasks').length)) : tr('tray_plan_start'))
           .attributeModifier(ButtonStyles.primary).flexGrow(1).flexShrink(0).id('assistant.plan.start')
           .enabled(this.feed.planCanStart(entry.id) && Wire.rows(entry.data,'tasks').length>0)
@@ -990,7 +990,7 @@ export struct AssistantCards {
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
             .padding({left:12,right:12,top:3,bottom:3}).backgroundColor(Colors.control).borderRadius(Tokens.radiusCard)
-        }.constraintSize({minWidth:50,minHeight:44}).height(44).padding(0).backgroundColor(Color.Transparent)
+        }.constraintSize({minWidth:50,minHeight:44}).padding(0).backgroundColor(Color.Transparent)
           .onClick(() => { this.trayOpen=false; this.boardOpen=true; }).id('action-tray.board')
         Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('15vp').fontColor([Colors.secondary]) }
           .width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('close')).onClick(() => this.trayOpen=false).id('action-tray.close')
@@ -1689,6 +1689,8 @@ export struct AssistantCards {
         .fontColor($r('sys.color.font_secondary'))
       TextInput({ text: task.title, placeholder: tr('title') })
         .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .onChange((value: string) => this.feed.updateEditTask(index, 'title', value))
       if (ids.length > 0) {
         if (!ids.includes(task.machine)) Text(this.machineLabel(task.machine))
@@ -1703,10 +1705,14 @@ export struct AssistantCards {
       } else {
         TextInput({ text: task.machine, placeholder: tr('assistant_feed_machine') })
           .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .onChange((value: string) => this.feed.updateEditTask(index, 'machine', value))
       }
       TextInput({ text: task.cwd, placeholder: tr('assistant_feed_folder') })
         .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .onChange((value: string) => this.feed.updateEditTask(index, 'cwd', value))
       if (task.readonly) Text(tr('read_only'))
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))

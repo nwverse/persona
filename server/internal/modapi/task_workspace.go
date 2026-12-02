@@ -32,6 +32,34 @@ type WorkspaceBoard = assistantwire.TodoBoardProjection
 type WorkspaceManagerID = assistantwire.ManagerID
 type WorkspaceSessionID = wireids.SessionID
 
+type WorkspaceTaskID = assistantwire.TaskID
+type WorkspaceHierarchyLink = assistantwire.WorkspaceHierarchyLink
+type WorkspaceHierarchy = assistantwire.WorkspaceHierarchy
+type WorkspaceSplitRequest = assistantwire.WorkspaceSplitRequest
+type WorkspaceSplitResult = assistantwire.WorkspaceSplitResult
+type WorkspaceMergeRequest = assistantwire.WorkspaceMergeRequest
+type WorkspaceMergeResult = assistantwire.WorkspaceMergeResult
+type WorkspaceWriteConflicts = assistantwire.WorkspaceWriteConflicts
+type WorkspaceMergeTrain = assistantwire.MergeTrainSnapshot
+
+// WorkspaceOrchestrationPort exposes commands over the shared task ledger and projections over saved task facts.
+type WorkspaceOrchestrationPort interface {
+	CheckTarget(http.ResponseWriter, *http.Request) bool
+	WriteError(http.ResponseWriter, error)
+
+	Hierarchy(context.Context, WorkspaceTaskID) (WorkspaceHierarchy, error)
+	// SetParent moves a task in the hierarchy. An empty parent detaches it.
+	SetParent(context.Context, WorkspaceTaskID, WorkspaceTaskID) (WorkspaceHierarchyLink, error)
+	// SplitTask and MergeTasks each commit one topology transaction.
+	SplitTask(context.Context, WorkspaceTaskID, WorkspaceSplitRequest) (WorkspaceSplitResult, error)
+	MergeTasks(context.Context, WorkspaceTaskID, WorkspaceMergeRequest) (WorkspaceMergeResult, error)
+	// WriteConflicts uses current plan assignments. An empty task ID returns all conflicts.
+	WriteConflicts(context.Context, WorkspaceTaskID) (WorkspaceWriteConflicts, error)
+	MergeTrain(context.Context) (WorkspaceMergeTrain, error)
+}
+
+var ErrWorkspaceParentRequired = errors.New("part_of must name a parent task")
+
 // WorkspaceConfigPort edits the selected manager's workspace configuration through its existing owners.
 type WorkspaceConfigPort interface {
 	Manager() WorkspaceManagerID

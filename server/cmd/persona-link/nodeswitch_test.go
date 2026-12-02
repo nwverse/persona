@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -934,4 +935,64 @@ func TestNodeSwitchHandlesResetExecStartAndPrettyPlist(t *testing.T) {
 			t.Fatalf("empty ProgramArguments array returned %q, want empty", got)
 		}
 	})
+}
+
+func TestNodeSwitchMacBundledNodeSymlinksAppBundle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlinks")
+	}
+	f := newFakeEnv(t)
+	f.goos, f.uid = "darwin", 501
+	deviceFiles(t, f, true, false)
+
+	helpersDir := filepath.Join(t.TempDir(), "Persona Link.app", "Contents", "Helpers")
+	if err := os.MkdirAll(helpersDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundledLink := filepath.Join(helpersDir, "persona-link")
+	bundledNode := filepath.Join(helpersDir, "persona-node")
+	if err := os.WriteFile(bundledLink, []byte("#!/bin/sh\n# bundled link\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledNode, []byte("#!/bin/sh\n# bundled node v1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantTarget := bundledNode
+	if resolved, err := filepath.EvalSymlinks(bundledNode); err == nil {
+		wantTarget = resolved
+	}
+	f.exe = func() (string, error) { return bundledLink, nil }
+
+	prev := f.onCommand
+	f.onCommand = func(call string) (string, error) {
+		switch call {
+		case wantTarget + " node-update-check", bundledNode + " node-update-check":
+			return `{"program":"persona-node"}`, nil
+		case "launchctl managername":
+			return "Aqua", nil
+		}
+		return prev(call)
+	}
+	if err := os.MkdirAll(filepath.Dir(f.nodePlistPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.nodePlistPath(), []byte(nodePlist(f.personadBin(), f.nodeLog())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	answering(t, "persona-node")
+
+	if err := nodeCmd(f.env, []string{"switch"}); err != nil {
+		t.Fatalf("node switch failed: %v\n%s", err, f.out)
+	}
+	fi, err := os.Lstat(f.personaNodeBin())
+	if err != nil {
+		t.Fatalf("lstat %s: %v", f.personaNodeBin(), err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("%s was copied as a regular file instead of symlinked into the .app bundle (mode=%v)", f.personaNodeBin(), fi.Mode())
+	}
+	linkTarget, err := os.Readlink(f.personaNodeBin())
+	if err != nil || linkTarget != wantTarget {
+		t.Fatalf("readlink(%s) = (%q, %v), want %q", f.personaNodeBin(), linkTarget, err, wantTarget)
+	}
 }

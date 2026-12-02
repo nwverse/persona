@@ -301,7 +301,7 @@ if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = ios-build ] || [ "$LANE
   if [ "$LANE" != ios-model-picker ] && [ "$LANE" != ios-core-only ]; then
   # Generic device builds compile the actual watch/widget/notification/share
   # dependency graph; do not delete the watch target to accommodate the runner.
-  ci_run 'Unsigned iOS and embedded watch/extensions build' 1800 "${XCODE[@]}" -scheme Persona \
+  ci_run 'Unsigned iOS and embedded watch/extensions build' 2400 "${XCODE[@]}" -scheme Persona \
     -destination 'generic/platform=iOS' -derivedDataPath "$OUTPUT/ios-device" \
     -disableAutomaticPackageResolution "${UNSIGNED[@]}" build 2>&1 | tee "$OUTPUT/ios-device.log"
   # Every Mach-O in the device app (extensions, frameworks, the Watch app) and every architecture: none links CallKit,

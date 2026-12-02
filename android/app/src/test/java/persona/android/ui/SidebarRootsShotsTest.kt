@@ -590,6 +590,7 @@ private fun SidebarRootsHarness(
                     onInbox = { pick(InboxRoute) }, onKnowledge = {}, onTodos = { pick(TodosRoute) },
                     todoCount = 1, showTodos = true, inboxCount = 2, settingsCount = 0, settingsDot = false,
                     settingsBadge = null, pages = emptyList(), onPage = { _ -> }, onRetired = { _ -> },
+                    fullWindowSearch = true,
                     shadedPlace = hosts.current.firstOrNull()?.let { sidebarShadeKey(it) })
             },
             width = if (overlay) persona.android.navigation.PaneSplits.DefaultLeft.dp else 320.dp,

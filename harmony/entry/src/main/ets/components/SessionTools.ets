@@ -1075,11 +1075,11 @@ export struct SessionTools {
     Column() {
       this.folderBar()
       if (this.workspace.trashUndo.length && this.workspace.canEditFiles()) Row({ space: Tokens.gap }) {
-        Text(tr('session_tools_trashed_count').replace('{count}', String(this.workspace.trashUndo.length))).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).layoutWeight(1)
+        Text(tr('session_tools_trashed_count').replace('{count}', String(this.workspace.trashUndo.length))).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).layoutWeight(1)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('session_tools_restore')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_restore', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('session_tools_restore')).bindTips(tr('session_tools_restore')).onClick(() => this.restoreTrash())
       }.padding({ left: Tokens.inset, right: Tokens.inset, bottom: Tokens.gap })
 
-      if (this.transferError) Text(this.transferError).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
+      if (this.transferError) Text(this.transferError).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       if (this.workspace.fileError) Row({space:8}) {
         Text(tr(this.workspace.fileError === 'upstream_error' ? 'phone_directory_read_failed' : this.workspace.fileError)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
         Button(tr('retry'), {buttonStyle:ButtonStyleMode.TEXTUAL}).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link).onClick(() => this.openPath())
@@ -1631,14 +1631,19 @@ export struct SessionTools {
     List() {
       if (this.workspace.gitStashBusy) ListItem() { LoadingProgress().width(28).height(28) }
       if (this.workspace.gitStashError) ListItem() {
-        Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL}).onClick(() => this.workspace.loadGitStashes())
+        Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+          .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .constraintSize({minHeight:Tokens.controlBar})
+          .onClick(() => this.workspace.loadGitStashes())
       }
       ForEach(this.stashRowBindings,(binding:BoundRow<Record<string,Object>>) => {
         ListItem() {
           Row({space:8}) {
             Text('stash@{'+String(Wire.number(binding.value,'index'))+'}').fontSize(Tokens.typeSize('codeBlock', this.isCompact)).minFontScale(Tokens.typeMinScale('codeBlock')).maxFontScale(Tokens.typeMaxScale('codeBlock')).fontFeature(Tokens.tabularNumerals).fontFamily('monospace').fontColor(Colors.secondary)
             Text(Wire.text(binding.value,'message')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink).layoutWeight(1).maxLines(3)
-            Button({type:ButtonType.Circle}) { Text('•••').fontColor(Colors.link) }.width(44).height(44).padding(0)
+            Button({type:ButtonType.Circle}) { Text('•••').fontSize('15vp').minFontScale(1).maxFontScale(1).fontColor(Colors.link) }.width(44).height(44).padding(0)
               .backgroundColor(Color.Transparent).bindMenu(this.gitStashMenu(binding)).accessibilityText(tr('more'))
           }.width('100%').constraintSize({minHeight:48}).padding(8).backgroundColor(Colors.surface)
         }.bindContextMenu(this.gitStashMenu(binding),ResponseType.LongPress).id('session.git.stash.'+Wire.text(binding.value,'oid'))
@@ -1670,10 +1675,16 @@ export struct SessionTools {
   @Builder prCreateForm() {
     Scroll() {
       Column({space:12}) {
-        TextInput({text:this.gitPrTitle,placeholder:tr('title')}).onChange((v:string) => this.gitPrTitle=v).id('session.git.pr.title')
-        TextArea({text:this.gitPrBody,placeholder:tr('session_git_pr_body')}).constraintSize({minHeight:90})
+        TextInput({text:this.gitPrTitle,placeholder:tr('title')})
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .onChange((v:string) => this.gitPrTitle=v).id('session.git.pr.title')
+        TextArea({text:this.gitPrBody,placeholder:tr('session_git_pr_body')})
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .constraintSize({minHeight:90})
           .onChange((v:string) => this.gitPrBody=v).id('session.git.pr.body')
-        TextInput({text:this.gitPrBase,placeholder:tr('session_git_base_branch')}).onChange((v:string) => this.gitPrBase=v).id('session.git.pr.base')
+        TextInput({text:this.gitPrBase,placeholder:tr('session_git_base_branch')})
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .onChange((v:string) => this.gitPrBase=v).id('session.git.pr.base')
         Row() {
           Text(tr('session_git_pr_draft')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({type:ToggleType.Switch,isOn:this.gitPrDraft}).accessibilityText(tr('session_git_pr_draft')).onChange((v:boolean) => this.gitPrDraft=v)
@@ -1818,7 +1829,9 @@ export struct SessionTools {
   @Builder gitSheet() {
     Column({ space: Tokens.gap }) {
       if (this.gitSheetMode === 'commit') {
-        TextArea({ text: this.gitDraftMessage, placeholder: tr('session_tools_commit_message') }).height(Tokens.inputExpanded)
+        TextArea({ text: this.gitDraftMessage, placeholder: tr('session_tools_commit_message') })
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .height(Tokens.inputExpanded)
           .onChange((value: string) => this.gitDraftMessage = value).id('session.git.commit_message')
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('session_tools_commit')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_commit', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('session_tools_commit')).bindTips(tr('session_tools_commit')).enabled(this.workspace.canWriteGit() && !!this.gitDraftMessage.trim() && !this.workspace.gitWriteBusy).onClick(() => this.confirmGitWrite('commit')).id('session.git.commit')
       } else if (this.gitSheetMode === 'branch') {
@@ -1978,14 +1991,14 @@ export struct SessionTools {
 
   @Builder commitInfo(commit: Record<string,Object>) {
     Column({space:this.phoneGitReader ? 8 : 5}) {
-      Text(Wire.text(commit,'subject')).fontSize(this.phoneGitReader ? 17 : 18).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+      Text(Wire.text(commit,'subject')).fontSize(this.phoneGitReader ? Tokens.typeHeading : Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
         .lineHeight(this.phoneGitReader ? String(PhoneStyle.formSize(20.3,27.7,nativeEnvironment.fontScale))+'vp' : undefined)
         .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-      if (Wire.text(commit,'body')) Text(Wire.text(commit,'body')).fontSize(this.phoneGitReader ? 17 : 15)
+      if (Wire.text(commit,'body')) Text(Wire.text(commit,'body')).fontSize(this.phoneGitReader ? Tokens.typeBody : Tokens.typeSize('secondary', this.isCompact))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .lineHeight(this.phoneGitReader ? String(PhoneStyle.formSize(20.3,28.3,nativeEnvironment.fontScale))+'vp' : undefined).fontColor(Colors.secondary).copyOption(CopyOptions.LocalDevice)
       Text([Wire.text(commit,'author'),this.commitDate(Wire.text(commit,'date'))].filter((v:string) => !!v).join(' · '))
-        .fontSize(this.phoneGitReader ? 12 : 13).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
+        .fontSize(this.phoneGitReader ? Tokens.typeLabel : Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
         .lineHeight(this.phoneGitReader ? String(PhoneStyle.formSize(14.3,21.7,nativeEnvironment.fontScale))+'vp' : undefined).fontColor(Colors.secondary)
       Button({type:ButtonType.Normal}) {
         Row({space:7}) {
