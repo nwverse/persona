@@ -290,6 +290,9 @@ type relayMsg struct {
 	// ContinuationDigest binds that instruction to the exact journal occurrence,
 	// not to whichever grant later reuses the interaction ID.
 	ContinuationDigest string `json:"continuation_digest,omitempty"`
+	// ApprovalResultMarker travels beside Text so old journal results and the
+	// body used for relay identity survive upgrades and interrupted delivery.
+	ApprovalResultMarker string `json:"approval_result_marker,omitempty"`
 	// Answer: it answers a request the receiver sent (hopLocked, #7391), so it starts no exchange of its own: what
 	// the receiver sends next costs a hop.
 	Answer bool `json:"answer,omitempty"`
@@ -1214,6 +1217,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 // relayDeliveryText sends cards, notices, supervision messages and answers as written.
 // A message from another conversation says where it comes from.
 func relayDeliveryText(msg relayMsg) string {
+	if msg.ApprovalResultMarker != "" {
+		return msg.ApprovalResultMarker + "\n" + msg.Text
+	}
 	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
 		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == extensionEventTool {
 		return msg.Text

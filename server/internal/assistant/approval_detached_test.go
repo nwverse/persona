@@ -15,6 +15,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -235,10 +236,9 @@ func TestDetachedCommandApprovalContinuesExactlyOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := waitApprovalResult(t, ft, "ix_detached_once")
-		for _, want := range []string{"ix_detached_once", "approved", "Nothing has run yet", `{"command":"printf approved"}`} {
-			if !strings.Contains(result, want) {
-				t.Errorf("continuation message = %q, want %q", result, want)
-			}
+		want := `Approval ix_detached_once is approved and is no longer pending. Original request: Bash. The owner approved one retry of this exact tool call. Nothing has run yet. Retry the same tool now with exactly this input: {"command":"printf approved"}. The one-time grant is consumed by that retry; do not repeat the call after it.`
+		if in := prompts.ParseInjected(result); in == nil || in.State != "approval_approved" || in.Title != detachedApprovalResultSummary || in.Detail != want {
+			t.Fatalf("continuation message = %q, parsed %+v", result, in)
 		}
 
 		// Replaying the original resumable request is not the requested retry and
@@ -714,8 +714,8 @@ func TestDetachedTerminalJournalClosesRestoredCard(t *testing.T) {
 	if err != nil || status != "resolved" || resolution == nil || !resolution.Dismiss || (resolution.Allow != nil && *resolution.Allow) {
 		t.Fatalf("recovered terminal interaction = status %q resolution %+v err %v", status, resolution, err)
 	}
-	if got := waitFakeApprovalResult(t, ft.f, ix.ID); got != result {
-		t.Fatalf("terminal continuation = %q, want the recorded result %q", got, result)
+	if got := waitFakeApprovalResult(t, ft.f, ix.ID); prompts.ApprovalResultBody(got) != result {
+		t.Fatalf("terminal continuation = %q, want the original recorded body %q", got, result)
 	}
 }
 
@@ -1525,6 +1525,9 @@ func TestConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
 	if !strings.Contains(result, "Do not retry") || strings.Contains(result, "Retry the same tool now") {
 		t.Fatalf("consumed continuation instructed a duplicate retry: %q", result)
 	}
+	if in := prompts.ParseInjected(result); in == nil || in.State != "approval_consumed" || in.Title != detachedApprovalResultSummary || in.Detail != consumedContinuationText(ix.ID) {
+		t.Fatalf("consumed continuation = %+v", in)
+	}
 }
 
 func TestQueuedConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
@@ -1557,6 +1560,9 @@ func TestQueuedConsumedContinuationDoesNotAskForAnotherRetry(t *testing.T) {
 	result := waitFakeApprovalResult(t, ft.f, ix.ID)
 	if !strings.Contains(result, "Do not retry") || strings.Contains(result, "Retry the same tool now") {
 		t.Fatalf("queued consumed continuation instructed a duplicate retry: %q", result)
+	}
+	if in := prompts.ParseInjected(result); in == nil || in.State != "approval_consumed" || in.Title != detachedApprovalResultSummary || in.Detail != consumedContinuationText(ix.ID) {
+		t.Fatalf("queued consumed continuation = %+v", in)
 	}
 	waitFor(t, "the delivered continuation to leave the durable queue", func() bool { return ft.s.queuedFor("s1") == 0 })
 }
