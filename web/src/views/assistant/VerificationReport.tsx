@@ -23,8 +23,8 @@ export function VerificationReport({ todo, lookup = taskSessionLookup(getState()
     <section aria-label={t("assistant-taskpanel.report")}>
       <h2 className="text-label font-semibold text-ink-2">{t("assistant-taskbrief.goal")}</h2>
       <p className="mt-1 whitespace-pre-wrap text-sm text-ink select-text [overflow-wrap:anywhere]">{todo.brief?.goal || todo.title}</p>
-      <TodoAskPanel todo={todo} />
       <ReviewChecklist todo={todo} lookup={lookup} />
+      <TodoAskPanel todo={todo} />
       {worker && <Button className="mt-3" tone="quiet" icon="terminal" onClick={() => onOpenWorker(worker.machine_id, worker.session_id)}>
         {t("assistant-taskpanel.raw_session")}
       </Button>}

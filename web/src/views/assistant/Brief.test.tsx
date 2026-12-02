@@ -72,6 +72,28 @@ function drawDecision(row: BriefRow) {
 const rows = (kind: string) => [...host.querySelectorAll(`[data-brief-row=${kind}]`)];
 
 describe("a brief item", () => {
+  it("puts the only pass and return pair below read-only criteria in the acceptance card", async () => {
+    const prior = getState().features;
+    getState().features = [...prior, "todo_criterion_review"];
+    const task: Todo = { id: "todo_v1", title: "Report", created_at: ASKED, updated_at: ASKED,
+      ask: { verdict: "Verify", asked_at: ASKED }, supervision: { supervisor: "main", state: "user_check", done_when: ["Report opens", "Screenshot attached"], criteria: [
+        { criterion: "Report opens", state: "met", review: { revision: "report-1", actions: ["pass", "return"] } },
+        { criterion: "Screenshot attached", state: "pending", review: { revision: "image-1", actions: ["pass", "return"] } },
+      ] } };
+    try {
+      await act(async () => root.render(<NeedsYouBody item={{ kind: "task", key: "task:todo_v1", todo: task, status: "needs_you", asks: [], countsOpen: true }} />));
+      await vi.waitFor(() => expect(host.querySelector("[data-acceptance-footer]")).toBeTruthy());
+      const footer = host.querySelector("[data-acceptance-footer]")!;
+      expect(footer).toBeTruthy();
+      expect([...footer.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["通过", "打回"]);
+      const summary = host.querySelector("[data-criterion-summary]")!;
+      expect(summary.querySelectorAll("button")).toHaveLength(0);
+      expect(summary.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(host.textContent).not.toContain("通过此条");
+      expect(host.textContent).not.toContain("打回此条");
+    } finally { getState().features = prior; }
+  });
+
   it("shows core products only for the same manager and current acceptance round", () => {
     const before=getState().todos;
     const task:Todo={id:"todo_v1",title:"Report",created_at:ASKED,updated_at:ASKED,ask:{verdict:"Verify",asked_at:ASKED},agents:[{machine_id:"box",session_id:"worker",linked_at:ASKED}],supervision:{supervisor:"main",criteria:[{criterion:"Report opens",state:"met",artifacts:[{kind:"file",machine_id:"box",path:"/tmp/report.html",label:"Report preview"},{kind:"image",machine_id:"box",path:"/tmp/preview.png",label:"Screenshot"}]}]}};

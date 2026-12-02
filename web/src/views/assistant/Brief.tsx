@@ -3,6 +3,7 @@ import { TaskGoal, GoalReturn } from "./TaskGoal";
 // what happened in the last hours, what is to be verified), as the hub worked it out when the run started; the same
 // rows as the Lark card, with an Accept button for each task to verify and a Handled button for each question that can wait
 // (docs/extensions/bots.md "Morning and evening briefings").
+import { CriterionReviewActions } from "./CriterionReviewActions";
 import { VerificationFollowUp } from "./VerificationFollowUp";
 import { EvidenceLink } from "./EvidenceLink";
 import { leaveChat, openAgent, openTask } from "../../lib/handoff";
@@ -105,13 +106,14 @@ function acceptLabel(row: BriefRow): { label: string; title: string } {
 
 export function AcceptRow({ row, verification, stacked = false, admission, onBusyChange, blocked = false, secondary, hideTitle = false, hideDeliverables = false }: { row: BriefRow; verification?: Todo; hideDeliverables?: boolean; stacked?: boolean; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; blocked?: boolean; secondary?: ReactNode; hideTitle?: boolean }) {
   const [state, setState] = useState<Accepting>("idle");
+  const [returnBusy, setReturnBusy] = useState(false);
   // Admit either action synchronously, before React disables the other button.
   const ownAdmission = useRef(false);
   const admitted = admission ?? ownAdmission;
   const button = acceptLabel(row);
-  if (!row.outcome && verification?.supervision?.criteria?.some((c) => c.review)) button.label = t("criterion-review.acceptance_pass_task");
+  const acceptance = !row.outcome && !!verification;
   // the primary button (and the settled word) on its own full-width line while the row is narrow
-  const full = stacked ? "w-full" : "@max-md:w-full";
+  const full = acceptance ? "" : stacked ? "w-full" : "@max-md:w-full";
   const deciding = row.outcome === "decide";
   const settled = state === "accepted" || state === "recorded" || state === "handled" || state === "finished";
   // A decision with nothing recommended can still be finished, but has nothing to take.
@@ -173,26 +175,27 @@ export function AcceptRow({ row, verification, stacked = false, admission, onBus
         {row.recommend && <div className="text-label text-ink-2 [overflow-wrap:anywhere]" data-brief-recommend>{t("assistant-brief.recommend", { option: row.recommend })}</div>}
         <div className={cx("text-label", stacked ? "text-ink-3" : "text-ink-2")} data-brief-meta>{meta(row)}</div>
       </div>
-      <Button title={t("assistant-brief.open_row", { title: row.title })} onClick={() => openTask(row.id)}>
-        {t("assistant-brief.open")}
-      </Button>
+      {acceptance ? <button type="button" className="touch-hit text-meta text-accent" title={t("assistant-brief.open_row", { title: row.title })} onClick={() => openTask(row.id)}>{t("assistant-brief.open")}</button> : <Button title={t("assistant-brief.open_row", { title: row.title })} onClick={() => openTask(row.id)}>{t("assistant-brief.open")}</Button>}
+      {acceptance && !settled && <VerificationFollowUp todo={verification} disabled={blocked || state !== "idle"} textLink /> }
       {/* Only the live Pending row can finish a task; historical brief snapshots must not end a newer run. */}
       {stacked && deciding && !settled && (
         <Button busy={state === "finishing"} disabled={blocked || !row.asked_at || state === "busy"} title={t("assistant-brief.finish_row", { title: row.title })} onClick={finish}>
           {t("assistant-brief.finish")}
         </Button>
       )}
-      {!settled && verification && (verification.goal_review ? <GoalReturn todo={verification} disabled={blocked || state !== "idle"} /> : <VerificationFollowUp todo={verification} disabled={blocked || state !== "idle"} />)}
+      <div data-acceptance-footer={acceptance || undefined} className={acceptance ? "mt-2 flex w-full justify-end gap-2 border-t border-line pt-3" : "contents"}>
       {!settled && secondary}
       {settled ? (
         <span className={cx("shrink-0 text-[12.5px] text-ink-2", full)} data-brief-accepted={state}>
           {t(state === "finished" ? "assistant-brief.finished" : state === "handled" ? "assistant-brief.handled" : state === "recorded" ? "assistant-brief.recorded_not_delivered" : deciding ? "assistant-brief.taken" : row.outcome ? "assistant-brief.noted" : "assistant-brief.accepted")}
         </span>
       ) : takes ? (
-        <Button tone="primary" className={full} busy={state === "busy"} disabled={blocked || !row.asked_at || state === "finishing"} title={button.title} onClick={accept}>
+        <Button tone="primary" size={acceptance ? "sm" : undefined} className={cx(full, acceptance && "font-normal!")} busy={state === "busy"} disabled={blocked || !row.asked_at || state === "finishing" || returnBusy} title={button.title} onClick={accept}>
           {button.label}
         </Button>
       ) : null}
+      {!settled && acceptance && (verification.goal_review ? <GoalReturn todo={verification} disabled={blocked || state !== "idle"} /> : <CriterionReviewActions todo={verification} disabled={blocked || state !== "idle"} admission={admitted} onBusyChange={(busy) => { setReturnBusy(busy); onBusyChange?.(busy); }} />)}
+      </div>
     </div>
     </div>
   );

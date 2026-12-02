@@ -12,7 +12,6 @@ import { openMergePRs, triage } from "../../lib/todo-triage";
 import type { Todo, SessionLookup } from "../../lib/todos";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { CriterionReviewActions } from "./CriterionReviewActions";
 import { AcceptanceEvidence } from "./AcceptanceEvidence";
 import { ReviewBadge } from "./Supervision";
 import { TaskWaitInfo } from "./TaskWaitInfo";
@@ -138,7 +137,6 @@ function CriterionRow({ todo, entry: c, authorCtx }: { todo: Todo; entry: Checkl
           </>}
           {c.at && <><span aria-hidden>·</span><time dateTime={c.at} title={c.at}>{formatDate(c.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time></>}
         </span>}
-        <div className={passed ? "ml-auto" : "basis-full"}><CriterionReviewActions todo={todo} entry={c} compact /></div>
       </div>
     </li>
   );
