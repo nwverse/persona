@@ -68,7 +68,11 @@ func startCalibrationFixture(t *testing.T, s *Service, title string, override an
 	var distinct []TaskDistinctFrom
 	s.todos.mu.RLock()
 	for _, existing := range s.todos.todos {
-		if existing.DoneAt == nil && !existing.Cancelled() {
+		// Comparable fixtures share their title on purpose (that is what calibration learns from), so each says it is
+		// separate work: from the ones still open, and from the ones closed so recently that the same title would be
+		// that task again (#20861).
+		recent := existing.DoneAt != nil && time.Since(*existing.DoneAt) <= dispatchRecentClose
+		if (existing.DoneAt == nil || recent) && !existing.Cancelled() {
 			distinct = append(distinct, TaskDistinctFrom{TodoID: existing.ID, Reason: "separate calibration fixture task"})
 		}
 	}
