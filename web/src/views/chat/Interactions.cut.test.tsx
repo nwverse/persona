@@ -119,8 +119,10 @@ describe("a waiting card cut off below the dock's box", () => {
     }], true);
     expect(card("p_1").querySelector("[data-card-answers]")).toBeNull();
     say("p_1", true);
+    expect(card("p_1").querySelector("[data-card-answers]")).toBeNull();
+    say("p_1", true, false);
     const line = card("p_1").querySelector<HTMLButtonElement>("[data-card-answers]")!;
-    expect(line.textContent).toBe(`${t("chat-interactions.gated_script_title")} · ${t("lib-inbox.gated_unknown")} · lark-cli auth status`);
+    expect(line.textContent).toBe(`${t("lib-inbox.gated_unknown")} · lark-cli auth status`);
     expect(line.title).toBe(line.textContent);
     expect(line.title).not.toContain("set -e");
     expect(line.title).not.toContain("Just checking status");

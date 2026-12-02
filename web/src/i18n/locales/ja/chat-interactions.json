@@ -47,7 +47,7 @@
   "permission_title": "{tool}の使用を許可しますか？",
   "gated_script_title": "このスクリプトを実行しますか？",
   "gated_script_write": "このスクリプトにはデータを変更する可能性があるコマンドが含まれます。",
-  "gated_script_unknown": "このスクリプトには承認が必要なツールが含まれます。Persona は書き込みが行われるか判断できません。",
+  "gated_script_unknown": "このスクリプトには承認が必要なツールが含まれます。",
   "gated_command_unknown": "このコマンドが書き込みを行うか、Persona は判断できません。",
   "gated_references": "参照されているツール",
   "gated_script_with": "{interpreter} を使用する {count} 行のスクリプト",

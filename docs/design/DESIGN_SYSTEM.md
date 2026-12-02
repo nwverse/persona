@@ -2754,8 +2754,8 @@ Kinds: questions, plan approvals, tool approvals, secret entry, MCP forms, and w
   line over it that goes 3 seconds after the last answer (details with the interaction cards in `docs/web/web.md`).
   Web gated-command permissions show the node's risk label and command references. For whole scripts, a plain
   explanation and any interpreter or file clues appear first. **View full command** opens the submitted command
-  and Agent parameters. The folded and sticky previews use the risk label and first tool reference so an
-  approval can be identified even when its details are out of view. See `docs/protocol/protocol.md`
+  and Agent parameters. A folded card or a sticky footer with its title out of view uses the risk label and
+  first tool reference to identify the request. See `docs/protocol/protocol.md`
   ("Gated command summaries") for what the node can verify.
   **Android** (#12858) uses the same pager order, collapsed selection, and Skip rules with `AssistantTrayEntry`,
   `DecisionDock`, and `RequestEditor`. Its task source opens over the Assistant tab, where Back restores the pager.

@@ -134,6 +134,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     <Card
       kicker={t("chat-interactions.permission_kicker")}
       title={ix.gated_command?.script ? t("chat-interactions.gated_script_title") : t("chat-interactions.permission_title", { tool: cardToolName(ix) })}
+      previewWhenTitleHidden={ix.gated_command?.script}
       cardKeys={keys}
       tapGuard={tapGuard}
       onDismiss={ix.no_hand_back ? undefined : () => void go({ dismiss: true }, "dismiss")}
@@ -255,6 +256,10 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource }: { 
 function GatedPermissionDetails({ ix, summary }: { ix: Interaction; summary: GatedCommandSummary }) {
   const [open, setOpen] = useState(false);
   const detailsID = useId();
+  const disclosure = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open) disclosure.current?.scrollIntoView?.({ block: "nearest" });
+  }, [open]);
   const input = ix.tool_input ?? {};
   const command = typeof input.command === "string" ? input.command : "";
   const parameters = open && command ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== "command")) : input;
@@ -265,21 +270,21 @@ function GatedPermissionDetails({ ix, summary }: { ix: Interaction; summary: Gat
     ? risk === "write" ? t("chat-interactions.gated_script_write") : t("chat-interactions.gated_script_unknown")
     : risk === "read" || risk === "write" ? "" : t("chat-interactions.gated_command_unknown");
   return (
-    <div className="flex min-w-0 flex-col gap-2">
+    <div className="flex min-w-0 flex-col gap-1">
       <div>
         <span className={`inline-flex rounded-full px-2 py-0.5 text-label font-semibold ${tone}`} data-gated-risk={risk}>
           {gatedCommandRiskLabel(risk)}
         </span>
       </div>
-      {lead ? (
-        <p className="text-meta leading-relaxed text-ink" data-gated-summary>{lead}</p>
-      ) : ix.summary && <pre className={CODE_BOX}>{ix.summary}</pre>}
       {summary.references?.length ? (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2">
           <span>{t("chat-interactions.gated_references")}</span>
           {summary.references.map((ref) => <code key={ref} className="rounded-control bg-field px-1.5 py-0.5 [overflow-wrap:anywhere] text-ink">{ref}</code>)}
         </div>
       ) : null}
+      {lead ? (
+        <p className="text-meta leading-relaxed text-ink" data-gated-summary>{lead}</p>
+      ) : ix.summary && <pre className={CODE_BOX}>{ix.summary}</pre>}
       {summary.script && (
         <p className="text-label leading-relaxed text-ink-2">
           {summary.interpreters?.length
@@ -289,27 +294,27 @@ function GatedPermissionDetails({ ix, summary }: { ix: Interaction; summary: Gat
         </p>
       )}
       {hasInput && (
-        <button type="button" aria-expanded={open} aria-controls={detailsID} onClick={() => setOpen((value) => !value)}
-          className="touch-hit flex items-center gap-1 self-start rounded-control text-label font-medium text-ink-2 hover:text-ink">
-          <Icon name="chevron" size={12} stroke={2.2} className={open ? "" : "-rotate-90"} />
-          {command
-            ? open ? t("chat-interactions.gated_hide_command") : t("chat-interactions.gated_show_command")
-            : open ? t("chat-interactions.hide_input") : t("chat-interactions.show_input")}
-        </button>
-      )}
-      {hasInput && (
-        <div id={detailsID} hidden={!open}>
-          {open && (
-            <div className="flex min-w-0 flex-col gap-2">
-              {command && <pre className={CODE_BOX} data-gated-command>{command}</pre>}
-              {Object.keys(parameters).length > 0 && (
-                <div>
-                  <p className="mb-1 text-label text-ink-2">{t("chat-interactions.gated_parameters")}</p>
-                  <pre className={CODE_BOX}>{JSON.stringify(parameters, null, 2)}</pre>
-                </div>
-              )}
-            </div>
-          )}
+        <div ref={disclosure} className="flex min-w-0 scroll-mb-12 flex-col gap-1">
+          <button type="button" aria-expanded={open} aria-controls={detailsID} onClick={() => setOpen((value) => !value)}
+            className="touch-hit flex items-center gap-1 self-start rounded-control text-label font-medium text-ink-2 hover:text-ink">
+            <Icon name="chevron" size={12} stroke={2.2} className={open ? "" : "-rotate-90"} />
+            {command
+              ? open ? t("chat-interactions.gated_hide_command") : t("chat-interactions.gated_show_command")
+              : open ? t("chat-interactions.hide_input") : t("chat-interactions.show_input")}
+          </button>
+          <div id={detailsID} hidden={!open}>
+            {open && (
+              <div className="flex min-w-0 flex-col gap-2">
+                {command && <pre className={CODE_BOX} data-gated-command>{command}</pre>}
+                {Object.keys(parameters).length > 0 && (
+                  <div>
+                    <p className="mb-1 text-label text-ink-2">{t("chat-interactions.gated_parameters")}</p>
+                    <pre className={CODE_BOX}>{JSON.stringify(parameters, null, 2)}</pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
