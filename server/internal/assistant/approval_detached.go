@@ -281,7 +281,7 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 		candFingerprint string
 	)
 	for _, id := range ids {
-		if ix.ContinueApprovalID != "" && ix.ContinueApprovalID != id {
+		if ix.ContinueApprovalID != "" && string(ix.ContinueApprovalID) != id {
 			continue
 		}
 		grant := b.grants[id]

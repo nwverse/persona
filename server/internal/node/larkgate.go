@@ -485,7 +485,7 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	if err != nil {
 		return larkCheckOutcome{}, err
 	}
-	if ix.ContinueApprovalID != "" && res.ApprovalID != ix.ContinueApprovalID {
+	if ix.ContinueApprovalID != "" && res.ApprovalID != string(ix.ContinueApprovalID) {
 		return larkCheckOutcome{decision: "deny", dismiss: true}, nil
 	}
 	if !ok || res.Allow == nil || !*res.Allow {

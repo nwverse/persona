@@ -587,7 +587,7 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	}
 	switch out.decision {
 	case "allow":
-		if ix.ContinueApprovalID != "" && out.approvalID != ix.ContinueApprovalID {
+		if ix.ContinueApprovalID != "" && out.approvalID != string(ix.ContinueApprovalID) {
 			return proto.Resolution{Dismiss: true}, true, nil
 		}
 		if editable && out.editedText != "" && out.editedText != original {

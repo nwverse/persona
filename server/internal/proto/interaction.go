@@ -202,7 +202,7 @@ type Interaction struct {
 	// a later Allow creates a one-time grant for the exact original call rather than executing it in another process.
 	Detachable bool `json:"detachable,omitempty"`
 	// ContinueApprovalID restricts a fresh command request to the exact one-time grant of this original card.
-	ContinueApprovalID string `json:"continue_approval_id,omitempty"`
+	ContinueApprovalID ApprovalID `json:"continue_approval_id,omitempty"`
 	// WriteOperation is the node command gate's classification for display routing:
 	// true only for a known write, never for a GET/HEAD or an unknown command. It
 	// does not authorize execution; the ordinary approval path remains the gate.
@@ -373,6 +373,9 @@ func PlanAfterMode(mode string) string {
 
 // ReasonDetachedApproved marks an original replay with a separately claimable continuation.
 const ReasonDetachedApproved = "detached_approved"
+
+// ApprovalID identifies an approval card for detached grant continuation.
+type ApprovalID string
 
 type Resolution struct {
 	// ModeActor is manager-authenticated display provenance for a plan mode change; callers cannot set it.
