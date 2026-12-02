@@ -157,10 +157,10 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   }, [canCheckTranslation, capabilityKey, manager]);
 
   const translateSelection = useCallback(async (active: () => boolean) => {
-    const { translateReply } = await import("../../lib/translate");
+    const { translateSelectionText } = await import("../../lib/selection-translation");
     const current = () => active() && draftRef.current?.quote === selection && credentialOwner() === owner;
     if (!selectionText || !current()) return;
-    const text = await translateReply(selectionText, currentLanguage(), manager);
+    const text = await translateSelectionText(selectionText, currentLanguage(), manager);
     return current() ? text : undefined;
   }, [selectionText, selection, manager, owner]);
 
