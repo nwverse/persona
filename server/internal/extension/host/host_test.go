@@ -48,7 +48,7 @@ func TestMain(m *testing.M) {
 			}
 			_ = json.Unmarshal(sc.Bytes(), &req)
 			_, _ = os.Stdout.WriteString(`{"event":"demo.init_notice","params":{}}` + "\n")
-			time.Sleep(50 * time.Millisecond)
+			waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
 			reply, _ := json.Marshal(map[string]any{
 				"id":    req.ID,
 				"error": map[string]any{"code": extension.CodeWrongProtocol, "message": "need newer host protocol"},
@@ -75,7 +75,7 @@ func TestMain(m *testing.M) {
 				_, _ = os.Stdout.Write(append(reply, '\n'))
 			case "demo.burstAndExit":
 				_, _ = os.Stdout.WriteString(`{"event":"demo.slow_first","params":{}}` + "\n")
-				time.Sleep(50 * time.Millisecond)
+				waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
 				reply, _ := json.Marshal(map[string]any{
 					"id":     req.ID,
 					"result": "final-ok",

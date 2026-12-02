@@ -3,13 +3,39 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
+func waitGate(addr string) {
+	if addr == "" {
+		return
+	}
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	var b [1]byte
+	_, _ = c.Read(b[:])
+}
+
 func TestRPCPipeDrainsFinalReplyAndEventsOnChildExit(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen gate: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+
+	waited := make(chan struct{})
+	var waitOnce sync.Once
+	var gateOnce sync.Once
 	var mu sync.Mutex
 	var events []string
 	lastEvent := make(chan struct{})
@@ -17,11 +43,29 @@ func TestRPCPipeDrainsFinalReplyAndEventsOnChildExit(t *testing.T) {
 
 	s := spec(t, "rpc_final_burst")
 	s.Startup = true
+	s.Env = append(s.Env, "HOST_TEST_GATE_ADDR="+ln.Addr().String())
+	s.Prepare = func(command string, args []string) (string, []string, []string, []*os.File, func(), error) {
+		return command, args, nil, nil, func() {
+			waitOnce.Do(func() { close(waited) })
+		}, nil
+	}
 	s.OnEvent = func(event string, _ json.RawMessage) {
 		if event == "demo.slow_first" {
-			// Slow handler: the child finishes writing the reply + final event and exits
-			// while peer.Serve is still inside this callback.
-			time.Sleep(250 * time.Millisecond)
+			gateOnce.Do(func() {
+				if tl, ok := ln.(*net.TCPListener); ok {
+					_ = tl.SetDeadline(time.Now().Add(5 * time.Second))
+				}
+				if c, err := ln.Accept(); err == nil {
+					_, _ = c.Write([]byte{'g'})
+					_ = c.Close()
+				}
+				_ = ln.Close()
+				// Hold peer.Serve until cmd.Wait() has finished reaping the exited child.
+				select {
+				case <-waited:
+				case <-ctx.Done():
+				}
+			})
 		}
 		mu.Lock()
 		events = append(events, event)
@@ -33,9 +77,8 @@ func TestRPCPipeDrainsFinalReplyAndEventsOnChildExit(t *testing.T) {
 
 	p := Start(context.Background(), s)
 	defer p.Stop()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+
 	if err := p.Wait(ctx); err != nil {
 		t.Fatalf("Wait failed: %v", err)
 	}
@@ -48,9 +91,11 @@ func TestRPCPipeDrainsFinalReplyAndEventsOnChildExit(t *testing.T) {
 		t.Fatalf("Call demo.burstAndExit reply = %q, want %q", reply, "final-ok")
 	}
 
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-lastEvent:
-	case <-time.After(2 * time.Second):
+	case <-timer.C:
 		mu.Lock()
 		got := append([]string(nil), events...)
 		mu.Unlock()
@@ -59,18 +104,49 @@ func TestRPCPipeDrainsFinalReplyAndEventsOnChildExit(t *testing.T) {
 }
 
 func TestRPCInitializePreservesWrongProtocolReplyOnImmediateExit(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen gate: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+
+	waited := make(chan struct{})
+	var waitOnce sync.Once
+	var gateOnce sync.Once
+
 	s := spec(t, "badproto_exit")
 	s.Startup = true
+	s.Env = append(s.Env, "HOST_TEST_GATE_ADDR="+ln.Addr().String())
+	s.Prepare = func(command string, args []string) (string, []string, []string, []*os.File, func(), error) {
+		return command, args, nil, nil, func() {
+			waitOnce.Do(func() { close(waited) })
+		}, nil
+	}
 	s.OnEvent = func(event string, _ json.RawMessage) {
 		if event == "demo.init_notice" {
-			// Hold peer.Serve briefly so the child writes its wrong_protocol reply and exits
-			// before peer.Serve reads the next line from stdout.
-			time.Sleep(250 * time.Millisecond)
+			gateOnce.Do(func() {
+				if tl, ok := ln.(*net.TCPListener); ok {
+					_ = tl.SetDeadline(time.Now().Add(5 * time.Second))
+				}
+				if c, err := ln.Accept(); err == nil {
+					_, _ = c.Write([]byte{'g'})
+					_ = c.Close()
+				}
+				_ = ln.Close()
+				// Hold peer.Serve until cmd.Wait() has finished reaping the exited child.
+				select {
+				case <-waited:
+				case <-ctx.Done():
+				}
+			})
 		}
 	}
 
 	p := Start(context.Background(), s)
 	defer p.Stop()
+	defer cancel()
 
 	waitState(t, p, StateError)
 	_, why := p.Status()
