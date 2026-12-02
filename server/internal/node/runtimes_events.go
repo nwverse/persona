@@ -550,6 +550,9 @@ var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节�
 // the phone and issue one-use gateProxy grants, and configured or exfiltration rules deny. Truncated or empty commands
 // fail closed to ordinary confirmation. Non-gated commands auto-allow only for non-guest sessions in bypass mode.
 func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interaction, session, sessionCwd, execCwd string, hasRow bool, s proto.Session, requestMode string) (any, bool, error) {
+	if n.guestOf(session) != nil {
+		return nil, false, nil
+	}
 	var bashIn struct {
 		Command string `json:"command"`
 	}
