@@ -17,10 +17,9 @@ import "./nav-rail.css";
 const DRAWER_FILTERS: { id: HighlightFilter; labelKey: string; mark?: HighlightMark }[] = [
   { id: "important", labelKey: "filter_important" },
   { id: "needs_you", labelKey: "filter_needs_you", mark: "needs_you" },
-  { id: "error", labelKey: "filter_error", mark: "error" },
   { id: "starred", labelKey: "filter_starred", mark: "starred" },
   { id: "decision", labelKey: "filter_decision", mark: "decision" },
-  { id: "delivered", labelKey: "filter_delivered", mark: "delivered" },
+  { id: "conclusion", labelKey: "filter_conclusion", mark: "conclusion" },
 ];
 
 export function TimelineHighlightsDrawer({
@@ -30,6 +29,7 @@ export function TimelineHighlightsDrawer({
   onJump,
   onPreview,
   previewAt,
+  pending = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -37,6 +37,7 @@ export function TimelineHighlightsDrawer({
   onJump: (id: string) => void | Promise<void>;
   onPreview?: (index: number) => void;
   previewAt?: (index: number) => { excerpt?: UserInputPosition; loading: boolean } | undefined;
+  pending?: boolean;
 }) {
   const [filter, setFilter] = useState<HighlightFilter>("important");
   const panelRef = useRef<HTMLDivElement>(null);
@@ -120,6 +121,12 @@ export function TimelineHighlightsDrawer({
           })}
         </div>
 
+        {pending && (
+          <p data-drawer-pending role="status" className="nav-hl-drawer-pending">
+            {t("chat-navrail.important_turns_pending")}
+          </p>
+        )}
+
         <div className="nav-hl-drawer-list">
           {rows.length === 0 ? (
             <div className="nav-hl-drawer-empty">
@@ -152,7 +159,7 @@ export function TimelineHighlightsDrawer({
                 <div className="nav-hl-drawer-row-head">
                   <span className="nav-hl-drawer-ord">#{tick.ordinal ?? index + 1}</span>
                   {originLabel && <span className="nav-hl-origin" style={{ marginBottom: 0 }}>{originLabel}</span>}
-                  <HighlightMarkPills marks={tick.marks} changedFiles={tick.changedFiles} max={3} />
+                  <HighlightMarkPills marks={tick.marks} max={3} />
                 </div>
                 <p className="nav-hl-drawer-q">{title}</p>
                 {tick.answerExcerpt && <p className="nav-hl-drawer-a">{tick.answerExcerpt}</p>}
