@@ -692,9 +692,12 @@ export function ComposerImageStage({
       finish();
     }
 
+    // taken back as the stage unmounts, in the same commit that removes it: the live composer (it stays) loses the
+    // flight's end transform as it drops back into its slot, and nothing of the stage is drawn again (2026-12-02: the
+    // composer kept the transform and stood off its place)
     return () => {
       window.clearTimeout(fallback);
-      if (!done) cancelAll(closeAnims);
+      cancelAll(closeAnims);
     };
   }, [closing, active, composerRef, slotRef]);
 
