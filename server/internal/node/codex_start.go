@@ -296,7 +296,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if runs.Effort != "" {
+	} else if codexStartHasSettings(argv, cwd, execution) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -308,7 +308,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 			return nil, err
 		}
-		if prepared == nil && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
+		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
 			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
@@ -318,6 +318,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	filePrompt := prompt
 	keep := false
 	if prepared != nil {
+		dedicatedInstructions = execution.TaskInstructions != ""
 		noAltScreen := slices.Contains(argv, "--no-alt-screen")
 		defer func() {
 			if !keep {

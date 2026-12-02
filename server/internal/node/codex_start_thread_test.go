@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,6 +46,142 @@ func listenCodexControlSocket(t *testing.T, socket string) *net.UnixListener {
 		t.Fatal(err)
 	}
 	return listener
+}
+
+func codexStartSettingsFixture(t *testing.T) (*Node, *fakeHerdr, string, *remoteFixture, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix control socket fixture")
+	}
+	n, f, _, _ := codexStartHerdr(t, 0)
+	home, err := os.MkdirTemp("/tmp", "cxs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	n.home = home
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", home)
+	t.Setenv("CODEX_HOME", n.codexHome())
+	codexOnPath(t, home)
+	n.codices = newCodexRegistry()
+	n.configureCodex(proto.CodexConfig{})
+	socket := filepath.Join(mkdir(t, filepath.Join(n.codexHome(), "app-server-control")), "app-server-control.sock")
+	listener := listenCodexControlSocket(t, socket)
+	rf := &remoteFixture{home: n.codexHome(), threadModel: "example", threadEffort: "low"}
+	rf.models = map[string]any{"data": []any{map[string]any{
+		"model": "example", "supportedReasoningEfforts": []any{map[string]any{"reasoningEffort": "low"}},
+	}}}
+	rf.response = func(method string, _ map[string]any) (any, bool) {
+		if method != "thread/start" {
+			return nil, false
+		}
+		return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low"}, true
+	}
+	server := &http.Server{Handler: http.HandlerFunc(rf.serve)}
+	go server.Serve(listener)
+	t.Cleanup(func() { server.Close() })
+	endpoint := "unix://" + filepath.Join(canonicalCodexHome(n.codexHome(), n.home), "app-server-control", "app-server-control.sock")
+	connectFixtureEndpoint(t, n, n.codexHome(), "local", endpoint)
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
+			f.setScreen("w1:p2", cxReady)
+		}
+	})
+	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", remoteRaw, proto.StatusDone, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
+	return n, f, cwd, rf, endpoint
+}
+
+func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+		flags            []string
+		execution        modelExecution
+	}{
+		{name: "execution model", key: "model", value: "example", execution: modelExecution{Model: "example"}},
+		{name: "model flag", key: "model", value: "example", flags: []string{"-m", "example"}},
+		{name: "sandbox", key: "sandbox", value: "read-only", flags: []string{"-s", "read-only"}},
+		{name: "approval policy", key: "approvalPolicy", value: "never", flags: []string{"-a", "never"}},
+		{name: "bypass", key: "sandbox", value: "danger-full-access", flags: []string{"--yolo"}},
+		{name: "execution instructions", key: "developerInstructions", value: "Keep scope.", execution: modelExecution{TaskInstructions: "Keep scope."}},
+		{name: "matching instructions", key: "developerInstructions", value: "Keep the task's scope.\nUse one closeout.", flags: []string{"-c", codexTaskConfig("Keep the task's scope.\nUse one closeout.")}, execution: modelExecution{TaskInstructions: "Keep the task's scope.\nUse one closeout."}},
+		{name: "JSON instructions", key: "developerInstructions", value: "Keep scope.\nUse one closeout.", flags: []string{"-c", `developer_instructions="Keep scope.\nUse one closeout."`}},
+		{name: "literal instructions", key: "developerInstructions", value: "Keep scope.", flags: []string{"-c", "developer_instructions='Keep scope.'"}},
+		{name: "execution overrides instructions", key: "developerInstructions", value: "Explicit policy.", flags: []string{"-c", `developer_instructions="Launcher policy."`}, execution: modelExecution{TaskInstructions: "Explicit policy."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
+			e := tc.execution
+			e.CodexEffortFallback = proto.CodexFallbackNotify
+			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, "", "w1", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			starts := rf.sent("thread/start")
+			if len(starts) != 1 || starts[0][tc.key] != tc.value || starts[0]["cwd"] != cwd {
+				t.Fatalf("thread/start parameters: %v", starts)
+			}
+			if _, ok := starts[0]["config"]; ok || rf.count("thread/settings/update") != 0 || rf.count("turn/start") != 0 {
+				t.Fatal("empty effort or first turn was sent")
+			}
+			if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+				t.Fatalf("shared start: session=%+v argv=%q", s, ran)
+			}
+			if e.TaskInstructions != "" {
+				st, _ := n.state.get(s.SessionID)
+				if st.TaskInstructionChannel != "codex" {
+					t.Fatalf("lost native instruction channel: %+v", st)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexStartSettingsFallbackWithoutEffort(t *testing.T) {
+	for _, unavailable := range []string{"no registry", "no server", "unsupported method", "ambiguous creation"} {
+		t.Run(unavailable, func(t *testing.T) {
+			var n *Node
+			var f *fakeHerdr
+			var cwd string
+			if unavailable == "unsupported method" || unavailable == "ambiguous creation" {
+				var rf *remoteFixture
+				n, f, cwd, rf, _ = codexStartSettingsFixture(t)
+				rf.mu.Lock()
+				rf.reject, rf.rejectCode = "thread/start", -32601
+				if unavailable == "ambiguous creation" {
+					rf.rejectCode = -32602
+				}
+				rf.mu.Unlock()
+			} else {
+				n, f, cwd, _ = codexStartHerdr(t, 0)
+				if unavailable == "no server" {
+					codexOnPath(t, n.home)
+					t.Setenv("CODEX_HOME", n.codexHome())
+					n.codices = newCodexRegistry()
+					discovery := false
+					n.configureCodex(proto.CodexConfig{Discovery: &discovery})
+				}
+				f.after(func(c herdrCall) {
+					if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
+						f.setScreen("w1:p2", cxReady)
+					}
+				})
+			}
+			argv := []string{"codex", "-s", "read-only", "-a", "never", "-c", codexTaskConfig("Keep scope.")}
+			e := modelExecution{Model: "example", TaskInstructions: "Keep scope.", CodexEffortFallback: proto.CodexFallbackNotify}
+			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, e, "", "w1", "", "")
+			if unavailable == "ambiguous creation" {
+				if err == nil || len(f.trace("tab.create")) != 0 {
+					t.Fatalf("ambiguous creation reached terminal fallback: %v", err)
+				}
+				return
+			}
+			if err != nil || s == nil || !slices.Equal(ran, codexExecutionArgs(argv, e)) {
+				t.Fatalf("safe terminal fallback: session=%+v argv=%q err=%v", s, ran, err)
+			}
+		})
+	}
 }
 
 func TestCodexDaemonNeedsStart(t *testing.T) {

@@ -44,6 +44,19 @@ func codexWriterConflict(err error) error {
 		map[string]any{"detail": re.Error()})
 }
 
+type remotePlan struct {
+	item, turn, text string
+	cancel           context.CancelFunc
+}
+
+func (p *remotePlan) stop() {
+	if p != nil && p.cancel != nil {
+		p.cancel()
+	}
+}
+
+type codexPlanDecisionKey struct{}
+
 type remoteThread struct {
 	id, publicID, title, cwd, path, status, turn, parent, partial string
 	// ended is the last turn turn/completed ended: a snapshot read before it (join, activeTurn, the metadata read)
@@ -76,6 +89,7 @@ type remoteThread struct {
 	created   time.Time // local thread/start completed while a loaded-list snapshot was in flight
 	revision  uint64
 	files     map[string][]string
+	plan      *remotePlan
 }
 
 type remoteAsk struct {
@@ -803,6 +817,7 @@ dispatch:
 	for raw, t := range next {
 		if old, ok := c.threads[raw]; ok {
 			t.personaTurn, t.startingPersonaTurn, t.externalTurn = old.personaTurn, old.startingPersonaTurn, old.externalTurn
+			t.plan = old.plan
 			if old.revision != seenRevision[raw] || old.provisional {
 				t.joined, t.turn, t.partial, t.files, t.status, t.revision, t.buffer, t.lastDelta = old.joined, old.turn, old.partial, old.files, old.status, old.revision, old.buffer, old.lastDelta
 				t.failure, t.failureKind, t.ended = old.failure, old.failureKind, old.ended
@@ -851,6 +866,7 @@ dispatch:
 	var gone []remoteThread
 	for raw, t := range c.threads {
 		if _, ok := next[raw]; !ok {
+			t.plan.stop()
 			gone = append(gone, t)
 		}
 	}
@@ -1284,8 +1300,9 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	}
 	params := map[string]any{"threadId": t.id, "input": input}
 	method := "turn/start"
+	approvedPlan, planDecision := ctx.Value(codexPlanDecisionKey{}).(bool)
 	if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
-		if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
+		if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a || planDecision {
 			return a2aBusy()
 		}
 		clientID, _ := ctx.Value(sendTraceKey{}).(string)
@@ -1333,6 +1350,13 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 			params["effort"] = pEffort
 		}
 	}
+	if model := firstNonEmpty(pModel, t.model); approvedPlan && model != "" {
+		settings := map[string]string{"model": model}
+		if effort := firstNonEmpty(pEffort, t.effort); effort != "" {
+			settings["reasoning_effort"] = effort
+		}
+		params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
+	}
 	var reply struct {
 		Turn struct {
 			ID string `json:"id"`
@@ -1341,6 +1365,13 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	if method == "turn/start" {
 		c.mu.Lock()
 		cur := c.threads[t.id]
+		if planDecision {
+			if cur.turn != "" || cur.startingPersonaTurn || ctx.Err() != nil {
+				c.mu.Unlock()
+				return a2aBusy()
+			}
+			cur.plan = nil // this decision's own turn should not cancel its in-flight reply
+		}
 		cur.startingPersonaTurn = true
 		c.threads[t.id] = cur
 		c.mu.Unlock()
@@ -1541,6 +1572,10 @@ func (c *codexRemote) message(m codexMessage) {
 	delta := ""
 	emit := false
 	refresh := false
+	if m.Method == "turn/started" || m.Method == "thread/closed" || ev.Item.Type == "userMessage" {
+		t.plan.stop()
+		t.plan = nil
+	}
 	switch m.Method {
 	case "thread/status/changed":
 		t.status = ev.Status.sessionStatus()
@@ -1590,6 +1625,15 @@ func (c *codexRemote) message(m codexMessage) {
 		// A turn that began before Persona joined (a resume started with its message, #5598) never had its
 		// turn/started here: with no turn known, this is its end, or its live text would stay on the hub.
 		if t.turn == ev.Turn.ID || (t.turn == "" && ev.Turn.ID != t.ended) {
+			if p := t.plan; p != nil && p.turn == ev.Turn.ID && p.cancel == nil {
+				if ev.Turn.Status == "completed" {
+					ctx, cancel := context.WithCancel(c.ctx)
+					p.cancel = cancel
+					go c.confirmPlan(ctx, t, p)
+				} else {
+					t.plan = nil
+				}
+			}
 			t.turn = ""
 			t.ended = ev.Turn.ID
 			t.status = proto.StatusDone
@@ -1639,6 +1683,14 @@ func (c *codexRemote) message(m codexMessage) {
 			t.serviceTierRevision++
 		}
 	case "item/completed":
+		if t.joined && !t.provisional && t.parent == "" && ev.Item.Type == "plan" && ev.Item.ID != "" && strings.TrimSpace(ev.Item.Text) != "" {
+			key := "plan:" + t.id + ":" + ev.Item.ID
+			if !c.finished[key] {
+				c.finished[key] = true
+				t.plan.stop()
+				t.plan = &remotePlan{item: ev.Item.ID, turn: firstNonEmpty(ev.TurnID, t.turn), text: ev.Item.Text}
+			}
+		}
 		delete(t.files, ev.Item.ID)
 		refresh = true
 		if ev.Item.Type == "agentMessage" || ev.Item.Type == "plan" {

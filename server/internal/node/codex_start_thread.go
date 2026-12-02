@@ -60,10 +60,19 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 				}
 				addDirs = append(addDirs, value)
 			case "-c":
-				if e.TaskInstructions == "" || value != codexTaskConfig(e.TaskInstructions) {
+				key, _, _ := strings.Cut(value, "=")
+				if strings.TrimSpace(key) != "developer_instructions" {
 					return nil, ""
 				}
-				params["developerInstructions"] = e.TaskInstructions
+				config := map[string]any{}
+				if err := setSourceOverride(config, value); err != nil {
+					return nil, ""
+				}
+				instructions, ok := config["developer_instructions"].(string)
+				if !ok {
+					return nil, ""
+				}
+				params["developerInstructions"] = instructions
 			}
 		default:
 			return nil, ""
@@ -83,7 +92,23 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 	if e.ServiceTier != "" {
 		params["serviceTier"] = e.ServiceTier
 	}
+	if e.TaskInstructions != "" {
+		params["developerInstructions"] = e.TaskInstructions
+	}
 	return params, endpoint
+}
+
+func codexStartHasSettings(argv []string, cwd string, e modelExecution) bool {
+	if e.Model != "" && e.Model != "default" || e.Effort != "" || e.TaskInstructions != "" {
+		return true
+	}
+	params, _ := codexStartParams(argv, cwd, e)
+	for _, key := range []string{"model", "sandbox", "approvalPolicy", "developerInstructions"} {
+		if _, ok := params[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func codexStartPreservesWriteAccess(params map[string]any, sandbox json.RawMessage) bool {
@@ -290,11 +315,15 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	}
 	// The app-server accepts even efforts outside its model catalog in thread/start
 	// and settings/update. Validate the selected model when the catalog knows it.
-	models := c.startEffortModels(ctx)
-	if model, _ := params["model"].(string); model != "" {
-		if err := checkCodexStartEffort(models, model, e.Effort); err != nil {
-			return nil, err
+	var models map[string]codexModelEfforts
+	if e.Effort != "" {
+		models = c.startEffortModels(ctx)
+		if model, _ := params["model"].(string); model != "" {
+			if err := checkCodexStartEffort(models, model, e.Effort); err != nil {
+				return nil, err
+			}
 		}
+		params["config"] = map[string]any{"model_reasoning_effort": e.Effort}
 	}
 	var reply struct {
 		Thread      remoteThreadData
@@ -303,7 +332,6 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		Effort      string          `json:"reasoningEffort"`
 		Sandbox     json.RawMessage `json:"sandbox"`
 	}
-	params["config"] = map[string]any{"model_reasoning_effort": e.Effort}
 	err := c.wire.call(ctx, "thread/start", params, &reply)
 	var re *codexError
 	if errors.As(err, &re) && re.Code == -32601 {
@@ -322,8 +350,10 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 			t.discard()
 		}
 	}()
-	if err := checkCodexStartEffort(models, reply.Model, e.Effort); err != nil {
-		return nil, err
+	if e.Effort != "" {
+		if err := checkCodexStartEffort(models, reply.Model, e.Effort); err != nil {
+			return nil, err
+		}
 	}
 	if reply.Thread.Ephemeral {
 		return nil, errors.New("Codex app-server created an ephemeral thread that cannot be resumed")
@@ -357,25 +387,27 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		}
 	}
 	effort := reply.Effort
-	err = c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": t.raw, "effort": e.Effort}, nil)
-	switch {
-	case errors.As(err, &re) && re.Code == -32601:
-		// Older servers can confirm the start configuration in the creation reply.
-	case err == nil || (errors.As(err, &re) && re.Code == -32602):
-		// An acknowledgement has no settings. Read the live thread before opening
-		// the pane, including after a rejection that may have partially applied.
-		var read struct {
-			Thread remoteThreadData
-		}
-		if err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": false}, &read); err != nil || read.Thread.ID != t.raw {
+	if e.Effort != "" {
+		err = c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": t.raw, "effort": e.Effort}, nil)
+		switch {
+		case errors.As(err, &re) && re.Code == -32601:
+			// Older servers can confirm the start configuration in the creation reply.
+		case err == nil || (errors.As(err, &re) && re.Code == -32602):
+			// An acknowledgement has no settings. Read the live thread before opening
+			// the pane, including after a rejection that may have partially applied.
+			var read struct {
+				Thread remoteThreadData
+			}
+			if err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": false}, &read); err != nil || read.Thread.ID != t.raw {
+				return nil, nil
+			}
+			effort = read.Thread.Effort
+		default:
 			return nil, nil
 		}
-		effort = read.Thread.Effort
-	default:
-		return nil, nil
-	}
-	if effort != e.Effort {
-		return nil, nil
+		if effort != e.Effort {
+			return nil, nil
+		}
 	}
 	t.public = n.registerCodex(c.spec.Home, t.raw, reply.Thread.Path)
 	if t.public == "" || n.codexBlocked(t.public) {
