@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -956,6 +957,9 @@ func (w *binaryWatch) restartOnNew(ctx context.Context, env []string) {
 // dial that takes nothing over): then code gives a one-time code (the hub's machine makes it), traded here. A
 // container's supervisor (internal/supervise) runs it before it starts the built-in manager; traded: a new binding.
 func BindBuiltin(ctx context.Context, home, hub string, code func(context.Context) (string, error)) (traded bool, err error) {
+	if err := admitManagerChanges(home, i18n.Terminal()); err != nil {
+		return false, err
+	}
 	b, err := managerconf.ReadBinding(home)
 	switch {
 	case err == nil:

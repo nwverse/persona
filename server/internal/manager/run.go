@@ -110,15 +110,13 @@ func (e *env) runManager(ctx context.Context, build update.Build, dir string) er
 	out := e.stdout
 	env := os.Environ()      // as it started: RunManager points PERSONA_HOME at dir
 	hostDataDir := dataDir() // host's ~/.persona captured before RunManager redirects PERSONA_HOME to dir
-	c, err := assistant.ReadManagerConfig(dir)
-	if err != nil {
-		return ConfigError{err} // restarting cannot fix it (the service's unit does not, exit 2)
-	}
-	// Its own Postgres comes up with it (started again after a reboot; made here when install did not).
-	if _, err := e.ownDatabase(ctx, dir, c); err != nil {
+	if err := admitManagerChanges(dir, e.l()); err != nil {
 		return err
 	}
-	dir, err = filepath.Abs(dir)
+	if _, err := assistant.ReadManagerConfig(dir); err != nil {
+		return ConfigError{err} // restarting cannot fix it (the service's unit does not, exit 2)
+	}
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
@@ -181,6 +179,10 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 			close(watched)
 		}
 		err := runManagerWith(run, build, dir, assistant.MainHooks{
+			PrepareDatabase: func(ctx context.Context, dir string, c *assistant.ManagerConfig) error {
+				_, err := e.ownDatabase(ctx, dir, c)
+				return managerDatabaseStartError(err)
+			},
 			HostDataDir: hostDataDir,
 			Ready:       func(p assistant.Idle) { idle.Store(&p) },
 			HubVersion:  watch.setHubVersion,

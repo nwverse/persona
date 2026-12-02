@@ -50,11 +50,14 @@ func (e *env) pg(id string) *pgdocker.Container {
 // container (pgdocker.ProvisionManagerDB: made the first time, started every time). manager.json keeps the address.
 // made: the container is new.
 func (e *env) ownDatabase(ctx context.Context, dir string, c *assistant.ManagerConfig) (made bool, err error) {
+	if err := admitManagerChanges(dir, e.l()); err != nil {
+		return false, err
+	}
 	if c.DatabaseURL != "" && c.DatabaseContainer == "" {
 		if hub := assistant.HubDatabaseURL(); hub != "" && assistant.SameDatabase(c.DatabaseURL, hub) {
 			return false, ConfigError{assistant.ErrHubDatabase}
 		}
-		return false, nil
+		return false, checkManagerDatabase(ctx, dir, c.DatabaseURL, e.l())
 	}
 	if err := e.dockerProblem(ctx); err != nil {
 		return false, err
@@ -66,7 +69,10 @@ func (e *env) ownDatabase(ctx context.Context, dir string, c *assistant.ManagerC
 	// It had one and both the container and its volume are gone: what follows is a new, empty database.
 	lost := c.DatabaseContainer != "" && !e.pg(c.ID).Exists(ctx) && !e.volumeExists(ctx, c.ID)
 	dbURL, made, err := pgdocker.ProvisionManagerDB(ctx, c.ID, pgdocker.ManagerDBOptions{Password: password, Run: e.docker,
-		LookPath: e.look, FreePort: e.freePort, Ping: e.ping, Wait: e.dbWait})
+		LookPath: e.look, FreePort: e.freePort, Ping: e.ping, Wait: e.dbWait,
+		AdmitExisting: func(ctx context.Context, database string) error {
+			return checkManagerDatabase(ctx, dir, database, e.l())
+		}})
 	if err != nil {
 		return made, withTerminalCause(i18n.T(e.l(), "manager-cli.database_not_ready", i18n.Args{"error": err, "container": dbContainer(c.ID)}), err)
 	}

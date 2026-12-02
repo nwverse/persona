@@ -346,8 +346,8 @@ func (l MigrationLedger) requireWritable(p CompatibilityPolicy) error {
 		return err
 	}
 	if !result.Writable {
-		return fmt.Errorf("database compatibility (%s): %s, generation %d, missing milestones %v",
-			p.Track, result.Status, result.Generation, result.MissingMigrations)
+		return fmt.Errorf("database compatibility: %w (%s): %s, generation %d, missing milestones %v",
+			ErrUnsupportedGeneration, p.Track, result.Status, result.Generation, result.MissingMigrations)
 	}
 	return nil
 }

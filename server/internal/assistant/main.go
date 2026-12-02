@@ -53,6 +53,8 @@ func Main(ctx context.Context, build update.Build, stdin io.Reader) error {
 
 // MainHooks are what a caller of MainWith / RunManagerWith gets of the running manager besides.
 type MainHooks struct {
+	// PrepareDatabase admits and provisions the standalone Manager database before configuration can move.
+	PrepareDatabase func(context.Context, string, *ManagerConfig) error
 	// Ready is given the manager's Idle once it is made (before it connects to the hub).
 	Ready func(Idle)
 	// PendingRestart is given a setter to report pending_restart to the hub once BusHub is made.
@@ -588,8 +590,12 @@ type hubConfig struct {
 // readHubConfig reads hub.json in the data directory (~/.persona, or ~/.persona) with the environment over it, as the
 // hub does (its envOverrides); a missing file is no error.
 func readHubConfig() (hubConfig, error) {
+	return readHubConfigAt(identity.HomeDir())
+}
+
+func readHubConfigAt(home string) (hubConfig, error) {
 	cfg := hubConfig{Listen: ":18660"}
-	b, err := os.ReadFile(filepath.Join(identity.HomeDir(), "hub.json"))
+	b, err := os.ReadFile(filepath.Join(home, "hub.json"))
 	switch {
 	case err == nil:
 		if err := json.Unmarshal(b, &cfg); err != nil {

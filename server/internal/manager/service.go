@@ -217,6 +217,9 @@ func cmdInstall(ctx context.Context, e *env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := admitManagerChanges(dir, e.l()); err != nil {
+		return err
+	}
 	if err := e.checkCompatibleService(c.ID); err != nil {
 		return err
 	}
