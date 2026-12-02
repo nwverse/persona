@@ -1289,9 +1289,8 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
-	leadersAt := cfg.MachineID // a leader conversation is on the assistant's machine
 	for id, d := range directions {
-		view(id, leadersAt).Direction = d
+		view(id, s.directionMachine(ctx, cfg, id)).Direction = d
 	}
 	if len(cfg.Leaders) > 0 {
 		// The same canonical name as the direction tree is the active conversation's
@@ -1302,7 +1301,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 				continue // this is a direction, not a conversation to decorate
 			}
 			if name != "" {
-				view(id, leadersAt).Title = name
+				view(id, s.directionMachine(ctx, cfg, id)).Title = name
 			}
 		}
 	}
@@ -1314,11 +1313,10 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	snap.Partial = snap.Partial || snap.Profile == nil
 	snap.Channels = s.channelsReport()
 	snap.Partial = snap.Partial || snap.Channels == nil
-	here := cfg.MachineID
 	queued, ok := s.queuedRelays()
 	snap.Partial = snap.Partial || !ok
 	for id, q := range queued {
-		view(id, here).Queued = q // a conversation sent to is on the assistant's machine
+		view(id, s.directionMachine(ctx, cfg, id)).Queued = q
 	}
 	kept, ok := s.undeliveredViews(ctx)
 	snap.Partial = snap.Partial || !ok
@@ -1335,10 +1333,10 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
 	}
 	for _, id := range s.heldConversations() {
-		view(id, here).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
+		view(id, s.directionMachine(ctx, cfg, id)).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
 	if cfg.Main != "" { // not snap.Profile: that is left out while a settings read fails
-		view(cfg.Main, cfg.MachineID).Title = mainTitle // never its first message, a model's name or a rename (#1313)
+		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
 	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetTakeSnapshot reads both
 	snap.Work = s.workReport(ctx) // before the cards: they are read back with it
