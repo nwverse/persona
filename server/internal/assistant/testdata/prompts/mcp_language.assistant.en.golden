@@ -208,7 +208,7 @@
         },
         "at": {
           "type": "string",
-          "description": "when (the first run, with every); default with every: one interval from now"
+          "description": "when; with every, the first run (default: one interval from now)"
         },
         "every": {
           "type": "string",
@@ -216,7 +216,7 @@
         },
         "cron": {
           "type": "string",
-          "description": "repeat on a cron expression instead of at / every: minute hour day-of-month month day-of-week in the user's time zone, e.g. */30 9-18 * * 1-5"
+          "description": "instead of at/every: minute hour day-of-month month day-of-week in the user's zone, e.g. */30 9-18 * * 1-5"
         },
         "prompt": {
           "type": "string",
@@ -245,22 +245,22 @@
             "worthy",
             "every"
           ],
-          "description": "what of a run goes into the user's Inbox, independent of push: off (default for a new task), worthy (a run puts a row there with inbox_post only when it finds something worth a look), every (every run ends with a row made by Persona). Set it only when the user asked for it. Omit to keep an existing task's"
+          "description": "Inbox rows, independent of push, only when the user asked: off (default), worthy (the run's inbox_post when worth a look), every (a row after each run). Omit keeps"
         },
         "until": {
           "type": [
             "string",
             "null"
           ],
-          "description": "optional end time (RFC 3339 or 30m / 2h / 1d). After it, Persona turns the task off and records a skipped run instead of running. Omit to keep an existing task's end time; null clears it. Ignored for a one-off."
+          "description": "end time (RFC 3339 or 30m/2h/1d); after it the task turns off and records a skipped run. null clears, omit keeps; a one-off ignores it"
         },
         "launcher": {
           "type": "string",
-          "description": "this task's own launcher, instead of Main chat's (a name on the computer where its runs start). Needs new_conversation: true: a follow-up that continues this conversation runs on that conversation's launcher. Empty clears the override and follows Main chat again. Omit to keep an existing task's"
+          "description": "own launcher instead of Main chat's (a name on the computer runs start on); needs new_conversation: true. Empty follows Main chat again; omit keeps"
         },
         "model": {
           "type": "string",
-          "description": "model id for the launcher above; without a launcher it pins the launcher the task runs on now. Empty uses the launcher's default. Omit to keep an existing task's"
+          "description": "model id for the launcher (without one, pins the current launcher); empty uses its default; omit keeps"
         },
         "effort": {
           "type": "string",
@@ -271,7 +271,7 @@
             "xhigh",
             "max"
           ],
-          "description": "thinking effort for Claude launchers; without a launcher it pins the launcher the task runs on now. Omit to keep an existing task's; empty clears it"
+          "description": "Claude thinking effort (without a launcher, pins the current one); empty clears; omit keeps"
         }
       }
     }
@@ -421,6 +421,24 @@
         },
         "text": {
           "type": "string"
+        }
+      }
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "schedule_run_quiet",
+    "description": "End this scheduled run as nothing to report (its task's condition for telling the user not met): no push or unread mark; its history keeps the summary. Only in a run's own turn outside Main chat; never for a failure, an unchecked item or the user's decision, nor with notify_user/ask_user/inbox_post.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "summary"
+      ],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "one line: what was checked and found"
         }
       }
     },
