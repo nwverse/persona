@@ -1767,6 +1767,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		failed.ErrorCode, failed.ErrorArgs = code, args
 		retryWith = s.retryLaunchers(ctx, m, failed, err)
 	}
+	var failedPlacement *placement
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		pt.Error = err.Error()
 		var problem *taskworkspace.Problem
@@ -1776,11 +1777,21 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			pt.WorkspaceError = taskworkspace.Failure("engine_start_failed", "start", t.backendRequest.OperationID, "", t.Cwd)
 		}
 		pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = code, args, retryWith
+		if pt.Placement != nil && !pt.Placement.isFailed() {
+			cp := *pt.Placement
+			cp.Candidates = pt.Placement.cloneCandidates()
+			cp.markFailed(firstNonEmpty(t.Machine, cp.Target), reason)
+			pt.Placement = &cp
+			failedPlacement = pt.Placement
+		}
 		if remedied && pt.Start != nil {
 			pt.Start.State, pt.Start.Pane, pt.Start.At = remedyFailed, "", time.Now().UTC()
 		}
 	}); perr != nil {
 		s.logf("plan %s: task %d's start error: %v", planID, i, perr)
+	}
+	if failedPlacement != nil {
+		s.savePlacement(ctx, failedPlacement)
 	}
 	if t.HandoffID != "" {
 		_, _ = s.recordTodoHandoffDelivery(ctx, t.HandoffID, t.Machine, "", "", handoffDeliveryRejected, err.Error())
@@ -1886,15 +1897,17 @@ func (s *Service) currentPlanAssignment(ctx context.Context, todo Todo) (*TaskPl
 
 // currentPlanAssignmentIn is currentPlanAssignment with the global check reading the plans' history through history.
 func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
-	p, loadErr := s.loadPlan(ctx, todo.PlanID)
-	if loadErr != nil && !errors.Is(loadErr, errPlanNotFound) {
-		return nil, 0, loadErr
-	}
-	if loadErr == nil {
-		i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID })
-		sameOwner := p.Conversation == todo.Origin && (todo.Supervision == nil || todo.Supervision.Supervisor == "" || todo.Supervision.Supervisor == p.Conversation)
-		if i >= 0 && sameOwner {
-			return p, i, nil
+	if todo.PlanID != "" {
+		p, loadErr := s.loadPlan(ctx, todo.PlanID)
+		if loadErr != nil && !errors.Is(loadErr, errPlanNotFound) {
+			return nil, 0, loadErr
+		}
+		if loadErr == nil {
+			i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID })
+			sameOwner := p.Conversation == todo.Origin && (todo.Supervision == nil || todo.Supervision.Supervisor == "" || todo.Supervision.Supervisor == p.Conversation)
+			if i >= 0 && sameOwner {
+				return p, i, nil
+			}
 		}
 	}
 	plans, err := history(ctx)
@@ -2089,7 +2102,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		return nil, false, err
 	}
 	moved := t.Launcher != launcher && t.Launcher != from // on another launcher than the one that failed
-	if moved || t.Model != model {                        // another launcher starts in a new tab, as task_retry's does
+	if moved || t.Model != model {                        // another launcher/model starts in a new tab with a fresh start op id
 		inPane = ""
 	}
 	typed := false
@@ -2103,6 +2116,11 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		} else if reconciled {
 			return view, false, nil
 		}
+	}
+	if moved || t.Model != model {
+		// Previous StartOpID was already reconciled as not pending/started; switching
+		// launcher or model must obtain a fresh op_id rather than reusing the old one.
+		t.StartOpID = ""
 	}
 	reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
@@ -2196,15 +2214,26 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		}
 	}
 
-	if !t.hasDedicatedTaskWorkspace() || strings.TrimSpace(t.Cwd) == "" {
-		return nil, false, nil
-	}
 	list, err := s.sessions(ctx, m.ID)
 	if err != nil {
 		return nil, false, nil
 	}
 	linked, ok := s.openTodoSessionIDs(ctx, m.ID)
 	if !ok {
+		return nil, false, nil
+	}
+	// Exact creation_id reconciliation applies to both dedicated and shared workspaces
+	// so a late session created for this to-do in a shared checkout is never duplicated.
+	for _, c := range list {
+		if !liveWorkspaceSession(c) || sessionLinkedToOpenTodo(linked, c) || c.CreationID() != cur.ID {
+			continue
+		}
+		if with.launcher != "" {
+			return nil, false, retryRefused{fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", c.SessionID, m.Name, with.launcher)}
+		}
+		return attachExisting(c.SessionID, c.Agent)
+	}
+	if !t.hasDedicatedTaskWorkspace() || strings.TrimSpace(t.Cwd) == "" {
 		return nil, false, nil
 	}
 	dirKey := s.taskDirKey(ctx, m.ID)
