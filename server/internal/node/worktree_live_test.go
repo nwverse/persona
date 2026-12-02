@@ -33,8 +33,17 @@ func TestLiveWorktree(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("one\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runPullGit(t, repo, "add", "app.txt")
+	// a local file the repository's .worktreeinclude names (#20492)
+	for name, body := range map[string]string{".gitignore": ".env\n", worktreeIncludeFile: ".env\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runPullGit(t, repo, "add", "app.txt", ".gitignore", worktreeIncludeFile)
 	runPullGit(t, repo, "commit", "-m", "first")
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("TOKEN=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	client := herdr.New()
 	base, err := client.WorkspaceCreate(ctx, repo, "persona-live-worktree")
@@ -87,6 +96,9 @@ func TestLiveWorktree(t *testing.T) {
 	}
 	if head, want := runPullGit(t, dest, "rev-parse", "HEAD"), runPullGit(t, repo, "rev-parse", "HEAD"); head != want {
 		t.Error("the new branch did not start at the workspace's HEAD")
+	}
+	if b, err := os.ReadFile(filepath.Join(dest, ".env")); err != nil || string(b) != "TOKEN=1\n" {
+		t.Errorf("the checkout herdr made lacks the .env .worktreeinclude names: %q %v", b, err)
 	}
 	out, err := exec.Command("herdr", "worktree", "list", "--workspace", wsID).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), res.WorkspaceID) || !strings.Contains(string(out), "persona-live/worktree") {
