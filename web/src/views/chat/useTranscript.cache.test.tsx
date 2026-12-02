@@ -71,6 +71,42 @@ afterEach(() => {
 });
 
 describe("main conversation first-screen cache", () => {
+  it("keeps the folded latest page when a legacy same-history replay spans several live frames", async () => {
+    const fold: Item = { id: "work", seq: 11, kind: "fold", role: "assistant", fold: { items: 9, tools: 2, thoughts: 0, through_seq: 19 } };
+    const current = [item("question", 10, "Question", "user"), fold, item("answer", 20)];
+    writeFeedCache(scope, saved({ items: current }));
+    render();
+    await answer({ items: current, history: "v1", has_more: true, to_seq: 20 });
+
+    push({ from_seq: 0, to_seq: 5, history: "v1", items: [item("old", 1, "Old question", "user")] });
+    push({ from_seq: 5, to_seq: 12, history: "v1", items: [item("earlier", 7), item("step", 12)] });
+    push({ from_seq: 12, to_seq: 21, history: "v1", items: [item("another-step", 14), item("new", 21, "New question", "user")] });
+    expect(ids()).toEqual(["question", "work", "answer", "new"]);
+    expect(shown.hasMore).toBe(true);
+
+    push({ from_seq: 21, to_seq: 22, history: "v1", items: [item("next", 22, "Next update", "system")] });
+    expect(ids()).toEqual(["question", "work", "answer", "new", "next"]);
+    act(() => { void shown.loadEarlier(); });
+    expect(calls[0].path).toContain("before_seq=10");
+    await answer({ items: [item("earlier", 7)], history: "v1", has_more: false });
+    expect(ids()).toEqual(["earlier", "question", "work", "answer", "new", "next"]);
+    expect(shown.hasMore).toBe(false);
+  });
+
+  it("lets a same-history prefix replay fill missing items before a more recent push", async () => {
+    const current = [item("question", 10, "Question", "user"), item("answer", 20)];
+    writeFeedCache(scope, saved({ items: current }));
+    render();
+    await answer({ items: current, history: "v1", has_more: true, to_seq: 20 });
+
+    push({ from_seq: 25, to_seq: 26, history: "v1", items: [item("out-of-order", 26)] });
+    push({ from_seq: 0, to_seq: 27, history: "v1", items: [
+      item("old", 1), item("missing", 21), item("new", 27, "New question", "user"),
+    ] });
+
+    expect(ids()).toEqual(["question", "answer", "missing", "out-of-order", "new"]);
+  });
+
   it("renders cached items synchronously while the latest page is pending", () => {
     writeFeedCache(scope, saved());
     render();

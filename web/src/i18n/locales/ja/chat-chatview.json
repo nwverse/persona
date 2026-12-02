@@ -103,6 +103,8 @@
   "search_page_cap": "今回は 20 ページ読み込みました。続けて読み込めます",
   "search_not_found": "この記録の位置を特定できません。検索前の位置に戻れます",
   "search_origin_changed": "元の記録が変わりました。現在の記録をご覧ください",
+  "return_to_reading_position": "前回の閲覧位置に戻る",
+  "dismiss_reading_position": "閲覧位置のお知らせを閉じる",
   "search_return": "検索前の位置に戻る",
   "search_menu": "会話内を検索",
   "todo_completed_label": "To-do（完了）：{title}",

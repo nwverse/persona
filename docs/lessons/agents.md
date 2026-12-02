@@ -70,6 +70,7 @@ Fall back to steering after an explicit queue rejection. A lost or incomplete re
 
 Keep pending requests and same-turn blocked state across metadata refreshes. When waiting for an interrupt, read the current thread on each poll.
 
+Before continuing an approved plan, confirm that its completed turn is still the latest turn on that thread. Other threads can share its working directory.
 ## A delivery label does not prove a disabled feature (#16936)
 
 - A structured closeout can mistakenly say `delivery: off` while its missing work is unrelated data backfill. Require
@@ -249,6 +250,11 @@ Save the chosen commit and operation before dispatching a side effect. A missing
 can select the older checkout path. An uncertain prepare or start must retain the same operation.
 Use the same path check at preview and prepare so existing symlinks cannot pass one check
 and fail the other.
+
+An Orca task terminal can use another worktree as its tab container while its Agent runs
+in the prepared checkout (#20991). Verify the process directory before handing the task
+to the Agent, while keeping the container for placement. A mismatch before the first
+message can release the launch receipt only once the terminal's close is confirmed.
 
 On hosts with a symlinked home, Git records physical worktree paths (#16305).
 Resolve the configured home prefix before deriving the task and repository paths, and

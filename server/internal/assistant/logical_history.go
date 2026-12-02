@@ -232,6 +232,8 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 	strictQueried := 0
 	allStrict := p.Strict
 	var committedToSeq *int
+	coveragePartial := false
+	payloadIncomplete := false
 	for index, seg := range segs {
 		if p.Before != nil && *p.Before > 0 && seg.Offset >= *p.Before {
 			continue
@@ -286,9 +288,10 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 		if p.Turns > 0 && !forward {
 			params["turns"] = min(p.Turns, 10)
 		}
-		segCtx := ctx
+		segMeta := &historyPageMeta{}
+		segCtx := withHistoryPageMeta(ctx, segMeta)
 		if seg.FrozenEnd != nil {
-			segCtx = withoutLiveHistoryRead(ctx) // retired frozen segments cannot receive new sends; durable history stays authoritative
+			segCtx = withoutLiveHistoryRead(segCtx) // retired frozen segments cannot receive new sends; durable history stays authoritative
 			if seg.State == "retired" && seg.SourceHistory != "" {
 				segCtx = withFrozenSegmentRead(segCtx, seg.SourceHistory, *seg.FrozenEnd)
 			}
@@ -393,6 +396,9 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 		}
 		page.Partial = page.Partial || source.Partial
 		page.Fallback = page.Fallback || source.Fallback
+		segCoveragePartial := source.Fallback || (source.Partial && (!segMeta.observed || segMeta.coveragePartial))
+		coveragePartial = coveragePartial || segCoveragePartial
+		payloadIncomplete = payloadIncomplete || (segMeta.observed && segMeta.payloadIncomplete)
 		moreSource = moreSource || source.MoreAfter || source.More
 		if (p.After != nil || p.Through != nil) && seg.FrozenEnd != nil && (source.MoreAfter || source.More) {
 			break // finish this segment before advancing to its successor
@@ -484,7 +490,9 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 	if committedToSeq != nil && *committedToSeq < to {
 		page.CommittedToSeq = committedToSeq
 	}
-	page.Partial = page.Partial || !conversationlog.Covers(coverage, from, to)
+	logicalCoverageGap := !conversationlog.Covers(coverage, from, to)
+	page.Partial = page.Partial || logicalCoverageGap
+	coveragePartial = coveragePartial || logicalCoverageGap
 	if forward {
 		page.MoreAfter = moreSource || to < end
 	} else {
@@ -508,6 +516,7 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 	if err := s.checkLogicalRead(ctx, st, c); err != nil {
 		return page, err
 	}
+	recordHistoryPageMeta(ctx, coveragePartial || page.Fallback, payloadIncomplete)
 	return page, nil
 }
 

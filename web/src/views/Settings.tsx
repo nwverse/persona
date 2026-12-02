@@ -30,6 +30,7 @@ import { UsageSettingsRow } from "./settings/UsageSettingsRow";
 import { showTurnedOnPage } from "../lib/sidebar-pages";
 import { setStarredEnabled, useStarredSetting } from "../lib/starred-summary";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
+import { setMainChatReturnPosition, useMainChatReturnPosition } from "../lib/main-chat-return";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../ui/stream/motion";
 import { setAgentDetails, useAgentDetails } from "../lib/context-usage";
 import { setConfirmationEnabled, useApprovalConfirmation } from "../lib/approval-confirmation";
@@ -1031,6 +1032,7 @@ function General({ onModel }: { onModel: () => void }) {
   const starred = useStarredSetting();
   const autoOpenNeedsYou = useNeedsYouAutoOpen();
   const replyMotion = useReplyMotionSetting();
+  const returnPosition = useMainChatReturnPosition();
   const features = moduleFeaturesSource();
 
   return (
@@ -1050,6 +1052,17 @@ function General({ onModel }: { onModel: () => void }) {
           <UsageSettingsRow />
           <Row label={t("settings.needs_you_auto_open")} hint={t("settings.needs_you_auto_open_hint")} wrapHint stackOnNarrow anchor="needs-you-auto-open">
             <Switch on={autoOpenNeedsYou} onChange={setNeedsYouAutoOpen} label={t("settings.needs_you_auto_open")} />
+          </Row>
+          <Row label={t("settings.main_chat_return_position")} hint={t("settings.main_chat_return_position_hint")} wrapHint stackOnNarrow anchor="main-chat-return-position">
+            <select
+              value={returnPosition}
+              onChange={(e) => setMainChatReturnPosition(e.target.value === "restore" ? "restore" : "latest")}
+              aria-label={t("settings.main_chat_return_position")}
+              className="min-h-11 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] max-sm:w-full"
+            >
+              <option value="latest">{t("settings.main_chat_return_latest")}</option>
+              <option value="restore">{t("settings.main_chat_return_restore")}</option>
+            </select>
           </Row>
         </Group>
 

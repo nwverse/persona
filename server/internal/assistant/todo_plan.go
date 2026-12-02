@@ -449,6 +449,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		// still has the agents that were working on it.
 		s.goRecordTaskOutcome(cur, *row.DoneAt)
 		s.todoPushOver(id)
+		s.clearDriftCheck(id)
 		s.askTodoClosed(context.WithoutCancel(ctx), id, row.Title) // a question's to-do closed unanswered (ask_todo.go)
 		maySatisfyAfter := row.StartError == "" && row.DoneBy != db.DoneByCancelled
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
@@ -461,6 +462,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)
+		s.clearDriftCheck(id)
 	}
 	return out, nil
 }
@@ -513,6 +515,7 @@ func (s *Service) deleteTodoChecked(ctx context.Context, id string, check func(T
 		return err
 	}
 	s.todoPushOver(id)
+	s.clearDriftCheck(id)
 	s.revokeCompositeOneShotsForTodo(id)
 	s.askTodoClosed(context.WithoutCancel(ctx), id, cur.Title) // a question's to-do deleted unanswered (ask_todo.go)
 	s.onTodoWorkspaceReleased(ctx, cur, false)

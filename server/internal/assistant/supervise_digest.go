@@ -340,6 +340,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	for _, lead := range leaderOrder {
 		delivered = s.deliverToLeaderAgent(ctx, lead, leaders[[2]string{lead.MachineID, lead.SessionID}], web, now, prev) || delivered
 	}
+	digestCtx := s.withDriftDigestBudget(ctx)
 	for _, to := range order {
 		var routine []superviseSignal
 		sent := false
@@ -348,10 +349,10 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				routine = append(routine, g)
 				continue
 			}
-			sent = s.deliverDigest(ctx, here, to, []superviseSignal{g}, web, now, prev) || sent
+			sent = s.deliverDigest(digestCtx, here, to, []superviseSignal{g}, web, now, prev) || sent
 		}
 		if len(routine) > 0 {
-			sent = s.deliverDigest(ctx, here, to, routine, web, now, prev) || sent
+			sent = s.deliverDigest(digestCtx, here, to, routine, web, now, prev) || sent
 		}
 		if sent {
 			delivered = true
@@ -634,6 +635,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.restoreDigest(kept, now, prev)
 		return false
 	}
+	s.attachDriftChecks(ctx, here, to, entries, kept)
 	render := func(list []prompts.SuperviseEntry) string { return s.renderQueuedDigest(ctx, to, list) }
 	queued := s.queuedDigestSignals(to)
 	msg := digestRelayMsg(kept, now)
@@ -654,6 +656,10 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			if e, ok := s.digestEntry(ctx, g, web); ok {
 				if g.Kind == sigAsk {
 					all[i].Cards = e.Asks
+				}
+				if all[i].DriftCheck != "" && (e.DriftCheck == "" || s.driftRecipientPolicyBlocked(ctx, to)) {
+					e.DriftCheck = ""
+					clearSignalDriftCheck(&all[i])
 				}
 				key, _ := digestFingerprint(e, all[i])
 				ackKeys[[2]string{g.id(), g.Key}] = key
@@ -877,6 +883,11 @@ func mergeSignals(a, b []superviseSignal) []superviseSignal {
 				g.Recipient = out[i].Recipient
 			}
 			g = preserveIdleHandoff(out[i], g)
+			if g.DriftCheck == "" && out[i].DriftCheck != "" && g.Key == out[i].Key {
+				g.DriftCheck = out[i].DriftCheck
+				g.DriftCheckRound = out[i].DriftCheckRound
+				g.DriftCheckReopenedAt = out[i].DriftCheckReopenedAt
+			}
 			out[i] = g
 		} else {
 			out = append(out, g)
@@ -1387,8 +1398,12 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // answered, or gone up a rung, meanwhile
 		}
 	}
+	driftCheck := g.DriftCheck
+	if driftCheck != "" && !triedQueued && !s.driftCheckStillValid(ctx, "", t, prompts.SuperviseEntry{}, g) {
+		driftCheck = ""
+	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
-		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet}
+		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck}
 	if g.Kind == sigOutageRecovery {
 		e.Detail = ""
 		e.OutageRecovery = outageRecoveryText

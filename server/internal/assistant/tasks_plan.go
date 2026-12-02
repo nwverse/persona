@@ -48,6 +48,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			raw, _ := json.Marshal(map[string]any{"warnings": schedulerWarnings})
 			result += "\n" + string(raw)
 		}
+		if returnErr != nil && scope == nil {
+			s.noteRoundOverlap(ctx, machine, sessionID, returnErr)
+		}
 	}()
 	wait, err := agentWaitDuration(args)
 	if err != nil {

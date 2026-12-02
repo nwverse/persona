@@ -149,6 +149,7 @@ async function open() {
 
 async function openPanel() {
   await act(async () => pill().click());
+  await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
   await act(async () => vi.dynamicImportSettled());
   await flush();
   expect(panel()).not.toBeNull();
@@ -184,7 +185,7 @@ describe("New agent's model panel (#5104)", () => {
     wideScreen = wide;
     await open();
     await openPanel();
-    if (wide) act(() => q<HTMLButtonElement>('[data-panel-side="agy"]')!.click());
+    if (wide) act(() => q<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="agy"]')!.click());
     const providerName = "Antigravity CLI";
     const group = q(`[data-panel-section="provider"][aria-label="${providerName}"]`)!;
     expect(group).not.toBeNull();
@@ -227,6 +228,7 @@ describe("New agent's model panel (#5104)", () => {
     expect(lit.textContent).toContain("跟随 Agents 设置");
     expect(lit.textContent).toContain("Opus 5.5");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched).toHaveLength(1);
     expect(launched[0]).toMatchObject({ machineId: "mac", cwd: "/code/app", launcher: "" });
@@ -249,6 +251,7 @@ describe("New agent's model panel (#5104)", () => {
     expect(row("model:claude\nsonnet").getAttribute("aria-pressed")).toBe("true");
     expect(row("model:claude\ndefault").getAttribute("aria-pressed")).toBe("false");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched[0]).toMatchObject({ launcher: "claude", model: "sonnet" });
     expect(launched[0].effort).toBeUndefined();
@@ -280,6 +283,7 @@ describe("New agent's model panel (#5104)", () => {
     expect(pill().title).toBe("Claude Code · GLM 5 · relay · Low");
     expect(flyout()!.textContent).toContain("已自定义");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched[0]).toMatchObject({ launcher: "relay", model: "glm-5", effort: "low" });
   });
@@ -296,6 +300,7 @@ describe("New agent's model panel (#5104)", () => {
     expect(flyout()!.textContent).toContain("推荐配置");
     expect(flyout()!.querySelector('[role="slider"]')!.getAttribute("aria-valuetext")).toBe("启动器或模型默认");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched[0]).toMatchObject({ launcher: "relay", model: "glm-5" });
     expect(launched[0].effort).toBeUndefined();
@@ -312,6 +317,7 @@ describe("New agent's model panel (#5104)", () => {
       await flush();
     }
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched).toHaveLength(1);
     expect(launched[0]).toMatchObject({ launcher: "agy", model: "example-high" });
@@ -555,6 +561,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     await customize("model:codex\ndefault");
     expect(flyout()!.querySelector('[role="slider"]')!.getAttribute("aria-valuetext")).toBe("启动器或模型默认");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched).toHaveLength(1);
     expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true });
@@ -583,6 +590,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
       expect(flyout()!.querySelector('[role="slider"]')!.getAttribute("aria-valuetext")).toBe("启动器或模型默认");
     }
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched).toHaveLength(1);
     expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5-mini" });
@@ -605,6 +613,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     await customize("model:codex\nacme/codex-custom");
     expect(flyout()!.querySelector('[role="slider"]')).toBeNull();
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched[0]).toMatchObject({ launcher: "codex", model: "acme/codex-custom" });
     expect(launched[0].effort).toBeUndefined();
@@ -615,7 +624,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     wideScreen = true;
     await open();
     await openPanel();
-    act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-side="codex"]')!.click());
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="codex"]')!.click());
     await flush();
     act(() => row("model:codex\ngpt-5.5").click());
     await flush();
@@ -628,6 +637,7 @@ describe("Codex reasoning effort in New Agent (#13764)", () => {
     await flush();
     expect(pill().title).toBe("Codex · GPT-5.5 · Medium");
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched[0]).toMatchObject({ launcher: "codex", agentType: "codex", inlinePrompt: true, model: "gpt-5.5", effort: "medium" });
   });
@@ -673,7 +683,7 @@ describe("Codex start speed", () => {
         await customize("model:codex\ngpt-5.5");
       } else {
         await openPanel();
-        act(() => q<HTMLButtonElement>('[data-panel-side="codex"]')!.click());
+        act(() => q<HTMLButtonElement>('[data-panel-axis="runtime"] [data-panel-axis-option="codex"]')!.click());
         await flush();
         act(() => row("model:codex\ngpt-5.5").click());
       }
@@ -688,6 +698,7 @@ describe("Codex start speed", () => {
         act(() => speedButton(speed).click());
       }
       act(() => pill().click());
+      await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
       start();
       expect(launched[0]).toMatchObject({ launcher: "codex", serviceTier: tier });
     },
@@ -701,6 +712,7 @@ describe("Codex start speed", () => {
     await customize("model:codex\ngpt-5.5");
     expect(q("[data-panel-speed]")).toBeNull();
     act(() => pill().click());
+    await act(async () => { await vi.dynamicImportSettled(); }); for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); act(() => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click()); // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
     start();
     expect(launched[0].serviceTier).toBeUndefined();
   });
