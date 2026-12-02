@@ -8,17 +8,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-// personalTodoPort exposes the shared to-do book to the personal checklist without exposing task commands.
+// personalTodoPort exposes checklist operations on the shared to-do book.
 type personalTodoPort struct{ s *Service }
 
 type personalTodoStore interface {
 	CreatePersonalTodo(ctx context.Context, row db.TodoRow) error
 	PersonalTodoCaptures(ctx context.Context, ids []string) (map[string]bool, error)
+	Transaction(context.Context, func(pgx.Tx) error) error
 }
 
 var _ modapi.PersonalTodoPort = personalTodoPort{}
@@ -90,6 +92,10 @@ func (p personalTodoPort) project(ctx context.Context, rows []Todo) ([]modapi.Pe
 		t.ItemType = "" // a legacy personal label does not erase linked execution work
 		task := itemType == db.ItemTypeTask || t.ExternalRun != nil ||
 			effectiveTodoItemType(t, len(repositories[t.ID]) > 0) == db.ItemTypeTask
+		if !task {
+			// The brief book also holds history that has no agent or plan on the to-do row.
+			_, task = p.s.briefOfTodo(t.ID)
+		}
 		personal := captures[t.ID] || itemType == db.ItemTypePersonal || t.DueAt != nil ||
 			t.DueDate != "" || t.RemindAt != nil || t.Priority != ""
 		if !task || personal {

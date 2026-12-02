@@ -13,6 +13,7 @@ func init() {
 		"PUT "+PersonalTodosPath+"/items/{id}/someday",
 		"DELETE "+PersonalTodosPath+"/items/{id}/someday",
 		"PUT "+PersonalTodosPath+"/items/{id}/restored",
+		"POST "+PersonalTodosPath+"/items/{id}/delegate",
 		"GET "+PersonalTodosPath+"/calendar",
 		"POST "+PersonalTodosPath+"/import/reminders",
 	)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -227,6 +226,8 @@ func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
 		status             int
 	}{
 		{"GET", personalItems + "/todo_task", "", 404},
+		{"POST", personalItems + "/todo_task/delegate", "", 404},
+		{"POST", personalItems + "/todo_missing/delegate", "", 404},
 		{"PATCH", path, `{"title":"Replace shared title"}`, 409},
 		{"PATCH", path, `{"done":true}`, 409},
 		{"DELETE", path, "", 409},
@@ -247,6 +248,19 @@ func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
 	personalRequest[personalItemResponse](t, e, "PATCH", path, `{"due_date":"2026-12-04"}`, 200)
 	if got := e.get("todo_mixed"); got.Title != "Shared task" || got.DoneAt != nil || got.DueDate != "2026-12-04" {
 		t.Fatalf("shared task after scheduling: %+v", got)
+	}
+	for range 2 {
+		if got := personalRequest[personalDelegationResponse](t, e, "POST", path+"/delegate", "", 200); got.TaskID != "todo_mixed" {
+			t.Fatalf("historical mixed item returned a different task ID: %+v", got)
+		}
+	}
+	if rows, err := d.ListTodos(t.Context()); err != nil || len(rows) != 2 {
+		t.Fatalf("mixed item delegation wrote a row: %v, %v", rows, err)
+	}
+	e.must("PATCH", "/api/v1/todos/todo_mixed", `{"title":"Edit the existing task","done":true}`)
+	if got := personalRequest[personalItemResponse](t, e, "GET", path, "", 200).Item; got.Title != "Edit the existing task" ||
+		got.DoneAt.IsZero() || !got.ScheduleOnly {
+		t.Fatalf("legacy writes did not reach the mixed item: %+v", got)
 	}
 	if got := personalRequest[personalListResponse](t, e, "GET", personalItems, "", 200).Items; got == nil || len(got) != 0 {
 		t.Fatalf("the pure checklist should be an empty array: %+v", got)
@@ -313,12 +327,13 @@ func TestPersonalTodosRejectNonOwnerRequests(t *testing.T) {
 	setPersonalModule(t, st, true, ModuleSwitch{Enabled: []string{personalModuleID}})
 	e := personalTodoEnv(t, st)
 	for _, role := range []string{roleExtension, "answer"} {
-		req := httptest.NewRequest(http.MethodGet, personalItems, nil)
-		req.Header.Set(RoleHeader, role)
-		w := httptest.NewRecorder()
-		e.s.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Errorf("role %s sees the owner checklist: %d %s", role, w.Code, w.Body)
+		for _, req := range []struct{ method, path string }{
+			{"GET", personalItems}, {"POST", personalItems + "/todo_example/delegate"},
+		} {
+			w := e.doAs(role, req.method, req.path, "")
+			if w.Code != http.StatusForbidden {
+				t.Errorf("role %s can call %s %s: %d %s", role, req.method, req.path, w.Code, w.Body)
+			}
 		}
 	}
 }

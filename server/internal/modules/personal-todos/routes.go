@@ -79,6 +79,15 @@ func (s service) edit(w http.ResponseWriter, r *http.Request) {
 	s.answerItem(w, http.StatusOK, item, err)
 }
 
+func (s service) delegate(w http.ResponseWriter, r *http.Request) {
+	result, err := s.port.Delegate(r.Context(), itemID(r))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s service) delete(w http.ResponseWriter, r *http.Request) {
 	if err := s.port.Delete(r.Context(), itemID(r)); err != nil {
 		s.fail(w, err)
