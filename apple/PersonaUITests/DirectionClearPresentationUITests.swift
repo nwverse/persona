@@ -29,7 +29,7 @@ final class DirectionClearPresentationUITests: XCTestCase {
         XCTAssertTrue(notice.waitForExistence(timeout: 15))
         XCTAssertEqual(notice.label, word("Answer the waiting question or approval before starting fresh.",
                                           "请先回答待处理的问题或处理待审批请求，再重新开始。")) // i18n-ignore: expected localized UI
-        let avatar = app.buttons["persona-avatar"].firstMatch
+        let avatar = app.descendants(matching: .any)["persona-avatar"].firstMatch
         let dismiss = app.buttons["direction.clear.dismiss"]
         XCTAssertTrue(avatar.exists)
         XCTAssertTrue(dismiss.isHittable)
