@@ -1,0 +1,38 @@
+package taskworkspace
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/nwverse/persona/server/internal/modapi"
+)
+
+const maxDecisionBatchBody = 512 << 10
+
+func governanceRoutes(p modapi.WorkspaceGovernancePort) []workspaceRoute {
+	return []workspaceRoute{
+		{"GET", "/decisions/groups", serveWorkspace(p, func(r *http.Request) (modapi.WorkspaceDecisionGroups, error) {
+			return p.DecisionGroups(r.Context())
+		})},
+		{"POST", "/decisions/batch", serveWorkspaceBody(p, maxDecisionBatchBody, func(r *http.Request, in modapi.WorkspaceDecisionBatch) (modapi.WorkspaceDecisionReceipt, error) {
+			return submitDecisionBatch(r.Context(), p, in)
+		})},
+	}
+}
+
+func submitDecisionBatch(ctx context.Context, p modapi.WorkspaceGovernancePort, in modapi.WorkspaceDecisionBatch) (modapi.WorkspaceDecisionReceipt, error) {
+	if len(in.Items) == 0 || len(in.Items) > modapi.WorkspaceDecisionBatchLimit {
+		return modapi.WorkspaceDecisionReceipt{}, modapi.ErrWorkspaceDecisionBatchSize
+	}
+	out := modapi.WorkspaceDecisionReceipt{Results: make([]modapi.WorkspaceDecisionResult, 0, len(in.Items))}
+	for _, item := range in.Items {
+		result := p.AnswerDecision(ctx, item)
+		out.Results = append(out.Results, result)
+		if result.OK {
+			out.Succeeded++
+		} else {
+			out.Failed++
+		}
+	}
+	return out, nil
+}

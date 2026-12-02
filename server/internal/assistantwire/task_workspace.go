@@ -33,6 +33,8 @@ func init() {
 		"POST "+TaskWorkspacePath+"/tasks/{id}/merge",
 		"GET "+TaskWorkspacePath+"/write-conflicts",
 		"GET "+TaskWorkspacePath+"/mergetrain",
+		"GET "+TaskWorkspacePath+"/decisions/groups",
+		"POST "+TaskWorkspacePath+"/decisions/batch",
 	)
 }
 

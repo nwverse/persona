@@ -1,0 +1,119 @@
+package assistant
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
+)
+
+type workspaceGovernancePort struct{ s *Service }
+
+func (p briefTodoPort) WorkspaceGovernance() modapi.WorkspaceGovernancePort {
+	return workspaceGovernancePort{s: p.s}
+}
+
+func (p workspaceGovernancePort) CheckTarget(w http.ResponseWriter, r *http.Request) bool {
+	return p.s.settingsTarget(w, r, r.Method != http.MethodGet && r.Method != http.MethodHead)
+}
+
+func (p workspaceGovernancePort) WriteError(w http.ResponseWriter, err error) {
+	if errors.Is(err, modapi.ErrWorkspaceDecisionBatchSize) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.workspace_decision_batch_size", i18n.Args{"limit": modapi.WorkspaceDecisionBatchLimit}))
+		return
+	}
+	writeTopologyError(w, err)
+}
+
+func (p workspaceGovernancePort) DecisionGroups(ctx context.Context) (modapi.WorkspaceDecisionGroups, error) {
+	s := p.s
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return modapi.WorkspaceDecisionGroups{}, errTodosUnavailable
+	}
+	pending, titles := s.pendingDecisionEntries(ctx, false)
+	ids := make([]string, 0, len(pending))
+	for _, entry := range pending {
+		if !workspaceHasTaskWork(entry.todo, false) {
+			ids = append(ids, entry.todo.ID)
+		}
+	}
+	repos := s.loadOpenTodoRepositories(ctx, ids)
+	tasks := pending[:0]
+	byID := make(map[string]assistantwire.WorkspacePendingDecision, len(pending))
+	for _, entry := range pending {
+		id := entry.todo.ID
+		if !workspaceHasTaskWork(entry.todo, len(repos[id]) > 0) {
+			continue
+		}
+		tasks = append(tasks, entry)
+		byID[id] = assistantwire.WorkspacePendingDecision{
+			TaskID: assistantwire.TaskID(id), AskID: assistantwire.TodoAskID(projection.DecisionAskID(entry.ask.AskedAt)),
+			AskedAt: entry.ask.AskedAt, Ask: entry.ask.TodoDecisionAsk,
+		}
+	}
+	grouped := s.groupPendingDecisions(ctx, tasks, titles, true)
+	out := modapi.WorkspaceDecisionGroups{Groups: make([]assistantwire.WorkspaceDecisionGroup, 0, len(grouped.Groups)), TotalPending: grouped.TotalPending}
+	for _, g := range grouped.Groups {
+		items := make([]assistantwire.WorkspacePendingDecision, 0, len(g.TodoIds))
+		for _, id := range g.TodoIds {
+			items = append(items, byID[id.String()])
+		}
+		out.Groups = append(out.Groups, assistantwire.WorkspaceDecisionGroup{
+			Key: g.Key, CauseKind: g.CauseKind, Label: g.Label, URL: g.URL, Items: items, Count: g.Count,
+		})
+	}
+	return out, nil
+}
+
+func (p workspaceGovernancePort) AnswerDecision(ctx context.Context, in modapi.WorkspaceDecisionAnswer) modapi.WorkspaceDecisionResult {
+	s := p.s
+	item := cleanBatchDecisionItem(batchDecisionItem{
+		TodoID: in.TaskID.String(), Option: in.Option, Reply: in.Reply,
+		ExpectedAskID: string(in.ExpectedAskID), ExpectedAskedAt: in.ExpectedAskedAt,
+	})
+	out := modapi.WorkspaceDecisionResult{TaskID: assistantwire.TaskID(item.TodoID)}
+	reject := func(status int, code assistantwire.WorkspaceDecisionErrorCode, err error) modapi.WorkspaceDecisionResult {
+		out.Status, out.Code, out.Error = status, code, s.batchDecisionErrText(ctx, err)
+		return out
+	}
+	if item.TodoID == "" {
+		return reject(http.StatusBadRequest, "", i18n.Err("assistant-tasks.workspace_decision_task_required"))
+	}
+	if item.ExpectedAskID == "" || item.ExpectedAskedAt == "" {
+		return reject(http.StatusBadRequest, assistantwire.WorkspaceDecisionFenceRequired, i18n.Err("assistant-tasks.workspace_decision_fence_required"))
+	}
+	if err := validateBatchDecisionReply(item); err != nil {
+		return reject(http.StatusBadRequest, "", err)
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return reject(http.StatusServiceUnavailable, "", errTodosUnavailable)
+	}
+	err := s.answerBatchDecision(ctx, item, p.workspaceDecisionStillPending)
+	if err == nil {
+		out.OK = true
+		return out
+	}
+	status := batchDecisionErrStatus(err)
+	var code assistantwire.WorkspaceDecisionErrorCode
+	if status == http.StatusConflict && (errors.Is(err, errAskStale) || errors.Is(err, db.ErrTodoCompleted)) {
+		code = assistantwire.WorkspaceDecisionAskStale
+	}
+	return reject(status, code, err)
+}
+
+func (p workspaceGovernancePort) workspaceDecisionStillPending(ctx context.Context, t Todo, _ *acceptAsk, _ batchDecisionItem) error {
+	if !workspaceHasTaskWork(t, false) && len(p.s.loadOpenTodoRepositories(ctx, []string{t.ID})[t.ID]) == 0 {
+		return db.ErrTodoNotFound
+	}
+	dismissed, err := p.s.decisionDismissed(ctx, t)
+	if dismissed {
+		return errAskStale
+	}
+	return err
+}

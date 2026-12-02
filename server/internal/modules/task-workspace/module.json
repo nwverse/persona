@@ -34,7 +34,9 @@
     "POST /api/v1/modules/task-workspace/tasks/{id}/split",
     "POST /api/v1/modules/task-workspace/tasks/{id}/merge",
     "GET /api/v1/modules/task-workspace/write-conflicts",
-    "GET /api/v1/modules/task-workspace/mergetrain"
+    "GET /api/v1/modules/task-workspace/mergetrain",
+    "GET /api/v1/modules/task-workspace/decisions/groups",
+    "POST /api/v1/modules/task-workspace/decisions/batch"
   ],
   "mcp_tools": [
     "workspace_directions",
