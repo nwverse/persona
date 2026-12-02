@@ -35,6 +35,9 @@ func Docx(src []byte, dir, title string) ([]byte, error) {
 	for _, b := range blocks {
 		body.WriteString(d.block(b))
 	}
+	if body.Len() == 0 {
+		return nil, errEmpty
+	}
 	doc := xmlHead + `<w:document ` + docxNS + `><w:body>` + body.String() +
 		`<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>` +
 		`<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>` +
@@ -81,6 +84,9 @@ func (d *docxWriter) block(b block) string {
 	case bQuote:
 		return d.para("Quote", "", b.runs)
 	case bCode:
+		if len(b.lines) == 0 {
+			return d.para("Code", "", nil)
+		}
 		var out strings.Builder
 		for _, l := range b.lines {
 			out.WriteString(d.para("Code", "", []run{{text: l}}))

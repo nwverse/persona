@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -48,7 +49,7 @@ func parseSettings(raw json.RawMessage, base assistantwire.WeeklyReviewSettingsS
 		return v, err
 	}
 	var top struct {
-		Enabled bool                       `json:"enabled"`
+		Enabled *bool                      `json:"enabled"`
 		Weekday int                        `json:"weekday"`
 		Time    string                     `json:"time"`
 		Sources map[string]json.RawMessage `json:"sources"`
@@ -58,10 +59,17 @@ func parseSettings(raw json.RawMessage, base assistantwire.WeeklyReviewSettingsS
 	if err := dec.Decode(&top); err != nil {
 		return v, err
 	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return v, errors.New("unexpected trailing JSON value")
+	}
+	if top.Enabled == nil {
+		return v, errors.New("enabled must be true or false")
+	}
 	if top.Sources == nil {
 		return v, errors.New("sources must be an object")
 	}
-	v.Enabled, v.Weekday, v.Time, v.Sources = top.Enabled, top.Weekday, top.Time, base
+	v.Enabled, v.Weekday, v.Time, v.Sources = *top.Enabled, top.Weekday, top.Time, base
 	for name, on := range map[string]*bool{
 		"todos": &v.Sources.Todos, "assistant": &v.Sources.Assistant, "conversations": &v.Sources.Conversations,
 		"agents": &v.Sources.Agents, "chats": &v.Sources.Chats, "knowledge": &v.Sources.Knowledge,
@@ -70,9 +78,11 @@ func parseSettings(raw json.RawMessage, base assistantwire.WeeklyReviewSettingsS
 		if !ok {
 			continue
 		}
-		if err := json.Unmarshal(raw, on); err != nil {
+		var flag *bool
+		if err := json.Unmarshal(raw, &flag); err != nil || flag == nil {
 			return v, fmt.Errorf("sources.%s must be true or false", name)
 		}
+		*on = *flag
 	}
 	if v.Weekday < 1 || v.Weekday > 7 {
 		return v, errors.New("weekday must be 1 (Monday) to 7 (Sunday)")
