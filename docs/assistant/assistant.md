@@ -2460,7 +2460,11 @@ Its adapter `server/internal/toolrisk/toolriskadapt` holds the rest:
   `read_only`, `local_write` and `unknown`, then `outward`, `money`, `irreversible` and `in_person`. A table test pins the
   whole mapping.
 
-A later policy that reads the class must treat `unknown` as needing a card. Nothing reads the class yet: approval
+A class is the tool's worst case, not the decision for a call. A later policy decides each call from the class, the
+call's own typed facts (recipient, account, amount, target site) and the owner's explicit rules: an owner rule such as
+"mail to these contacts goes without a card" may let a single call of an `outward` or `irreversible` tool through. The
+floor that never auto-confirms by class alone limits extensions and unattested callers, not the owner's own rules. Such a
+policy must treat `unknown` as needing a card unless an owner rule names the call. Nothing reads the class yet: approval
 routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
 of #19440.
 
