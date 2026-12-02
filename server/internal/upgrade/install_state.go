@@ -124,6 +124,7 @@ type installMaterial struct {
 	PreviousPrograms []string         `json:"previous_programs"`
 	Changes          []databaseChange `json:"cutover,omitempty"`
 	Build            int64            `json:"candidate_build,omitempty"`
+	Manager          *managerProgram  `json:"standalone_manager,omitempty"`
 }
 
 func (m installMaterial) validate() error {
@@ -142,6 +143,9 @@ func (m installMaterial) validate() error {
 	}
 	if len(m.Changes) != 0 && m.Build <= 0 {
 		return errors.New("a database cutover must name the candidate build")
+	}
+	if m.Manager != nil && (len(m.Changes) != 1 || m.Changes[0].Part != "manager" || !m.Manager.valid()) {
+		return errors.New("invalid standalone Manager cutover")
 	}
 	return nil
 }
@@ -355,6 +359,11 @@ func (s InstallState) RecordCommitUnknown(id AttemptID) error {
 	return s.transition(id, commitUnknown, mayCommit, commitUnknown)
 }
 
+// RecordManagerStartupFailure retains a committed Manager attempt that could not be confirmed by its supervisor.
+func (s InstallState) RecordManagerStartupFailure(id AttemptID) error {
+	return s.transition(id, recoveryBlocked, committed)
+}
+
 // Resolve retires an attempt after the installer confirms that the compatible program is serving, or after it
 // confirms the completion of a claimed pre-commit rollback. Evidence for either belongs to the installation entry point.
 func (s InstallState) Resolve(id AttemptID) error {
@@ -380,6 +389,9 @@ func (s InstallState) transition(id AttemptID, next string, allowed ...string) e
 	if (next == quiesced && len(r.Changes) == 0) || (next == mayCommit && len(r.Changes) != 0 && r.Phase != quiesced) {
 		return ErrInstallTransition
 	}
+	if next == recoveryBlocked && r.Manager == nil {
+		return ErrInstallTransition
+	}
 	return s.savePhase(r, next)
 }
 
@@ -399,6 +411,8 @@ func recoveryReason(phase string) string {
 		return "committed"
 	case commitUnknown:
 		return "commit_unknown"
+	case recoveryBlocked:
+		return "manager_startup_failed"
 	default:
 		return ""
 	}
@@ -443,7 +457,7 @@ func (s InstallState) loadLocked() (installRecord, error) {
 				return installRecord{}, nil
 			case prepared, quiesced, rollingBack:
 				return r, nil
-			case mayCommit, committed, commitUnknown:
+			case mayCommit, committed, commitUnknown, recoveryBlocked:
 				// The process may have stopped after writing the authoritative phase and before updating the checklist.
 				var d installDiagnostic
 				reason := recoveryReason(r.Phase)

@@ -88,6 +88,7 @@ var guestAt = lazyre.New(`(?i)<\s*/?\s*at\b[^>]*>`)
 
 // guestURL matches a URL with a scheme (including bracketed IPv6 hosts) and stops at prose delimiters.
 // Its host is checked afterwards: only the owner's own are replaced.
+// i18n-ignore: the full-width brackets and punctuation of CJK prose that end a URL; matched in messages, never shown.
 var guestURL = lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://(?:(?:[^\s"'<>()\[\]` + "`" + `/?#]*@)?\[[^\]\s"'<>]+\])?[^\s"'\[\])><` + "`" + `（）【】，。；：、！？「」『』《》]*`)
 
 // guestURLPrivate says whether the URL is one a guest must not see: the owner's hub, a machine on the local network,

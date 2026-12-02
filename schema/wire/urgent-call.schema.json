@@ -13,7 +13,7 @@
       "description": "An urgent call, as the manager names it. Opaque: never parsed."
     },
     "CallRingFailureReason": {
-      "description": "Why call.ring rang no phone: no_phone means none is registered for calls; refused means every push was refused or failed.",
+      "description": "Why call.ring rang no device: no_phone means none can ring (no phone registered for calls, and no computer that rings when the computers ring too); refused means every push was refused or failed.",
       "type": "string",
       "x-enum": "closed",
       "enum": [

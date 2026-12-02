@@ -84,10 +84,27 @@ def validate_inputs(build, update_url):
         raise ValueError('--update-url must use http:// or https:// with a host')
 
 
+def is_unittest_suite(path):
+    """True for scripts/**/test_*.py files that define unittest suites, matching scripts/ci/python-tests.py."""
+    return 'unittest' in path.read_text(encoding='utf-8', errors='replace')
+
+
 def write_json(path, value):
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(value, indent=2) + '\n')
-    os.replace(temporary, path)
+    path = Path(path)
+    payload = json.dumps(value, indent=2) + '\n'
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp', dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -135,7 +152,7 @@ def main():
         run(['go', 'test', '-race', '-count=1', './internal/hubedge', './internal/update',
              './internal/devices'], root / 'server', test_env)
     for suite in sorted((root / 'scripts').rglob('test_*.py')):
-        if 'node_modules' not in suite.parts:
+        if 'node_modules' not in suite.parts and is_unittest_suite(suite):
             run([sys.executable, '-B', '-m', 'unittest', '-v', suite.stem], suite.parent)
     run(['npm', 'test'], root / 'integrations/runtime-sdk')
     run(['npm', 'ci', '--no-audit', '--no-fund', '--registry', os.environ.get('PERSONA_NPM_REGISTRY', 'https://registry.npmjs.org/')], root / 'web')

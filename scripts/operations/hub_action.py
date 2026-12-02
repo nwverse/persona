@@ -2,12 +2,14 @@
 """Hub-local automation notification and read-only serving-version evidence."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -117,10 +119,29 @@ def verify(commit, worktree):
                             "serving_sha256": digest(binary), "matches_built_binary": True}
                 print(json.dumps(evidence), flush=True)
                 return evidence
-        except (OSError, ValueError, subprocess.CalledProcessError, RuntimeError):
+        except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError, RuntimeError):
             pass
         time.sleep(5)
     raise RuntimeError("hub serving process did not confirm the requested commit within 180 seconds")
+
+
+def write_json_private(path, value):
+    path = Path(path)
+    payload = json.dumps(value, indent=2) + "\n"
+    fd, name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -147,10 +168,7 @@ def main():
                    "message": message}
         print(json.dumps(receipt), flush=True)
         if args.evidence:
-            temporary = args.evidence.with_suffix(".tmp")
-            temporary.write_text(json.dumps(receipt, indent=2) + "\n")
-            temporary.chmod(0o600)
-            temporary.replace(args.evidence)
+            write_json_private(args.evidence, receipt)
         return 0 if sent else 1
     if args.action == "status":
         print(json.dumps(status()), flush=True)
@@ -188,10 +206,7 @@ def main():
     evidence["web_sha256"] = web_sha256
     evidence["verified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if args.evidence:
-        temporary = args.evidence.with_suffix(".tmp")
-        temporary.write_text(json.dumps(evidence, indent=2) + "\n")
-        temporary.chmod(0o600)
-        temporary.replace(args.evidence)
+        write_json_private(args.evidence, evidence)
     print("hub deployment SUCCESS commit=" + args.commit, flush=True)
     return 0
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -406,4 +407,132 @@ func TestCountPoolActiveTasksRespectsLauncherScope(t *testing.T) {
 	if resAny.ActiveTasks != 2 || !resAny.Saturated {
 		t.Fatalf("runtime-only pool count = %d saturated=%v, want 2 true", resAny.ActiveTasks, resAny.Saturated)
 	}
+}
+
+type hookSettings struct {
+	base *fakeSettings
+	on   func(key string)
+}
+
+func (hs *hookSettings) Setting(ctx context.Context, key string, out any) (bool, error) {
+	ok, err := hs.base.Setting(ctx, key, out)
+	if hs.on != nil {
+		hs.on(key)
+	}
+	return ok, err
+}
+
+func (hs *hookSettings) PutSetting(ctx context.Context, key string, v any) error {
+	return hs.base.PutSetting(ctx, key, v)
+}
+
+type hookHost struct {
+	*fakeHost
+	store settingsStore
+}
+
+func (hh *hookHost) Settings() settingsStore { return hh.store }
+
+func TestPoolCatalogStaleReadDoesNotOverwriteNewerWrite(t *testing.T) {
+	h := newFakeHost(t)
+	ctx := context.Background()
+	if err := h.settings.PutSetting(ctx, execPoolsKey, []storedExecutionPool{{proto.ExecutionPoolConfig{
+		ID: "stale-pool", Launcher: "codex", Source: proto.PoolSourceExplicit,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	readCaptured := make(chan struct{})
+	releaseRead := make(chan struct{})
+	var (
+		hookMu  sync.Mutex
+		blocked bool
+	)
+	hs := &hookSettings{
+		base: h.settings,
+		on: func(key string) {
+			if key != execPoolsKey {
+				return
+			}
+			hookMu.Lock()
+			if blocked {
+				hookMu.Unlock()
+				return
+			}
+			blocked = true
+			hookMu.Unlock()
+			close(readCaptured)
+			<-releaseRead
+		},
+	}
+	svc := New(&hookHost{fakeHost: h, store: hs})
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		_, _ = svc.lookupEffectivePool(ctx, "stale-pool")
+	}()
+
+	<-readCaptured
+	if err := svc.deleteExecutionPool(ctx, "stale-pool", nil); err != nil {
+		t.Fatalf("deleteExecutionPool: %v", err)
+	}
+	close(releaseRead)
+	<-readerDone
+
+	if p, ok := svc.lookupEffectivePool(ctx, "stale-pool"); ok {
+		t.Fatalf("stale catalog read overwrote newer delete in cache: got %+v", p.config)
+	}
+}
+
+func TestExecutionPoolCatalogViewConsistentWithConcurrentMutations(t *testing.T) {
+	h := newFakeHost(t)
+	ctx := context.Background()
+	hs := &hookSettings{
+		base: h.settings,
+		on: func(key string) {
+			if key == execPoolStateKey {
+				runtime.Gosched()
+			}
+		},
+	}
+	svc := New(&hookHost{fakeHost: h, store: hs})
+
+	const rounds = 80
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			view, err := svc.executionPoolCatalogView(ctx)
+			if err != nil {
+				t.Errorf("executionPoolCatalogView: %v", err)
+				return
+			}
+			wantPools := int(view.Revision % 2)
+			if len(view.Pools) != wantPools {
+				t.Errorf("torn catalog view: revision=%d has %d pools, want %d", view.Revision, len(view.Pools), wantPools)
+				return
+			}
+		}
+	}()
+
+	for range rounds {
+		if _, err := svc.saveExecutionPool(ctx, proto.ExecutionPoolConfig{
+			ID: "toggle", Launcher: "codex",
+		}, nil); err != nil {
+			t.Fatalf("saveExecutionPool: %v", err)
+		}
+		if err := svc.deleteExecutionPool(ctx, "toggle", nil); err != nil {
+			t.Fatalf("deleteExecutionPool: %v", err)
+		}
+	}
+	close(done)
+	wg.Wait()
 }

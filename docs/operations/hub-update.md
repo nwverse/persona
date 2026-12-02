@@ -1262,6 +1262,10 @@ the old Hub's release. A built-in Manager running as a separate service drains o
 at the same journal before opening its database. While clients reconnect, the Hub replays progress with only the
 opaque attempt ID, phase, and percentage.
 
+The Hub confirms its own switch and the built-in Manager's machines independently of standalone Managers.
+Standalone Managers can then obtain the confirmed package and act on their local install journals. Their machines
+can reconnect during that separate trial. See [Standalone Manager controlled updates](../assistant/managers.md#standalone-manager-controlled-updates).
+
 The private `controlled-upgrade/backups/` directory retains the three newest complete cutover backups. Each
 snapshot has one custom-format PostgreSQL archive per affected database, the local configuration and key files
 available at the cutover, restricted restore connection files, and a `manifest.json` with versions, database

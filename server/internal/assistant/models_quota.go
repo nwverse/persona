@@ -73,6 +73,9 @@ func (s *Service) launcherQuota(ctx context.Context, name, machine string, refre
 		return quotaEntry{}, apierr.ErrOffline
 	case errors.As(err, &re) && re.Code == assistantwire.CodeNoGateway:
 		e.cause = errNoGateway
+		if e.machine == "" {
+			e.machine = machine // the cache is keyed by name but matched per machine; remember which machine asked
+		}
 	case err != nil:
 		e.cause = err
 	}
@@ -98,6 +101,26 @@ func (s *Service) launcherQuota(ctx context.Context, name, machine string, refre
 	}
 	s.models.quotas.put(name, e)
 	return e, nil
+}
+
+// knownGatewaylessLauncher reports whether name is a launcher the machines advertise but launcherViews omits from the
+// quota-capable list because it has no gateway address Persona can infer: the plain built-in `claude` (the zshrc merge
+// skips the name, builtinClaude is appended only to the /launchers list) and runtime bridge launchers whose source is
+// a runtime id such as "orca" (orca-claude/orca-codex/orca-antigravity, synthesized by the Orca bridge with no
+// BaseURL). The panel polls these names, so they degrade to the unsupported quota answer instead of a 502 no_launcher.
+// A machine filter narrows the scan to the machine the request names; an empty machine scans every snapshot.
+func (s *Service) knownGatewaylessLauncher(ctx context.Context, name, machine string) bool {
+	for _, m := range s.zshrcLaunchers(ctx, false) {
+		if machine != "" && m.MachineID != machine {
+			continue
+		}
+		for _, l := range m.Launchers {
+			if l.Name == name && l.BaseURL == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) launcherQuotaRoutes() {
