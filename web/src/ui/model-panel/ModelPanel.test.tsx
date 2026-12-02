@@ -642,8 +642,12 @@ describe("launcher-first acceptance #10249", () => {
       if (header.dataset.panelLauncher === "account-2") {
         expect(header.textContent).toContain("当前");
         expect(header.textContent).not.toContain("Opus 5.5");
-      } else expect(header.textContent).toContain("Claude Code · Opus 5.5 · 3 个模型");
+      } else expect(header.textContent).toContain("Opus 5.5 · 3 个模型");
     }
+    // four-dimension picker: on a narrow screen the launchers sit under their engine's heading, each named by its channel
+    const group = document.body.querySelector<HTMLElement>('[data-panel-axis-group="claude"]')!;
+    expect(group.getAttribute("aria-label")).toBe("Claude Code");
+    expect(group.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
     act(() => launcher("account-4").click());
     const wanted = document.body.querySelector<HTMLElement>('[data-panel-row="model:account-4\\a sonnet"]')!;
     act(() => wanted.click());

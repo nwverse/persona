@@ -159,9 +159,10 @@ import (
 // The merged changes measure 358,285 B (3,680 B over the 354,605 B shared baseline).
 // Main measured 359,493 B. Reserving a private Assistant ACP launch directory adds 719 B (360,212 B total).
 // Subsequent main runtime change (#20930, +229 B) plus Antigravity lightweight history-reset spans for non-trivial rewrites, uninitialized watch cursor seeding, runtime-sdk `append({ reset })`, and depth-aware context-resource leading block stripping in `isPagePrompt` (#20749, +667 B) bring the total to 361,108 B (budget 360,212 B -> 361,108 B).
+// Antigravity Inbox Persona MCP allowlist (`mcp(persona/*)` in isolated settings + strict `isInboxPersonaMcpAllowed` single-call gate + `mcp(persona/<tool>)` normalization + live-turn read flight invalidation, #20879) brings the total to 361,806 B (budget 361,108 B -> 361,806 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 361_108
+	const budget = 361_806
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

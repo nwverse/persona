@@ -803,3 +803,241 @@ func TestAgentSupervisedWorkerPermissionTargetAndSelfTargetNoOwnerPush(t *testin
 		}
 	})
 }
+
+// Path 8 (#18719 / #20947): An ordinary non-six-class tool permission raised in an owner-started
+// turn on a supervising conversation stays immediately answerable by the owner in the app
+// (!Delegating, not routed to a reviewer) with 0 phone pushes and 0 category-0 ledger bugs,
+// while six-class permissions keep their classified phone push.
+func TestInteractiveOwnerStartedSupervisorPermissionStaysInAppNoPush(t *testing.T) {
+	for _, source := range []string{"conv1", "lead1", "bg1"} {
+		t.Run(source+"_ordinary_in_app_no_push", func(t *testing.T) {
+			e := selfSupervisionEnv(t, ownerInput())
+			ix := selfPermission("ix_owner_sup_inapp_"+source, source)
+			done := e.raise(ix)
+			waitFor(t, "card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
+			e.settle()
+
+			if e.lastShown(ix.ID).Delegating {
+				t.Fatal("owner-started supervisor permission should not be delegating")
+			}
+			if n := e.pushesOf(ix.ID); n != 0 {
+				t.Fatalf("owner-started supervisor ordinary permission pushed %d times, want 0", n)
+			}
+			if tally := todayLedgerTally(t, e.s); tally.ByKind[cardCatNone] != 0 || tally.Bugs[cardAgentPermission] != 0 {
+				t.Fatalf("owner-started supervisor ordinary permission recorded category-0 bugs: %+v", tally.Bugs)
+			}
+			allow := true
+			if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+				t.Fatal(err)
+			}
+			if got := answerOf(t, done); !got.UserAllowed() {
+				t.Fatalf("owner answer = %+v, want UserAllowed", got)
+			}
+		})
+	}
+
+	t.Run("six_class_outward_still_pushes_classified", func(t *testing.T) {
+		e := selfSupervisionEnv(t, ownerInput())
+		ix := selfPermission("ix_owner_sup_outward", "conv1")
+		ix.ToolName = "mail_send"
+		ix.OutwardWrite = true
+		done := e.raise(ix)
+		waitFor(t, "six-class outward permission pushed", func() bool { return e.pushesOf(ix.ID) == 1 })
+		waitFor(t, "six-class outward recorded as outbound_write", func() bool {
+			return cardsToday(t, e.s)[cardOutboundWrite].N == 1
+		})
+		if tally := todayLedgerTally(t, e.s); tally.ByKind[cardCatNone] != 0 {
+			t.Fatalf("six-class outward permission recorded category-0 bugs: %+v", tally.Bugs)
+		}
+		allow := false
+		if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		answerOf(t, done)
+	})
+}
+
+// Path 9 (#17771 / #20947): An ordinary non-six-class tool permission in an interactive Assistant
+// side conversation stays immediately answerable in the app (!Delegating, interaction_answer
+// refused for other conversations) with 0 phone pushes and 0 category-0 ledger bugs.
+func TestInteractiveSideChatPermissionStaysInAppNoPush(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	side := proto.Session{SessionID: "side-conv-inapp", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusWorking}
+	convs := []proto.Session{
+		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		side,
+	}
+	e.f.known["side-conv-inapp"] = true
+	e.sessions("server", convs...)
+	e.f.setSessions("server", convs...)
+
+	ix := askPermission("ix_side_inapp", "side-conv-inapp")
+	ix.MachineID = "server"
+	ix.ToolInput = json.RawMessage(`{"command":"ls -la"}`)
+	done := e.raise(ix)
+	waitFor(t, "side-chat card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
+	e.settle()
+
+	if e.lastShown(ix.ID).Delegating {
+		t.Fatal("interactive side-chat permission should not be delegating")
+	}
+	if n := e.pushesOf(ix.ID); n != 0 {
+		t.Fatalf("interactive side-chat ordinary permission pushed %d times, want 0", n)
+	}
+	if tally := todayLedgerTally(t, e.s); tally.ByKind[cardCatNone] != 0 || tally.Bugs[cardAgentPermission] != 0 {
+		t.Fatalf("interactive side-chat permission recorded category-0 bugs: %+v", tally.Bugs)
+	}
+	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{
+		"machine": "server", "session_id": "side-conv-inapp", "interaction_id": ix.ID, "allow": true,
+	}); err == nil {
+		t.Fatal("conv1 answered interactive side-chat permission")
+	}
+
+	allow := true
+	if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	if got := answerOf(t, done); !got.UserAllowed() {
+		t.Fatalf("owner answer = %+v, want UserAllowed", got)
+	}
+}
+
+// Path 10 (#12645 / #20947): A non-six-class write permission in a non-main interactive Assistant
+// conversation with direct channel ask (larkModule().AskWanted) still posts the direct channel card
+// and stays immediately answerable in the app, with 0 phone pushes and 0 category-0 ledger bugs.
+func TestFeishuDirectNonSixClassPermissionPostsDirectCardWithoutPhonePush(t *testing.T) {
+	needsLarkLayer(t)
+	ft := newMirrorFleetTest(t)
+	ft.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0),
+			Features: FeishuFeatures{Main: true, Cards: true, AllCards: false}}, nil
+	})
+	ft.f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
+		return map[string]any{"message_id": "om_direct_inapp"}, nil
+	})
+
+	ix := mirrorTestCard("ix_direct_non_six_class")
+	ix.OutwardWrite = false
+	ix.DecisionClass = ""
+	ix.ToolName = "Write"
+	ix.ToolInput = json.RawMessage(`{"file_path":"/tmp/local.txt","content":"ok"}`)
+	ix.WriteOperation = false
+	ctx := context.Background()
+	if ft.s.inputCardSource(ix, false) != cardAgentPermission {
+		t.Fatalf("fixture source = %q, want %q", ft.s.inputCardSource(ix, false), cardAgentPermission)
+	}
+	if !ft.s.nonMainAssistantPermission(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
+		t.Fatal("fixture is not an eligible direct write approval")
+	}
+
+	ready := make(chan error, 1)
+	returned := make(chan error, 1)
+	go func() {
+		_, err := ft.s.waitInteractionReadyResult(ctx, ix, nil, ready)
+		returned <- err
+	}()
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ft.s.resolve(ix.ID, proto.Resolution{Dismiss: true})
+		<-returned
+	})
+
+	waitFor(t, "direct channel card posted", func() bool {
+		return len(ft.f.appParams(AppFeishu, FeishuPost)) == 1
+	})
+	settleService(t, ft.s)
+
+	if got := ft.pushesOf(assistantwire.NotifyInput, 1, 0); len(got) != 0 {
+		t.Fatalf("direct non-six-class write approval pushed phone %d times, want 0", len(got))
+	}
+	if tally := todayLedgerTally(t, ft.s); tally.ByKind[cardCatNone] != 0 || tally.Bugs[cardAgentPermission] != 0 {
+		t.Fatalf("direct non-six-class write approval recorded category-0 bugs: %+v", tally.Bugs)
+	}
+}
+
+// Path 11 (#20354 / #20947): With Settings.AgentCardsToOwner enabled, ordinary Agent cards pushed
+// directly to the owner (on initial announcement and on releaseOwnerAgentCards) record under their
+// dedicated subscribed source (category 7, cardCatSubscribed) with 0 category-0 ledger bugs, while
+// genuine six-class cards retain their six-class sources and cardAgentPermission stays cardCatNone.
+func TestAgentCardsToOwnerRecordsSubscribedSourceAndKeepsSixClasses(t *testing.T) {
+	if got := cardCategoryOf(cardAgentPermission); got != cardCatNone {
+		t.Fatalf("cardCategoryOf(cardAgentPermission) = %d, want %d (unchanged)", got, cardCatNone)
+	}
+
+	e := newRouteEnv(t, nil, true)
+	now := time.Now().UTC()
+
+	// 1. Hold an ordinary permission under lead1 while switch is off, then release it by turning switch on.
+	heldPerm := proto.Interaction{
+		ID: "ix_owner_optin_released", MachineID: "mac", SessionID: "worker-1",
+		Kind: proto.IxPermission, ToolName: "Bash", Summary: "go test ./...",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	heldDone := e.raise(heldPerm)
+	waitFor(t, "held permission routed to lead1", func() bool { return e.lastShown(heldPerm.ID).Delegating })
+
+	cardsToOwner(t, e.s, true)
+	e.s.settingsChanged(context.Background())
+	waitFor(t, "released permission pushed to owner", func() bool { return e.pushesOf(heldPerm.ID) == 1 })
+
+	// 2. Announce new ordinary permission, question, and plan from ordinary Agents with switch on.
+	newPerm := proto.Interaction{
+		ID: "ix_owner_optin_perm", MachineID: "mac", SessionID: "worker-2",
+		Kind: proto.IxPermission, ToolName: "Bash", Summary: "git status",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	newPermDone := e.raise(newPerm)
+	waitFor(t, "new opt-in permission pushed", func() bool { return e.pushesOf(newPerm.ID) == 1 })
+
+	newQ := askQuestion("ix_owner_optin_q", "worker-1")
+	newQDone := e.raise(newQ)
+	waitFor(t, "new opt-in question pushed", func() bool { return e.pushesOf(newQ.ID) == 1 })
+
+	// 3. Genuine six-class card (delete via nodeInteraction) keeps its six-class source (owner_irreversible, kind 5).
+	sixClass := proto.Interaction{
+		ID: "ix_owner_optin_delete", MachineID: "mac", SessionID: "worker-2",
+		Kind: proto.IxPermission, ToolName: "Bash", Summary: "delete archived data permanently",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	sixDone := make(chan proto.Resolution, 1)
+	go func() {
+		r, _ := e.s.nodeInteraction(context.Background(), sixClass)
+		sixDone <- r
+	}()
+	waitFor(t, "six-class permission pushed", func() bool { return e.pushesOf(sixClass.ID) == 1 })
+
+	waitFor(t, "opt-in subscribed source recorded 3 times", func() bool {
+		return cardsToday(t, e.s)[cardAgentCardsToOwner].N == 3
+	})
+	waitFor(t, "six-class irreversible source recorded", func() bool {
+		return cardsToday(t, e.s)[cardOwnerIrreversible].N == 1
+	})
+	e.settle()
+
+	tally := todayLedgerTally(t, e.s)
+	if tally.ByKind[cardCatNone] != 0 || len(tally.Bugs) != 0 {
+		t.Fatalf("AgentCardsToOwner produced category-0 bugs: %+v", tally.Bugs)
+	}
+	if tally.ByKind[cardCatSubscribed] != 3 || tally.BySource[cardCatSubscribed][cardAgentCardsToOwner] != 3 {
+		t.Fatalf("AgentCardsToOwner subscribed tally = %+v, want 3 agent_cards_to_owner in category 7", tally)
+	}
+	if tally.ByKind[cardCatIrreversible] != 1 || tally.BySource[cardCatIrreversible][cardOwnerIrreversible] != 1 {
+		t.Fatalf("six-class irreversible tally = %+v, want 1 owner_irreversible in category 5", tally)
+	}
+
+	allow := true
+	for _, pair := range []struct {
+		id string
+		ch <-chan proto.Resolution
+	}{
+		{heldPerm.ID, heldDone}, {newPerm.ID, newPermDone}, {newQ.ID, newQDone}, {sixClass.ID, sixDone},
+	} {
+		if err := e.s.resolve(pair.id, proto.Resolution{Allow: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		answerOf(t, pair.ch)
+	}
+}

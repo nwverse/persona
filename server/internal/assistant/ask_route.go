@@ -1083,8 +1083,17 @@ func escalateLevel(why string, p0 bool) string {
 	return assistantwire.LevelP1
 }
 
-// toolAskEscalate hands the user a task's waiting cards or one taskless card held by the caller.
-func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.RawMessage) (string, error) {
+// askEscalateArgs is what ask_escalate is called with, checked and trimmed (parseAskEscalateArgs).
+type askEscalateArgs struct {
+	TodoID, InteractionID string
+	Reason, Recommend     string
+	WhyOwner              string
+	P0                    bool
+}
+
+// parseAskEscalateArgs reads and checks an ask_escalate call: exactly one of todo_id and interaction_id, a known
+// why_owner and a reason. The notify judgment evaluation reads the model's calls with it too.
+func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 	var a struct {
 		TodoID        string `json:"todo_id"`
 		InteractionID string `json:"interaction_id"`
@@ -1094,21 +1103,32 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 		P0            bool   `json:"p0"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
-		return "", fmt.Errorf("arguments: %w", err)
+		return askEscalateArgs{}, fmt.Errorf("arguments: %w", err)
 	}
 	todoID, interactionID := strings.TrimSpace(a.TodoID), strings.TrimSpace(a.InteractionID)
 	if (todoID == "") == (interactionID == "") {
-		return "", errors.New("provide exactly one of todo_id and interaction_id")
+		return askEscalateArgs{}, errors.New("provide exactly one of todo_id and interaction_id")
 	}
 	a.WhyOwner = strings.TrimSpace(a.WhyOwner)
 	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
-		return "", fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
+		return askEscalateArgs{}, fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
 	}
 	const escalateReasonMaxRunes = 600
 	reason, recommend := clip(cleanDecisionText(a.Reason), escalateReasonMaxRunes), clip(oneLine(a.Recommend), 120)
 	if reason == "" {
-		return "", errors.New("reason is required: in a sentence, what the user is to decide")
+		return askEscalateArgs{}, errors.New("reason is required: in a sentence, what the user is to decide")
 	}
+	return askEscalateArgs{TodoID: todoID, InteractionID: interactionID, Reason: reason, Recommend: recommend, WhyOwner: a.WhyOwner, P0: a.P0}, nil
+}
+
+// toolAskEscalate hands the user a task's waiting cards or one taskless card held by the caller.
+func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.RawMessage) (string, error) {
+	p, err := parseAskEscalateArgs(args)
+	if err != nil {
+		return "", err
+	}
+	todoID, interactionID, reason, recommend := p.TodoID, p.InteractionID, p.Reason, p.Recommend
+	a := p
 	d := proto.Delegate{Reason: reason, Recommend: recommend}
 	esc := escalation{level: escalateLevel(a.WhyOwner, a.P0), whyOwner: a.WhyOwner}
 	esc.held = esc.level != assistantwire.LevelP0 && s.quietModeOn(ctx)
