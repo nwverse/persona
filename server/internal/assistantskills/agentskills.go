@@ -1,7 +1,6 @@
 package assistantskills
 
 import (
-	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,23 +25,39 @@ type agentPluginSkill struct {
 }
 
 // ApplyAgentSkills makes the store under the plugin root hold exactly skills, as ApplyPlugins does with every skill held
-// to its ProgramSkillDigest, then writes the plugin version they make (WritePlugin). need are the skills listed without
-// files that are not here (or whose copy here no longer hashes to its digest); skipped names those whose files did not
-// check, which stay as they were, the others applied all the same; err is a failure that stopped it (the skills
-// refused before any change, or the plugin not written).
+// to its ProgramSkillDigest, then, once it lacks none of them, writes the plugin version they make (WritePlugin). need
+// are the skills listed without files that are not here (or whose copy here no longer hashes to its digest); skipped
+// names those whose files did not check, which stay as they were, the others applied all the same; err is a failure
+// that stopped it (the skills refused before any change, or the plugin not written).
+//
+// A manager's round is one call with every digest, then one call per skill the store lacks, with its files: the
+// plugin is written only by the call that leaves nothing needed, so a round makes one version, not one per skill, and
+// the versions kept (pluginKeep) are the ones sessions started with. Until then the current version stays as it was.
 func ApplyAgentSkills(root string, skills []PluginSkill) (need []string, skipped, err error) {
-	pluginMu.Lock()
-	defer pluginMu.Unlock()
-	if err := ownRoot(root); err != nil {
+	release, err := holdPlugin(root)
+	if err != nil {
 		return nil, nil, err
 	}
-	need, skipped, err = applyPlugins(filepath.Join(root, agentSkillsStore), skills, true)
-	// The version is built from the store as it is now, whatever the apply did of it: every skill is checked again
-	// there (keptAgentSkills), so a refused or half-done apply never puts a skill in that does not hash to its digest.
-	if werr := writePlugin(root); werr != nil {
-		return need, skipped, errors.Join(err, werr)
+	defer release()
+	store := filepath.Join(root, agentSkillsStore)
+	if err := ownRoot(store); err != nil { // a link there is not the node's: never written through
+		return nil, nil, err
 	}
-	return need, skipped, err
+	need, skipped, err = applyPlugins(store, skills, true)
+	if err != nil || len(need) > 0 {
+		return need, skipped, err
+	}
+	// The version is built from the store as it is now: every skill is checked again there (keptAgentSkills), so a
+	// skill that does not hash to its digest never goes in.
+	return need, skipped, writePlugin(root)
+}
+
+// CheckPluginSkillFiles says whether a computer takes files (slash path → contents) as skill name's: every path one it
+// may write, no two the same once case and Unicode form are folded. A skill it would not take makes the computer refuse
+// the whole call, so the manager leaves it out before sending.
+func CheckPluginSkillFiles(name string, files map[string][]byte) error {
+	_, err := validatePluginSkillFiles(PluginSkill{Name: name, Files: files})
+	return err
 }
 
 // AgentSkillNames are the extension skills the current plugin under root holds (for doctor and tests).

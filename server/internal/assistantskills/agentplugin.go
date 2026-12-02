@@ -40,16 +40,41 @@ const (
 	stagingFor = time.Hour
 )
 
-// pluginMu makes each write of the plugin (WritePlugin, ApplyAgentSkills) one step in this process.
+// pluginMu makes each write of the plugin (WritePlugin, ApplyAgentSkills) one step in this process, and the lock on
+// pluginLock in root one step among processes (holdPlugin).
 var pluginMu sync.Mutex
 
+// pluginLock is the file in root whose lock a writer of the plugin holds: without it, a `personad node doctor --fix`
+// that read the store before the node changed it could prune the version the node had just written.
+const pluginLock = ".persona-plugin-lock"
+
+// holdPlugin makes root the node's own directory and holds the plugin's locks (pluginMu, pluginLock) until the
+// returned function is called.
+func holdPlugin(root string) (func(), error) {
+	pluginMu.Lock()
+	if err := ownRoot(root); err != nil {
+		pluginMu.Unlock()
+		return nil, err
+	}
+	unlock, err := lockPluginRoot(filepath.Join(root, pluginLock))
+	if err != nil {
+		pluginMu.Unlock()
+		return nil, err
+	}
+	return func() { unlock(); pluginMu.Unlock() }, nil
+}
+
 // PluginPath is the directory of the current version of the plugin under root: what a start passes to --plugin-dir.
-// It is the version WritePlugin recorded last, while that is a directory of its own with this binary's built-ins;
-// otherwise the built-ins' version, as before there were extension skills. It reads two small files, never the skills.
+// It is the newest version WritePlugin recorded that is still a directory of its own with this binary's built-ins
+// (the current one, unless something removed it); otherwise the built-ins' version, as before there were extension
+// skills. It reads a few small files, never the skills.
 func PluginPath(root string) string {
 	if b, ok := readRegular(filepath.Join(root, pluginVersions)); ok {
-		if fields := strings.Fields(string(b)); len(fields) > 0 && pluginVersionName(fields[0]) {
-			dir := filepath.Join(root, fields[0])
+		for _, v := range strings.Fields(string(b)) {
+			if !pluginVersionName(v) {
+				continue
+			}
+			dir := filepath.Join(root, v)
 			if stamp, ok := readRegular(filepath.Join(dir, builtinStamp)); ok && isCopy(dir) && strings.TrimSpace(string(stamp)) == builtinVersion() {
 				return dir
 			}
@@ -150,11 +175,11 @@ func hasUnversionedPlugin(root string) bool {
 // version already in place is never touched. Then it records the version as the current one and removes the versions
 // before the ones it keeps (prunePlugins).
 func WritePlugin(root string) error {
-	pluginMu.Lock()
-	defer pluginMu.Unlock()
-	if err := ownRoot(root); err != nil {
+	release, err := holdPlugin(root)
+	if err != nil {
 		return err
 	}
+	defer release()
 	return writePlugin(root)
 }
 
@@ -168,7 +193,7 @@ func ownRoot(root string) error {
 	return os.MkdirAll(root, 0o755)
 }
 
-// writePlugin is WritePlugin with pluginMu held and root the node's own.
+// writePlugin is WritePlugin with the plugin's locks held (holdPlugin).
 func writePlugin(root string) error {
 	skills := keptAgentSkills(root)
 	version := agentPluginVersion(skills)

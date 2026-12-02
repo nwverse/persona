@@ -2,6 +2,7 @@ package assistantskills
 
 import (
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -105,12 +106,18 @@ func TestApplyAgentSkillsDigestFirstThenFiles(t *testing.T) {
 		prog:              "a program",
 	}, "docs-tool")
 
+	if err := WritePlugin(root); err != nil { // what the node writes when it connects
+		t.Fatal(err)
+	}
 	if need := applyAgentSkills(t, root, digestOnly(docs)); !slices.Equal(need, []string{"docs"}) {
 		t.Fatalf("digest only: need %v", need)
 	}
 	builtinDir := filepath.Join(root, builtinVersion())
 	if got := PluginPath(root); got != builtinDir {
 		t.Fatalf("before the files: plugin %s, want %s", got, builtinDir)
+	}
+	if got := readVersions(t, root); !slices.Equal(got, []string{builtinVersion()}) {
+		t.Fatalf("a call that leaves a skill needed wrote a version: %v", got)
 	}
 	if _, err := os.Lstat(filepath.Join(builtinDir, "skills", "docs")); !os.IsNotExist(err) {
 		t.Fatalf("a skill without files went into the plugin: %v", err)
@@ -527,5 +534,218 @@ func TestPluginPathFallsBackFromAForeignVersion(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(elsewhere, "skills", "docs", "SKILL.md")); err != nil {
 		t.Fatalf("WritePlugin wrote through the link: %v", err)
+	}
+}
+
+// newVersionDirs are the version directories under root other than the built-ins' and those in known.
+func newVersionDirs(t *testing.T, root string, known ...string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if name := e.Name(); pluginVersionName(name) && name != builtinVersion() && !slices.Contains(known, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// applyRound runs a manager's round: one call with every digest, then one call per skill with its files, each listing
+// the whole set. Only the last call leaves nothing needed, so only it writes a version: the calls before it leave the
+// versions on disk and their record as they were. It returns the version the round made.
+func applyRound(t *testing.T, root string, skills ...PluginSkill) string {
+	t.Helper()
+	versions := readVersions(t, root)
+	known := append([]string(nil), versions...)
+	var names []string
+	listed := make([]PluginSkill, len(skills))
+	for i, s := range skills {
+		names = append(names, s.Name)
+		listed[i] = digestOnly(s)
+	}
+	if need := applyAgentSkills(t, root, listed...); !slices.Equal(need, names) {
+		t.Fatalf("digest only: need %v, want %v", need, names)
+	}
+	for i, s := range skills {
+		if got := readVersions(t, root); !slices.Equal(got, versions) {
+			t.Fatalf("before the files of %s: versions %v, were %v", s.Name, got, versions)
+		}
+		if got := newVersionDirs(t, root, known...); len(got) != 0 {
+			t.Fatalf("before the files of %s: new versions %v", s.Name, got)
+		}
+		listed[i] = s
+		if need := applyAgentSkills(t, root, listed...); !slices.Equal(need, names[i+1:]) {
+			t.Fatalf("with the files of %s: need %v, want %v", s.Name, need, names[i+1:])
+		}
+	}
+	made := newVersionDirs(t, root, known...)
+	if len(made) != 1 {
+		t.Fatalf("a round made versions %v, want one", made)
+	}
+	if got, want := readVersions(t, root), append([]string{made[0]}, versions...)[:min(len(versions)+1, pluginKeep)]; !slices.Equal(got, want) {
+		t.Fatalf("versions %v, want %v", got, want)
+	}
+	dir := filepath.Join(root, made[0])
+	if got := PluginPath(root); got != dir {
+		t.Fatalf("plugin %s, want %s", got, dir)
+	}
+	return made[0]
+}
+
+// A manager's round (every digest, then each skill's files in its own call) makes one plugin version, written by the
+// call that leaves nothing needed, never one per skill: so the versions kept (pluginKeep) are ones sessions started
+// with, and the version a round before made is still on disk after the next round.
+func TestApplyAgentSkillsOneVersionPerRound(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	if err := WritePlugin(root); err != nil {
+		t.Fatal(err)
+	}
+	round := func(text string) []PluginSkill {
+		var out []PluginSkill
+		for _, name := range []string{"a", "b", "c"} {
+			out = append(out, agentSkill(name, "ext."+name, map[string]string{"SKILL.md": "# " + name + " " + text + "\n"}))
+		}
+		return out
+	}
+
+	first := applyRound(t, root, round("v1")...)
+	if got := readVersions(t, root); !slices.Equal(got, []string{first, builtinVersion()}) {
+		t.Fatalf("after the first round: versions %v", got)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if got := readString(t, filepath.Join(root, first, "skills", name, "SKILL.md")); got != "# "+name+" v1\n" {
+			t.Fatalf("the first round's %s: %q", name, got)
+		}
+	}
+	assertOfficeIntact(t, filepath.Join(root, first))
+
+	second := applyRound(t, root, round("v2")...)
+	if second == first {
+		t.Fatal("a changed set kept the version")
+	}
+	if got := readVersions(t, root); !slices.Equal(got, []string{second, first, builtinVersion()}) {
+		t.Fatalf("after the second round: versions %v", got)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if got := readString(t, filepath.Join(root, first, "skills", name, "SKILL.md")); got != "# "+name+" v1\n" {
+			t.Fatalf("the first round's version lost %s: %q", name, got)
+		}
+		if got := readString(t, filepath.Join(root, second, "skills", name, "SKILL.md")); got != "# "+name+" v2\n" {
+			t.Fatalf("the second round's %s: %q", name, got)
+		}
+	}
+	if got := PluginIssues(root); len(got) != 0 {
+		t.Fatalf("issues %v", got)
+	}
+}
+
+// A link where the store goes is not the node's: it is removed, never written through or emptied, and the store
+// becomes a directory of the node's own that the plugin is built from.
+func TestApplyAgentSkillsStoreLink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "agent-plugin")
+	user := filepath.Join(base, "user-skills")
+	writeFile(t, filepath.Join(user, "mine", "SKILL.md"), "# mine\n")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(root, agentSkillsStore)
+	if err := os.Symlink(user, store); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	docs := agentSkill("docs", "ext.docs", map[string]string{"SKILL.md": "# docs\n"})
+
+	if need := applyAgentSkills(t, root, docs); len(need) != 0 {
+		t.Fatalf("need %v", need)
+	}
+	if got := readString(t, filepath.Join(user, "mine", "SKILL.md")); got != "# mine\n" {
+		t.Fatalf("the user's skill was changed: %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(user, "docs")); !os.IsNotExist(err) {
+		t.Fatalf("the store was written through the link: %v", err)
+	}
+	if !isCopy(store) {
+		t.Fatal("the store is not a directory of its own")
+	}
+	if got := readString(t, filepath.Join(store, "docs", "SKILL.md")); got != "# docs\n" {
+		t.Fatalf("the store's docs %q", got)
+	}
+	if got := AgentSkillNames(root); !slices.Equal(got, []string{"docs"}) {
+		t.Fatalf("skills %v", got)
+	}
+	if got := readString(t, filepath.Join(PluginPath(root), "skills", "docs", "SKILL.md")); got != "# docs\n" {
+		t.Fatalf("the plugin's docs %q", got)
+	}
+}
+
+// When the newest recorded version is gone, PluginPath takes the next recorded one that is still a directory of the
+// node's own with this binary's built-ins, not the built-ins' version: a session keeps the extension skills it had.
+func TestPluginPathFallsBackToARecordedVersion(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	docs := agentSkill("docs", "ext.docs", map[string]string{"SKILL.md": "# docs\n"})
+	other := agentSkill("other", "ext.other", map[string]string{"SKILL.md": "# other\n"})
+	if err := WritePlugin(root); err != nil {
+		t.Fatal(err)
+	}
+	applyAgentSkills(t, root, docs)
+	a := PluginPath(root)
+	applyAgentSkills(t, root, docs, other)
+	b := PluginPath(root)
+	if want := []string{filepath.Base(b), filepath.Base(a), builtinVersion()}; !slices.Equal(readVersions(t, root), want) {
+		t.Fatalf("versions %v, want %v", readVersions(t, root), want)
+	}
+
+	if err := os.RemoveAll(b); err != nil {
+		t.Fatal(err)
+	}
+	if got := PluginPath(root); got != a {
+		t.Fatalf("the newest version gone: plugin %s, want %s", got, a)
+	}
+	assertOfficeIntact(t, a)
+}
+
+// CheckPluginSkillFiles takes the files a computer would write and refuses those it would refuse the whole call for:
+// a path that leaves the skill, a reserved stamp's name, two paths the same once case is folded.
+func TestCheckPluginSkillFiles(t *testing.T) {
+	ok := map[string][]byte{"SKILL.md": []byte("# docs\n"), "scripts/run.sh": []byte("#!/bin/sh\n"), "references/a.md": []byte("a\n")}
+	if err := CheckPluginSkillFiles("docs", ok); err != nil {
+		t.Fatalf("normal files: %v", err)
+	}
+	for _, bad := range []map[string][]byte{
+		{"SKILL.md": nil, "../x": []byte("x")},
+		{"SKILL.md": nil, ".persona-stamp": []byte("x")},
+		{"SKILL.md": nil, "README.md": []byte("a"), "readme.md": []byte("b")},
+	} {
+		if err := CheckPluginSkillFiles("docs", bad); err == nil {
+			t.Errorf("files %v: taken", slices.Sorted(maps.Keys(bad)))
+		}
+	}
+}
+
+// WritePlugin leaves its lock file in root, and prune never takes it for a version or what a writer left: a second
+// WritePlugin finds it and the plugin in place.
+func TestWritePluginHoldsTheLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	if err := WritePlugin(root); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(root, pluginLock)
+	if st, err := os.Lstat(lock); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("lock file after WritePlugin: %v", err)
+	}
+	if err := WritePlugin(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatalf("lock file after a second WritePlugin: %v", err)
+	}
+	if got := PluginIssues(root); len(got) != 0 {
+		t.Fatalf("issues %v", got)
+	}
+	if got := readVersions(t, root); !slices.Equal(got, []string{builtinVersion()}) {
+		t.Fatalf("versions %v", got)
 	}
 }

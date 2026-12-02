@@ -2854,12 +2854,24 @@ skills; nothing else changes for them.
   (`docs/protocol/protocol.md`), first every skill's digest only, then, one skill per call, the files of each skill the
   node says it lacks. Every skill's digest is its `p2-` digest ("Programs in a skill", "Checked before use") over the
   files as that computer gets them, with or without programs. The node keeps a skill only when its files hash to it,
-  checks it again when it builds a plugin version from it, and leaves out one that no longer does; a skill whose files
-  did not check stays as it was while the others are applied. The node keeps them in `agent-plugin/extension-skills`.
+  checks it again when it builds a plugin version from it, and leaves out one that no longer does. The node keeps them
+  in `agent-plugin/extension-skills` (a real directory: a link there is removed, never written through).
+- **A skill a computer will not take**: a skill whose files that computer would refuse (a path it cannot write, two
+  names that differ only by case), or that it did not keep, is left out of that computer's set for the round and
+  logged; the other skills go all the same.
+- **One version per round**: the node writes a plugin version only when it lacks none of the set, so a round makes one
+  version, never one per skill. When a skill is left out after the node last saw it listed, the round ends by sending
+  the set without it, digests only, so the node has all of it and writes the version. Everything that writes `agent-plugin` holds the lock file
+  `agent-plugin/.persona-plugin-lock`, so a `personad node doctor --fix` beside the node cannot prune what the node just
+  wrote.
 - **When**: when a computer connects, after the extensions are loaded, after any change to them (install, upgrade,
   switch, a contribution switched off, rollback, removal, `extension dev`), and when a market is added, removed or
   moved. A computer whose set did not change since the last one it took completely is not called again until it
   reconnects. An extension switched off, or the skill's contribution switched off, takes the skill off the Agents.
+- **Not yet**: a computer waiting for the owner to confirm it gets nothing until it is confirmed, then it gets its set.
+  While the markets cannot be read nothing is sent, since an official package would count as any other and every
+  computer would drop its skills; the round is tried again after a minute, as it is when the manager cannot tell which
+  computers are waiting.
 - **Running sessions**: each new set makes a new plugin version beside the old one; a running session keeps the version
   it started with and the next start or resume takes the new one. Three versions are kept.
 - **Size and programs**: an extension's skills for Agents weigh at most 8 MB, counted per platform as that computer
@@ -2875,6 +2887,7 @@ skills; nothing else changes for them.
   | Before | Any | The manager refuses the manifest (unknown field `agents`), so the package does not install there. Set `engines.persona` to a build that knows it |
   | Now | Before (no `agent_skills_v1`) | Nothing is sent; that computer's Agents keep the built-in skills only. The assistant gets the skill as before |
   | Now | Now | The Agents get the skill |
+  | Rolled back to before | Now | The node keeps the last set it got; nothing changes it until a manager that knows `agent.skills.apply` sends one. Switching the extension off on the old manager does not reach the Agents |
 
 ### Assistant content from the data directory (#5770)
 

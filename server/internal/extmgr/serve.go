@@ -344,7 +344,15 @@ func (h *Manager) Hello(res json.RawMessage) {
 		return
 	}
 	was := h.isMember()
+	var before []string
+	if old := h.hello.Load(); old != nil {
+		before = old.Assistant.Machines
+	}
 	h.hello.Store(&hl)
+	if !slices.Equal(before, hl.Assistant.Machines) && h.extensions != nil {
+		// A computer just confirmed gets the skills for its Agents (agent_skills.go); the others' sets did not change.
+		go h.syncAgentSkillsEverywhere(h.extensions.runtimeContext(nil))
+	}
 	h.isMemberNow.Store(hl.Assistant.Standby)
 	if was != hl.Assistant.Standby && h.extensions != nil {
 		go h.extensions.roleChanged(h.extensions.runtimeContext(nil)) // a member's center runs what runs once (mesh_group.go)

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,12 @@ type agentSkillsNode struct {
 	files map[string]map[string][]byte // name → files kept
 	// fail, when set, is the error every call answers (a node from before the method, a full disk).
 	fail error
+	// filesFail, by skill name, is the error a call answers when it carries that skill's files (a full disk while
+	// writing that one skill); the node keeps what it had.
+	filesFail map[string]error
+	// writes counts the calls that left the node lacking nothing: those a real node writes a plugin version on
+	// (assistantskills.ApplyAgentSkills).
+	writes int
 }
 
 func (n *agentSkillsNode) apply(params nodeproto.AgentSkillsApply) (nodeproto.AgentSkillsApplied, error) {
@@ -42,7 +49,13 @@ func (n *agentSkillsNode) apply(params nodeproto.AgentSkillsApply) (nodeproto.Ag
 		return nodeproto.AgentSkillsApplied{}, n.fail
 	}
 	if params.Skills == nil {
+		n.writes++
 		return nodeproto.AgentSkillsApplied{}, nil
+	}
+	for _, s := range params.Skills {
+		if err := n.filesFail[s.Name]; s.Files != nil && err != nil {
+			return nodeproto.AgentSkillsApplied{}, err
+		}
 	}
 	have, files := map[string]string{}, map[string]map[string][]byte{}
 	need := []string{}
@@ -57,7 +70,27 @@ func (n *agentSkillsNode) apply(params nodeproto.AgentSkillsApply) (nodeproto.Ag
 		}
 	}
 	n.have, n.files = have, files
+	if len(need) == 0 {
+		n.writes++
+	}
 	return nodeproto.AgentSkillsApplied{Need: need}, nil
+}
+
+// refuseFiles makes every later call that carries skill name's files answer err.
+func (n *agentSkillsNode) refuseFiles(name string, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.filesFail == nil {
+		n.filesFail = map[string]error{}
+	}
+	n.filesFail[name] = err
+}
+
+// wrote is how many plugin versions the node has written so far (writes).
+func (n *agentSkillsNode) wrote() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.writes
 }
 
 // failWith makes every later call answer err.
@@ -156,6 +189,19 @@ type agentSkillsLog struct {
 	lines []string
 }
 
+// with are the lines logged that contain part.
+func (l *agentSkillsLog) with(part string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, s := range l.lines {
+		if strings.Contains(s, part) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // about are the lines logged about the skills for Agents.
 func (l *agentSkillsLog) about() []string {
 	l.mu.Lock()
@@ -172,6 +218,12 @@ func (l *agentSkillsLog) about() []string {
 // agentSkillsHub is a manager with the extensions started on a market-capable store, whose log lines are kept.
 func agentSkillsHub(t *testing.T) (*Manager, *agentSkillsLog) {
 	t.Helper()
+	return agentSkillsHubOn(t, &marketTestStore{extensionStore: newExtensionStore()})
+}
+
+// agentSkillsHubOn is agentSkillsHub on store.
+func agentSkillsHubOn(t *testing.T, store Store) (*Manager, *agentSkillsLog) {
+	t.Helper()
 	h := newTestManager(t)
 	l := &agentSkillsLog{}
 	prev := h.opts.Logf
@@ -181,7 +233,7 @@ func agentSkillsHub(t *testing.T) (*Manager, *agentSkillsLog) {
 		l.mu.Unlock()
 		prev(format, args...)
 	}
-	h.store = &marketTestStore{extensionStore: newExtensionStore()}
+	h.store = store
 	startTestExtensions(t, h)
 	return h, l
 }
@@ -595,5 +647,324 @@ func TestAgentSkillsContributionSwitch(t *testing.T) {
 	node.waitCalls(t, 5)
 	if got := node.kept(); len(got) != 1 || got["helper"] == "" {
 		t.Fatalf("back on the computer: %v", got)
+	}
+}
+
+// agentSkillsPackageWith writes package id whose skills, one directory each under skills/, are all marked agents.
+func agentSkillsPackageWith(t *testing.T, id string, skills ...string) string {
+	t.Helper()
+	var list []string
+	for _, s := range skills {
+		list = append(list, fmt.Sprintf(`{"id": %q, "dir": "skills/%s", "agents": true}`, s, s))
+	}
+	dir := declarativePackage(t, fmt.Sprintf(`{"manifest_version": 1, "id": %q, "name": "Skills", "version": "1.0.0",
+		"contributes": {"skills": [%s]}}`, id, strings.Join(list, ", ")))
+	for _, s := range skills {
+		writePackageFile(t, dir, "skills/"+s+"/SKILL.md", "# "+s+"\nUse it.\n")
+	}
+	return dir
+}
+
+// pendingDevices are devices that say which computers wait for the owner to confirm them (devices.PendingMachineIDs),
+// or that they cannot say (err). They list no computer (no Viewer) and reach none.
+type pendingDevices struct {
+	mu      sync.Mutex
+	pending []string
+	err     error
+}
+
+func (d *pendingDevices) Has(string) bool { return false }
+
+func (d *pendingDevices) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	return nil, errOffline
+}
+
+func (d *pendingDevices) PendingMachineIDs(context.Context) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.pending), d.err
+}
+
+// set makes the devices answer pending and err from now on.
+func (d *pendingDevices) set(pending []string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pending, d.err = pending, err
+}
+
+// shortAgentSkillsRetry makes the rounds that could not tell what to send try again after d, for this test.
+func shortAgentSkillsRetry(t *testing.T, d time.Duration) {
+	was := agentSkillsRetry
+	agentSkillsRetry = d
+	t.Cleanup(func() { agentSkillsRetry = was })
+}
+
+// helloWith is manager.hello's answer listing machines as the hub's computers.
+func helloWith(t *testing.T, machines ...string) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"assistant": map[string]any{"machines": machines}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// A computer waiting for the owner to confirm it gets nothing, neither when it connects nor when the hub's list of
+// computers changes without it; once confirmed (manager.hello lists it), it gets its set without connecting again.
+func TestAgentSkillsPendingComputerWaitsForConfirmation(t *testing.T) {
+	h, _ := agentSkillsHub(t)
+	ctx := context.Background()
+	devs := &pendingDevices{pending: []string{"m1"}}
+	h.opts.Devices = devs
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackage(t, "helper-dev"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+
+	h.syncAgentSkills(ctx, m, true)
+	h.Hello(helloWith(t, "m0"))
+	time.Sleep(50 * time.Millisecond)
+	if got := node.sent(); len(got) != 0 {
+		t.Fatalf("waiting for the owner, yet called: %+v", got)
+	}
+
+	devs.set(nil, nil)
+	h.Hello(helloWith(t, "m0", "m1"))
+	calls := node.waitCalls(t, 2)
+	if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"helper"}) || node.kept()["helper"] == "" {
+		t.Fatalf("confirmed: the computer gets its set: %+v, keeps %v", calls, node.kept())
+	}
+}
+
+// Devices that cannot say which computers wait for the owner send nothing (the computer might be one), and the round
+// is tried again by itself until they can.
+func TestAgentSkillsPendingUnknownRetries(t *testing.T) {
+	shortAgentSkillsRetry(t, 50*time.Millisecond)
+	h, _ := agentSkillsHub(t)
+	devs := &pendingDevices{err: errors.New("the hub is restarting")}
+	h.opts.Devices = devs
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackage(t, "helper-dev"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+
+	h.syncAgentSkills(context.Background(), m, true)
+	time.Sleep(150 * time.Millisecond) // some retries, each still unable to tell
+	if got := node.sent(); len(got) != 0 {
+		t.Fatalf("pending unknown, yet called: %+v", got)
+	}
+	devs.set([]string{}, nil)
+	calls := node.waitCalls(t, 2)
+	if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"helper"}) {
+		t.Fatalf("the retry hands over the set: %+v", calls)
+	}
+}
+
+// unreadableMarketsStore is a market-capable store whose markets cannot be read while failing is set.
+type unreadableMarketsStore struct {
+	*marketTestStore
+	failing atomic.Bool
+}
+
+func (s *unreadableMarketsStore) ExtensionMarkets(ctx context.Context) ([]extension.MarketRecord, error) {
+	if s.failing.Load() {
+		return nil, errors.New("database unavailable")
+	}
+	return s.marketTestStore.ExtensionMarkets(ctx)
+}
+
+// While the markets cannot be read, an official market's package would count as any other and every computer would
+// drop its skill: no computer is called at all, the cause is logged, and once the markets read again the round tried
+// again hands over the set with the skill in it.
+func TestAgentSkillsMarketsUnreadableKeepsOfficialSkills(t *testing.T) {
+	shortAgentSkillsRetry(t, 50*time.Millisecond)
+	store := &unreadableMarketsStore{marketTestStore: &marketTestStore{extensionStore: newExtensionStore()}}
+	h, logs := agentSkillsHubOn(t, store)
+	ctx := context.Background()
+	installOfficial(t, h, deviceToken("dev_phone", roleFull), agentSkillsPackage(t, "helper-market"), "helper-market")
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+	h.syncAgentSkills(ctx, m, true)
+	node.waitCalls(t, 2)
+
+	store.failing.Store(true)
+	reloadMarkets(h)
+	h.syncAgentSkills(ctx, m, true)
+	time.Sleep(150 * time.Millisecond)
+	if got := node.sent(); len(got) != 2 {
+		t.Fatalf("markets unreadable, yet called: %+v", got[2:])
+	}
+	if got := logs.with("the markets cannot be read"); len(got) != 1 || !strings.Contains(got[0], "database unavailable") {
+		t.Fatalf("the cause is logged once: %v", got)
+	}
+
+	store.failing.Store(false)
+	calls := node.waitCalls(t, 3)
+	if !slices.Equal(agentSkillNames(calls[2]), []string{"helper"}) || calls[2].Skills[0].Extension != "helper-market" {
+		t.Fatalf("the markets read again: the official package's skill stays listed: %+v", calls[2])
+	}
+	if got := node.kept(); len(got) != 1 || got["helper"] == "" {
+		t.Fatalf("the node never dropped it: %v", got)
+	}
+}
+
+// A skill the computer refuses (its disk full while writing it) does not stop the others: they are sent all the
+// same, and the failure is logged once. When the call the computer last took still listed the refused skill, a last
+// call lists the set without it so the node lacks nothing and writes its version; when it did not, none is needed.
+func TestAgentSkillsRefusedSkillDoesNotStopOthers(t *testing.T) {
+	t.Run("refused first", func(t *testing.T) {
+		h, logs := agentSkillsHub(t)
+		if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "two-dev", "alpha", "beta"), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+		node.refuseFiles("alpha", errors.New("disk full"))
+
+		h.syncAgentSkills(context.Background(), m, true)
+		calls := node.waitCalls(t, 3)
+		if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"alpha"}) {
+			t.Fatalf("alpha's files first: %+v", calls[1])
+		}
+		if !slices.Equal(agentSkillNames(calls[2]), []string{"beta"}) || !slices.Equal(agentSkillsWithFiles(calls[2]), []string{"beta"}) {
+			t.Fatalf("then beta's, alpha left out: %+v", calls[2])
+		}
+		if got := node.kept(); len(got) != 1 || got["beta"] == "" || node.wrote() != 1 {
+			t.Fatalf("the node ends with beta, one version: %v, %d", got, node.wrote())
+		}
+		if got := logs.about(); len(got) != 1 || !strings.Contains(got[0], "disk full") {
+			t.Fatalf("the refusal is logged once: %v", got)
+		}
+	})
+	t.Run("refused last", func(t *testing.T) {
+		h, logs := agentSkillsHub(t)
+		if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "two-dev", "alpha", "beta"), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+		node.refuseFiles("beta", errors.New("disk full"))
+
+		h.syncAgentSkills(context.Background(), m, true)
+		calls := node.waitCalls(t, 4)
+		if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"alpha"}) || !slices.Equal(agentSkillsWithFiles(calls[2]), []string{"beta"}) {
+			t.Fatalf("alpha's files, then beta's: %+v", calls)
+		}
+		if !slices.Equal(agentSkillNames(calls[3]), []string{"alpha"}) || agentSkillsWithFiles(calls[3]) != nil {
+			t.Fatalf("a last call lists alpha alone, digests only: %+v", calls[3])
+		}
+		if got := node.kept(); len(got) != 1 || got["alpha"] == "" || node.wrote() != 1 {
+			t.Fatalf("the node ends with alpha, one version: %v, %d", got, node.wrote())
+		}
+		if got := logs.about(); len(got) != 1 || !strings.Contains(got[0], "disk full") {
+			t.Fatalf("the refusal is logged once: %v", got)
+		}
+	})
+}
+
+// A skill whose files a computer would not take (two paths the same once case is folded) is never sent with them: it
+// is logged and left out, the other skill is delivered, and the call that carries it lists the set without it, so the
+// node lacks nothing and writes its version then.
+func TestAgentSkillsFilesAComputerWouldNotTake(t *testing.T) {
+	probe := t.TempDir()
+	for _, name := range []string{"README.md", "readme.md"} {
+		if err := os.WriteFile(filepath.Join(probe, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, _ := os.ReadDir(probe); len(entries) != 2 {
+		t.Skip("the filesystem folds case: a package cannot hold both spellings")
+	}
+	h, logs := agentSkillsHub(t)
+	dir := agentSkillsPackageWith(t, "clash-dev", "clash", "plain")
+	writePackageFile(t, dir, "skills/clash/README.md", "upper\n")
+	writePackageFile(t, dir, "skills/clash/readme.md", "lower\n")
+	if _, err := h.extensions.reg.AddDev(dir, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+
+	h.syncAgentSkills(context.Background(), m, true)
+	calls := node.waitCalls(t, 2)
+	if !slices.Equal(agentSkillNames(calls[0]), []string{"clash", "plain"}) {
+		t.Fatalf("both listed by digest first: %+v", calls[0])
+	}
+	for _, c := range calls {
+		if slices.Contains(agentSkillsWithFiles(c), "clash") {
+			t.Fatalf("clash's files were sent: %+v", c)
+		}
+	}
+	if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"plain"}) || !slices.Equal(agentSkillNames(calls[1]), []string{"plain"}) {
+		t.Fatalf("plain's files, clash left out: %+v", calls[1])
+	}
+	if got := node.kept(); len(got) != 1 || got["plain"] == "" || node.wrote() != 1 {
+		t.Fatalf("the node keeps plain: %v", got)
+	}
+	if got := logs.with("would not take its files"); len(got) != 1 || !strings.Contains(got[0], "clash") {
+		t.Fatalf("logged once, naming the skill: %v", got)
+	}
+}
+
+// A computer that connects is handed its set by the connect hook (reconcileNodePrograms), with nothing else asked.
+func TestAgentSkillsSentOnConnect(t *testing.T) {
+	h, _ := agentSkillsHub(t)
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackage(t, "helper-dev"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+
+	h.reconcileNodePrograms(context.Background(), m)
+	calls := node.waitCalls(t, 2)
+	if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"helper"}) || node.kept()["helper"] == "" {
+		t.Fatalf("connected: the set reaches the computer: %+v", calls)
+	}
+}
+
+// Two extensions whose skills for Agents share a name: only the first in the registry's order is listed (one entry,
+// that extension's), and the other is logged.
+func TestAgentSkillsSameNameFirstExtensionWins(t *testing.T) {
+	h, logs := agentSkillsHub(t)
+	for _, id := range []string{"a-first", "b-second"} {
+		// Skill ids are the registry's own (one extension's each); the name a computer gets is the directory's.
+		dir := declarativePackage(t, fmt.Sprintf(`{"manifest_version": 1, "id": %q, "name": "Helper", "version": "1.0.0",
+			"contributes": {"skills": [{"id": "%s-helper", "dir": "skills/helper", "agents": true}]}}`, id, id))
+		writePackageFile(t, dir, "skills/helper/SKILL.md", "# helper of "+id+"\n")
+		if _, err := h.extensions.reg.AddDev(dir, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+
+	h.syncAgentSkills(context.Background(), m, true)
+	calls := node.waitCalls(t, 2)
+	if len(calls[0].Skills) != 1 || calls[0].Skills[0].Name != "helper" || calls[0].Skills[0].Extension != "a-first" {
+		t.Fatalf("one helper, the first extension's: %+v", calls[0])
+	}
+	if got := logs.with("b-second"); len(got) != 1 || !strings.Contains(got[0], "a-first") {
+		t.Fatalf("the other is logged once, naming the first: %v", got)
+	}
+}
+
+// A round makes one plugin version on the computer, however many skills it sends: only the call that leaves the node
+// lacking nothing writes one.
+func TestAgentSkillsOneVersionPerRound(t *testing.T) {
+	h, _ := agentSkillsHub(t)
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "three-dev", "one", "two", "three"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+
+	h.syncAgentSkills(context.Background(), m, true)
+	node.waitCalls(t, 4) // the digests, then each skill's files
+	if got := node.wrote(); got != 1 {
+		t.Fatalf("one round wrote %d versions, want 1", got)
+	}
+	if got := node.kept(); len(got) != 3 {
+		t.Fatalf("the node keeps all three: %v", got)
+	}
+
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "more-dev", "four", "five"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	node.waitCalls(t, 7) // the change hook's round: the digests, then the two new skills' files
+	if got := node.wrote(); got != 2 {
+		t.Fatalf("two rounds wrote %d versions, want 2", got)
 	}
 }
