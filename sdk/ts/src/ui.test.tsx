@@ -272,6 +272,23 @@ describe("server callback registry", () => {
     expect(value).toBe(4);
     await expect(session.event(event(session, "press", "bad", "4"))).rejects.toThrow("expected number"); session.dispose();
   });
+
+  test("callback actions reject non-object options, push, and values", () => {
+    for (const badOptions of [
+      null,
+      [],
+      123,
+      true,
+      { push: true },
+      { push: 123 },
+      { push: [] },
+      { values: "bad" },
+      { values: ["a"] },
+      { values: 123 },
+    ]) {
+      expect(() => mount(page(callback(() => {}, badOptions as any)), allow)).toThrow("invalid callback action options");
+    }
+  });
 });
 
 describe("server hook effects and visibility", () => {

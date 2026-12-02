@@ -239,6 +239,8 @@ type extensions struct {
 	// skillsSent remembers which skill digests each machine was sent (machine id → *sync.Map of name → digest), so
 	// the files go once (again after the hub restarts).
 	skillsSent sync.Map
+	// programSkills caches the digests of skills with programs per build (extension_skill_programs.go).
+	programSkills programSkills
 	// dataMu guards dataState, what the assistant reads now of the extensions' data instructions
 	// (extension_assistant_data.go); nil until first read from the store.
 	dataMu    sync.Mutex

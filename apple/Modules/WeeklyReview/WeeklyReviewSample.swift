@@ -122,6 +122,7 @@ nonisolated enum WeeklyReviewSample {
             m.slots = all.filter { $0 != pick.at }.sorted()
         case .document: (m.state, m.at, m.todoId, m.slots) = (.document, nil, nil, all.sorted())
         case .skip: (m.state, m.at, m.todoId, m.slots) = (.skipped, nil, nil, all.sorted())
+        case .call: m.call = .ringing
         case .unknown: return review
         }
         review.meeting = m

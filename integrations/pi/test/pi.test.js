@@ -1067,3 +1067,59 @@ test('Assistant messages wait for a fresh turn context; ordinary steering remain
   assert.equal(applied.message.content, 'snapshot two')
   assert.equal(a.pi.sent.length, 2)
 })
+
+test('session.image and session.item reject malformed item_id values and listDisk tolerates invalid modified dates', async (t) => {
+  const now = Date.now()
+  const disk = [
+    { id: 's-older', path: '/p/older.jsonl', cwd: '/w', modified: new Date(now - 20_000).toISOString(), messageCount: 1 },
+    { id: 's-bad-str', path: '/p/bad-str.jsonl', cwd: '/w', modified: 'not-a-date', messageCount: 1 },
+    { id: 's-bad-num', path: '/p/bad-num.jsonl', cwd: '/w', modified: 8.64e16, messageCount: 1 },
+    { id: 's-missing', path: '/p/missing.jsonl', cwd: '/w', modified: undefined, messageCount: 1 },
+    { id: 's-newer', path: '/p/newer.jsonl', cwd: '/w', modified: new Date(now - 5_000).toISOString(), messageCount: 1 },
+  ]
+  const { n, host } = await setup(t, { web: true, disk, listDisk: true })
+  const a = piSession('s-img', '/w/app', [{
+    type: 'message',
+    id: 'u1',
+    parentId: null,
+    timestamp: new Date(now).toISOString(),
+    message: {
+      role: 'user',
+      content: [
+        { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+        { type: 'text', text: 'caption' },
+      ],
+    },
+  }])
+  host.register(a.pi)
+  await a.fire('session_start')
+  host.start()
+  await n.ready
+  await until('listed with disk sessions', () => (n.last('runtime.sessions')?.sessions.length ?? 0) >= 3)
+  const initialIds = n.last('runtime.sessions').sessions.map((s) => s.session_id)
+  assert.deepEqual(initialIds, ['s-img', 's-newer', 's-older'])
+
+  const img = await n.peer.call('session.image', { session_id: 's-img', item_id: '1#0' })
+  assert.equal(img.data, 'AAAA')
+  const txt = await n.peer.call('session.item', { session_id: 's-img', item_id: '1#1' })
+  assert.equal(txt.text, 'caption')
+
+  for (const badId of ['1#', '1#-1', '1#0#extra', '01#0', '0x1#0', '1# ', '0#0']) {
+    await assert.rejects(
+      n.peer.call('session.image', { session_id: 's-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.image should reject ${badId}`,
+    )
+    await assert.rejects(
+      n.peer.call('session.item', { session_id: 's-img', item_id: badId }),
+      (err) => err.code === 'bad_request',
+      `session.item should reject ${badId}`,
+    )
+  }
+
+  await n.peer.call('session.send', { session_id: 's-bad-str', text: 'wake', client_msg_id: 'wake-bad-date' })
+  await until('touched bad-date session listed safely', () => n.last('runtime.sessions')?.sessions.some((s) => s.session_id === 's-bad-str'))
+  const badRow = n.last('runtime.sessions').sessions.find((s) => s.session_id === 's-bad-str')
+  assert.equal(badRow.updated_at, '1970-01-01T00:00:00.000Z')
+  assert.equal(badRow.rev, 0)
+})

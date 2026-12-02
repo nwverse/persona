@@ -48,5 +48,18 @@
   "meeting_not_ready": "这份回顾还没准备好，暂时约不了会议。",
   "meeting_slot_gone": "这个时间已经不空了，换一个吧。",
   "ready_push_title": "第 {week} 周回顾好了",
-  "ready_push_body": "挑个时间和 Persona 一起过一遍，或者自己看。"
+  "ready_push_body": "挑个时间和 Persona 一起过一遍，或者自己看。",
+  "call_title": "周回顾会议",
+  "call_topic": "第 {week} 周回顾会议",
+  "remind_call_title": "5 分钟后 Persona 打给你讲第 {week} 周回顾",
+  "remind_title": "5 分钟后：第 {week} 周回顾会议",
+  "remind_push_body": "点开可以改个时间，或者只看文档。",
+  "time_push_title": "第 {week} 周回顾会议时间到了",
+  "time_push_body": "点开和 Persona 一起过一遍。",
+  "missed_push_title": "错过了第 {week} 周回顾会议",
+  "missed_push_body": "点开可以让 Persona 现在打给你、改个时间，或者只看文档。",
+  "meeting_not_booked": "这份回顾还没约会议。",
+  "call_on": "Persona 已经在为这份回顾打给你了。",
+  "call_quiet": "现在是安静时段，Persona 先不打。",
+  "call_unavailable": "Persona 现在打不了：没有能接电话的 iPhone，或者正在另一通电话里。"
 }

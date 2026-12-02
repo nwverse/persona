@@ -68,6 +68,19 @@ type guestBook struct {
 	now     func() time.Time // nil is time.Now; tests set it so they need no sleep
 	// cot serializes one conversation's agent-message calls, so mu is never held across a call to Lark.
 	cot map[string]*sync.Mutex
+	// retired holds detached or superseded session IDs so a late reply from an old session cannot post
+	// under a newer turn while its replacement session is starting.
+	retired map[string]time.Time
+}
+
+func (b *guestBook) retireLocked(session string, now time.Time) {
+	if session == "" {
+		return
+	}
+	if b.retired == nil {
+		b.retired = map[string]time.Time{}
+	}
+	b.retired[session] = now
 }
 
 // cotLock takes key's agent-message lock and returns its unlock. b.mu must not be held.
@@ -141,10 +154,16 @@ func (s core) guestBegin(ctx context.Context, key, chat, id string) (bool, error
 		return false, err
 	}
 	now := b.clock()
-	if r := b.records[key]; r != nil && r.Turn != nil && r.Turn.State == guestStateAccepted && now.Sub(r.Turn.At) < guestTurnRunningFor {
-		return true, nil
-	}
 	r := b.records[key]
+	if r != nil && r.Turn != nil && r.Turn.State == guestStateAccepted {
+		if now.Sub(r.Turn.At) < guestTurnRunningFor {
+			return true, nil
+		}
+		// The prior turn timed out before GuestTick swept it: detach and retire its session so a late reply
+		// cannot post under the new turn and runGuest starts a fresh session.
+		b.retireLocked(r.Session, now)
+		r.Machine, r.Session, r.Tools = "", "", nil
+	}
 	if r == nil {
 		r = &guestConvRecord{Key: key, ChatID: chat, StartedAt: now}
 		b.records[key] = r
@@ -162,12 +181,17 @@ func (s core) runGuest(p assistantwire.FeishuGuestTurn) {
 	hello := s.hello(ctx)
 	key := guestKey(string(p.ChatID), p.Conversation)
 	r := s.guestGet(key)
-	first := r == nil || r.Session == ""
-	text := prompts.RenderBotGuestTurn(prompts.BotGuestTurn{Owner: strings.TrimSpace(hello.Owner), Language: s.h.AnswerLanguage(hello.Locale),
-		Chat: string(p.ChatID), Sender: p.SenderName, Question: p.Question, Max: guestReplyMax, First: first, Tools: len(p.Tools) > 0})
 	id := string(p.ID)
-	if r != nil && r.Session != "" && s.t.guests().clock().Sub(r.StartedAt) < guestConvKeepFor && slices.Equal(r.Tools, sortedTools(p.Tools)) {
-		if err := s.h.SendGroupGuest(ctx, r.Machine, r.Session, id, text); err == nil {
+	tools := sortedTools(p.Tools)
+	render := func(first bool) string {
+		return prompts.RenderBotGuestTurn(prompts.BotGuestTurn{
+			Owner: strings.TrimSpace(hello.Owner), Language: s.h.AnswerLanguage(hello.Locale),
+			Chat: string(p.ChatID), Sender: p.SenderName, Question: p.Question,
+			Max: guestReplyMax, First: first, Tools: len(p.Tools) > 0,
+		})
+	}
+	if r != nil && r.Session != "" && s.t.guests().clock().Sub(r.StartedAt) < guestConvKeepFor && slices.Equal(r.Tools, tools) {
+		if err := s.h.SendGroupGuest(ctx, r.Machine, r.Session, id, render(false)); err == nil {
 			return
 		} else if err.Error() != guestGone {
 			s.logf("lark: guest %s: send: %v", id, err)
@@ -175,13 +199,16 @@ func (s core) runGuest(p assistantwire.FeishuGuestTurn) {
 			return
 		}
 	}
-	machine, session, err := s.h.StartGroupGuest(ctx, key, text, p.Launcher, p.Tools)
+	if r != nil && r.Session != "" {
+		s.guestDetachTurn(key, id)
+	}
+	machine, session, err := s.h.StartGroupGuest(ctx, key, render(true), p.Launcher, p.Tools)
 	if err != nil {
 		s.logf("lark: guest %s: start: %v", id, err)
 		s.guestFail(key, "failed")
 		return
 	}
-	s.guestBind(key, machine, session, sortedTools(p.Tools))
+	s.guestBindTurn(key, id, machine, session, tools)
 }
 
 func sortedTools(tools []string) []string {
@@ -205,12 +232,13 @@ func (l *Layer) GuestToolCall(ctx context.Context, key, session, name string, ar
 	}
 	text := strings.TrimSpace(in.Text)
 	s := l.chat()
-	r := s.guestGet(key)
+	r, retired := s.guestLookup(key, session)
 	switch {
 	case r == nil || r.Turn == nil || r.Turn.State != guestStateAccepted || s.t.guests().clock().Sub(r.Turn.At) > guestTurnRunningFor,
 		// Only the session the conversation is bound to answers its turn: a session left behind by an unanswered turn
 		// or a changed tool list must not post under a newer question.
-		r.Session != "" && session != r.Session:
+		r.Session != "" && session != r.Session,
+		r.Session == "" && retired:
 		return proto.TextResult("this request is closed; end your turn", true), true
 	case text == "":
 		return proto.TextResult("bot_group_reply needs a text", true), true
@@ -309,20 +337,34 @@ func (s core) guestTrim(now time.Time) {
 		}
 		delete(b.records, oldest)
 	}
+	for session, at := range b.retired {
+		if now.Sub(at) > guestConvKeepFor {
+			delete(b.retired, session)
+		}
+	}
 }
 
 func (s core) guestGet(key string) *guestConvRecord {
+	r, _ := s.guestLookup(key, "")
+	return r
+}
+
+func (s core) guestLookup(key, session string) (*guestConvRecord, bool) {
 	b := s.t.guests()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := s.guestLoad(context.Background()); err != nil {
-		return nil
+		return nil, false
 	}
 	r := b.records[key]
 	if r == nil {
-		return nil
+		return nil, false
 	}
-	return guestCopy(r)
+	retired := false
+	if session != "" {
+		_, retired = b.retired[session]
+	}
+	return guestCopy(r), retired
 }
 
 func guestCopy(r *guestConvRecord) *guestConvRecord {
@@ -336,16 +378,31 @@ func guestCopy(r *guestConvRecord) *guestConvRecord {
 }
 
 func (s core) guestBind(key, machine, session string, tools []string) {
+	s.guestBindTurn(key, "", machine, session, tools)
+}
+
+func (s core) guestDetachTurn(key, turnID string) {
+	s.guestBindTurn(key, turnID, "", "", nil)
+}
+
+func (s core) guestBindTurn(key, turnID, machine, session string, tools []string) {
 	b := s.t.guests()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if r := b.records[key]; r != nil {
-		r.Machine, r.Session, r.Tools = machine, session, tools
-		if r.StartedAt.IsZero() {
-			r.StartedAt = b.clock()
-		}
-		_ = s.guestSave(context.Background())
+	r := b.records[key]
+	if r == nil || (turnID != "" && (r.Turn == nil || r.Turn.ID != turnID)) {
+		return
 	}
+	now := b.clock()
+	if r.Session != "" && r.Session != session {
+		b.retireLocked(r.Session, now)
+	}
+	r.Machine, r.Session, r.Tools = machine, session, tools
+	if session != "" {
+		delete(b.retired, session)
+		r.StartedAt = now
+	}
+	_ = s.guestSave(context.Background())
 }
 
 func (s core) guestSetState(key, state string) {

@@ -15,7 +15,7 @@ import (
 // machine_id filtering. Presence matters: malformed new parameters must be
 // parsed and rejected rather than silently falling back to the legacy API.
 func Enabled(v url.Values) bool {
-	for _, key := range []string{"search", "limit", "cursor", "since", "summary", "state", "project", "group", "counts", "pane_source", "roots", "cross_machine_hierarchy", "parent_session_id", "parent_machine_id", "place", "space", "catalog", "todo", "waiting", "exclude_pane_source", "include_hidden", "agents_only", "just_finished", "agent_introduced"} {
+	for _, key := range []string{"search", "limit", "cursor", "since", "summary", "state", "project", "group", "counts", "with_counts", "pane_source", "roots", "cross_machine_hierarchy", "parent_session_id", "parent_machine_id", "place", "space", "catalog", "todo", "waiting", "exclude_pane_source", "include_hidden", "include_archived", "agents_only", "just_finished", "agent_introduced"} {
 		if _, exists := v[key]; exists {
 			return true
 		}

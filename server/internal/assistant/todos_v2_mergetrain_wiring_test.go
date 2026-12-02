@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func setMergeTrainTodosV2Flag(t *testing.T, s *Service, want, expected bool) {
@@ -89,7 +90,7 @@ func TestTodosV2MergeTrainSnapshotTracksSiblingPRs(t *testing.T) {
 	s.setTaskStage(t.Context(), task.ID, "review", second)
 	observeMergeTrainPR(t, s, task, TodoPRStatus{URL: second, State: "open"})
 	snap := buildMergeTrainSnapshotResponse(readMergeTrainSnapshot(t, s), nil)
-	if b := snap.ByTodo[task.ID]; b.Position != 1 {
+	if b := snap.ByTodo[assistantwire.TaskID(task.ID)]; b.Position != 1 {
 		t.Fatalf("sibling PR overwrote the head badge: %+v", b)
 	}
 	observeMergeTrainPR(t, s, task, TodoPRStatus{URL: first, State: "merged"})

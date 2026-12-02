@@ -6,11 +6,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -400,4 +404,177 @@ func TestReadProcessHandlesGlobPathsOutOfOrderSamplesAndEmptySlice(t *testing.T)
 			t.Fatalf("sampleAt(nil) = %+v, want zero counters", got)
 		}
 	})
+}
+
+func TestReadProcessSkipsMinutesBeforeFirstSample(t *testing.T) {
+	start := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+
+	writeLinear := func(t *testing.T, statsDir string, firstOffset, lastOffset time.Duration) {
+		t.Helper()
+		var b bytes.Buffer
+		for off := firstOffset; off <= lastOffset; off += 5 * time.Second {
+			at := start.Add(off)
+			sec := (off - firstOffset).Seconds()
+			if err := json.NewEncoder(&b).Encode(soakSampleLine{
+				UnixMilli:    at.UnixMilli(),
+				AllocBytes:   uint64(sec * (1 << 20)),
+				AllocObjects: uint64(sec * 1000),
+				LiveBytes:    8 << 20,
+				CPUSeconds:   sec / 100,
+				GCCPUSeconds: sec / 1000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(statsDir, "assistant-55.jsonl"), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("late_start_skips_zero_and_partial_minutes", func(t *testing.T) {
+		dir := t.TempDir()
+		// Samples begin 90s after start (skipping minute 0 completely and half of minute 1);
+		// only minute 2 ([120s, 180s]) is bracketed on both sides.
+		writeLinear(t, dir, 90*time.Second, 185*time.Second)
+		p, err := readProcess(dir, "assistant", start, 3)
+		if err != nil {
+			t.Fatalf("readProcess failed: %v", err)
+		}
+		if len(p.PerMinute) != 1 {
+			t.Fatalf("got %d minutes (%+v), want 1 fully bracketed minute", len(p.PerMinute), p.PerMinute)
+		}
+		got := p.PerMinute[0]
+		if got.AllocMB < 59.9 || got.AllocMB > 60.1 || got.CPUMs < 599 || got.CPUMs > 601 {
+			t.Fatalf("minute 0 = %+v, want ~60 MB and ~600 ms CPU", got)
+		}
+	})
+
+	t.Run("no_bracketed_minute_returns_error", func(t *testing.T) {
+		dir := t.TempDir()
+		// Minute 0 ([0s, 60s]) is only sampled from +30s to +65s.
+		writeLinear(t, dir, 30*time.Second, 65*time.Second)
+		if p, err := readProcess(dir, "assistant", start, 1); err == nil {
+			t.Fatalf("readProcess succeeded with unbracketed start minute: %+v", p)
+		}
+	})
+}
+
+func TestRunAbortsWarmupImmediatelyWhenHubExits(t *testing.T) {
+	if os.Getenv("FLEETSOAK_TEST_FAKE_HUB") == "1" {
+		raw, err := os.ReadFile(filepath.Join(os.Getenv("PERSONA_HOME"), "hub.json"))
+		if err != nil {
+			os.Exit(2)
+		}
+		var cfg struct {
+			Listen string `json:"listen"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			os.Exit(3)
+		}
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			os.Exit(4)
+		}
+		exitCh := make(chan struct{})
+		var exitOnce sync.Once
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		mux.HandleFunc("/api/v1/machines", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"machines":[{"online":true}]}`))
+		})
+		mux.HandleFunc("/api/v1/extensions/-/markets", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"markets":[]}`))
+		})
+		mux.HandleFunc("/api/v1/extensions/-/catalog", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"extensions":[]}`))
+		})
+		mux.HandleFunc("/api/v1/channels", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"channels":[]}`))
+			exitOnce.Do(func() { close(exitCh) })
+		})
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(ln) }()
+		<-exitCh
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(shutdownCtx)
+		cancel()
+		os.Exit(42)
+	}
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "personad"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goStub := `#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+cat > "$out" <<'EOF'
+#!/bin/sh
+FLEETSOAK_TEST_FAKE_HUB=1 exec "` + testBin + `" -test.run='^TestRunAbortsWarmupImmediatelyWhenHubExits$'
+EOF
+chmod +x "$out"
+`
+	dockerStub := "#!/bin/sh\nif [ \"$1\" = port ]; then printf '127.0.0.1:5432\\n'; fi\nexit 0\n"
+	for name, script := range map[string]string{"go": goStub, "docker": dockerStub} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	o := options{
+		tree:     root,
+		out:      filepath.Join(root, "out"),
+		machines: 1,
+		sessions: 1,
+		minutes:  1,
+		clients:  2,
+		interval: time.Second,
+		warmup:   30 * time.Second,
+	}
+	_, runErr := run(ctx, &o)
+	if ctx.Err() != nil {
+		t.Fatalf("run hung until parent context expired (%v) instead of aborting on hub exit; run err = %v", ctx.Err(), runErr)
+	}
+	if runErr == nil || !strings.Contains(runErr.Error(), "the hub exited") {
+		t.Fatalf("run error = %v, want hub exit error", runErr)
+	}
+}
+
+func TestWaitForWakesImmediatelyOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	err := waitFor(ctx, func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cancel()
+		return nil
+	}, 10*time.Second, "ready", func() bool { return false })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitFor error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("waitFor took %s after context cancel, want immediate wakeup (<250ms)", elapsed)
+	}
 }

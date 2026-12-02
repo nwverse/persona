@@ -19,6 +19,7 @@ export class GrokAcp extends EventEmitter {
     this.child = child
     this.generation++
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    this.lines = lines
     lines.on('line', (line) => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
@@ -57,6 +58,8 @@ export class GrokAcp extends EventEmitter {
     if (this.child !== child) return
     this.child = null
     this.starting = null
+    this.lines?.close()
+    this.lines = null
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
     this.pending.clear()
     this.emit('gone', error)
@@ -76,13 +79,26 @@ export class GrokAcp extends EventEmitter {
   raw(method, params, timeout = 30_000) {
     if (!this.child?.stdin.writable) return Promise.reject(new Error('Grok is not connected'))
     const id = ++this.nextId
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`
+    } catch (error) {
+      return Promise.reject(error)
+    }
     return new Promise((resolve, reject) => {
       const timer = timeout ? setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`Grok ${method} timed out`))
       }, timeout) : null
+      timer?.unref?.()
       this.pending.set(id, { resolve, reject, timer })
-      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      try {
+        this.child.stdin.write(payload)
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
@@ -92,16 +108,23 @@ export class GrokAcp extends EventEmitter {
     if (this.child?.stdin.writable) this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
   }
 
-  async stop() {
+  stop() {
     this.stopped = true
-    const child = this.child
-    if (!child) return
-    this.lost(child, new Error('Grok runtime stopped'))
-    if (!child.pid || child.exitCode !== null || child.signalCode) return
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => child.kill('SIGKILL'), 3000)
-      child.once('exit', () => { clearTimeout(timer); resolve() })
-      child.kill('SIGTERM')
-    })
+    return this.stopping ??= (async () => {
+      const child = this.child
+      if (!child) return
+      this.lost(child, new Error('Grok runtime stopped'))
+      if (!child.pid || child.exitCode !== null || child.signalCode) return
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(timer); resolve() }
+        const timer = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode) { done(); return }
+          try { if (!child.kill('SIGKILL')) done() } catch { done() }
+        }, 3000)
+        timer.unref?.()
+        child.once('exit', done)
+        try { if (!child.kill('SIGTERM')) done() } catch { done() }
+      })
+    })()
   }
 }

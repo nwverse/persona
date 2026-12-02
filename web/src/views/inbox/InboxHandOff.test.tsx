@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // The item's hand-off bar (the 2026-12 quick actions, InboxHandOff.tsx): a chip hands the item off at once behind a toast
 // with Undo and View, in the words its manager gave on the item's page (#19151), and the page stays; Undo takes it back
-// (typed words go back into the field); an older hub's item keeps this client's words. The page's single keys: B is
-// the background chip, A the field, T the to-do's due times, none of them while typing. The hub is faked; data made up.
+// (typed words go back into the field); an older hub's item keeps this client's words. The page's single keys work
+// outside the field and Draft reply opens its own composer. The hub is faked; data made up.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,6 +39,7 @@ let host: HTMLDivElement;
 let root: Root;
 let page: Record<string, unknown>;
 let posts: { path: string; body: Record<string, unknown> }[];
+let handoffResponse: Promise<void> | undefined;
 
 const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
@@ -50,6 +51,11 @@ const toastButton = (label: string) => [...(toast()?.querySelectorAll("button") 
 const handOffPosts = () => posts.filter((p) => p.path.endsWith("/handoff"));
 const press = (key: string, target: EventTarget = document.body, over: KeyboardEventInit = {}) =>
   act(() => { target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...over })); });
+const typeAsk = (words: string) => act(() => {
+  const el = field();
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, words);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+});
 
 beforeEach(async () => {
   await initI18n("en");
@@ -63,12 +69,16 @@ beforeEach(async () => {
   setToken("synthetic-owner-a");
   page = { ...item, context: "Can you check the dates?", handoff };
   posts = [];
+  handoffResponse = undefined;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = decodeURIComponent(new URL(url, "http://hub").pathname.replace(/^\/api\/v1/, ""));
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
     if (init?.method === "POST") {
       posts.push({ path, body: JSON.parse(String(init.body ?? "{}")) });
-      if (path.endsWith("/handoff")) return json({ session: { machine_id: "server", session_id: "main-1" } });
+      if (path.endsWith("/handoff")) {
+        await handoffResponse;
+        return json({ session: { machine_id: "server", session_id: "main-1" } });
+      }
       return json({});
     }
     if (path === `/inbox/${item.id}`) return json(page);
@@ -97,6 +107,24 @@ const draw = async () => {
 };
 
 describe("the item's hand-off bar", () => {
+  it("puts the destination first in the composer and groups only the quick sends", async () => {
+    await draw();
+    const bar = host.querySelector("[data-handoff-bar]")!;
+    const composer = bar.querySelector("[data-handoff-composer]")!;
+    const target = composer.querySelector("[data-handoff-target]")!;
+    const quick = bar.querySelector(`[role="group"][aria-label="${t("inbox-quick.quick_actions")}"]`)!;
+    expect(composer.contains(field())).toBe(true);
+    expect(target.getAttribute("aria-haspopup")).toBe("menu");
+    expect(target.getAttribute("aria-expanded")).toBe("false");
+    expect(target.compareDocumentPosition(field()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(field().compareDocumentPosition(quick) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect([...quick.querySelectorAll("[data-handoff-chip]")]).toEqual([chip("summarize"), chip("background"), chip("handle")]);
+    expect(quick.contains(chip("draft"))).toBe(false);
+    expect(chip("draft")?.getAttribute("aria-keyshortcuts")).toBe("R");
+    typeAsk("Check the dates");
+    expect(composer.querySelector(`[aria-label="${t("inbox-inboxdialogs.send")}"]`)).not.toBeNull();
+  });
+
   it("hands off in the manager's words five seconds after a chip, and stays on the page", async () => {
     await draw();
     expect([chip("summarize"), chip("background"), chip("handle")].map((c) => c?.textContent)).toEqual(["Sum up", "Dig in", "Do it"]);
@@ -115,17 +143,41 @@ describe("the item's hand-off bar", () => {
     expect(location.pathname).toBe("/inbox/gh:o%2Fr%237");
   });
 
-  it("Undo takes a typed ask back into the field, and nothing goes", async () => {
+  it("announces sending with a spinner until the hand-off response arrives", async () => {
+    let finish!: () => void;
+    handoffResponse = new Promise((resolve) => { finish = resolve; });
     await draw();
-    act(() => {
-      const el = field();
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, "Ask Ana about the dates");
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    press("Enter", field(), { metaKey: true });
+    act(() => chip("handle")!.click());
+    const spinner = () => toast()?.querySelector('.busy-motion[aria-hidden="true"]') ?? null;
+    expect(toast()?.dataset.handoffToast).toBe("queued");
+    expect(spinner()).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    await flush();
+    expect(handOffPosts()).toHaveLength(1);
+    expect(toast()?.dataset.handoffToast).toBe("sending");
+    expect(toast()?.closest('[aria-live="polite"]')).not.toBeNull();
+    expect(toast()?.textContent).toBe(t("inbox-quick.sending", { target: t("inbox-quick.target_main") }));
+    expect(spinner()).not.toBeNull();
+    expect(chip("handle")?.disabled).toBe(true);
+    expect(chip("draft")?.disabled).toBe(false);
+    await act(async () => { finish(); });
+    await flush();
+    expect(toast()?.dataset.handoffToast).toBe("sent");
+    expect(spinner()).toBeNull();
+  });
+
+  it.each([
+    ["Command", { metaKey: true }],
+    ["Control", { ctrlKey: true }],
+  ])("sends with %s+Enter and lets Undo recover the typed words", async (_key, modifier) => {
+    await draw();
+    typeAsk("Check the dates");
+    press("Enter", field(), { ...modifier, isComposing: true });
+    expect(toast()).toBeNull();
+    press("Enter", field(), modifier);
     expect(field().value).toBe("");
     act(() => toastButton(t("lib-inbox.undo")).click());
-    expect(field().value).toBe("Ask Ana about the dates");
+    expect(field().value).toBe("Check the dates");
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     await flush();
     expect(handOffPosts()).toEqual([]);
@@ -153,16 +205,31 @@ describe("the item's hand-off bar", () => {
 });
 
 describe("the page's single keys", () => {
-  it("B hands off the background ask, A goes to the field, and neither counts while typing", async () => {
+  it("A focuses the field and Esc returns to shortcuts without clearing what was typed", async () => {
     await draw();
     press("a");
     expect(document.activeElement).toBe(field());
+    typeAsk("Check the dates");
     press("b", field());
+    press("r", field());
     expect(toast()).toBeNull();
-    act(() => field().blur());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    press("Escape", field());
+    expect(document.activeElement).not.toBe(field());
+    expect(field().value).toBe("Check the dates");
     press("b");
     expect(toast()?.getAttribute("data-handoff-toast")).toBe("queued");
     expect(toast()?.textContent).toContain("Dig in");
+  });
+
+  it.each(["click", "R"])("opens Draft reply with %s without queuing a hand-off", async (action) => {
+    await draw();
+    if (action === "click") act(() => chip("draft")!.click());
+    else press("r");
+    await flush();
+    expect(document.querySelector('[role="dialog"] textarea')).not.toBeNull();
+    expect(toast()).toBeNull();
+    expect(handOffPosts()).toEqual([]);
   });
 
   it("T opens the due times, Tomorrow among them", async () => {

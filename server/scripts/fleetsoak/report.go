@@ -119,9 +119,14 @@ func readProcess(stats, role string, start time.Time, minutes int) (*processRepo
 	}
 	p := &processReport{file: file}
 	var alloc, objects, cpu, gc, live []float64
+	first := time.UnixMilli(samples[0].UnixMilli)
+	last := time.UnixMilli(samples[len(samples)-1].UnixMilli)
 	for m := 0; m < minutes; m++ {
 		from, to := start.Add(time.Duration(m)*time.Minute), start.Add(time.Duration(m+1)*time.Minute)
-		if time.UnixMilli(samples[len(samples)-1].UnixMilli).Before(to) {
+		if first.After(from) {
+			continue // not sampled from this minute's start
+		}
+		if last.Before(to) {
 			break // not sampled to this minute's end yet
 		}
 		a, b := sampleAt(samples, from), sampleAt(samples, to)

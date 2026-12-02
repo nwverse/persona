@@ -96,12 +96,14 @@ func (e *edge) spawn(binary string, standby bool) (*proc, error) {
 		return nil, err
 	}
 	p.cmd, p.out, p.started = cmd, &lineWriter{w: toSlotW}, time.Now()
-	go readMsgs(fromSlotR, p.msgs)
+	go func() {
+		defer fromSlotR.Close()
+		readMsgs(fromSlotR, p.msgs)
+	}()
 	go func() {
 		_ = cmd.Wait()
 		p.exitCode = cmd.ProcessState.ExitCode()
 		_ = toSlotW.Close()
-		_ = fromSlotR.Close()
 		p.removeSockets()
 		close(p.exited)
 	}()

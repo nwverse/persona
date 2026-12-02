@@ -4,7 +4,7 @@ import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { assistantChatTitleParts } from '../models/AssistantRecentChats';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 export function assistantSourceSymbol(key: string): Resource {
   switch (key) {
@@ -25,12 +25,13 @@ export struct AssistantChatTitle {
   @Param source: string = '';
   @Param gap: number = 4;
   @Param identity: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
   build() {
     Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Center,space:{main:LengthMetrics.vp(this.gap)}}) {
       Text() {
         Span(assistantChatTitleParts(this.title)[0]).fontColor(Colors.secondary)
         Span(assistantChatTitleParts(this.title)[1]).fontColor(Colors.ink)
-      }.fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body))
+      }.fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1).constraintSize({minWidth:0}).id(this.identity+'.title')
       if (this.source === 'lark_agent') Image($r('app.media.brand_lark'))
         .width(PhoneStyle.sidebarMetric(14,nativeEnvironment.fontScale)).aspectRatio(1).objectFit(ImageFit.Contain)

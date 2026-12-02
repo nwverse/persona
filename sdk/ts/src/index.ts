@@ -182,7 +182,7 @@ export const encodeState = (v: unknown) => JSON.stringify(v);
 export const image = (mime: string, bytes: Uint8Array, maxAge = 60): wire.UIImage => ({
   mime: mime || imageType(bytes),
   data: imageBase64(bytes),
-  max_age: Math.min(Math.max(maxAge, 0), 86400),
+  max_age: Number.isFinite(maxAge) ? Math.min(Math.max(Math.trunc(maxAge), 0), 86400) : 0,
 });
 
 function imageBase64(bytes: Uint8Array): string {
@@ -297,9 +297,20 @@ export class Hub {
   call<T = unknown>(method: string, params: unknown = {}): Promise<T> {
     if (this.closed) return Promise.reject(new ExtError("the hub has gone"));
     const id = `p${++this.next}`;
+    let line: string;
+    try {
+      line = JSON.stringify({ id, method, params });
+    } catch (err) {
+      return Promise.reject(err);
+    }
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.write(JSON.stringify({ id, method, params }));
+      try {
+        this.write(line);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -472,8 +483,9 @@ export function connect(prog: Program, write: Write) {
     if (ns === "routine_facts" && prog.routineFacts) {
       if (rest !== "collect") throw unknownMethod(method);
       const id = params?.contribution;
-      if (typeof id !== "string" || !Object.hasOwn(prog.routineFacts, id)) throw noContribution(id);
-      return prog.routineFacts[id](params);
+      const collect = own(prog.routineFacts, id);
+      if (!collect) throw noContribution(String(id ?? ""));
+      return collect(params);
     }
     throw unknownMethod(method);
   }

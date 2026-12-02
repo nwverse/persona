@@ -62,10 +62,31 @@ export struct TodoStageBar {
     return buildTodoStageProjection(resolved, this.done);
   }
 
+  @Computed private get compactType(): boolean {
+    return this.env.isCompactSlab || Tokens.isCompactWidth(this.barWidth);
+  }
+
   @Computed private get showStepNames(): boolean {
-    if (this.barWidth > 0 && this.barWidth < 330) return false;
-    if (this.env.fontScale > 1.25 && this.barWidth < 420) return false;
-    return true;
+    const proj = this.projection;
+    if (!proj) return false;
+    if (this.barWidth <= 0) return true;
+    const fontSizeVp = String(Tokens.effectiveFontVp('caption', this.env.fontScale, this.env.isCompactSlab)) + 'vp';
+    let maxLabelWidth = 0;
+    try {
+      const ui = this.getUIContext();
+      const measure = ui.getMeasureUtils();
+      for (const step of proj.steps) {
+        const w = ui.px2vp(measure.measureText({
+          textContent: tr(todoStageLabelKey(step.stage)),
+          fontSize: fontSizeVp,
+          fontWeight: 600
+        }));
+        if (Number.isFinite(w) && w > maxLabelWidth) maxLabelWidth = w;
+      }
+    } catch (_) {
+      return this.barWidth >= 360 && this.env.fontScale <= 1.25;
+    }
+    return (maxLabelWidth + 4) * proj.steps.length <= this.barWidth - 2 * Tokens.spaceM;
   }
 
   private dotLabel(step: TodoStageStep, proj: TodoStageProjection): string {
@@ -153,9 +174,10 @@ export struct TodoStageBar {
               this.dotWithLines(step, index, this.projection!.steps.length, this.projection!.currentIndex)
               if (this.showStepNames) {
                 Text(tr(todoStageLabelKey(step.stage)))
-                  .fontSize(Tokens.typeLabel)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
-                  .fontWeight(step.state === 'current' ? FontWeight.Bold : FontWeight.Medium)
+                  .fontSize(Tokens.typeSize('label', this.compactType))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontWeight(step.state === 'current' ? 600 : FontWeight.Medium)
                   .fontColor(
                     step.state === 'current'
                       ? Colors.link
@@ -179,9 +201,11 @@ export struct TodoStageBar {
 
         if (!this.showStepNames) {
           Text(this.summaryText(this.projection!))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
-            .fontWeight(FontWeight.Medium)
+            .fontSize(Tokens.typeSize('caption', this.compactType))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(600)
             .fontColor(Colors.link)
             .width('100%')
             .id('todo.stage.summary')

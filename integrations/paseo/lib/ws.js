@@ -122,6 +122,7 @@ export class WsClient extends EventEmitter {
       if ((b[0] & 0x70) !== 0) return this.fail(1002, 'unexpected reserved bits')
       if ((b[1] & 0x80) !== 0) return this.fail(1002, 'server frames must not be masked')
       let len = b[1] & 0x7f
+      if (op >= 0x8 && (!fin || len > 125)) return this.fail(1002, 'bad control frame')
       let at = 2
       if (len === 126) {
         if (rx.length < 4) return
@@ -139,7 +140,6 @@ export class WsClient extends EventEmitter {
       rx.take(at)
       const payload = rx.take(len) // a copy of its own
       if (op >= 0x8) {
-        if (!fin || len > 125) return this.fail(1002, 'bad control frame')
         if (op === OP.ping) this.frame(OP.pong, payload)
         else if (op === OP.close) {
           if (len === 1) return this.fail(1002, 'bad close frame')
