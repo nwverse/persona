@@ -1286,6 +1286,10 @@ Release contributors register a `MigrationUnit` in `HubMigrationRegistry`, decla
 single-transaction transform and assertion, a backup failure and an uncertain outcome, and the actual restore
 and restart of the previous reference processes.
 
+For a PR that introduces a controlled breaking migration unit, run the
+[isolated cutover drill](testing.md#controlled-upgrade-cutover-drill) and include its results in the PR. It
+exercises the full Hub, built-in Manager, standalone Manager and Node topology with disposable data.
+
 ## 12. API (draft)
 
 | Method | Path | Description |

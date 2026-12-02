@@ -259,6 +259,10 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
+	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
+	driftCheckNow   func() time.Time
+	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	driftChecks     driftCheckBook
 
 	mux            *http.ServeMux
 	routes         []string
@@ -322,6 +326,7 @@ type Service struct {
 	guests           guestBook              // guest.go
 	relays           relayBook              // conversations.go
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
+	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
 	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
@@ -407,6 +412,7 @@ type Service struct {
 	delayedRecoveryMu        sync.Mutex   // one restore pass; tracks entries already armed by this incarnation
 	delayedReceiptsRecovered bool         // initial receipt-claim requeue has completed for this incarnation
 	delayedRestored          map[string]bool
+	delayedRestoredDone      atomic.Bool   // true once restoreDelayedWaits succeeded for this incarnation
 	tasks                    tasksState    // tasks.go
 	taskSpaces               taskSpaceBook // task_space.go: herdr leader-task placement and ownership
 	questions                questions     // tools.go (ask_user)
@@ -668,6 +674,7 @@ func New(o Options) *Service {
 	s.launcherImportRoutes()
 	s.launcherHealthRoutes()
 	s.remoteImageRoutes()
+	s.moduleSwitchRoutes()
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
 	return s
@@ -787,7 +794,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	// A write is checked and counted under conversationWrites; the lock is not held across the node call (#18578,
 	// conversation_inflight.go).
 	if conversationWrite(method) {
-		leave, err := s.admitConversationWrite(params, func() error { return s.conversationParamsAvailable(ctx, device, params) })
+		leave, err := s.admitConversationWrite(ctx, params, func() error { return s.conversationParamsAvailable(ctx, device, params) })
 		if err != nil {
 			return beforeNodeWrite(method, err)
 		}

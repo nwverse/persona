@@ -1013,12 +1013,15 @@ export interface Injected {
 
 export interface ItemsPage {
   items: Item[];
+  clear_floor_seq?: number;
   has_more?: boolean;
   more_after?: boolean;
   more?: boolean;
   history?: string;
   to_seq?: number;
   from_seq?: number;
+  /** Highest committed seq when unexported projected live steps follow it (`committed_to_seq < to_seq`). */
+  committed_to_seq?: number;
   /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh pages can be partial. */
   partial?: boolean;
   /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
@@ -1325,6 +1328,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   launcher?: string;
   cwd?: string;
   main?: string;
+  /** The previous main chat, when automatically archived by this manager. */
+  main_rotated_from?: { machine_id: string; session_id: string };
   timezone?: string;
   notes?: string;
   notes_effective?: string;

@@ -2495,7 +2495,9 @@ These routes require full credentials for extension access, like machine worktre
 removal. The extension scopes for to-do metadata and naming plans do not grant physical worktree access.
 
 The assistant's `todo_workspace` tool exposes inspect, prepare, cancel and cleanup with the same
-contract. Preparation and cleanup never start an Agent or change task stage. Missing support returns
+contract. Cancel and cleanup require an explicit `operation_id`. If it is missing, the tool includes
+the current operation ID when available so the caller can name its intended target. Preparation and
+cleanup never start an Agent or change task stage. Missing support returns
 `unsupported`; it never falls back to engine creation. Errors carry code, stage, operation, repository,
 path and available actions; partial results remain in the operation record. Raw Git stderr and embedded
 credentials are not returned. Default refs are discovered from remote HEAD and fetched on the Node;
@@ -2563,6 +2565,12 @@ the launch use lock and start the session at the container root. Pass
 launch directly into an existing saved or prepared `container` workspace (a
 non-container `root` plan is rejected). The `new`, `existing` and `none` choices
 remain available. A capable Node prepares an isolated `new` workspace.
+
+Continuing or re-dispatching a to-do with `workspace: "new"` on a different computer requires
+a clean source checkout and confirmed release of every prior use. The Manager checks the original
+Node and reserves a separate workspace on the destination. The original checkout stays on disk and
+its operation remains available for inspection and explicit cleanup. The move is refused if the
+original Node cannot confirm the checkout's identity, cleanliness and lack of active owners.
 
 For an owner starting a to-do directly, including one created by hand, use
 `POST /api/v1/todos/{id}/backend-workspace/start`. Send `operation_id`,

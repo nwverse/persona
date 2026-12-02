@@ -296,7 +296,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if runs.Effort != "" {
+	} else if shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -308,7 +308,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 			return nil, err
 		}
-		if prepared == nil && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
+		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
 			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
@@ -462,7 +462,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		st.TaskInstructionChannel = "codex"
 	}
 	if mode == "plan" {
-		st.AppMode = mode
+		st.AppMode, st.PlanThen = mode, proto.PlanAfterMode(execution.PlanThen)
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
 		st.EngineHistory = legs
@@ -472,16 +472,24 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.joinCodexPanes(ctx)
 	if prepared != nil {
 		keep = true
+		// This route can still withhold the first message if the terminal is in
+		// the wrong directory. Creation itself already produced a native thread.
+		if b := backendLaunchFrom(ctx); b != nil && host.ParsePane(pane).Kind == host.Orca {
+			a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
+			if n.backendAgentCwd(ctx, a, true) != b.executor.journal.Plan.RootPath {
+				if err := b.executor.recordLaunchSession(id); err != nil {
+					return nil, err
+				}
+				return nil, b.cwdMismatch()
+			}
+		}
 		if prompt != "" {
 			if err := n.sendCodex(ctx, id, prompt, nil); err != nil {
 				return nil, err
 			}
 		}
 	}
-	a, ok := n.agent(id)
-	if !ok {
-		a = host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: proto.StatusWorking}
-	}
+	a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
 	s := n.sessionFor(id, a)
 	s.Agent = "codex"
 	if host.ParsePane(pane).Kind != host.Botmux {
@@ -489,6 +497,20 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		n.codexPaneControls(s, n.metaOf(id))
 	}
 	return s, nil
+}
+
+func (n *Node) codexStartAgent(ctx context.Context, id, pane, cwd, status string) host.Agent {
+	backendOrca := backendLaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
+	if a, ok := n.agent(id); ok && (!backendOrca || a.PaneID == pane) {
+		return a
+	}
+	if backendOrca {
+		if a, err := n.paneAgent(ctx, pane); err == nil && a != nil && a.Agent == "codex" {
+			return *a
+		}
+		cwd = "" // A requested directory cannot verify an unobserved backend launch.
+	}
+	return host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: status}
 }
 
 // codexOnRemote: the launcher attaches to an app-server of its own (--remote).

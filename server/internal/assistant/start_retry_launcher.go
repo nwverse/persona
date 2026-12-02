@@ -99,7 +99,27 @@ func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err 
 	if !launcherSpecificFailure(err) {
 		return nil
 	}
-	return s.launcherAlternatives(ctx, m, t)
+	alts := s.launcherAlternatives(ctx, m, t)
+	if modelRouteFailure(err) {
+		// The launcher ran, its model did not ("Unknown model ID"): the same launcher with its own default model
+		// (a launcher-only task_retry, retryOn) is the first way out, whatever family it runs (agy included).
+		if failed := s.ranLauncher(ctx, t); failed != "" && !slices.Contains(alts, failed) {
+			alts = append([]string{failed}, alts...)
+			if len(alts) > retryWithMax {
+				alts = alts[:retryWithMax]
+			}
+		}
+	}
+	return alts
+}
+
+// modelRouteFailure: err is a start its launcher refused for the model it was given (errKindModelRoute).
+func modelRouteFailure(err error) bool {
+	kind := codedLauncherErrorKind(err)
+	if kind == "" {
+		kind = classifyLauncherError(err.Error())
+	}
+	return kind == errKindModelRoute
 }
 
 // launcherAlternatives are the launchers other than t's (and except) that t may start with on m:

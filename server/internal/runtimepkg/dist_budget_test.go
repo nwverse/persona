@@ -158,9 +158,13 @@ import (
 // Runtime `session.live` push support in runtime-sdk and pure-local Antigravity streaming TPS estimation, tool-phase pause, and transcript step-end calibration (`antigravity/lib/live-tps.js`) add 1,992 B (354,605 B -> 356,597 B).
 // The merged changes measure 358,285 B (3,680 B over the 354,605 B shared baseline).
 // Main measured 359,493 B. Reserving a private Assistant ACP launch directory adds 719 B (360,212 B total).
+// Subsequent main runtime change (#20930, +229 B) plus Antigravity lightweight history-reset spans for non-trivial rewrites, uninitialized watch cursor seeding, runtime-sdk `append({ reset })`, and depth-aware context-resource leading block stripping in `isPagePrompt` (#20749, +667 B) bring the total to 361,108 B (budget 360,212 B -> 361,108 B).
+// Antigravity Inbox Persona MCP allowlist (`mcp(persona/*)` in isolated settings + strict `isInboxPersonaMcpAllowed` single-call gate + `mcp(persona/<tool>)` normalization + live-turn read flight invalidation, #20879) brings the total to 361,806 B (budget 361,108 B -> 361,806 B).
+// Antigravity startup-chain hardening (#21106: memory-estimated PERSONA_AGY_SHARED_MAX with cgroup caps, sustained-busy cold-start gate, live runtime.binary_update cutover, bounded update drain, fast-fail agy_pool_full/agy_upgrading/agy_incompatible admission, started_by_persona emission, and runtime-sdk rpc.cancel propagation) brings the total to 367,593 B (budget 361,806 B -> 367,593 B).
+// Antigravity session.start cancel/deadline hardening (caller-refcounted ensureStarted with abortable _start, race-window undelivered-session orphan rollback with noSpawn closeSession and persistent closed:true, startFlights/dying/waitingLeases shared-worker lifecycle guards, openSession signal propagation, coldStartBusy permissionRequests exclusion, runtime-sdk timeout_ms + 32-bit timeout clamp + fail-safe rpc.cancel write) adds 2,607 B (budget 367,593 B -> 370,200 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 360_212
+	const budget = 370_200
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

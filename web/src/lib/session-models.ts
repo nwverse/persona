@@ -11,6 +11,7 @@ import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
 import { agentId, sessionAgent } from "./agent-kind";
 import { modelShort } from "./context-usage";
+import { isExecutionProviderId } from "./execution-id";
 import { sessionCan, activityOf, stateOf } from "./format";
 import { runsAssistant, type AssistantLauncher } from "./assistant-chat";
 import { SUPERVISE_PURPOSE } from "./background-supervisor";
@@ -73,7 +74,7 @@ export function useModelLists(): number {
 }
 
 export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string): ModelList =>
-  lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {};
+  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {});
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
@@ -222,6 +223,7 @@ function slot(first: boolean): Promise<() => void> {
 
 /** Reads a launcher's list once, `again` on opening, or with `refresh` to skip the computer's cache. */
 export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean } = {}): Promise<void> {
+  if (!launcher || isExecutionProviderId(launcher)) return Promise.resolve();
   const scope = catalogScope(o.purpose);
   const key = listKey(mid, launcher, o.purpose, scope, o.host);
   const reading = reads.get(key);
@@ -298,6 +300,7 @@ export function readForPanel(mid: string, own: string, host?: string): void {
 
 /** Forgets an ID typed before (#1644): off the list at once, back where it was when the hub says no. "": done; else why not. */
 export async function forgetModel(mid: string, launcher: string, id: string, purpose?: "assistant", host?: string): Promise<string> {
+  if (!launcher || isExecutionProviderId(launcher)) return "";
   const scope = catalogScope(purpose);
   const sharedKey = JSON.stringify(launcherKeyParts(mid, launcher, scope));
   const pending = forgetting.get(sharedKey) ?? new Map<string, ModelForget>();

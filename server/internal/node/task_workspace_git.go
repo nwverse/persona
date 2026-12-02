@@ -404,6 +404,13 @@ func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.In
 		e.discardUnusedWorktree(ctx, r)
 		return code
 	}
+	// The local files a task needs that Git does not hold (.env), from the main checkout of a computer's own
+	// repository; a mirror has none (worktree_include.go). Never a reason for the workspace to fail.
+	if e.n != nil && r.Input.Local != nil {
+		if src := worktreeMainCheckout(ctx, r.CommonDir); src != "" {
+			e.n.copyLocalFiles(ctx, src, r.Path)
+		}
+	}
 	r.State = "ready"
 	if err = e.save(); err != nil {
 		return "persistence_failed"
@@ -574,8 +581,11 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 	return ""
 }
 func (e *workspaceExecutor) inspect(ctx context.Context, r *taskworkspace.Instance) string {
-	if !e.owned(e.journal.Plan.RootPath) || !e.owned(r.Path) {
-		return "identity_mismatch"
+	if code := e.ownershipProblem(e.journal.Plan.RootPath); code != "" {
+		return code
+	}
+	if code := e.ownershipProblem(r.Path); code != "" {
+		return code
 	}
 	if code := e.checkRegistration(ctx, r); code != "" {
 		return code

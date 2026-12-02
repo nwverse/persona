@@ -556,13 +556,17 @@ func (s *Service) releaseStoppedBackendUses(ctx context.Context, r *taskworkspac
 		}
 		// A confirmed cancellation also rules out a late start that had not dispatched.
 		unstarted := r.State == "cancelled" && obs.State == "cancelled" && obs.Launch == nil
-		if !unstarted && (obs.Launch == nil || obs.Launch.UseID != use || obs.Launch.SessionID == "") {
+		launchID := ""
+		if obs.Launch != nil {
+			launchID = firstNonEmpty(obs.Launch.SessionID, obs.Launch.ExpectedSessionID)
+		}
+		if !unstarted && (obs.Launch == nil || obs.Launch.UseID != use || launchID == "") {
 			return taskworkspace.Failure("worktree_in_use", "release", r.OperationID, "", r.Plan.RootPath)
 		}
 		if _, err = s.ReleaseBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID, use); err != nil {
 			session := use
-			if obs.Launch != nil && obs.Launch.SessionID != "" {
-				session = obs.Launch.SessionID
+			if launchID != "" {
+				session = launchID
 			}
 			return fmt.Errorf("%w: %s", err, i18n.T(s.lang(ctx), "assistant-tasks_workspace.launch_owner", i18n.Args{
 				"owner": r.Plan.Source.MachineID + "/" + session, "operation": r.OperationID, "path": r.Plan.RootPath,
