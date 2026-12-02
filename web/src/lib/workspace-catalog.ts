@@ -74,6 +74,7 @@ export class WorkspaceCatalog {
   private listeners = new Set<() => void>();
   private reads = 0;
   private controller?: AbortController;
+  private needsFresh = false;
   private watchers = 0;
   private stopPolling?: () => void;
   constructor(scope: WorkspaceCatalogOwner, private request: Transport = api, private currentOwner = workspaceCatalogOwner) {
@@ -84,6 +85,9 @@ export class WorkspaceCatalog {
   cancel = () => { this.reads++; this.controller?.abort(); this.controller = undefined; };
   async refresh(fresh = false): Promise<void> {
     if (!sameOwner(this.state, this.currentOwner())) return;
+    this.needsFresh ||= fresh;
+    if (this.needsFresh && typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const requireFresh = this.needsFresh;
     this.cancel();
     const read = this.reads;
     const controller = new AbortController();
@@ -91,11 +95,12 @@ export class WorkspaceCatalog {
     try {
       // Pin even the default manager: a roster switch while this request is in flight cannot redirect it.
       const [result, { reconcileInventory }] = await Promise.all([
-        this.request<WorkspaceCatalogList>("/workspaces", { signal: controller.signal, headers: { [MANAGER_HEADER]: this.state.manager }, ...(fresh ? { query: { fresh: "1" } } : {}) }),
+        this.request<WorkspaceCatalogList>("/workspaces", { signal: controller.signal, headers: { [MANAGER_HEADER]: this.state.manager }, ...(requireFresh ? { query: { fresh: "1" } } : {}) }),
         import("./workspace-inventory"),
       ]);
       if (controller.signal.aborted || read !== this.reads || !sameOwner(this.state, this.currentOwner())) return;
       if (!Array.isArray(result.workspaces)) throw new Error("Invalid workspace inventory");
+      if (requireFresh && !result.stale) this.needsFresh = false;
       const next = reconcileInventory(this.state, result);
       if (next === this.state) return;
       this.state = next;
@@ -158,8 +163,7 @@ onCredentialChange(() => catalogs.forEach((catalog) => catalog.cancel()));
 
 /** Refresh after an acknowledged mutation. Returning to a hidden page always refreshes before resuming polling. */
 export function refreshWorkspaceCatalog(): Promise<void> {
-  return typeof document !== "undefined" && document.visibilityState === "hidden"
-    ? Promise.resolve() : catalogFor(workspaceCatalogOwner()).refresh(true);
+  return catalogFor(workspaceCatalogOwner()).refresh(true);
 }
 export function useWorkspaceCatalog(enabled: boolean): WorkspaceCatalogSnapshot {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);

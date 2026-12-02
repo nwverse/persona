@@ -182,3 +182,30 @@ it("requests fresh inventory through the post-mutation refresh entry", async () 
   await refreshWorkspaceCatalog();
   expect(refresh).toHaveBeenCalledWith(true);
 });
+
+it("retains post-mutation freshness while hidden until the next visible read", async () => {
+  let visibility = "hidden";
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility as DocumentVisibilityState);
+  const request = transport(async () => ({ workspaces: [row("Created")], stale: false }));
+  const catalog = new WorkspaceCatalog(scope, request, () => scope);
+  await catalog.refresh(true);
+  expect(request).not.toHaveBeenCalled();
+  visibility = "visible";
+  await catalog.refresh();
+  expect(request).toHaveBeenLastCalledWith("/workspaces", expect.objectContaining({ query: { fresh: "1" } }));
+  expect(catalog.snapshot().workspaces[0].title).toBe("Created");
+  await catalog.refresh();
+  expect(request).toHaveBeenLastCalledWith("/workspaces", expect.not.objectContaining({ query: expect.anything() }));
+});
+
+it("does not let a poll replace a pending post-mutation read with cached data", async () => {
+  const pending = deferred<unknown>();
+  const request = transport(() => pending.promise);
+  const catalog = new WorkspaceCatalog(scope, request, () => scope);
+  const changed = catalog.refresh(true);
+  const polled = catalog.refresh();
+  expect(request).toHaveBeenLastCalledWith("/workspaces", expect.objectContaining({ query: { fresh: "1" } }));
+  pending.resolve({ workspaces: [row("Created")], stale: false });
+  await Promise.all([changed, polled]);
+  expect(catalog.snapshot().workspaces[0].title).toBe("Created");
+});

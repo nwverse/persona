@@ -142,3 +142,6 @@ This waits at most 1.5 seconds for discovery admitted after that request, draini
 Each node retains its one-second budget. On timeout or discovery failure the response keeps available snapshots and
 sets `stale: true`; a successful fresh read sets `stale: false`. No new parameter is required of older clients.
 The web catalog retains this stale marker rather than treating fallback as confirmed fresh data.
+
+A mutation acknowledged while the page is hidden records a pending fresh read; returning to the foreground performs it.
+Until a fresh result succeeds, later polls preserve the fresh requirement rather than replacing it with a cached read.

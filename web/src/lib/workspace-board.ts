@@ -104,6 +104,7 @@ export class BoardModel {
   private listeners = new Set<() => void>();
   private reads = 0;
   private refreshAfterWrite = false;
+  private needsFresh = false;
   private undoEntry: { revision: number; changes: BoardCardChange[] } | null = null;
   // A mounted board is keyed by these identities. Retired requests may finish, but must never recover or write
   // through the next manager/credential. The transport captures its headers synchronously at invocation.
@@ -140,6 +141,8 @@ export class BoardModel {
     await this.load(fresh);
   }
   private async load(fresh = false) {
+    this.needsFresh ||= fresh;
+    const requireFresh = this.needsFresh;
     const read = ++this.reads;
     await Promise.allSettled([
       this.request<BoardState>("/workspace-board").then((board) => {
@@ -157,8 +160,11 @@ export class BoardModel {
         if (denied || boardUnsupported(e)) this.undoEntry = null;
         this.set({ error: boardError(e), unsupported: boardUnsupported(e), canUndo: Boolean(this.undoEntry), ...(denied ? { readonly: true } : {}) });
       }),
-      this.request<WorkspaceList>("/workspaces", fresh ? { query: { fresh: "1" } } : undefined).then((discovery) => {
-        if (read === this.reads && this.current()) this.set({ discovery: sameValue(discovery, this.state.discovery) ? this.state.discovery : discovery, discoveryError: "" });
+      this.request<WorkspaceList>("/workspaces", requireFresh ? { query: { fresh: "1" } } : undefined).then((discovery) => {
+        if (read === this.reads && this.current()) {
+          if (requireFresh && !discovery.stale) this.needsFresh = false;
+          this.set({ discovery: sameValue(discovery, this.state.discovery) ? this.state.discovery : discovery, discoveryError: "" });
+        }
       }).catch((e) => { if (read === this.reads && this.current()) this.set({ discoveryError: errorText(e) }); }),
     ]);
     if (read === this.reads && this.current()) this.set({ loading: false });
