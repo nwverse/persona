@@ -3923,7 +3923,7 @@
   },
   {
     "name": "task_decided",
-    "description": "Record the owner's needs_user choice or user_check Pass (\"Pass\"); main chat or supervisor only. Quote their words and exact option; never guess. Use quote for a verifiable owner message ID or exact words when the decision must authorize owner-only cancellation. told_agent=true records only (already relayed); false also sends. Both settle the ask.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Record the owner's needs_user choice or user_check Pass (\"Pass\"); main chat/supervisor only. Never guess.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3942,15 +3942,15 @@
         },
         "said": {
           "type": "string",
-          "description": "owner's words"
+          "description": "owner's exact words"
         },
         "quote": {
           "type": "string",
-          "description": "owner message ID or exact words; verified against conversation source"
+          "description": "owner message ID or exact words, verified; authorizes owner-only cancellation"
         },
         "told_agent": {
           "type": "boolean",
-          "description": "true: already delivered to the Agent, record only; false: relay and record"
+          "description": "true: already relayed, record only; false: relay too; both settle the ask"
         }
       }
     },
