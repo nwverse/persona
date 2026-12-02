@@ -95,6 +95,9 @@ not marked as delivered. Other reports return an error explaining how to clear i
 Task views expose `waiting_since`, `waiting_seconds`, and `waiting_reason`;
 JSON-RPC metadata uses `personaWaitingSince`, `personaWaitingSeconds`, and
 `personaWaitingReason`. These describe the total wait, including FIFO time.
+When `a2a_send` targets an offline session, A2A requests do not wake it, and
+`waiting_reason` / `personaWaitingReason` states that the request will fail if
+the receiving session does not come online within ten minutes.
 
 ```sh
 personad tool a2a_send '{"machine_id":"box","session_id":"runtime.session-1","message_id":"request-001","text":"Run the checks and return the failing cases."}'
