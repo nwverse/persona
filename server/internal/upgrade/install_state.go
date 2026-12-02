@@ -257,13 +257,21 @@ func (s InstallState) begin(intent SwitchIntent, savePending func(AttemptID) err
 // ClaimRollback durably excludes commit for this attempt before the caller restores the previous program.
 // Repeating the same claim resumes pre-commit rollback after a crash. A caller holding a stale ID gets no grant.
 func (s InstallState) ClaimRollback(expected AttemptID) (RollbackVerdict, error) {
+	return s.claimRollback(expected, nil)
+}
+
+func (s InstallState) claimRollback(expected AttemptID, restore func() error) (RollbackVerdict, error) {
 	unlock, err := s.lock(false)
 	if err != nil {
 		return RollbackBlocked(), err
 	}
 	var r installRecord
 	if unlock != nil {
-		defer unlock()
+		defer func() {
+			if unlock != nil {
+				unlock()
+			}
+		}()
 		if r, err = s.loadLocked(); err != nil {
 			return RollbackBlocked(), err
 		}
@@ -271,20 +279,35 @@ func (s InstallState) ClaimRollback(expected AttemptID) (RollbackVerdict, error)
 	if expected.id != r.AttemptID {
 		return RollbackBlocked(), ErrInstallTransition
 	}
+	var verdict RollbackVerdict
 	switch r.Phase {
 	case noAttempt:
-		return OrdinaryRollback(), nil
+		verdict = OrdinaryRollback()
 	case prepared, quiesced:
 		r.Phase = rollingBack
 		if err := s.saveAttempt(r); err != nil {
 			return RollbackBlocked(), err
 		}
-		return PreviousProgramRollback(), nil
+		verdict = PreviousProgramRollback()
 	case rollingBack:
-		return PreviousProgramRollback(), nil
+		verdict = PreviousProgramRollback()
 	default:
 		return RollbackBlocked(), nil
 	}
+	if restore == nil {
+		return verdict, nil
+	}
+	if verdict == OrdinaryRollback() && unlock != nil {
+		unlock()
+		unlock = nil
+	}
+	if err := restore(); err != nil {
+		return verdict, err
+	}
+	if verdict == PreviousProgramRollback() {
+		return verdict, s.savePhase(r, resolved)
+	}
+	return verdict, nil
 }
 
 // RollbackPrograms claims the rollback before replacing any program. A failed restore keeps the claim and
@@ -298,20 +321,13 @@ func (s InstallState) RollbackPrograms(expected string, restore func() error) er
 			return ErrInstallState
 		}
 	}
-	verdict, err := s.ClaimRollback(id)
-	if err != nil {
+	// Keep the claim locked until the programs have been restored. Concurrent supervisors can never rewrite
+	// the same program preimages or retire the same attempt underneath each other.
+	verdict, err := s.claimRollback(id, restore)
+	if verdict == RollbackBlocked() {
 		return errors.Join(ErrInstallState, err)
 	}
-	if verdict == RollbackBlocked() {
-		return ErrInstallState
-	}
-	if err := restore(); err != nil {
-		return err
-	}
-	if verdict == PreviousProgramRollback() {
-		return s.Resolve(id)
-	}
-	return nil
+	return err
 }
 
 // MarkMayCommit grants commit permission exactly once, after the marker and its recovery checklist are durable.
@@ -364,6 +380,10 @@ func (s InstallState) transition(id AttemptID, next string, allowed ...string) e
 	if (next == quiesced && len(r.Changes) == 0) || (next == mayCommit && len(r.Changes) != 0 && r.Phase != quiesced) {
 		return ErrInstallTransition
 	}
+	return s.savePhase(r, next)
+}
+
+func (s InstallState) savePhase(r installRecord, next string) error {
 	r.Phase = next
 	if err := s.saveAttempt(r); err != nil {
 		return err

@@ -75,10 +75,18 @@ func VerifySplitManager(ctx context.Context, hub, manager *db.DB) error {
 	if err != nil {
 		return err
 	}
-	if hubID == managerID || !((in == "fresh install" && out == "") || (in == hubID && out == managerID)) {
-		return errors.New("active Hub and Manager databases do not have matching move records")
+	if hubID != managerID {
+		if in == hubID && out == managerID {
+			return nil
+		}
+		if in == "fresh install" && out == "" {
+			shared, err := hub.HasManagerData(ctx)
+			if err != nil || !shared {
+				return err
+			}
+		}
 	}
-	return nil
+	return errors.New("active Hub and Manager databases do not have matching move records")
 }
 
 // BackupRoot is owned by the installation journal. Operators retain it separately from Web Development backups.

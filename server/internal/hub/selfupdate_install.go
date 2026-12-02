@@ -16,8 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/update"
+	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // begin starts an update the user asked for; now skips waiting for idle ("Update now" in the second confirmation).
@@ -170,6 +172,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	// afresh), so it goes before another install can start.
 	staged := u.stagedDir(r.Manifest.Build)
 	var backup *update.DevelopmentBackup
+	var cutover installupgrade.CutoverPlan
 	var adoption update.Pending
 	swapped := false
 
@@ -346,7 +349,8 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 	}
 	preflight := func() error {
-		checks, problem := u.candidatePreflight(ctx, r, preflightProgram)
+		checks, problem, plan := u.preflightCandidate(ctx, r, preflightProgram)
+		cutover = plan
 		selection := candidate
 		if r.Development != nil {
 			selection = r
@@ -366,7 +370,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		fail(err)
 		return
 	}
-	if r.Development != nil {
+	if r.Development != nil && cutover.Empty() {
 		u.mu.Lock()
 		enabled := u.autoLocked()
 		u.mu.Unlock()
@@ -392,6 +396,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 		Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
 		HealthURL: u.healthURL(), Nodes: nodes, Development: r.Development, Backup: backup}
+	prepared := r.Development != nil || !cutover.Empty()
 	if r.Development != nil {
 		if err := u.claimDevelopmentAdoption(); err != nil {
 			fail(err)
@@ -404,26 +409,56 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 		u.broadcastStatus()
 		adoption = p
+	}
+	if prepared {
 		for _, name := range update.ProgramNames {
 			if _, ok := programs[name]; ok {
 				p.Programs = append(p.Programs, update.Swapped{Target: filepath.Join(filepath.Dir(target), name)})
 			}
 		}
 		p.Run = runAs(u.self, p.Programs)
-		if err := update.PrepareDevelopmentAdoption(u.dir, &p); err != nil {
+		var err error
+		if r.Development != nil {
+			err = update.PrepareDevelopmentAdoption(u.dir, &p)
+		} else {
+			err = update.PrepareProgramRecovery(&p)
+		}
+		if err != nil {
 			fail(err) // no live program has been changed
 			return
 		}
 	}
+	paused := false
 	restore := func() {
 		if err := u.restorePrograms(p); err == nil {
 			swapped = false
+			if p.ControlledAttempt != "" {
+				u.clearFailedControlled()
+			}
+			if paused {
+				u.h.resumeDevelopmentWriters()
+			}
 		} else {
 			u.h.logf("update: restore failed, recovery retained: %v", err)
 		}
 	}
+	if !cutover.Empty() {
+		if err := u.prepareControlled(&p, cutover); err != nil {
+			fail(err)
+			return
+		}
+		pauseCtx, cancel := context.WithTimeout(context.Background(), developmentQuiesceWait)
+		paused = true // even on a drain timeout, rollback must release the admission gate
+		err := u.h.quiesce.pause(pauseCtx)
+		cancel()
+		if err != nil {
+			restore()
+			fail(err)
+			return
+		}
+	}
 	var prev string
-	if r.Development != nil {
+	if prepared {
 		// From here on the durable journal owns all recovery material, even
 		// when a replacement fails partway through the transaction.
 		swapped = true
@@ -444,7 +479,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		if pb, ok := programs[name]; ok {
 			var err error
 			programTarget := filepath.Join(filepath.Dir(target), name)
-			if r.Development != nil {
+			if prepared {
 				err = update.InstallPrepared(programTarget, pb)
 			} else {
 				var sw update.Swapped
@@ -466,9 +501,23 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			return
 		}
 	}
+	p.ControlledReady = p.ControlledAttempt != ""
 	if err := update.Save(update.PendingPath(u.dir), p); err != nil {
 		restore()
 		fail(err)
+		return
+	}
+	if p.ControlledReady {
+		if err := secretkey.SyncDir(u.dir); err != nil {
+			restore()
+			fail(err)
+			return
+		}
+		u.h.logf("update: stopping writers for %s", m.Version)
+		if err := u.switchControlled(p); err != nil {
+			restore()
+			fail(err)
+		}
 		return
 	}
 	if u.handover != nil {

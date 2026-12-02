@@ -264,10 +264,17 @@ func (a ControlledBackup) copyMaterial(staging string) error {
 		if err != nil || !filepath.IsLocal(rel) {
 			return errors.New("controlled backup material must be inside the installation home")
 		}
-		in, err := os.Open(path)
+		info, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue // encryption and rotation keys are conditional on the installation's history
 		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("controlled backup material is not a regular file: %s", path)
+		}
+		in, err := os.Open(path)
 		if err != nil {
 			return err
 		}
