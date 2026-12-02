@@ -499,9 +499,16 @@ func (s *Service) gmailAPICheck(ctx context.Context, a *MailAccount) error {
 // in Sent itself.
 func (s *Service) gmailAPISend(ctx context.Context, a *MailAccount, bcc []Address, raw []byte) error {
 	if len(bcc) > 0 {
+		if err := validateAddresses(bcc...); err != nil {
+			return err
+		}
 		list := make([]string, 0, len(bcc))
 		for _, b := range bcc {
-			list = append(list, (&netmail.Address{Name: b.Name, Address: strings.TrimSpace(b.Email)}).String())
+			formatted := (&netmail.Address{Name: b.Name, Address: strings.TrimSpace(b.Email)}).String()
+			if strings.ContainsAny(formatted, "\r\n") {
+				return errors.New("mail: invalid address: contains CR or LF")
+			}
+			list = append(list, formatted)
 		}
 		raw = append([]byte("Bcc: "+strings.Join(list, ", ")+"\r\n"), raw...)
 	}

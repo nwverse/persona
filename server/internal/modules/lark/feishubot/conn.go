@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/botcard"
 )
 
 // The long connection (Open Platform "Receive events through a persistent connection"): the app asks for a WebSocket address with its id and secret, and
@@ -46,6 +47,7 @@ const (
 	minBackoff    = 2 * time.Second
 	maxBackoff    = time.Minute
 	partsLifetime = 10 * time.Second
+	maxParts      = 1024
 )
 
 // Conn is one app's long connection.
@@ -109,17 +111,17 @@ func (c *Conn) Run(ctx context.Context) {
 }
 
 // endpoint asks for the connection's address.
-func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, error) {
+func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, bool, error) {
 	body, _ := json.Marshal(map[string]string{"AppID": c.api.appID, "AppSecret": c.api.appSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api.domain+"/callback/ws/endpoint", bytes.NewReader(body))
 	if err != nil {
-		return "", nil, err
+		return "", nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("locale", "zh")
 	resp, err := c.api.http.Do(req)
 	if err != nil {
-		return "", nil, err
+		return "", nil, false, err
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -131,12 +133,20 @@ func (c *Conn) endpoint(ctx context.Context) (string, *clientConfig, error) {
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", nil, fmt.Errorf("endpoint: HTTP %d: %w", resp.StatusCode, err)
+		return "", nil, false, fmt.Errorf("endpoint: HTTP %d: %w", resp.StatusCode, err)
 	}
 	if out.Code != 0 || out.Data == nil || out.Data.URL == "" {
-		return "", nil, &APIError{Code: out.Code, Msg: out.Msg, Op: "endpoint"}
+		return "", nil, false, &APIError{Code: out.Code, Msg: out.Msg, Op: "endpoint"}
 	}
-	return out.Data.URL, out.Data.ClientConfig, nil
+	// A redirect can change the endpoint that supplied the address. Require the final response from the
+	// original official endpoint, with a verified TLS peer.
+	official := (c.api.domain == DomainFeishu || c.api.domain == DomainLark) &&
+		resp.Request.URL.String() == req.URL.String() && verifiedTLS(resp)
+	return out.Data.URL, out.Data.ClientConfig, official, nil
+}
+
+func verifiedTLS(resp *http.Response) bool {
+	return resp.TLS != nil && len(resp.TLS.VerifiedChains) != 0
 }
 
 func (c *Conn) configure(cfg *clientConfig) {
@@ -157,7 +167,7 @@ func (c *Conn) pingEvery() time.Duration {
 // once runs one connection until it fails.
 func (c *Conn) once(ctx context.Context) error {
 	ectx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	raw, cfg, err := c.endpoint(ectx)
+	raw, cfg, official, err := c.endpoint(ectx)
 	cancel()
 	if err != nil {
 		return err
@@ -181,12 +191,16 @@ func (c *Conn) once(ctx context.Context) error {
 	defer ws.CloseNow()
 	ws.SetReadLimit(16 << 20)
 	c.mu.Lock()
+	clear(c.parts) // a partial from a previous connection cannot inherit this connection's proof
 	c.state.Connected, c.state.Since, c.state.Error = true, time.Now(), ""
 	c.mu.Unlock()
 	c.logf("feishu bot: connected")
 
 	cctx, stop := context.WithCancel(ctx)
 	defer stop()
+	if official && u.Scheme == "wss" && verifiedTLS(resp) && resp.Request.URL.Host == u.Host {
+		cctx = botcard.WithOfficialConnection(cctx)
+	}
 	var wmu sync.Mutex
 	write := func(f *Frame) error {
 		wmu.Lock()
@@ -268,15 +282,25 @@ func (c *Conn) once(ctx context.Context) error {
 
 // data handles one data frame (or a part of one) and answers it.
 func (c *Conn) data(ctx context.Context, f *Frame, write func(*Frame) error) {
-	payload := f.Payload
-	if sum := f.headerInt("sum"); sum > 1 {
-		if payload = c.combine(f.Header("message_id"), sum, f.headerInt("seq"), payload); payload == nil {
-			return
-		}
-	}
 	typ := f.Header("type")
 	if typ != "event" && typ != "card" {
 		return
+	}
+	payload := f.Payload
+	if f.Header("sum") != "" {
+		sum, ok := f.headerInt("sum")
+		if !ok || sum < 1 {
+			return
+		}
+		if sum > 1 {
+			seq, ok := f.headerInt("seq")
+			if !ok {
+				return
+			}
+			if payload = c.combine(ctx, f.Header("message_id"), sum, seq, payload); payload == nil {
+				return
+			}
+		}
 	}
 	c.mu.Lock()
 	c.state.LastEvent = time.Now()
@@ -316,12 +340,15 @@ func (c *Conn) data(ctx context.Context, f *Frame, write func(*Frame) error) {
 // combine collects the parts of a split message; it returns the whole payload once every part is in.
 // The expiry clock restarts with every arriving part: a part proves the sender is still sending the
 // message, so a slow link must not discard a message whose parts arrive more than partsLifetime apart.
-func (c *Conn) combine(id string, sum, seq int, b []byte) []byte {
+func (c *Conn) combine(ctx context.Context, id string, sum, seq int, b []byte) []byte {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if seq < 0 || seq >= sum {
+	if ctx.Err() != nil || id == "" || sum < 2 || sum > maxParts || seq < 0 || seq >= sum {
 		return nil
+	}
+	if b == nil {
+		b = []byte{}
 	}
 	p := c.parts[id]
 	if p == nil || len(p.bufs) != sum {
@@ -337,7 +364,7 @@ func (c *Conn) combine(id string, sum, seq int, b []byte) []byte {
 			delete(c.parts, k)
 		}
 	}
-	var all []byte
+	all := []byte{}
 	for _, part := range p.bufs {
 		if part == nil {
 			return nil

@@ -58,6 +58,7 @@ type hubLink struct {
 	since      map[linkKey]int // what a subscription catches up from (a run's base, moved on by the lines seen: saw)
 	seen       map[linkKey]string
 	conn       *websocket.Conn
+	ctx        context.Context // active run's context (nil when stopped)
 	cancel     context.CancelFunc
 	lang       i18n.Lang
 	hubID      string
@@ -86,7 +87,7 @@ func (h *hubLink) listen() *linkListener {
 	h.listeners[l] = struct{}{}
 	if h.cancel == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		h.cancel = cancel
+		h.ctx, h.cancel = ctx, cancel
 		go h.run(ctx, linkBackoff) // read here: a test sets it back while a closed link's loop is still on its way out
 	}
 	return l
@@ -106,7 +107,7 @@ func (l *linkListener) close() {
 	delete(h.listeners, l)
 	var stop context.CancelFunc
 	if len(h.listeners) == 0 && h.cancel != nil {
-		stop, h.cancel = h.cancel, nil
+		stop, h.cancel, h.ctx, h.conn = h.cancel, nil, nil, nil
 	}
 	h.mu.Unlock()
 	if stop != nil {
@@ -187,6 +188,10 @@ func (h *hubLink) run(ctx context.Context, backoff []time.Duration) {
 			attempt = 0 // it was up: the backoff starts over
 		}
 		h.mu.Lock()
+		if h.ctx != ctx {
+			h.mu.Unlock()
+			return
+		}
 		if !h.down {
 			h.logf("hub link: %v (reconnecting; the runs look every 5 s meanwhile)", err)
 		}
@@ -212,6 +217,10 @@ func (h *hubLink) session(ctx context.Context) (connected bool, err error) {
 	conn.SetReadLimit(64 << 20)
 	defer conn.CloseNow()
 	h.mu.Lock()
+	if h.ctx != ctx || ctx.Err() != nil {
+		h.mu.Unlock()
+		return false, ctx.Err()
+	}
 	h.conn = conn
 	if h.down {
 		h.logf("hub link: connected again")

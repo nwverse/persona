@@ -325,12 +325,12 @@ type SnapshotOpenTodo struct {
 }
 
 // SnapshotReport is a supervised task's agent's latest report: its kind (progress, question, blocked, done), the step
-// of how many (0: not said), what it said in a line and how many minutes ago.
+// of how many (0: not said), what it said in a line, and when it was recorded in the user's zone.
 type SnapshotReport struct {
 	Kind        string
 	Step, Steps int
 	Text        string
-	Minutes     int
+	At          time.Time
 }
 
 // SnapshotWorkflow is a Claude Code workflow run still running in an agent's background (#2935): the agent's turn
@@ -546,6 +546,9 @@ type TaskRun struct {
 	Continued bool
 	// PushAsked: the task pushes only what the run sends with notify_user (its push "asked", #2396).
 	PushAsked bool
+	// QuietOK: the run may end as nothing to report with schedule_run_quiet (#20495): not in the main conversation,
+	// not a briefing or a dashboard routine.
+	QuietOK bool
 	// InboxWorthy, InboxEvery: the task's inbox setting (#6430): a run puts a row in the Inbox only when it finds something
 	// worth a look (inbox_post), or the manager puts one after every run.
 	InboxWorthy, InboxEvery bool

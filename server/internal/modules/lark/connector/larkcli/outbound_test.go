@@ -130,10 +130,10 @@ if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-mget" ]; then
   esac
   case "$msg" in
     om_example_parent_1)
-      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_parent_1","chat_id":"oc_example_group"}]}}'
+      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_parent_1","chat_id":"oc_example_group","msg_type":"text","sender":{"name":"Example Peer"},"content":"{\"text\":\"Can we ship today?\\nPlease confirm.\"}"}]}}'
       ;;
     om_example_other_chat)
-      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_other_chat","chat_id":"oc_example_other"}]}}'
+      printf '%s\n' '{"ok":true,"data":{"messages":[{"message_id":"om_example_other_chat","chat_id":"oc_example_other","msg_type":"text","sender":{"name":"Other Peer"},"content":"{\"text\":\"Wrong chat\"}"}]}}'
       ;;
     om_example_missing)
       printf '%s\n' '{"ok":true,"data":{"messages":[]}}'
@@ -712,5 +712,115 @@ func TestLarkCLIOutboundReplyAndThreadFidelity(t *testing.T) {
 	})
 	if err != nil || exclDMSend.Outcome != connectorwire.OutboundOutcomeRefused {
 		t.Fatalf("excluded DM send = %+v, err=%v, want refused", exclDMSend, err)
+	}
+}
+
+func TestLarkCLIOutboundPrepareReplyVerificationAndPreview(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "outbound-reply-prep.log")
+	bin := writeFakeOutboundCLI(t, logPath)
+	t.Setenv("LARKCLI_OUTBOUND_AUTH", "send_as_user")
+	r := adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 2 * time.Second})
+	c := NewWithRunner(r)
+	enCtx := i18n.With(context.Background(), i18n.En)
+
+	// 1. Same-chat om_ reply_to verifies cleanly and extracts concise ReplyPreview.
+	okPrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_example_group",
+		Text:    "Yes, shipping now.",
+		ReplyTo: "om_example_parent_1",
+	})
+	if err != nil || !okPrep.Supported || len(okPrep.Options) != 2 {
+		t.Fatalf("same-chat reply prepare = %+v, err=%v", okPrep, err)
+	}
+	if okPrep.Options[0].Disabled || okPrep.Options[1].Disabled {
+		t.Fatalf("expected bot and user options enabled for same-chat reply: %+v", okPrep.Options)
+	}
+	if okPrep.ReplyPreview != "Example Peer: Can we ship today? Please confirm." {
+		t.Fatalf("ReplyPreview = %q, want %q", okPrep.ReplyPreview, "Example Peer: Can we ship today? Please confirm.")
+	}
+
+	// 2. Cross-chat om_ reply_to disables all options with mismatch reason and clears ReplyPreview.
+	mismatchPrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_example_group",
+		Text:    "Mismatch",
+		ReplyTo: "om_example_other_chat",
+	})
+	if err != nil || len(mismatchPrep.Options) != 2 {
+		t.Fatalf("mismatch prepare = %+v, err=%v", mismatchPrep, err)
+	}
+	for _, opt := range mismatchPrep.Options {
+		if !opt.Disabled || opt.UnavailableReason != i18n.T(i18n.En, "assistant-outbound.larkcli_reply_target_mismatch") {
+			t.Fatalf("mismatch option = %+v, want disabled mismatch", opt)
+		}
+	}
+	if mismatchPrep.ReplyPreview != "" {
+		t.Fatalf("mismatch leaked ReplyPreview: %q", mismatchPrep.ReplyPreview)
+	}
+
+	// 3. Missing om_ reply_to fails closed (all options disabled, empty ReplyPreview).
+	missingPrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_example_group",
+		Text:    "Missing",
+		ReplyTo: "om_example_missing",
+	})
+	if err != nil || len(missingPrep.Options) != 2 {
+		t.Fatalf("missing prepare = %+v, err=%v", missingPrep, err)
+	}
+	for _, opt := range missingPrep.Options {
+		if !opt.Disabled {
+			t.Fatalf("missing reply option must be disabled: %+v", opt)
+		}
+	}
+	if missingPrep.ReplyPreview != "" {
+		t.Fatalf("missing leaked ReplyPreview: %q", missingPrep.ReplyPreview)
+	}
+
+	// 4. Bot-only missing_scope tolerance NEVER propagates to user option (confirmedSameChat stays false).
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "missing_scope")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "missing_scope")
+	scopePrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_example_group",
+		Text:    "Scope check",
+		ReplyTo: "om_example_parent_1",
+	})
+	if err != nil || len(scopePrep.Options) != 2 {
+		t.Fatalf("scope prepare = %+v, err=%v", scopePrep, err)
+	}
+	if scopePrep.Options[0].Disabled {
+		t.Fatalf("bot-only missing_scope fallback unexpectedly disabled bot option: %+v", scopePrep.Options[0])
+	}
+	if !scopePrep.Options[1].Disabled {
+		t.Fatalf("user option must NOT inherit bot missing_scope fallback: %+v", scopePrep.Options[1])
+	}
+	if scopePrep.ReplyPreview != "" {
+		t.Fatalf("unconfirmed scope fallback must not emit ReplyPreview: %q", scopePrep.ReplyPreview)
+	}
+	t.Setenv("LARKCLI_OUTBOUND_MGET_BOT", "")
+	t.Setenv("LARKCLI_OUTBOUND_MGET_USER", "")
+
+	// 5. Explicitly excluded chat with reply_to makes ZERO CLI calls and leaks ZERO preview.
+	if err := c.SetManagedInboxVisibility([]string{"oc_example_excluded"}, false); err != nil {
+		t.Fatal(err)
+	}
+	beforeLog, _ := os.ReadFile(logPath)
+	exclPrep, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_example_excluded",
+		Text:    "Excluded reply",
+		ReplyTo: "om_example_parent_1",
+	})
+	if err != nil || len(exclPrep.Options) == 0 {
+		t.Fatalf("excluded reply prepare = %+v, err=%v", exclPrep, err)
+	}
+	if exclPrep.ReplyPreview != "" {
+		t.Fatalf("excluded chat leaked ReplyPreview: %q", exclPrep.ReplyPreview)
+	}
+	afterLog, _ := os.ReadFile(logPath)
+	if string(afterLog) != string(beforeLog) {
+		t.Fatalf("excluded reply PrepareOutbound invoked CLI: %q", strings.TrimPrefix(string(afterLog), string(beforeLog)))
 	}
 }

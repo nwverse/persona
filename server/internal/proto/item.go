@@ -555,6 +555,9 @@ const (
 	// SourceSideConversation is an agent_send request wrapped by RenderSideConversation: another conversation's
 	// request to an Agent that already holds a task, never the owner answering that task (prompts/assistant/side_conversation.md).
 	SourceSideConversation = "side_conversation"
+	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
+	// by Persona, never the owner's words.
+	SourceWeeklyReview = "weekly_review"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.

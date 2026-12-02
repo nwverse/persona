@@ -241,7 +241,11 @@ func validWorkspacePreference(v string) bool {
 }
 
 func (s *Service) taskWorkspacePreference(ctx context.Context) string {
-	if s.settings(ctx).TaskWorkspacePreference == preferNew {
+	return workspacePreferenceOf(s.settings(ctx))
+}
+
+func workspacePreferenceOf(cfg Settings) string {
+	if cfg.TaskWorkspacePreference == preferNew {
 		return preferNew
 	}
 	return preferExisting

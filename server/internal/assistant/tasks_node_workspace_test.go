@@ -397,6 +397,8 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		retry         bool
+		reuseTodo     bool
+		expectedOnly  bool
 		oldLive       bool
 		clean         bool
 		defaultBranch bool
@@ -409,6 +411,10 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 		{name: "clean continuation default branch", clean: true, defaultBranch: true},
 		{name: "clean continuation new branch", clean: true},
 		{name: "clean continuation live owner", clean: true, oldLive: true},
+		{name: "clean reuse todo default branch", clean: true, reuseTodo: true, defaultBranch: true},
+		{name: "clean reuse todo live owner", clean: true, reuseTodo: true, defaultBranch: true, oldLive: true},
+		{name: "clean continuation expected session stopped", clean: true, expectedOnly: true, defaultBranch: true},
+		{name: "clean continuation expected session live", clean: true, expectedOnly: true, defaultBranch: true, oldLive: true},
 		{name: "cancelled clean continuation", clean: true, cancelled: true, defaultBranch: true},
 		{name: "cancelled clean new branch", clean: true, cancelled: true},
 		{name: "cancelled live owner", clean: true, cancelled: true, oldLive: true},
@@ -483,7 +489,11 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				h.physical[op].Error = drift
 			}
 			h.physical[op].Repositories[0].Dirty = tc.dirty
-			h.physical[op].Launch = &taskworkspace.Launch{UseID: oldUse, SessionID: "previous-agent", TaskDispatch: true}
+			if tc.expectedOnly {
+				h.physical[op].Launch = &taskworkspace.Launch{UseID: oldUse, ExpectedSessionID: "previous-agent", TaskDispatch: true}
+			} else {
+				h.physical[op].Launch = &taskworkspace.Launch{UseID: oldUse, SessionID: "previous-agent", TaskDispatch: true}
+			}
 			h.mu.Unlock()
 			release := h.f.nodes["task.workspace.release"]
 			h.f.nodes["task.workspace.release"] = func(machine string, raw json.RawMessage) (any, error) {
@@ -515,11 +525,17 @@ func TestDriftedDispatchReplacesWorkspaceOnRetryAndContinuation(t *testing.T) {
 				if tc.defaultBranch {
 					workspace = "new"
 				}
-				raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{{
+				entry := map[string]any{
 					"title": todo.Title, "prompt": todo.Notes, "machine": "box", "cwd": "/code/app",
-					"continues": todo.ID, "continues_why": "The previous checkout drifted", "readonly": true,
-					"workspace": workspace,
-				}}})
+					"readonly": true, "workspace": workspace,
+				}
+				if tc.reuseTodo {
+					entry["todo_id"] = todo.ID
+				} else {
+					entry["continues"] = todo.ID
+					entry["continues_why"] = "The previous checkout drifted"
+				}
+				raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{entry}})
 				if err != nil {
 					t.Fatal(err)
 				}

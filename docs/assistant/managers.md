@@ -420,6 +420,30 @@ A remote assistant with its own storage can keep running during the Hub's backup
 manager installed under the Hub's runtime, or extra databases or data roots in that backup,
 requires a pair of local quiesce and resume hooks. See [Web development updates](../operations/hub-update.md#web-development-updates).
 
+### Standalone Manager controlled updates
+
+This section is for operators and release contributors. A standalone Manager checks its local install journal
+and its existing database generation before binding, configuring, or writing to the database. An incompatible
+generation leaves a local `controlled-upgrade/compatibility.json` diagnostic next to the installation's private
+configuration. An active recovery fence points to `controlled-upgrade/recovery.json`.
+
+The release's `manager_from_generation` declaration opts matching standalone databases into a stopped cutover.
+Use the Manager migration registry and write range described in [Hub updates](../operations/hub-update.md#stopped-database-backup-and-recovery).
+Package follow uses the verified private image even when the installed launcher belongs to the Hub. The Hub
+confirms its own update before independent Managers follow the package. The external Manager's supervisor waits
+for its previous worker to exit and records that its database writers stopped. The formal Darwin guardian
+unloads the original launchd job and waits for that same durable acknowledgement before installing the candidate.
+An older launcher that cannot acknowledge a stop needs an ordinary update first.
+
+The candidate takes a stopped backup and runs the declared migration in one transaction with its generation
+receipt. Before `may_commit`, the local supervisor can claim rollback and restore the previous program. At or
+after `may_commit`, startup or readiness failure keeps the previous program fenced out and preserves the database
+archive, configuration, keys, and program locations in the local recovery material. Stop the Manager and its
+supervisors, then follow the private manifest's `park_command` and `restore_command` on the original PostgreSQL
+cluster. Restore the listed files and previous program before retiring the live journal and service markers.
+The [standalone split-table drill](../../server/internal/managerupdate/controlled_reference_test.go) runs those
+commands and starts the previous reference Manager process on the restored database.
+
 ### Release bootstrap for older managers
 
 Older `manager run` processes have no update command or RPC. Their first update is

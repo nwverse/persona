@@ -75,6 +75,7 @@ type nodePackage struct {
 	// flat: listed in <base>/latest.json, so also served at <base>/<file.Name>, where hub self-update fetches it. A
 	// source without per-version directories has it only there: a GitHub repository's releases/latest/download.
 	development *devicewire.DevelopmentTarget
+	preflight   json.RawMessage // the authenticated manifest's declaration, used only for the Manager program
 	flat        bool
 	file        update.File
 	build       int64

@@ -10,7 +10,7 @@ Pages are written once. Each style provides its own design tokens (palette, typo
 | | Glass (default) | Brief | Board |
 | --- | --- | --- | --- |
 | In one line | The default compact iPhone interface, with Android's own font and glass renderer | Persona speaks first: ink on white paper, one highlighter | A control tower's flight strips: one strip per Agent |
-| Background | System white / black; repository-grouped Agents use `#F5F5F5` / `#2A2A2A` | White paper `#FFFFFF` / ink night `#0E1117` | Board grey `#E6E9ED` / graphite `#0E1114` |
+| Background | System white / black; repository-grouped Agents use `#F5F5F5` / `#2A2A2A` | White paper `#FFFFFF` / ink night `#111113` | Board grey `#E6E9ED` / graphite `#0B0B0C` |
 | Accent colors | System-blue state marks for waiting, amber for running, green for unread; text hues adjusted only to retain the existing AA floors | Only the highlighter `#FFE15A`, marking only Persona's suggestions and things waiting for you | The thin edge and glyph on the strip's left carry state: amber / blue / green / grey |
 | Primary button | Solid white (dark) / solid ink (light), capsule; the sidebar's New Chat uses blue | Solid ink capsule, inverted in dark mode | Solid ink, small 8dp corners |
 | Typeface (Latin and digits) | Android system font; iPhone chrome roles with Android long-form body 16sp and secondary 14sp (#5780), no bundled display face | Manrope (everything) | Barlow Semi Condensed (numbers, fields, counts) |

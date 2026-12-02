@@ -32,7 +32,13 @@ export class JSONStore {
         await unlink(temporary).catch(() => {});
       }
     });
-    JSONStore.pendingWrites.set(this.file, operation.catch(() => {}));
+    const tail = operation.catch(() => {});
+    JSONStore.pendingWrites.set(this.file, tail);
+    void tail.finally(() => {
+      if (JSONStore.pendingWrites.get(this.file) === tail) {
+        JSONStore.pendingWrites.delete(this.file);
+      }
+    });
     return operation;
   }
 

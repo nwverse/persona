@@ -9,6 +9,12 @@ a disconnect. Test the real ChatView across inventory loss, capability loss, rec
 asserting the same terminal element survives. An explicit `view=term` cold visit stays on Terminal unavailable until
 capabilities arrive, rather than silently showing Chat. This preserves presentation, never grants input authority.
 
+## Inbox handoff previews need their item identity across a reload (#20746)
+
+A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
+Match the wrapper's item and the full submitted payload, one preview per queue occurrence. Preserve the item ID
+when saving the preview, so a page reload while the handoff is queued still shows a single entry.
+
 ## Importing the store must not read storage (2026-12-01, #19641)
 
 `lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
@@ -57,6 +63,12 @@ Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDG
 Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
 gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
 
+A fix inside a module an idle page bundles fails every build once the tier has no room left (#20587): #20410's Unicode
+case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when the tier had under 120 B of room, and
+`vite build` failed on `main` from then on. Code an idle page needs only once it is open (the palette's file matcher and
+the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
+`lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -95,6 +107,10 @@ the dated rows already in memory.
 Use `board.counts.needs_you` for the Web attention total. The section's visible count includes surfaced rows that
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
+
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
 
 ## Keep to-do projections from one list response (#18344)
 
@@ -1206,6 +1222,9 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - Upward scroll position does not necessarily mean user action: composer height remeasurement briefly collapses it, growing the viewport and causing the browser to clamp `scrollTop` upward a few pixels; again, the event arrives late.
   Stop following only when the user is scrolling (upward wheel, touch, scroll keys, scrollbar drag, and within 700ms afterward) and position moves upward (`followsAfterScroll`).
 - When content below the list (composer, task dock, question card) grows, content stays unchanged but viewport shrinks. ResizeObserver must observe the viewport too, or the latest row is covered.
+- Detect prepends against the chat's last rendered front (#19778). A newest page or socket replay can add earlier
+  rows over a cached tail before the reader has asked for an older page. Once the reader scrolls up, keep the
+  reading row at its offset on any such prepend. `ChatView.cachedTurn.test.tsx` covers both arrivals.
 - Regression: `scripts/test/web_chat_scroll_e2e.py` (usage in `docs/web/web.md`, "Running it").
 
 ## Spreadsheet viewer (2026-11-04, #1310)
@@ -1718,6 +1737,12 @@ even through memoized rows. Carry it as a prop only on live transcript lines (in
 background round). Compare message-action renders for starting and ending separately against different history
 lengths, and retain the single-timer tests for Agent and Persona chats.
 
+## Direct links and local selection both drive the split pane (#19908)
+
+The address identifies the to-do to cold-read. In the wide To-dos workspace, a row or prerequisite click can select
+another item immediately. Keep the local selection for those clicks, and synchronize it to a changed link before
+paint. The existing row, prerequisite and subtask tests exercise this alongside the direct-link tests.
+
 ## Same-address history replacements need a route snapshot change (#12055)
 
 `history.replaceState` can change a drill-down's origin while leaving its URL unchanged. Calling the router's listeners is
@@ -1791,3 +1816,7 @@ A DOM Range whose start or end is on a parent element can still select only one 
 each boundary and check that both belong to the same reply. When the words are streamed, retain the prompt's item ID
 until the reply has its own. A draft with missing source metadata can search paginated and folded replies for its quote
 and use the existing message outline when the passage cannot be matched in the displayed Markdown.
+
+## Keep active rolling text in flex flow inside `<button>`
+
+In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.

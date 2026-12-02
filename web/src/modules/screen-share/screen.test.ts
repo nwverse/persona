@@ -10,6 +10,23 @@ describe("the live screen's page", () => {
     expect(screenMachine("/machines/macbook")).toBeNull();
   });
 
+  it("rejects nested paths under /screen/<mid> and blank or slash-containing decoded ids", () => {
+    expect(screenMachine("/screen/macbook/settings")).toBeNull();
+    expect(screenMachine("/screen/%20%20")).toBeNull();
+    expect(screenMachine("/screen/a%2Fb")).toBeNull();
+  });
+
+  it("preserves bare anchor fragments without appending equals signs in rest", () => {
+    expect(screenTarget("http://hub.example:18660/screen/macbook#display", () => "stored")).toEqual({
+      target: { mid: "macbook", token: "stored", embedded: false, name: "macbook", keep: "", unlock: false },
+      rest: "/screen/macbook#display",
+    });
+    expect(screenTarget("http://hub.example:18660/screen/macbook#token=t0k&embed=1&display", () => "stored")).toEqual({
+      target: { mid: "macbook", token: "t0k", embedded: true, name: "macbook", keep: "", unlock: false },
+      rest: "/screen/macbook#display",
+    });
+  });
+
   it("takes the app's token from the fragment, out of the address bar", () => {
     const { target, rest } = screenTarget("http://hub.example:18660/screen/macbook#token=t0k&embed=1", () => "stored");
     expect(target).toEqual({ mid: "macbook", token: "t0k", embedded: true, name: "macbook", keep: "", unlock: false });

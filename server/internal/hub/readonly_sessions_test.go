@@ -437,22 +437,31 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	// Connect a fake assistant manager on the bus that records relayed HTTP headers.
 	var relayMu sync.Mutex
 	var lastRelayed map[string][]string
+	quotaUnsupportedBody := []byte(`{"machine":"m1","checked_at":"2026-11-30T00:00:00Z","error":"这个启动器没有设网关地址（用的是默认的官方接口）","unsupported":true}`)
+	relayHTTP := func(raw json.RawMessage) (any, error) {
+		var req assistantwire.HTTPRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		relayMu.Lock()
+		lastRelayed = req.Header
+		relayMu.Unlock()
+		// The quota route's degradation contract (assistant/models_quota.go): a known launcher without an inferable
+		// gateway answers 200 {unsupported:true}; the hub relay passes status and body through unchanged.
+		if strings.HasPrefix(req.Path, "/api/v1/launchers/") && strings.HasSuffix(req.Path, "/quota") {
+			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: quotaUnsupportedBody}, nil
+		}
+		return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
+	}
 	connectGuardManager(t, h, srv.URL, "assistant", func(method string, raw json.RawMessage) (any, error) {
 		if method == assistantwire.MethodHTTP {
-			var req assistantwire.HTTPRequest
-			if err := json.Unmarshal(raw, &req); err != nil {
-				return nil, err
-			}
-			relayMu.Lock()
-			lastRelayed = req.Header
-			relayMu.Unlock()
-			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
+			return relayHTTP(raw)
 		}
 		return nil, fmt.Errorf("test manager does not open stream for %s", method)
 	})
 	connectGuardManager(t, h, srv.URL, "devices", func(method string, raw json.RawMessage) (any, error) {
 		if method == assistantwire.MethodHTTP {
-			return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
+			return relayHTTP(raw)
 		}
 		return nil, fmt.Errorf("test manager does not open stream for %s", method)
 	})
@@ -613,6 +622,11 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 		if rec := doReadOnlyReq(t, mux, http.MethodGet, path, usageRO.Token, "", "127.0.0.1:41000", nil, nil); rec.Code != http.StatusOK {
 			t.Fatalf("usageRO %s: got %d %s, want 200", path, rec.Code, rec.Body.String())
 		}
+	}
+	// The quota route's 200 unsupported degradation (known launcher without an inferable gateway, e.g. orca-claude)
+	// reaches the read-only usage-scope client with its status and body intact: the hub maps nothing to 502 here.
+	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/launchers/orca-claude/quota", usageRO.Token, "", "127.0.0.1:41000", nil, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unsupported":true`) {
+		t.Fatalf("usageRO orca quota unsupported pass-through: got %d %s, want 200 unsupported body", rec.Code, rec.Body.String())
 	}
 
 	// 6. Relayed headers to manager carry X-Persona-Role: readonly and never AdminHeader / PersonHeader / ExtensionHeader / ownerExtension.

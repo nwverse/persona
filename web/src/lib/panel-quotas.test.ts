@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { localLauncherProvider, localSubscriptionQuota } from "./panel-quotas";
+import { localLauncherProvider, localSubscriptionQuota, quotaFetchSkipped } from "./panel-quotas";
 import { weeklyQuota } from "./quota";
 import type { UsageAccount } from "./usage-windows";
 
@@ -37,5 +37,53 @@ describe("localSubscriptionQuota", () => {
     expect(localSubscriptionQuota([sample], "codex", "OtherMac")).toBeUndefined();
     expect(localSubscriptionQuota([sample, { ...sample, id: "codex-2" }], "codex", "MacBook")).toBeUndefined();
     expect(localSubscriptionQuota([{ ...sample, stale: true }], "codex", "MacBook")).toBeUndefined();
+  });
+});
+
+describe("quotaFetchSkipped", () => {
+  it("skips the Orca bridge launchers (source orca, no gateway) so no 502 poll is sent", () => {
+    expect(quotaFetchSkipped("orca-claude", { name: "orca-claude", source: "orca", agent_type: "claude", base_url: "" })).toBe(true);
+    expect(quotaFetchSkipped("orca-codex", { name: "orca-codex", source: "orca", agent: "codex", base_url: "" })).toBe(true);
+    expect(quotaFetchSkipped("orca-antigravity", { name: "orca-antigravity", source: "orca", agent: "antigravity" })).toBe(true);
+  });
+
+  it("queries a known plain claude entry without a known gatewayless source", () => {
+    expect(quotaFetchSkipped("claude", { name: "claude", source: "zshrc", agent_type: "claude", base_url: "" })).toBe(false);
+    expect(quotaFetchSkipped("claude", { name: "claude" })).toBe(false);
+  });
+
+  it("skips plain claude before its launcher list entry is available", () => {
+    expect(quotaFetchSkipped("claude", null)).toBe(true);
+    expect(quotaFetchSkipped("claude")).toBe(true);
+  });
+
+  it("still skips the built-in claude without a base url", () => {
+    expect(quotaFetchSkipped("claude", { name: "claude", source: "builtin" })).toBe(true);
+  });
+
+  it("skips other gatewayless runtime/desktop/external sources", () => {
+    for (const source of ["builtin", "external", "claude_desktop", "codex_app"]) {
+      expect(quotaFetchSkipped(`launcher-${source}`, { name: `launcher-${source}`, source })).toBe(true);
+    }
+  });
+
+  it("still queries launchers that advertise a gateway, even on a gatewayless-looking source", () => {
+    expect(quotaFetchSkipped("orca-claude", { name: "orca-claude", source: "orca", base_url: "http://127.0.0.1:8321" })).toBe(false);
+    expect(quotaFetchSkipped("claude", { name: "claude", source: "zshrc", base_url: "https://gw.example.com" })).toBe(false);
+    expect(quotaFetchSkipped("work-gw", { name: "work-gw", source: "zshrc", base_url: "https://gw.example.com" })).toBe(false);
+    expect(quotaFetchSkipped("managed-api", { name: "managed-api", source: "persona", kind: "api", base_url: "https://api.example.com" })).toBe(false);
+  });
+
+  it("keeps querying ordinary zshrc/path launchers without a known gatewayless source", () => {
+    expect(quotaFetchSkipped("my-alias", { name: "my-alias", source: "zshrc" })).toBe(false);
+    expect(quotaFetchSkipped("wrap-script", { name: "wrap-script", source: "path" })).toBe(false);
+    expect(quotaFetchSkipped("unknown-source", { name: "unknown-source", source: "weird-runtime" })).toBe(false);
+    expect(quotaFetchSkipped("plain-name")).toBe(false);
+  });
+
+  it("still maps orca-claude/orca-codex to the local subscription fallback provider", () => {
+    // The skip only removes the network poll; the rail's existing local-account fallback keys off agent/agent_type.
+    expect(localLauncherProvider("orca-claude", { name: "orca-claude", agent_type: "claude" })).toBe("claude");
+    expect(localLauncherProvider("orca-codex", { name: "orca-codex", agent: "codex" })).toBe("codex");
   });
 });

@@ -190,6 +190,7 @@ type InboxChatTitleResult struct {
 // sender options across enabled CapOutboundSend connectors before showing an
 // outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
 	Text            string                          `json:"text"`
@@ -221,9 +222,16 @@ type InboxOutboundOption struct {
 }
 
 // InboxOutboundPrepareResult is the deterministically ordered list of sender
-// options aggregated across enabled CapOutboundSend connectors.
+// options aggregated across enabled CapOutboundSend connectors, plus an
+// optional sanitized preview of the replied-to message verified in phase 1,
+// all phase-1 sanitized canonical target aliases (so visibility checks remain
+// fail-closed even when phase 2 is skipped or fails), and whether any enabled
+// connector declared CapOutboundSend for the prepare request.
 type InboxOutboundPrepareResult struct {
-	Options []InboxOutboundOption `json:"options,omitempty"`
+	Options            []InboxOutboundOption `json:"options,omitempty"`
+	ReplyPreview       string                `json:"reply_preview,omitempty"`
+	CanonicalTargets   []string              `json:"canonical_targets,omitempty"`
+	HasCapOutboundSend bool                  `json:"has_cap_outbound_send,omitempty"`
 }
 
 // InboxSendersResponse is the strongly-typed response for

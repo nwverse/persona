@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/procs"
 	"github.com/nwverse/persona/server/internal/tunnel"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // Assistant is `assistant [drop-shared-tables … | north-star … | search-reindex]`: the built-in manager on the hub's
@@ -46,16 +47,25 @@ func Assistant(ctx context.Context, build update.Build, args []string, stdin io.
 	// image started is this one's child then, and only this reaps it.
 	osproc.ReapInherited()
 	procs.AtStart() // the hub's cap (or its own, as a service of its own), out of what the manager starts
-	if identity.Getenv("PERSONA_ASSISTANT_DEPLOY") == assistant.DeployService {
+	deploy := identity.Getenv("PERSONA_ASSISTANT_DEPLOY")
+	if deploy == assistant.DeployService {
 		// A service of its own (its unit says so): on its binding, waiting when the hub refuses it. Not bound is a
 		// configuration mistake: exit 2, which its unit does not restart.
-		err := manager.RunBuiltin(ctx, build, os.Stdout)
+		state := upgrade.InstallStateAt(identity.HomeDir())
+		err := manager.RunBuiltinWithCutover(ctx, build, os.Stdout, func() error {
+			return state.AdmitBuiltin(build.Number)
+		}, state.DrainBuiltin)
 		var ce manager.ConfigError
 		if errors.As(err, &ce) {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
 		return err
+	}
+	if deploy == "child" {
+		if err := upgrade.InstallStateAt(identity.HomeDir()).AdmitBuiltin(build.Number); err != nil {
+			return err
+		}
 	}
 	return assistant.Main(ctx, build, stdin)
 }

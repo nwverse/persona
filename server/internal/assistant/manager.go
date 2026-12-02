@@ -153,11 +153,14 @@ var managerIdentity = []string{"id", "name", "hub", "hub_id", "token", "fingerpr
 // HubDatabaseURL is the database_url of the hub on this machine (hub.json in the data directory,
 // PERSONA_DATABASE_URL over it); "" when there is none. A manager never uses it (SameDatabase).
 func HubDatabaseURL() string {
-	cfg, err := readHubConfig()
-	if err != nil {
-		return ""
-	}
-	return cfg.DatabaseURL
+	url, _ := HubDatabaseURLAt(identity.HomeDir())
+	return url
+}
+
+// HubDatabaseURLAt reads the Hub's database address without changing configuration.
+func HubDatabaseURLAt(home string) (string, error) {
+	cfg, err := readHubConfigAt(home)
+	return cfg.DatabaseURL, err
 }
 
 // ErrHubDatabase: the database a manager was given is the hub's own.
@@ -198,16 +201,11 @@ func SameDatabase(a, b string) bool {
 	return server(a) == server(b) && db.DatabaseName(a) == db.DatabaseName(b)
 }
 
-// RunManager is `personad manager run`: the manager whose manager.json is in dir, until ctx ends. Its data
+// RunManagerWith is `personad manager run`: the manager whose manager.json is in dir, until ctx ends. Its data
 // directory is dir (PERSONA_HOME too, for what it starts); its database is manager.json's database_url (made when it
-// is missing on that server), which the caller made sure there is (manager.ownDatabase). When the hub refuses its
+// is missing on that server), which the launcher checks before use. When the hub refuses its
 // token (removed in the app, or installed again elsewhere) it says so once and returns bus.ErrRevoked, not trying
 // again with it.
-func RunManager(ctx context.Context, build update.Build, dir string) error {
-	return RunManagerWith(ctx, build, dir, MainHooks{})
-}
-
-// RunManagerWith is RunManager with h.
 func RunManagerWith(ctx context.Context, build update.Build, dir string, h MainHooks) error {
 	logger := log.New(os.Stderr, "manager: ", log.LstdFlags)
 	dir, err := filepath.Abs(dir)
@@ -216,6 +214,12 @@ func RunManagerWith(ctx context.Context, build update.Build, dir string, h MainH
 	}
 	c, err := ReadManagerConfig(dir)
 	if err != nil {
+		return err
+	}
+	if h.PrepareDatabase == nil {
+		return errors.New("standalone Manager startup requires database admission")
+	}
+	if err := h.PrepareDatabase(ctx, dir, c); err != nil {
 		return err
 	}
 	// Its sections of the configuration are in its manager.json, beside who it is; a hub.json of its directory (an
@@ -250,7 +254,8 @@ func RunManagerWith(ctx context.Context, build update.Build, dir string, h MainH
 	}
 	return run(ctx, build, runOptions{ID: c.ID, Hub: c.Hub, Token: c.Token, Fingerprint: c.Fingerprint, Deploy: deploy,
 		Dir: dir, HostDataDir: hostDataDir, ConfigFile: file, ExtConfig: ext, DatabaseURL: url, StopWhenRevoked: true,
-		Logf: logger.Printf, Ready: h.Ready, PendingRestart: h.PendingRestart, HubVersion: h.HubVersion})
+		Logf: logger.Printf, Ready: h.Ready, PendingRestart: h.PendingRestart, HubVersion: h.HubVersion,
+		PreferManagerPackage: h.PreferManagerPackage, BeforeDatabaseClose: h.BeforeDatabaseClose})
 }
 
 // pinnedHTTPClient dials the hub only when its TLS key is fp's.

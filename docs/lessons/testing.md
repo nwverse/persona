@@ -503,6 +503,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `TRUNCATE` gives every table it names new files, whether it had a row or not, so clearing two dozen mostly empty tables before each test cost more than many of the tests. Check the tables the cascade reaches in one statement and truncate only those with a row (`db.truncateNonEmpty`). Don't replace it with `DELETE`: it does not cascade, and `devices` has a `BEFORE DELETE` trigger (`devices_guarded_delete`, hub 0435) that refuses an unguarded delete with "push retirement requires a guarded writer".
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
+- pgx cancels a statement whose context ends: it sends Postgres a cancel request over a new connection, then closes the old one. A cleanup that must return by a deadline should stop waiting there, not cancel. A cancelled `DROP DATABASE` that was waiting on a checkpoint is lost, while Postgres finishes a statement whose client has gone (`client_connection_check_interval` 0). Until #20956, 9 of 11 run databases a hub deploy left behind were drops cancelled at the 30 s deadline (`dbtest.dropAll`).
 
 ## An edit a watcher must see once is written whole (2026-11-13, #2174)
 
@@ -1500,3 +1501,12 @@ root after leaving the page opens the page from the sidebar, as a person does (`
 argument is fine for a page the test never leaves. In the phone's sidebar drawer, New Chat and Settings float over the
 list's last rows and the list cannot scroll them clear: pick a row higher up, and scroll by one of the list's rows, since
 those foot buttons carry the sidebar's `assistant-sidebar` identifier too.
+
+## A `.combine` element's text is listed twice (2026-12-01, #19633)
+
+XCUITest (iOS 27.2) lists BeautifulUI's start error line over Persona's composer (`ShellErrorNote`: an icon and a `Text`
+in an `HStack` with `.accessibilityElement(children: .combine)`) as one static text labeled with the line's words. Its
+parts are still listed under it: the icon's image, and the `Text` as a static text with the same label. A query for
+that label finds two elements for one line, so a count of the matches said the words twice where the page draws them
+once (`FirstMessageFailedTests`, which checks that Persona's page says why once). To count the places a text is drawn,
+count the matches that have no match inside them (`places(saying:)`); to find one, any match does.

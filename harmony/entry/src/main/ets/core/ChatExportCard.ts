@@ -97,7 +97,7 @@ export function buildChatExportCard(
     const lastDay = formatExportTimestamp(lastAt).slice(0, 10);
     subtitleParts.push(firstDay === lastDay ? firstDay : `${firstDay} – ${lastDay}`);
   }
-  if (assistantSpeaker) subtitleParts.push(assistantSpeaker);
+  if (assistantSpeaker && assistantSpeaker !== title) subtitleParts.push(assistantSpeaker);
 
   return {
     title: title,

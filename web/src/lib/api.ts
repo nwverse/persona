@@ -154,12 +154,15 @@ export class ApiError extends Error {
   isJson: boolean;
   /** The hub logs a failed request under this id (X-Request-Id): for a report, not for the message itself. */
   requestId?: string;
-  constructor(status: number, message: string, body: Record<string, unknown>, isJson = true, requestId?: string, readonly requestPath?: string) {
+  /** The seconds the answer's Retry-After asks to wait before asking again (a busy model, #20110); none without one. */
+  retryAfter?: number;
+  constructor(status: number, message: string, body: Record<string, unknown>, isJson = true, requestId?: string, readonly requestPath?: string, retryAfter?: number) {
     super(message);
     this.status = status;
     this.body = body;
     this.isJson = isJson;
     this.requestId = requestId;
+    this.retryAfter = retryAfter;
   }
   get code(): string | undefined {
     const code = typeof this.body.code === "string" ? this.body.code : undefined;
@@ -214,7 +217,7 @@ export const CLIENT_VERSION = "1";
  */
 export const CLIENT_PONG_TIMEOUT = 45;
 // Keep the socket replay features at 4–6 so the store can reuse them without repeating their strings.
-export const CLIENT_FEATURES = ["elicitation", "extension_operations", "extension_auth", "managers", "extension_ui_stream_v1", "persona_contracts_v1", "approval_mirrors", "persona_card_ring", "closeout.markdown.v1", "agent_message_hold", "tool_views", "counts_view"];
+export const CLIENT_FEATURES = ["elicitation", "extension_operations", "extension_auth", "managers", "extension_ui_stream_v1", "persona_contracts_v1", "approval_mirrors", "persona_card_ring", "closeout.markdown.v1", "agent_message_hold", "tool_views", "counts_view", "urgent_call_ring"];
 
 // A read the hub has not answered by then fails instead of loading forever (#4492): a restarting hub, a stuck node or a
 // half-dead network. Longer than the hub's own cut-offs for asking a computer (30–40 s), so when the hub has an error
@@ -458,7 +461,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
             onUnauthorized();
           }
           const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path);
+          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers));
         }
         return { data: compatibleEnvelope(data), rawText: text, isJson, headers: res.headers, status: res.status };
       } catch (e) {
@@ -525,10 +528,16 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     if (res.status === 401 && owner !== undefined && owner === credentialOwner() && (init.token === undefined || init.token === getToken())
       && (isAuthContextCurrent?.() ?? true)) onUnauthorized();
     const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path);
+    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers));
   }
   onResponse?.(res.headers, res.status);
   return compatibleEnvelope(data) as T;
+}
+
+/** Retry-After in whole seconds, as the hub writes it; an absent or other form (an HTTP date) is none. */
+function retryAfterOf(headers: Headers | undefined): number | undefined {
+  const value = headers?.get("Retry-After")?.trim();
+  return value && /^\d+$/.test(value) ? Number(value) : undefined;
 }
 
 export const enc = encodeURIComponent;

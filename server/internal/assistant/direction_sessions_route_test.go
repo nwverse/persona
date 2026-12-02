@@ -74,12 +74,12 @@ type directionReadAnswer struct {
 
 // directionFilingEnv has two current directions, a main chat, a background supervisor, ordinary chats in this
 // manager's own and health spaces, and a chat belonging to another manager. All ids and titles are placeholders.
-func directionFilingEnv(t *testing.T, st Store) *todoEventEnv {
+func directionFilingEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv {
 	t.Helper()
 	if st == nil {
 		st = &memStore{}
 	}
-	e := newTodoEventEnv(t, st)
+	e := newTodoEventEnv(t, st, modulesOff...)
 	if err := e.s.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +559,7 @@ func directionBookHas(t *testing.T, s *Service, machine, session string) bool {
 }
 
 func TestDirectionFilingAddsNoMCPToolAndSessionsChangeDoesNotFile(t *testing.T) {
-	e := directionFilingEnv(t, nil)
+	e := directionFilingEnv(t, nil, taskWorkspaceID)
 	for _, tool := range append(e.s.Tools(context.Background()), e.s.AgentTools()...) {
 		if strings.Contains(tool.Name, "direction") && tool.Name != "direction_name" && tool.Name != "leader_progress" {
 			t.Fatalf("filing gained an MCP tool or prompt: %s", tool.Name)

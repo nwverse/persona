@@ -315,10 +315,21 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if report || sess.Assistant && strings.TrimSpace(sess.TurnError) != "" {
 		long = 0 // a failed assistant turn is pushed however quick it was, as other failures are (#4669)
 	}
+	// Opt-in quiet mode for Agent-introduced sessions (#19545): silence normal finished pushes while keeping Needs you
+	// cards, unanswered questions and failures visible.
+	if sess.IsAgentIntroduced() && s.hideAgentIntroducedUnread(context.Background()) {
+		if failed, blocked := doneAlertState(sess); !failed && !blocked && !sess.AwaitsReply {
+			return
+		}
+	}
 	// The own conversation of a scheduled task that pushes only what its runs send, finished normally (#2396): its
 	// news, if any, went out with notify_user. Decided after settle, not as a push: a turn held for its background
 	// work stays followed, and the wake that ends it is judged on its own (an error there is pushed).
 	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
+		return
+	}
+	// A scheduled run that ended as nothing to report (schedule_run_quiet, #20495), whatever its task's push.
+	if _, quiet := s.quietRunTurn(context.Background(), machine, sess); quiet {
 		return
 	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was
@@ -343,7 +354,8 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// signals) and tells the owner what is theirs (notify_user, ask_user and the decision push, the conclusion card), so
 	// the turn's own push and Feishu card would only say it again, as a quiet task's would (#1731). A failed or cut-off
 	// turn neither: the supervisor hears of it as an interruption. The to-do's own topic still gets its line.
-	if s.supervisedTurn(machine, id, start) {
+	if s.supervisedTurn(machine, id, start) ||
+		(!sess.Assistant && sess.State != proto.StateNeedsYou && !sess.AwaitsReply && s.supervisedSessionDigested(machine, id)) {
 		s.threadAgentDone(machine, sess)
 		return
 	}
@@ -388,6 +400,26 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	}
 	s.deliver(Notification{Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
 		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()})
+	if s.taskSessionRep(machine, id) {
+		entry := notificationEntry{
+			kind:      assistantwire.NotificationKindRoutinePush,
+			source:    "routine_done",
+			title:     head,
+			body:      text,
+			machineID: machine,
+			sessionID: id,
+			space:     space,
+		}
+		if run, ok := s.scheduleRunForSession(bg, machine, id, start, time.Now().UTC()); ok {
+			entry.runID = run.ID
+			entry.taskID = run.RefID
+			entry.taskTitle = run.Title
+			if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() {
+				entry.runStatus = st
+			}
+		}
+		s.recordNotification(bg, entry)
+	}
 	// The same finished turn's one Feishu card (#4674); the sender re-checks the pushes switch and the conversations
 	// with their own Feishu path (main, scheduled task, health).
 	go s.feishuAgentDone(machine, sess, head, text, place, redact)
