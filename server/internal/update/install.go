@@ -111,6 +111,8 @@ type Pending struct {
 	// InstallComplete means all program replacements completed. In the development journal it is also the
 	// confirmation receipt: only claiming a complete pending record can put it there.
 	InstallComplete bool `json:"install_complete,omitempty"`
+	// HubPreflight is the validated candidate declaration, carried across restart for package publication.
+	HubPreflight json.RawMessage `json:"hub_preflight,omitempty"`
 	// Programs are the programs swapped with the hub (persona-hub and persona-manager): going back puts them back too.
 	Programs []Swapped `json:"programs,omitempty"`
 	// Run is the program the hub goes on as, when it is not Target: the persona-hub swapped with personad, for a hub

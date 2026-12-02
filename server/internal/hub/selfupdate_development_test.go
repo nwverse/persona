@@ -726,7 +726,7 @@ func TestDevelopmentRejectsUnrebuiltPackagesThatCannotBeSetAside(t *testing.T) {
 	if err := os.Mkdir(stale+".prev", 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.upd.updateNodes(context.Background(), t.TempDir(), "previous-version", &update.DevelopmentCandidate{}); err == nil {
+	if err := h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: "previous-version", Development: &update.DevelopmentCandidate{}}); err == nil {
 		t.Fatal("accepted stale packages that still claim the new version")
 	}
 }
@@ -1108,7 +1108,7 @@ func TestDevelopmentBackupKeepsUnstagedPackageIdentity(t *testing.T) {
 			if broken {
 				write(filepath.Join(dir, "personad-linux-arm64.version"), "")
 			}
-			err := h.upd.updateNodes(context.Background(), staged, "before-rollback", &update.DevelopmentCandidate{BackupID: "snapshot-fixture"})
+			err := h.upd.updateNodes(update.Pending{Nodes: staged, FromVersion: "before-rollback", Development: &update.DevelopmentCandidate{BackupID: "snapshot-fixture"}})
 			if broken {
 				if err == nil {
 					t.Fatal("accepted an unknown retained version")

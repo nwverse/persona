@@ -658,7 +658,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
 	}
-	nodeErr := u.updateNodes(ctx, p.Nodes, p.FromVersion, p.Development)
+	nodeErr := u.updateNodes(p)
 	// A co-located resident can have an old executable inode even when its
 	// relay returned during confirmation. It drains on a main-process HUP.
 	if nodeErr == nil && u.nodesEnabled() {
@@ -751,11 +751,11 @@ func (u *updater) rollback(p update.Pending, reason string) error {
 	return nil
 }
 
-// updateNodes puts the release's node binaries where "Redeploy" takes them (the manager's, internal/devices deploy.go)
-// and has the manager redeploy each connected machine whose node is not this build, one at a time. The builds of
+// updateNodes publishes the confirmed build's packages where Redeploy and standalone Managers can find them. The builds of
 // version from that carry no version file go aside first, whether node updates are on or off: only the release's own
 // builds may pass for the hub's version (#1825; a platform the release does not carry, #12958).
-func (u *updater) updateNodes(ctx context.Context, staged, from string, development ...*update.DevelopmentCandidate) error {
+func (u *updater) updateNodes(p update.Pending) error {
+	staged, from := p.Nodes, p.FromVersion
 	dir := identity.NodeBinaryDir()
 	info, err := os.Lstat(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -765,7 +765,7 @@ func (u *updater) updateNodes(ctx context.Context, staged, from string, developm
 	// A release publisher owns this pointer and both immutable release trees.
 	// Only it may activate packages after the hub is confirmed healthy.
 	managed := info != nil && info.Mode()&os.ModeSymlink != 0
-	dev := len(development) > 0 && development[0] != nil
+	dev := p.Development != nil
 	if dev && managed {
 		return errors.New("development package directory changed to a managed pointer")
 	}
@@ -778,23 +778,21 @@ func (u *updater) updateNodes(ctx context.Context, staged, from string, developm
 		}
 		return nil
 	}
-	if dev && from != "" && from != u.h.version {
-		if development[0].BackupID != "" {
-			// A saved version may cover fewer platforms. Keep other usable
-			// packages, explicitly labelled with their pre-rollback version.
-			if err := labelUnstagedNodes(dir, staged, from); err != nil {
-				return err
-			}
+	if dev && from != "" && from != u.h.version && p.Development.BackupID != "" {
+		// A saved version may cover fewer platforms. Keep other usable
+		// packages, explicitly labelled with their pre-rollback version.
+		if err := labelUnstagedNodes(dir, staged, from); err != nil {
+			return err
 		}
 	}
 	if staged != "" && !managed {
 		build := u.h.build
 		build.Version = u.h.version
-		if err := update.PublishPackages(staged, dir, build); err != nil {
+		if err := update.PublishPackages(staged, dir, build, p.HubPreflight); err != nil {
 			return err
 		}
 	}
-	if !managed && from != "" && from != u.h.version && (!dev || development[0].BackupID == "") {
+	if !managed && from != "" && from != u.h.version && (!dev || p.Development.BackupID == "") {
 		// Canonical replacements are already labelled. Set aside unlabelled
 		// packages for platforms this build did not supply.
 		if _, err := setAsideOldNodes(dir); err != nil {
