@@ -248,11 +248,8 @@ func (s InstallState) begin(intent SwitchIntent, savePending func(AttemptID) err
 			return AttemptID{}, err
 		}
 	}
-	// Keep the recovery material independently, so a damaged attempt still has a readable backup inventory.
-	if err := s.saveDiagnostic(r, ""); err != nil {
-		return AttemptID{}, err
-	}
-	if err := s.saveAttempt(r); err != nil {
+	// Persist the intent before its diagnostic projection. A cut before the intent leaves no attempt.
+	if err := s.savePhase(r, prepared); err != nil {
 		return AttemptID{}, err
 	}
 	return AttemptID{r.AttemptID}, nil
