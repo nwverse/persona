@@ -1709,6 +1709,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		p.answerQueuedAt = time.Now()
 		p.answerWaitReason = "checking"
 		p.answerInterrupt = make(chan struct{}, 1)
+		p.answerInterruptRequested = false
 		p.stopReminderLocked()
 		s.fleet.mu.Unlock()
 		go s.deliverCodexAnswer(context.WithoutCancel(ctx), p, r, by)

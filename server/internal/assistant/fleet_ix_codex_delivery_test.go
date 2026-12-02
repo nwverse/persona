@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 func TestTerminalCodexAnswerQueue(t *testing.T) {
@@ -112,6 +113,72 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 			}
 			if finish == "interrupt" && interrupts != 1 {
 				t.Fatalf("interrupt deliveries=%d", interrupts)
+			}
+		})
+	}
+}
+
+func TestCodexRequeuedAnswerRestoresInterruptRecovery(t *testing.T) {
+	for _, parked := range []string{screen.InputDraft, screen.DialogOpen} {
+		t.Run(parked, func(t *testing.T) {
+			ft, node := newCardFleet(t, false)
+			s := ft.s
+			ix := proto.Interaction{ID: "cxq_retry", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: true, CanAnswerWorking: true, CanInterruptAnswer: true,
+				ToolName: "request_user_input_async", Questions: []proto.Question{{Question: "Color?"}}, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Minute)}
+			node.err = &rpc.Error{Code: proto.CodexAnswerBusy}
+			listCodex(s, ix)
+			h := s.fleetHandler(http.NotFoundHandler())
+			post := func(action string) {
+				t.Helper()
+				raw, _ := json.Marshal(proto.Resolution{Action: action, Answers: map[string]string{"Color?": "Green"}})
+				req := httptest.NewRequest("POST", "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(string(raw)))
+				req.Header.Set("Prefer", "respond-async")
+				out := httptest.NewRecorder()
+				h.ServeHTTP(out, req)
+				if out.Code != http.StatusAccepted {
+					t.Fatalf("action %q: %d %s", action, out.Code, out.Body.String())
+				}
+			}
+			attempts := func() int { node.mu.Lock(); defer node.mu.Unlock(); return len(node.answers) }
+			post("")
+			waitForCondition(t, 4*time.Second, "first busy probe", func() bool { return attempts() >= 1 })
+			node.mu.Lock()
+			node.err = &rpc.Error{Code: parked}
+			post("interrupt_and_deliver")
+			node.mu.Unlock()
+			waitForCondition(t, 4*time.Second, "parked interrupt", func() bool { current, ok := s.pendingIx(ix.ID); return ok && current.AnswerDelivery == parked })
+			node.mu.Lock()
+			node.err = &rpc.Error{Code: proto.CodexAnswerBusy}
+			node.mu.Unlock()
+			before := attempts()
+			post("")
+			waitForCondition(t, 4*time.Second, "replacement busy probe", func() bool { return attempts() > before })
+			current, ok := s.pendingIx(ix.ID)
+			if !ok || !current.CanInterruptAnswer {
+				t.Fatalf("replacement lost interrupt recovery: %+v", current)
+			}
+			node.mu.Lock()
+			node.err = nil
+			post("interrupt_and_deliver")
+			post("interrupt_and_deliver")
+			node.mu.Unlock()
+			waitForCondition(t, 4*time.Second, "replacement delivered", func() bool { _, ok := s.pendingIx(ix.ID); return !ok })
+			node.mu.Lock()
+			defer node.mu.Unlock()
+			interrupts := 0
+			for _, req := range node.answers {
+				raw, _ := json.Marshal(req["resolution"])
+				var resolution proto.Resolution
+				_ = json.Unmarshal(raw, &resolution)
+				if resolution.Action == "interrupt_and_deliver" {
+					interrupts++
+				}
+				if resolution.Answers["Color?"] != "Green" {
+					t.Fatalf("changed answer: %+v", resolution)
+				}
+			}
+			if interrupts != 2 {
+				t.Fatalf("want one interrupt attempt per delivery, got %d", interrupts)
 			}
 		})
 	}

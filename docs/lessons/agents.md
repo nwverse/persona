@@ -2079,6 +2079,9 @@ passing once capacity is available.
 - Retain first-answer ownership and exact rollout receipts. Only preflight refusals may retry; a write without a
   matching receipt stays uncertain and must never be replayed automatically.
 
+- When a preflight draft or dialog refusal parks an interrupt attempt, a newly queued answer gets a new interrupt
+  channel and a cleared request flag. Otherwise the replacement delivery silently loses its recovery action.
+
 ### In-turn delivery must cover app-server sessions as well as terminals (#19397)
 
 A terminal-only native-question test missed joined Codex sessions: their async cards still entered the idle guard
