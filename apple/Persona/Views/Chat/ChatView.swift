@@ -2416,7 +2416,7 @@ struct ChatView: View {
     /// keyboard going down opens it again.
     private func terminalKeyboard(_ up: Bool) {
         guard style == .dev else { return }
-        withAnimation(Theme.Motion.layout) { chrome.collapse = up ? chrome.maxCollapse : 0 }
+        chrome.fold(to: up ? chrome.maxCollapse : 0, animation: Theme.Motion.layout)
     }
 
     /// The custom header's full height (Agents; the assistant's floating bar): the other panes sit below it, the chat
@@ -3913,7 +3913,7 @@ struct ChatView: View {
         scratch.lastActivity = .now
         let folded = min(max(chrome.collapse - delta, 0), chrome.maxCollapse)
         guard folded != chrome.collapse else { return }
-        chrome.collapse = folded
+        chrome.fold(to: folded)
         if folded > 0, overviewUI.showOverview { overviewUI.showOverview = false } // the sheet goes with the chrome
     }
 
@@ -3925,20 +3925,20 @@ struct ChatView: View {
         if chrome.offset < 40 {
             hideChrome()
         } else if chrome.collapse > 0, chrome.collapse < full {
-            withAnimation(Theme.Motion.layout) { chrome.collapse = chrome.collapse > full / 2 ? full : 0 }
+            chrome.fold(to: chrome.collapse > full / 2 ? full : 0, animation: Theme.Motion.layout)
         }
     }
 
     private func hideChrome() {
         guard style == .dev, pane == .chat, chrome.collapse < chrome.maxCollapse else { return }
-        withAnimation(.smooth(duration: 0.35)) { chrome.collapse = chrome.maxCollapse }
+        chrome.fold(to: chrome.maxCollapse, animation: .smooth(duration: 0.35))
         overviewUI.showOverview = false
     }
 
     private func showChrome() {
         scratch.lastActivity = .now // shown on purpose: give it the full idle time before folding again
         guard chrome.collapse > 0 else { return }
-        withAnimation(.smooth(duration: 0.35)) { chrome.collapse = 0 }
+        chrome.fold(to: 0, animation: .smooth(duration: 0.35))
     }
 
     private var compactTitleControl: some View {
@@ -4470,41 +4470,46 @@ struct ChatView: View {
     private var devChrome: some View {
         let header = ChromeHeader(chrome: chrome, touched: { scratch.lastActivity = .now }) {
             VStack(spacing: 0) {
-                // One container for the row's glass (back, the terminal, ⋯): drawn together instead of as separate glasses.
-                GlassGroup(spacing: 8) {
-                    HStack(spacing: Theme.Space.s) {
-                        headerBack
-                        if pane == .chat, let expand = host?.expand { hostedExpandButton(expand) }
-                        Spacer(minLength: 0)
-                        titleButton
-                        Spacer(minLength: 0)
-                        // Hosted, the goal and a /loop or background work are small marks here, as in the folded bar:
-                        // the header stays one row (#3255).
-                        if host != nil { hostedMarks }
-                        // Files (a swipe to the left now quotes a message, #1058), the terminal (it comes up from the
-                        // bottom, TerminalCover) and Git are in ···: one button there (#1205).
-                        moreMenu {
-                            ThemedIcon(Theme.Icon.more).font(Theme.Font.heading).dynamicTypeSize(...DynamicTypeSize.xxLarge).scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                                .contentShape(.circle)
+                // The bar: its two rows. In a screenshot the banner stands there instead (`ChromeBar`, #9508); the rows
+                // under it stay in screenshots as on screen (#21246).
+                VStack(spacing: 0) {
+                    // One container for the row's glass (back, the terminal, ⋯): drawn together instead of as separate glasses.
+                    GlassGroup(spacing: 8) {
+                        HStack(spacing: Theme.Space.s) {
+                            headerBack
+                            if pane == .chat, let expand = host?.expand { hostedExpandButton(expand) }
+                            Spacer(minLength: 0)
+                            titleButton
+                            Spacer(minLength: 0)
+                            // Hosted, the goal and a /loop or background work are small marks here, as in the folded bar:
+                            // the header stays one row (#3255).
+                            if host != nil { hostedMarks }
+                            // Files (a swipe to the left now quotes a message, #1058), the terminal (it comes up from the
+                            // bottom, TerminalCover) and Git are in ···: one button there (#1205).
+                            moreMenu {
+                                ThemedIcon(Theme.Icon.more).font(Theme.Font.heading).dynamicTypeSize(...DynamicTypeSize.xxLarge).scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
+                                    .contentShape(.circle)
+                            }
+                            .surface(interactive: true, in: .circle)
                         }
-                        .surface(interactive: true, in: .circle)
+                    }
+                    .padding(.horizontal, Theme.Space.l)
+                    // A hosting sheet's grabber is over the row (#3255): it starts below it.
+                    .padding(.top, host?.closes == true ? Theme.Space.m : Theme.Space.xxs)
+                    .padding(.bottom, Theme.Space.sm)
+                    // Row two, only when there is something for it. Hosted (a task's sheet, #3255) it is one agent's page:
+                    // no strip of the space's tabs, and its activity is a mark in row one.
+                    let hasActivity = host == nil && (session?.loop != nil || !(session?.background ?? []).isEmpty)
+                    let tabs = host == nil && session?.spaceKey != nil
+                    let mode = headerModeSession
+                    let sides = self.sides
+                    if tabs || hasActivity || mode != nil || !sides.isEmpty {
+                        contextRow(tabs: tabs, activity: hasActivity, mode: mode, sides: sides)
+                            .padding(.horizontal, Theme.Space.l)
+                            .padding(.bottom, Theme.Space.s)
                     }
                 }
-                .padding(.horizontal, Theme.Space.l)
-                // A hosting sheet's grabber is over the row (#3255): it starts below it.
-                .padding(.top, host?.closes == true ? Theme.Space.m : Theme.Space.xxs)
-                .padding(.bottom, Theme.Space.sm)
-                // Row two, only when there is something for it. Hosted (a task's sheet, #3255) it is one agent's page:
-                // no strip of the space's tabs, and its activity is a mark in row one.
-                let hasActivity = host == nil && (session?.loop != nil || !(session?.background ?? []).isEmpty)
-                let tabs = host == nil && session?.spaceKey != nil
-                let mode = headerModeSession
-                let sides = self.sides
-                if tabs || hasActivity || mode != nil || !sides.isEmpty {
-                    contextRow(tabs: tabs, activity: hasActivity, mode: mode, sides: sides)
-                        .padding(.horizontal, Theme.Space.l)
-                        .padding(.bottom, Theme.Space.s)
-                }
+                .modifier(ChromeBar(chrome: chrome) { scratch.lastActivity = .now })
                 // The goal it works toward (docs/integrations/agent-goal.md): a tap shows all of it.
                 if host == nil, let goal = session?.goal {
                     GoalBar(goal: goal)
@@ -4539,7 +4544,7 @@ struct ChatView: View {
                 }
             }
         } compact: {
-            compactChrome
+            compactChrome.modifier(ChromeBar(chrome: chrome) { scratch.lastActivity = .now })
         }
         #if os(iOS)
         .sheet(item: $reviewRequest, onDismiss: handleReviewDismiss) { r in reviewPage(r) }
@@ -5194,7 +5199,7 @@ struct ChatView: View {
                 }
             }
             if UserDefaults.standard.bool(forKey: "showCompactChrome") { // folded, once the header has its height
-                Task { try? await Task.sleep(for: .seconds(3)); withAnimation(.smooth) { chrome.collapse = chrome.maxCollapse } }
+                Task { try? await Task.sleep(for: .seconds(3)); chrome.fold(to: chrome.maxCollapse, animation: .smooth) }
             }
             if UserDefaults.standard.bool(forKey: "showShareCard") { // the share card of the latest answer
                 Task {
@@ -8641,14 +8646,19 @@ private struct ChatStreamFollow: ViewModifier {
     }
 }
 
-/// How far the Agents header is folded (0 = open, maxCollapse = just the slim bar). Written on every scroll frame,
-/// read only by `ChromeHeader`, so following the finger redraws the header and nothing else.
+/// How far the Agents header is folded (0 = open, maxCollapse = just the slim bar). Written on every scroll frame
+/// (`fold(to:animation:)`), read only by `ChromeHeader`, so following the finger redraws the header and nothing else.
 @Observable
 final class ChatChrome {
     static let compactHeight: CGFloat = Theme.Size.slimBar
     /// Whether the header folds at all (the retired Mac app's did not, #1337).
     static let folds = true
-    var collapse: CGFloat = 0
+    private(set) var collapse: CGFloat = 0
+    /// Between its ends: under the finger, or animating to one until that animation is done. Changes at a fold's start
+    /// and end, not on its frames. The screenshot banner is out of sight meanwhile (`ChromeBar`, #21246).
+    private(set) var moving = false
+    /// The latest fold: an animation's completion only ends the move it started.
+    @ObservationIgnored private var foldCount = 0
     /// The open header's height, measured.
     var height: CGFloat = 0
     /// The list's offset (0 = newest), kept for deciding where to settle.
@@ -8656,6 +8666,28 @@ final class ChatChrome {
     var maxCollapse: CGFloat { Self.folds ? max(0, height - Self.compactHeight) : 0 }
     /// The header's height once a landing has settled: the slim bar, or all of it where it does not fold.
     var settledHeight: CGFloat { Self.folds ? Self.compactHeight : height }
+
+    /// Folds the header to `value`: as the finger goes (no animation), or animated there. Already there, nothing
+    /// changes: a move under way ends as it would have.
+    func fold(to value: CGFloat, animation: Animation? = nil) {
+        guard value != collapse else { return }
+        foldCount &+= 1
+        let fold = foldCount
+        guard let animation else {
+            collapse = value
+            setMoving(value > 0 && value < maxCollapse)
+            return
+        }
+        setMoving(true)
+        withAnimation(animation, completionCriteria: .removed) { collapse = value } completion: { [weak self] in
+            guard let self, self.foldCount == fold else { return }
+            self.setMoving(self.collapse > 0 && self.collapse < self.maxCollapse)
+        }
+    }
+
+    private func setMoving(_ value: Bool) {
+        if moving != value { moving = value }
+    }
 }
 
 /// The open header slides up under a shrinking clip while the slim bar fades in over it: one continuous motion,
@@ -8669,8 +8701,8 @@ private struct ChromeHeader<Full: View, Compact: View>: View {
     /// Settings › Appearance & Display › Persona Banner in Screenshots (#9508).
     @StoredValue(ScreenshotBannerPrefs.enabledKey) private var screenshotBanner = ScreenshotBannerPrefs.enabledByDefault
 
-    /// The open header and its slim bar: its own view, so the fold is read where it is drawn (inside the bar's own
-    /// hosting controller with the screenshot banner on, #9508), not by this one at every step of a fold.
+    /// The open header and its slim bar: its own view, so the fold is read where it is drawn, not by this one at every
+    /// step of a fold.
     private var header: some View {
         ChromeHeaderStack(chrome: chrome, full: full, compact: compact)
     }
@@ -8678,18 +8710,13 @@ private struct ChromeHeader<Full: View, Compact: View>: View {
     var body: some View {
         #if os(iOS)
         if ScreenshotBanner.wraps(screenshotBanner) {
-            // A screenshot shows the banner here instead (#9508): the header over the page's color and its material,
-            // so the banner under it never shows through; the banner over the page's color alone (no second blur).
+            // With the screenshot banner on (#9508) the bar is in the capture layer with the banner under it
+            // (`ChromeBar`). The header stands on the page's color and its material, opaque: what scrolls under it does
+            // not show through, and in a capture the banner stands on it.
             header
+                .background(alignment: .top) { ChromeBackdrop().ignoresSafeArea(edges: .top) }
                 .contentShape(.rect)
                 .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in touched() })
-                .screenshotBanner {
-                    ZStack { Theme.pageBackground; Rectangle().fill(.bar) }
-                } bannerBackdrop: {
-                    Theme.pageBackground
-                } banner: {
-                    ScreenshotBannerContent()
-                }
         } else {
             plain
         }
@@ -8703,6 +8730,62 @@ private struct ChromeHeader<Full: View, Compact: View>: View {
         header
             .background(.bar, ignoresSafeAreaEdges: .top)
             .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in touched() })
+    }
+}
+
+/// What the Agents header stands on with the screenshot banner on (#9508): the page's color and the bar's material over
+/// it, opaque, under the whole header and under its bar in the capture layer alike.
+private struct ChromeBackdrop: View {
+    var body: some View {
+        ZStack { Theme.pageBackground; Rectangle().fill(.bar) }
+    }
+}
+
+/// The Agents header's bar: the open header's two rows (back, the title and ⋯; the space's tabs and its activity) and
+/// the slim bar. With the screenshot banner on (#9508) it goes into the capture layer, the banner under it: a screenshot
+/// has the banner where the bar is. Only the bar: the rows under it (the goal, the workflows, a closeout, ports, the
+/// subagents' line) stay in screenshots as the screen has them. The whole header went in before, and a screenshot of an
+/// open header with a workflow showed a blank block as tall as the header with the banner in its middle (#21246). The
+/// banner needs no backdrop of its own: in a capture it stands on the header's (`ChromeBackdrop`). Its own hosting view
+/// takes the bar's touches, so it watches them for the header too (`touched`). The banner is drawn only while the header
+/// is at rest (`ChatChrome.moving`): folding fades the bar's hosting view as a whole, its opaque backdrop with it, and
+/// the banner under it showed through on screen (a ghost of the face and the repository in the bar as it folded).
+private struct ChromeBar: ViewModifier {
+    let chrome: ChatChrome
+    var touched: () -> Void
+    @StoredValue(ScreenshotBannerPrefs.enabledKey) private var screenshotBanner = ScreenshotBannerPrefs.enabledByDefault
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if ScreenshotBanner.wraps(screenshotBanner) {
+            content
+                .contentShape(.rect)
+                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in touched() })
+                .screenshotBanner {
+                    ChromeBackdrop()
+                } bannerBackdrop: {
+                    Color.clear
+                } banner: {
+                    ChromeBanner(chrome: chrome)
+                }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+/// The header's banner, only while it is at rest (`ChromeBar`): its own view, so a fold starting or ending draws it
+/// again and nothing else.
+private struct ChromeBanner: View {
+    let chrome: ChatChrome
+
+    var body: some View {
+        ScreenshotBannerContent()
+            .opacity(chrome.moving ? 0 : 1)
+            .animation(nil, value: chrome.moving)
     }
 }
 
