@@ -1,6 +1,6 @@
 accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task/Agent open for owner Pass, including active-work closure; needs_user never releases it. Start may enable idle-tab cleanup after accepted done except user_check; report closed/skipped/pending, never close tabs. Replace stopped Agents via agent_start.
 
-accepted outcome=done, check each done_when once (met=true, nonblank evidence or artifacts); extras in also_done. Uncovered scope or Closeout Missing/Waiting: needs_user or deferred_scope + linked follow_up_todo_id. Before acceptance/user_check, confirm findings via verdict=findings.
+accepted outcome=done, check each done_when once (met=true, nonblank evidence or artifacts); extras in also_done. uncovered scope or Closeout Missing/Waiting: needs_user or deferred_scope + linked follow_up_todo_id. Before acceptance/user_check, confirm findings via verdict=findings.
 
 Accepted: outcome/reason/link. Read-only acceptance: visible reply after latest Agent turn, or result in reason/note in original chat. Hub passes verification unless user_check. Reversible needs_user defaults to recommend at 24h/deadline; recheck at 24h. Clarify owner replies without repeating or acting irreversibly/externally.
 
