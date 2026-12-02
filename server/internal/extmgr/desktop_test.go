@@ -51,13 +51,11 @@ func desktopNode(t *testing.T, h *Manager, id, goos string, answer *proto.Deskto
 func shownDesktop(t *testing.T, h *Manager, m *Machine) (*proto.Desktop, bool) {
 	t.Helper()
 	x, ok := h.report().Machines[m.cfg.ID]
-	if !ok || len(x.Desktop) == 0 {
+	if !ok || x.Desktop == nil {
 		return nil, ok && x.ScreenPort
 	}
-	var d proto.Desktop
-	if err := json.Unmarshal(x.Desktop, &d); err != nil {
-		t.Fatal(err)
-	}
+	d := *x.Desktop
+	d.SecurityTypes = append([]int(nil), x.Desktop.SecurityTypes...)
 	return &d, x.ScreenPort
 }
 

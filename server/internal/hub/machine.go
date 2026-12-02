@@ -260,11 +260,15 @@ func (m *Machine) snapshot() proto.Machine {
 	return s
 }
 
-// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none. Whether
-// its screen may be opened is the report's ScreenPort (screenAllowed), which follows whether the VNC answers, so a
-// change the apps must see goes out with that.
+// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none.
 func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
-	return decodeExtra[proto.Desktop](h.extReport().Machines[m.cfg.ID].Desktop)
+	d := h.extReport().Machines[m.cfg.ID].Desktop
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	cp.SecurityTypes = slices.Clone(d.SecurityTypes)
+	return &cp
 }
 
 // canDeployLocked is whether the manager can update the machine's node from here, before it said (its own rules,

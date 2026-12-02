@@ -722,7 +722,7 @@ func (h *Manager) report() extwire.Report {
 			x.IPhone, _ = json.Marshal(p)
 		}
 		if d := h.desktopOf(m); d != nil {
-			x.Desktop, _ = json.Marshal(d)
+			x.Desktop = d
 			x.ScreenPort = x.ScreenPort || opensScreen(d) // a Linux desktop's VNC (#18142, desktop.go)
 		}
 		if x.Computer != nil || x.Browser != nil || x.IPhone != nil || x.Desktop != nil {
