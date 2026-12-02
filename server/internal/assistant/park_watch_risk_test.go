@@ -9,6 +9,7 @@ import (
 func TestClassifyParkWatchCommand(t *testing.T) {
 	cases := map[string][]string{
 		"low": {
+			"curl -q -s http://127.0.0.1:18660/api/v1/health", "curl --disable -s http://127.0.0.1:8080/healthz",
 			"cat /tmp/watch-target.txt",
 			"gh pr view 42 --repo example/project --json state,mergedAt",
 			"gh run list --limit 1 --branch main --json status",
@@ -29,6 +30,7 @@ func TestClassifyParkWatchCommand(t *testing.T) {
 			"stat '/home/example/.persona/./hub.json'", "curl http://127.0.0.1/%74oken.json",
 		},
 		"high": {
+			"curl -s http://127.0.0.1:18660/api/v1/health", "curl -s -q http://127.0.0.1/health", "curl -q http://127.0.0.1/admin/delete", "curl -q http://127.0.0.1/health?command=run", "curl -q http://127.0.0.1/%68ealth",
 			"cat", "cat -", "cat -- /tmp/watch-target.txt", "cat /tmp/a /tmp/b", "cat /dev/stdin", "cat /proc/self/status", "cat /tmp/watch-target.txt | grep ready",
 			"gh pr view 42 --repo example/project --json state,mergedAt | jq '.state'",
 			"gh run list --limit 1 --branch main --json status | grep -q completed",
