@@ -108,9 +108,9 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 		}
 		return r
 	}
-	enable := func(r *rawBus, epoch string) {
+	setKernel := func(r *rawBus, epoch string, seq uint64, enabled bool) {
 		t.Helper()
-		if err := r.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: epoch, Seq: 1, TasksKernel: true}, nil); err != nil {
+		if err := r.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: epoch, Seq: seq, TasksKernel: enabled}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -144,22 +144,57 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 		return headers, body
 	}
 
-	enable(connect(personal, personalToken, true, &personalCalls), "personal")
-	enable(connect(team, teamToken, false, &teamCalls), "older")
-	get("/api/v1/tasks", http.StatusConflict, "")
-	get("/api/v1/tasks/revision", http.StatusConflict, "")
-	get("/api/v1/tasks/same?manager="+team, http.StatusConflict, "")
-	if personalCalls.Load() != 0 || teamCalls.Load() != 0 {
-		t.Fatal("a request was relayed without the common contract")
+	getError := func(path string, status int, code string) {
+		t.Helper()
+		_, body := get(path, status, "")
+		var failure struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(body, &failure); err != nil || failure.Code != code {
+			t.Fatalf("%s returned %s, want error %s", path, body, code)
+		}
 	}
-	get("/api/v1/tasks?manager="+personal, http.StatusOK, "")
-	if teamCalls.Load() != 0 {
-		t.Fatal("a targeted request touched the older manager")
+	readPaths := []string{"/api/v1/tasks", "/api/v1/tasks/revision"}
+	for _, path := range readPaths {
+		getError(path, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline)
+		getError(path+"?manager="+team, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline)
 	}
 
 	b := connect(team, teamToken, true, &teamCalls)
-	get("/api/v1/tasks", http.StatusConflict, "")
-	enable(b, "team")
+	a := connect(personal, personalToken, true, &personalCalls)
+	setKernel(b, "team", 1, false)
+	for _, path := range readPaths {
+		getError(path, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable)
+	}
+
+	setKernel(a, "personal", 1, true)
+	headers, body := get("/api/v1/tasks", http.StatusOK, "")
+	var mixedList assistantwire.TaskList
+	if err := json.Unmarshal(body, &mixedList); err != nil || len(mixedList.Tasks) != 2 ||
+		mixedList.Counts.Open != 1 || mixedList.Counts.Closed != 1 {
+		t.Fatalf("mixed-capability list = %s (%v)", body, err)
+	}
+	for _, row := range mixedList.Tasks {
+		if row.Manager.String() != personal {
+			t.Fatalf("mixed-capability list includes a task from %s", row.Manager)
+		}
+	}
+	mixedRevision := headers.Get(assistantwire.TaskRevisionHeader)
+	_, body = get("/api/v1/tasks/revision", http.StatusOK, "")
+	var revisionReply assistantwire.TaskRevision
+	if err := json.Unmarshal(body, &revisionReply); err != nil || mixedRevision == "" || revisionReply.Revision != mixedRevision {
+		t.Fatalf("mixed-capability revision = %s (%v), want %q", body, err, mixedRevision)
+	}
+	get("/api/v1/tasks/revision", http.StatusNotModified, mixedRevision)
+	for _, path := range readPaths {
+		get(path+"?manager="+personal, http.StatusOK, "")
+		getError(path+"?manager="+team, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable)
+	}
+	getError("/api/v1/tasks/same?manager="+team, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable)
+	if teamCalls.Load() != 0 {
+		t.Fatal("a read reached the manager with Task Kernel off")
+	}
+	setKernel(b, "team", 2, true)
 
 	// No prior list read or global to-do owner lookup is required for a cold read.
 	h.noteTodoOwner("same", personal)
@@ -169,7 +204,7 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 			t.Fatalf("wrong detail target for %s: %s", suffix, body)
 		}
 	}
-	headers, body := get("/api/v1/tasks/same/images/photo?manager="+team, http.StatusOK, "")
+	headers, body = get("/api/v1/tasks/same/images/photo?manager="+team, http.StatusOK, "")
 	if string(body) != team || headers.Get("Content-Type") != "image/png" || headers.Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("image did not preserve the selected manager's bytes and headers: %s %v", body, headers)
 	}
@@ -236,12 +271,20 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 		t.Fatalf("a Manager with read routes accepted a write: %d %s", code, raw)
 	}
 
+	teamFails.Store(false)
+	_ = a.ws.CloseNow()
+	eventually(t, 5*time.Second, "default manager offline", func() bool { return h.busConnOf(personal) == nil })
+	for _, path := range readPaths {
+		get(path, http.StatusOK, "")
+		getError(path+"?manager="+personal, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline)
+	}
+
 	targets, status := h.taskConnections([]string{team}, false)
 	if status != http.StatusOK || len(targets) != 1 {
 		t.Fatal("the capable manager was not selected")
 	}
 	var replacementCalls atomic.Int32
-	enable(connect(team, teamToken, false, &replacementCalls), "schema-only")
+	setKernel(connect(team, teamToken, false, &replacementCalls), "schema-only", 1, true)
 	h.taskReadOn(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/tasks/same", nil), targets[0])
 	if replacementCalls.Load() != 0 {
 		t.Fatal("a previously negotiated request reached a replacement without the read routes")
