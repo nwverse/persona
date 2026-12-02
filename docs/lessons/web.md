@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## Repository evidence has one identity across sources (#21008)
+
+A registered link and a PR snapshot can describe the same repository item even when their kind, computer or path
+metadata differs. Deduplicate that identity before rendering products; choose the latest dated observation and preserve
+terminal merge facts. Keep report query strings distinct. A failed image thumbnail keeps its file-preview action and
+one caption, following the existing document-card fallback, rather than exposing broken-image alternate text.
+
 ## Inbox handoff previews need their item identity across a reload (#20746)
 
 A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.

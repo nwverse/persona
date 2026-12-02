@@ -28,3 +28,15 @@ it("explains an old observation and retries a failed task-bound read", async () 
   expect(mocks.put).toHaveBeenCalledWith(expect.objectContaining({manager:"manager-a",pr_status:expect.objectContaining({state:"merged"})}));
  } finally {await act(async()=>root.unmount());host.remove();}
 });
+
+it("falls back from a failed screenshot to one caption and keeps the file action", async () => {
+ const todo:Todo={id:"demo",title:"Preview",created_at:"",updated_at:"",agents:[{machine_id:"box",session_id:"worker",linked_at:""}]};
+ const host=document.createElement("div");document.body.append(host);const root=createRoot(host);
+ try {
+  await act(async()=>root.render(<AcceptanceEvidence todo={todo} entry={{criterion:"Preview",mark:"open",artifacts:[{kind:"image",machine_id:"box",path:"/tmp/example.png",label:"Screenshot"}]}}/>));
+  await act(async()=>host.querySelector("img")!.dispatchEvent(new Event("error")));
+  expect(host.querySelector("img")).toBeNull();
+  expect(host.textContent).toBe("Screenshot");
+  expect(host.querySelector("button")).not.toBeNull();
+ } finally {await act(async()=>root.unmount());host.remove();}
+});

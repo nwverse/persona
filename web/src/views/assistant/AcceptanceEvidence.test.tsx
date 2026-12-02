@@ -79,3 +79,12 @@ it("renders drive and share evidence from linked Windows nodes", () => {
  expect(html).toContain(label);
  expect(html).toContain("new");
  });
+
+it("shows one latest repository observation when primary and additional facts overlap", () => {
+ const url="https://github.com/example/demo/pull/12";
+ const old={url,state:"open" as const,draft:false,review:"required" as const,checks:"pending" as const,conflicts:false,checked_at:"2000-01-01T00:00:00Z"};
+ const html=renderToStaticMarkup(<AcceptanceEvidence todo={{...todo,pr_status:old,other_prs:[{...old,url:`${url}/#discussion`,state:"merged",checked_at:"2026-12-02T12:00:00Z"}]}} entry={{criterion:"Delivery",mark:"open",artifacts:[{kind:"pr",url}]}}/>);
+ expect(html.match(/data-testid="acceptance-pr"/g)).toHaveLength(1);
+ expect(html).toContain("已合入");
+ expect(html).not.toContain("状态未知");
+});

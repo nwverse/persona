@@ -5,6 +5,7 @@ import { fileName, isWindowsDrivePath } from "../../lib/files";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { apiOp } from "../../lib/ops";
 import { hubHas, putTodo, useStore } from "../../lib/store";
+import { Icon } from "../../ui/icons";
 import { Button } from "../../ui/atoms";
 import { openPanel } from "../../lib/panel";
 import type { ChecklistEntry } from "../../lib/supervision";
@@ -54,7 +55,14 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
     ...(entry.evidence?.match(/https?:\/\/[^\s<>"')]+/g) ?? []),
     ...artifacts.filter((a) => a.kind === "pr").map((a) => a.url ?? ""),
   ].map(normalizedPR));
-  const facts = [todo.pr_status, ...(todo.other_prs ?? [])].filter((p) => p && urls.has(normalizedPR(p.url)));
+  const latest = new Map<string, NonNullable<Todo["pr_status"]>>();
+  for (const p of [todo.pr_status, ...(todo.other_prs ?? [])]) {
+    if (!p || !urls.has(normalizedPR(p.url))) continue;
+    const key = normalizedPR(p.url);
+    const prior = latest.get(key);
+    if (!prior || prior.state !== "merged" && (p.state === "merged" || Date.parse(p.checked_at) > Date.parse(prior.checked_at))) latest.set(key, p);
+  }
+  const facts = [...latest.values()];
   const agent = todo.agents?.find((a) => !a.dismissed_at && entry.by === `agent:${a.machine_id}/${a.session_id}`);
   return (
     <div className="flex min-w-0 flex-col gap-2 text-meta text-ink-2 select-text [overflow-wrap:anywhere]">
@@ -62,10 +70,13 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
       {agent && entry.evidence && <ReplyFiles text={entry.evidence} mid={agent.machine_id} cwd={agent.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: agent.machine_id, path: file.path, readOnly: true })} />}
       {facts.map((p) => {
         if (!p) return null;
-        const mergedArtifact = artifacts.find((a) => a.kind === "pr" && normalizedPR(a.url ?? "") === normalizedPR(p.url) && a.observed_state === "merged");
-        const known = p.state === "merged" || !!mergedArtifact || freshObservation(p.checked_at);
-        const observedAt = mergedArtifact?.observed_at || p.checked_at;
-        const state = !known ? "unknown" : p.state === "merged" || mergedArtifact ? "merged" : p.state === "closed" ? "closed" : p.conflicts ? "conflicts" : "review";
+        const observed = artifacts.filter((a) => a.kind === "pr" && normalizedPR(a.url ?? "") === normalizedPR(p.url) && a.observed_state)
+          .sort((a, b) => Number(b.observed_state === "merged") - Number(a.observed_state === "merged") || (Date.parse(b.observed_at ?? "") || 0) - (Date.parse(a.observed_at ?? "") || 0))[0];
+        const mergedArtifact = observed?.observed_state === "merged" ? observed : undefined;
+        const artifactWins = !!observed && (observed.observed_state === "merged" && p.state !== "merged" || (p.state !== "merged" || observed.observed_state === "merged") && Date.parse(observed.observed_at ?? "") > Date.parse(p.checked_at));
+        const known = p.state === "merged" || !!mergedArtifact || freshObservation(artifactWins ? observed?.observed_at : p.checked_at);
+        const observedAt = artifactWins ? observed!.observed_at! : p.checked_at;
+        const state = !known ? "unknown" : p.state === "merged" || mergedArtifact ? "merged" : artifactWins ? observed!.observed_state! : p.state === "closed" ? "closed" : p.conflicts ? "conflicts" : "review";
         return <div key={p.url} data-testid="acceptance-pr" className="flex flex-wrap gap-2">
           <a href={evidenceURL(p.url)} target="_blank" rel="noopener noreferrer" className="text-accent underline">{p.title || p.url}</a>
           <span>{t(`criterion-review.acceptance_${state}`)}</span>
@@ -80,7 +91,7 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
         if ((a.kind === "file" || a.kind === "image") && linked && a.path && (a.path.startsWith("/") || isWindowsDrivePath(a.path) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(a.path))) {
           const path = a.path;
           return <button key={i} type="button" className="touch-hit flex min-w-0 flex-col items-start gap-1 text-accent" onClick={() => openPanel({ kind: "file", mid: linked.machine_id, path, readOnly: true })}>
-            {a.kind === "image" && <img src={fileThumbURL(linked.machine_id, path)} alt={a.label || fileName(path) || ""} loading="lazy" className="h-24 max-w-full rounded-control object-contain" />}
+            {a.kind === "image" && <EvidenceThumbnail key={`${linked.machine_id}/${path}`} mid={linked.machine_id} path={path} label={a.label || fileName(path) || ""} />}
             <span>{a.label || fileName(path)}</span>
           </button>;
         }
@@ -99,4 +110,10 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
       })}
     </div>
   );
+}
+
+/** Keep the preview action and its single caption when a thumbnail is unavailable. */
+function EvidenceThumbnail({ mid, path, label }: { mid: string; path: string; label: string }) {
+  const [failed, setFailed] = useState(false);
+  return failed ? <Icon name="image" size={16} className="text-ink-3" /> : <img src={fileThumbURL(mid, path)} alt={label} loading="lazy" onError={() => setFailed(true)} className="h-24 max-w-full rounded-control object-contain" />;
 }

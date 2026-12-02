@@ -43,3 +43,26 @@ it("shows a zero-criteria goal with products without fabricating acceptance prog
  expect(html).not.toMatch(/0\/1|1\/1|已满足|当前核对/);
  expect(registeredTaskArtifacts(todo)).toHaveLength(2);
 });
+
+it("deduplicates repository snapshots across kind, node and source using the latest observation", () => {
+ const url="https://github.com/example/demo/pull/12";
+ const artifacts=registeredTaskArtifacts({...base,supervision:{supervisor:"main",criteria:[{criterion:"Delivery",state:"met",artifacts:[
+  {kind:"url",url,label:"Old title",machine_id:"old",observed_at:"2026-11-30T00:00:00Z"},
+  {kind:"pr",url:`${url}/?snapshot=1`,label:"Latest title",observed_state:"merged",observed_at:"2026-12-02T00:00:00Z"},
+ ]}]}});
+ expect(artifacts).toHaveLength(1);
+ expect(artifacts[0].label).toBe("Latest title");
+ const todo:Todo={...base,supervision:{supervisor:"main",criteria:[{criterion:"Delivery",state:"met",artifacts}]},pr_status:{url,state:"merged",draft:false,checks:"success",review:"approved",conflicts:false,checked_at:"2026-12-02T01:00:00Z"}};
+ const html=renderToStaticMarkup(<TaskDeliverables todo={todo}/>);
+ expect(html.match(/data-testid="acceptance-pr"/g)).toHaveLength(1);
+ expect(html.match(/href="https:\/\/github.com\/example\/demo\/pull\/12"/g)).toHaveLength(1);
+ expect(html).not.toContain("状态未知");
+ expect(html).not.toContain("Old title");
+ expect(html).toContain('dateTime="2026-12-02T01:00:00Z"');
+});
+
+it("deduplicates issue links without collapsing distinct report URLs", () => {
+ const url="https://github.com/example/demo/issues/42";
+ const artifacts=registeredTaskArtifacts({...base,supervision:{supervisor:"main",criteria:[{criterion:"Report",state:"met",artifacts:[{kind:"url",url,machine_id:"first"},{kind:"url",url:`${url}/#comment`,machine_id:"second"}]}]}});
+ expect(artifacts).toHaveLength(1);
+});
