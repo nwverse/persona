@@ -37,6 +37,7 @@
   "price_cache_write_5m": "5 min",
   "price_cache_write_1h": "1 hour",
   "price_unknown": "Price unknown",
+  "price_source_openrouter": "Reference price from OpenRouter",
   "configure": "Configure models",
   "presets": "Presets",
   "how_to_fix": "How to fix",

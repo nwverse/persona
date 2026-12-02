@@ -18,7 +18,8 @@ export function speedLabel({ id, name }: SpeedOption): string {
   return name || id;
 }
 
-/** The catalog's reference price in USD per one million tokens; absent means unknown, not free. */
+/** A model's reference price in USD per one million tokens, the built-in catalog's or the hub's reference list's
+ *  (`source`); absent means unknown, not free. */
 export interface PanelPrice {
   input: number;
   output: number;
@@ -26,6 +27,9 @@ export interface PanelPrice {
   /** A 5-minute cache write; `cache_write_1h` a 1-hour one (absent: `cache_write`'s price). */
   cache_write?: number;
   cache_write_1h?: number;
+  /** Where a price that is not the built-in catalog's comes from (proto.PriceSource): "openrouter", the hub's reference
+   *  price list; absent: the built-in catalog (an older hub's every price). A newer hub may name another. */
+  source?: "openrouter" | (string & {});
 }
 
 /** One model of a provider, as the panel shows and picks it. */
@@ -51,7 +55,8 @@ export interface PanelModel {
   speeds?: readonly SpeedOption[];
   /** Context window in tokens, when known. */
   context?: number;
-  /** Exact catalog reference price, when known: a row says input / output, the details the whole breakdown. */
+  /** Its reference price (the catalog's, else the hub's reference list's), when known: a row says input / output, the
+   *  details the whole breakdown. */
   price?: PanelPrice;
   /** A model ID typed before for this provider (#1644): listed after the provider's own models, can be forgotten. */
   custom?: boolean;

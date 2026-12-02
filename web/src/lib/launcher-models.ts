@@ -41,7 +41,8 @@ export interface AgentModel {
   /** An ID the user typed before that ran here, remembered on the hub for this computer and launcher (#1644): listed
    *  after the agent's own, most recent first, with no efforts (not known). It can be forgotten. */
   custom?: boolean;
-  /** Exact catalog reference price in USD per one million tokens, when the hub knows it. */
+  /** Reference price in USD per one million tokens, when the hub knows it: the built-in catalog's exact entry's, else
+   *  the hub's reference list's (`source`). */
   price?: PanelPrice;
   /** The other spellings the hub folded into this row: they run the same model with the same context window here (Claude
    *  Code's tier aliases on a gateway whose tiers name one model, #10365). Each still picks this row (`listedModel`). */

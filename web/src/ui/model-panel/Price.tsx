@@ -1,8 +1,9 @@
 // A model's reference price in the model panel (docs/web/web.md "Quota and prices"), in figures: a row says input /
 // output per one million tokens ("$4 / $20", in words for its tooltip and a screen reader) in the room its name and
-// buttons leave; the details (the columns' effort column, the setup flyout) list every figure the price states, or say
-// that the price is unknown. A provider's Default row stands for whatever the provider runs, not a model of its own, so
-// it says nothing about a price.
+// buttons leave; the details (the columns' effort column, the setup flyout) list every figure the price states, and
+// where it comes from when that is not the built-in catalog (the hub's reference list), or say that the price is
+// unknown. A provider's Default row stands for whatever the provider runs, not a model of its own, so it says nothing
+// about a price.
 import { Fragment } from "react";
 import { t } from "../../i18n";
 import { knownPrice, priceAmount, priceLines, priceShort, type PanelModel, type PanelPrice, type PriceLine, type PriceLineKind } from "../../lib/model-panel";
@@ -66,6 +67,18 @@ export function PriceDetails({ model, className }: { model: PanelModel; classNam
           <PriceList lines={lines.slice(at + 1)} indent />
         </>
       )}
+      <PriceSource source={price.source} />
+    </div>
+  );
+}
+
+/** Where the figures come from when they are not the built-in catalog's: the hub's reference list. The catalog's (no
+ *  source) say nothing more, as before the list, and a source this app does not know says nothing rather than guess. */
+function PriceSource({ source }: { source?: PanelPrice["source"] }) {
+  if (source !== "openrouter") return null;
+  return (
+    <div data-price-source={source} className="pt-0.5 text-ink-3">
+      {t("ui-modelpanel.price_source_openrouter")}
     </div>
   );
 }

@@ -37,6 +37,7 @@
   "price_cache_write_5m": "5 分钟",
   "price_cache_write_1h": "1 小时",
   "price_unknown": "价格未知",
+  "price_source_openrouter": "来自 OpenRouter 的参考价",
   "configure": "配置模型",
   "presets": "预设",
   "how_to_fix": "如何修复",

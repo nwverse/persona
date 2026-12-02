@@ -301,6 +301,8 @@ describe("the model panel", () => {
     expect(heading.nextElementSibling?.tagName).toBe("DL");
     expect([...heading.nextElementSibling!.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["5 分钟", "1 小时"]);
     for (const dl of details.querySelectorAll("dl")) expect(dl.querySelectorAll("dt").length).toBe(dl.querySelectorAll("dd").length);
+    // a price without a source is the built-in catalog's, and says nothing more than before there was another source
+    expect(details.querySelector("[data-price-source]")).toBeNull();
     act(() => row("Unknown").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
     await flush();
     expect(flyout()!.querySelector("[data-model-price]")).toBeNull();

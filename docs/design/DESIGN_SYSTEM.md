@@ -1900,9 +1900,11 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   rule, outside the levels' group) list **Per 1M tokens** and one figure a line as a definition list: the term in
   `ink-3`, the amount right-aligned in `ink` at medium weight with tabular numerals, all `text-label`; cache writes that
   cost differently for 5 minutes and 1 hour are a heading in `ink-3` over a list of their own, its terms indented
-  12 px. An unknown price draws no figure on the row and says **Price unknown** in `ink-3` in the details; no tier,
-  mark or placeholder figure stands in for it. Why figures rather than the earlier one to three `$` marks: the marks
-  said neither what a model costs nor what they counted (`docs/web/web.md` "Quota and prices").
+  12 px; a price that is not the built-in catalog's ends with a line in `ink-3` saying where it comes from ("Reference
+  price from OpenRouter"; the catalog's add nothing). An unknown price draws no figure on the row and says **Price
+  unknown** in `ink-3` in the details; no tier, mark or placeholder figure stands in for it. Why figures rather than
+  the earlier one to three `$` marks: the marks said neither what a model costs nor what they counted
+  (`docs/web/web.md` "Quota and prices").
 - Header strip (Persona chats, #5033, `PickStrip` in `web/src/views/chat/AssistantModelPanel.tsx`): one line above the
   search, 14 px side and 8 px vertical padding, a `line` rule below, 12 px `ink-2` text that truncates. It says where the
   chat's setup comes from in plain words ("Following the default · …", "Picked for this chat · …", "For this new chat ·

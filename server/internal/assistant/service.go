@@ -110,6 +110,9 @@ type Service struct {
 	botmuxOwnerPush botmuxOwnerPush // the BotMux Owner Union ID's pushes to the nodes (agents_botmux_owner.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
+	// refPrices: the reference price list for models the built-in catalog does not list, off unless configured
+	// (model_price_reference.go).
+	refPrices referencePrices
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
 	sendFanout         sendFanout
 	logical            logicalDeviceState

@@ -737,10 +737,7 @@ func (s *Service) askLauncherModels(ctx context.Context, machine, name string, r
 		if m.Resolved != "" {
 			id = m.Resolved
 		}
-		res.Models[i].Price = nil
-		if c, ok := catalogModel(id); ok && c.InheritedFrom == "" {
-			res.Models[i].Price = c.Price
-		}
+		res.Models[i].Price = s.listPrice(id) // the catalog's, else the reference list's (model_price_reference.go)
 		if claude && len(m.Efforts) == 0 && !m.Custom && !savedModelForEffort(saved, m).NoEffort {
 			res.Models[i].Efforts = catalogClaudeEfforts(id)
 		}

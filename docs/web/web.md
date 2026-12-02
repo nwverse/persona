@@ -2976,7 +2976,11 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   words in its tooltip and to a screen reader), and the model's details, the flyout and the columns' effort column
   under the levels (after the levels' group, not in it), list **Per 1M tokens** with Input, Output, Cache read and
   Cache write where the price states them (where a 1-hour cache write costs other than a 5-minute one, Cache write is
-  a heading over a list of its own, a line for each). The row's figures give way first: they take only the room the
+  a heading over a list of its own, a line for each). A model the catalog does not list, or lists only by an earlier
+  generation's values, takes the hub's reference list's price where the hub reads one (off by default,
+  `price.source` `openrouter`, `docs/integrations/launchers.md` "Reference prices"), said the same way, its details
+  ending with **Reference price from OpenRouter**; the catalog's prices add no such line, as before that list, and a
+  source the app does not know says nothing. The row's figures give way first: they take only the room the
   name, its marks and the row's buttons leave, so a name is never cut short for them, and where they don't fit whole
   they are not drawn at all rather than cut (New Agent's two columns, where a row also names its route, often have no
   room for them; the effort column beside the list says them for the model picked, the flyout on a narrow screen).
@@ -3105,7 +3109,7 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
 - **Deviations from Cindy**: provider marks are the mark of the Agent each launcher runs (Persona has no model-vendor
   logos, #5497), so launchers of one Agent share its mark and each launcher summary names its launcher; quota is drawn
   only where the existing launcher answer supplies it; a model's price is its figures per one million tokens where the
-  exact catalog entry supplies them, in place of Cindy's price tier ("Quota and prices": a tier said neither what a
+  exact catalog entry (or the hub's reference list) supplies them, in place of Cindy's price tier ("Quota and prices": a tier said neither what a
   model costs nor what it counted), and where there is none the model's details say **Price unknown**, where the
   panel's first prices drew nothing, so a missing price is not read as a free one or as a detail left out; ↑↓ also
   move between rows; a pending switch to

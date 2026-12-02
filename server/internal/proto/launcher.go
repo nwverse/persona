@@ -224,7 +224,17 @@ type ModelPrice struct {
 	// CacheWrite: a 5-minute cache write; CacheWrite1h a 1-hour one (absent: CacheWrite's price, as cindy prices it).
 	CacheWrite   *float64 `json:"cache_write,omitempty"`
 	CacheWrite1h *float64 `json:"cache_write_1h,omitempty"`
+	// Source: where a price that is not the built-in catalog's comes from; absent: the built-in catalog (a reader from
+	// before it took every price as the catalog's). Only a model list sets it (assistant/model_price_reference.go).
+	Source PriceSource `json:"source,omitempty"`
 }
+
+// PriceSource names where a ModelPrice comes from when it is not the built-in catalog.
+type PriceSource string
+
+// PriceSourceOpenRouter: the hub's reference price list, OpenRouter's public model list or a mirror of it, for a model
+// the built-in catalog does not list (docs/integrations/launchers.md "Reference prices").
+const PriceSourceOpenRouter PriceSource = "openrouter"
 
 // AgentModel is one model of the list: Claude Code's initialize, Codex's model/list.
 type AgentModel struct {
@@ -247,7 +257,9 @@ type AgentModel struct {
 	// and launcher after it ran (#1644, assistant/models_custom.go); listed after the agent's own, most recent first.
 	// Its efforts are not known, so none are given.
 	Custom bool `json:"custom,omitempty"`
-	// Price is the built-in catalog's exact-entry reference price; nil when unknown or inherited from another model.
+	// Price is the built-in catalog's exact-entry reference price (nil where that entry has none, on purpose); for a
+	// model the catalog does not list, where the hub reads a reference price list, that list's (Source says so). Never
+	// inherited from another model.
 	Price *ModelPrice `json:"price,omitempty"`
 	// Aliases: the other spellings the manager folded into this row because they run the same model with the same
 	// context window on this launcher (Claude Code's tier aliases on a gateway whose tiers name one model, #10365,

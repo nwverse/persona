@@ -102,14 +102,15 @@ describe("the model panel's columns", () => {
     expect(side("claude").querySelector("[data-panel-axis-reason]")?.textContent).toContain("needs a new conversation");
   });
 
-  it("says what the model picked costs under its levels, in figures, and an unknown price as unknown", async () => {
+  it("says what the model picked costs under its levels, in figures and where they come from, and an unknown price as unknown", async () => {
     const priced: PanelProvider = {
       id: "codex",
       name: "codex",
       engine: "codex",
       models: [
-        { id: "gpt-5.5", name: "GPT 5.5", efforts: ["low", "high"], price: { input: 2, output: 10, cache_read: 0.2 } },
+        { id: "gpt-5.5", name: "GPT 5.5", efforts: ["low", "high"], price: { input: 2, output: 10, cache_read: 0.2, source: "openrouter" } },
         { id: "mystery", name: "Mystery", efforts: [] },
+        { id: "nearby", name: "Nearby", efforts: [], price: { input: 1, output: 2, source: "elsewhere" } },
       ],
     };
     act(() =>
@@ -128,10 +129,17 @@ describe("the model panel's columns", () => {
     expect(group.querySelectorAll("[data-panel-level]")).toHaveLength(2);
     expect(details.closest('[role="group"]')).toBeNull();
     expect(group.nextElementSibling).toBe(details);
+    // the hub's reference list says so; the row's figures are the same either way
+    expect(details.querySelector("[data-price-source]")?.textContent).toBe("来自 OpenRouter 的参考价");
     act(() => rows()[1].click());
     await flush();
     expect(column.querySelector("[data-model-price]")).toBeNull();
     expect(column.querySelector("[data-price-unknown]")?.textContent).toBe("价格未知");
+    // a source this app does not know: the figures, and no guess at where they come from
+    act(() => rows().find((r) => r.dataset.panelRow === "model:codex\nnearby")!.click());
+    await flush();
+    expect([...column.querySelectorAll("[data-model-price] dd")].map((d) => d.textContent)).toEqual(["$1", "$2"]);
+    expect(column.querySelector("[data-price-source]")).toBeNull();
   });
 
   it("draws no price in a Persona chat's columns", async () => {
