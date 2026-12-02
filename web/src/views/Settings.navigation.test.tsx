@@ -68,9 +68,17 @@ vi.mock("./settings/KnowledgeSelection", () => ({
 }));
 vi.mock("./settings/TranslationSettings", () => ({ TranslationSettings: () => <div data-page="translation" /> }));
 vi.mock("./settings/AssistantSettings", () => ({
-  AssistantSettings: () => (
-    <div data-page="persona">
+  AssistantSettings: ({ manager, revealAnchor }: { manager?: string; revealAnchor?: string | null }) => (
+    <div data-page="persona" data-manager={manager ?? ""} data-reveal-anchor={revealAnchor ?? ""}>
+      <div data-settings-row="default-permissions" />
       <section data-settings-group="repositories"><div /></section>
+    </div>
+  ),
+}));
+vi.mock("./settings/Labs", () => ({
+  LabsSettings: () => (
+    <div data-page="labs">
+      <div data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel" />
     </div>
   ),
 }));
@@ -1463,5 +1471,30 @@ describe("Settings category navigation", () => {
     expect(host.querySelector('[data-page="persona"]')).not.toBeNull();
     expect(host.querySelector('[data-page="task-workspace-settings"]')).toBeNull();
     expect([...host.querySelectorAll("nav button")].some((b) => b.textContent?.includes("Task Workspace"))).toBe(false);
+  });
+
+  it("scrolls and highlights core tab raw hash anchors for persona#default-permissions and labs#configuration-assistant-tasks-kernel-tasks_kernel", async () => {
+    const scrolled: Element[] = [];
+    Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this); };
+
+    // 1. Permission shortcut from Task Workspace settings lands on persona#default-permissions with manager preserved
+    await mount("/settings?tab=persona&manager=work#default-permissions");
+    await act(async () => { await Promise.resolve(); });
+    const persona = host.querySelector<HTMLElement>('[data-page="persona"]')!;
+    expect(persona.getAttribute("data-manager")).toBe("work");
+    expect(persona.getAttribute("data-reveal-anchor")).toBe("default-permissions");
+    const permRow = host.querySelector<HTMLElement>('[data-settings-row="default-permissions"]')!;
+    expect(scrolled).toContain(permRow);
+    expect(permRow.style.boxShadow).toContain("var(--accent)");
+
+    // 2. Labs enablement CTA lands on the tasks_kernel switch row
+    scrolled.length = 0;
+    await act(async () => root.render(null));
+    await mount("/settings?tab=labs#configuration-assistant-tasks-kernel-tasks_kernel");
+    await act(async () => { await Promise.resolve(); });
+    const labsRow = host.querySelector<HTMLElement>('[data-settings-row="configuration-assistant-tasks-kernel-tasks_kernel"]')!;
+    expect(labsRow).not.toBeNull();
+    expect(scrolled).toContain(labsRow);
+    expect(labsRow.style.boxShadow).toContain("var(--accent)");
   });
 });

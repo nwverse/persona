@@ -271,8 +271,13 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     }
   }), []);
   const advancedChild = isAdvancedHubTab(tab);
-  const linkedManager = at.section === "repositories" || at.section === "knowledge-items" || isAssistantModuleTab(tab)
-    ? new URLSearchParams(canonical.search).get("manager") ?? undefined : undefined;
+  const rawHashAnchor = canonical.hash.startsWith("#") ? canonical.hash.slice(1) : "";
+  const linkedManager =
+    at.section === "repositories"
+    || at.section === "knowledge-items"
+    || (tab === "persona" && rawHashAnchor === "default-permissions")
+    || isAssistantModuleTab(tab)
+      ? new URLSearchParams(canonical.search).get("manager") ?? undefined : undefined;
   const taskWorkspaceOn = moduleOn("task-workspace");
   const repoDeepLink = taskWorkspaceOn && !restoreHref && !redirect && !unavailable && at.tab === "persona" && at.section === "repositories";
   const otherRepoManager = repoDeepLink && linkedManager && !sameManager(linkedManager, targetManager) ? linkedManager : undefined;
@@ -347,9 +352,9 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       writeLastSettingsPage(address.path, search, picked, address.hash);
     }
   }, [address, at.tab, listed, picked, settled]);
-  const rawHashAnchor = canonical.hash.startsWith("#") ? canonical.hash.slice(1) : "";
   useEffect(() => {
-    const targetAnchor = at.section ?? ((tab === "integrations" || !isCoreTab(tab)) && rawHashAnchor ? rawHashAnchor : null);
+    const validRawHash = rawHashAnchor && /^[A-Za-z0-9_-]+$/.test(rawHashAnchor) ? rawHashAnchor : null;
+    const targetAnchor = at.section ?? validRawHash;
     if (!targetAnchor || listed) return;
     const section = at.section ? document.getElementById(`settings-${at.section}`) : null;
     if (!section) {

@@ -243,4 +243,19 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
     expect(host.querySelector('[data-settings-group="repositories"]')).not.toBeNull();
     expect(host.querySelector('[data-task-workspace-enable-cta]')).not.toBeNull();
   });
+
+  it("focuses the default-permissions select when revealed via #default-permissions", async () => {
+    stubAssistantFetch({ tasks_kernel: true });
+    Object.assign(getState(), {
+      loaded: true,
+      features: [MODULES_FEATURE, "module.task-workspace"],
+    });
+
+    act(() => root.render(<AssistantSettings revealAnchor="default-permissions" />));
+    await flush();
+
+    const select = host.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
+    expect(select).not.toBeNull();
+    expect(document.activeElement).toBe(select);
+  });
 });

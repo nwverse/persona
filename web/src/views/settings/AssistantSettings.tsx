@@ -271,6 +271,18 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   useEffect(() => {
     if (revealAnchor && ADVANCED_AUTOMATION_ANCHORS.has(revealAnchor)) setAdvancedOpen(true);
   }, [revealAnchor]);
+  const focusedPermissionsAnchor = useRef(false);
+  useEffect(() => {
+    if (revealAnchor !== "default-permissions") {
+      focusedPermissionsAnchor.current = false;
+      return;
+    }
+    if (!info || info.manager !== manager || focusedPermissionsAnchor.current) return;
+    const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
+    if (!select) return;
+    focusedPermissionsAnchor.current = true;
+    select.focus({ preventScroll: true });
+  }, [revealAnchor, info, manager]);
   const [startBusy, setStartBusy] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
