@@ -256,7 +256,7 @@ func TestNodeAgyIdleRetryStateRoundTrip(t *testing.T) {
 		{"null", "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wire := map[string]any{"launcher": "agy", "cwd": "/example/proj"}
+			wire := map[string]any{"launcher": "agy", "cwd": "/example/proj", "guest_room_id": "example-room"}
 			if tc.raw != "" {
 				wire["agy_idle_retry"] = json.RawMessage(tc.raw)
 			}
@@ -300,6 +300,9 @@ func TestNodeAgyIdleRetryStateRoundTrip(t *testing.T) {
 			got, ok := sessions["example-agy"]
 			if !ok {
 				t.Fatal("missing node session after PutNodeSession")
+			}
+			if got.GuestRoomID != "example-room" {
+				t.Fatalf("guest room lost beside retry state: %q", got.GuestRoomID)
 			}
 			out, err := json.Marshal(got)
 			if err != nil {
