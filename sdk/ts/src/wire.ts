@@ -5362,6 +5362,7 @@ export interface ConnectorInboxThing {
   label?: string;
   title?: string;
   sender?: string;
+  preview_media?: ConnectorThreadMedia[];
   preview?: string;
   /** The thread as text, for triage, drafting and the AI twin. */
   context?: string;
