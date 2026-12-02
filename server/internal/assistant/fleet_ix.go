@@ -176,6 +176,13 @@ func (s *Service) announce(ix proto.Interaction) {
 		s.tell(ix)
 		return
 	}
+	// The owner switched on "Agents' cards come straight to me" (#20354): announce an ordinary Agent's
+	// non-private card to the owner at once, stamping its subscribed ledger source for non-six-class cards.
+	if !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix) {
+		s.stampOwnerAgentCard(ix)
+		s.tell(ix)
+		return
+	}
 	if s.routeAsk(ix) {
 		return
 	}
@@ -2021,7 +2028,7 @@ func (s *Service) finished(p *pending) {
 		s.clearOwnerQuestionRing(ix)
 	}
 	if v, ok := s.cardAsks.Load(ix.ID); ok {
-		if src, _ := v.(string); src == cardOwnerTurnQuestion {
+		if src, _ := v.(string); src == cardOwnerTurnQuestion || src == cardAgentCardsToOwner {
 			s.cardAsks.Delete(ix.ID)
 		}
 	}

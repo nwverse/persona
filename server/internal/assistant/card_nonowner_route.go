@@ -118,18 +118,23 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	// Keep the explicit bot write-approval route; supervising read-only approvals
 	// use the same accountable internal route as every other internal source.
 	if src == cardAgentPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
-		return false
+		s.showInteractiveOwnerPermission(ix)
+		return true
 	}
-	// Keep interactive side-chat approvals immediately answerable by the owner (#17771).
+	// Keep interactive side-chat approvals immediately answerable by the owner (#17771),
+	// without delegating to a reviewer and without pushing the owner's phone as category 0 (#20947).
 	// Unattended Assistant runs instead use the same reviewer authority as activeInternalCard.
 	if src == cardAgentPermission && ix.Kind == proto.IxPermission && !cfg.supervisorConversation(ix.SessionID) && !unattended {
 		if c, err := s.assistantConversation(ctx, ix.SessionID); err == nil && c.Assistant {
-			return false
+			s.showInteractiveOwnerPermission(ix)
+			return true
 		}
 	}
-	// The owner started the supervising conversation's turn: its approval is theirs at once (#18719).
+	// The owner started the supervising conversation's turn: its ordinary approval is theirs at once
+	// in the app without a phone push (#18719, #20947).
 	if cfg.supervisorConversation(ix.SessionID) && s.ownerStartedSupervisorPermission(ctx, ix) {
-		return false
+		s.showInteractiveOwnerPermission(ix)
+		return true
 	}
 	if s.wasEscalated(ctx, ix) {
 		return false
@@ -138,7 +143,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	if to == "" || home == "" || to == ix.SessionID {
 		// Legacy node questions outside the five manager-owned sources keep
 		// their manual-session fallback when Assistant has not been configured.
-		if src == cardAgentQuestion && ix.ToolName != "ask_user" && to != ix.SessionID {
+		if src == cardAgentQuestion && ix.ToolName != "ask_user" && (to == "" || to != ix.SessionID) {
 			return false
 		}
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src})
@@ -215,6 +220,31 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		"id":     ix.ID,
 	})
 	return true
+}
+
+// showInteractiveOwnerPermission puts an owner-present interactive Assistant conversation's ordinary
+// tool permission on the apps with Allow/Deny immediately (and announces it to channels such as direct
+// bot chat), without delegating it to a reviewer and without pushing the owner's phone as category 0
+// (#20947). Genuine six-class permissions never enter handNonOwnerCard and keep their classified push.
+func (s *Service) showInteractiveOwnerPermission(ix proto.Interaction) {
+	s.fleet.mu.Lock()
+	p := s.fleet.interactions[ix.ID]
+	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		s.fleet.mu.Unlock()
+		return
+	}
+	p.route, p.ix.Delegating = nil, false
+	shown := p.ix
+	s.fleet.mu.Unlock()
+	shown = s.tellApps(shown)
+	if s.directoryHiddenSession(shown.MachineID, shown.SessionID) {
+		return
+	}
+	if s.quietSession(shown.MachineID, shown.SessionID) {
+		go s.InteractionRaised(context.Background(), InteractionRaised{Interaction: shown})
+		return
+	}
+	s.tellUser(shown, false)
 }
 
 // outboundCardTarget reads the bound address and open to-do metadata for an internal review.

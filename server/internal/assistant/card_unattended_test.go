@@ -185,8 +185,10 @@ func TestScheduledConversationOwnerTurnKeepsImmediateApproval(t *testing.T) {
 			e.s.origins.loaded, e.s.origins.m = false, nil
 			e.s.origins.mu.Unlock()
 			done := e.raise(ix)
-			if e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 1 {
-				t.Fatalf("historical routine binding captured the owner turn: pushes=%d", e.pushesOf(ix.ID))
+			waitFor(t, "card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
+			e.settle()
+			if e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
+				t.Fatalf("historical routine binding captured or pushed the owner turn: delegating=%v pushes=%d", e.lastShown(ix.ID).Delegating, e.pushesOf(ix.ID))
 			}
 			if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": ix.MachineID,
 				"session_id": ix.SessionID, "interaction_id": ix.ID, "allow": true}); err == nil {
@@ -277,8 +279,10 @@ func TestInteractiveAssistantPermissionStillBelongsToOwner(t *testing.T) {
 				e.s.originSet(context.Background(), "mac", ix.SessionID, OriginTask, "task_elsewhere", "")
 			}
 			done := e.raise(ix)
-			if e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 1 {
-				t.Fatalf("interactive side-chat behavior changed: pushes=%d", e.pushesOf(ix.ID))
+			waitFor(t, "card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
+			e.settle()
+			if e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
+				t.Fatalf("interactive side-chat behavior changed: delegating=%v pushes=%d", e.lastShown(ix.ID).Delegating, e.pushesOf(ix.ID))
 			}
 			if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": ix.MachineID,
 				"session_id": ix.SessionID, "interaction_id": ix.ID, "allow": true}); err == nil {
