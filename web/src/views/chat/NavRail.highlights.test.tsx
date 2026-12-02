@@ -186,4 +186,63 @@ describe("NavRail timeline highlights", () => {
     expect(closed).toHaveBeenCalledOnce();
     expect(jumped).toEqual(["seg:5"]);
   });
+
+  it("shows one-click Star / Unstar in the preview card and drawer only when timeline_highlights is enabled", async () => {
+    const toggled: string[] = [];
+    const jumped: string[] = [];
+    const turnStar = (tick: NavRailTick) => ({
+      starred: Boolean(tick.marks?.includes("starred")),
+      pending: false,
+      disabled: false,
+      toggle: () => { toggled.push(tick.id); },
+    });
+
+    // When highlights is off, even if turnStar is passed, zero star button appears in the preview card.
+    act(() => root.render(
+      <NavRail ticks={mixedTicks} total={5} scroller={scrollerWith(1000, 600)} onJump={(id) => { jumped.push(id); }} reset="off-star" highlights={false} turnStar={turnStar} />,
+    ));
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('button[data-tick="0"]')!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    expect(host.querySelector("[data-nav-preview]")).not.toBeNull();
+    expect(host.querySelector("[data-nav-preview-star]")).toBeNull();
+
+    // When highlights is on, hovering a turn exposes Star / Unstar without jumping on click or Enter.
+    act(() => root.render(
+      <NavRail ticks={mixedTicks} total={5} scroller={scrollerWith(1000, 600)} onJump={(id) => { jumped.push(id); }} reset="on-star" highlights turnStar={turnStar} />,
+    ));
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('button[data-tick="2"]')!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    const starBtn = host.querySelector<HTMLButtonElement>("[data-nav-preview-star]")!;
+    expect(starBtn).not.toBeNull();
+    expect(starBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(starBtn.getAttribute("aria-label")).toBe(t("chat-navrail.star_turn"));
+    act(() => starBtn.click());
+    expect(toggled).toEqual(["seg:3"]);
+    expect(jumped).toEqual([]);
+    // Enter on the focused star button must not trigger rail jump; Escape dismisses the preview.
+    act(() => starBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(jumped).toEqual([]);
+    act(() => starBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(host.querySelector("[data-nav-preview]")).toBeNull();
+
+    // Hovering an already-starred tick shows aria-pressed="true" and Remove star label.
+    act(() => host.querySelector<HTMLButtonElement>('[data-highlight-primary="starred"]')!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    const unstarBtn = host.querySelector<HTMLButtonElement>("[data-nav-preview-star]")!;
+    expect(unstarBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(unstarBtn.getAttribute("aria-label")).toBe(t("chat-navrail.unstar_turn"));
+
+    // Drawer renders sibling star buttons (not nested inside jump button) that toggle without closing or jumping.
+    const closed = vi.fn();
+    act(() => root.render(
+      <TimelineHighlightsDrawer open onClose={closed} ticks={mixedTicks} onJump={(id) => { jumped.push(id); }} turnStar={turnStar} />,
+    ));
+    const drawerStar = host.querySelector<HTMLButtonElement>('[data-drawer-star="seg:4"]')!;
+    expect(drawerStar).not.toBeNull();
+    expect(drawerStar.closest("[data-drawer-turn]")).toBeNull();
+    expect(drawerStar.getAttribute("aria-pressed")).toBe("true");
+    act(() => drawerStar.click());
+    expect(toggled).toEqual(["seg:3", "seg:4"]);
+    expect(closed).not.toHaveBeenCalled();
+    expect(jumped).toEqual([]);
+  });
 });

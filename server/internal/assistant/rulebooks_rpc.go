@@ -64,10 +64,12 @@ func (s *Service) ruleEntriesDB() ruleEntriesStore {
 	return st
 }
 
-// rulebookWriter is who makes a managed write: the extension, and whether the owner made it on its app screen.
+// rulebookWriter is who makes a managed write: the extension, and whether the owner made it on its app screen, or the
+// conversation whose writer role the hub checked (session).
 type rulebookWriter struct {
 	extension string
 	owner     bool
+	session   string
 }
 
 // rulebookWriterFor checks that the write may be made to cfg: by the owner on the extension's app screen (the
@@ -82,7 +84,7 @@ func (s *Service) rulebookWriterFor(ctx context.Context, method string, cfg assi
 		return rulebookWriter{extension: ext, owner: true}, nil
 	}
 	if s.rulebookWriterRole(ctx, cfg, callerSession) {
-		return rulebookWriter{extension: ext}, nil
+		return rulebookWriter{extension: ext, session: strings.TrimSpace(callerSession)}, nil
 	}
 	return rulebookWriter{}, &rpc.Error{Code: "permission_denied", Message: method + ": rulebook " + cfg.Slug + " takes this write only from the owner on the app screen or a conversation of its writer roles"}
 }
@@ -120,6 +122,19 @@ func (s *Service) rulebookWriterRole(ctx context.Context, cfg assistantwire.Rule
 		}
 	}
 	return false
+}
+
+// rulebookWriterCheck says whether conversation holds one of the writer roles of the rulebook slug names, which the
+// owner set up (assistantwire.MethodRulebookWriterCheck). The extension manager's write gate asks it before letting a
+// connector action whose only effect is that rulebook's ledger run without a card; the write itself is checked again
+// when the extension relays it (rulebookWriterFor). Fails closed.
+func (s *Service) rulebookWriterCheck(ctx context.Context, slug, conversation string) bool {
+	slug, conversation = strings.TrimSpace(slug), strings.TrimSpace(conversation)
+	if slug == "" || conversation == "" {
+		return false
+	}
+	cfg, ok := s.rulebook(ctx, slug)
+	return ok && s.rulebookWriterRole(ctx, cfg, conversation)
 }
 
 // managedRule is the rulebook e belongs to, when it is a rule of a rulebook the owner set up (E8: the write scope
@@ -278,6 +293,9 @@ func (s *Service) stampRulebookWriter(e *proto.AssistantEntry, w rulebookWriter,
 	}
 	e.By, e.Trust = "enkeep", "agent"
 	e.Source.UI = ""
+	if w.session != "" { // the conversation whose writer role the hub checked: who wrote it, kept with the entry
+		e.Source.Session = w.session
+	}
 }
 
 // rulebookScope is the scope a rulebook's entry is stored with: the entry's own where it names one, else the rulebook's,

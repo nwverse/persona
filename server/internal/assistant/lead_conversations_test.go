@@ -330,7 +330,7 @@ func TestLeadersApprovalComparesTheWholeList(t *testing.T) {
 			owner()
 			// The card's text alone does not show the change: it is what the same proposal reads now.
 			v, _ := json.Marshal(value)
-			if fresh, err := s.setLeaders(ctx, v); err != nil || fresh.apply == nil || fresh.card(s.lang(ctx)) != q.Summary {
+			if fresh, err := s.setLeaders(ctx, v); err != nil || fresh.apply == nil || fresh.card(s.lang(ctx)) != cardChange(q.Summary) {
 				t.Fatalf("the card text differs, so this does not test the whole-list comparison: %v", err)
 			}
 		}

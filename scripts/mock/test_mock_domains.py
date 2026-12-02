@@ -95,8 +95,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(events, [])
         send("POST", "/import/preview", dict(bundle, messages=[message, message]), status=400)
         item = {"machine_id": "box", "session_id": "example", "item_id": "example-message",
-                "conversation": "agent", "role": "user", "text": "Newer saved words"}
-        send("POST", body=item)
+                "conversation": "agent", "role": "user", "text": "Newer saved words", "seq": 17}
+        created = send("POST", body=item)["star"]
+        self.assertEqual(created["seq"], 17)
+        refs = send("GET", "?index=1")["refs"]
+        self.assertEqual(refs[0]["seq"], 17)
+        send("POST", body=dict(item, item_id="bad-seq", seq=-1), status=400)
         send("POST", "/import", dict(bundle, revision=first["revision"]), status=409)
 
         fresh = send("POST", "/import/preview", bundle)

@@ -23,6 +23,7 @@ import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import type { QuestionMark, QuestionState } from "../../lib/question-states";
 import { HighlightMarkPills, HighlightShapeGlyph, highlightMarkLabel, highlightOriginLabel } from "./TimelineHighlightsShape";
+import type { TurnStarControl } from "./timeline-star";
 import "./nav-rail.css";
 
 interface PreviewSelection { id: string; origin: "pointer" | "keyboard" | "drag" }
@@ -145,7 +146,7 @@ function isTailOnlyMutation(
   return true;
 }
 
-export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, reset, marks, highlights = false }: {
+export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, reset, marks, highlights = false, turnStar }: {
   ticks: NavRailTick[];
   total?: number;
   scroller: HTMLDivElement | null;
@@ -158,6 +159,8 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
   marks?: ReadonlyMap<string, QuestionMark>;
   /** Experimental Labs timeline highlights (#18813, #18867). When false, renders pixel-identically to the baseline rail. */
   highlights?: boolean;
+  /** Optional one-click Star / Unstar resolver for the preview card when timeline_highlights is enabled (#19893). */
+  turnStar?: (tick: NavRailTick, nextTickSeq?: number) => TurnStarControl | undefined;
 }) {
   const finePointer = useFinePointer();
   /** A touch screen's rail: with question states or when timeline highlights is enabled. */
@@ -451,6 +454,8 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
   const requestAt = previewBase ? positions.get(previewBase.id) ?? -1 : -1;
   const previewRead = previewAt?.(requestAt);
   const previewTick = previewBase && withInputPreview(previewBase, previewRead?.excerpt);
+  const previewNextSeq = requestAt >= 0 && requestAt + 1 < ticks.length ? ticks[requestAt + 1].seq : undefined;
+  const previewStar = highlights && previewTick && turnStar ? turnStar(previewTick, previewNextSeq) : undefined;
   const currentIndex = indexOf(pending ?? active);
   const focusedIndex = previewSlot ? previewIndex : indexOf(pending);
   const focusTarget = previewSlot?.id ?? (shownSlots.some((slot) => slot.id === active) ? active : shownSlots.at(-1)?.id);
@@ -616,7 +621,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
       onFocus={(e) => {
         if (selected.current || drag.current) return;
         const targetEl = e.target as HTMLElement;
-        if (targetEl.closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow]")) return;
+        if (targetEl.closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow], [data-nav-preview-star], [data-nav-bucket-expand]")) return;
         const button = targetEl.closest<HTMLElement>("[data-tick]");
         const id = (button && displaySlots[Number(button.dataset.tick)]?.id) || active || displaySlots.at(-1)?.id;
         if (id) pick(id, "keyboard");
@@ -641,7 +646,13 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
           setFilterOpen(false);
           return;
         }
-        if ((e.target as HTMLElement).closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow]")) {
+        if ((e.target as HTMLElement).closest("[data-nav-controls], [data-nav-filter-popover], [data-nav-lod-toggle], [data-nav-overflow], [data-nav-preview-star], [data-nav-bucket-expand]")) {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            stopDrag();
+            dismissPreview();
+          }
           return;
         }
         const old = indexOf(preview?.id ?? active);
@@ -1066,6 +1077,24 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
                     <span>{t("chat-navrail.comment_count", { count: previewComments.length })}</span>
                   </span>
                   {previewMark && <p data-nav-preview-state className="max-w-1/2 shrink-0 truncate text-xs text-ink-3">{previewMark.follows ? t("chat-navrail.follow_state", { state: stateWord(previewMark.state) }) : stateWord(previewMark.state)}</p>}
+                  {previewStar && (
+                    <button
+                      type="button"
+                      data-nav-preview-star
+                      aria-pressed={previewStar.starred}
+                      aria-busy={previewStar.pending || undefined}
+                      aria-label={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                      title={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                      disabled={previewStar.pending || previewStar.disabled}
+                      className="nav-hl-star-btn ml-auto"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        previewStar.toggle();
+                      }}
+                    >
+                      <Icon name="star" size={13} className={previewStar.starred ? "fill-current" : undefined} />
+                    </button>
+                  )}
                 </div>
                 {previewComments.length === 1 ? (
                   <p data-nav-preview-title className="nav-preview-comment-primary">{previewComments[0]}</p>
@@ -1087,10 +1116,28 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, previewAt, 
               </>
             ) : (
               <>
-                {(previewTitle || previewMark) && (
-                  <div className="flex items-baseline gap-2">
+                {(previewTitle || previewMark || previewStar) && (
+                  <div className="flex items-center gap-2">
                     {previewTitle && <p data-nav-preview-title className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{previewTitle}</p>}
                     {previewMark && <p data-nav-preview-state className="max-w-1/2 shrink-0 truncate text-xs text-ink-3">{previewMark.follows ? t("chat-navrail.follow_state", { state: stateWord(previewMark.state) }) : stateWord(previewMark.state)}</p>}
+                    {previewStar && (
+                      <button
+                        type="button"
+                        data-nav-preview-star
+                        aria-pressed={previewStar.starred}
+                        aria-busy={previewStar.pending || undefined}
+                        aria-label={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                        title={t(previewStar.starred ? "chat-navrail.unstar_turn" : "chat-navrail.star_turn")}
+                        disabled={previewStar.pending || previewStar.disabled}
+                        className={cx("nav-hl-star-btn shrink-0", !previewTitle && !previewMark && "ml-auto")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          previewStar.toggle();
+                        }}
+                      >
+                        <Icon name="star" size={13} className={previewStar.starred ? "fill-current" : undefined} />
+                      </button>
+                    )}
                   </div>
                 )}
                 {hasPreviewComments && (

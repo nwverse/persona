@@ -175,11 +175,15 @@ function useStarAction(origin: StarOrigin | undefined, text: string, ts: string 
     key: "star", label: t(mark.id ? "starred.unstar" : "starred.star"), icon: "star", disabled: Boolean(mark.pending),
     onSelect: () => {
       if (mark.id) void removeStar({ ...source, id: mark.id });
-      else void addStar({
-        ...source, role: isUser ? "user" : "assistant", source_manager: chat.sourceManager,
-        title: chat.title, speaker: isUser ? "" : chat.speaker,
-        written_at: ts && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined, text,
-      }, load ?? starUserText(origin));
+      else {
+        const seq = origin?.seq ?? origin?.userInputs?.[0]?.seq;
+        void addStar({
+          ...source, role: isUser ? "user" : "assistant", source_manager: chat.sourceManager,
+          title: chat.title, speaker: isUser ? "" : chat.speaker,
+          seq: typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined,
+          written_at: ts && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined, text,
+        }, load ?? starUserText(origin));
+      }
     },
   }];
 }

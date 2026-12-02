@@ -7,6 +7,8 @@ for `GET /api/v1/sessions/{mid}/{sid}/items?user_inputs=1&meta_only=1&highlights
 
 - `server/internal/proto/user_inputs.go` (`UserInputPosition`, `MergeHighlightMarks`, `SanitizeHighlightMarks`)
 - `server/internal/transcript/timeline_highlights.go` (`UserInputPositionsWithHighlights`)
+- `server/internal/assistant/saved/starred.go` (`StarInput.Seq`)
+- `server/internal/assistant/timeline_highlights.go` (`overlayTimelineHighlights`)
 - `server/internal/assistant/timeline_importance.go` (background model judgment for `decision` and `conclusion`)
 - `docs/protocol/protocol.md` ("Chat navigation reads")
 
@@ -23,3 +25,7 @@ for `GET /api/v1/sessions/{mid}/{sid}/items?user_inputs=1&meta_only=1&highlights
 
 Legacy Phase 1 marks (`error`, `interrupted`, `delivered`, `changed_files`) are no longer emitted and
 are stripped by manager-side sanitization during rolling upgrades.
+
+`star-seq-cases.json` holds `{ "version": 1, "cases": [...] }` pinning additive `StarInput.seq` turn mapping for cold,
+non-persisted node sessions (matching `inputs[i].seq <= star.seq < inputs[i+1].seq`, enforcing non-empty
+`source_fingerprint` on positional IDs, and keeping legacy unsequenced stars backward compatible).

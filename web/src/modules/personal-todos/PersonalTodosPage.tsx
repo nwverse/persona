@@ -95,6 +95,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [editingItem, setEditingItem] = useState<PersonalTodo | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const pageMenu = useMenu();
 
   useEffect(() => {
     setDelegations(readDelegations(manager));
@@ -124,6 +125,12 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   const bumpRefresh = useCallback(() => {
     setRefreshSeq((n) => n + 1);
   }, []);
+
+  /** The bar's Refresh: the list and the calendar both read again. */
+  const refresh = () => {
+    void load();
+    bumpRefresh();
+  };
 
   const upsertItem = useCallback((updated: PersonalTodo) => {
     setItems((prev) => {
@@ -332,7 +339,10 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-page" data-testid="personal-todos-page">
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-page px-4 py-3 sm:px-6">
+      {/* one 56 px row like every page's bar (#16462, page-top-bar.lint.test.ts). A phone's bar keeps the Checklist |
+          Calendar switch beside the title, as To-dos does (#2029): the count line stays on wider screens, and Import and
+          Refresh are under ⋯ there */}
+      <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-line bg-page px-3 sm:gap-2 sm:px-4">
         {onToggleSidebar && (
           <IconButton
             icon="sidebar"
@@ -345,12 +355,12 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
           <h1 className="truncate text-base font-semibold tracking-tight text-ink">
             {t("personal-todos.title")}
           </h1>
-          <p className="truncate text-submeta text-ink-3">
+          <p className="truncate text-submeta text-ink-3 max-sm:hidden">
             {t("personal-todos.subtitle", { count: counts.active, open: counts.active, scheduled: counts.scheduled })}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <Segmented<ViewMode>
             compact
             label={t("personal-todos.view_mode")}
@@ -366,6 +376,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
             size="sm"
             icon="upload"
             testId="personal-todos-import-btn"
+            className="max-sm:hidden"
             onClick={() => setImportOpen(true)}
           >
             {t("personal-todos.import_reminders")}
@@ -373,11 +384,28 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
           <IconButton
             icon="retry"
             label={t("personal-todos.refresh")}
-            onClick={() => {
-              void load();
-              bumpRefresh();
-            }}
+            onClick={refresh}
+            className="max-sm:hidden"
           />
+          <IconButton
+            icon="more"
+            label={t("personal-todos.page_more")}
+            active={Boolean(pageMenu.anchor)}
+            onClick={pageMenu.open}
+            className="sm:hidden"
+          />
+          {pageMenu.anchor && (
+            <Menu
+              items={[
+                { key: "import", label: t("personal-todos.import_reminders"), icon: "upload", onSelect: () => setImportOpen(true) },
+                { key: "refresh", label: t("personal-todos.refresh"), icon: "retry", onSelect: refresh },
+              ]}
+              anchor={pageMenu.anchor}
+              onClose={pageMenu.close}
+              align="right"
+              width={220}
+            />
+          )}
         </div>
       </header>
 

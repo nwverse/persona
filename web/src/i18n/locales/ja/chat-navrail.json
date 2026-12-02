@@ -59,5 +59,7 @@
   "important_turns_empty": "このチャットにはまだ重要なやり取りがありません。",
   "important_turns_filter_empty": "この条件に一致するやり取りはありません。",
   "important_turns_show_all": "重要なやり取りをすべて表示",
-  "important_turns_turn": "{index} 回目"
+  "important_turns_turn": "{index} 回目",
+  "star_turn": "お気に入りに追加",
+  "unstar_turn": "お気に入りから削除"
 }
