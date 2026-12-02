@@ -64,7 +64,7 @@ export default function TaskDeliverables({ todo }: { todo: Todo }) {
   const media = [...shown.filter((a) => a.kind === "file" || a.kind === "image"), ...images];
   const links = shown.filter((a) => a.kind !== "file" && a.kind !== "image");
   if (!shown.length && !files.length && !images.length) return null;
-  return <section data-task-deliverables className="mt-2 flex min-w-0 flex-col gap-1.5 text-meta">
+  return <section data-task-deliverables className="mt-2 flex min-w-0 flex-col gap-1.5 text-meta [&_button]:max-w-full">
     <h4 className="font-medium text-ink-2">{t("todos.deliverables_title")}</h4>
     {files.map(({source,text}) => <ReplyFiles key={`${source.machine_id}/${source.session_id}`} text={text} mid={source.machine_id} cwd={source.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: source.machine_id, path: file.path, readOnly: true })} />)}
     <AcceptanceEvidence todo={todo} entry={{ criterion: "", mark: "open", artifacts: media }} />
