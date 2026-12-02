@@ -45,7 +45,10 @@ export struct AutoConversationsSheet {
   @Local private filter: AutoConversationFilter = 'all';
   @Local private busyKeys: string[] = [];
   @Local private clock: number = Date.now();
+  @Local private paneWidth: number = 0;
   private clockTimer: number = -1;
+
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   aboutToAppear(): void {
     this.filter = this.initialFilter;
@@ -302,8 +305,10 @@ export struct AutoConversationsSheet {
           .fontSize('13vp')
           .fontColor([this.filter === filterId ? Colors.link : Colors.secondary])
         Text(label + ' ' + String(count))
-          .fontSize(Tokens.typeCaption)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+          .fontSize(Tokens.typeSize('caption', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.filter === filterId ? Colors.link : Colors.secondary)
           .maxLines(1)
@@ -354,8 +359,10 @@ export struct AutoConversationsSheet {
 
         if (this.rowDetail(item)) {
           Text(this.rowDetail(item))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(Colors.secondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -422,7 +429,7 @@ export struct AutoConversationsSheet {
       })
 
       Column({ space: Tokens.spaceS }) {
-        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
           this.filterChip(tr('all'), this.partition.all.length, 'all')
           this.filterChip(tr('phone_all_chats_mine'), this.partition.mine.length, 'mine')
           this.filterChip(tr('automatic'), this.partition.auto.length, 'automatic')
@@ -437,14 +444,16 @@ export struct AutoConversationsSheet {
           Column({ space: Tokens.spaceS }) {
             SymbolGlyph(Symbols.persona).fontSize('26vp').fontColor([Colors.secondary])
             Text(tr('phone_all_chats_empty'))
-              .fontSize(Tokens.typeHeading)
-              .maxFontScale(Tokens.interfaceFontMaxScale)
+              .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
               .fontWeight(600)
               .fontColor(Colors.ink)
               .textAlign(TextAlign.Center)
             Text(tr('phone_all_chats_empty_detail'))
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .textAlign(TextAlign.Center)
               .constraintSize({ maxWidth: 320 })
@@ -482,6 +491,10 @@ export struct AutoConversationsSheet {
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .onAreaChange((_old: Area, area: Area) => {
+      const w = Number(area.width);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+    })
     .id('auto.chats.sheet')
   }
 }

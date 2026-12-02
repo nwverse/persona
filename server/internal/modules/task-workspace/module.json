@@ -9,6 +9,30 @@
   "hub_routes": [
     "GET /api/v1/modules/task-workspace/board",
     "GET /api/v1/modules/task-workspace/health",
-    "GET /api/v1/modules/task-workspace/capabilities"
+    "GET /api/v1/modules/task-workspace/capabilities",
+    "GET /api/v1/modules/task-workspace/directions",
+    "GET /api/v1/modules/task-workspace/directions/{id}",
+    "POST /api/v1/modules/task-workspace/directions",
+    "PUT /api/v1/modules/task-workspace/directions/{id}/name",
+    "PUT /api/v1/modules/task-workspace/directions/{id}/notes",
+    "POST /api/v1/modules/task-workspace/directions/{id}/end",
+    "GET /api/v1/modules/task-workspace/repositories",
+    "GET /api/v1/modules/task-workspace/repositories/{id}",
+    "GET /api/v1/modules/task-workspace/repositories/providers",
+    "POST /api/v1/modules/task-workspace/repositories/preview",
+    "POST /api/v1/modules/task-workspace/repositories",
+    "PUT /api/v1/modules/task-workspace/repositories/{id}",
+    "DELETE /api/v1/modules/task-workspace/repositories/{id}",
+    "POST /api/v1/modules/task-workspace/repositories/{id}/restore",
+    "GET /api/v1/modules/task-workspace/workspace-profiles",
+    "PUT /api/v1/modules/task-workspace/workspace-profiles",
+    "GET /api/v1/modules/task-workspace/attention-prefs",
+    "PUT /api/v1/modules/task-workspace/attention-prefs"
+  ],
+  "mcp_tools": [
+    "workspace_directions",
+    "workspace_repositories",
+    "workspace_profiles",
+    "workspace_attention_prefs"
   ]
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -14,6 +15,14 @@ func TestTaskWorkspaceRelayFollowsTheSelectedManager(t *testing.T) {
 	h, srv := healthIntakeHub(t)
 	answer := func(status int) func(string, json.RawMessage) (any, error) {
 		return func(method string, raw json.RawMessage) (any, error) {
+			if method == extwire.MethodAuthorize {
+				var req extwire.Authorize
+				if err := json.Unmarshal(raw, &req); err != nil {
+					t.Error(err)
+				}
+				scope := extwire.RouteScopes[req.Pattern]
+				return extwire.Authorized{OK: scope != "", Extension: "example", Scope: scope}, nil
+			}
 			if method != assistantwire.MethodHTTP {
 				return map[string]any{}, nil
 			}
@@ -27,7 +36,8 @@ func TestTaskWorkspaceRelayFollowsTheSelectedManager(t *testing.T) {
 			body, err := json.Marshal(struct {
 				Reached bool   `json:"reached_manager"`
 				Query   string `json:"query"`
-			}{Reached: true, Query: req.Query})
+				Body    string `json:"body"`
+			}{Reached: true, Query: req.Query, Body: string(req.Body)})
 			return assistantwire.HTTPResponse{Status: status, Body: body}, err
 		}
 	}
@@ -35,18 +45,25 @@ func TestTaskWorkspaceRelayFollowsTheSelectedManager(t *testing.T) {
 	const enabled = "workspace-manager"
 	connectGuardManager(t, h, srv.URL, enabled, answer(http.StatusOK))
 	mux := srv.Config.Handler
-	for _, suffix := range []string{"/health", "/capabilities", "/board"} {
-		path := assistantwire.TaskWorkspacePath + suffix
-		if scope := extwire.RouteScopes["GET "+path]; scope != "" {
-			t.Errorf("GET %s opens to extension scope %q", path, scope)
+	for _, pattern := range assistantwire.Routes {
+		method, path, _ := strings.Cut(pattern, " ")
+		if !strings.HasPrefix(path, assistantwire.TaskWorkspacePath+"/") {
+			continue
 		}
-		if code, _ := call(t, mux, http.MethodGet, path, "", ""); code != http.StatusUnauthorized {
+		path = strings.ReplaceAll(path, "{id}", "example")
+		if scope := extwire.RouteScopes[pattern]; scope != "" {
+			t.Errorf("%s opens to extension scope %q", pattern, scope)
+		}
+		if code, _ := call(t, mux, method, path, "", ""); code != http.StatusUnauthorized {
 			t.Errorf("unauthenticated %s = %d, want 401", path, code)
 		}
-		if code, out := call(t, mux, http.MethodGet, path, h.cfg.Token, ""); code != http.StatusNotFound || out["reached_manager"] != true {
+		if code, _ := call(t, mux, method, path, extTokenPrefix+"workspace-token", ""); code != http.StatusForbidden {
+			t.Errorf("extension %s = %d, want 403", pattern, code)
+		}
+		if code, out := call(t, mux, method, path, h.cfg.Token, ""); code != http.StatusNotFound || out["reached_manager"] != true {
 			t.Errorf("module off on the default manager for %s: %d %v", path, code, out)
 		}
-		if code, out := call(t, mux, http.MethodGet, path+"?manager="+enabled, h.cfg.Token, ""); code != http.StatusOK || out["reached_manager"] != true {
+		if code, out := call(t, mux, method, path+"?manager="+enabled, h.cfg.Token, ""); code != http.StatusOK || out["reached_manager"] != true {
 			t.Errorf("module on for the selected manager for %s: %d %v", path, code, out)
 		}
 	}
@@ -58,5 +75,10 @@ func TestTaskWorkspaceRelayFollowsTheSelectedManager(t *testing.T) {
 	if code != http.StatusOK || err != nil || query.Get("direction") != "dir_release" ||
 		query.Get("repository") != "repo_web" || query.Get("stale") != "true" {
 		t.Fatalf("relayed board filters = %d %v (%v)", code, out, err)
+	}
+	const edit = `{"digest_window_minutes":30}`
+	code, out = call(t, mux, http.MethodPut, assistantwire.TaskWorkspacePath+"/attention-prefs?manager="+enabled, h.cfg.Token, edit)
+	if code != http.StatusOK || out["body"] != edit {
+		t.Fatalf("relayed preference write = %d %v", code, out)
 	}
 }

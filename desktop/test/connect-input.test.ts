@@ -65,3 +65,25 @@ test("plain Hub addresses parse without autoSignIn and reject malformed links", 
   assert.throws(() => parseConnectInput(""));
   assert.throws(() => parseConnectInput("persona://pair?url=https%3A%2F%2Fhub.example.com"));
 });
+
+test("parseConnectInput accepts schemeless host:port and preserves direct-TLS pin on HTTP(S) token URLs", () => {
+  const hostPort = parseConnectInput("hub.example.com:8443/persona");
+  assert.equal(hostPort.kind, "hub");
+  assert.equal(hostPort.autoSignIn, false);
+  assert.equal(hostPort.hub.url.href, "https://hub.example.com:8443/persona/");
+
+  const httpTokenTls = parseConnectInput(`http://192.0.2.10:18660/persona?tls=18662&fp=${SAMPLE_FP}&token=jp_http_tls`);
+  assert.equal(httpTokenTls.kind, "hub");
+  assert.equal(httpTokenTls.autoSignIn, true);
+  assert.equal(httpTokenTls.hub.url.href, "https://192.0.2.10:18662/persona/");
+  assert.equal(httpTokenTls.initialURL, "https://192.0.2.10:18662/persona/#token=jp_http_tls");
+  assert.deepEqual(httpTokenTls.pin, { origin: "https://192.0.2.10:18662", fp: SAMPLE_FP });
+
+  const httpsHashPin = parseConnectInput(`https://192.0.2.10:18662/?fp=${SAMPLE_FP}#token=jp_https_pin`);
+  assert.equal(httpsHashPin.kind, "hub");
+  assert.equal(httpsHashPin.autoSignIn, true);
+  assert.equal(httpsHashPin.hub.url.href, "https://192.0.2.10:18662/");
+  assert.equal(httpsHashPin.initialURL, "https://192.0.2.10:18662/#token=jp_https_pin");
+  assert.deepEqual(httpsHashPin.pin, { origin: "https://192.0.2.10:18662", fp: SAMPLE_FP });
+});
+

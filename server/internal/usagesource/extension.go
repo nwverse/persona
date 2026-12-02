@@ -85,8 +85,10 @@ func FromExtension(raw json.RawMessage, now time.Time) (Result, error) {
 				continue
 			}
 			minutes := w.WindowMinutes
-			if m, ok := KindMinutes(w.Label); ok {
-				minutes = m
+			if minutes <= 0 {
+				if m, ok := KindMinutes(w.Label); ok {
+					minutes = m
+				}
 			}
 			used, ok := clampPercent(*w.UsedPercent)
 			if !ok || minutes <= 0 {

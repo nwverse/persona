@@ -9,7 +9,7 @@ package host
 import (
 	"context"
 	"errors"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 )
@@ -348,8 +348,8 @@ var (
 
 // Mark makes err also match kind with errors.Is, keeping its text and what it already matches.
 func Mark(err, kind error) error {
-	if err == nil {
-		return nil
+	if err == nil || kind == nil {
+		return err
 	}
 	return marked{err, kind}
 }
@@ -443,11 +443,16 @@ func (a Agent) SessionID() string {
 	case "id":
 		return a.AgentSession.Value
 	case "path":
-		name := strings.TrimSuffix(filepath.Base(a.AgentSession.Value), filepath.Ext(a.AgentSession.Value))
+		norm := strings.TrimRight(strings.ReplaceAll(a.AgentSession.Value, `\`, "/"), "/")
+		if norm == "" || (len(norm) == 2 && norm[1] == ':') {
+			return ""
+		}
+		base := path.Base(norm)
+		name := strings.TrimSuffix(base, path.Ext(base))
 		if i := strings.LastIndexByte(name, '_'); i >= 0 {
 			name = name[i+1:]
 		}
-		if name == "." || name == "/" {
+		if strings.Trim(name, ".") == "" || name == "/" {
 			return ""
 		}
 		return name

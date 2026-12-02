@@ -122,7 +122,6 @@ export interface ConversationRowMenuProps {
   at?: MenuAt;
   onClose: () => void;
   onArrange?: () => void;
-  onEditTagGroups?: () => void;
   onNavigate?: () => void;
   deps?: ConversationRowMenuDeps;
 }
@@ -379,7 +378,6 @@ interface ConversationRowMenuBodyProps {
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
   hasArrange: boolean;
-  hasEditTagGroups: boolean;
   effectiveEpoch: number;
   deletingGen: number;
   newMainGen: number;
@@ -387,7 +385,6 @@ interface ConversationRowMenuBodyProps {
   depsRef: { current?: ConversationRowMenuDeps };
   onCloseRef: { current: () => void };
   onArrangeRef: { current?: () => void };
-  onEditTagGroupsRef: { current?: () => void };
   onNavigateRef: { current?: () => void };
   canDeleteRef: { current: boolean };
   mainCapsRef: { current: MainCapabilities };
@@ -414,7 +411,6 @@ function ConversationRowMenuBody({
   hasCustomItems,
   controlledItems,
   hasArrange,
-  hasEditTagGroups,
   effectiveEpoch,
   deletingGen,
   newMainGen,
@@ -422,7 +418,6 @@ function ConversationRowMenuBody({
   depsRef,
   onCloseRef,
   onArrangeRef,
-  onEditTagGroupsRef,
   onNavigateRef,
   canDeleteRef,
   mainCapsRef,
@@ -537,17 +532,6 @@ function ConversationRowMenuBody({
       },
     });
   }
-  if (hasEditTagGroups && !builtIn) {
-    baseItems.unshift({
-      key: "tag-groups",
-      label: t("sidebar.tag_groups_customize"),
-      icon: "tag",
-      onSelect: () => {
-        if (!isMenuCurrent()) return;
-        onEditTagGroupsRef.current?.();
-      },
-    });
-  }
   if (hasArrange && !builtIn) {
     baseItems.unshift({
       key: "arrange",
@@ -591,7 +575,7 @@ function ConversationRowMenuBody({
 }
 
 /** The menu of a row (`at`: where a right click opened it; without it, beside `anchor`). */
-export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, onArrange, onEditTagGroups, onNavigate, deps }: ConversationRowMenuProps) {
+export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, onArrange, onNavigate, deps }: ConversationRowMenuProps) {
   const trackedScope = useTrackedScope(deps?.scopeKey, deps?.subscribeScopeKey);
   const rowScope = JSON.stringify([trackedScope.token, s.machine_id, s.session_id, s.manager ?? "", main, Boolean(builtIn)]);
   const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: rowScope, epoch: 1 }));
@@ -677,7 +661,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const depsRef = useRef(deps);
   const onCloseRef = useRef(onClose);
   const onArrangeRef = useRef(onArrange);
-  const onEditTagGroupsRef = useRef(onEditTagGroups);
   const onNavigateRef = useRef(onNavigate);
   const canDeleteRef = useRef(controlledCanDelete ?? false);
   const mainCapsRef = useRef<MainCapabilities>(controlledMainCaps ?? NO_MAIN_CAPABILITIES);
@@ -692,7 +675,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
     depsRef.current = deps;
     onCloseRef.current = onClose;
     onArrangeRef.current = onArrange;
-    onEditTagGroupsRef.current = onEditTagGroups;
     onNavigateRef.current = onNavigate;
     sRef.current = s;
     mainRef.current = main;
@@ -772,7 +754,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const p = at ?? { anchor };
   const hasCustomItems = deps?.items !== undefined;
   const hasArrange = Boolean(onArrange);
-  const hasEditTagGroups = Boolean(onEditTagGroups);
   const renderBody = (canDelete: boolean, mainCaps: MainCapabilities) => (
     <ConversationRowMenuBody
       s={s}
@@ -787,7 +768,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       hasCustomItems={hasCustomItems}
       controlledItems={controlledItems}
       hasArrange={hasArrange}
-      hasEditTagGroups={hasEditTagGroups}
       effectiveEpoch={effectiveEpoch}
       deletingGen={capturedGen}
       newMainGen={capturedNewMainGen}
@@ -795,7 +775,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       depsRef={depsRef}
       onCloseRef={onCloseRef}
       onArrangeRef={onArrangeRef}
-      onEditTagGroupsRef={onEditTagGroupsRef}
       onNavigateRef={onNavigateRef}
       canDeleteRef={canDeleteRef}
       mainCapsRef={mainCapsRef}
