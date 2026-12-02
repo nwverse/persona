@@ -47,18 +47,23 @@ type WorkspaceDecisionAnswer = assistantwire.WorkspaceDecisionAnswer
 type WorkspaceDecisionBatch = assistantwire.WorkspaceDecisionBatch
 type WorkspaceDecisionResult = assistantwire.WorkspaceDecisionResult
 type WorkspaceDecisionReceipt = assistantwire.WorkspaceDecisionReceipt
+type WorkspaceReorganizeRequest = assistantwire.WorkspaceReorganizeRequest
+type WorkspaceReorganizeResult = assistantwire.WorkspaceReorganizeResult
+type WorkspaceRetitleResult = assistantwire.WorkspaceRetitleResult
 
 const WorkspaceDecisionBatchLimit = 50
 
 var ErrWorkspaceDecisionBatchSize = errors.New("invalid decision batch size")
 
-// WorkspaceGovernancePort serves individual decisions from the shared task ledger.
+// WorkspaceGovernancePort serves individual decisions and maintenance commands over the shared task ledger.
 type WorkspaceGovernancePort interface {
 	CheckTarget(http.ResponseWriter, *http.Request) bool
 	WriteError(http.ResponseWriter, error)
 
 	DecisionGroups(context.Context) (WorkspaceDecisionGroups, error)
 	AnswerDecision(context.Context, WorkspaceDecisionAnswer) WorkspaceDecisionResult
+	Reorganize(context.Context, WorkspaceReorganizeRequest) (WorkspaceReorganizeResult, error)
+	Retitle(ctx context.Context, dryRun bool) (WorkspaceRetitleResult, error)
 }
 
 // WorkspaceOrchestrationPort exposes commands over the shared task ledger and projections over saved task facts.

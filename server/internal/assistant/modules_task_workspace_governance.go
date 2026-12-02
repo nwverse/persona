@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type workspaceGovernancePort struct{ s *Service }
@@ -24,11 +25,15 @@ func (p workspaceGovernancePort) CheckTarget(w http.ResponseWriter, r *http.Requ
 }
 
 func (p workspaceGovernancePort) WriteError(w http.ResponseWriter, err error) {
-	if errors.Is(err, modapi.ErrWorkspaceDecisionBatchSize) {
+	var badReorganization reorganizeBadRequestError
+	switch {
+	case errors.Is(err, modapi.ErrWorkspaceDecisionBatchSize):
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.workspace_decision_batch_size", i18n.Args{"limit": modapi.WorkspaceDecisionBatchLimit}))
-		return
+	case errors.As(err, &badReorganization):
+		apierr.Write(w, http.StatusBadRequest, err)
+	default:
+		writeTopologyError(w, err)
 	}
-	writeTopologyError(w, err)
 }
 
 func (p workspaceGovernancePort) DecisionGroups(ctx context.Context) (modapi.WorkspaceDecisionGroups, error) {
@@ -116,4 +121,47 @@ func (p workspaceGovernancePort) workspaceDecisionStillPending(ctx context.Conte
 		return errAskStale
 	}
 	return err
+}
+
+func (p workspaceGovernancePort) Reorganize(ctx context.Context, req modapi.WorkspaceReorganizeRequest) (modapi.WorkspaceReorganizeResult, error) {
+	if err := p.s.ensureTodosLoaded(ctx); err != nil {
+		return modapi.WorkspaceReorganizeResult{}, errTodosUnavailable
+	}
+	in := todoReorganizeRequest{
+		IDs: workspaceIDs[string](req.IDs), IncludeChildren: req.IncludeChildren, TransferSupervision: req.TransferSupervision,
+	}
+	if req.PartOf != nil {
+		parent := req.PartOf.String()
+		in.PartOf = &parent
+	}
+	if req.DirectionID != nil {
+		direction := req.DirectionID.String()
+		in.DirectionID = &direction
+	}
+	res, err := p.s.reorganizeTodos(ctx, in)
+	if err != nil {
+		return modapi.WorkspaceReorganizeResult{}, err
+	}
+	updated := make([]assistantwire.WorkspaceReorganizedTask, 0, len(res.Updated))
+	for _, t := range res.Updated {
+		updated = append(updated, assistantwire.WorkspaceReorganizedTask{
+			ID: assistantwire.TaskID(t.ID), Title: assistantwire.TaskTitle(t.Title),
+			PartOf: assistantwire.TaskID(t.PartOf), DirectionID: wireids.ConversationID(t.DirectionID),
+		})
+	}
+	return modapi.WorkspaceReorganizeResult{Updated: updated, TransferredIDs: workspaceIDs[assistantwire.TaskID](res.TransferredIDs)}, nil
+}
+
+func (p workspaceGovernancePort) Retitle(ctx context.Context, dryRun bool) (modapi.WorkspaceRetitleResult, error) {
+	res, err := p.s.retitleTodos(ctx, dryRun)
+	if err != nil {
+		return modapi.WorkspaceRetitleResult{}, err
+	}
+	out := modapi.WorkspaceRetitleResult{DryRun: res.DryRun, Todos: make([]assistantwire.WorkspaceRetitledTask, 0, len(res.Todos))}
+	for _, t := range res.Todos {
+		out.Todos = append(out.Todos, assistantwire.WorkspaceRetitledTask{
+			ID: assistantwire.TaskID(t.ID), OldTitle: assistantwire.TaskTitle(t.OldTitle), NewTitle: assistantwire.TaskTitle(t.NewTitle),
+		})
+	}
+	return out, nil
 }

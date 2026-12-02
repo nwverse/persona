@@ -17,6 +17,13 @@ func governanceRoutes(p modapi.WorkspaceGovernancePort) []workspaceRoute {
 		{"POST", "/decisions/batch", serveWorkspaceBody(p, maxDecisionBatchBody, func(r *http.Request, in modapi.WorkspaceDecisionBatch) (modapi.WorkspaceDecisionReceipt, error) {
 			return submitDecisionBatch(r.Context(), p, in)
 		})},
+		{"POST", "/reorganize", serveWorkspaceBody(p, maxOrchestrationBody, func(r *http.Request, in modapi.WorkspaceReorganizeRequest) (modapi.WorkspaceReorganizeResult, error) {
+			return p.Reorganize(r.Context(), in)
+		})},
+		{"POST", "/retitle", serveWorkspace(p, func(r *http.Request) (modapi.WorkspaceRetitleResult, error) {
+			dry := r.URL.Query().Get("dry_run")
+			return p.Retitle(r.Context(), dry != "" && dry != "0" && dry != "false")
+		})},
 	}
 }
 

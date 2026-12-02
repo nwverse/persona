@@ -35,6 +35,8 @@ func init() {
 		"GET "+TaskWorkspacePath+"/mergetrain",
 		"GET "+TaskWorkspacePath+"/decisions/groups",
 		"POST "+TaskWorkspacePath+"/decisions/batch",
+		"POST "+TaskWorkspacePath+"/reorganize",
+		"POST "+TaskWorkspacePath+"/retitle",
 	)
 }
 

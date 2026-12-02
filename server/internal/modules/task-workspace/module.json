@@ -36,7 +36,9 @@
     "GET /api/v1/modules/task-workspace/write-conflicts",
     "GET /api/v1/modules/task-workspace/mergetrain",
     "GET /api/v1/modules/task-workspace/decisions/groups",
-    "POST /api/v1/modules/task-workspace/decisions/batch"
+    "POST /api/v1/modules/task-workspace/decisions/batch",
+    "POST /api/v1/modules/task-workspace/reorganize",
+    "POST /api/v1/modules/task-workspace/retitle"
   ],
   "mcp_tools": [
     "workspace_directions",

@@ -1,6 +1,10 @@
 package assistantwire
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/wireids"
+)
 
 // WorkspacePendingDecision carries the exact round shown in a Task Workspace group.
 type WorkspacePendingDecision struct {
@@ -56,4 +60,37 @@ type WorkspaceDecisionReceipt struct {
 	Results   []WorkspaceDecisionResult `json:"results"`
 	Succeeded int                       `json:"succeeded"`
 	Failed    int                       `json:"failed"`
+}
+
+// WorkspaceReorganizeRequest moves entries in the existing task hierarchy.
+// Omit a destination to keep it. An empty destination clears it.
+type WorkspaceReorganizeRequest struct {
+	IDs                 []TaskID                `json:"ids"`
+	PartOf              *TaskID                 `json:"part_of,omitempty"`
+	DirectionID         *wireids.ConversationID `json:"direction_id,omitempty"`
+	IncludeChildren     bool                    `json:"include_children,omitempty"`
+	TransferSupervision bool                    `json:"transfer_supervision,omitempty"`
+}
+
+type WorkspaceReorganizedTask struct {
+	ID          TaskID                 `json:"id"`
+	Title       TaskTitle              `json:"title"`
+	PartOf      TaskID                 `json:"part_of"`
+	DirectionID wireids.ConversationID `json:"direction_id"`
+}
+
+type WorkspaceReorganizeResult struct {
+	Updated        []WorkspaceReorganizedTask `json:"updated"`
+	TransferredIDs []TaskID                   `json:"transferred_ids,omitempty"`
+}
+
+type WorkspaceRetitledTask struct {
+	ID       TaskID    `json:"id"`
+	OldTitle TaskTitle `json:"old_title"`
+	NewTitle TaskTitle `json:"new_title"`
+}
+
+type WorkspaceRetitleResult struct {
+	DryRun bool                    `json:"dry_run"`
+	Todos  []WorkspaceRetitledTask `json:"todos"`
 }
