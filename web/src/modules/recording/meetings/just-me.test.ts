@@ -43,6 +43,15 @@ describe("Just me", () => {
     expect(j.justMeRecording()).toBe("rec-2");
   });
 
+  it("keeps the answer shown once the main chat's newest turns move past its question", async () => {
+    const { keptAnswer } = await import("./LiveAsk");
+    expect(keptAnswer({ text: "Bo owns it." }, null)).toEqual({ text: "Bo owns it." });
+    expect(keptAnswer({ text: "Bo owns it." }, { text: null })).toEqual({ text: "Bo owns it." });
+    expect(keptAnswer({ text: "Bo" }, { text: "Bo owns it." })).toEqual({ text: "Bo owns it." });
+    expect(keptAnswer(null, { text: null })).toEqual({ text: null });
+    expect(keptAnswer(null, null)).toBeNull();
+  });
+
   it("reads the answer after the message, up to the next user text", async () => {
     const { justMeAnswer } = await import("./just-me");
     const items = [

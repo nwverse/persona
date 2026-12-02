@@ -83,7 +83,7 @@ function useAnswer(ask: JustMeAsk): { text: string | null } | null {
     if (!mid || !sid || !cmid) return;
     let alive = true;
     api<ItemsPage>(`${sessionPath(mid, sid)}/items?${TURNS}`, { dedupe: false }).then(
-      (p) => alive && setAnswer(justMeAnswer(p.items ?? [], cmid)),
+      (p) => alive && setAnswer((was) => keptAnswer(was, justMeAnswer(p.items ?? [], cmid))),
       () => {},
     );
     return () => {
@@ -91,6 +91,14 @@ function useAnswer(ask: JustMeAsk): { text: string | null } | null {
     };
   }, [mid, sid, cmid, tick]);
   return answer;
+}
+
+/** A read's answer over the one shown: a read whose newest turns no longer hold the question (a busy main chat
+ *  moved past it) keeps what was shown, as does one with fewer words than that. */
+export function keptAnswer(was: { text: string | null } | null, read: { text: string | null } | null): { text: string | null } | null {
+  if (!read) return was;
+  if (was?.text && (!read.text || read.text.length < was.text.length)) return was;
+  return read;
 }
 
 function AskRow({ ask }: { ask: JustMeAsk }) {
