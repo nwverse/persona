@@ -377,8 +377,81 @@ const (
 	runSkipped = "skipped"
 )
 
-// maxRuns: how much history is kept.
+// maxRuns: how much history is kept overall.
 const maxRuns = 200
+
+// minEnabledRecurringRuns: per-task retention floor for each currently enabled repeating task, so
+// high-frequency patrols cannot evict low-frequency recurring tasks or break streak alerts.
+const minEnabledRecurringRuns = 10
+
+// trimRuns caps runs to maxRuns while preserving up to minEnabledRecurringRuns newest entries per currently
+// enabled repeating task. If many enabled repeating tasks exceed maxRuns together, slots are allocated
+// round-robin by per-task recency rank (newest first). The newest entry (runs[len(runs)-1]) is always kept
+// so callers that append a run can index it at len(runs)-1. Relative chronological order is preserved.
+func trimRuns(runs []ScheduleRun, tasks []Task) []ScheduleRun {
+	if len(runs) <= maxRuns {
+		return runs
+	}
+	enabledRecurring := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		if t.Enabled && t.Repeat != repeatOnce {
+			enabledRecurring[t.ID] = true
+		}
+	}
+	if len(enabledRecurring) == 0 {
+		return slices.Clone(runs[len(runs)-maxRuns:])
+	}
+	keep := make([]bool, len(runs))
+	kept := 0
+	keep[len(runs)-1] = true
+	kept++
+
+	perTask := make(map[string][]int, len(enabledRecurring))
+	for i := len(runs) - 1; i >= 0; i-- {
+		ref := runs[i].RefID
+		if !enabledRecurring[ref] {
+			continue
+		}
+		if list := perTask[ref]; len(list) < minEnabledRecurringRuns {
+			perTask[ref] = append(list, i)
+		}
+	}
+	rankIndices := make([]int, 0, len(perTask))
+	for rank := 0; rank < minEnabledRecurringRuns && kept < maxRuns; rank++ {
+		rankIndices = rankIndices[:0]
+		for _, list := range perTask {
+			if rank < len(list) {
+				rankIndices = append(rankIndices, list[rank])
+			}
+		}
+		if len(rankIndices) == 0 {
+			break
+		}
+		slices.SortFunc(rankIndices, func(a, b int) int { return b - a })
+		for _, idx := range rankIndices {
+			if kept >= maxRuns {
+				break
+			}
+			if !keep[idx] {
+				keep[idx] = true
+				kept++
+			}
+		}
+	}
+	for i := len(runs) - 1; i >= 0 && kept < maxRuns; i-- {
+		if !keep[i] {
+			keep[i] = true
+			kept++
+		}
+	}
+	out := make([]ScheduleRun, 0, kept)
+	for i, r := range runs {
+		if keep[i] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 const (
 	tasksKey     = "assistant.tasks"
@@ -425,6 +498,8 @@ type schedule struct {
 	deletedBy map[string]taskDeletion
 	// limitWait: tests' wait before retrying a run a usage limit stopped (nil: until the reset, limitRetryWait).
 	limitWait func(reset, now time.Time) time.Duration
+	// now: tests' clock override for scheduled-dispatch recovery (nil: time.Now).
+	now func() time.Time
 }
 
 // taskDeletion is who deleted a task: the conversation (session id) whose tool did, at that time.
@@ -635,10 +710,7 @@ func (s *Service) saveScheduleLocked(sc *schedule, tasks []Task, ownerSkips []Sc
 	defer cancel()
 	dropEditedTaskGrants(sc.tasks, tasks)
 	if len(ownerSkips) > 0 {
-		runs := append(slices.Clone(sc.runs), ownerSkips...)
-		if len(runs) > maxRuns {
-			runs = slices.Clone(runs[len(runs)-maxRuns:])
-		}
+		runs := trimRuns(append(slices.Clone(sc.runs), ownerSkips...), tasks)
 		st, ok := s.store().(scheduleSkipStore)
 		if !ok {
 			return errScheduleSave
@@ -1827,7 +1899,8 @@ func weekdayText(ds []int) string {
 // Run runs what the assistant does on its own until ctx ends: the scheduled tasks, closing finished tasks' agents, the
 // knowledge base.
 func (s *Service) Run(ctx context.Context) {
-	s.running.Store(&ctx)
+	runCtx := ctx
+	s.running.Store(&runCtx)
 	// Everything below is the assistant's own work, not a request: it borrows from the background pool, so a stuck
 	// loop cannot take the connections requests need (#18578). s.running stays unmarked for the work requests start.
 	ctx = db.Background(ctx)
@@ -1846,7 +1919,9 @@ func (s *Service) Run(ctx context.Context) {
 	s.recoverIdleArchiveAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
 	cancel()
-	go s.delayedWaitsRecoveryLoop(ctx)     // usage-limit retries and task receipt rechecks left by the previous manager
+	if !s.restoreDelayedWaits(ctx) {
+		go s.delayedWaitsRecoveryLoop(ctx) // usage-limit retries, pending dispatches and task receipt rechecks left by the previous manager
+	}
 	go s.failedStartBatchRecoveryLoop(ctx) // deferred leader failures, including when every failed to-do is closed
 	go s.taskCloseLoop(ctx)                // the agents of finished tasks (tasks_close.go)
 	go s.projectReviewLoop(ctx)            // owner input and task events to the configured review session (project_review.go)
@@ -1906,11 +1981,15 @@ func (s *Service) scheduleLoop(ctx context.Context) {
 				s.cleanOrphanPageRoutines(cctx)
 				ccancel()
 			}
-			s.runDue(ctx, now)
-			if next := s.nextDue(ctx, now); !next.IsZero() && next.Sub(now) < wait {
-				wait = max(next.Sub(now), 50*time.Millisecond)
-				if !next.After(now) {
-					wait = time.Second // runDue moves a due task on; one still past could not run (its list was not read): retry, not spin
+			if !s.delayedRestoredDone.Load() && !s.restoreDelayedWaits(ctx) {
+				wait = time.Second
+			} else {
+				s.runDue(ctx, now)
+				if next := s.nextDue(ctx, now); !next.IsZero() && next.Sub(now) < wait {
+					wait = max(next.Sub(now), 50*time.Millisecond)
+					if !next.After(now) {
+						wait = time.Second // runDue moves a due task on; one still past could not run (its list was not read): retry, not spin
+					}
 				}
 			}
 		}
@@ -2115,8 +2194,26 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 		}
 		kept = append(kept, t)
 	}
+	var pendingDispatches []delayedWait
+	if changed && len(due) > 0 && s.store() != nil {
+		readyAt := s.scheduleNow().UTC()
+		pendingDispatches = make([]delayedWait, len(due))
+		for i, d := range due {
+			pendingDispatches[i] = newScheduledDispatchWait(d.t, d.due, now, readyAt)
+		}
+		if err := s.persistScheduledDispatches(ctx, pendingDispatches); err != nil {
+			s.logf("persist pending scheduled dispatches: %v", err)
+			sc.mu.Unlock()
+			return // none of this batch was consumed: leave it due for the next turn
+		}
+	}
 	if changed {
 		if err := s.saveScheduleLocked(sc, kept, ownerSkips); err != nil {
+			if len(pendingDispatches) > 0 {
+				if cerr := s.cancelUnclaimedScheduledDispatches(context.Background(), pendingDispatches); cerr != nil {
+					s.logf("clean up uncommitted scheduled dispatches: %v", cerr)
+				}
+			}
 			sc.mu.Unlock()
 			return // none of this batch was consumed: leave it due for the next turn
 		}
@@ -2132,8 +2229,16 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 		s.snapshotOld()
 	}
 	s.broadcastSchedule()
-	for _, d := range due {
+	for i, d := range due {
 		sc.inflight.Add(1)
+		if len(pendingDispatches) > 0 {
+			w := pendingDispatches[i]
+			go func() {
+				defer sc.inflight.Done()
+				s.runScheduledDispatch(ctx, w, d.t, false)
+			}()
+			continue
+		}
 		go func() {
 			defer sc.inflight.Done()
 			_, _ = s.runTask(d.t, d.due, now, false, false)
@@ -2164,9 +2269,7 @@ func (s *Service) recordRunResult(r ScheduleRun) (string, bool) {
 		return "", false
 	}
 	sc.runs = append(sc.runs, r)
-	if len(sc.runs) > maxRuns {
-		sc.runs = append([]ScheduleRun(nil), sc.runs[len(sc.runs)-maxRuns:]...)
-	}
+	sc.runs = trimRuns(sc.runs, sc.tasks)
 	if i := sc.indexLocked(r.RefID); i >= 0 && (r.of.IsZero() || !sc.tasks[i].LastRun.After(r.of)) {
 		t := &sc.tasks[i]
 		t.ended(r.Status, r.Error, r.of)
@@ -2233,13 +2336,17 @@ func (s *Service) updateRunResultMissing(r ScheduleRun, status, errText string, 
 		}
 		r.Status, r.Error = status, errText
 		sc.runs = append(sc.runs, r)
-		if len(sc.runs) > maxRuns {
-			sc.runs = append([]ScheduleRun(nil), sc.runs[len(sc.runs)-maxRuns:]...)
-		}
+		sc.runs = trimRuns(sc.runs, sc.tasks)
 		i = len(sc.runs) - 1
 	}
 	wasOK := sc.runs[i].Status == runOK
 	sc.runs[i].Status, sc.runs[i].Error = status, errText
+	if r.DeliveryUnknown {
+		sc.runs[i].DeliveryUnknown = true
+	}
+	if r.Ended {
+		sc.runs[i].Ended = true
+	}
 	if j := sc.indexLocked(r.RefID); j >= 0 && (r.of.IsZero() || !sc.tasks[j].LastRun.After(r.of)) {
 		sc.tasks[j].ended(status, errText, r.of)
 	}
@@ -2283,6 +2390,10 @@ func taskMessageSource(t Task) *proto.MessageSource {
 }
 
 func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (proto.Session, error) {
+	return s.runTaskTracked(t, due, now, manual, retried, nil)
+}
+
+func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried bool, dispatch *scheduledDispatchTracker) (proto.Session, error) {
 	policy := taskExecutionPolicyOf(s.hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(context.Background()))
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+policy.wait)
@@ -2387,7 +2498,7 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 	startRun := func(m *Device) {
 		draftHandedOff = true
 		taskRunCompatibilityEvidence(ctx, &run)
-		s.startScheduledRun(run, t, m)
+		s.startScheduledRunTracked(run, t, m, dispatch)
 	}
 	if t.Repeat != repeatOnce {
 		// Refresh the note under the schedule lock after acquiring the send slot.
@@ -2836,6 +2947,10 @@ const runRetryDelay = 3 * time.Minute
 // told; the watcher records it as failed, pushes it, and retries once (the task as it is then, see watchScheduledRun).
 // m is the machine the run went to (nil: none).
 func (s *Service) startScheduledRun(run ScheduleRun, t Task, m *Device) {
+	s.startScheduledRunTracked(run, t, m, nil)
+}
+
+func (s *Service) startScheduledRunTracked(run ScheduleRun, t Task, m *Device, dispatch *scheduledDispatchTracker) {
 	s.sched.mu.Lock()
 	delete(s.sched.waitTold, t.ID) // it runs again: a later wait on the user is news again
 	s.sched.mu.Unlock()
@@ -2855,19 +2970,51 @@ func (s *Service) startScheduledRun(run ScheduleRun, t Task, m *Device) {
 		return
 	}
 	s.registerFailureNoticeRun(t, run) // before the watcher: an earlier pending run orders a later outcome
-	go s.watchScheduledRun(run, t, *m)
+	var watch []scheduledRunWatch
+	if dispatch != nil && dispatch.waitID != "" {
+		dispatch.watching = true
+		watch = []scheduledRunWatch{{waitID: dispatch.waitID, token: dispatch.token}}
+		wctx, cancel := context.WithTimeout(db.Background(context.Background()), 5*time.Second)
+		if err := s.markScheduledDispatchWatching(wctx, dispatch.waitID, dispatch.token, run, m.Name, t.promptRunID, t.quietOK); err != nil {
+			s.logf("mark scheduled dispatch %s watching: %v", dispatch.waitID, err)
+		}
+		cancel()
+	}
+	go s.watchScheduledRun(run, t, *m, watch...)
 }
 
-func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
+func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...scheduledRunWatch) {
 	defer s.takeTaskStateDraft(t.stateRunKey)
 	s.registerFailureNoticeRun(t, run) // a directly watched run (tests, an older path) is ordered too
-	ctx, cancel := context.WithTimeout(context.Background(), runWatchTimeout)
+	var watch scheduledRunWatch
+	if len(opts) > 0 {
+		watch = opts[0]
+	}
+	baseCtx := db.Background(s.runCtx())
+	watchTimeout := watch.timeout
+	if watchTimeout <= 0 {
+		watchTimeout = runWatchTimeout
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, watchTimeout)
 	defer cancel()
-	ended, ran := s.waitTurnEnd(ctx, m.ID, run.SessionID)
+	waitID, waitToken := watch.waitID, watch.token
+	finishWatch := func() {
+		if waitID != "" {
+			if err := s.completeScheduledDispatchWatch(db.Background(context.Background()), waitID, waitToken, run.ID); err != nil {
+				s.logf("finish scheduled watch %s: %v", waitID, err)
+			}
+			waitID = ""
+		}
+	}
+	ended, ran := s.waitTurnEndTracked(ctx, m.ID, run.SessionID, nil, watch.rebuilt)
 	// Its turn ended (or is no longer followed): a later turn there is not its round, and a retry below notes its own.
 	s.endRound(m.ID, run.SessionID, t.ID)
 	if !ended {
+		if baseCtx.Err() != nil {
+			return // manager is shutting down: keep the watching record in delayed_waits for the next manager
+		}
 		s.abandonFailureNoticeRun(t, run) // the existing 30-minute bound is not a success
+		finishWatch()
 		return
 	}
 	text := s.lastTurnAPIError(ctx, m.ID, run.SessionID)
@@ -2909,6 +3056,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
 				s.settleFailureNoticeNeutral(t, run)
 			}
 		}
+		finishWatch()
 		return
 	}
 	full := text
@@ -2929,6 +3077,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
 	case !streak: // the streak notice already said it failed, with this reason
 		s.notifyScheduleFailed(ctx, t, run, &m, text)
 	}
+	finishWatch()
 	if run.Retried {
 		return
 	}
@@ -3229,6 +3378,10 @@ func (s *Service) waitTurnEnd(ctx context.Context, machine, sid string) (ended, 
 }
 
 func (s *Service) waitTurnEndOnReady(ctx context.Context, machine, sid string, onReady func()) (ended, ran bool) {
+	return s.waitTurnEndTracked(ctx, machine, sid, onReady, false)
+}
+
+func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool) (ended, ran bool) {
 	poll := turnPollInterval
 	if s.turnPoll > 0 {
 		poll = s.turnPoll
@@ -3263,9 +3416,18 @@ func (s *Service) waitTurnEndOnReady(ctx context.Context, machine, sid string, o
 			}
 			continue
 		}
+		if rebuilt && c.Starting {
+			idle = 0
+			continue
+		}
 		if !ran {
 			if id, ok := s.lastItemID(ctx, machine, sid); ok && beforeOK && id != before {
 				return true, false
+			}
+			if rebuilt {
+				if idle++; idle >= 2 {
+					return true, false
+				}
 			}
 			continue
 		}
