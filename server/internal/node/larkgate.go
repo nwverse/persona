@@ -97,6 +97,7 @@ type larkCheckOutcome struct {
 	pending    bool
 	dismiss    bool
 	approvalID string
+	reasonCode string
 	userDenied bool
 	userNote   string
 }
@@ -128,7 +129,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	// Only bypass reads file-driven read loops and notes through path variables as what they are (#15860): every
 	// other mode keeps the usual reading and its cards.
 	analysisCommand := normalizeLarkCommandRelaxed(command, cwd, cfg.Gates, nil, bypass)
-	v := classifyLarkRelaxed(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkLoginPATH, bypass)
+	v := classifyLarkRelaxed(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), bypass)
 	if n.assistantLarkInvalid() && (len(v.calls) > 0 || len(v.unread) > 0 || v.unknown || v.cliWrite) {
 		return larkCheckOutcome{decision: "deny", reason: i18n.T(i18n.From(ctx), "node-larkgate.refresh_unavailable")}, nil
 	}
@@ -484,6 +485,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	if err != nil {
 		return larkCheckOutcome{}, err
 	}
+	if ix.ContinueApprovalID != "" && res.ApprovalID != string(ix.ContinueApprovalID) {
+		return larkCheckOutcome{decision: "deny", dismiss: true}, nil
+	}
 	if !ok || res.Allow == nil || !*res.Allow {
 		dismissed := res.Dismiss || res.Cancel || res.Allow == nil || !ok
 		msg := strings.TrimSpace(res.Message)
@@ -505,6 +509,7 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 			pending:    res.Pending,
 			dismiss:    dismissed,
 			approvalID: res.ApprovalID,
+			reasonCode: res.Reason,
 		}
 		if ok && res.UserDenied() && !res.Pending {
 			out.userDenied = true

@@ -104,7 +104,8 @@ build_web() {
   echo "built web"
 }
 
-# upload_web: the built web client (build_web) replaces the old one atomically within the hub's selected state root.
+# upload_web: the built web client (build_web) replaces the old one within the hub's selected state root, keeping the
+# previous build's hashed assets one more deploy so a page still open loads its lazy chunks (web-swap.sh, #20716).
 upload_web() {
   [ -f ../web/package.json ] || return 0
   # macOS tar packs each file's extended attributes (build output carries com.apple.provenance), useless on the hub:
@@ -113,7 +114,7 @@ upload_web() {
   local root script
   root=$(python3 ../scripts/persona_identity.py --service hub --prepare --prefix -)
   script="$root
-"'set -e; root=$PERSONA_HOME; rm -rf "$root/web.new"; mkdir -p "$root/web.new"; tar -xzf - -C "$root/web.new"; rm -rf "$root/web.old"; [ ! -d "$root/web" ] || mv "$root/web" "$root/web.old"; mv "$root/web.new" "$root/web"; rm -rf "$root/web.old"'
+$(cat ../scripts/deploy/web-swap.sh)"
   COPYFILE_DISABLE=1 tar --no-xattrs -C ../web/dist -czf - . | ssh "$PERSONA_HUB_SSH" "$script"
   echo "web: deployed to the hub state root"
 }

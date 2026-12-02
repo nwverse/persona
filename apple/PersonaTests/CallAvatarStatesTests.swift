@@ -637,7 +637,7 @@ struct CallAvatarStatesTests {
         rig.shownName = " "
         #expect(rig.calls.urgentCallerName("call_mock") == "Persona")
         let page = try Self.code("Persona/Calls/UrgentCallView.swift")
-        let header = try #require(page.range(of: "private struct UrgentCallHeader"))
+        let header = try #require(page.range(of: "struct UrgentCallHeader: View"))
         let body = String(page[header.upperBound...].prefix(1400))
         #expect(body.contains("Text(verbatim: calls.urgentCallerName(session.id))") && body.contains("Text(\"Urgent Call\")"))
     }

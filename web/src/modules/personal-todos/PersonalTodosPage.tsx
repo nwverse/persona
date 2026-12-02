@@ -95,35 +95,58 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [editingItem, setEditingItem] = useState<PersonalTodo | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const pageMenu = useMenu();
+  const scopeGen = useRef(0);
+  const loadSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    setDelegations(readDelegations(manager));
-  }, [manager]);
-
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async () => {
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError("");
     try {
-      const list = await listPersonalTodos(signal);
-      if (signal?.aborted) return;
+      const list = await listPersonalTodos(controller.signal);
+      if (seq !== loadSeq.current || controller.signal.aborted) return;
       setItems(list);
     } catch (e) {
-      if (signal?.aborted) return;
+      if (seq !== loadSeq.current || controller.signal.aborted) return;
       setError(errorText(e));
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (seq === loadSeq.current && !controller.signal.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
+    setItems([]);
+    setError("");
+    setEditingItem(null);
+    setConfirmDeleteId(null);
+    setDeletingId(null);
+    setDelegatingId(null);
+    setCreating(false);
+    setImportOpen(false);
+    setDelegations(readDelegations(manager));
+    void load();
+    return () => {
+      scopeGen.current++;
+      loadSeq.current++;
+      loadAbort.current?.abort();
+      loadAbort.current = null;
+    };
   }, [load, manager]);
 
   const bumpRefresh = useCallback(() => {
     setRefreshSeq((n) => n + 1);
   }, []);
+
+  /** The bar's Refresh: the list and the calendar both read again. */
+  const refresh = () => {
+    void load();
+    bumpRefresh();
+  };
 
   const upsertItem = useCallback((updated: PersonalTodo) => {
     setItems((prev) => {
@@ -165,6 +188,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
     e.preventDefault();
     const title = quickTitle.trim();
     if (!title || creating) return;
+    const gen = scopeGen.current;
     setCreating(true);
     try {
       const due = buildDueFields(quickDueDate, quickDueTime);
@@ -176,6 +200,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
         ...(remindIso ? { remind_at: remindIso } : {}),
         ...(quickPriority ? { priority: quickPriority } : {}),
       });
+      if (scopeGen.current !== gen) return;
       upsertItem(created);
       setQuickTitle("");
       setQuickNotes("");
@@ -187,20 +212,22 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
       setFilter("active");
       bumpRefresh();
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     } finally {
-      setCreating(false);
+      if (scopeGen.current === gen) setCreating(false);
     }
   };
 
   const handleToggleDone = async (item: PersonalTodo) => {
     if (item.schedule_only) return;
+    const gen = scopeGen.current;
     const nextDone = !isItemDone(item);
     const previous = item;
     // Optimistic local feedback before network round-trip
     upsertItem({ ...item, done_at: nextDone ? new Date().toISOString() : null });
     try {
       const saved = await editPersonalTodo(item.id, { done: nextDone });
+      if (scopeGen.current !== gen) return;
       upsertItem(saved);
       bumpRefresh();
       toast(
@@ -209,86 +236,103 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
         {
           label: t("personal-todos.undo"),
           run: () => {
+            if (scopeGen.current !== gen) return;
             void editPersonalTodo(item.id, { done: !nextDone })
               .then((reverted) => {
+                if (scopeGen.current !== gen) return;
                 upsertItem(reverted);
                 bumpRefresh();
               })
-              .catch((e) => toast(errorText(e), "error"));
+              .catch((e) => {
+                if (scopeGen.current === gen) toast(errorText(e), "error");
+              });
           },
         },
       );
     } catch (err) {
+      if (scopeGen.current !== gen) return;
       upsertItem(previous);
       toast(errorText(err));
     }
   };
 
   const handleSomedayToggle = async (item: PersonalTodo) => {
+    const gen = scopeGen.current;
     const currentlySomeday = isItemSomeday(item, now);
     try {
       const saved = currentlySomeday
         ? await clearPersonalTodoSomeday(item.id)
         : await markPersonalTodoSomeday(item.id);
+      if (scopeGen.current !== gen) return;
       upsertItem(saved);
       bumpRefresh();
       toast(currentlySomeday ? t("personal-todos.someday_cleared_toast") : t("personal-todos.someday_toast"));
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     }
   };
 
   const handleRestore = async (item: PersonalTodo) => {
+    const gen = scopeGen.current;
     try {
       let saved = await restorePersonalTodo(item.id);
+      if (scopeGen.current !== gen) return;
       if (isItemSomeday(saved, Date.now())) {
         saved = await clearPersonalTodoSomeday(saved.id);
+        if (scopeGen.current !== gen) return;
       }
       if (isItemDone(saved) && !saved.schedule_only) {
         saved = await editPersonalTodo(saved.id, { done: false });
+        if (scopeGen.current !== gen) return;
       }
       upsertItem(saved);
       setFilter("active");
       bumpRefresh();
       toast(t("personal-todos.restored_toast"));
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     }
   };
 
   const handleDelete = async (item: PersonalTodo) => {
     if (deletingId) return;
+    const gen = scopeGen.current;
     setDeletingId(item.id);
     try {
       await deletePersonalTodo(item.id);
+      if (scopeGen.current !== gen) return;
       setItems((prev) => prev.filter((x) => x.id !== item.id));
       setConfirmDeleteId(null);
       bumpRefresh();
       toast(t("personal-todos.deleted_toast"));
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     } finally {
-      setDeletingId(null);
+      if (scopeGen.current === gen) setDeletingId(null);
     }
   };
 
   const handleDelegate = async (item: PersonalTodo) => {
     if (delegatingId) return;
+    const gen = scopeGen.current;
+    const capturedManager = manager;
     setDelegatingId(item.id);
     try {
       const res = await delegatePersonalTodo(item.id);
       if (res.task_id) {
-        setDelegations(saveDelegation(manager, item.id, res.task_id));
-        const route = delegatedTaskRoute(res.task_id, manager);
+        const nextDelegations = saveDelegation(capturedManager, item.id, res.task_id);
+        if (scopeGen.current !== gen) return;
+        setDelegations(nextDelegations);
+        const route = delegatedTaskRoute(res.task_id, capturedManager);
         toast(t("personal-todos.delegated_toast"), "ok", {
           label: t("personal-todos.open_task"),
           run: () => navigate(route),
         });
       }
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     } finally {
-      setDelegatingId(null);
+      if (scopeGen.current === gen) setDelegatingId(null);
     }
   };
 
@@ -298,11 +342,13 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
       setEditingItem(existing);
       return;
     }
+    const gen = scopeGen.current;
     try {
       const fetched = await getPersonalTodo(entry.id);
+      if (scopeGen.current !== gen) return;
       setEditingItem(fetched);
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     }
   };
 
@@ -313,12 +359,14 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
       await handleToggleDone(existing);
       return;
     }
+    const gen = scopeGen.current;
     try {
       const saved = await editPersonalTodo(entry.id, { done: !entry.done });
+      if (scopeGen.current !== gen) return;
       upsertItem(saved);
       bumpRefresh();
     } catch (err) {
-      toast(errorText(err));
+      if (scopeGen.current === gen) toast(errorText(err));
     }
   };
 
@@ -332,7 +380,10 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-page" data-testid="personal-todos-page">
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-page px-4 py-3 sm:px-6">
+      {/* one 56 px row like every page's bar (#16462, page-top-bar.lint.test.ts). A phone's bar keeps the Checklist |
+          Calendar switch beside the title, as To-dos does (#2029): the count line stays on wider screens, and Import and
+          Refresh are under ⋯ there */}
+      <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-line bg-page px-3 sm:gap-2 sm:px-4">
         {onToggleSidebar && (
           <IconButton
             icon="sidebar"
@@ -345,12 +396,12 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
           <h1 className="truncate text-base font-semibold tracking-tight text-ink">
             {t("personal-todos.title")}
           </h1>
-          <p className="truncate text-submeta text-ink-3">
+          <p className="truncate text-submeta text-ink-3 max-sm:hidden">
             {t("personal-todos.subtitle", { count: counts.active, open: counts.active, scheduled: counts.scheduled })}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <Segmented<ViewMode>
             compact
             label={t("personal-todos.view_mode")}
@@ -366,6 +417,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
             size="sm"
             icon="upload"
             testId="personal-todos-import-btn"
+            className="max-sm:hidden"
             onClick={() => setImportOpen(true)}
           >
             {t("personal-todos.import_reminders")}
@@ -373,11 +425,28 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
           <IconButton
             icon="retry"
             label={t("personal-todos.refresh")}
-            onClick={() => {
-              void load();
-              bumpRefresh();
-            }}
+            onClick={refresh}
+            className="max-sm:hidden"
           />
+          <IconButton
+            icon="more"
+            label={t("personal-todos.page_more")}
+            active={Boolean(pageMenu.anchor)}
+            onClick={pageMenu.open}
+            className="sm:hidden"
+          />
+          {pageMenu.anchor && (
+            <Menu
+              items={[
+                { key: "import", label: t("personal-todos.import_reminders"), icon: "upload", onSelect: () => setImportOpen(true) },
+                { key: "refresh", label: t("personal-todos.refresh"), icon: "retry", onSelect: refresh },
+              ]}
+              anchor={pageMenu.anchor}
+              onClose={pageMenu.close}
+              align="right"
+              width={220}
+            />
+          )}
         </div>
       </header>
 
@@ -385,6 +454,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
         <div className={cx("mx-auto flex w-full flex-1 flex-col gap-4", view === "calendar" ? "max-w-5xl" : "max-w-3xl")}>
           {view === "calendar" ? (
             <PersonalCalendarView
+              manager={manager}
               refreshSeq={refreshSeq}
               onSelectEntry={(entry) => void handleSelectCalendarEntry(entry)}
               onToggleEntryDone={(entry) => void handleToggleCalendarEntryDone(entry)}
@@ -843,6 +913,14 @@ function EditPersonalTodoDialog({
   const hadReminder = Boolean(item.remind_at);
   const taskRoute = item.schedule_only ? delegatedTaskRoute(item.id, manager) : null;
 
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
@@ -867,11 +945,12 @@ function EditPersonalTodoDialog({
       }
       patch.priority = priority;
       const saved = await editPersonalTodo(item.id, patch);
+      if (!mounted.current) return;
       onSaved(saved);
     } catch (e2) {
-      setErr(errorText(e2));
+      if (mounted.current) setErr(errorText(e2));
     } finally {
-      setSaving(false);
+      if (mounted.current) setSaving(false);
     }
   };
 
@@ -1036,16 +1115,25 @@ function ImportRemindersDialog({
   const [error, setError] = useState("");
   const [result, setResult] = useState<ReminderImportResult | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      setRaw(await file.text());
+      const text = await file.text();
+      if (!mounted.current) return;
+      setRaw(text);
       setError("");
       setResult(null);
     } catch (err) {
-      setError(errorText(err));
+      if (mounted.current) setError(errorText(err));
     }
   };
 
@@ -1063,12 +1151,13 @@ function ImportRemindersDialog({
     setError("");
     try {
       const res = await importAppleReminders(parsed.items);
+      if (!mounted.current) return;
       setResult(res);
       onImported();
     } catch (err) {
-      setError(errorText(err));
+      if (mounted.current) setError(errorText(err));
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 

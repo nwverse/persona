@@ -138,7 +138,7 @@ func TestLoadAllToolsSetting(t *testing.T) {
 	card := i18n.T(i18n.Default, "assistant-settings_tool.change_load_all_tools", i18n.Args{"before": word[false], "after": word[true]})
 	go func() {
 		q, ok := awaitCard(s)
-		if !ok || q.Summary != card {
+		if !ok || cardChange(q.Summary) != card {
 			t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
 		}
 		allow := true

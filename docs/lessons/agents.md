@@ -64,9 +64,12 @@ Fall back to steering after an explicit queue rejection. A lost or incomplete re
   another writer's. Exercise both direct held-rollout selection and new-thread filtering, including a different pane
   that must still be refused. Open-file fixture paths may be canonicalized by the OS; resolve symlinks in assertions.
 
+- ACP pending approvals retain the original permission request and reattach with the same card ID; pause the prompt watchdog while waiting, and clear the pause on resolution or explicit interruption. Never cancel the whole turn to detach an approval (#17414).
+
 ## Shared Codex app-server snapshots can lag events (#17428)
 
 Keep pending requests and same-turn blocked state across metadata refreshes. When waiting for an interrupt, read the current thread on each poll.
+
 ## A delivery label does not prove a disabled feature (#16936)
 
 - A structured closeout can mistakenly say `delivery: off` while its missing work is unrelated data backfill. Require
@@ -85,6 +88,8 @@ Keep pending requests and same-turn blocked state across metadata refreshes. Whe
 
 ## Persona's own agy hooks: report only, own one key, prove the pane (#13729)
 
+- A herdr-core OSC 7501 blocked can outlive an AGY turn. Heal it only when matching hooks, an idle summary without
+  `not_fully_idle`, and a fresh dialog-free input screen agree; recent sends must never hide real permission dialogs.
 - agy's global `hooks.json` is shared: herdr, Moshi and Orca each own a top-level group. Write only the `persona` key through the ordered-object editor (`editSettings`), never rewrite the others, and treat a changed command (moved binary) as stale, not as foreign.
 - agy runs the hook with the terminal's environment, which has no `PERSONA_HOME`: a node with a non-default directory must put `--persona-home <dir>` in the command, or the hook dials the default node's socket.
 - The hook must print `{}` and exit fast on every path (no node, unknown pane, bad input), or agy waits on it. Subagent conversations inherit the pane's environment and report too, so the node still has to prove the conversation is not a subagent's (#13336) before it reads or resumes.
@@ -735,6 +740,11 @@ Measured with `claude plugin … --json` in throwaway `CLAUDE_CONFIG_DIR`s while
   messages in a row taken during one long turn, the thirteenth never written anywhere). Never treat an inbox write as a
   delivery, and prefer the plugin's `$.prompt.submit({ asUser: true })` for the owner's words whenever the session's
   plugin can take them, busy or not (`docs/integrations/claude-integration.md` "Owner input through the Persona plugin").
+- Active plugin input is independent of peer inbox availability: advertise it and attempt owner delivery before the
+  inbox fallback. While plugin permission bridging is active, reserve questions for native `ix_` cards; restore
+  transcript-based `clq_` cards only when that capability is unavailable (#17407).
+- Count consecutive completed turns with hook-eligible tools before suspending classic bridging. Poll again as soon
+  as `classic.PreToolUse` arrives, and let a brief poll outage preserve recent authorization for new requests (#17407).
 - Run `claude plugin validate` and `claude plugin test` on the exact conflict-resolved head, not only the pre-merge
   branch: one lost `}` kept every hook from loading. A timer that releases a busy poll is only a scheduling boundary,
   never `submitted: true`; let the real submission continuation ack and cover delayed rejection and `drop`, idle and
@@ -1981,6 +1991,7 @@ runs its whole session without a lock if that fails (#14561). On Linux, read `/p
 inode; on macOS, ask `fcntl(F_GETLK)`, which reports another process's flock as a conflicting write lock and takes
 none (#18988: the fallback missed a terminal agy idle for over a minute); elsewhere fall back to the presence file plus
 recent transcript writes by another process.
+On macOS, share the pane process lookup deadline with every foreground PID's `lsof` probe so multiple PIDs share one timeout.
 Calls that drive the conversation go to the pane, or are refused (`agy_in_terminal`) while held. So every engine that can
 run agy must list it as a pane and learn the pane's conversation: Orca did neither, and every message to an agy open in
 an Orca terminal was refused (#16531).

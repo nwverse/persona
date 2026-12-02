@@ -234,7 +234,7 @@ func card(summary string) string {
 // guarded auto-confirm policy and the extension returns a valid short-lived credential, lets it through with an
 // AutoConfirmApproval — Allow says nothing. A nil result means run it, with the very args the card was made from;
 // how it was let through comes with it.
-func gate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage, ask Ask) (*proto.ToolResult, LetThrough, *AutoConfirmApproval) {
+func gate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, pol gatePolicy, c Connector, a Actions, name string, args json.RawMessage, ask Ask) (*proto.ToolResult, LetThrough, *AutoConfirmApproval) {
 	d, rule := decide(rules, c.Manifest(), c.ID(), name, args)
 	privacy, _ := ctx.Value(outboundPrivacyKey{}).(func(context.Context) bool)
 	if d == Allow && confirmsEach(ctx) {
@@ -256,6 +256,68 @@ func gate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, c 
 	case Allow:
 		through = LetThrough{Kind: ThroughRule, Rule: rule, UserRule: rule != nil && rule.fromUser}
 	case Confirm:
+		var batch *batchKey // the batch whose first card this is (write_policy_gate.go)
+		// A declared write policy may let it through without a card (the hub's ledger guard) or join a batch the user
+		// already allowed, only when nothing else asks for a card (policyFor).
+		// The ledger's content stays in the hub, so the outbound privacy review is not asked for it; a batch's may
+		// leave, so a review that asks keeps each write on its own card.
+		w, hasPolicy := policyWrite{}, false
+		if _, declared := c.Manifest().WritePolicyFor(name); declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
+			w, hasPolicy = policyFor(ctx, d, rule, c.Manifest(), name, args)
+		}
+		if hasPolicy {
+			if t, ok := ledgerThrough(ctx, pol.ledger, c, name, w); ok {
+				return nil, t, nil
+			}
+		}
+		if hasPolicy && w.batchable() && pol.batches != nil && (privacy == nil || !privacy(ctx)) {
+			key := batchKey{conversation: w.conversation, connector: c.ID(), action: name, resource: w.resource}
+			for batch == nil {
+				t, wait, ok := pol.batches.take(key, batchNow())
+				switch {
+				case ok:
+					return nil, t, nil
+				case wait != nil:
+					batchWaiting()
+					select {
+					case <-wait.done:
+						if wait.grant.refused { // the batch's card was not allowed: this write goes with it
+							res := proto.ErrorResult(proto.ToolErrorDeclined, "The user did not allow the batch "+name+" belongs to.", 0)
+							return &res, through, nil
+						}
+					case <-ctx.Done():
+						res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
+							Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
+						return &res, through, nil
+					}
+				case pol.batches.open(key):
+					batch = &key
+				}
+			}
+			allowed, card := false, ""
+			defer func() { pol.batches.settle(*batch, allowed, card, batchNow()) }()
+			res, how, appr := cardFor(ctx, rule, autoConfirm, c, a, name, args, ask, privacy, batchNotice(ctx, name, w.resource), &card)
+			allowed = res == nil && how.Kind == ThroughCard // only the user's own answer to the card opens a batch
+			return res, how, appr
+		}
+		return cardFor(ctx, rule, autoConfirm, c, a, name, args, ask, privacy, "", nil)
+	}
+	return nil, through, nil
+}
+
+// gatePolicy is what the gate needs for write policies (write_policy_gate.go): the hub's ledger guard and the
+// batches the user allowed.
+type gatePolicy struct {
+	ledger  LedgerGuard
+	batches *batchGrants
+}
+
+// cardFor is the gate's Confirm: guarded auto-confirm when it applies, else the card on the phone, which ends with
+// notice when there is one (a batch's). cardID, when not nil, gets the id of the card shown (TellAskCard).
+func cardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage,
+	ask Ask, privacy func(context.Context) bool, notice string, cardID *string) (*proto.ToolResult, LetThrough, *AutoConfirmApproval) {
+	var through LetThrough
+	{
 		var (
 			act     Action
 			summary string
@@ -319,8 +381,16 @@ func gate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, c 
 		if act.Visible != "" {
 			summary += "\n\n谁会看到：" + act.Visible
 		}
+		if notice != "" {
+			summary += "\n\n" + notice
+		}
 		askCtx, told := withAskOutcome(ctx)
-		if ask == nil || !ask(askCtx, summary, args) {
+		askCtx, shown := withAskCard(askCtx)
+		allowed := ask != nil && ask(askCtx, summary, args)
+		if cardID != nil {
+			*cardID = *shown
+		}
+		if !allowed {
 			if outcome := *told; ask != nil && outcome != "" && outcome != proto.OutcomeDeclined {
 				// Nobody answered the card (TellAskOutcome): not the user's decline, and never told as one.
 				res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{

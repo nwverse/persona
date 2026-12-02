@@ -85,7 +85,7 @@ async function deliver(job: HandOffJob<InboxItem>): Promise<void> {
     attempts.delete(job.id);
     // its requests go to the item's manager; View opens it there, the current assistant unchanged
     adoptConversation(item.manager, to.session_id, to.machine_id);
-    noteSent(to.machine_id, to.session_id, { text });
+    noteSent(to.machine_id, to.session_id, { text, inboxItemId: item.id });
     void refreshAssistant().catch(() => {});
     places.set(job.id, to);
     remember(item, target);

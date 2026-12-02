@@ -126,6 +126,8 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		n.deltaMu.Lock()
 		_ = n.peer.Notify("session.delta", params)
 		n.deltaMu.Unlock()
+	case "session.live":
+		n.runtimeLiveEvent(h, params)
 	case "interaction.cancel":
 		if n.peer != nil {
 			_ = n.peer.Notify("interaction.cancel", params)
@@ -364,7 +366,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	}
 	ix := p.Interaction.Interaction
 	switch ix.Kind {
-	case proto.IxQuestion, proto.IxPlan, proto.IxPermission:
+	case proto.IxQuestion, proto.IxPlan, proto.IxPermission, proto.IxElicitation:
 	default:
 		return nil, fmt.Errorf("unsupported interaction kind %q", ix.Kind)
 	}
@@ -528,6 +530,9 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 			return res, err
 		}
 	}
+	if ix.ContinueApprovalID != "" {
+		return proto.Resolution{Dismiss: true}, nil
+	}
 	res, ok, err := n.ask(ctx, ix)
 	if errors.Is(err, errNodeGone) {
 		return nil, &rpc.Error{Message: "node going away", Code: "node_gone"}
@@ -582,6 +587,9 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	}
 	switch out.decision {
 	case "allow":
+		if ix.ContinueApprovalID != "" && out.approvalID != string(ix.ContinueApprovalID) {
+			return proto.Resolution{Dismiss: true}, true, nil
+		}
 		if editable && out.editedText != "" && out.editedText != original {
 			card := out.card
 			if card.InteractionID == "" {
@@ -591,18 +599,21 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 				return proto.Resolution{Allow: proto.Bool(false), Message: err.Error(), Reason: "gate_rule"}, true, nil
 			}
 		}
-		return proto.Resolution{Allow: proto.Bool(true), Message: out.reason}, true, nil
+		return proto.Resolution{Allow: proto.Bool(true), ApprovalID: out.approvalID, Message: out.reason}, true, nil
 	case "deny":
 		if out.pending {
 			return proto.Resolution{Dismiss: true, Pending: true, ApprovalID: out.approvalID, Message: out.reason}, true, nil
 		}
 		if out.dismiss {
-			return proto.Resolution{Dismiss: true, ApprovalID: out.approvalID, Message: out.reason}, true, nil
+			return proto.Resolution{Dismiss: true, ApprovalID: out.approvalID, Reason: out.reasonCode, Message: out.reason}, true, nil
 		}
 		if out.userDenied {
 			return proto.Resolution{Allow: proto.Bool(false), Message: out.userNote}, true, nil
 		}
 		return proto.Resolution{Allow: proto.Bool(false), Message: out.reason, Reason: "gate_rule"}, true, nil
+	}
+	if ix.ContinueApprovalID != "" {
+		return proto.Resolution{Dismiss: true}, true, nil
 	}
 	mode, _ := n.modesOf(session)
 	rowMode := ""

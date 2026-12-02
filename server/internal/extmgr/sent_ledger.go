@@ -63,6 +63,7 @@ func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 		}
 	}
 	r.SetSent(h.recordSent)
+	r.SetLedgerGuard(h.ledgerGuard)
 	return r
 }
 
@@ -134,6 +135,17 @@ func sentRow(s connector.Sent, trace *sentTrace) db.SentAsUser {
 				through["protocol"] = v
 			}
 			through["owner_authorized"] = ac.OwnerAuthorized
+		}
+	case connector.ThroughLedger, connector.ThroughBatch:
+		p := s.Through
+		for k, v := range map[string]string{"ledger": p.Ledger, "resource": p.Resource, "conversation": p.Conversation,
+			"extension": p.Extension, "interaction_id": p.Card} {
+			if v = shortValue(v); v != "" {
+				through[k] = v
+			}
+		}
+		if !p.Expires.IsZero() {
+			through["expires_at"] = p.Expires.UTC().Format(time.RFC3339)
 		}
 	}
 	row.LetThrough = mustJSON(through)

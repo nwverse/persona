@@ -21,7 +21,7 @@ older version can still use.
 
 | Path | Owner or source | Hub-version-coupled | Upgrade backup | Purpose |
 | --- | --- | --- | --- | --- |
-| `web/` | [Hub](../../server/internal/hub/web.go) | Yes | Yes | Active Web override for the installed Hub. |
+| `web/` | [Hub](../../server/internal/hub/web.go) | Yes | Yes | Active Web override for the installed Hub. A web deploy also leaves the previous build's hashed assets in it, listed by `.assets-own` ([web-swap.sh](../../scripts/deploy/web-swap.sh)). |
 | `hub.json` | [Hub](../../server/internal/hub/config.go) | Yes | Yes | Hub configuration and credentials used by database and settings migrations. |
 | `secret.key` | [Hub](../../server/internal/hub/secretkey.go) | Yes | Yes | Encryption key for secrets in the Hub database dump. |
 | `secret.key.prev` | [Manager key rotation](../../server/internal/assistant/keyrotate.go) | Yes | Yes | Fallback keys still needed to open secrets during rotation. |
@@ -71,7 +71,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/.lock` | [Manager configuration](../../server/internal/managerconf/lockdir_windows.go) | No | No | The Manager configuration lock file on Windows. |
 | `managers/*/.manager-update.lock` | [Manager updater](../../server/internal/managerupdate/transaction.go) | No | No | Process lock used by the Manager updater. |
 | `managers/*/.manager-updates/` | [Manager updater](../../server/internal/managerupdate/transaction.go) | Yes | No | Independent Manager update transactions and their retained preimages. |
-| `managers/*/controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | Install journal and private recovery checklist for a Manager with its own installation home. |
+| `managers/*/controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | A standalone Manager's install journal, compatibility diagnostic, and stopped database snapshots with restore manifests. |
 | `managers/*/update/development-manager/run.lock` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Supervisor process lock for the Manager's development worker. |
 | `managers/*/update/development-manager/worker-*` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Per-process Manager worker coordination and staging. |
 | `managers/*/extensions/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache for a local Manager's extensions. |

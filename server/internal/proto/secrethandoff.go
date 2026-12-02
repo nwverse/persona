@@ -29,7 +29,25 @@ type SecretHandoffInput struct {
 	MachineName string `json:"machine_name,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
 	Prompt      string `json:"prompt,omitempty"`
+	// Launcher is what the Agent starts through, as LauncherKind says: a script's path, a shell function's or alias's
+	// name, a Persona-managed provider's name, or claude. The card shows it as it is (#20563): information, not a
+	// restriction. Empty on other cards.
+	Launcher     string              `json:"launcher,omitempty"`
+	LauncherKind HandoffLauncherKind `json:"launcher_kind,omitempty"`
 }
+
+// HandoffLauncherKind is what a hand-off's Agent starts through.
+type HandoffLauncherKind string
+
+// The launchers a hand-off goes to.
+const (
+	HandoffLauncherProvider HandoffLauncherKind = "provider" // a Claude provider Persona manages
+	HandoffLauncherClaude   HandoffLauncherKind = "claude"   // plain claude on the PATH
+	HandoffLauncherScript   HandoffLauncherKind = "script"   // a wrapper script on the PATH: Launcher is its path
+	HandoffLauncherFunction HandoffLauncherKind = "function" // a function of the login shell
+	HandoffLauncherAlias    HandoffLauncherKind = "alias"    // an alias of the login shell
+	HandoffLauncherShell    HandoffLauncherKind = "shell"    // the login shell's, function or alias (an older node did not say)
+)
 
 // SecretHandoffVariable is one environment variable a hand-off card hands over.
 type SecretHandoffVariable struct {

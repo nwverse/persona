@@ -63,6 +63,7 @@ import { useSidebarTransition, type MacContourDriver, type SidebarMode } from ".
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
+import { ShellLive } from "./core/ShellSlots";
 import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
@@ -823,6 +824,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             </Button>
           </div>
         )}
+        {/* a narrow screen has no sidebar on screen: what a module keeps live away from its page is a strip over it (#20622) */}
+        {narrow && <ShellLive place="top" />}
         <Collapse open={conn !== "online" && loaded && !offline} lazy unclipped className="shrink-0">
           <div className="flex justify-center px-4 pt-2 pb-1">
             <ConnectionPill />

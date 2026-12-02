@@ -117,8 +117,8 @@ func TestLaunchWithoutANodeIsNotATimeout(t *testing.T) {
 	}
 }
 
-// `launch --ticket <t> <launcher>` and `launch --ticket <t> -- claude …` (node/secretenv.go); without the flag, as
-// before.
+// `launch --ticket <t> <launcher>`, `launch --ticket <t> -- <claude or a script> …` and `launch --ticket <t> --shell --
+// <function or alias> …` (node/secretenv.go); without the flag, as before.
 func TestLaunchTicket(t *testing.T) {
 	for _, c := range []struct {
 		args         []string
@@ -132,6 +132,11 @@ func TestLaunchTicket(t *testing.T) {
 		{args: []string{"--ticket", "", "gw"}, bad: true},
 		{args: []string{"--ticket", "t1", "--"}, bad: true},
 		{args: []string{"--", "claude"}, bad: true},
+		// a function or alias of the login shell (#20563)
+		{args: []string{"--ticket", "t1", "--shell", "--", "ca", "-p"}, ticket: "t1", rest: "--shell -- ca -p"},
+		{args: []string{"--ticket", "t1", "--shell", "ca"}, bad: true},
+		{args: []string{"--ticket", "t1", "--shell", "--"}, bad: true},
+		{args: []string{"--shell", "--", "ca"}, bad: true},
 	} {
 		ticket, rest, err := launchTicket(c.args)
 		if c.bad != (err != nil) || ticket != c.ticket || strings.Join(rest, " ") != c.rest {

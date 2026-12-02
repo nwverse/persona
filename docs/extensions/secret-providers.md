@@ -71,12 +71,19 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
 
 - **Checked before the card**: the names (as below) and references; the hub's hello must say `secret_handoff_gate` ("Who may
   approve a hand-off"); the computer must be one this manager connects, whose node announced `secret_env`; the launcher must be
-  Claude Code's (a Claude-type provider Persona manages, or plain `claude`; no runtime); each reference's provider must be
-  installed and on. Any of these failing is the tool's error: no card is shown and nothing starts.
+  Claude Code's: a Claude-type provider Persona manages, plain `claude`, or a Claude launcher the computer lists as a wrapper
+  script on its PATH or a function or alias of its login shell (owner decision 2026-12-02, #20563: any launcher script, and
+  shell functions and aliases), the last three only on a node that announced `secret_env_launchers_v1`; never another agent's
+  launcher or a runtime's (`handoffLauncher`); each reference's provider must be installed and on. Any of these failing is
+  the tool's error: no card is shown and nothing starts.
 - **The card**: under the reserved tool name `secret_handoff`, after the start's computer and launcher are settled (a launcher's
   health detour included). It names each item as its provider describes it (`secrets.describe`; a provider that names nothing
   is shown by its name alone, never the reference), the variable, the Agent (the tab's name), the computer, the directory and
-  the start of the prompt, and says to approve on iPhone or the web; it offers **Always for this launcher on this computer**.
+  the start of the prompt, and what starts (`launcher` and `launcher_kind`: `provider`, `claude`, `script` with the script's
+  path from `~`, `function` or `alias` with its name, or `shell` from a node that did not say which); for a script, a
+  function or an alias its summary ends with a sentence saying so ("It starts the shell function ca."), which every app
+  shows. That is information, not a restriction. It says to approve on iPhone or the web and offers **Always for this
+  launcher on this computer**.
   It waits 10 minutes. Only an explicit allow approves: a no with anything beside it (`{"allow":false,"always":true}`) is a no
   and keeps no rule.
 - **After the approval**: the manager resolves each value from the provider the card named (another that claims the scheme now
@@ -103,16 +110,23 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   only the ticket (`session.start`'s `secret_ticket`, [protocol.md](../protocol/protocol.md) "hub ↔ node"). The first start
   that names it takes it (another is refused with `secret_env_gone`), only that start's fetch gets the values, and the first
   fetch uses it up; a start that fails drops it.
-- **Into the process, not the pane**: the node starts Claude Code through `personad launch --ticket <ticket> <provider> …` (or
-  `-- claude …` for plain claude), which fetches the values from node.sock with the machine's launch key and the ticket,
-  checks their names again, then execs claude with them in its environment. They are never typed into a terminal, put on a
-  command line or written to disk by Persona; the start's command holds only the ticket, which is useless without the launch
-  key and once used. A value never replaces the provider's own settings (the start fails instead). An engine's resume after a
-  restart starts without them (its resume command has no ticket). Only a new Claude Code start whose command personad can
-  exec takes one: a Persona-managed Claude provider or plain `claude`, not a launcher defined in the shell's rc file, Codex,
-  other agents or a runtime (`secret_env_agent`). For plain `claude` the wrapper runs the `claude` on the PATH, not a shell
-  alias or function of that name: whoever's `claude` is a shell function should add the provider in Persona. Every program the
-  Agent starts inherits its environment, its MCP servers and hooks included.
+- **Into the process, not the pane**: the node starts Claude Code through `personad launch --ticket <ticket> <provider> …`
+  (`-- claude …` for plain claude, `-- <script path> …` for a launcher script, `--shell -- <name> …` for a function or alias
+  of the login shell), which fetches the values from node.sock with the machine's launch key and the ticket, checks their
+  names again, then execs claude, the script, or for a function or alias the login shell the launchers are listed from
+  (`zsh -lic` / `bash -ic`, as `launchers.list` reads them) running `<name> "$@"`, with them in its environment
+  (`secretLaunchArgv`). They are never typed into a terminal, put on a command line or written to disk by Persona; the
+  start's command holds only the ticket, which is useless without the launch key and once used. A value never replaces the
+  provider's own settings (the start fails instead). An engine's resume after a restart starts without them (its resume
+  command has no ticket). Only a new Claude Code start in a terminal takes one: Codex, other agents, a runtime, a launcher
+  the computer does not list and a resume are refused (`secret_env_agent`). For plain `claude` the wrapper runs the
+  `claude` on the PATH, not a shell alias or function of that name. Every program the Agent starts inherits its
+  environment, its MCP servers and hooks included.
+- **What a launcher of the user's own can see** (accepted with the owner decision above): a wrapper script is the user's own
+  code and gets every value in its environment: it can log one, pass it on or run something other than claude. For a
+  function or alias, the login shell's startup files and everything they load (plugins, prompt themes, hooks such as
+  direnv or precmd/preexec) run with the values in their environment and can read them, and shell tracing (`set -x`) would
+  print them. A script or startup file someone else can write is as trusted as the `claude` binary on the PATH already is.
 - **Names and values**: 1 to 8 variables, environment variable names that are not the computer's, Persona's or the Agent's own
   and that do not change how programs load, run or connect (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `PERSONA_*`, `ANTHROPIC_*`,
   `CLAUDE_*`, `GIT_*`, `XDG_*`, proxies, CA bundles, `EDITOR` and the like); values of 16 bytes to 16 KiB, so they can be told
