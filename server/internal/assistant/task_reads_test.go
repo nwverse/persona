@@ -166,6 +166,52 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 	}
 }
 
+func TestCoreTaskReadsTimelineKeepsEventsWithoutUsableCauses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		run    assistantwire.TodoExternalRunID
+	}{
+		{name: "missing source", run: "run-1"},
+		{name: "blank run ID", source: "workflow", run: " \t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := manyTodos(1)
+			t.Cleanup(s.todoViewsStop)
+			enableCoreTaskReads(t, s)
+			const id = "todo_bench000000"
+			s.tbriefs.mu.Lock()
+			link := s.tbriefs.links[id]
+			link.Continues = " \t "
+			s.tbriefs.links[id] = link
+			s.tbriefs.mu.Unlock()
+			s.todos.mu.Lock()
+			task := s.todos.todos[id]
+			task.ExternalRun = &assistantwire.TodoExternalRun{
+				Source: tc.source, RunID: tc.run, Status: assistantwire.TodoExternalRunStatusDone,
+				UpdatedAt: task.CreatedAt.Add(time.Minute),
+			}
+			s.todos.mu.Unlock()
+
+			w := serve(s, http.MethodGet, "/api/v1/tasks/"+id+"/timeline", "")
+			var timeline assistantwire.TaskTimeline
+			if err := json.Unmarshal(w.Body.Bytes(), &timeline); w.Code != http.StatusOK || err != nil {
+				t.Fatalf("timeline: %d %s (%v)", w.Code, w.Body, err)
+			}
+			var kinds []assistantwire.TaskEventKind
+			for _, event := range timeline.Events {
+				kinds = append(kinds, event.Kind)
+				if event.CauseRef != nil {
+					t.Errorf("%s emitted an invalid cause: %+v", event.Kind, event.CauseRef)
+				}
+			}
+			if !slices.Contains(kinds, assistantwire.TaskEventCreated) || !slices.Contains(kinds, assistantwire.TaskEventDelivered) {
+				t.Fatalf("timeline lost lifecycle facts: %v", kinds)
+			}
+		})
+	}
+}
+
 func TestCoreTaskReadsOpenOlderClosedTasksWithoutAListRead(t *testing.T) {
 	s := manyTodos(60)
 	t.Cleanup(s.todoViewsStop)
