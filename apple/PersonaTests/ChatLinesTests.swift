@@ -205,16 +205,20 @@ struct ChatLinesTests {
     @Test(arguments: [false, true])
     func lateToolResultInAnotherExchangeDoesNotUndoInterruption(foldSupervision: Bool) {
         let interrupted = [item(1, .text, role: "user", text: "Check the synthetic change"),
-                           item(2, .toolUse, tool: "Read", id: "a"), item(3, .toolResult, role: "user", text: "ok", id: "a"),
+                           item(2, .toolUse, tool: "Agent", id: "a"), item(3, .toolResult, role: "user", text: "ok", id: "a"),
                            item(4, .text, text: "First check finished"), item(5, .toolUse, tool: "Bash", id: "b"),
                            notice(6, "已中断")] // i18n-ignore: hub transcript interruption notice
-        let reply = item(8, .toolResult, role: "user", text: "ok", id: "b")
+        let reply = item(9, .toolResult, role: "user", text: "ok", id: "a")
+        let newMessage = item(8, .text, role: "user", text: "What is next?")
         let renderer = ChatLines(openWork: ["w-1#0"], foldSupervision: foldSupervision)
         let sameExchange = renderer.build(blocks(interrupted + [reply]), live: nil)
         #expect(sameExchange.contains { $0.id == "4#0" })
-        let nextExchange = renderer.build(blocks(interrupted + [item(7, .text, role: "user", text: "What is next?"), reply]), live: nil)
+        let nextExchange = renderer.build(blocks(interrupted + [newMessage, reply]), live: nil)
         #expect(nextExchange.contains { $0.id == "w-1#0/t-4#0" })
         #expect(!nextExchange.contains { $0.id == "4#0" })
+        let firstDelivery = item(7, .toolResult, role: "user", text: "first delivery", id: "a")
+        let bothExchanges = renderer.build(blocks(interrupted + [firstDelivery, newMessage, reply]), live: nil)
+        #expect(bothExchanges.contains { $0.id == "4#0" })
     }
 
     /// Every style defaults to folded execution; manual choices survive live updates and completion.

@@ -455,7 +455,7 @@ struct ChatLines {
                         let later = seg.rows.dropFirst(index + 1)
                         if later.contains(where: Self.isWorkAfterNarration),
                            live || (k == segments.count - 1 && Self.interrupted(
-                               later, trailing: t.trailing, following: blocks.dropFirst(blockIndex + 1).first ?? following)) {
+                               seg.rows, trailing: t.trailing, following: blocks.dropFirst(blockIndex + 1).first ?? following)) {
                             tail = nil
                         }
                     }
@@ -798,12 +798,12 @@ struct ChatLines {
         return false
     }
 
-    private static func interrupted(_ later: ArraySlice<ChatRow>, trailing: [ChatRow], following: ChatBlock?) -> Bool {
+    private static func interrupted(_ rows: [ChatRow], trailing: [ChatRow], following: ChatBlock?) -> Bool {
         let notice = trailing.last { row in
             if case .notice(let item) = row { return item.modelRefusal == nil && isTurnInterrupt(item) }
             return false
         }
-        let stop = [notice, later.last(where: isEnglishInterrupt)].compactMap { row -> Int? in
+        let stop = [notice, rows.last(where: isEnglishInterrupt)].compactMap { row -> Int? in
             if case .notice(let item)? = row { return item.seq }
             return nil
         }.max()
@@ -815,12 +815,22 @@ struct ChatLines {
         case nil: nextRow = nil
         }
         let nextSequence = nextRow.flatMap { transcriptItems($0).first?.seq }
-        return !later.lazy.filter(isWorkAfterNarration).contains { row in
-            transcriptItems(row).contains { item in
-                guard item.seq >= stop else { return false }
-                // A result can be attached to this call even when it arrived in a later exchange.
-                if item.kind == .toolResult, let nextSequence { return item.seq < nextSequence }
-                return true
+        func followsStop(_ item: Item) -> Bool { item.seq >= stop }
+        func resultFollowsStop(_ item: Item) -> Bool {
+            // A result can be attached to this call even when it arrived in a later exchange.
+            followsStop(item) && (nextSequence.map { item.seq < $0 } ?? true)
+        }
+        return !rows.contains { row in
+            guard case .tools(let steps) = row else {
+                return !isEnglishInterrupt(row) && transcriptItems(row).contains(where: followsStop)
+            }
+            return steps.contains { step in
+                switch step {
+                case .call(let call):
+                    return followsStop(call.use) || call.result.map(resultFollowsStop) == true
+                        || call.results.contains(where: resultFollowsStop)
+                case .thought(let item), .folded(let item): return followsStop(item)
+                }
             }
         }
     }
