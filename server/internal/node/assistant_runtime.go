@@ -475,7 +475,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	if !known || (isAgy && !st.RuntimeAssistant) || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (startedNew && supportsPolicy && policy != "") || (remote && !wasRemote) || originStateChanged {
+	if !known || !st.RuntimeAssistant || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (startedNew && supportsPolicy && policy != "") || (remote && !wasRemote) || originStateChanged {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
@@ -483,9 +483,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if !deferOriginPersist {
 			st.Origin, st.OriginKnown = origin, originKnown
 		}
-		if isAgy {
-			st.RuntimeAssistant = true
-		}
+		st.RuntimeAssistant = true
 		if hasInput {
 			st.TaskExecution = strict
 		}
@@ -678,9 +676,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if cur.Cwd == "" {
 			cur.Cwd = cwd
 		}
-		if isAgy {
-			cur.RuntimeAssistant = true
-		}
+		cur.RuntimeAssistant = true
 		n.state.put(id, cur)
 		n.noteModes(id, mode, pickedEffort)
 		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
