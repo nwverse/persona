@@ -39,6 +39,7 @@ export function useTaskTitleHydration({
     scope,
     byId: {},
   });
+  const [batchEpoch, setBatchEpoch] = useState(0);
   const settledRef = useRef(new Set<string>());
   const inFlightRef = useRef(new Map<string, AbortController>());
 
@@ -70,27 +71,45 @@ export function useTaskTitleHydration({
     if (!uniqueIdsKey) return;
     const ids = uniqueIdsKey.split("\u0001");
     const missing: string[] = [];
+    const limit = Math.max(1, maxBatch);
+    let hasMore = false;
     const scopedList = getCachedTaskList(manager)?.tasks;
     const defaultList = manager ? getCachedTaskList(undefined)?.tasks : undefined;
 
     for (const id of ids) {
-      if (missing.length >= maxBatch) break;
       if (settledRef.current.has(id) || inFlightRef.current.has(id)) continue;
       if (knownTasks?.get(id)?.title?.trim()) continue;
       if (getCachedTaskDetail(manager, id)?.detail.task.title?.trim()) continue;
       if (scopedList?.some((item) => item.id === id && item.title?.trim())) continue;
       if (defaultList?.some((item) => item.id === id && item.title?.trim())) continue;
+      if (missing.length >= limit) {
+        hasMore = true;
+        break;
+      }
       missing.push(id);
     }
     if (!missing.length) return;
 
     const ac = new AbortController();
+    let remaining = missing.length;
+    let settledInBatch = 0;
+    const finishOne = (settled: boolean) => {
+      if (settled) settledInBatch++;
+      remaining--;
+      if (remaining === 0 && hasMore && settledInBatch > 0 && !ac.signal.aborted && credentialOwner() === owner) {
+        setBatchEpoch((n) => n + 1);
+      }
+    };
+
     for (const id of missing) {
       inFlightRef.current.set(id, ac);
       readTaskDetail(id, { manager, signal: ac.signal, owner })
         .then((res) => {
           if (inFlightRef.current.get(id) === ac) inFlightRef.current.delete(id);
-          if (ac.signal.aborted || credentialOwner() !== owner) return;
+          if (ac.signal.aborted || credentialOwner() !== owner) {
+            finishOne(false);
+            return;
+          }
           settledRef.current.add(id);
           setCachedTaskDetail(res.task.manager || manager, id, res);
           setHydrated((prev) => ({
@@ -105,15 +124,18 @@ export function useTaskTitleHydration({
               },
             },
           }));
+          finishOne(true);
         })
         .catch((err) => {
           if (inFlightRef.current.get(id) === ac) inFlightRef.current.delete(id);
           if (ac.signal.aborted || isAbortLikeError(err) || credentialOwner() !== owner) {
             // Aborted read: keep id eligible for retry on the next render or effect.
+            finishOne(false);
             return;
           }
           // Deterministic terminal failure: avoid spamming retries for unknown/inaccessible tasks.
           settledRef.current.add(id);
+          finishOne(true);
         });
     }
 
@@ -123,7 +145,7 @@ export function useTaskTitleHydration({
         if (inFlightRef.current.get(id) === ac) inFlightRef.current.delete(id);
       }
     };
-  }, [uniqueIdsKey, manager, owner, scope, knownTasks, maxBatch]);
+  }, [uniqueIdsKey, manager, owner, scope, knownTasks, maxBatch, batchEpoch]);
 
   const resolveTaskTitle = useCallback(
     (id: string, fallback?: string): string => {

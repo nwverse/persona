@@ -4,11 +4,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, taskID, taskManagerID, type TaskDetailsResponse, type TaskSummary } from "../../features/tasks";
+import { credentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
 import { buildCausalTraceView, clearWorkspaceCache, type WorkspaceTaskTrace } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import { useTaskTitleHydration } from "./useTaskTitleHydration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -941,5 +943,97 @@ describe("buildCausalTraceView pure graph helper", () => {
     expect(view.cycleEdges.length).toBe(1);
     const sharedNode = view.layers[2]?.nodes.find((n) => n.node.id === "t_shared");
     expect(sharedNode?.downstreamCount).toBe(2);
+  });
+});
+
+describe("useTaskTitleHydration batched cold reads", () => {
+  it("chains follow-up batches past maxBatch so all cold task titles resolve without retrying settled errors", async () => {
+    const requested: string[] = [];
+    const resolvers = new Map<string, (res: Response) => void>();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        const id = url.pathname.split("/").pop() ?? "";
+        requested.push(id);
+        return new Promise<Response>((resolve) => {
+          resolvers.set(id, resolve);
+        });
+      }),
+    );
+
+    const ids = ["todo_1", "todo_2", "todo_3", "todo_4", "todo_5", "todo_6"];
+    function Harness() {
+      const { resolveTaskTitle } = useTaskTitleHydration({
+        taskIds: ids,
+        manager: "team-mgr",
+        owner: credentialOwner(),
+        maxBatch: 4,
+      });
+      return (
+        <div>
+          {ids.map((id) => (
+            <span key={id} data-testid={`title-${id}`}>
+              {resolveTaskTitle(id)}
+            </span>
+          ))}
+        </div>
+      );
+    }
+
+    act(() => root.render(<Harness />));
+    await flush();
+
+    // First batch fetches exactly maxBatch (4) cold IDs
+    expect(requested).toEqual(["todo_1", "todo_2", "todo_3", "todo_4"]);
+
+    // Settle batch 1: 3 succeed, 1 returns deterministic 404
+    for (const id of ["todo_1", "todo_2", "todo_3"]) {
+      resolvers.get(id)?.(
+        new Response(
+          JSON.stringify({
+            task: { ...BASE_DETAIL.task, id, title: `Title ${id}` },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }
+    resolvers.get("todo_4")?.(
+      new Response(JSON.stringify({ error: "not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await flush();
+
+    // Follow-up batch automatically starts for the remaining 2 cold IDs (and does not retry todo_4)
+    expect(requested).toEqual(["todo_1", "todo_2", "todo_3", "todo_4", "todo_5", "todo_6"]);
+
+    for (const id of ["todo_5", "todo_6"]) {
+      resolvers.get(id)?.(
+        new Response(
+          JSON.stringify({
+            task: { ...BASE_DETAIL.task, id, title: `Title ${id}` },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }
+    await flush();
+
+    expect(host.querySelector('[data-testid="title-todo_1"]')?.textContent).toBe("Title todo_1");
+    expect(host.querySelector('[data-testid="title-todo_4"]')?.textContent).toBe("todo_4");
+    expect(host.querySelector('[data-testid="title-todo_5"]')?.textContent).toBe("Title todo_5");
+    expect(host.querySelector('[data-testid="title-todo_6"]')?.textContent).toBe("Title todo_6");
+    expect(requested).toHaveLength(6);
   });
 });
