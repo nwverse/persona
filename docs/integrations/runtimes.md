@@ -610,6 +610,34 @@ advertises read-only history, and terminal interaction remains available through
 Herdr launcher. Start the companion only where you want to make the local CLI history available
 through the connected Persona node.
 
+#### Follow-ups in Herdr Core
+
+To enable sending, set `PERSONA_CURSOR_HERDR_CORE_SOCKET` to the absolute path of the local
+Herdr Core socket before starting the companion. Launch Cursor as a Core terminal's own
+program with terminal recovery disabled (for example, `hc run --bg --cwd <workspace> cursor-agent`).
+This lets the Core abort a send when Cursor exits. The hook must see the same socket through
+`PERSONA_CURSOR_HERDR_CORE_SOCKET` or `HC_SOCKET`. Add these entries to Cursor's existing
+hook configuration, substituting the checkout path:
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{ "command": "node /path/to/persona/integrations/cursor-cli/herdr-core-hook.mjs" }],
+    "beforeSubmitPrompt": [{ "command": "node /path/to/persona/integrations/cursor-cli/herdr-core-hook.mjs" }],
+    "sessionEnd": [{ "command": "node /path/to/persona/integrations/cursor-cli/herdr-core-hook.mjs" }]
+  }
+}
+```
+
+The hook binds the conversation ID to the terminal and its foreground process. Native idle
+state takes precedence when available. For Cursor versions without native reports, turn on
+`/status-indicators`. The companion checks the `Ready` title, visible empty composer and
+foreground program. It requires cancellable Core input and monitors those checks while a send
+waits. Core exposes no atomic check of the title and screen, so a changed or unrecognized
+composer refuses the send and the transcript determines delivery after a dispatch. Shell-owned
+and unmanaged terminals remain read-only. A short deadline prevents stale queued input.
+
 Set `PERSONA_CURSOR_HOME` to use a different Cursor data directory or
 `PERSONA_RUNTIME_SOCKET` to use a different local Persona runtime socket.
 

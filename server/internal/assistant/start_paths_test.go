@@ -39,9 +39,9 @@ var startWrappers = map[string]string{
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
 // one of supervisionCalls (or follow a spawned conversation: the relay's Spawned).
 var supervisedStarts = map[string]string{
-	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithRelease): the planner when it
+	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithReleaseOptions): the planner when it
 	// supervises (the main conversation, a leader), a task leader's agent for its workers, else the conversation that planned it.
-	"runPlanTaskStart":    "startPlanWithRelease",
+	"runPlanTaskStart":    "startPlanWithReleaseOptions",
 	"toolConversationNew": "toolConversationNew", // conversation_new: followed until it reports back (spawned.go, #4669)
 	"runTool":             "prepareAgentTask",    // agent_start: pre-create its task and main supervision (#5732)
 	"dispatchStart":       "superviseDispatched", // dispatch_start: adopted as the main conversation's task (#3442)
