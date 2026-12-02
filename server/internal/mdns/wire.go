@@ -421,6 +421,9 @@ func readRecord(msg []byte, off int, budget *int) (r record, ok bool, next int, 
 		}
 		r.target = t
 	case typeTXT:
+		if rd == end {
+			return r, false, end, nil
+		}
 		for p := rd; p < end; {
 			l := int(msg[p])
 			p++

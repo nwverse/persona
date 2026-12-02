@@ -311,6 +311,10 @@ describe("lists", () => {
     expect(runDetail(r({ manual: true }))).toBe("手动运行");
     expect(runDetail(r({ status: "failed", error: "assistant machine is offline" }))).toBe("assistant machine is offline");
     expect(runDetail(r({ status: "skipped" }))).toBe("已跳过");
+    // a run that ended as nothing to report (#20495): its summary, and no lateness
+    expect(runDetail(r({ quiet: true, summary: "CI 通过了", at: iso(at(2, 9, 3)) }))).toBe("没有要报告的 · CI 通过了");
+    expect(runDetail(r({ quiet: true }))).toBe("没有要报告的");
+    expect(runDetail(r({ quiet: true, status: "failed", error: "boom" }))).toBe("boom");
     const days = runDays([r({ id: "1", at: iso(at(1, 22)) }), r({ id: "2", at: iso(at(2, 9)) }), r({ id: "3", at: iso(at(1, 9)) }), r({ id: "4", at: iso(new Date(2026, 9, 20, 9)) })], now);
     expect(days.map((d) => [d.day, d.runs.map((x) => x.id)])).toEqual([["今天", ["2"]], ["昨天", ["1", "3"]], ["10月20日", ["4"]]]);
   });

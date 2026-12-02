@@ -3,6 +3,7 @@ import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./backg
 import { cardDismissed, cardFiled, cardSent, startFailure, type FeedItem, type TaskPlan } from "./feed";
 import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
+import { isFinishedCleared } from "./finished-cleared";
 import { finishedAt, hubNeedsYou, JUST_DONE_MS, openByView, supersededFailedStarts, triage } from "./todo-triage";
 import { activeSubtaskStatus, awaitsReview, dockAgents, heldDelivery, heldForSupervisor, isCancelled, isClosedForHistory, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
@@ -93,6 +94,8 @@ export interface AssistantEntriesInput {
   now?: number;
   /** Tasks the user brought back from shelved, by id: when (ms). */
   restored?: ReadonlyMap<string, number>;
+  /** Finished rows the user took off Finished with its ×, by id: when that completion finished (ms, lib/finished-cleared). */
+  clearedFinished?: ReadonlyMap<string, number>;
 }
 
 /** Task states that wait on the user: an agent asks, or its turn broke off on an error (a failed start is below). */
@@ -354,6 +357,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // Completed tasks awaiting optional owner verification (`user_check`) sit in their own calm To verify entry rather
     // than inflating urgent red Needs you or disappearing into In progress.
     else if (userCheck) verify.push({ item: { kind: "task", key, todo, status, asks, countsOpen }, rank: todoRank(todo, status), at: card.at });
+    else if (todo.result_report && todo.result_report.state !== "delivered") open.push({ item: { kind: "task", key, card, todo, status, countsOpen }, rank: todoRank(todo, status), at: card.at });
     // its supervisor's review (#8678): Persona's own work, not the owner's and not a wait on the upstream maintainer, so
     // its own group whatever the To-dos page files it under, even with a fresh open PR; once reviewed (accepted, or parked
     // on the PR) the PR rule below files it
@@ -368,7 +372,8 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       const tr = triage(todo, lookup, now, input.restored?.get(todo.id) ?? 0, superseded.has(todo.id));
       const ended = finishedAt(todo, tr);
       const seenAt = Date.parse(todo.seen_at ?? "");
-      if ((tr.section === "just_done" || tr.section === "done") && status !== "failed" && todo.origin && ended > 0 && now - ended < JUST_DONE_MS) {
+      if ((tr.section === "just_done" || tr.section === "done") && status !== "failed" && todo.origin && ended > 0 && now - ended < JUST_DONE_MS &&
+        !isFinishedCleared(input.clearedFinished, todo.id, ended)) {
         // Closed and accepted work is already Done on the To-dos page (#5732); Finished has its own unseen marker.
         finished.push({ kind: "task", key, card, todo, status, fresh: Number.isNaN(seenAt) || seenAt < ended, at: ended });
       }

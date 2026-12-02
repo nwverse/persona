@@ -71,6 +71,42 @@ afterEach(() => {
 });
 
 describe("main conversation first-screen cache", () => {
+  it("keeps the folded latest page when a legacy same-history replay spans several live frames", async () => {
+    const fold: Item = { id: "work", seq: 11, kind: "fold", role: "assistant", fold: { items: 9, tools: 2, thoughts: 0, through_seq: 19 } };
+    const current = [item("question", 10, "Question", "user"), fold, item("answer", 20)];
+    writeFeedCache(scope, saved({ items: current }));
+    render();
+    await answer({ items: current, history: "v1", has_more: true, to_seq: 20 });
+
+    push({ from_seq: 0, to_seq: 5, history: "v1", items: [item("old", 1, "Old question", "user")] });
+    push({ from_seq: 5, to_seq: 12, history: "v1", items: [item("earlier", 7), item("step", 12)] });
+    push({ from_seq: 12, to_seq: 21, history: "v1", items: [item("another-step", 14), item("new", 21, "New question", "user")] });
+    expect(ids()).toEqual(["question", "work", "answer", "new"]);
+    expect(shown.hasMore).toBe(true);
+
+    push({ from_seq: 21, to_seq: 22, history: "v1", items: [item("next", 22, "Next update", "system")] });
+    expect(ids()).toEqual(["question", "work", "answer", "new", "next"]);
+    act(() => { void shown.loadEarlier(); });
+    expect(calls[0].path).toContain("before_seq=10");
+    await answer({ items: [item("earlier", 7)], history: "v1", has_more: false });
+    expect(ids()).toEqual(["earlier", "question", "work", "answer", "new", "next"]);
+    expect(shown.hasMore).toBe(false);
+  });
+
+  it("lets a same-history prefix replay fill missing items before a more recent push", async () => {
+    const current = [item("question", 10, "Question", "user"), item("answer", 20)];
+    writeFeedCache(scope, saved({ items: current }));
+    render();
+    await answer({ items: current, history: "v1", has_more: true, to_seq: 20 });
+
+    push({ from_seq: 25, to_seq: 26, history: "v1", items: [item("out-of-order", 26)] });
+    push({ from_seq: 0, to_seq: 27, history: "v1", items: [
+      item("old", 1), item("missing", 21), item("new", 27, "New question", "user"),
+    ] });
+
+    expect(ids()).toEqual(["question", "answer", "missing", "out-of-order", "new"]);
+  });
+
   it("renders cached items synchronously while the latest page is pending", () => {
     writeFeedCache(scope, saved());
     render();
@@ -336,6 +372,84 @@ describe("main conversation first-screen cache", () => {
     expect(ids()).toEqual([]);
     await answer({ items: [item("other-session", 1)] });
     expect(ids()).toEqual(["other-session"]);
+  });
+
+  it("does not merge a pre-page replay without the pending history token into a replacement", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    expect(calls).toHaveLength(1); // the replacement's newest page is still on its way
+    // An older node's backlog carries no history token: this pre-page replay still describes the superseded file.
+    push({ items: [item("old-opening", 1, "Old opening"), item("old-tail", 2, "Old tail")], from_seq: 0, to_seq: 11, has_more: true });
+    expect(ids()).toEqual(["question", "answer"]); // the kept view must not change while replacing
+    await answer({ items: [item("new-history", 1)], history: "v2", has_more: false, to_seq: 1 });
+    expect(ids()).toEqual(["new-history"]);
+    expect(shown.history).toBe("v2");
+  });
+
+  it("drops every chunk of a split untagged backlog while a replacement is in flight", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    expect(calls).toHaveLength(1); // the replacement's newest page is still on its way
+    // A span-less node's oversized backlog is split at the 512 KiB frame budget. Every chunk keeps
+    // backlog=true, but only the first carries has_more; no chunk names a history. Both describe the
+    // superseded file, so neither may reach the replacement's pending pushes.
+    push({ items: [item("old-opening", 1, "Old opening")], backlog: true, has_more: true });
+    push({ items: [item("old-tail", 2, "Old tail")], backlog: true });
+    expect(ids()).toEqual(["question", "answer"]); // the kept view must not change while replacing
+    await answer({ items: [item("new-history", 1)], history: "v2", has_more: false, to_seq: 1 });
+    expect(ids()).toEqual(["new-history"]); // the continuation chunk must not merge in as a pending push
+    expect(shown.history).toBe("v2");
+  });
+
+  it("accepts split continuation chunks that carry the pending history token", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    // A modern node tags every split chunk with the span: the same backlog flag is safe to accept here.
+    push({ items: [item("replay-head", 1, "Replay head")], history: "v2", backlog: true, has_more: false, from_seq: 0, to_seq: 1 });
+    push({ items: [item("replay-tail", 2, "Replay tail")], history: "v2", backlog: true, from_seq: 1, to_seq: 2 });
+    await answer({ items: [item("new-history", 3, "New history")], history: "v2", has_more: false, to_seq: 3 });
+    expect(ids()).toEqual(["replay-head", "replay-tail", "new-history"]);
+    expect(shown.history).toBe("v2");
+  });
+
+  it("still buffers live pushes without the backlog flag during a replacement", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    // A live push frame carries neither backlog nor has_more: it is a genuine new item, not a replay.
+    push({ items: [item("live-late", 5, "Live late item")], to_seq: 5 });
+    await answer({ items: [item("new-history", 1, "New history")], history: "v2", has_more: false, to_seq: 1 });
+    expect(ids()).toEqual(["new-history", "live-late"]);
+  });
+
+  it("keeps the committed view when a history-less empty replay precedes a failed replacement read", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    // An empty pre-page replay from the old watch cannot stand in for the replacement's page.
+    push({ items: [], from_seq: 0, to_seq: 0, has_more: false });
+    await fail();
+    expect(ids()).toEqual(["question", "answer"]);
+    expect(shown.hasMore).toBe(true);
+  });
+
+  it("accepts a pre-page replay that carries the pending history token", async () => {
+    writeFeedCache(scope, saved());
+    render();
+    await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
+    push({ items: [], history: "v2" });
+    push({ items: [item("replacement", 1)], history: "v2", from_seq: 0, to_seq: 1, has_more: false });
+    await fail();
+    expect(ids()).toEqual(["replacement"]);
+    expect(shown.history).toBe("v2");
   });
 
   it("drops an older page that resolves after a rewrite push but before effect cleanup", async () => {

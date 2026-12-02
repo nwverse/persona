@@ -1,6 +1,6 @@
-Create a recurring routine, or pass `id` from list_followups to edit supplied fields. `enabled: false` pauses it. Use `time` (with optional `weekdays`) or 5-field `cron` in the user's zone (at least 5m apart; aliases, 0/7=Sun, Vixie day OR; no seconds/@every/TZ=; check reply's next runs). `until` needs RFC 3339 or relative duration.
+Create a recurring routine, or pass `id` from list_followups to edit supplied fields. `enabled: false` pauses it. Use `time` (with optional `weekdays`) or 5-field `cron` in the user's zone (at least 5m apart; aliases, 0/7=Sun, Vixie day OR; no seconds/@every/TZ=; check reply's next runs).
 
-Runs inherit Main chat's launcher/model/effort (omit to keep; empty launcher resets). Permission mode is the user's. `fresh_each_run: true` starts a new chat per run with its state note. For a supervised to-do, pass `todo_id` (omit keeps; "" clears; Persona checks real progress from run 2 and asks on stalls). For a dashboard page you write, pass `page_id` (one routine/page, immutable, >=60m apart, never pushes or posts to Inbox, no report/todo_id; held on draft until Keep, data-only grant on kept page). Get owner consent before creating or changing recurring work.{{template "shared/mcp_language" .}}
+Runs use Main chat's launcher/model/effort unless set (or `tier`). Permission mode is the user's. `fresh_each_run: true` starts a new chat per run with its state note. For a supervised to-do, pass `todo_id` (omit keeps; "" clears; Persona checks real progress from run 2 and asks on stalls). For a dashboard page you write, pass `page_id` (one routine/page, immutable, >=60m apart, never pushes or posts to Inbox, no report/todo_id; held on draft until Keep, data-only grant on kept page). Get owner consent before creating or changing recurring work.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -78,16 +78,20 @@ Runs inherit Main chat's launcher/model/effort (omit to keep; empty launcher res
     },
     "launcher": {
       "type": "string",
-      "description": "launcher override; empty resets to Main chat; omit keeps"
+      "description": "own launcher; empty resets to Main chat"
     },
     "model": {
       "type": "string",
-      "description": "model id for launcher; empty uses launcher default; omit keeps"
+      "description": "model id; empty = launcher default"
     },
     "effort": {
       "type": "string",
       "enum": ["low", "medium", "high", "xhigh", "max"],
-      "description": "Claude thinking effort; omit keeps"
+      "description": "thinking effort"
+    },
+    "tier": {
+      "type": "string",
+      "description": "Agent preset from 模型档位, resolved per run; replaces launcher/model/effort"
     }
   }
 }

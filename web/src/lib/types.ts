@@ -467,6 +467,8 @@ export interface Session {
   parent_machine_id?: string;
   root_session_id?: string;
   is_subagent?: boolean;
+  /** Introduced by an agent or Persona manager rather than opened directly by the user. */
+  agent_introduced?: boolean;
   /** The listed session this child folds under (an Agent another Agent started: a Codex subagent, an Agent a Paseo Agent
    *  created, or an A2A subagent), set by the hub's manager (docs/protocol/protocol.md "Session hierarchy", #5120): the
    *  web never lists or counts it on its own, and draws it under that session. */
@@ -518,6 +520,10 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Monotonic timestamp when this Agent session's archive state last changed. */
+  archive_changed_at?: string;
+  /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
+  archive_source?: ArchiveSource;
   /** Manager-owned visibility policy; recording and direct session access remain available. */
   hidden_by_directory?: boolean;
   /** The user-defined labels of an assistant conversation (docs/assistant/assistant.md "Conversation tags"), newest
@@ -603,6 +609,15 @@ export interface GoalInfo {
   updated_at?: string;
 }
 
+/** Closed set of checklist step statuses carried by PlanInfo.items (proto.PlanStepStatus). */
+export type PlanStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+
+/** One lightweight step in an agent's live PlanInfo checklist (proto.PlanStep). */
+export interface PlanStep {
+  text: string;
+  status: PlanStepStatus;
+}
+
 /** An agent's own task list, counted (proto.PlanInfo): done of total items, and the one in progress. */
 export interface PlanInfo {
   done: number;
@@ -610,6 +625,8 @@ export interface PlanInfo {
   /** The item in progress (its activeForm), one line; absent when none is. */
   current?: string;
   at?: string;
+  /** Optional bounded snapshot of lightweight checklist steps (at most 12 entries); absent on older nodes. */
+  items?: PlanStep[];
 }
 
 /** A /loop: Claude re-runs a prompt on its own, scheduling each wakeup ("wakeup") or by cron ("cron"). */
@@ -898,6 +915,19 @@ export interface BranchRef {
   total: number;
 }
 
+/** Records who or what last archived or restored an Agent session. */
+export interface ArchiveSource {
+  kind: string;
+  action?: string;
+  client?: string;
+  device?: string;
+  tool?: string;
+  extension?: string;
+  session_id?: string;
+  todo_id?: string;
+  reason?: string;
+}
+
 /** A feed entry returned inside a read-only historical branch payload (#18238). */
 export interface BranchFeedItem {
   id: string;
@@ -1089,6 +1119,16 @@ export interface SenderOption {
   hint?: string;
 }
 
+/** Static display facts from the node's examination of the submitted command. */
+export interface GatedCommandSummary {
+  risk: "read" | "write" | "unknown";
+  script?: boolean;
+  references?: string[];
+  interpreters?: string[];
+  line_count: number;
+  local_files?: boolean;
+}
+
 export interface Interaction {
   id: string;
   can_queue_answer?: boolean;
@@ -1116,6 +1156,7 @@ export interface Interaction {
   /** The permission mode a plan-mode session goes on in once this plan is approved (#3784). */
   plan_then?: string;
   tool_input?: Record<string, unknown>;
+  gated_command?: GatedCommandSummary;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
@@ -1179,6 +1220,8 @@ export interface Interaction {
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;
+  /** Whether this assistant command-gate permission card can detach from its initial hook wait while remaining open for the owner. */
+  detachable?: boolean;
   /** What a permission card needs filled in before it is approved (a password): such a card is never approved in one tap. */
   fields?: { key: string; label: string; secret?: boolean }[];
   /** The assistant is deciding whether it may answer this question for the user (docs/assistant/assistant.md "Assistant
@@ -1282,6 +1325,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   launcher?: string;
   cwd?: string;
   main?: string;
+  /** The previous main chat, when automatically archived by this manager. */
+  main_rotated_from?: { machine_id: string; session_id: string };
   timezone?: string;
   notes?: string;
   notes_effective?: string;
@@ -1308,6 +1353,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
   todos_v2?: boolean;
+  /** Experimental Task Kernel Labs toggle (#19908); off by default and absent from older hubs. */
+  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */
@@ -1365,6 +1412,8 @@ export interface SessionLive {
   thinking?: boolean;
   /** It just thought for this many seconds ("thought for 3s"). */
   thought_s?: number;
+  /** Generation is paused (for example, while a tool call executes), so token-rate measuring pauses. */
+  paused?: boolean;
   /** The model request error Claude is retrying, without the countdown or attempt suffix. */
   retry_error?: string;
   /** Current model request attempt, as shown on screen. */

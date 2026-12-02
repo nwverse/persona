@@ -29,7 +29,6 @@ private struct WeeklyReviewPager: View {
     let review: WeeklyReview
     let viewer: WeeklyReviewViewer
     @State private var index = WeeklyReviewSample.startPage
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var pages: [WeeklyReviewPage] { review.pages ?? [] }
 
@@ -37,19 +36,7 @@ private struct WeeklyReviewPager: View {
         VStack(spacing: 0) {
             TabView(selection: $index) {
                 ForEach(Array(pages.enumerated()), id: \.offset) { i, page in
-                    // Centred in the height there is (a page taller than that scrolls), and on a wide screen drawn
-                    // larger, like a slide.
-                    GeometryReader { proxy in
-                        ScrollView {
-                            WeeklyReviewSlide(page: page)
-                                .frame(maxWidth: WeeklyReviewScale.width(proxy.size.width))
-                                .dynamicTypeSize(WeeklyReviewScale.typeSize(proxy.size.width, owner: typeSize))
-                                .padding(.horizontal, Theme.Space.xl)
-                                .padding(.vertical, Theme.Space.l)
-                                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
-                        }
-                    }
-                    .tag(i)
+                    WeeklyReviewSlideFrame(page: page).tag(i)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
@@ -78,8 +65,28 @@ private struct WeeklyReviewPager: View {
     }
 }
 
+/// One page as a slide: centred in the height there is (a page taller than that scrolls), and on a wide screen drawn
+/// larger. The presenter's pages and the meeting call's.
+struct WeeklyReviewSlideFrame: View {
+    let page: WeeklyReviewPage
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                WeeklyReviewSlide(page: page)
+                    .frame(maxWidth: WeeklyReviewScale.width(proxy.size.width))
+                    .dynamicTypeSize(WeeklyReviewScale.typeSize(proxy.size.width, owner: typeSize))
+                    .padding(.horizontal, Theme.Space.xl)
+                    .padding(.vertical, Theme.Space.l)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+        }
+    }
+}
+
 /// Previous, the page dots, next.
-private struct WeeklyReviewPageBar: View {
+struct WeeklyReviewPageBar: View {
     @Binding var index: Int
     let count: Int
 

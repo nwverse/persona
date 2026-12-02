@@ -119,3 +119,36 @@ func TestStripHTMLDropsInvisiblePadding(t *testing.T) {
 		t.Errorf("list snippet = %q", got)
 	}
 }
+
+func TestStripHTMLSelfClosingHiddenTagsAndEndTagBoundaries(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"self-closing title", "<html><head><title/></head><body><p>Hello Bob</p></body></html>", "Hello Bob"},
+		{"self-closing title with space", "<html><head><title /></head><body><p>Hello Bob</p></body></html>", "Hello Bob"},
+		{"self-closing style with attrs", `<html><head><style type="text/css"/></head><body><p>Hello Bob</p></body></html>`, "Hello Bob"},
+		{"self-closing script with attrs", `<html><head><script src="https://example.com/a.js"/></head><body><p>Hello Bob</p></body></html>`, "Hello Bob"},
+		{"unquoted slash attr stays hidden", `<script src=https://example.com/>secret()</script><p>Hello Bob</p>`, "Hello Bob"},
+		{"style end-tag prefix inside comment", `<style>/* </style-reset> */ body { color: red; }</style><p>Hello Bob</p>`, "Hello Bob"},
+		{"script end-tag prefix inside literal", `<script>const tpl = "</script_tmpl>"; run();</script><p>Hello Bob</p>`, "Hello Bob"},
+		{"title end-tag prefix", `<title>About </titlebar> News</title><p>Hello Bob</p>`, "Hello Bob"},
+		{"closing style with space before >", `<style>p{color:red}</style ><p>Hello Bob</p>`, "Hello Bob"},
+		{"truncated style after fake end-tag prefix", `<style>/* </style-a> */ p{color:red`, ""},
+	} {
+		if got := PlainText(c.in); got != c.want {
+			t.Errorf("%s: PlainText(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+
+	const xhtml = `<html><head><title/><style type="text/css"/></head><body><p>Your invoice is ready.</p></body></html>`
+	if got := ReadableText(xhtml); got != "Your invoice is ready." {
+		t.Errorf("ReadableText(xhtml) = %q, want %q", got, "Your invoice is ready.")
+	}
+	raw := "From: a@example.com\r\nTo: b@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + xhtml
+	var msg MailMessage
+	parseMessage([]byte(raw), &msg)
+	if got := strings.Join(strings.Fields(msg.Text), " "); got != "Your invoice is ready." {
+		t.Errorf("parseMessage Text = %q, want %q", got, "Your invoice is ready.")
+	}
+	if got := snippetOf(listSections("Content-Type: text/html; charset=utf-8\r\n\r\n", xhtml)); got != "Your invoice is ready." {
+		t.Errorf("snippetOf = %q, want %q", got, "Your invoice is ready.")
+	}
+}

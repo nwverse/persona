@@ -122,6 +122,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		}
 		r, id := h.approveCardWithClass(ctx, by, name, summary, input, class, privacyReview)
 		trace.card, trace.answeredBy = id, r.AnsweredBy
+		connector.TellAskCard(ctx, id) // a batch this card opens names it for every write it covers
 		if privacyReview && r.Remembered {
 			connector.TellAskOutcome(ctx, proto.OutcomeUnanswered)
 			return false

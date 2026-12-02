@@ -11,6 +11,7 @@ import { isAgentInput, recordedDuration } from '../entry/src/main/ets/core/Agent
 import { turnChangesFromWork, workStatusFailed, workToolArguments, workToolName, workToolStatus, workToolSubject } from '../entry/src/main/ets/core/WorkPresentation.ts';
 import { parseBranchGroup } from '../entry/src/main/ets/core/RewindEdit.ts';
 import { workingTurnLabel } from '../entry/src/main/ets/core/PhoneDate.ts';
+import { parseReplyTokenUsage } from '../entry/src/main/ets/core/ChatDiagnostics.ts';
 import { stepsToItems } from '../../integrations/antigravity/lib/map.js';
 
 const source = readFileSync(new URL('../entry/src/main/ets/models/ClientModel.ets', import.meta.url), 'utf8');
@@ -38,13 +39,14 @@ class ChatMessage {
 }
 
 const ProjectionHarness = new Function(
-  'turnChangesFromWork', 'groupUserImages', 'projectTranscriptRows', 'isAgentInput', 'recordedDuration', 'transcriptRecord', 'parseBranchGroup', 'ChatMessage', 'messageDisplay', 'parseMessageContent',
+  'turnChangesFromWork', 'groupUserImages', 'projectTranscriptRows', 'isAgentInput', 'recordedDuration', 'transcriptRecord', 'parseBranchGroup', 'ChatMessage', 'messageDisplay', 'parseMessageContent', 'parseReplyTokenUsage',
   'Wire', 'return ' + stripTypeScriptTypes('class ProjectionHarness {' + method('projectMessages') + method('expandWork') + '}'),
 )(
   turnChangesFromWork, groupUserImages, projectTranscriptRows, isAgentInput, recordedDuration, transcriptRecord, parseBranchGroup,
   ChatMessage,
   text => ({ text, sources: [] }),
   text => ({ text, images: [], files: [] }),
+  parseReplyTokenUsage,
   {text:(record,key) => record[key] || ''},
 );
 

@@ -6,46 +6,296 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/conversationtopicsadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const (
-	conversationTopicHistoryPages = 8
-	conversationTopicPageSize     = 200
-	conversationTopicInputRunes   = 24000
-	conversationTopicItemRunes    = 2000
+	conversationTopicHistoryPages        = 8
+	conversationTopicPageSize            = 200
+	conversationTopicInputRunes          = 24000
+	conversationTopicItemRunes           = 2000
+	conversationTopicSendResultRunes     = 300
+	conversationTopicMaxTokens           = 4000
+	conversationTopicContinuationPasses  = 8
+	conversationTopicErrorBackoffBase    = 30 * time.Second
+	conversationTopicErrorBackoffMax     = 15 * time.Minute
+	conversationTopicNotReadyBackoffBase = 5 * time.Second
+	conversationTopicNotReadyBackoffMax  = 5 * time.Minute
+	conversationTopicNotReadyMaxRetries  = 5
 )
 
 type conversationTopicJSONModel interface {
-	JSONMax(context.Context, string, string, int, any) error
+	JSONRequest(context.Context, ai.Request, any) error
+}
+
+type conversationTopicBackoff struct {
+	signature string
+	failures  int
+	until     time.Time
+	transient bool
 }
 
 type conversationTopicWorkerBook struct {
-	mu      sync.Mutex
-	running map[string]bool
-	dirty   map[string]bool
+	mu       sync.Mutex
+	now      func() time.Time
+	after    func(time.Duration, func()) *time.Timer
+	running  map[string]bool
+	dirty    map[string]bool
+	force    map[string]bool
+	backoff  map[string]conversationTopicBackoff
+	timers   map[string]*time.Timer
+	timerGen map[string]uint64
 }
 
 type conversationTopicJob struct {
 	machine string
 	id      string
+	force   bool
 }
 
 func conversationTopicJobKey(key db.AssistantConversationTopicKey) string {
 	return key.MachineID + "\x00" + key.LogicalConversationID
 }
 
+func (s *Service) conversationTopicsNow() time.Time {
+	b := &s.conversationTopicWorkers
+	b.mu.Lock()
+	nowFn := b.now
+	b.mu.Unlock()
+	if nowFn != nil {
+		return nowFn()
+	}
+	return time.Now()
+}
+
+func conversationTopicScaledBackoff(failures int, base, ceiling time.Duration) time.Duration {
+	if failures <= 1 {
+		return base
+	}
+	delay := base
+	for i := 1; i < failures && delay < ceiling; i++ {
+		delay *= 2
+		if delay > ceiling {
+			return ceiling
+		}
+	}
+	return delay
+}
+
+func conversationTopicBackoffDelay(failures int) time.Duration {
+	return conversationTopicScaledBackoff(failures, conversationTopicErrorBackoffBase, conversationTopicErrorBackoffMax)
+}
+
+func conversationTopicNotReadyDelay(failures int) time.Duration {
+	return conversationTopicScaledBackoff(failures, conversationTopicNotReadyBackoffBase, conversationTopicNotReadyBackoffMax)
+}
+
+func conversationTopicFailureSignature(resolved conversationTopicResolved, snapshot *db.AssistantConversationTopicSnapshot) string {
+	coveredSeq, coveredID := 0, ""
+	if snapshot != nil {
+		coveredSeq = snapshot.Board.CoveredThroughSeq
+		coveredID = snapshot.Board.CoveredThroughItemID
+	}
+	return fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%s",
+		resolved.logical.History, resolved.logical.Epoch, resolved.logical.ProjectionVersion, coveredSeq, coveredID)
+}
+
+func (b *conversationTopicWorkerBook) stopTimerLocked(jobKey string) {
+	if b.timerGen == nil {
+		b.timerGen = map[string]uint64{}
+	}
+	b.timerGen[jobKey]++
+	if t := b.timers[jobKey]; t != nil {
+		t.Stop()
+		delete(b.timers, jobKey)
+	}
+}
+
+func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTopicKey, signature string, snapshot *db.AssistantConversationTopicSnapshot, force bool) bool {
+	jobKey := conversationTopicJobKey(key)
+	b := &s.conversationTopicWorkers
+	if force {
+		b.mu.Lock()
+		delete(b.backoff, jobKey)
+		b.stopTimerLocked(jobKey)
+		b.mu.Unlock()
+		return false
+	}
+	now := s.conversationTopicsNow()
+	b.mu.Lock()
+	entry, ok := b.backoff[jobKey]
+	b.mu.Unlock()
+	if !ok || entry.failures <= 0 || entry.signature != signature || !now.Before(entry.until) {
+		return false
+	}
+	if !entry.transient && (snapshot == nil || snapshot.Board.Freshness != "error") {
+		return false
+	}
+	return true
+}
+
+func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopicKey, signature string) time.Duration {
+	jobKey := conversationTopicJobKey(key)
+	now := s.conversationTopicsNow()
+	b := &s.conversationTopicWorkers
+	b.mu.Lock()
+	if b.backoff == nil {
+		b.backoff = map[string]conversationTopicBackoff{}
+	}
+	b.stopTimerLocked(jobKey)
+	entry := b.backoff[jobKey]
+	if entry.signature == signature && !entry.transient {
+		entry.failures++
+	} else {
+		entry.signature = signature
+		entry.failures = 1
+		entry.transient = false
+	}
+	delay := conversationTopicBackoffDelay(entry.failures)
+	entry.until = now.Add(delay)
+	b.backoff[jobKey] = entry
+	b.mu.Unlock()
+	return delay
+}
+
+func (s *Service) conversationTopicsRecordTransient(key db.AssistantConversationTopicKey, signature string) (int, time.Duration) {
+	jobKey := conversationTopicJobKey(key)
+	now := s.conversationTopicsNow()
+	b := &s.conversationTopicWorkers
+	b.mu.Lock()
+	if b.backoff == nil {
+		b.backoff = map[string]conversationTopicBackoff{}
+	}
+	entry := b.backoff[jobKey]
+	if entry.signature == signature && entry.transient {
+		entry.failures++
+	} else {
+		entry.signature = signature
+		entry.failures = 1
+		entry.transient = true
+	}
+	delay := conversationTopicNotReadyDelay(entry.failures)
+	entry.until = now.Add(delay)
+	b.backoff[jobKey] = entry
+	failures := entry.failures
+	b.mu.Unlock()
+	return failures, delay
+}
+
+func (s *Service) scheduleConversationTopicRetry(key db.AssistantConversationTopicKey, delay time.Duration) {
+	if s.runCtx().Err() != nil {
+		return
+	}
+	jobKey := conversationTopicJobKey(key)
+	b := &s.conversationTopicWorkers
+	b.mu.Lock()
+	b.stopTimerLocked(jobKey)
+	gen := b.timerGen[jobKey]
+	afterFn := b.after
+	if afterFn == nil {
+		afterFn = time.AfterFunc
+	}
+	b.mu.Unlock()
+
+	timer := afterFn(delay, func() {
+		b.mu.Lock()
+		if b.timerGen[jobKey] != gen {
+			b.mu.Unlock()
+			return
+		}
+		delete(b.timers, jobKey)
+		if entry, ok := b.backoff[jobKey]; ok && entry.transient {
+			// The scheduled retry is due now; clear the hold timestamp while keeping failures so another miss escalates.
+			entry.until = time.Time{}
+			b.backoff[jobKey] = entry
+		}
+		b.mu.Unlock()
+		if s.runCtx().Err() != nil {
+			return
+		}
+		s.enqueueConversationTopicJob(conversationTopicJob{machine: key.MachineID, id: key.LogicalConversationID})
+	})
+	if timer == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.timerGen[jobKey] == gen && s.runCtx().Err() == nil {
+		if b.timers == nil {
+			b.timers = map[string]*time.Timer{}
+		}
+		b.timers[jobKey] = timer
+	} else {
+		timer.Stop()
+	}
+	b.mu.Unlock()
+}
+
+func (s *Service) conversationTopicsClearBackoff(key db.AssistantConversationTopicKey) {
+	jobKey := conversationTopicJobKey(key)
+	b := &s.conversationTopicWorkers
+	b.mu.Lock()
+	delete(b.backoff, jobKey)
+	b.stopTimerLocked(jobKey)
+	b.mu.Unlock()
+}
+
+func isConversationTopicHistoryNotReady(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if isLogicalRefusal(err, "missing_generation") ||
+		errors.Is(err, errHistoryGenerationUnavailable) ||
+		errors.Is(err, db.ErrConversationHistoryChanged) ||
+		errors.Is(err, db.ErrConversationSwitchBusy) {
+		return true
+	}
+	var callErr *rpc.Error
+	if errors.As(err, &callErr) {
+		if callErr.Code == "missing_generation" {
+			return true
+		}
+		if callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) deferConversationTopicHistoryNotReady(resolved conversationTopicResolved,
+	snapshot *db.AssistantConversationTopicSnapshot, cause error) {
+	failures, delay := s.conversationTopicsRecordTransient(resolved.key, conversationTopicFailureSignature(resolved, snapshot))
+	if failures <= conversationTopicNotReadyMaxRetries {
+		s.logf("conversation topics: history not ready for %s (retry %d/%d in %s): %v",
+			short(resolved.key.LogicalConversationID), failures, conversationTopicNotReadyMaxRetries, delay, cause)
+		s.scheduleConversationTopicRetry(resolved.key, delay)
+		return
+	}
+	s.logf("conversation topics: history not ready for %s (retry limit %d reached; waiting for next event): %v",
+		short(resolved.key.LogicalConversationID), conversationTopicNotReadyMaxRetries, cause)
+}
+
 func (s *Service) scheduleConversationTopics(resolved conversationTopicResolved) {
 	s.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.key.MachineID, id: resolved.key.LogicalConversationID})
+}
+
+func (s *Service) refreshConversationTopics(resolved conversationTopicResolved) {
+	s.conversationTopicsClearBackoff(resolved.key)
+	s.enqueueConversationTopicJob(conversationTopicJob{machine: resolved.key.MachineID, id: resolved.key.LogicalConversationID, force: true})
 }
 
 func (s *Service) enqueueConversationTopicJob(job conversationTopicJob) {
@@ -54,6 +304,12 @@ func (s *Service) enqueueConversationTopicJob(job conversationTopicJob) {
 	b.mu.Lock()
 	if b.running[key] {
 		b.dirty[key] = true
+		if job.force {
+			if b.force == nil {
+				b.force = map[string]bool{}
+			}
+			b.force[key] = true
+		}
 		b.mu.Unlock()
 		return
 	}
@@ -62,6 +318,9 @@ func (s *Service) enqueueConversationTopicJob(job conversationTopicJob) {
 	}
 	if b.dirty == nil {
 		b.dirty = map[string]bool{}
+	}
+	if b.force == nil {
+		b.force = map[string]bool{}
 	}
 	b.running[key] = true
 	b.mu.Unlock()
@@ -80,24 +339,46 @@ func (s *Service) conversationTopicsDirty(key db.AssistantConversationTopicKey) 
 
 func (s *Service) runConversationTopicJob(job conversationTopicJob) {
 	key := job.machine + "\x00" + job.id
+	force := job.force
+	continuations := 0
 	for {
+		if runCtx := s.runCtx(); runCtx.Err() != nil {
+			b := &s.conversationTopicWorkers
+			b.mu.Lock()
+			delete(b.running, key)
+			delete(b.dirty, key)
+			delete(b.force, key)
+			b.mu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		resolved, err := s.resolveConversationTopics(ctx, job.machine, job.id)
+		continued := false
 		if err == nil {
-			err = s.organizeConversationTopics(ctx, resolved)
+			continued, err = s.organizeConversationTopicsWithOptions(ctx, resolved, force)
 		}
 		cancel()
 		if err != nil && !errors.Is(err, context.Canceled) {
-			s.logf("conversation topics: organization attempt did not commit for %s", short(job.id))
+			s.logf("conversation topics: organization attempt did not commit for %s: %v", short(job.id), err)
 		}
 		b := &s.conversationTopicWorkers
 		b.mu.Lock()
 		if b.dirty[key] {
 			delete(b.dirty, key)
+			force = b.force[key]
+			delete(b.force, key)
+			continuations = 0
+			b.mu.Unlock()
+			continue
+		}
+		if err == nil && continued && continuations < conversationTopicContinuationPasses {
+			continuations++
+			force = false
 			b.mu.Unlock()
 			continue
 		}
 		delete(b.running, key)
+		delete(b.force, key)
 		b.mu.Unlock()
 		return
 	}
@@ -107,10 +388,12 @@ func (s *Service) conversationTopicsTurnSettled(ctx context.Context, machine, si
 	if !s.historyEligible(ctx, machine, sid) {
 		return
 	}
-	resolved, err := s.resolveConversationTopics(ctx, machine, sid)
-	if err == nil {
-		s.scheduleConversationTopics(resolved)
+	resolved, err := s.resolveConversationTopicsEnsuringLogical(ctx, machine, sid)
+	if err != nil {
+		s.logf("conversation topics: skip %s on %s: %v", short(sid), short(machine), err)
+		return
 	}
+	s.scheduleConversationTopics(resolved)
 }
 
 type conversationTopicMaterial struct {
@@ -122,11 +405,13 @@ type conversationTopicMaterial struct {
 }
 
 type conversationTopicHistory struct {
-	items      []proto.Item
-	materials  []conversationTopicMaterial
-	throughID  string
-	throughSeq int
-	incomplete bool
+	items       []proto.Item
+	materials   []conversationTopicMaterial
+	throughID   string
+	throughSeq  int
+	previousSeq int
+	incomplete  bool
+	hasMoreTail bool
 }
 
 func conversationTopicClip(raw string, limit int) (string, bool) {
@@ -140,6 +425,12 @@ func conversationTopicClip(raw string, limit int) (string, bool) {
 func conversationTopicMaterials(items []proto.Item) ([]conversationTopicMaterial, bool, int) {
 	if len(items) == 0 || transcript.CompletedSilentSupervisionRound(items) {
 		return nil, false, 0
+	}
+	toolResults := map[string]proto.Item{}
+	for _, item := range items {
+		if item.Kind == proto.KindToolResult && item.ToolUseID != "" && (item.Stored == nil || item.Stored.Complete) {
+			toolResults[item.ToolUseID] = item
+		}
 	}
 	out := []conversationTopicMaterial{}
 	used, truncated, budgetCutoff := 0, false, 0
@@ -161,6 +452,20 @@ func conversationTopicMaterials(items []proto.Item) ([]conversationTopicMaterial
 			input, clipped := conversationTopicClip(string(item.ToolInput), 500)
 			truncated = truncated || clipped
 			text = strings.TrimSpace(item.ToolName + " " + input)
+			if conversationSendTool(item.ToolName) && item.ToolUseID != "" {
+				if res, ok := toolResults[item.ToolUseID]; ok {
+					resText := strings.TrimSpace(res.Text)
+					if resText != "" {
+						resText, resClipped := conversationTopicClip(resText, conversationTopicSendResultRunes)
+						truncated = truncated || resClipped
+						if res.IsError {
+							text += "\nresult(error): " + resText
+						} else {
+							text += "\nresult: " + resText
+						}
+					}
+				}
+			}
 		default:
 			continue
 		}
@@ -201,17 +506,80 @@ func (h *conversationTopicHistory) excludeFrom(seq int, previousID string, previ
 	h.items, h.materials = items, materials
 }
 
+func (s *Service) conversationTopicAnchorIntact(ctx context.Context, resolved conversationTopicResolved, seq int, itemID string) (bool, error) {
+	if seq <= 0 || itemID == "" {
+		return false, nil
+	}
+	from, through := seq, seq
+	anchor, err := s.logicalHistoryPage(ctx, resolved.store, resolved.logical, historyParams{
+		SessionID: resolved.logical.SessionID, From: &from, Through: &through, LazyImages: true,
+	})
+	if err != nil {
+		return false, err
+	}
+	if anchor.Partial || anchor.ToSeq == nil || *anchor.ToSeq < seq {
+		return false, nil
+	}
+	for _, item := range anchor.Items {
+		if item.Seq == seq && item.ID == itemID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *Service) readConversationTopicHistory(ctx context.Context, resolved conversationTopicResolved,
+	snapshot *db.AssistantConversationTopicSnapshot) (conversationTopicHistory, error) {
+	return s.readConversationTopicHistoryResolved(ctx, &resolved, snapshot)
+}
+
+func (s *Service) readConversationTopicHistoryResolved(ctx context.Context, resolved *conversationTopicResolved,
+	snapshot *db.AssistantConversationTopicSnapshot) (conversationTopicHistory, error) {
+	var out conversationTopicHistory
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		out, err = s.readConversationTopicHistoryOnce(ctx, *resolved, snapshot)
+		if !errors.Is(err, db.ErrConversationHistoryChanged) || attempt == 2 {
+			return out, err
+		}
+		latest, reloadErr := resolved.store.LogicalConversation(ctx, resolved.logical.MachineID, resolved.logical.SessionID)
+		if reloadErr != nil {
+			return out, reloadErr
+		}
+		if latest == nil || latest.Deleted {
+			return out, db.ErrConversationDeleted
+		}
+		resolved.logical = latest
+	}
+	return out, err
+}
+
+func (s *Service) readConversationTopicHistoryOnce(ctx context.Context, resolved conversationTopicResolved,
 	snapshot *db.AssistantConversationTopicSnapshot) (conversationTopicHistory, error) {
 	out := conversationTopicHistory{}
 	after := 0
-	if snapshot != nil && snapshot.Board.History == resolved.logical.History && snapshot.Board.Epoch == resolved.logical.Epoch &&
-		snapshot.Board.ProjectionVersion == resolved.logical.ProjectionVersion {
-		after = snapshot.Board.CoveredThroughSeq
-		out.throughID = snapshot.Board.CoveredThroughItemID
-		out.throughSeq = after
+	if snapshot != nil && snapshot.Board.CoveredThroughSeq > 0 && snapshot.Board.CoveredThroughItemID != "" {
+		sameGeneration := snapshot.Board.History == resolved.logical.History &&
+			snapshot.Board.Epoch == resolved.logical.Epoch &&
+			snapshot.Board.ProjectionVersion == resolved.logical.ProjectionVersion
+		if sameGeneration {
+			after = snapshot.Board.CoveredThroughSeq
+			out.throughID = snapshot.Board.CoveredThroughItemID
+			out.throughSeq = after
+		} else {
+			intact, err := s.conversationTopicAnchorIntact(ctx, resolved, snapshot.Board.CoveredThroughSeq, snapshot.Board.CoveredThroughItemID)
+			if err != nil {
+				return out, err
+			}
+			if intact {
+				after = snapshot.Board.CoveredThroughSeq
+				out.throughID = snapshot.Board.CoveredThroughItemID
+				out.throughSeq = after
+			}
+		}
 	}
 	previousID, previousSeq := out.throughID, out.throughSeq
+	out.previousSeq = previousSeq
 	for pageIndex := 0; pageIndex < conversationTopicHistoryPages; pageIndex++ {
 		cursor := after
 		page, err := s.logicalHistoryPage(ctx, resolved.store, resolved.logical, historyParams{
@@ -236,6 +604,9 @@ func (s *Service) readConversationTopicHistory(ctx context.Context, resolved con
 		}
 		if next <= after || pageIndex == conversationTopicHistoryPages-1 {
 			out.incomplete = true
+			if next > after {
+				out.hasMoreTail = true
+			}
 			break
 		}
 		after = next
@@ -245,6 +616,7 @@ func (s *Service) readConversationTopicHistory(ctx context.Context, resolved con
 	out.incomplete = out.incomplete || clipped
 	if budgetCutoff > 0 {
 		// Only the prefix actually offered to the model advances the cursor. The excluded tail is read again next time.
+		out.hasMoreTail = true
 		out.excludeFrom(budgetCutoff, previousID, previousSeq)
 	}
 	return out, nil
@@ -271,21 +643,192 @@ type conversationTopicModelResult struct {
 	Topics []conversationTopicModelTopic `json:"topics"`
 }
 
-func conversationTopicModelRows(rows []db.AssistantConversationTopicRow) []conversationTopicModelTopic {
-	out := []conversationTopicModelTopic{}
-	for _, row := range rows {
+type conversationTopicSourceIndex struct {
+	refToCanonical       map[string]string
+	canonicalToRef       map[string]string
+	historyIDs           map[string]bool
+	currentByTopicID     map[string]db.AssistantConversationTopicRow
+	currentTopicBySource map[string]string
+	currentActiveSources map[string]bool
+	segmentSuffix        map[string]string
+	segmentSuffixCounts  map[string]int
+	materialsBySeq       map[int][]conversationTopicMaterial
+	itemsBySeq           map[int][]proto.Item
+	sendToolIDs          map[string]bool
+	modelCurrent         []conversationTopicModelTopic
+	modelNew             []conversationTopicMaterial
+}
+
+func newConversationTopicSourceIndex(current []db.AssistantConversationTopicRow, history conversationTopicHistory) conversationTopicSourceIndex {
+	idx := conversationTopicSourceIndex{
+		refToCanonical:       make(map[string]string, len(history.materials)+len(current)),
+		canonicalToRef:       make(map[string]string, len(history.materials)+len(current)),
+		historyIDs:           make(map[string]bool, len(history.items)),
+		currentByTopicID:     make(map[string]db.AssistantConversationTopicRow, len(current)),
+		currentTopicBySource: make(map[string]string, len(current)),
+		currentActiveSources: make(map[string]bool, len(current)),
+		segmentSuffix:        map[string]string{},
+		segmentSuffixCounts:  map[string]int{},
+		materialsBySeq:       map[int][]conversationTopicMaterial{},
+		itemsBySeq:           map[int][]proto.Item{},
+		sendToolIDs:          map[string]bool{},
+		modelCurrent:         make([]conversationTopicModelTopic, 0, len(current)),
+		modelNew:             make([]conversationTopicMaterial, 0, len(history.materials)),
+	}
+	recordSegmentSuffix := func(canonical string) {
+		_, raw, ok := proto.ParseSegmentItemID(canonical)
+		if !ok || raw == "" {
+			return
+		}
+		if prev, exists := idx.segmentSuffix[raw]; exists && prev == canonical {
+			return
+		}
+		idx.segmentSuffixCounts[raw]++
+		if idx.segmentSuffixCounts[raw] == 1 {
+			idx.segmentSuffix[raw] = canonical
+		} else {
+			delete(idx.segmentSuffix, raw)
+		}
+	}
+	for _, item := range history.items {
+		if item.ID != "" {
+			idx.historyIDs[item.ID] = true
+			recordSegmentSuffix(item.ID)
+			if item.Kind == proto.KindToolUse && conversationSendTool(item.ToolName) {
+				idx.sendToolIDs[item.ID] = true
+			}
+		}
+		if item.Seq > 0 {
+			idx.itemsBySeq[item.Seq] = append(idx.itemsBySeq[item.Seq], item)
+		}
+	}
+	for i, material := range history.materials {
+		ref := fmt.Sprintf("m%d", i+1)
+		if material.ItemID != "" {
+			idx.refToCanonical[ref] = material.ItemID
+			if _, exists := idx.canonicalToRef[material.ItemID]; !exists {
+				idx.canonicalToRef[material.ItemID] = ref
+			}
+			recordSegmentSuffix(material.ItemID)
+		}
+		if material.Seq > 0 {
+			idx.materialsBySeq[material.Seq] = append(idx.materialsBySeq[material.Seq], material)
+		}
+		encoded := material
+		encoded.ItemID = ref
+		idx.modelNew = append(idx.modelNew, encoded)
+	}
+	currentRefNum := 0
+	for _, row := range current {
+		idx.currentByTopicID[row.ID] = row
+		if row.SourceItemID != "" {
+			if _, exists := idx.currentTopicBySource[row.SourceItemID]; !exists {
+				idx.currentTopicBySource[row.SourceItemID] = row.ID
+			}
+		}
 		if row.DeletedAt != nil {
 			continue
 		}
-		out = append(out, conversationTopicModelTopic{ID: row.ID, Title: row.Title, Status: row.Status, Resolution: row.Resolution,
-			TodoID: row.TodoID, TargetConversationID: row.TargetConversationID, SourceItemID: row.SourceItemID, UserOverride: row.UserOverride})
+		sourceRef := ""
+		if row.SourceItemID != "" {
+			idx.currentActiveSources[row.SourceItemID] = true
+			recordSegmentSuffix(row.SourceItemID)
+			if existingRef, ok := idx.canonicalToRef[row.SourceItemID]; ok {
+				sourceRef = existingRef
+			} else {
+				currentRefNum++
+				sourceRef = fmt.Sprintf("c%d", currentRefNum)
+				idx.refToCanonical[sourceRef] = row.SourceItemID
+				idx.canonicalToRef[row.SourceItemID] = sourceRef
+			}
+		}
+		idx.modelCurrent = append(idx.modelCurrent, conversationTopicModelTopic{
+			ID:                   row.ID,
+			Title:                row.Title,
+			Status:               row.Status,
+			Resolution:           row.Resolution,
+			TodoID:               row.TodoID,
+			TargetConversationID: row.TargetConversationID,
+			SourceItemID:         sourceRef,
+			UserOverride:         row.UserOverride,
+		})
 	}
-	return out
+	return idx
+}
+
+func (idx conversationTopicSourceIndex) isNonWritableExisting(topicID string) bool {
+	if topicID == "" {
+		return false
+	}
+	existing, ok := idx.currentByTopicID[topicID]
+	return ok && conversationtopicsadapt.CheckAutomaticWritable(conversationTopicRecord(existing)) != nil
+}
+
+// resolve maps a model-provided source_item_id back to a real canonical item ID in this pass or on the current board.
+// Short per-pass refs ("m1", "c1") are the primary contract; full canonical IDs, unique unprefixed segment item IDs,
+// and bare logical sequence numbers are accepted for backward compatibility. Unknown IDs fail closed.
+func (idx conversationTopicSourceIndex) resolve(candidate conversationTopicModelTopic) (string, bool) {
+	raw := strings.TrimSpace(candidate.SourceItemID)
+	if raw == "" {
+		if candidate.ID != "" {
+			if existing, ok := idx.currentByTopicID[candidate.ID]; ok && existing.SourceItemID != "" {
+				return existing.SourceItemID, true
+			}
+		}
+		return "", false
+	}
+	if canonical, ok := idx.refToCanonical[raw]; ok && canonical != "" {
+		return canonical, true
+	}
+	if idx.historyIDs[raw] || idx.currentActiveSources[raw] {
+		return raw, true
+	}
+	if candidate.ID != "" {
+		if existing, ok := idx.currentByTopicID[candidate.ID]; ok && existing.SourceItemID == raw {
+			return raw, true
+		}
+	} else if _, ok := idx.currentTopicBySource[raw]; ok {
+		return raw, true
+	}
+	if canonical, ok := idx.segmentSuffix[raw]; ok && canonical != "" {
+		return canonical, true
+	}
+	if seq, err := strconv.Atoi(raw); err == nil && seq > 0 {
+		if mats := idx.materialsBySeq[seq]; len(mats) == 1 {
+			return mats[0].ItemID, true
+		} else if len(mats) > 1 {
+			if strings.TrimSpace(candidate.TargetConversationID) != "" || candidate.Status == "handed_off" {
+				matched := ""
+				count := 0
+				for _, m := range mats {
+					if idx.sendToolIDs[m.ItemID] {
+						matched = m.ItemID
+						count++
+					}
+				}
+				if count == 1 {
+					return matched, true
+				}
+			}
+			return mats[0].ItemID, true
+		}
+		if items := idx.itemsBySeq[seq]; len(items) == 1 && items[0].ID != "" {
+			return items[0].ID, true
+		}
+	}
+	return "", false
 }
 
 func conversationTopicDeterministicID(conversation, source, title string) string {
 	digest := sha256.Sum256([]byte(conversation + "\x00" + source + "\x00" + strings.TrimSpace(title)))
 	return "topic_" + hex.EncodeToString(digest[:8])
+}
+
+func conversationTopicModelFailure(err error) assistantwire.ConversationTopicFailure {
+	if errors.Is(err, ai.ErrTruncated) {
+		return assistantwire.ConversationTopicModelTruncated
+	}
+	return assistantwire.ConversationTopicModelError
 }
 
 func (s *Service) conversationTopicModel() conversationTopicJSONModel {
@@ -296,24 +839,43 @@ func (s *Service) conversationTopicModel() conversationTopicJSONModel {
 }
 
 func (s *Service) organizeConversationTopics(ctx context.Context, resolved conversationTopicResolved) error {
+	_, err := s.organizeConversationTopicsWithOptions(ctx, resolved, false)
+	return err
+}
+
+func (s *Service) organizeConversationTopicsWithOptions(ctx context.Context, resolved conversationTopicResolved, force bool) (bool, error) {
 	snapshot, err := resolved.store.AssistantConversationTopics(ctx, resolved.key)
 	if err != nil {
-		return err
+		return false, err
 	}
-	history, err := s.readConversationTopicHistory(ctx, resolved, snapshot)
+	if s.conversationTopicsBackoffActive(resolved.key, conversationTopicFailureSignature(resolved, snapshot), snapshot, force) {
+		return false, nil
+	}
+	history, err := s.readConversationTopicHistoryResolved(ctx, &resolved, snapshot)
 	if err != nil {
-		return s.commitConversationTopicFailure(ctx, resolved, snapshot)
+		if isConversationDeletedErr(err) {
+			s.conversationTopicsClearBackoff(resolved.key)
+			return false, nil
+		}
+		if isConversationTopicHistoryNotReady(ctx, err) {
+			s.deferConversationTopicHistoryNotReady(resolved, snapshot, err)
+			return false, nil
+		}
+		return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReadHistoryFailed, err)
+	}
+	if s.conversationTopicsBackoffActive(resolved.key, conversationTopicFailureSignature(resolved, snapshot), snapshot, force) {
+		return false, nil
 	}
 	if len(history.items) == 0 && snapshot == nil {
-		return nil
+		return false, nil
 	}
 	if len(history.items) == 0 && snapshot != nil && snapshot.Board.Freshness == "fresh" &&
 		snapshot.Board.History == resolved.logical.History && snapshot.Board.Epoch == resolved.logical.Epoch &&
 		snapshot.Board.ProjectionVersion == resolved.logical.ProjectionVersion {
-		return nil
+		return false, nil
 	}
 	if len(history.materials) == 0 && snapshot == nil {
-		return nil // greetings and silent supervision do not create an empty board
+		return false, nil // greetings and silent supervision do not create an empty board
 	}
 	expected := int64(0)
 	goal := ""
@@ -323,54 +885,59 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 	}
 	proposed := []db.AssistantConversationTopicRow{}
 	if len(history.materials) > 0 {
-		input, err := json.Marshal(conversationTopicModelInput{Current: conversationTopicModelRows(current), New: history.materials})
+		sourceIdx := newConversationTopicSourceIndex(current, history)
+		input, err := json.Marshal(conversationTopicModelInput{Current: sourceIdx.modelCurrent, New: sourceIdx.modelNew})
 		if err != nil {
-			return err
+			return false, err
 		}
 		var result conversationTopicModelResult
 		system := prompts.RenderConversationTopicOrganization(prompts.ConversationTopicOrganization{Language: answerLanguage(s.hello(ctx).Locale)})
-		if err := s.conversationTopicModel().JSONMax(ctx, system, string(input), 4000, &result); err != nil {
-			return s.commitConversationTopicFailure(ctx, resolved, snapshot)
+		req := ai.Request{
+			System:          system,
+			Messages:        []ai.Message{{Role: ai.RoleUser, Content: string(input)}},
+			MaxTokens:       conversationTopicMaxTokens,
+			DisableThinking: true,
+			BoundOutput:     true,
+		}
+		if err := s.conversationTopicModel().JSONRequest(ctx, req, &result); err != nil {
+			return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, conversationTopicModelFailure(err), err)
 		}
 		if strings.TrimSpace(result.Goal) != "" {
 			goal = strings.TrimSpace(result.Goal)
 		}
 		if snapshot == nil && len(result.Topics) == 0 {
-			return nil
-		}
-		sourceIDs := map[string]bool{}
-		for _, item := range history.items {
-			sourceIDs[item.ID] = true
-		}
-		currentSources := map[string]string{}
-		for _, row := range current {
-			currentSources[row.ID] = row.SourceItemID
+			return false, nil
 		}
 		now := time.Now().UTC()
 		for _, candidate := range result.Topics {
+			candidate.ID = strings.TrimSpace(candidate.ID)
+			if sourceIdx.isNonWritableExisting(candidate.ID) {
+				continue
+			}
+			resolvedSource, ok := sourceIdx.resolve(candidate)
+			if !ok {
+				return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicInvalidSource,
+					fmt.Errorf("topic %q referenced unknown source_item_id %q", candidate.ID, candidate.SourceItemID))
+			}
+			candidate.SourceItemID = resolvedSource
 			if candidate.ID == "" && candidate.SourceItemID != "" {
-				for _, existing := range current {
-					if existing.SourceItemID == candidate.SourceItemID {
-						candidate.ID = existing.ID
-						break
-					}
+				if existingID, exists := sourceIdx.currentTopicBySource[candidate.SourceItemID]; exists {
+					candidate.ID = existingID
 				}
+			}
+			if sourceIdx.isNonWritableExisting(candidate.ID) {
+				continue
 			}
 			if candidate.ID == "" {
 				candidate.ID = conversationTopicDeterministicID(resolved.key.LogicalConversationID, candidate.SourceItemID, candidate.Title)
 			}
-			if candidate.SourceItemID == "" {
-				candidate.SourceItemID = currentSources[candidate.ID]
-			}
-			if candidate.SourceItemID == "" || !sourceIDs[candidate.SourceItemID] && currentSources[candidate.ID] != candidate.SourceItemID {
-				return s.commitConversationTopicFailure(ctx, resolved, snapshot)
-			}
 			if candidate.Status == "" {
 				candidate.Status = "needs_action"
 			}
+			targetID := s.normalizeConversationTopicTarget(ctx, resolved, candidate.TargetConversationID, candidate.SourceItemID, history.items)
 			proposed = append(proposed, db.AssistantConversationTopicRow{LogicalConversationID: resolved.key.LogicalConversationID,
 				ID: candidate.ID, Title: candidate.Title, Status: candidate.Status, Resolution: candidate.Resolution,
-				TodoID: candidate.TodoID, TargetConversationID: candidate.TargetConversationID, SourceItemID: candidate.SourceItemID, UpdatedAt: now})
+				TodoID: candidate.TodoID, TargetConversationID: targetID, SourceItemID: candidate.SourceItemID, UpdatedAt: now})
 		}
 	}
 	evidence := map[string]string{}
@@ -379,7 +946,7 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 	}
 	merged, err := reconcileConversationTopics(current, proposed, evidence)
 	if err != nil {
-		return s.commitConversationTopicFailure(ctx, resolved, snapshot)
+		return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicReconcileFailed, err)
 	}
 	freshness, err := conversationtopicsadapt.OrganizationFreshness("complete")
 	if history.throughID == "" || history.throughSeq <= 0 {
@@ -388,7 +955,7 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 		freshness, err = conversationtopicsadapt.OrganizationFreshness("incomplete")
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := time.Now().UTC()
 	board := db.AssistantConversationTopicBoardRow{LogicalConversationID: resolved.key.LogicalConversationID,
@@ -399,27 +966,33 @@ func (s *Service) organizeConversationTopics(ctx context.Context, resolved conve
 		LogicalConversationID: board.LogicalConversationID, Goal: board.Goal, CoveredThroughItemID: board.CoveredThroughItemID,
 		CoveredThroughSeq: board.CoveredThroughSeq, History: board.History, Epoch: board.Epoch, ProjectionVersion: board.ProjectionVersion,
 		Freshness: board.Freshness, UpdatedAt: board.UpdatedAt}); err != nil {
-		return s.commitConversationTopicFailure(ctx, resolved, snapshot)
+		return false, s.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicBoardInvalid, err)
 	}
 	updated, err := resolved.store.ApplyAssistantConversationTopicsAutomatic(ctx, resolved.key, expected, board, merged)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {
 		s.conversationTopicsDirty(resolved.key)
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
+	s.conversationTopicsClearBackoff(resolved.key)
 	s.conversationTopicsChanged(resolved.key, updated.Board.Version)
-	return nil
+	return freshness.Freshness == "incomplete" && history.hasMoreTail && history.throughSeq > history.previousSeq, nil
 }
 
 func (s *Service) commitConversationTopicFailure(ctx context.Context, resolved conversationTopicResolved,
-	snapshot *db.AssistantConversationTopicSnapshot) error {
+	snapshot *db.AssistantConversationTopicSnapshot, code assistantwire.ConversationTopicFailure, cause error) error {
+	if code == "" {
+		code = assistantwire.ConversationTopicOrganizationFailed
+	}
+	delay := s.conversationTopicsRecordError(resolved.key, conversationTopicFailureSignature(resolved, snapshot))
+	s.logf("conversation topics: %s failed for %s (backoff %s): %v", code, short(resolved.key.LogicalConversationID), delay, cause)
 	expected := int64(0)
 	board := db.AssistantConversationTopicBoardRow{LogicalConversationID: resolved.key.LogicalConversationID,
 		MachineID: resolved.key.MachineID, Space: resolved.key.Space, History: resolved.logical.History,
 		Epoch: resolved.logical.Epoch, ProjectionVersion: resolved.logical.ProjectionVersion,
-		Freshness: "error", LastError: "organization_failed", UpdatedAt: time.Now().UTC()}
+		Freshness: "error", LastError: string(code), UpdatedAt: time.Now().UTC()}
 	if snapshot != nil {
 		expected = snapshot.Board.Version
 		board.Goal = snapshot.Board.Goal

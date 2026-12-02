@@ -32,12 +32,14 @@ class HubChatTransport internal constructor(
     private val resolveRetryMillis: Long = RESOLVE_RETRY_MILLIS,
     private val hierarchy: () -> Boolean = { false },
     private val crossMachineHierarchy: () -> Boolean = { false },
+    private val spaceOrder: () -> Boolean = { false },
 ) : ChatTransport {
     constructor(connection: OkHttpHubConnection) : this(
         { path, method, body, headers -> connection.request(path, method, body, headers) },
         { timeout -> withTimeoutOrNull(timeout) { connection.state.first { it == ConnectionState.Online } } != null },
         hierarchy = { "sessions_hierarchy" in connection.serverFeatures.value },
         crossMachineHierarchy = { SESSIONS_CROSS_MACHINE_HIERARCHY in connection.serverFeatures.value },
+        spaceOrder = { SESSIONS_SPACE_ORDER in connection.serverFeatures.value },
     )
 
     /** Fixed origins are only available to tests in this module. */
@@ -78,6 +80,7 @@ class HubChatTransport internal constructor(
             addQueryParameter("summary", if (complete) "0" else "1")
             addQueryParameter("limit", if (complete) "200" else "50")
             if (counts) addQueryParameter("counts", "1")
+            if (!counts && spaceOrder()) addQueryParameter("with_space_order", "1")
             if (hierarchy()) {
                 val cross = crossMachineHierarchy()
                 if (filter.parentSessionId != null) {

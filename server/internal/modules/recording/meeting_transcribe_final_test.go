@@ -328,3 +328,82 @@ func TestFinalPassMarksEcho(t *testing.T) {
 		t.Fatalf("chars %d, want %d (Persona's echo left out)", r.Chars, want)
 	}
 }
+
+// A hole larger than replayAhead must not deadlock the final pass waiting for acks over skipped silence:
+// only actual unacknowledged audio counts toward replayAhead.
+func TestFinalPassReplaySkipsHoleLargerThanReplayAhead(t *testing.T) {
+	h := newHubFixture(t)
+	h.tr.set(func(f *fakeTranscriber) {
+		f.live = jobScript{lines: []fakeLine{{0.2, 0.8, "Live one."}}}
+		f.replay = jobScript{windows: []fakeWindow{
+			{0, 1, false, []fakeLine{{0.2, 0.8, "Before hole."}}},
+			{10, 11, false, []fakeLine{{10.2, 10.8, "After hole."}}},
+		}}
+	})
+	h.hubUpload(meetingRec, 1, nil)
+	p, _ := h.open(meetingRec, 0, nil)
+	p.audio(1)
+	p.send(map[string]any{"type": "seek", "at": 10.0})
+	p.audio(1)
+	p.send(map[string]any{"type": "end", "at": 11.0})
+	p.waitClosed()
+	h.hubUpload(meetingRec, 2, map[string]any{"complete": true, "duration": 11.0, "ended_at": time.Now().UTC().Format(time.RFC3339)})
+	recTimings(h.s, map[string]time.Duration{
+		"finalGapWait": 0,
+		"replayAhead":  time.Second,
+		"jobDoneWait":  300 * time.Millisecond,
+	}, map[string][]time.Duration{
+		"finalRetries":            {},
+		"finalUnreachableRetries": {},
+	})
+	h.s.finalRound(context.Background())
+	waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
+	jobs := h.tr.jobsOf(extwire.TranscriptionReplay)
+	if len(jobs) != 1 {
+		t.Fatalf("replay jobs = %d, want 1", len(jobs))
+	}
+	_, audio, seeks, ended := jobs[0].snapshot()
+	if audio != 2*recordingwire.AudioRate || !slices.Equal(seeks, []float64{10.0}) || !ended {
+		t.Fatalf("replay after large hole: audio=%d seeks=%v ended=%v, want audio=%d seeks=[10] ended=true",
+			audio, seeks, ended, 2*recordingwire.AudioRate)
+	}
+	if got := h.hubTexts(meetingRec); !slices.Equal(got, []string{"Before hole.", "After hole."}) {
+		t.Fatalf("final transcript = %q, want [Before hole. After hole.]", got)
+	}
+}
+
+// Seeking a live job over a gap larger than liveAhead must not count the skipped gap as unacknowledged audio
+// and falsely mark subsequent frames behind, while real unacked audio past liveAhead must still trip behind.
+func TestLiveJobSeekOverLargeGapDoesNotMarkBehind(t *testing.T) {
+	h := newHubFixture(t)
+	recTimings(h.s, map[string]time.Duration{"liveAhead": time.Second}, nil)
+	r := &hubRun{s: h.s.Recordings, id: meetingRec}
+	j := &liveJob{
+		run:    r,
+		q:      make(chan jobOut, jobQueue),
+		startS: 0,
+		sentS:  recordingwire.AudioRate,
+		ackedS: recordingwire.AudioRate,
+		ready:  true,
+	}
+	frame := make([]byte, recordingwire.AudioRate/10*2) // 100 ms
+	from := int64(5 * recordingwire.AudioRate)          // 4 s gap > 1 s liveAhead
+	j.feedLocked(from, frame)
+	j.feedLocked(from+int64(len(frame)/2), frame)
+	if j.behind {
+		t.Fatal("live job was falsely marked behind after seeking over a gap larger than liveAhead")
+	}
+	if got, want := j.sentS, from+int64(len(frame)); got != want {
+		t.Fatalf("sentS = %d, want %d (second post-seek frame was dropped)", got, want)
+	}
+	if got := len(j.q); got != 3 {
+		t.Fatalf("queued frames = %d, want 3 (1 seek + 2 audio)", got)
+	}
+	// Feeding real unacknowledged audio past liveAhead (1 s) must still trip behind.
+	full := make([]byte, recordingwire.AudioRate*2) // 1 s of real audio
+	j.feedLocked(j.sentS, full)                     // total actual unacked audio now 1.2 s > 1 s
+	j.feedLocked(j.sentS, frame)                    // must now observe > liveAhead and trip behind
+	if !j.behind {
+		t.Fatal("live job failed to trip behind after actual unacknowledged audio exceeded liveAhead")
+	}
+}

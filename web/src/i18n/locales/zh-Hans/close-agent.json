@@ -5,6 +5,8 @@
   "busy_server": "当前正在运行服务，现在关闭将会停止该服务。",
   "close_anyway": "仍然关闭",
   "closed": "已关闭",
+  "already_closed": "这个 Agent 已经关闭了。",
+  "nothing_to_close": "它没有在电脑上运行，没有可关闭的。要把它从列表里拿掉，请用它菜单里的「归档」。",
   "close_failed": "关闭失败：{error}",
   "close_agent_title": "关闭此 Agent？",
   "close_agent": "关闭 Agent",

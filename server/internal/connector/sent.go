@@ -33,6 +33,16 @@ type LetThrough struct {
 	Summary string
 	// AutoConfirm carries non-secret policy and verified-extension attribution for ThroughAutoConfirm (never the token).
 	AutoConfirm *AutoConfirmAudit
+	// What a write policy let through (ThroughLedger, ThroughBatch): Ledger is the hub-guarded ledger
+	// (connectorwire.LedgerRulebook, ThroughLedger), Resource the resource argument's value, Conversation the
+	// conversation that asked, Extension the verified extension (ThroughLedger), Card the card whose answer covers it
+	// and Expires when that answer stops covering more (ThroughBatch; Card is "" when the asker did not say).
+	Ledger       string
+	Resource     string
+	Conversation string
+	Extension    string
+	Card         string
+	Expires      time.Time
 }
 
 // Sent is a write that went out as the user: the gate let it through and the action ran without an error. A write the

@@ -602,7 +602,21 @@ func (h *Hub) withMachine(fn func(http.ResponseWriter, *http.Request, *Machine))
 	}
 }
 
-func callErr(w http.ResponseWriter, err error) {
+func callErr(w http.ResponseWriter, r *http.Request, err error) {
+	// A client that gave up on the request is the only case that maps to the de-facto 499. The signal is the
+	// *request* context (r.Context().Err()), exactly as readCallErr uses: an error wrapping context.Canceled from a
+	// hub-internal cancellation (shared caches, revoked relays) must not be reported as a client close while the
+	// caller is still connected (#19729 review). A nil request (unit helpers) skips the client-cancel shortcut.
+	if r != nil && errors.Is(r.Context().Err(), context.Canceled) {
+		w.WriteHeader(statusClientClosedRequest)
+		return
+	}
+	callErrNoRequest(w, err)
+}
+
+// callErrNoRequest maps an error through apierr without a request-context client-cancel check. Used by helpers that
+// only have a context (e.g. requireStartCapability) and by callErr after the request-context check.
+func callErrNoRequest(w http.ResponseWriter, err error) {
 	if errors.Is(err, errManagerOffline) { // the manager that carries the machine is not there (devices_link.go)
 		body := apierr.CodeBody(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 		apierr.AttachMachineUserMessage(w, body, "apierr-apierr.manager_offline_machine", "apierr-apierr.manager_offline")
@@ -624,7 +638,7 @@ func readCallErr(w http.ResponseWriter, r *http.Request, err error) {
 		w.WriteHeader(statusClientClosedRequest)
 		return
 	}
-	callErr(w, err)
+	callErr(w, r, err)
 }
 
 // callNode relays a raw JSON result and keeps each caller's timeout and error mapping.
@@ -650,7 +664,7 @@ func (h *Hub) callNode(w http.ResponseWriter, r *http.Request, m *Machine, metho
 				return nil, false
 			}
 		}
-		callErr(w, err)
+		callErr(w, r, err)
 		return nil, false
 	}
 	return out, true
@@ -836,7 +850,7 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	defer cancel()
 	var img proto.Image
 	if err := m.call(ctx, "session.image", map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}, &img); err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	data, err := base64.StdEncoding.DecodeString(img.Data)
@@ -858,7 +872,7 @@ func (h *Hub) sessionVisualization(w http.ResponseWriter, r *http.Request, m *Ma
 	defer cancel()
 	var html string
 	if err := m.call(ctx, "session.visualization", map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}, &html); err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1244,7 +1258,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 				writeErr(w, http.StatusBadRequest, rerr)
 				return
 			}
-			callErr(w, rerr)
+			callErr(w, r, rerr)
 			return
 		}
 		if resolved.Saturated {
@@ -1372,9 +1386,19 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	async := startsAsync(p.Async, p.ResumeSessionID, p.Launcher, p.AgentType) && !desktopStartLauncher(p.Launcher)
 	parent := r.Context()
-	if r.Header.Get("X-Persona-Op-Id") != "" {
+	detached := r.Header.Get("X-Persona-Op-Id") != ""
+	if detached {
 		// Finish an accepted start even if its HTTP response is lost; client_ops records the outcome.
 		parent = context.WithoutCancel(parent)
+	}
+	startErr := func(err error) {
+		if detached {
+			// The start ran on without its caller, and this answer is the receipt a retry with the same op id gets
+			// back: it says what became of the start, never callErr's 499 for a caller that left (#19729).
+			callErrNoRequest(w, err)
+			return
+		}
+		callErr(w, r, err)
 	}
 	startedAt := time.Now()
 	ctx, cancel := context.WithDeadline(parent, startedAt.Add(startBudgetForLauncher(async && !p.WorkSession, p.Launcher)))
@@ -1416,7 +1440,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			writeErr(w, 400, err)
 			return
 		}
-		callErr(w, err) // 503 assistant_offline without the manager (the machine is its to reach), else 502
+		startErr(err) // 503 assistant_offline without the manager (the machine is its to reach), else 502
 		return
 	}
 	// Defaults and fallback launchers are resolved by the manager. Use what will actually run for both the node's
@@ -1528,7 +1552,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			writeErr(w, http.StatusNotFound, errDeleteUnknown)
 			return
 		}
-		callErr(w, apierr.OnMachine(err, m.name())) // a launcher the new tab cannot run "on <name>'s MacBook"
+		startErr(apierr.OnMachine(err, m.name())) // a launcher the new tab cannot run "on <name>'s MacBook"
 		return
 	}
 	// An engine that runs only its own launchers may have started one of the same kind in place of the launcher asked
@@ -1825,6 +1849,16 @@ func (h *Hub) broadcastTo(typ string, b []byte, elicitation bool) {
 
 func (h *Hub) broadcastToApprovalMirror(typ string, b []byte, elicitation, approvalMirror bool) {
 	switch typ {
+	case string(proto.HubUpdateEventType):
+		var envelope updateBroadcastEnvelope
+		if json.Unmarshal(b, &envelope) != nil {
+			return
+		}
+		var err error
+		b, err = envelope.redacted(h.userLang())
+		if err != nil {
+			return
+		}
 	case "sessions", "interaction", "interaction_resolved": // what the Fleet activity is made of
 		h.live.changed()
 	}
@@ -1939,14 +1973,23 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	if items == nil {
 		items = []proto.Item{}
 	}
+	loggedDowngrade := false
 	buildFrames := func(items []proto.Item) [][]byte {
-		frames, _ := marshalItemsFrames(itemsFrameOpts{
+		frames, downgraded, _ := marshalItemsFramesWithLimits(itemsFrameOpts{
 			machineID: machineID,
 			sessionID: sessionID,
 			items:     items,
 			span:      span,
 			moreAfter: moreAfter,
-		})
+		}, wsItemsFrameBudgetBytes, wsRewriteBroadcastMaxBytes, wsRewriteBroadcastMaxFrames)
+		if downgraded && !loggedDowngrade && h.logger != nil {
+			loggedDowngrade = true
+			to := 0
+			if span.ToSeq != nil {
+				to = *span.ToSeq
+			}
+			h.logf("warn: downgraded oversized rewrite items broadcast machine_id=%q session_id=%q items=%d to_seq=%d", machineID, sessionID, len(items), to)
+		}
 		return frames
 	}
 	// One message per language and image mode: the node's Chinese lines read in each connection's (transcript_text.go).
