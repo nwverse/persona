@@ -327,6 +327,7 @@ type Service struct {
 	guests           guestBook              // guest.go
 	relays           relayBook              // conversations.go
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
+	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
 	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
@@ -674,6 +675,7 @@ func New(o Options) *Service {
 	s.launcherImportRoutes()
 	s.launcherHealthRoutes()
 	s.remoteImageRoutes()
+	s.moduleSwitchRoutes()
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
 	return s

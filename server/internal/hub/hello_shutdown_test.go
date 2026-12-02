@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/proto"
-	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // shutdownOrderStore records the production cleanup order. Closing saved also releases the finite node worker.
@@ -142,6 +141,10 @@ func TestControlledShutdownRequiresEventLogHandover(t *testing.T) {
 				store.hub, store.eventLogFailure = h, tc.fail
 				h.store = store
 				journal, pending := prepareControlledAttempt(t, h.upd.dir)
+				before, err := journal.Inspect()
+				if err != nil {
+					t.Fatal(err)
+				}
 				h.upd.cutoverShutdown.Store(&pending)
 
 				stopped := h.closeDatabaseAfterWorkers(func() {}, store.CloseContext)
@@ -152,7 +155,7 @@ func TestControlledShutdownRequiresEventLogHandover(t *testing.T) {
 					t.Fatalf("controlled shutdown returned %v, want %v", err, tc.want)
 				}
 				status, err := journal.Inspect()
-				if err != nil || status.Phase() != installupgrade.Prepared() {
+				if err != nil || status.Phase() != before.Phase() {
 					t.Fatalf("failed handover changed the attempt to %s (%v)", status.Phase(), err)
 				}
 			})

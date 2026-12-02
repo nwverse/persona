@@ -417,6 +417,12 @@ final class ChatStore {
     /// Bumped when the items start over (another history, or the latest page replacing what was here): a frozen view
     /// of the old items (`ChatView.Frozen`) means nothing any more.
     private(set) var resets = 0
+    /// The latest user text prompt's id, updated when `items` changes so view bodies never scan `items` (P4).
+    private(set) var lastPromptID: String?
+    /// The latest indexed user input's entry id (matching `EdgeScrubState.marks`), updated when `items` changes.
+    private(set) var latestIndexedInputID: String?
+    /// True while a history-switch reload is in flight and the previous visible items remain on screen.
+    private(set) var isReloadingHistory = false
     /// Bumped whenever `blocks` is rebuilt: views key derived data (the chat's lines) on it instead of diffing blocks.
     @ObservationIgnored private(set) var version = 0
     private(set) var hasMore = false
@@ -510,6 +516,12 @@ final class ChatStore {
     /// The version of the transcript the items come from (`ItemSpan.history`). Another one means the file was replaced
     /// and its seqs started over: everything here is stale.
     @ObservationIgnored private(set) var history: String?
+    /// Target history token while a non-destructive history-switch reload (`GET /items`) is in flight.
+    @ObservationIgnored private var reloadingHistory: String?
+    /// Next expected `from_seq` of a multi-frame `from_seq == 0` replay observed while `reloadingHistory` is in flight.
+    @ObservationIgnored private var reloadingPrefixNextFrom: Int?
+    /// Active multi-frame `from_seq == 0` replay cursor (`through`: already covered seq, `nextFrom`: expected next chunk).
+    @ObservationIgnored private var prefixReplay: (through: Int, nextFrom: Int)?
     /// Everything from the first item through this seq is here, without holes (lines without items count). Catch-ups
     /// ask for what comes after it; 0 = no baseline yet (nothing loaded from the end of the transcript).
     @ObservationIgnored private(set) var covered = 0
@@ -595,6 +607,7 @@ final class ChatStore {
             rows = ChatStore.buildRows(items)
             blocks = ChatBlock.build(rows)
             tasks = TaskIndex.build(items)
+            syncPromptMarkers()
             version += 1
         }
     }
@@ -621,6 +634,35 @@ final class ChatStore {
                      backlog: backlog, hasMore: hasMore, moreAfter: moreAfter)) ?? .none
     }
 
+    /// Clears an in-flight history-switch reload marker when the replacement HTTP read could not complete.
+    func clearPendingReload() {
+        reloadingHistory = nil
+        reloadingPrefixNextFrom = nil
+        if isReloadingHistory { isReloadingHistory = false }
+    }
+
+    private func syncPromptMarkers() {
+        let promptID = items.last { $0.role == "user" && $0.kind == .text }?.id
+        if lastPromptID != promptID { lastPromptID = promptID }
+        let indexedID = items.last { item in
+            item.isUserInput &&
+            Injected.of(item) == nil &&
+            item.from == nil &&
+            MessageSource.of(item) == nil &&
+            !(item.text ?? "").hasPrefix("/loop")
+        }?.entry
+        if latestIndexedInputID != indexedID { latestIndexedInputID = indexedID }
+    }
+
+    /// True when a history-change `from_seq == 0` push looks like a partial or multi-frame replay of a long
+    /// transcript rather than a tiny self-contained rewrite (e.g. `new_history_from_zero_is_self_contained`).
+    private func shouldReloadHistoryFromZero(new: [Item], backlog: Bool, hasMore: Bool?, moreAfter: Bool) -> Bool {
+        guard !items.isEmpty else { return false }
+        if backlog || hasMore == true || moreAfter { return true }
+        if self.hasMore, (items.first?.seq ?? 0) > 1 { return true }
+        return !self.hasMore && (items.count > 20 || new.count > 20)
+    }
+
     /// The native implementation behind the shared adapter. Its result is the only production result.
     func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false) -> Gap {
         let new = new.publicRefusals()
@@ -630,7 +672,39 @@ final class ChatStore {
             if before != (history, covered, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
             newestArrived()
         }
+        if let pending = reloadingHistory {
+            if let h = span.history, h != pending {
+                // Another history change arrived before the reload finished; re-target below.
+                clearPendingReload()
+            } else if span.history == pending, span.from == nil, !moreAfter, hasMore != nil || backlog {
+                let nextFrom = reloadingPrefixNextFrom
+                clearPendingReload()
+                replaceNative(with: new, hasMore: hasMore ?? true, span: span)
+                if backlog { loadedOnce = true }
+                if self.hasMore, let nextFrom, nextFrom < covered {
+                    prefixReplay = (through: covered, nextFrom: nextFrom)
+                }
+                return .none
+            } else {
+                // Keep the previous visible page intact while GET /items is in flight, track contiguous
+                // prefix replay progress, and ignore early or untagged replay chunks.
+                if span.history == pending, let from = span.from, let to = span.to, to > from {
+                    if from == 0 || from == reloadingPrefixNextFrom {
+                        reloadingPrefixNextFrom = to
+                    }
+                }
+                return .none
+            }
+        }
         if let h = span.history, let mine = history, h != mine {
+            if span.from == 0, shouldReloadHistoryFromZero(new: new, backlog: backlog, hasMore: hasMore, moreAfter: moreAfter) {
+                flushCache()
+                awaitsCacheBaseline = true
+                reloadingHistory = h
+                reloadingPrefixNextFrom = span.to
+                if !isReloadingHistory { isReloadingHistory = true }
+                return .reload
+            }
             let needsReload = (span.from ?? 0) > 0
             if needsReload { flushCache() } // submit any valid old snapshot before clearing the store
             reset()
@@ -646,6 +720,55 @@ final class ChatStore {
             return moreAfter ? .reload : .none
         }
         if let from = span.from {
+            if let firstSeq = items.first?.seq {
+                let rawMin = new.map(\.seq).min()
+                let rawMax = new.map(\.seq).max()
+                let throughBase = covered
+                if !backlog, from == 0 {
+                    if let rawMin, rawMin < firstSeq, throughBase > 0 {
+                        prefixReplay = (through: throughBase, nextFrom: 0)
+                    } else {
+                        prefixReplay = nil
+                    }
+                }
+                if let active = prefixReplay, from == active.nextFrom {
+                    let tail = new.filter { $0.seq > active.through }
+                    if to > from, to < active.through {
+                        prefixReplay = (through: active.through, nextFrom: to)
+                    } else {
+                        prefixReplay = nil
+                    }
+                    if tail.isEmpty, to <= covered {
+                        return moreAfter && to >= covered ? .fill : .none
+                    }
+                    mergeNative(tail, backlog: backlog, hasMore: hasMore)
+                    covered = max(covered, to)
+                    return moreAfter ? .fill : .none
+                } else if self.hasMore {
+                    let frameEnd = rawMax ?? to
+                    // While older history is unloaded (hasMore == true), ignore gapped early replay chunks
+                    // that end strictly before the loaded window so they cannot create holes or drag timestamps back.
+                    if frameEnd < firstSeq {
+                        if throughBase > 0, to < throughBase {
+                            prefixReplay = (through: throughBase, nextFrom: to)
+                        }
+                        return .none
+                    }
+                    if let rawMin, rawMin < firstSeq {
+                        let cutoff = from < firstSeq && throughBase > 0 ? throughBase : (firstSeq - 1)
+                        let tail = new.filter { $0.seq > cutoff }
+                        if throughBase > 0, to < throughBase {
+                            prefixReplay = (through: throughBase, nextFrom: to)
+                        }
+                        if tail.isEmpty, to <= covered {
+                            return moreAfter && to >= covered ? .fill : .none
+                        }
+                        mergeNative(tail, backlog: backlog, hasMore: hasMore)
+                        covered = max(covered, to)
+                        return moreAfter ? .fill : .none
+                    }
+                }
+            }
             mergeNative(new, backlog: backlog, hasMore: hasMore)
             // No baseline yet: the backlog from the end sets one. A batch from line 0 (a new session watched from its
             // first line) is its own baseline: without it, holes after it went unnoticed. If the backlog already came
@@ -669,6 +792,8 @@ final class ChatStore {
     }
 
     private func reset() {
+        clearPendingReload()
+        prefixReplay = nil
         resets += 1
         items = []
         ids = []
@@ -682,6 +807,7 @@ final class ChatStore {
         loadedOnce = false
         backlogBuilt = false
         historyNotFound = false
+        syncPromptMarkers()
         scheduleRebuild()
     }
 
@@ -803,6 +929,7 @@ final class ChatStore {
         }
         // Streamed items arrive in order: only older pages / reconnect backlogs need the sort.
         if !inOrder { items = Self.ordered(items) }
+        syncPromptMarkers()
         scheduleRebuild()
         scheduleSave()
     }
@@ -1154,6 +1281,10 @@ final class ChatStore {
         let latest = latest.publicRefusals()
         arrivedAt = .now
         defer { newestArrived() }
+        let pendingHistory = reloadingHistory
+        let pendingReplayNext = reloadingPrefixNextFrom
+        clearPendingReload()
+        prefixReplay = nil
         awaitsCacheBaseline = false
         // Pushes that came in while the page was on its way, past what it holds, stay (the next push finds the hole
         // between, if any). Not after another history: those seqs belong to the old file.
@@ -1170,6 +1301,12 @@ final class ChatStore {
         mergeNative(latest)
         mergeNative(keep)
         covered = span.to ?? lastSeq
+        if hasMore, let nextFrom = pendingReplayNext,
+           pendingHistory == nil || span.history == nil || pendingHistory == span.history,
+           nextFrom < covered {
+            prefixReplay = (through: covered, nextFrom: nextFrom)
+        }
+        syncPromptMarkers()
         scheduleSave() // also when a replacement page is empty
         scheduleRebuild()
     }

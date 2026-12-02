@@ -686,6 +686,7 @@ func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(T
 	if goneSnap != nil {
 		s.todoGonePersist(goneSnap)
 	}
+	s.dismissAgentSendReplyWaitsForTodo("", id, time.Now())
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	return nil
@@ -2017,10 +2018,13 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 	}
 	out := formatTodo(copyTodoLocked(t))
 	closing := threadClosing(becameDone, t.StartError, t.DoneReason)
-	if !reopened && closing == nil {
+	if !reopened && !becameDone && closing == nil {
 		return out, doneKeys, nil, true
 	}
 	return out, doneKeys, func() {
+		if becameDone {
+			s.markAgentSendReplyTodoDone(id, time.Now())
+		}
 		if reopened {
 			s.dropSourcePlan(id) // what was planned to be told may not be what it comes to now (todo_source.go)
 			s.dropReopenedCheck(id)
@@ -2036,6 +2040,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 // todoRowSet tells everyone what setTodoRow changed: the hub and the herdr marks, the apps, and the done agents'
 // pending work withdrawn.
 func (s *Service) todoRowSet(ctx context.Context, doneKeys [][2]string) {
+	s.flushPendingAgentSendReplyTodoRetractions()
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	if len(doneKeys) > 0 {

@@ -135,7 +135,7 @@ describe("startupMatcher", () => {
         "untitled", "running_in_background", "line_name", "line_more", "agent", "agents_progress", "agent_failed",
         "phase_untitled", "expand_run", "collapse_run",
       ]),
-      "chat-attachedphotos": new Set(["photo"]),
+      "chat-attachedphotos": new Set(["photo", "more_one", "more_other"]),
       sidepanel: new Set(["back", "background", "close", "conversation_tasks", "conversation_tasks_empty"]),
     };
     for (const [namespace, messages] of Object.entries(catalogs)) {

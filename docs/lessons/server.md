@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## The usage poller shares the extension manager's startup (2026-12-02, #19908)
+
+The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
+`Started` channel, which publishes the registry once initialization is complete. The Hub child restart test exercises
+the startup and shutdown concurrently under the race detector.
+
 ## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
 
 - A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
