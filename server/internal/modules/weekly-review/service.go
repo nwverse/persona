@@ -106,6 +106,10 @@ func (s *service) schedule(ctx context.Context) {
 	loc := s.port.Location(ctx)
 	now := s.now()
 	due := dueIn(now, loc, set.Weekday, minutes)
+	if now.Before(due) {
+		// A Sunday evening schedule's late window crosses midnight into Monday of the next ISO week.
+		due = dueIn(now.In(zoneOrUTC(loc)).AddDate(0, 0, -7), loc, set.Weekday, minutes)
+	}
 	if now.Before(due) || now.Sub(due) > scheduledLate {
 		return
 	}
