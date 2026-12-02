@@ -90,7 +90,7 @@ func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if run := t.ExternalRun; run != nil && run.Status == assistantwire.TodoExternalRunStatusDone {
-		recordWithCause(events.KindDelivered(), run.UpdatedAt, events.CauseKindExternalRun(), run.RunID.String())
+		recordWithCause(events.KindDelivered(), run.UpdatedAt, events.CauseKindExternalRun(), run.Source+"/"+run.RunID.String())
 	}
 	if t.ReopenedAt != nil {
 		record(events.KindReopened(), *t.ReopenedAt)

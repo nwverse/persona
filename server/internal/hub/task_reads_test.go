@@ -229,4 +229,15 @@ func TestCoreTaskReadsRouteAndMergeByManager(t *testing.T) {
 	if code, _, raw := req(http.MethodPost, "/api/v1/tasks", h.cfg.Token, ""); code != http.StatusMethodNotAllowed {
 		t.Fatalf("task write route: %d %s", code, raw)
 	}
+
+	targets, status := h.taskReadConnections([]string{team})
+	if status != http.StatusOK || len(targets) != 1 {
+		t.Fatal("the capable manager was not selected")
+	}
+	var replacementCalls atomic.Int32
+	enable(connect(team, teamToken, false, &replacementCalls), "schema-only")
+	h.taskReadOn(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/tasks/same", nil), targets[0])
+	if replacementCalls.Load() != 0 {
+		t.Fatal("a previously negotiated request reached a replacement without the read routes")
+	}
 }

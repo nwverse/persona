@@ -161,8 +161,26 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 	}
 	if len(history.Events) != 2 || history.Events[0].Kind != assistantwire.TaskEventCreated || history.Events[0].CauseRef != nil ||
 		history.Events[1].Kind != assistantwire.TaskEventDelivered || history.Events[1].CauseRef == nil ||
-		*history.Events[1].CauseRef != (assistantwire.TaskCauseRef{Kind: assistantwire.TaskCauseExternalRun, ID: "sample-run"}) {
+		*history.Events[1].CauseRef != (assistantwire.TaskCauseRef{Kind: assistantwire.TaskCauseExternalRun, ID: "workflow/sample-run"}) {
 		t.Fatalf("unexpected lifecycle: %+v", history.Events)
+	}
+}
+
+func TestCoreTaskReadsOpenOlderClosedTasksWithoutAListRead(t *testing.T) {
+	s := manyTodos(60)
+	t.Cleanup(s.todoViewsStop)
+	enableCoreTaskReads(t, s)
+	const id = "todo_bench000000"
+	resp := serve(s, http.MethodGet, "/api/v1/tasks/"+id, "")
+	var detail taskDetails
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); resp.Code != http.StatusOK || err != nil ||
+		detail.Task.ID != id || detail.Task.Phase != assistantwire.CoreTaskPhaseDone || detail.Task.Brief == nil {
+		t.Fatalf("cold detail: %d %+v (%v)", resp.Code, detail.Task, err)
+	}
+	for _, path := range []string{"/api/v1/tasks", "/api/v1/todos?closed_limit=50"} {
+		if resp := serve(s, http.MethodGet, path, ""); resp.Code != http.StatusOK || strings.Contains(resp.Body.String(), id) {
+			t.Fatalf("old task appeared in the bounded list %s: %d", path, resp.Code)
+		}
 	}
 }
 
