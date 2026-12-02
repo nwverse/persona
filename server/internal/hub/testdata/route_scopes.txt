@@ -64,6 +64,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/assistant/external-source-bindings/{id}
 -                    DELETE /api/v1/assistant/followups/{id}
 -                    DELETE /api/v1/assistant/health/intake/{id}
+-                    DELETE /api/v1/assistant/live-calls/{id}
 -                    DELETE /api/v1/assistant/memory/{name}
 -                    DELETE /api/v1/assistant/places/{id}
 -                    DELETE /api/v1/assistant/repositories/{id}
@@ -227,6 +228,7 @@ health.archive.read  GET /api/v1/assistant/health/archive/status
 -                    GET /api/v1/assistant/integrations
 -                    GET /api/v1/assistant/integrations/{kind}/{id}
 leaders.read         GET /api/v1/assistant/leaders
+-                    GET /api/v1/assistant/live-calls
 machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory
 -                    GET /api/v1/assistant/modules
@@ -667,6 +669,7 @@ leaders.write        POST /api/v1/assistant/directions/{id}/progress
 -                    POST /api/v1/assistant/health/tell
 -                    POST /api/v1/assistant/health/water/reminder
 -                    POST /api/v1/assistant/health/workouts
+-                    POST /api/v1/assistant/live-calls/{id}/end
 -                    POST /api/v1/assistant/machine-handoffs
 -                    POST /api/v1/assistant/main/clear
 -                    POST /api/v1/assistant/main/new
@@ -1033,6 +1036,7 @@ assistant.dispatch_policy PUT /api/v1/assistant/dispatch-policy
 -                    PUT /api/v1/assistant/health/archive/settings
 -                    PUT /api/v1/assistant/health/items
 -                    PUT /api/v1/assistant/history
+-                    PUT /api/v1/assistant/live-calls/{id}
 -                    PUT /api/v1/assistant/memory/{name}
 -                    PUT /api/v1/assistant/modules
 tasks.schedule       PUT /api/v1/assistant/placement/machine-verdicts
