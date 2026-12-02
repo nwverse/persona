@@ -482,7 +482,7 @@ func (e *env) placeBundledNode() error {
 		}
 		bundled := filepath.Join(filepath.Dir(exe), e.exeName(programPersonaNode))
 		if bundled != target && e.programOf(bundled) == programPersonaNode {
-			if err := copyExecutable(bundled, target); err != nil {
+			if _, err := placeExecutable(e.goos, bundled, target); err != nil {
 				return fmt.Errorf("could not put persona-node at %s: %w", target, err)
 			}
 			fmt.Fprintf(e.stdout, "Put the persona-node that came with Persona Link at %s.\n", target)
