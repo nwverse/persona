@@ -19,6 +19,7 @@ import { requestDirectWaiting } from "../lib/direct-waiting";
 import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { useMainWaiting } from "./assistant/use-main-waiting";
 import type { UIColor } from "../lib/extension-ui-v6";
+import { ShellLive } from "../core/ShellSlots";
 
 export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
 
@@ -159,6 +160,8 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
         )}
         {moreMenu && <Menu anchor={moreMenu} onClose={() => setMoreMenu(null)} width={220} header={t("sidebar.more_pages")} items={morePagesMenu(more, activeKey)} />}
       </nav>
+      {/* what a module keeps live away from its page (a voice call, #20622) */}
+      <ShellLive place="rail" />
       {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
       <button type="button" onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
         <Icon name="plus" size={15} stroke={1.8} />

@@ -19,56 +19,51 @@ func (s *Service) dialIMAP(ctx context.Context, a *MailAccount) (*imapclient.Cli
 	if err != nil {
 		return nil, err
 	}
-	type result struct {
-		c   *imapclient.Client
-		err error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		c, err := dialAndLogin(a, token, s.proxyFor(a))
-		ch <- result{c, err}
-	}()
-	select {
-	case <-ctx.Done():
-		go func() {
-			if r := <-ch; r.c != nil {
-				r.c.Close()
-			}
-		}()
-		return nil, ctx.Err()
-	case r := <-ch:
-		return r.c, r.err
-	}
+	return dialAndLoginContext(ctx, a, token, s.proxyFor(a))
 }
 
 func dialAndLogin(a *MailAccount, token string, proxy *url.URL) (*imapclient.Client, error) {
+	return dialAndLoginContext(context.Background(), a, token, proxy)
+}
+
+func dialAndLoginContext(ctx context.Context, a *MailAccount, token string, proxy *url.URL) (*imapclient.Client, error) {
 	addr := serverAddr(a.IMAPHost, a.IMAPPort)
 	opts := &imapclient.Options{
 		TLSConfig:   &tls.Config{ServerName: a.IMAPHost},
 		WordDecoder: mailWordDecoder(),
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), networkTimeout)
+	dialCtx, cancel := context.WithTimeout(ctx, networkTimeout)
 	defer cancel()
 	var (
 		c    *imapclient.Client
 		conn net.Conn
 		err  error
+		stop func() bool
 	)
 	switch imapSecurity(a) {
 	case "tls":
-		if conn, err = dialTLS(ctx, proxy, addr, a.IMAPHost); err == nil {
+		conn, err = dialTLS(dialCtx, proxy, addr, a.IMAPHost)
+		if err == nil {
+			stop = context.AfterFunc(dialCtx, func() { conn.Close() })
 			c = imapclient.New(conn, opts)
 		}
 	case "starttls":
-		if conn, err = dialTCP(ctx, proxy, addr); err == nil {
+		conn, err = dialTCP(dialCtx, proxy, addr)
+		if err == nil {
+			stop = context.AfterFunc(dialCtx, func() { conn.Close() })
 			c, err = imapclient.NewStartTLS(conn, opts)
 		}
 	default:
-		if conn, err = dialTCP(ctx, proxy, addr); err == nil {
+		conn, err = dialTCP(dialCtx, proxy, addr)
+		if err == nil {
+			stop = context.AfterFunc(dialCtx, func() { conn.Close() })
 			c = imapclient.New(conn, opts)
 		}
 	}
 	if err != nil {
+		if stop != nil && !stop() {
+			return nil, dialCtx.Err()
+		}
 		return nil, err
 	}
 	// NetEase (163/126) rejects logins from clients that do not identify
@@ -78,8 +73,16 @@ func dialAndLogin(a *MailAccount, token string, proxy *url.URL) (*imapclient.Cli
 		sendClientID(c)
 	}
 	if err := loginIMAP(c, a, token); err != nil {
+		stopped := stop()
 		c.Close()
+		if !stopped {
+			return nil, dialCtx.Err()
+		}
 		return nil, err
+	}
+	if !stop() {
+		c.Close()
+		return nil, dialCtx.Err()
 	}
 	return c, nil
 }

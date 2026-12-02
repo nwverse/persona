@@ -59,9 +59,19 @@ func noAskRules(skills string) []string {
 // sessions the user starts themselves, the machine's Claude settings and every other tool or MCP server are left as
 // they are, and a deny rule of the user's still wins. The phone's tools, the connectors' and dispatch keep their card.
 func (n *Node) agentAllowedTools(plugins bool) string {
-	tools := compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true)
+	dir := ""
 	if plugins {
-		tools = append(tools, noAskRules(filepath.Join(n.pluginDir(), "skills"))...)
+		dir = n.pluginDir()
+	}
+	return n.agentAllowedToolsWith(dir)
+}
+
+// agentAllowedToolsWith is agentAllowedTools for the plugin version at dir ("" for none): a start reads the version
+// once and names the same one in --allowedTools and --plugin-dir, though a new version may be written meanwhile.
+func (n *Node) agentAllowedToolsWith(plugin string) string {
+	tools := compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true)
+	if plugin != "" {
+		tools = append(tools, noAskRules(filepath.Join(plugin, "skills"))...)
 	}
 	return strings.Join(tools, ",")
 }

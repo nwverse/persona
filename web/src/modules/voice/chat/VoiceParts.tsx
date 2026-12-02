@@ -8,6 +8,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { BASE } from "../../../lib/base";
 import { lazyPage, type LazyPageComponent } from "../../../lib/lazy-page";
+import { onVoiceRequest, takeVoiceCall } from "../../../lib/voice-request";
 import { browserVoice, entryMode, evaluate, httpsAddress, type VoiceAvailability } from "../availability";
 import { voiceCalls, type VoiceOwner } from "../calls";
 import { helloAddresses, useVoiceProbe } from "../support";
@@ -41,6 +42,7 @@ const Bar = lazyPage(() => loadCall().then((m) => m.VoiceBar));
 const Tail = lazyPage(() => loadCall().then((m) => m.VoiceTail));
 const Ended = lazyPage(() => loadCall().then((m) => m.VoiceEnded));
 const UnavailableDialog = lazyDialog(() => loadCall().then((m) => m.VoiceUnavailableDialog));
+const ReplaceDialog = lazyDialog(() => loadCall().then((m) => m.VoiceReplaceDialog));
 /** The bar (VoiceCall.tsx): the composer turns into it in place while the call is live. */
 export const VoiceBar = callPart(Bar);
 /** The call's captions at the end of the thread. */
@@ -48,7 +50,7 @@ export const VoiceTail = callPart(Tail);
 /** Over the composer after a call ended by itself, until the page leaves the conversation. */
 export const VoiceEnded = callPart(Ended);
 /** Every part the page draws for a call, loaded with the call's code (voiceCalls.start `ui`). */
-const preloadCall = () => Promise.all([Bar.preload(), Tail.preload(), Ended.preload(), UnavailableDialog.preload()]);
+const preloadCall = () => Promise.all([Bar.preload(), Tail.preload(), Ended.preload(), UnavailableDialog.preload(), ReplaceDialog.preload()]);
 
 /**
  * The composer's voice entry for this page, and the dialog that explains why it cannot start (docs/assistant/voice.md 6.1).
@@ -57,6 +59,8 @@ const preloadCall = () => Promise.all([Bar.preload(), Tail.preload(), Ended.prel
 export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; items: () => readonly Item[]; label: string; off?: boolean }): { offer: VoiceOffer | undefined; dialog: React.ReactNode } {
   const probe = useVoiceProbe();
   const [why, setWhy] = useState<VoiceUnavailableWhy | null>(null);
+  // a call is live with another conversation: who it is with, and the start the question's confirm makes (inside its click)
+  const [replace, setReplace] = useState<{ other: string; start: () => void } | null>(null);
   const items = useRef(o.items);
   items.current = o.items;
   // whether it can send, and whether it is a meeting's room, is all that matters of the session here: the object changes
@@ -75,11 +79,17 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
   const offer = useMemo<VoiceOffer | undefined>(() => {
     if (!mode) return undefined;
     if (mode === "start") {
+      // inside the click: the call makes its audio before anything is awaited; it is on once its parts are in too
+      const start = () => void voiceCalls.start({ mid, sid, owner, extensionID, label, recent: recentLines(items.current()), ui: preloadCall });
       return {
         mode,
-        label: t("voice.voice_chat_hint", { name: label }),
-        // inside the click: the call makes its audio before anything is awaited; it is on once its parts are in too
-        onClick: () => void voiceCalls.start({ mid, sid, owner, extensionID, recent: recentLines(items.current()), ui: preloadCall }),
+        label: t("voice.call_hint"),
+        // a call live with another conversation is not ended by a tap here: the question first, as on the iPhone
+        onClick: () => {
+          const other = voiceCalls.callOn({ mid, sid, owner }) ? null : voiceCalls.liveLabel;
+          if (other === null) start();
+          else setReplace({ other, start });
+        },
       };
     }
     return {
@@ -88,11 +98,36 @@ export function useVoiceEntry(o: VoiceOwner & { session: Session | undefined; it
       onClick: () => setWhy({ availability, https: httpsAddress(helloAddresses(), location, BASE) }),
     };
   }, [mode, extensionID, mid, sid, owner, label, availability]);
+  // a call asked for from outside this page (an urgent call answered, a missed one called back: lib/voice-request.ts)
+  // starts once the page can call; the click that asked was the gesture
+  const startHere = useRef<(() => void) | null>(null);
+  startHere.current = mode === "start" ? () => void voiceCalls.start({ mid, sid, owner, extensionID, label, recent: recentLines(items.current()), ui: preloadCall }) : null;
+  useEffect(() => {
+    const take = () => {
+      if (startHere.current && takeVoiceCall(mid, sid)) startHere.current();
+    };
+    take();
+    return onVoiceRequest(take);
+  }, [mid, sid, mode]);
   // the button explains: what its click opens starts loading now, so the click draws it at once
   const explains = mode === "explain";
   useEffect(() => {
     if (explains) UnavailableDialog.preload().catch(() => {});
   }, [explains]);
-  const dialog = <UnavailableDialog open={Boolean(why)} why={why} onClose={() => setWhy(null)} />;
+  const dialog = (
+    <>
+      <UnavailableDialog open={Boolean(why)} why={why} onClose={() => setWhy(null)} />
+      <ReplaceDialog
+        open={Boolean(replace)}
+        other={replace?.other ?? ""}
+        name={label}
+        onConfirm={() => {
+          replace?.start();
+          setReplace(null);
+        }}
+        onClose={() => setReplace(null)}
+      />
+    </>
+  );
   return { offer, dialog };
 }

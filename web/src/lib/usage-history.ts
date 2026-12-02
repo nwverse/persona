@@ -30,9 +30,11 @@ export function lastDays(days: UsageDay[], n: number): number {
   return days.slice(-n).reduce((s, d) => s + dayTotal(d), 0);
 }
 
-/** The last `days` days (1–371), oldest first, the last today. */
+/** The last `days` days (1–371), oldest first, the last today. An answer without the days fails like a failed request,
+ *  so each caller's failure path runs instead of a read of `undefined` (#20663). */
 export async function fetchUsageDays(days: number): Promise<UsageDays> {
-  const res = await api<{ usage: UsageDays }>(`/usage/days?days=${days}`);
+  const res = await api<{ usage?: UsageDays }>(`/usage/days?days=${days}`);
+  if (!Array.isArray(res?.usage?.days)) throw new Error("usage/days: the answer has no days");
   return res.usage;
 }
 

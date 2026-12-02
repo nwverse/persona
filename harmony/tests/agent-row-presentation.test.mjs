@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { herdrTabName } from '../entry/src/main/ets/core/SessionNaming.ts';
+import { sessionNeedsYouTime } from '../entry/src/main/ets/core/NeedsYouTime.ts';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -66,12 +67,12 @@ const BoundAgentRow = new Function('AgentRowPresentation', 'return ' + stripType
 const BoundAgentGroup = new Function('return ' + stripTypeScriptTypes(classCode('BoundAgentGroup')) + ';')();
 
 function pageClass(wire, translate) {
-  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'herdrTabName',
+  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'herdrTabName', 'sessionNeedsYouTime',
     'displayView', 'viewPhase', 'viewStatusKey',
     stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowTitle', 'rowPlace']
       .map(methodCode).join('\n') + '\n}\n') + '\nreturn Page;')(
         BoundAgentRow, AgentRowPresentation, BoundAgentGroup, wire, translate,
-        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows, herdrTabName,
+        { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows, herdrTabName, sessionNeedsYouTime,
         displayView, viewPhase, viewStatusKey);
 }
 

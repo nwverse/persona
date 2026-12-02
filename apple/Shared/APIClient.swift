@@ -845,6 +845,11 @@ nonisolated struct APIClient: Sendable {
     }
 
     /// What the machine has of Cua Driver now (its node is asked); 404 while the hub's plugin cua is off.
+    /// A Linux computer's own desktop over VNC (#18142): its node is asked again, so a server started since it connected
+    /// shows up; 404 while the hub's screen-share module is off or it is not Linux.
+    func desktop(machine: String) async throws -> MachineDesktop {
+        try JSON.decoder.decode(MachineDesktop.self, from: await request("GET", "/api/v1/machines/\(machine)/desktop"))
+    }
     func computer(machine: String) async throws -> MachineComputer {
         try JSON.decoder.decode(MachineComputer.self, from: await request("GET", "/api/v1/machines/\(machine)/computer"))
     }
@@ -2914,6 +2919,7 @@ extension APIClient {
         var useHerdrTabName: Bool? = nil
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
+        var hideAgentIntroducedUnread: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case showBotmux = "show_botmux"
@@ -2921,6 +2927,7 @@ extension APIClient {
             case useHerdrTabName = "use_herdr_tab_name"
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
+            case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
         }
     }
 
@@ -2929,17 +2936,16 @@ extension APIClient {
         try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("GET", "/api/v1/agents/display-settings"))
     }
 
+    private func putAgentsDisplay(_ body: [String: Bool]) async throws -> AgentsDisplaySettings {
+        try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("PUT", "/api/v1/agents/display-settings", body: body))
+    }
+
     /// Persists `use_herdr_tab_name` on the hub (`PUT /api/v1/agents/display-settings`), returning the acknowledged values.
     func setAgentsUseHerdrTabName(_ enabled: Bool) async throws -> AgentsDisplaySettings {
-        struct Body: Encodable {
-            var useHerdrTabName: Bool
-            enum CodingKeys: String, CodingKey { case useHerdrTabName = "use_herdr_tab_name" }
-        }
-        return try JSON.decoder.decode(
-            AgentsDisplaySettings.self,
-            from: await request("PUT", "/api/v1/agents/display-settings", body: Body(useHerdrTabName: enabled))
-        )
+        try await putAgentsDisplay(["use_herdr_tab_name": enabled])
     }
+
+    func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
 
     static let agentAutonameFeature = "agent_autoname"
 

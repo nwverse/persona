@@ -242,12 +242,6 @@ func (p *Plan) reading(sel *kb.Selection, ret kb.Retention) []historyRead {
 	return out
 }
 
-// historyWantsUnlisted: a chat the source's search finds that the plan does not list would be read (as a group), so the
-// anchors are worth gathering even without a personal chat in the plan.
-func historyWantsUnlisted(sel *kb.Selection, ret kb.Retention, connector string) bool {
-	return Need(sel, ret, connector, PlanChat{Kind: Unlisted}).Read
-}
-
 // Selection is the selection the engine goes by (its defaults when it has none).
 func Selection(e *kb.Engine) (*kb.Selection, kb.Retention) {
 	if e.Selection != nil {

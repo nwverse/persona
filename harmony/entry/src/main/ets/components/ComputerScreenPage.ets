@@ -376,14 +376,14 @@ export struct ComputerScreenPage {
       }.width(Tokens.avatar).height(Tokens.avatar).borderRadius(Tokens.inset).backgroundColor(Colors.control)
         .accessibilityLevel('no')
       Column({ space: Tokens.fine }) {
-        Text(this.row.title || this.row.id).id('screen.machine.title').fontSize(Tokens.title).fontWeight(FontWeight.Medium)
+        Text(this.row.title || this.row.id).id('screen.machine.title').fontSize(Tokens.title).minFontScale(Tokens.typeMinScaleFor(Tokens.title)).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Medium)
           .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(tr(signIn ? 'computer_screen_mac_sign_in' : this.screen.controlAllowed() ? 'computer_screen_controlling' : 'computer_screen_read_only'))
-          .fontSize(Tokens.meta).fontColor(Colors.secondary)
+          .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (!signIn && this.screen.loginRemembered) {
         Button(tr('computer_screen_forget_login'), { type: ButtonType.Capsule }).id('screen.login.forget')
-          .height(Tokens.touch).padding({ left: Tokens.gap, right: Tokens.gap }).fontSize(Tokens.meta)
+          .constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.gap, right: Tokens.gap }).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
           .backgroundColor(Color.Transparent).fontColor(Colors.link).onClick((): void => { this.screen.forgetLogin(); })
       }
     }.width('100%').id('screen.machine.heading')
@@ -396,7 +396,7 @@ export struct ComputerScreenPage {
         Column({ space: Tokens.inset }) {
           Column() {
             Column({ space: Tokens.fine }) {
-              Text(tr('computer_screen_account')).fontSize(Tokens.meta).fontColor(Colors.secondary)
+              Text(tr('computer_screen_account')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
               TextInput({ text: this.accountDraft, placeholder: tr('computer_screen_account_hint') })
                 .id('screen.login.account').accessibilityText(tr('computer_screen_account')).maxLength(256)
                 .enterKeyType(EnterKeyType.Next).enableKeyboardOnFocus(true)
@@ -405,24 +405,24 @@ export struct ComputerScreenPage {
                   event.keepEditableState();
                   this.focusCredential('password');
                 })
-                .onChange((value: string) => this.accountDraft = value).height(Tokens.touch)
-                .fontSize(Tokens.body).fontColor(Colors.ink).backgroundColor(Color.Transparent).padding(0)
+                .onChange((value: string) => this.accountDraft = value).constraintSize({ minHeight: Tokens.touch })
+                .fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).backgroundColor(Color.Transparent).padding(0)
             }.width('100%').alignItems(HorizontalAlign.Start)
             Divider().color(Colors.divider).margin({ top: Tokens.fine, bottom: Tokens.inset })
             Column({ space: Tokens.fine }) {
-              Text(tr('computer_screen_password')).fontSize(Tokens.meta).fontColor(Colors.secondary)
+              Text(tr('computer_screen_password')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary)
               TextInput({ text: this.passwordDraft, placeholder: tr('computer_screen_password_hint') })
                 .id('screen.login.password').accessibilityText(tr('computer_screen_password')).type(InputType.Password)
                 .showPasswordIcon(true).maxLength(256).enterKeyType(EnterKeyType.Done).onSubmit((): void => this.submitCredentials())
-                .onChange((value: string) => this.passwordDraft = value).height(Tokens.touch)
-                .fontSize(Tokens.body).fontColor(Colors.ink).backgroundColor(Color.Transparent).padding(0)
+                .onChange((value: string) => this.passwordDraft = value).constraintSize({ minHeight: Tokens.touch })
+                .fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).backgroundColor(Color.Transparent).padding(0)
             }.width('100%').alignItems(HorizontalAlign.Start)
           }.padding({ top: Tokens.inset, bottom: Tokens.fine, left: Tokens.page, right: Tokens.page })
             .width('100%').backgroundColor(Colors.control).borderRadius(Tokens.card)
           Row({ space: Tokens.inset }) {
             Column({ space: Tokens.fine }) {
-              Text(tr('computer_screen_remember')).fontSize(Tokens.body).fontColor(Colors.ink)
-              Text(tr('computer_screen_remember_hint')).fontSize(Tokens.caption).fontColor(Colors.secondary)
+              Text(tr('computer_screen_remember')).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink)
+              Text(tr('computer_screen_remember_hint')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.rememberLogin }).id('screen.login.remember')
               .accessibilityText(tr('computer_screen_remember')).onChange((checked: boolean): void => { this.rememberLogin = checked; })
@@ -438,7 +438,7 @@ export struct ComputerScreenPage {
   }
 
   @Builder loginNotice() {
-    Text(tr(this.screen.loginNotice)).id('screen.login.notice').fontSize(Tokens.meta).fontColor(Colors.secondary).width('100%')
+    Text(tr(this.screen.loginNotice)).id('screen.login.notice').fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).width('100%')
   }
 
   private inlineFrameHeight(): number {
@@ -448,15 +448,15 @@ export struct ComputerScreenPage {
 
   @Builder shortcut(label: string, name: string, keysym: number) {
     Button(label, { type: ButtonType.Normal, stateEffect: true })
-      .width(Tokens.touch).height(Tokens.touch).padding(0).borderRadius(Tokens.inset)
-      .fontSize(Tokens.body).fontColor(Colors.ink).backgroundColor(Colors.control).focusOnTouch(false)
+      .width(Tokens.touch).constraintSize({ minHeight: Tokens.touch }).padding(0).borderRadius(Tokens.inset)
+      .fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).backgroundColor(Colors.control).focusOnTouch(false)
       .id('screen.key.' + name).accessibilityText(tr('computer_screen_key_' + name)).bindTips(tr('computer_screen_key_' + name))
       .onClick((): void => { this.screen.pressKey(keysym); })
   }
 
   @Builder keyboardTools() {
     Column({ space: Tokens.fine }) {
-      Text(tr('computer_screen_shortcut_keys')).fontSize(Tokens.caption).fontColor(Colors.secondary)
+      Text(tr('computer_screen_shortcut_keys')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary)
       Scroll() {
         Row({ space: Tokens.fine }) {
           this.shortcut('Esc', 'escape', 0xff1b)
@@ -469,7 +469,7 @@ export struct ComputerScreenPage {
         }
       }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%')
       if (this.screen.keyboardInputFailed) {
-        Text(tr('computer_screen_input_failed')).id('screen.keyboard.error').fontSize(Tokens.caption).fontColor(Colors.danger)
+        Text(tr('computer_screen_input_failed')).id('screen.keyboard.error').fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.danger)
       }
     }.alignItems(HorizontalAlign.Start).padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.fine, bottom: Tokens.fine })
       .width('100%').id('screen.keyboard.editor')
@@ -493,7 +493,7 @@ export struct ComputerScreenPage {
     Button({ type: ButtonType.Circle, stateEffect: true }) {
       SymbolGlyph(symbol).fontSize(Tokens.symbolFont).fontColor([this.fullscreen ? Color.White : Colors.ink])
     }.width(Tokens.touch).height(Tokens.touch).padding(0)
-      .backgroundColor(this.fullscreen ? '#CC24262A' : Colors.control)
+      .backgroundColor(this.fullscreen ? Colors.viewerControl : Colors.control)
       .scale({ x: this.pressed === key ? 0.93 : 1, y: this.pressed === key ? 0.93 : 1 }).animation({ duration: 100, curve: Curve.EaseOut })
       .id(key).accessibilityText(label).bindTips(label).onNeedSoftkeyboard((): boolean => key === 'screen.keyboard')
       .onTouch((e: TouchEvent) => this.feedback(key, e)).onClick(action)
@@ -503,15 +503,15 @@ export struct ComputerScreenPage {
     Button({ type: ButtonType.Capsule, stateEffect: true }) {
       Row({ space: Tokens.fine }) {
         SymbolGlyph(this.screen.controlAllowed() ? $r('sys.symbol.square_fill') : $r('sys.symbol.hand_point_up_tap'))
-          .fontSize(16).fontColor([this.screen.controlAllowed() ? Colors.danger : Colors.onAction])
+          .fontSize('16vp').fontColor([this.screen.controlAllowed() ? Colors.danger : Colors.onAction])
         Stack() {
-          Text(tr('computer_screen_control_short')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+          Text(tr('computer_screen_control_short')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
             .visibility(this.screen.controlAllowed() ? Visibility.Hidden : Visibility.Visible)
-          Text(tr('computer_screen_stop_short')).fontSize(Tokens.meta).fontWeight(FontWeight.Medium).fontColor(Colors.danger)
+          Text(tr('computer_screen_stop_short')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).fontColor(Colors.danger)
             .visibility(this.screen.controlAllowed() ? Visibility.Visible : Visibility.Hidden)
         }
       }
-    }.height(Tokens.touch).padding({ left: Tokens.inset, right: Tokens.inset })
+    }.constraintSize({ minHeight: Tokens.touch }).padding({ left: Tokens.inset, right: Tokens.inset })
       .backgroundColor(this.screen.controlAllowed() ? Colors.control : Colors.action)
       .scale({ x: this.pressed === 'control' ? 0.95 : 1, y: this.pressed === 'control' ? 0.95 : 1 }).animation({ duration: 100, curve: Curve.EaseOut })
       .id(this.screen.controlAllowed() ? 'screen.control.stop' : 'screen.control.start')
@@ -527,7 +527,7 @@ export struct ComputerScreenPage {
           .selected(this.selectedDisplayIndex()).value(this.displayLabel(this.screen.displays[this.selectedDisplayIndex()], this.selectedDisplayIndex()))
           .id('screen.displays').onSelect((index: number) => this.switchDisplay(index))
       } else {
-        Text(tr('computer_screen_main_display')).fontSize(Tokens.meta).fontColor(Colors.secondary).layoutWeight(1)
+        Text(tr('computer_screen_main_display')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).layoutWeight(1)
       }
       this.utilityButton('screen.fullscreen.enter', tr('computer_screen_fullscreen'), $r('sys.symbol.full_screen'), (): void => this.setFullscreen(true))
       this.controlButton()
@@ -551,10 +551,10 @@ export struct ComputerScreenPage {
         if (!this.screen.hasFrame || !this.framePixels) {
           if (['live', 'authenticating', 'connecting', 'checking'].includes(this.screen.phase)) Column({ space: Tokens.gap }) {
             LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-            Text(tr(this.screen.messageKey)).id('screen.status').fontSize(Tokens.body).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
+            Text(tr(this.screen.messageKey)).id('screen.status').fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
           }.align(Alignment.Center).padding(Tokens.page)
           else if (!this.screen.credentialsRequested) Column({ space: Tokens.gap }) {
-            Text(tr(this.screen.messageKey)).id('screen.error.' + (this.screen.failureDetail || 'status')).fontSize(Tokens.body).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
+            Text(tr(this.screen.messageKey)).id('screen.error.' + (this.screen.failureDetail || 'status')).fontSize(Tokens.body).minFontScale(Tokens.typeMinScaleFor(Tokens.body)).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
             Button(tr('computer_screen_connect')).id('screen.retry').attributeModifier(ButtonStyles.secondary).onClick(() => this.open())
           }.align(Alignment.Center).width('100%').padding(Tokens.page)
         }
@@ -574,7 +574,7 @@ export struct ComputerScreenPage {
         }
         if (this.screen.hasFrame && this.viewport.zoomPercent > 100) {
           Button(String(this.viewport.zoomPercent) + '%').id('screen.zoom.reset')
-            .height(Tokens.touch).width(76).fontSize(Tokens.meta).backgroundColor('#CC24262A').fontColor(Color.White)
+            .constraintSize({ minHeight: Tokens.touch }).width(76).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).backgroundColor(Colors.viewerControl).fontColor(Color.White)
             .accessibilityText(tr('computer_screen_fit')).bindTips(tr('computer_screen_fit')).position({ right: Tokens.page, bottom: Tokens.page })
             .onClick((): void => this.fitPicture())
         }

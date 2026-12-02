@@ -7,6 +7,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { projectToolTurn } from '../entry/src/main/ets/core/Domain.ts';
 import { parseBranchGroup } from '../entry/src/main/ets/core/RewindEdit.ts';
 import { workingTurnLabel } from '../entry/src/main/ets/core/PhoneDate.ts';
+import { parseReplyTokenUsage } from '../entry/src/main/ets/core/ChatDiagnostics.ts';
 import { stepsToItems } from '../../integrations/antigravity/lib/map.js';
 
 const source = readFileSync(new URL('../entry/src/main/ets/models/ClientModel.ets', import.meta.url), 'utf8');
@@ -34,7 +35,7 @@ class ChatMessage {
 }
 
 const ProjectionHarness = new Function(
-  'projectToolTurn', 'parseBranchGroup', 'ChatMessage', 'messageDisplay', 'parseMessageContent',
+  'projectToolTurn', 'parseBranchGroup', 'ChatMessage', 'messageDisplay', 'parseMessageContent', 'parseReplyTokenUsage',
   'return ' + stripTypeScriptTypes('class ProjectionHarness {' + method('projectMessages') + method('itemTime') + '}'),
 )(
   projectToolTurn,
@@ -42,6 +43,7 @@ const ProjectionHarness = new Function(
   ChatMessage,
   text => ({ text, sources: [] }),
   text => ({ text, images: [], files: [] }),
+  parseReplyTokenUsage,
 );
 
 const configs = [

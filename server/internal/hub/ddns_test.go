@@ -524,3 +524,186 @@ func TestDDNSAlidnsValidationAndErrors(t *testing.T) {
 		t.Fatalf("API error code handling = %v", err)
 	}
 }
+
+func ddnsTestIPv4(iface string, octets [4]byte, virtual bool) netaddr.Addr {
+	ip := netip.AddrFrom4(octets)
+	return netaddr.Addr{
+		IP:             ip,
+		PrefixLen:      24,
+		Interface:      iface,
+		InterfaceIndex: 2,
+		InterfaceFlags: net.FlagUp,
+		Virtual:        virtual,
+		Class:          netaddr.Classify(ip),
+	}
+}
+
+func TestDDNSIPv4InterfacesPriorityFallbackAndRecovery(t *testing.T) {
+	var published []ddnsAddresses
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			http.NotFound(w, r)
+			return
+		}
+		var body ddnsAddresses
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		published = append(published, body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	vpnIP := netip.AddrFrom4([4]byte{100, 64, 0, 10})
+	vpnIP2 := netip.AddrFrom4([4]byte{100, 64, 0, 20})
+	lanIP := netip.AddrFrom4([4]byte{10, 20, 0, 5})
+	linkLocal := ddnsTestIPv4("utun0", [4]byte{169, 254, 1, 2}, true)
+	downVPN := ddnsTestIPv4("utun1", [4]byte{100, 64, 0, 99}, true)
+	downVPN.InterfaceFlags = 0
+	vpn5 := ddnsTestIPv4("utun5", [4]byte{100, 64, 0, 10}, true)
+	vpn3 := ddnsTestIPv4("utun3", [4]byte{100, 64, 0, 20}, true)
+	lan := ddnsTestIPv4("en0", [4]byte{10, 20, 0, 5}, false)
+
+	currentAddrs := []netaddr.Addr{linkLocal, downVPN, vpn5, lan}
+	d := newDDNSUpdater(DDNSConfig{
+		Provider:       "webhook",
+		Record:         "hub.example.com",
+		WebhookURL:     server.URL,
+		IPv4Interfaces: []string{"utun*", "en0"},
+	}, nil, nil)
+	d.list = func() ([]netaddr.Addr, error) { return currentAddrs, nil }
+
+	// 1. Highest-priority prefix matches utun5 (ignoring link-local utun0 and down utun1).
+	if err := d.update(context.Background()); err != nil {
+		t.Fatalf("initial update: %v", err)
+	}
+	if len(published) != 1 || published[0].IPv4 != vpnIP.String() {
+		t.Fatalf("initial published = %+v, want IPv4=%s", published, vpnIP)
+	}
+
+	// 2. Intra-tier stickiness: utun3 appears (lexicographically earlier), but utun5 stays selected.
+	currentAddrs = []netaddr.Addr{linkLocal, vpn3, vpn5, lan}
+	if err := d.update(context.Background()); err != nil {
+		t.Fatalf("sticky update: %v", err)
+	}
+	if len(published) != 1 {
+		t.Fatalf("sticky update unexpectedly republished: %+v", published)
+	}
+
+	// 3. Fallback: all utun* IPv4s disappear -> falls back to en0.
+	currentAddrs = []netaddr.Addr{linkLocal, lan}
+	if err := d.update(context.Background()); err != nil {
+		t.Fatalf("fallback update: %v", err)
+	}
+	if len(published) != 2 || published[1].IPv4 != lanIP.String() {
+		t.Fatalf("fallback published = %+v, want IPv4=%s", published, lanIP)
+	}
+
+	// 4. Recovery promotion: utun3 comes back -> promotes from en0 back to higher-priority utun*.
+	currentAddrs = []netaddr.Addr{vpn3, lan}
+	if err := d.update(context.Background()); err != nil {
+		t.Fatalf("recovery update: %v", err)
+	}
+	if len(published) != 3 || published[2].IPv4 != vpnIP2.String() {
+		t.Fatalf("recovery published = %+v, want IPv4=%s", published, vpnIP2)
+	}
+}
+
+func TestDDNSIPv4InterfacesFilteringAndFallbackToAdvertise(t *testing.T) {
+	secondary := ddnsTestIPv4("eth0", [4]byte{10, 0, 1, 20}, false)
+	secondary.FlagsKnown = true
+	secondary.Flags = netaddr.FlagTemporary
+	primary := ddnsTestIPv4("eth0", [4]byte{10, 0, 1, 21}, false)
+	primary.FlagsKnown = true
+	deprecated := ddnsTestIPv4("eth0", [4]byte{10, 0, 1, 10}, false)
+	deprecated.FlagsKnown = true
+	deprecated.Flags = netaddr.FlagDeprecated
+	expired := ddnsTestIPv4("eth0", [4]byte{10, 0, 1, 11}, false)
+	expired.LifetimesKnown = true
+	expired.PreferredLifetime = 0
+	expired.ValidLifetime = 60
+	hostScope := ddnsTestIPv4("eth0", [4]byte{10, 0, 1, 12}, false)
+	hostScope.ScopeKnown = true
+	hostScope.Scope = 254
+	loopback := ddnsTestIPv4("eth0", [4]byte{127, 0, 0, 1}, false)
+	docIP := ddnsTestIPv4("eth0", [4]byte{203, 0, 113, 9}, false)
+
+	got, ok := selectDDNSIPv4([]netaddr.Addr{deprecated, expired, hostScope, loopback, docIP, secondary, primary}, []string{"eth0"}, netaddr.Addr{})
+	if !ok || got.IP != primary.IP {
+		t.Fatalf("selectDDNSIPv4 = (%+v, %v), want primary %s", got, ok, primary.IP)
+	}
+
+	// Exact match must not match a longer interface name.
+	other := ddnsTestIPv4("eth01", [4]byte{10, 0, 1, 30}, false)
+	if got, ok := selectDDNSIPv4([]netaddr.Addr{other}, []string{"eth0"}, netaddr.Addr{}); ok {
+		t.Fatalf("exact pattern eth0 matched %+v", got)
+	}
+
+	// When no configured interface has an eligible IPv4, explicit public IPv4 in advertise still works.
+	pub := netip.AddrFrom4([4]byte{0xc0, 0, 3, 9})
+	var received ddnsAddresses
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	d := newDDNSUpdater(DDNSConfig{
+		Provider:       "webhook",
+		Record:         "hub.example.com",
+		WebhookURL:     server.URL,
+		IPv4Interfaces: []string{"wg0"},
+	}, []string{pub.String()}, nil)
+	d.list = func() ([]netaddr.Addr, error) { return []netaddr.Addr{other}, nil }
+	if err := d.update(context.Background()); err != nil {
+		t.Fatalf("advertise fallback update: %v", err)
+	}
+	if received.IPv4 != pub.String() {
+		t.Fatalf("received IPv4 = %q, want %s", received.IPv4, pub)
+	}
+}
+
+func TestDDNSIPv4InterfacesValidation(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name     string
+		patterns []string
+	}{
+		{"empty_entry", []string{""}},
+		{"whitespace_entry", []string{"   "}},
+		{"bare_wildcard", []string{"*"}},
+		{"mid_wildcard", []string{"eth*0"}},
+		{"double_wildcard", []string{"utun**"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDDNSUpdater(DDNSConfig{
+				Provider:       "webhook",
+				Record:         "hub.example.com",
+				WebhookURL:     server.URL,
+				IPv4Interfaces: tc.patterns,
+			}, nil, nil)
+			d.list = func() ([]netaddr.Addr, error) {
+				t.Fatal("list must not run for invalid ipv4_interfaces")
+				return nil, nil
+			}
+			err := d.update(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "public.ddns.ipv4_interfaces") {
+				t.Fatalf("got error %v, want public.ddns.ipv4_interfaces validation error", err)
+			}
+		})
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("invalid ipv4_interfaces made %d provider calls", calls.Load())
+	}
+}

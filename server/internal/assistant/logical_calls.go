@@ -18,12 +18,28 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+type logicalRefusalError struct {
+	code string
+	rpc  *rpc.Error
+}
+
+func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
+func (e *logicalRefusalError) Unwrap() error { return e.rpc }
+
+func isLogicalRefusal(err error, code string) bool {
+	var re *logicalRefusalError
+	return errors.As(err, &re) && re.code == code
+}
+
 func logicalRefusal(ctx context.Context, code string) error {
 	wire := CodeBadRequest
 	if code == "busy" {
 		wire = assistantwire.CodeConversationBusy
 	}
-	return &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)}
+	return &logicalRefusalError{
+		code: code,
+		rpc:  &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)},
+	}
 }
 
 // logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
@@ -76,6 +92,9 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 		}
 	}
 	ctx = context.WithValue(ctx, logicalSourceKey{}, true)
+	if err := s.checkRoutedWake(ctx, method); err != nil {
+		return nil, err
+	}
 	if d := s.physicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 			original.MachineID, original.Method, original.Params = machine, method, raw
@@ -385,6 +404,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 			physical["history"] = active.SourceHistory
 		}
+		if err := s.checkRoutedWake(ctx, method); err != nil {
+			return err
+		}
 		if active.Ordinal > 1 && (logicalSendMethod(method) || method == assistantwire.DeviceAssistantAnswerAgain) {
 			marker, ok := s.store().(logicalSegmentInputStore)
 			if !ok {
@@ -459,6 +481,9 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 	params := maps.Clone(p)
 	delete(params, "supervision_instructions")
 	queued := logicalInput{Method: method, Params: params}
+	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
+		queued.Wake = &wake
+	}
 	if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 		original.Params, original.Fallback = nil, nil
 		original.Request = ""
@@ -599,7 +624,49 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 	if mode, _ := p["permission_mode"].(string); mode == "" {
 		p["permission_mode"] = a.PermissionMode
 	}
+	if err := s.finishLogicalSendModel(ctx, p, a, c.Route(a.ID)); err != nil {
+		return true, err
+	}
 	return true, nil
+}
+
+// finishLogicalSendModel checks and fingerprints the active segment's choice like a pick on a conversation that never
+// switched (applyPickFor). Without model_fingerprint a node keeps the effort it last recorded instead of the one sent
+// (UseEffort), so an effort or model changed after a cross-engine switch (epoch >= 2) was saved but did not run, and a
+// runtime and channel spec was never projected onto its channel's wire model. A binding already fingerprinted by its
+// caller (a Lark /agent purpose) is left as it is.
+func (s *Service) finishLogicalSendModel(ctx context.Context, p map[string]any, a conversationlog.Segment, route db.SegmentRoute) error {
+	if fp, _ := p["model_fingerprint"].(string); fp != "" {
+		return nil
+	}
+	launcher, _ := p["launcher"].(string)
+	if model, _ := p["model"].(string); launcher == a.Launcher && strings.TrimSpace(model) == a.Model && !proto.IsExternalLauncher(launcher) {
+		// The segment's own spec, projected as its preparation and queue project it (logical_switch.go).
+		effort, _ := p["effort"].(string)
+		s.withSwitchExec(ctx, p, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: effort})
+	}
+	return s.fingerprintSegmentTurn(ctx, p)
+}
+
+// fingerprintSegmentTurn finishes params for a segment's process the way a pick's are (finishModel): the model and
+// effort as checked, and model_fingerprint / proc_fingerprint. The preparation, the queue and a direct send all go
+// through it, so the process a switch prepared is the one its first input runs in (no restart), and a model or effort
+// changed later reaches the node as the choice it runs (UseEffort) rather than being ignored. An external launcher only
+// runs inside its own scope and is left as it is.
+func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]any) error {
+	launcher, _ := params["launcher"].(string)
+	if launcher == "" || proto.IsExternalLauncher(launcher) {
+		return nil
+	}
+	model, had := params["model"].(string)
+	if strings.TrimSpace(model) == "" {
+		delete(params, "model")
+	}
+	err := preservePermissionMode(params, func() error { return s.applyPickedModel(ctx, params) })
+	if _, set := params["model"]; had && !set {
+		params["model"] = "" // the launcher's own default, sent as before
+	}
+	return err
 }
 
 // Execution controls may only refer to the active physical source. A retired

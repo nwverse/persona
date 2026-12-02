@@ -48,8 +48,15 @@ type TaskPort interface {
 	SetupTold(setup *BriefSetup, at time.Time)
 }
 
-// TodoPort reads open progress to-dos, to-do titles and stale post-closure PR follow-ups from the core.
+// TodoPort is the module boundary of the shared to-do ledger.
 type TodoPort interface {
+	// InventoryLoaded reports whether the manager has loaded its to-dos, including an empty inventory.
+	InventoryLoaded() bool
+	Personal() PersonalTodoPort
+	WorkspaceBoard(ctx context.Context, query WorkspaceBoardQuery) (*WorkspaceBoard, error)
+	WorkspaceConfig() WorkspaceConfigPort
+	WorkspaceOrchestration() WorkspaceOrchestrationPort
+	WorkspaceGovernance() WorkspaceGovernancePort
 	OpenProgressTodos(ctx context.Context) []BriefTodoProgress
 	TodoTitle(id string) (string, bool)
 	StalePRFollowups(ctx context.Context, at time.Time, lang string) []BriefPRFollowup
@@ -105,8 +112,9 @@ type BriefCardPage struct {
 	Fallback string
 }
 
-// PromptPort renders briefing prompts, counts runes, formats board rows and stages, strips context tags and translates i18n keys.
+// PromptPort serves module tool prompts and renders the briefing's prompts and formatting.
 type PromptPort interface {
+	ToolPrompt(name string) (description string, schema ToolSchema)
 	RenderBriefFacts(BriefFacts) string
 	RenderNorthStarFacts(lines []string) string
 	BriefDayRunes(day *BriefDay) int
