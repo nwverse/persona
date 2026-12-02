@@ -59,7 +59,7 @@ export function TaskPanel({ todoId, onClose }: { todoId: string; onClose: () => 
         { key: "todo-detail", label: t("chat-chatview.todo_label", { title: todo.title }), icon: "todo", onSelect: () => navigate({ name: "todos", id: todo.id, manager: todo.manager }) },
       ]} />} onClose={onClose} />
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <VerificationReport todo={todo} onOpenWorker={(mid, sid) => openPanel({ kind: "agent", mid, sid }, { push: true })} />
+        <VerificationReport allowDirectCompletion todo={todo} onOpenWorker={(mid, sid) => openPanel({ kind: "agent", mid, sid }, { push: true })} />
       </div>
     </>;
   }

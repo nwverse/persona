@@ -20,10 +20,11 @@ function DirectCompletion({ todo }: { todo: Todo }) {
   </Button>;
 }
 
-export function VerificationReport({ todo, lookup = taskSessionLookup(getState()), onOpenWorker = openWorker }: {
+export function VerificationReport({ todo, lookup = taskSessionLookup(getState()), onOpenWorker = openWorker, allowDirectCompletion = false }: {
   todo: Todo;
   lookup?: SessionLookup;
   onOpenWorker?: (mid: string, sid: string) => void;
+  allowDirectCompletion?: boolean;
 }) {
   const agents = todo.agents?.filter((a) => a.machine_id && a.session_id && !a.start_error && !a.dismissed_at);
   // Verification can start after the worker is released. Its transcript is still available.
@@ -34,7 +35,7 @@ export function VerificationReport({ todo, lookup = taskSessionLookup(getState()
       <h2 className="text-label font-semibold text-ink-2">{t("assistant-taskbrief.goal")}</h2>
       <p className="mt-1 whitespace-pre-wrap text-sm text-ink select-text [overflow-wrap:anywhere]">{todo.brief?.goal || todo.title}</p>
       <TodoAskPanel todo={todo} />
-      {!openAsk(todo) && !todo.done_at && todo.kind !== "concern" && <DirectCompletion todo={todo} />}
+      {allowDirectCompletion && !openAsk(todo) && !todo.done_at && todo.kind !== "concern" && <DirectCompletion todo={todo} />}
       <ReviewChecklist todo={todo} lookup={lookup} />
       {worker && <Button className="mt-3" tone="quiet" icon="terminal" onClick={() => onOpenWorker(worker.machine_id, worker.session_id)}>
         {t("assistant-taskpanel.raw_session")}
