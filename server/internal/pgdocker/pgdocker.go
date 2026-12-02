@@ -387,19 +387,11 @@ func ProvisionManagerDB(ctx context.Context, managerID string, o ManagerDBOption
 		return "", created, fmt.Errorf("%w: it is not one `personad manager install` made; remove it (docker rm -f %s) or give --database-url", err, pg.Name)
 	}
 	databaseURL = pg.URL(password, port)
-	if !created && o.AdmitExisting != nil {
-		if err := o.AdmitExisting(ctx, databaseURL); err != nil {
-			return "", false, err
-		}
-	}
-	if o.Ping == nil {
-		return databaseURL, created, nil
-	}
 	deadline := time.Now().Add(o.Wait)
-	for {
+	for o.Ping != nil {
 		err := o.Ping(ctx, databaseURL)
 		if err == nil {
-			return databaseURL, created, nil
+			break
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", created, fmt.Errorf("the database container %s is up but does not answer: %w", pg.Name, ctxErr)
@@ -409,6 +401,12 @@ func ProvisionManagerDB(ctx context.Context, managerID string, o ManagerDBOption
 		}
 		o.Sleep(time.Second)
 	}
+	if !created && o.AdmitExisting != nil {
+		if err := o.AdmitExisting(ctx, databaseURL); err != nil {
+			return "", false, err
+		}
+	}
+	return databaseURL, created, nil
 }
 
 // RandomPassword is a new database password: 48 hex digits.

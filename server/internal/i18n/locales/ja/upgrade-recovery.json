@@ -10,5 +10,7 @@
   "retire_attempt": "復元の確認後、attempt.json、recovery.json、および存在する pending.json または pending.json.watch を元の場所からまとめて移し、復旧の記録と共に保存してください。旧プログラムを起動し、復元したデータにアクセスできることを確認してください。",
   "manager_blocked": "{path} にあるローカルの Manager 復旧チェックリストを確認してください。",
   "manager_compatibility": "この Manager はデータベースに書き込めません。{path} を確認してください。",
-  "manager_compatibility_next_step": "記録されているデータベース世代に対応する Manager を起動するか、互換性のあるデータベースを復元してから起動してください。"
+  "manager_compatibility_next_step": "記録されているデータベース世代に対応する Manager を起動するか、互換性のあるデータベースを復元してから起動してください。",
+  "stop_standalone_writers": "この Manager とその監視プロセスを停止してください。変更前にインストールジャーナル、現在のプログラム、このマニフェストを保存してください。",
+  "retire_standalone_attempt": "復元を確認したら、attempt.json、recovery.json、および Manager の .manager-update-active.json（存在する場合）を稼働時の場所から移動し、復旧の記録と一緒に保管してください。復元した Manager を起動し、データが利用できることを確認してください。"
 }

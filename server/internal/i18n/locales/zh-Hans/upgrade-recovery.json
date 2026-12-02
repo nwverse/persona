@@ -10,5 +10,7 @@
   "retire_attempt": "验证恢复后，将 attempt.json、recovery.json 以及已有的 pending.json 或 pending.json.watch 一同移出原位置，连同恢复证据保留。启动旧程序并检查恢复的数据是否可用。",
   "manager_blocked": "请查看 {path} 中的本机 Manager 恢复清单。",
   "manager_compatibility": "此 Manager 无法写入该数据库。请查看 {path}。",
-  "manager_compatibility_next_step": "请启动支持当前数据库代次的 Manager，或先恢复兼容的数据库，再启动此 Manager。"
+  "manager_compatibility_next_step": "请启动支持当前数据库代次的 Manager，或先恢复兼容的数据库，再启动此 Manager。",
+  "stop_standalone_writers": "停止此 Manager 及其监督器。更改安装前，保留安装日志、当前程序和本清单。",
+  "retire_standalone_attempt": "验证恢复后，将 attempt.json、recovery.json 和此 Manager 的 .manager-update-active.json（如存在）移出原位置，与恢复证据一起保留。启动恢复后的 Manager 并确认它能够提供恢复后的数据。"
 }

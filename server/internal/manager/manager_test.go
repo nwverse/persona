@@ -746,7 +746,7 @@ func TestGivenDatabaseIsLeftAlone(t *testing.T) {
 	e := &env{stdout: &out, goos: "plan9", home: home, look: func(string) (string, error) { return "", os.ErrNotExist }}
 	d.wire(e)
 	c, _ := assistant.ReadManagerConfig(dir)
-	if made, err := e.ownDatabase(context.Background(), dir, c); err != nil || made || len(d.calls) != 0 {
+	if made, err := e.prepareDatabase(context.Background(), dir, c); err != nil || made || len(d.calls) != 0 {
 		t.Fatalf("given: %v %v %v", made, err, d.calls)
 	}
 	if err := cmdUninstall(context.Background(), e, []string{"--dir", dir, "--purge"}); err != nil || len(d.calls) != 0 ||
@@ -768,12 +768,12 @@ func TestOwnDatabaseNeedsDocker(t *testing.T) {
 	e := &env{stdout: io.Discard, look: func(string) (string, error) { return "", os.ErrNotExist }}
 	d.wire(e)
 	var ce ConfigError
-	if _, err := e.ownDatabase(context.Background(), dir, c); !errors.As(err, &ce) || !strings.Contains(err.Error(), "--database-url") {
+	if _, err := e.prepareDatabase(context.Background(), dir, c); !errors.As(err, &ce) || !strings.Contains(err.Error(), "--database-url") {
 		t.Fatalf("no docker: %v", err)
 	}
 	d.denied = true
 	e.look = func(name string) (string, error) { return "/usr/bin/" + name, nil }
-	if _, err := e.ownDatabase(context.Background(), dir, c); !errors.As(err, &ce) || !strings.Contains(err.Error(), "usermod") {
+	if _, err := e.prepareDatabase(context.Background(), dir, c); !errors.As(err, &ce) || !strings.Contains(err.Error(), "usermod") {
 		t.Fatalf("denied: %v", err)
 	}
 }
@@ -902,7 +902,7 @@ func TestLostDatabaseAndDockerDown(t *testing.T) {
 		getenv: func(string) string { return "" }}
 	d.wire(e)
 	d.noVolume = true
-	if made, err := e.ownDatabase(context.Background(), dir, &c); err != nil || !made || !strings.Contains(out.String(), "建了一个新的空库") {
+	if made, err := e.prepareDatabase(context.Background(), dir, &c); err != nil || !made || !strings.Contains(out.String(), "建了一个新的空库") {
 		t.Fatalf("lost: %v %v %s", made, err, out.String())
 	}
 	d.down = true

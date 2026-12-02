@@ -69,7 +69,7 @@ func admitJoinDir(ctx context.Context, dir, database string, lang i18n.Lang) err
 }
 
 func managerDatabaseStartError(err error) error {
-	if errors.Is(err, db.ErrUnsupportedGeneration) {
+	if errors.Is(err, db.ErrUnsupportedGeneration) || errors.Is(err, upgrade.ErrInstallState) {
 		return ConfigError{err}
 	}
 	return err

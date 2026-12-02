@@ -14,14 +14,15 @@ import (
 )
 
 type Receipt struct {
-	Schema    int       `json:"schema"`
-	RunID     string    `json:"run_id"`
-	ManagerID string    `json:"manager_id"`
-	Phase     string    `json:"phase"`
-	Error     string    `json:"error,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
-	PID       int       `json:"pid,omitempty"`
-	Ready     *Ready    `json:"ready,omitempty"`
+	Schema     int       `json:"schema"`
+	RunID      string    `json:"run_id"`
+	ManagerID  string    `json:"manager_id"`
+	Phase      string    `json:"phase"`
+	Error      string    `json:"error,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	PID        int       `json:"pid,omitempty"`
+	Ready      *Ready    `json:"ready,omitempty"`
+	Controlled bool      `json:"controlled,omitempty"`
 }
 
 func receipt(p Plan, phase string, e error) Receipt {
@@ -193,7 +194,15 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 	if e != nil {
 		return r, e
 	}
-	if saved.Phase == "confirmed" || saved.Phase == "rollback" || (saved.Phase == "checked" && saved.Error != "") {
+	if saved.Phase == "confirmed" {
+		if saved.Controlled {
+			if e := c.finishGuardianCutover(p); e != nil {
+				return saved, e
+			}
+		}
+		return saved, nil
+	}
+	if saved.Phase == "rollback" || saved.Phase == "recovery_blocked" || (saved.Phase == "checked" && saved.Error != "") {
 		return saved, nil
 	}
 	pending, e = activePending(p)
@@ -215,6 +224,10 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 	if e = c.Check(ctx, p); e != nil {
 		return c.stop(p, e)
 	}
+	plan, fromVersion, e := c.prepareGuardianCutover(ctx, p)
+	if e != nil {
+		return c.stop(p, e)
+	}
 	// The second authorization follows all slow inspection and immediately precedes binary writes.
 	if e = p.authorize(c.Now()); e != nil {
 		return c.stop(p, e)
@@ -228,21 +241,45 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 		return r, e
 	}
 	r = receipt(p, "applied", nil)
+	r.Controlled = !plan.Empty()
 	if e = writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
 		return r, e
+	}
+	var cutover managerCutover
+	if r.Controlled {
+		cutover.state = managerInstallState(p.Dir)
+		cutover.id, e = beginManagerCutover(p.Dir, plan, c.Build, fromVersion, p.Binary, p.BinarySHA256, prev)
+		if e != nil {
+			return c.rollback(ctx, p, e)
+		}
+		if e = c.stopForCutover(ctx, p, cutover); e != nil {
+			return c.rollback(ctx, p, e)
+		}
 	}
 	if e = replaceImage(c.Exe, p.Binary); e != nil {
 		return c.rollback(ctx, p, e)
 	}
-	if _, e = c.Command(ctx, "/bin/launchctl", "kickstart", "-k", c.service(p)); e != nil {
+	if cutover.active() {
+		e = c.bootstrapManager(ctx, p)
+	} else {
+		_, e = c.Command(ctx, "/bin/launchctl", "kickstart", "-k", c.service(p))
+	}
+	if e != nil {
 		return c.rollback(ctx, p, e)
 	}
-	healthCtx, cancelHealth := context.WithTimeout(ctx, 90*time.Second)
+	wait := 90 * time.Second
+	healthBudget := wait
+	if cutover.active() {
+		wait = controlledStartupWait
+		healthBudget += wait
+	}
+	healthCtx, cancelHealth := context.WithTimeout(ctx, healthBudget)
 	defer cancelHealth()
-	timer := time.NewTimer(90 * time.Second)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	readySeen := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -261,16 +298,27 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 			if e != nil {
 				continue
 			}
+			if cutover.active() && !readySeen {
+				readySeen = true
+				timer.Reset(90 * time.Second)
+			}
 			r = receipt(p, "applied", nil)
+			r.Controlled = cutover.active()
 			r.Ready = &ready
 			r.PID = ready.PID
 			if decision == "confirm" {
+				if e := cutover.confirmable(); e != nil {
+					return c.rollback(ctx, p, e)
+				}
 				r.Phase = "confirmed"
 			}
 			if e = writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
 				return c.rollback(ctx, p, e)
 			}
 			if r.Phase == "confirmed" {
+				if r.Controlled {
+					return r, c.finishGuardianCutover(p)
+				}
 				if e := clearActive(p); e != nil {
 					log.Printf("manager update terminal marker cleanup: %v", e)
 				}
@@ -296,45 +344,38 @@ func (c *Controller) rollback(ctx context.Context, p Plan, cause error) (Receipt
 	if e := requireActive(p); e != nil {
 		return r, e
 	}
-	for _, path := range []string{p.Dir, p.Binary, p.PlistPath, filepath.Join(p.Dir, "manager.json")} {
-		if e := canonical(path); e != nil {
-			return r, e
-		}
-	}
-	if e := c.ReleaseCheck(p, c.Build, c.Exe); e != nil {
-		return r, e
-	}
-	if e := c.checkUnit(ctx, p, false); e != nil {
-		return r, e
-	}
-	for path, want := range map[string]string{p.PlistPath: p.PlistSHA256, filepath.Join(p.Dir, "manager.json"): p.ConfigSHA256} {
-		h, e := hashFile(path)
-		if e != nil || h != want {
-			return r, errors.Join(errors.New("rollback scope identity changed"), e)
-		}
-	}
-	current, e := hashFile(p.Binary)
+	cutover, e := c.guardianCutover(p)
 	if e != nil {
 		return r, e
 	}
-	if current != p.PreviousSHA256 && current != p.BinarySHA256 {
-		return r, errors.New("rollback refused: unexpected external image replaced the target")
-	}
-	prev := filepath.Join(txDir(p), "previous")
-	if e := canonical(prev); e != nil {
+	saved, e := readReceipt(p)
+	if e != nil {
 		return r, e
 	}
-	h, e := hashFile(prev)
-	if e != nil || h != p.PreviousSHA256 {
-		return r, errors.Join(cause, errors.New("rollback image missing or mismatched"), e)
+	r.Controlled = saved.Controlled || cutover.active()
+	if cutover.active() {
+		permitted, err := cutover.claimGuardianRollback()
+		if !permitted {
+			return c.blockGuardianRollback(ctx, p, cutover, errors.Join(cause, err))
+		}
 	}
-	if e = replaceImage(prev, p.Binary); e != nil {
+	if e := c.restoreManagerProgram(ctx, p, cutover, r.Controlled); e != nil {
 		return r, errors.Join(cause, e)
 	}
-	if _, e = c.Command(ctx, "/bin/launchctl", "kickstart", "-k", c.service(p)); e != nil {
+	if r.Controlled {
+		// A restarted guardian can resume here after restoring the file and retiring the pre-commit journal.
+		if e := c.bootstrapManager(ctx, p); e != nil {
+			if unitErr := c.checkUnit(ctx, p, false); unitErr != nil {
+				return r, errors.Join(cause, e, unitErr)
+			}
+			if _, e := c.Command(ctx, "/bin/launchctl", "kickstart", "-k", c.service(p)); e != nil {
+				return r, errors.Join(cause, e)
+			}
+		}
+	} else if _, e := c.Command(ctx, "/bin/launchctl", "kickstart", "-k", c.service(p)); e != nil {
 		return r, errors.Join(cause, e)
 	}
-	if e = writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
+	if e := writeJSON(filepath.Join(txDir(p), "receipt.json"), r); e != nil {
 		return r, errors.Join(cause, e)
 	}
 	// Rollback is a terminal, unsuccessful update receipt, but the watchdog exits cleanly.
@@ -342,6 +383,51 @@ func (c *Controller) rollback(ctx context.Context, p Plan, cause error) (Receipt
 		log.Printf("manager update terminal marker cleanup: %v", e)
 	}
 	return r, nil
+}
+
+func (c *Controller) restoreManagerProgram(ctx context.Context, p Plan, cutover managerCutover, controlled bool) error {
+	for _, path := range []string{p.Dir, p.Binary, p.PlistPath, filepath.Join(p.Dir, "manager.json")} {
+		if e := canonical(path); e != nil {
+			return e
+		}
+	}
+	if e := c.ReleaseCheck(p, c.Build, c.Exe); e != nil {
+		return e
+	}
+	if controlled {
+		if e := c.checkPlist(ctx, p); e != nil {
+			return e
+		}
+	} else if e := c.checkUnit(ctx, p, false); e != nil {
+		return e
+	}
+	for path, want := range map[string]string{p.PlistPath: p.PlistSHA256, filepath.Join(p.Dir, "manager.json"): p.ConfigSHA256} {
+		h, e := hashFile(path)
+		if e != nil || h != want {
+			return errors.Join(errors.New("rollback scope identity changed"), e)
+		}
+	}
+	current, e := hashFile(p.Binary)
+	if e != nil {
+		return e
+	}
+	if current != p.PreviousSHA256 && current != p.BinarySHA256 {
+		return errors.New("rollback refused: unexpected external image replaced the target")
+	}
+	prev := filepath.Join(txDir(p), "previous")
+	if e := canonical(prev); e != nil {
+		return e
+	}
+	h, e := hashFile(prev)
+	if e != nil || h != p.PreviousSHA256 {
+		return errors.Join(errors.New("rollback image missing or mismatched"), e)
+	}
+	if controlled && c.checkUnit(ctx, p, false) == nil {
+		if _, e := c.Command(ctx, "/bin/launchctl", "bootout", c.service(p)); e != nil {
+			return e
+		}
+	}
+	return cutover.restoreGuardianProgram(func() error { return replaceImage(prev, p.Binary) })
 }
 
 func (c *Controller) stop(p Plan, cause error) (Receipt, error) {

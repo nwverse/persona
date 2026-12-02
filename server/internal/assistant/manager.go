@@ -203,7 +203,7 @@ func SameDatabase(a, b string) bool {
 
 // RunManagerWith is `personad manager run`: the manager whose manager.json is in dir, until ctx ends. Its data
 // directory is dir (PERSONA_HOME too, for what it starts); its database is manager.json's database_url (made when it
-// is missing on that server), which the caller made sure there is (manager.ownDatabase). When the hub refuses its
+// is missing on that server), which the launcher checks before use. When the hub refuses its
 // token (removed in the app, or installed again elsewhere) it says so once and returns bus.ErrRevoked, not trying
 // again with it.
 func RunManagerWith(ctx context.Context, build update.Build, dir string, h MainHooks) error {
@@ -254,7 +254,8 @@ func RunManagerWith(ctx context.Context, build update.Build, dir string, h MainH
 	}
 	return run(ctx, build, runOptions{ID: c.ID, Hub: c.Hub, Token: c.Token, Fingerprint: c.Fingerprint, Deploy: deploy,
 		Dir: dir, HostDataDir: hostDataDir, ConfigFile: file, ExtConfig: ext, DatabaseURL: url, StopWhenRevoked: true,
-		Logf: logger.Printf, Ready: h.Ready, PendingRestart: h.PendingRestart, HubVersion: h.HubVersion})
+		Logf: logger.Printf, Ready: h.Ready, PendingRestart: h.PendingRestart, HubVersion: h.HubVersion,
+		PreferManagerPackage: h.PreferManagerPackage})
 }
 
 // pinnedHTTPClient dials the hub only when its TLS key is fp's.

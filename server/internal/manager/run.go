@@ -110,12 +110,6 @@ func (e *env) runManager(ctx context.Context, build update.Build, dir string) er
 	out := e.stdout
 	env := os.Environ()      // as it started: RunManager points PERSONA_HOME at dir
 	hostDataDir := dataDir() // host's ~/.persona captured before RunManager redirects PERSONA_HOME to dir
-	if err := admitManagerChanges(dir, e.l()); err != nil {
-		return err
-	}
-	if _, err := assistant.ReadManagerConfig(dir); err != nil {
-		return ConfigError{err} // restarting cannot fix it (the service's unit does not, exit 2)
-	}
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
@@ -123,13 +117,19 @@ func (e *env) runManager(ctx context.Context, build update.Build, dir string) er
 	err = managerupdate.RunDevelopment(ctx, dir, build, out, func(ctx context.Context) error {
 		return e.runBoundManager(ctx, build, dir, hostDataDir, env, out)
 	})
-	if errors.Is(err, managerupdate.ErrReloadLauncher) && !managerupdate.IsUpdateWorker(dir, build) {
+	worker := managerupdate.IsUpdateWorker(dir, build)
+	if !worker && (err == nil || errors.Is(err, context.Canceled)) {
+		if stopped := managerupdate.AcknowledgeManagerShutdown(dir, build); stopped != nil {
+			return errors.Join(err, stopped)
+		}
+	}
+	if errors.Is(err, managerupdate.ErrReloadLauncher) && !worker {
 		if shouldWatchBinary(e.getenv) {
 			return nil // the supervisor starts the installed launcher again
 		}
 		return reexec(env)
 	}
-	return err
+	return managerDatabaseStartError(err)
 }
 
 func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, hostDataDir string, env []string, out io.Writer) error {
@@ -149,7 +149,10 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		watch.hostDataDir = hostDataDir
 	}
 	for {
-		before, _ := assistant.ReadManagerConfig(dir)
+		before, err := assistant.ReadManagerConfig(dir)
+		if err != nil {
+			return ConfigError{err} // the service needs a valid binding
+		}
 		run, stop := context.WithCancel(ctx)
 		var idle atomic.Pointer[assistant.Idle]
 		var pendingFn atomic.Pointer[func(bool)]
@@ -178,14 +181,22 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		} else {
 			close(watched)
 		}
-		err := runManagerWith(run, build, dir, assistant.MainHooks{
+		err = runManagerWith(run, build, dir, assistant.MainHooks{
 			PrepareDatabase: func(ctx context.Context, dir string, c *assistant.ManagerConfig) error {
-				_, err := e.ownDatabase(ctx, dir, c)
-				return managerDatabaseStartError(err)
+				controlled, err := managerupdate.AdmitManagerStartup(ctx, dir, build, c.DatabaseURL)
+				if err != nil {
+					return err
+				}
+				if controlled {
+					return checkManagerDatabase(ctx, dir, c.DatabaseURL, e.l())
+				}
+				_, err = e.prepareDatabase(ctx, dir, c)
+				return err
 			},
-			HostDataDir: hostDataDir,
-			Ready:       func(p assistant.Idle) { idle.Store(&p) },
-			HubVersion:  watch.setHubVersion,
+			HostDataDir:          hostDataDir,
+			Ready:                func(p assistant.Idle) { idle.Store(&p) },
+			HubVersion:           watch.setHubVersion,
+			PreferManagerPackage: watch.setPreferPackage,
 			PendingRestart: func(fn func(bool)) {
 				pendingFn.Store(&fn)
 				if pendingState.Load() {
