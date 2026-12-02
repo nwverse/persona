@@ -1661,6 +1661,36 @@ keeps it out of the battery budget (#1633). A batch the hub already took (same h
 (`apple/Persona/PhoneTools/RemindersImport.swift`). A request takes at most 1000 reminders; the phone sends more in
 several requests, in a stable order, and counts the set as sent only once every request was taken.
 
+## Personal to-dos module
+
+Personal to-dos serves people who keep their own quick notes, checklists and reminders. During the Tasks Kernel
+experiment (#19908), the manager loads it at startup when its saved `tasks_kernel` setting is on and the standard
+`modules` setting lists `personal-todos` in `enabled`. It is off by default and publishes `module.personal-todos`
+while loaded. Requests go to the selected manager, with the default manager used when none is selected. The routes
+require full device credentials and answer 404 on a connected manager with the module off.
+
+Routes under `/api/v1/modules/personal-todos`:
+
+| Request | Input and response |
+| --- | --- |
+| `GET /items` | Personal checklist items in newest-first order, as `{"items": [...]}`. |
+| `POST /items` | Title, optional notes, and the legacy `due_at`, `due_date`, `remind_at` and `priority` fields. Returns 201 with `{"item": ...}`. |
+| `GET /items/{id}` | One item by its original to-do ID. |
+| `PATCH /items/{id}` | Edit supported fields, including `done`. Omitted fields keep their values. To clear a due date or reminder, send null. |
+| `DELETE /items/{id}` | Delete the item. Returns 204. |
+| `PUT /items/{id}/someday`, `DELETE /items/{id}/someday`, `PUT /items/{id}/restored` | Set or clear the same owner marks the legacy API uses. |
+| `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | Due entries on civil dates in the manager's configured time zone, from inclusive to exclusive. All-day dates keep their written date. `show_done=true` includes completed items. |
+| `POST /import/reminders` | The Apple Reminders batch and result documented above. Both routes share the same per-field fingerprints and deletion tombstones. |
+
+Historical rows with both task work and a personal schedule can appear in the calendar under the same to-do ID.
+Their detail carries `schedule_only`, so clients can edit the schedule here and open the task to edit its content or
+completion. The manager's `pt_items` table records membership for a note captured through the module in the same
+transaction as its to-do. Membership preserves scheduling access if an older client later takes that note up as a task.
+The `todos` row keeps the content, completion and schedule. Deleting it removes the membership.
+
+Both APIs use one reminder loop with the existing `reminded_at` claim. When the module is off, the manager still runs
+the loop, and older clients can still view and edit their to-dos and import Reminders.
+
 ## Calendar
 
 #2029. The to-dos page switches between the list and a calendar (List | Calendar at its top, kept per device; the calendar's Day | Week | Month too). The calendar shows the to-dos that have a due date, from the same list the page already has: `GET /api/v1/todos` keeps returning them all by default, so switching needs no request and works offline from the cache. The Web alone opts into `closed_limit`. Show Done uses the history the Web list has already loaded, including any older rows fetched from Done or Cancelled.

@@ -111,6 +111,8 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/managers/{id}
 -                    DELETE /api/v1/model-profiles
 -                    DELETE /api/v1/model-profiles/{id}
+-                    DELETE /api/v1/modules/personal-todos/items/{id}
+-                    DELETE /api/v1/modules/personal-todos/items/{id}/someday
 push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/push/web/{device}
 -                    DELETE /api/v1/recordings/{id}
@@ -440,6 +442,9 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/model-config/purposes/{id}
 -                    GET /api/v1/model-profiles
 -                    GET /api/v1/model-profiles/{id}/candidates
+-                    GET /api/v1/modules/personal-todos/calendar
+-                    GET /api/v1/modules/personal-todos/items
+-                    GET /api/v1/modules/personal-todos/items/{id}
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/ops/{id}
@@ -546,6 +551,7 @@ inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/machines/{mid}/files/entry
 -                    PATCH /api/v1/managers/{id}
 -                    PATCH /api/v1/model-config/purposes/{id}
+-                    PATCH /api/v1/modules/personal-todos/items/{id}
 todos.write          PATCH /api/v1/todos/{id}
 -                    PATCH /api/v1/todos/{id}/decisions/{did}
 -                    POST /api/v1/a2a/{mid}/{sid}/rpc
@@ -829,6 +835,8 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/model-profiles/deactivate
 -                    POST /api/v1/model-profiles/rollback
 -                    POST /api/v1/model-profiles/{id}/apply
+-                    POST /api/v1/modules/personal-todos/import/reminders
+-                    POST /api/v1/modules/personal-todos/items
 notify               POST /api/v1/notify
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
@@ -1035,6 +1043,8 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/model-config/purpose-fallbacks
 -                    PUT /api/v1/model-config/purposes/{id}
 -                    PUT /api/v1/model-profiles/{id}
+-                    PUT /api/v1/modules/personal-todos/items/{id}/restored
+-                    PUT /api/v1/modules/personal-todos/items/{id}/someday
 -                    PUT /api/v1/mutes
 -                    PUT /api/v1/navigation
 -                    PUT /api/v1/phone/primary
