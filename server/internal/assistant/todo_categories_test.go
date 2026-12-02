@@ -165,6 +165,40 @@ func TestTodoCategoryPausedAssignmentsSurviveEdits(t *testing.T) {
 	})
 }
 
+func TestTodoCategoriesInConversationWaitingFilter(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		cfg := saveCategoryFixture(t, e, assistantwire.TodoCategorySettings{
+			Enabled: true, Categories: []assistantwire.TodoCategory{
+				{Name: "Review", Rules: []assistantwire.TodoCategoryRule{{Kind: assistantwire.TodoCategoryKeyword, Value: "review"}}},
+			},
+		})
+		created := decodeTaskReply[struct {
+			Todo Todo `json:"todo"`
+		}](t, e.must(http.MethodPost, "/api/v1/todos", `{"title":"Review the catalog","conversation_id":"catalog","waiting_kind":"external","waiting_on":"Partner confirmation"}`)).Todo
+		e.must(http.MethodPost, "/api/v1/todos", `{"title":"Review the summary","conversation_id":"catalog","waiting_kind":"owner_action"}`)
+		e.must(http.MethodPost, "/api/v1/todos", `{"title":"Review another catalog","conversation_id":"other","waiting_kind":"external"}`)
+
+		response := e.must(http.MethodGet, "/api/v1/todos?conversation_id=catalog&waiting_kind=external", "")
+		if revision := response.Header().Get(assistantwire.TodoRevisionHeader); revision != "" {
+			t.Fatalf("filtered response carries the full-list revision %q", revision)
+		}
+		list := decodeTaskReply[struct {
+			Todos []Todo `json:"todos"`
+		}](t, response).Todos
+		if len(list) != 1 || list[0].ID != created.ID {
+			t.Fatalf("filtered list = %+v, want only %s", list, created.ID)
+		}
+		item := list[0]
+		want := assistantwire.TodoCategoryAssignment{CategoryID: cfg.Categories[0].ID, CategorySource: assistantwire.TodoCategoryByRule}
+		if item.TodoCategoryAssignment != want {
+			t.Fatalf("filtered category = %+v, want %+v", item.TodoCategoryAssignment, want)
+		}
+		if item.ConversationID != "catalog" || item.WaitingKind != "external" || item.WaitingOn != "Partner confirmation" {
+			t.Fatalf("filtered conversation and waiting metadata = %q, %q, %q", item.ConversationID, item.WaitingKind, item.WaitingOn)
+		}
+	})
+}
+
 func TestTodoCategoryManualCorrectionLearnsAndLocks(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		cfg := saveCategoryFixture(t, e, assistantwire.TodoCategorySettings{Enabled: true, Categories: []assistantwire.TodoCategory{
