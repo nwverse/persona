@@ -32,6 +32,7 @@ export interface RuntimeCapability {
   effort_via?: string;
   efforts?: string[];
   live_switch?: string[];
+  families?: string[];
   managed?: boolean;
 }
 
@@ -136,10 +137,17 @@ export interface CombinationVerdict {
   alternatives?: ExecutionSpec[];
 }
 
+export interface LauncherAliasEntry {
+  launcher: string;
+  spec: ExecutionSpec;
+}
+
 export interface ExecutionCatalog {
   runtimes: RuntimeCapability[];
   channels: ChannelSupply[];
   machines: MachineReadiness[];
+  /** Compatibility aliases projecting (runtime, channel) pairs onto legacy launcher names. */
+  aliases?: LauncherAliasEntry[];
   /** With ?machine=: every runtime × channel pair's verdict there, per listed model and effort. */
   verdicts?: CombinationVerdict[];
 }
@@ -493,20 +501,148 @@ export function channelOptions(catalog: ExecutionCatalog | null | undefined, mac
 export const channelAllowsModelID = (channel: ChannelSupply | undefined): boolean =>
   !!channel && (channel.model_policy?.mode ?? (channel.models?.length ? "fixed" : "passthrough")) === "passthrough";
 
+const EDGE_TIER_RANK: Record<EdgeTier, number> = { native: 0, bridged_stable: 1, bridged_experimental: 2 };
+const EFFORT_SUFFIXES = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+function inferModelFamily(m: Pick<ChannelModel, "family" | "canonical">, id: string): string {
+  if (m.family) return m.family;
+  const lower = (id || m.canonical).toLowerCase();
+  if (lower.startsWith("claude")) return "claude";
+  if (lower.startsWith("gemini")) return "gemini";
+  if (lower.startsWith("gpt") || /^o\d/.test(lower)) return "gpt";
+  return "";
+}
+
+function findCatalogChannelModel(c: ChannelSupply, id: string): ChannelModel | undefined {
+  const trimmed = id.trim();
+  if (!trimmed || !c.models?.length) return undefined;
+  const lookup = (cand: string) => c.models!.find((m) => m.canonical === cand);
+  const direct = lookup(trimmed);
+  if (direct) return direct;
+  const no1m = trimmed.endsWith("[1m]") ? trimmed.slice(0, -4) : "";
+  if (no1m) {
+    const hit = lookup(no1m);
+    if (hit) return hit;
+  }
+  const base = no1m || trimmed;
+  const dash = base.lastIndexOf("-");
+  if (dash > 0 && EFFORT_SUFFIXES.includes(base.slice(dash + 1))) {
+    return lookup(base.slice(0, dash));
+  }
+  return undefined;
+}
+
+/** Resolves the compatibility edge tier of `modelId` on `(channel, runtime)` from the hub's execution catalog:
+ *  - `null` when the channel declares edges for the model that share no protocol with `runtime` (incompatible);
+ *  - `EdgeTier` when compatible ("native", "bridged_stable", or "bridged_experimental");
+ *  - `undefined` when the catalog does not list the channel, runtime, or model. */
+export function modelEdgeTier(
+  catalog: ExecutionCatalog | null | undefined,
+  channel: string | undefined,
+  runtime: string | undefined,
+  modelId: string,
+): EdgeTier | null | undefined {
+  if (!catalog || !channel || !runtime || !modelId) return undefined;
+  const c = catalog.channels.find((x) => x.name === channel);
+  const rc = catalog.runtimes.find((r) => r.runtime === runtime);
+  if (!c || !rc) return undefined;
+  const m = findCatalogChannelModel(c, modelId);
+  if (!m) return undefined;
+  const protocols = rc.protocols ?? [];
+  if (m.edges?.length) {
+    if (!protocols.length) return undefined;
+    let best: ChannelEdge | undefined;
+    for (const e of m.edges) {
+      if (!protocols.includes(e.protocol)) continue;
+      if (
+        !best ||
+        EDGE_TIER_RANK[e.tier] < EDGE_TIER_RANK[best.tier] ||
+        (EDGE_TIER_RANK[e.tier] === EDGE_TIER_RANK[best.tier] &&
+          protocols.indexOf(e.protocol) < protocols.indexOf(best.protocol))
+      ) {
+        best = e;
+      }
+    }
+    return best ? best.tier : null;
+  }
+  const endpoints = c.endpoints ?? [];
+  if (protocols.length && endpoints.length && !endpoints.some((p) => protocols.includes(p))) {
+    return null;
+  }
+  let tier: EdgeTier = endpoints.length === 1 ? "native" : "bridged_stable";
+  if (rc.families?.length && EDGE_TIER_RANK[tier] < EDGE_TIER_RANK.bridged_experimental) {
+    const fam = inferModelFamily(m, m.canonical);
+    if (fam && !rc.families.includes(fam)) tier = "bridged_experimental";
+  }
+  return tier;
+}
+
 /** Passthrough routes stay directly selectable even after discovery returns recommendations.
  * IDs identify picker rows only; submissions carry explicit dimensions, never these IDs as launchers. */
 export function passthroughModelProviders(catalog: ExecutionCatalog | null | undefined, machine?: string): PanelProvider[] {
   return channelOptions(catalog, machine, undefined).filter((c) => c.kind === "managed" && channelAllowsModelID(c)).flatMap((c) =>
-    (c.runtimes ?? []).map((runtime): PanelProvider => ({
-      id: executionProviderId(c.name, runtime),
-      name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
-      engine: runtime,
-      runtime,
-      channel: c.name,
-      typable: true,
-      models: (c.models ?? []).map((m) => ({ id: m.canonical, name: modelLabel(catalog, m.canonical), efforts: m.efforts ?? [], ...(m.default_effort ? { defaultEffort: m.default_effort } : {}) })),
-    })),
+    (c.runtimes ?? []).map((runtime): PanelProvider => {
+      const models = (c.models ?? []).flatMap((m) => {
+        const tier = modelEdgeTier(catalog, c.name, runtime, m.canonical);
+        if (tier === null) return [];
+        const bridged = tier === "bridged_stable" || tier === "bridged_experimental" ? tier : undefined;
+        return [{
+          id: m.canonical,
+          name: modelLabel(catalog, m.canonical),
+          efforts: m.efforts ?? [],
+          ...(m.default_effort ? { defaultEffort: m.default_effort } : {}),
+          ...(bridged ? { edgeTier: bridged } : {}),
+        }];
+      });
+      return {
+        id: executionProviderId(c.name, runtime),
+        name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
+        engine: runtime,
+        runtime,
+        channel: c.name,
+        typable: true,
+        models,
+      };
+    }),
   );
+}
+
+/** Reconciles launcher-derived model lists against the execution catalog's protocol edges: incompatible cross-protocol
+ *  models are removed and compatible bridged models receive their `edgeTier` badge metadata. */
+export function reconcileCatalogModelEdges(providers: PanelProvider[], catalog: ExecutionCatalog | null | undefined): PanelProvider[] {
+  if (!catalog?.channels.length) return providers;
+  return providers.map((p) => {
+    if (!p.models?.length) return p;
+    const alias = catalog.aliases?.find((a) => a.launcher === p.id);
+    const channel = p.channel || alias?.spec.channel;
+    const runtime = p.runtime || alias?.spec.runtime;
+    if (!channel || !runtime) return p;
+    const supply = catalog.channels.find((c) => c.name === channel);
+    if (!supply || supply.kind !== "managed" || !supply.models?.length) return p;
+    let changed = false;
+    const nextModels = p.models.flatMap((m) => {
+      if (m.providerDefault || m.custom || m.id === "default") return [m];
+      const candidates = [m.resolved, m.id, ...(m.aliases ?? [])].filter((x): x is string => Boolean(x));
+      let resolved: EdgeTier | null | undefined;
+      for (const cand of candidates) {
+        const tier = modelEdgeTier(catalog, channel, runtime, cand);
+        if (tier !== undefined) {
+          resolved = tier;
+          break;
+        }
+      }
+      if (resolved === null) {
+        changed = true;
+        return [];
+      }
+      if ((resolved === "bridged_stable" || resolved === "bridged_experimental") && m.edgeTier !== resolved) {
+        changed = true;
+        return [{ ...m, edgeTier: resolved }];
+      }
+      return [m];
+    });
+    return changed ? { ...p, models: nextModels } : p;
+  });
 }
 
 /** The model choices: the channel's models (none listed: any, typed). */

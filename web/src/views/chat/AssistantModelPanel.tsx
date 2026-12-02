@@ -32,6 +32,7 @@ import {
   parseExecutionProviderId,
   pickOfSpec,
   passthroughModelProviders,
+  reconcileCatalogModelEdges,
   refreshExecutionChannelModels,
   runtimeLabel,
   cleanSpec,
@@ -362,6 +363,7 @@ function AssistantModelPanelView({
               : {}),
         };
       }));
+      projection.providers = reconcileCatalogModelEdges(projection.providers, exec.catalog);
       if (isExecutionProviderId(setup.provider)) {
         const own = projection.providers.find((p) => p.id === setup.provider);
         if (own && !own.unavailable) projection.state.recommended = [setup.provider];

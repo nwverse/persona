@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
 import {
   anyBlocked, channelLabel, channelOptions, choosePick, cleanSpec, conversationLastGood, deleteExecutionChannel, effortOptions,
-  executionCatalog, modelOptions, narrowSpec, pickEfforts, pickModels, pickOfSpec, recommendedPicks, reportBlocked,
-  restoreConversationLastGood, rollbackExecutionChannels, saveExecutionChannel, validateExecution, writableChannel,
+  executionCatalog, modelEdgeTier, modelOptions, narrowSpec, passthroughModelProviders, pickEfforts, pickModels, pickOfSpec,
+  reconcileCatalogModelEdges, recommendedPicks, reportBlocked, restoreConversationLastGood, rollbackExecutionChannels,
+  saveExecutionChannel, validateExecution, writableChannel,
   type CombinationVerdict, type ExecutionCatalog,
 } from "./execution";
 
@@ -169,5 +170,112 @@ describe("a form that holds a blocked combination", () => {
     reportBlocked("form", "b", false);
     expect(anyBlocked("form")).toBe(false);
     expect(anyBlocked("other")).toBe(false);
+  });
+});
+
+describe("cross-protocol edge filtering and compatibility bridge tagging", () => {
+  const relayCatalog: ExecutionCatalog = {
+    runtimes: [
+      { runtime: "claude", protocols: ["anthropic_messages"], families: ["claude"], managed: true },
+      { runtime: "codex", protocols: ["openai_responses"], families: ["gpt"], managed: true },
+      { runtime: "agy", protocols: ["gemini_native"], families: ["gemini"], managed: true },
+    ],
+    channels: [
+      {
+        name: "relaygate",
+        display_name: "RelayGate",
+        kind: "managed",
+        runtimes: ["claude", "codex", "agy"],
+        endpoints: ["anthropic_messages", "openai_responses", "gemini_native"],
+        model_policy: { mode: "passthrough" },
+        models: [
+          { canonical: "claude-opus-5-5", name: "Claude Opus 5.5", family: "claude", edges: [{ protocol: "anthropic_messages", tier: "native" }] },
+          {
+            canonical: "claude-sonnet-5-5",
+            name: "Claude Sonnet 5.5",
+            family: "claude",
+            edges: [
+              { protocol: "anthropic_messages", tier: "native" },
+              { protocol: "openai_responses", tier: "bridged_experimental" },
+            ],
+          },
+          { canonical: "gpt-6.2-sol", name: "GPT-6.2 Sol", family: "gpt", edges: [{ protocol: "openai_responses", tier: "native" }] },
+          {
+            canonical: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            family: "gemini",
+            edges: [
+              { protocol: "gemini_native", tier: "native" },
+              { protocol: "anthropic_messages", tier: "bridged_stable" },
+            ],
+          },
+          { canonical: "gemini-4-argon", name: "Gemini 4 Argon", family: "gemini", edges: [{ protocol: "gemini_native", tier: "native" }] },
+        ],
+      },
+    ],
+    machines: [{ machine: "workstation", online: true, known: true, runtimes: ["claude", "codex", "agy"], channels: ["relaygate"] }],
+    aliases: [
+      { launcher: "relaygate", spec: { runtime: "claude", channel: "relaygate" } },
+      { launcher: "relaygate-codex", spec: { runtime: "codex", channel: "relaygate" } },
+    ],
+  };
+
+  it("classifies native, bridged, and incompatible protocol edges", () => {
+    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "claude-opus-5-5")).toBe("native");
+    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "gemini-4-neon")).toBe("bridged_stable");
+    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "gpt-6.2-sol")).toBeNull();
+    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "gemini-4-argon")).toBeNull();
+    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "gpt-6.2-sol")).toBe("native");
+    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "claude-sonnet-5-5")).toBe("bridged_experimental");
+    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "claude-opus-5-5")).toBeNull();
+    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "gemini-4-neon")).toBeNull();
+  });
+
+  it("filters incompatible models from passthroughModelProviders and tags bridged ones", () => {
+    const providers = passthroughModelProviders(relayCatalog, "workstation");
+    const claude = providers.find((p) => p.runtime === "claude")!;
+    const codex = providers.find((p) => p.runtime === "codex")!;
+    const agy = providers.find((p) => p.runtime === "agy")!;
+
+    expect(claude.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-opus-5-5", undefined],
+      ["claude-sonnet-5-5", undefined],
+      ["gemini-4-neon", "bridged_stable"],
+    ]);
+    expect(codex.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-sonnet-5-5", "bridged_experimental"],
+      ["gpt-6.2-sol", undefined],
+    ]);
+    expect(agy.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["gemini-4-neon", undefined],
+      ["gemini-4-argon", undefined],
+    ]);
+  });
+
+  it("reconciles launcher-derived providers against catalog edges while preserving default and custom rows", () => {
+    const reconciled = reconcileCatalogModelEdges(
+      [
+        {
+          id: "relaygate-codex",
+          name: "Codex · RelayGate",
+          engine: "codex",
+          models: [
+            { id: "default", name: "跟随启动器默认", providerDefault: true, efforts: [] },
+            { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", efforts: [] },
+            { id: "claude-opus-5-5", name: "claude-opus-5-5", efforts: [] },
+            { id: "claude-sonnet-5-5", name: "claude-sonnet-5-5", efforts: [] },
+            { id: "gemini-4-argon", name: "gemini-4-argon", efforts: [] },
+            { id: "typed-custom-model", name: "typed-custom-model", custom: true, efforts: [] },
+          ],
+        },
+      ],
+      relayCatalog,
+    );
+    expect(reconciled[0].models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["default", undefined],
+      ["gpt-6.2-sol", undefined],
+      ["claude-sonnet-5-5", "bridged_experimental"],
+      ["typed-custom-model", undefined],
+    ]);
   });
 });
