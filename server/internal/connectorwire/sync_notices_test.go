@@ -109,6 +109,9 @@ func TestSyncNoticeOverlappingStagesDoNotRestartOutage(t *testing.T) {
 	}
 	observe(1, at.Add(90*time.Minute), SyncReadFailed)
 	observe(0, at.Add(2*time.Hour), "")
+	if replay := SyncNotices(rows, at.Add(2*time.Hour), false); len(replay) != 1 || replay[0].Level != SyncNoticeImportant {
+		t.Fatalf("a queued P1 must survive an uninterrupted outage across stages, got %v", replay)
+	}
 	observe(0, at.Add(3*time.Hour), SyncReadFailed)
 	observe(1, at.Add(4*time.Hour), "")
 	observe(1, at.Add(5*time.Hour), SyncReadFailed)
