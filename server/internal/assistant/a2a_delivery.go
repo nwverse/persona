@@ -695,6 +695,9 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 		defer cancel()
 		var out struct{ Session proto.Session }
 		err := s.applyModel(ctx, "agent.new", request)
+		if err == nil {
+			err = s.holdFamilyModel(ctx, dev, request) // never a bare "gemini" to the node (launcher_model_fit.go)
+		}
 		companion := false
 		if err == nil {
 			// Where it starts is decided as it goes out, with what the computer runs now (start_host.go): an agy

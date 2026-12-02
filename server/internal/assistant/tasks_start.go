@@ -1767,6 +1767,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		failed.ErrorCode, failed.ErrorArgs = code, args
 		retryWith = s.retryLaunchers(ctx, m, failed, err)
 	}
+	var failedPlacement *placement
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		pt.Error = err.Error()
 		var problem *taskworkspace.Problem
@@ -1776,11 +1777,21 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			pt.WorkspaceError = taskworkspace.Failure("engine_start_failed", "start", t.backendRequest.OperationID, "", t.Cwd)
 		}
 		pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = code, args, retryWith
+		if pt.Placement != nil && !pt.Placement.isFailed() {
+			cp := *pt.Placement
+			cp.Candidates = pt.Placement.cloneCandidates()
+			cp.markFailed(firstNonEmpty(t.Machine, cp.Target), reason)
+			pt.Placement = &cp
+			failedPlacement = pt.Placement
+		}
 		if remedied && pt.Start != nil {
 			pt.Start.State, pt.Start.Pane, pt.Start.At = remedyFailed, "", time.Now().UTC()
 		}
 	}); perr != nil {
 		s.logf("plan %s: task %d's start error: %v", planID, i, perr)
+	}
+	if failedPlacement != nil {
+		s.savePlacement(ctx, failedPlacement)
 	}
 	if t.HandoffID != "" {
 		_, _ = s.recordTodoHandoffDelivery(ctx, t.HandoffID, t.Machine, "", "", handoffDeliveryRejected, err.Error())

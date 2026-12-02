@@ -3687,8 +3687,11 @@ transcribed on the hub only: the browser has no transcription of its own the own
 sound goes through the hub to its transcription service and is deleted once the minutes are written (decided before
 the work; the page says so, and the first meeting on a computer asks once, `persona.meetings.consented`).
 
-- **Settings** (Settings › Assistant › Meeting Transcription, `views/settings/MeetingTranscriptionRows.tsx`): the speech service that
-  transcribes meetings on the hub (`meeting_transcription_extension`: Built-In, or an installed `transcription`
+- **Finding it**: ⌘K's Go to finds the page by "meeting", "start a meeting", "record" or "minutes", and in Chinese and
+  Japanese by 会议 / 开始会议 / 纪要 and 会議 / 議事録, in any interface language (`views/palette/PlaceWords.ts`, the
+  `meetings` page's words).
+- **Settings** (Settings › Assistant › Meeting Transcription, `views/settings/MeetingTranscriptionRows.tsx`): the speech
+  service that transcribes meetings on the hub (`meeting_transcription_extension`: Built-In, or an installed `transcription`
   contribution of this manager) and the glossary it prefers (`meeting_glossary`, edited in a dialog: added without
   repeats, removed, saved as the hub answers it; at most 200 terms of 40 characters), the hub's settings shared with the
   iPhone, each only where the hub's settings carry it. The sound a meeting records is remembered by the page on each
