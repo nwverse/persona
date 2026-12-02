@@ -2001,8 +2001,11 @@ internal fun AssistantDrawer(
     val assistantName = drawerRoster.assistantDisplayName(drawerChoice.shown, LocalPersonaName.current)
     var searchVisible by rememberSaveable { mutableStateOf(false) }
     val drawer = LocalHomeDrawer.current
-    // Regular-window column: Search opens the full-window page. Compact Glass drawer: the inline field toggles.
-    val searchInHead = merged == null && (drawer || fullWindowSearch)
+    // Narrow non-merged phone drawer shares the Web Mobile compact layout across Glass, Brief, and Board,
+    // without changing LocalHomeDrawer Glass token contracts or wide/Merged columns.
+    val narrowDrawer = merged == null && !fullWindowSearch
+    // Regular-window column: Search opens the full-window page. Narrow drawer: handled by NarrowSidebarHead.
+    val searchInHead = merged == null && fullWindowSearch
     var pagesFolded by remember { mutableStateOf(foldStore.pagesFolded) }
     var chatsFolded by remember { mutableStateOf(foldStore.chatsFolded) }
     var spacesFolded by remember { mutableStateOf(foldStore.spacesFolded) }
@@ -2018,63 +2021,41 @@ internal fun AssistantDrawer(
     val conversationDrag = arranger?.let { controller ->
         rememberConversationDrag(listState, controller) { groups.others.map { it.sessionId } }
     }
-    Column(Modifier.fillMaxHeight().padding(horizontal = if (drawer) Tokens.Space.s else 12.dp.dense)) {
-        val headPadding = Modifier.padding(horizontal = if (drawer) Tokens.Space.l else Tokens.Space.xs).padding(top = Tokens.Space.s)
-        val search: @Composable () -> Unit = {
-            JIconButton(PhIcons.MagnifyingGlass, stringResource(R.string.assistant_search_chats), {
-                if (fullWindowSearch) onFullSearch() else searchVisible = !searchVisible
-            }, raised = true)
-        }
-        val fold: (@Composable () -> Unit)? = onFoldColumn?.let { onFold ->
-            {
-                JIconButton(
-                    PersonaIcons.sidebar,
-                    stringResource(R.string.assistant_hide_sidebar),
-                    haptics.tapped(onFold),
-                    raised = true,
-                )
-            }
-        }
-        val headTrailing: (@Composable () -> Unit)? = if (searchInHead || fold != null) ({
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
-            ) {
-                if (searchInHead) search()
-                fold?.invoke()
-            }
-        }) else null
-        // The head as it was (the persona's name; only the compact drawer / regular-window Search or fold button has one),
-        // where there is no switcher to show.
-        val plainHead: @Composable () -> Unit = {
-            if (headTrailing != null || merged != null) Row(
-                Modifier.fillMaxWidth().then(headPadding),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    assistantName,
-                    style = PersonaTheme.type.largeTitle,
-                    color = PersonaTheme.palette.ink,
-                    modifier = Modifier.weight(1f),
-                )
-                headTrailing?.invoke()
-            }
-        }
-        if (switcher != null) switcher(headPadding, headTrailing, plainHead) else plainHead()
+    val holdsActiveChat = active != null && active != groups.main?.key && (
+        groups.directions.any { it.key == active } ||
+            groups.recent.any { it.key == active } ||
+            groups.others.any { it.key == active }
+        )
+    val narrowChatsOpen = !chatsFolded || arranging || searchVisible || query.isNotBlank() || holdsActiveChat
+    val mainHit = found?.firstOrNull { it.session.key == groups.main?.key }?.hit
+    val openMain: () -> Unit = {
+        if (arranging) arranger?.done()
+        val main = groups.main
+        if (main != null && mainHit != null) MessageJumps.request(main.machineId, main.sessionId, mainHit.itemId)
+        onMain()
+    }
+    val mainSelected = shadeConversations && groups.main?.key == active && (merged != null || groups.main != null)
+    val mainEnd = groups.main?.let { m -> onEnd?.let { action -> { action(m) } } }
+    val mainEditTags = groups.main?.let { m -> onEditTags?.let { action -> { action(m) } } }
+    val mainDiagnostics = groups.main?.let { m -> onDiagnostics?.let { action -> { action(m) } } }
+    Column(Modifier.fillMaxHeight().padding(horizontal = if (drawer || narrowDrawer) Tokens.Space.s else 12.dp.dense)) {
+        SidebarDrawerTopBar(
+            narrowDrawer = narrowDrawer, assistantName = assistantName, switcher = switcher,
+            drawer = drawer, merged = merged != null, searchInHead = searchInHead, arranging = arranging,
+            query = query, onQuery = onQuery, searchVisible = searchVisible, onSearchVisibleChange = { searchVisible = it },
+            main = groups.main, mainSelected = mainSelected, onMain = openMain,
+            onEndMain = mainEnd, onCopyMain = { groups.main?.let(onCopy) },
+            onEditMainTags = mainEditTags, onDiagnosticsMain = mainDiagnostics,
+            onFullSearch = onFullSearch, onFoldColumn = onFoldColumn?.let(haptics::tapped),
+        )
         val mainRow: @Composable () -> Unit = {
-            val mainHit = found?.firstOrNull { it.session.key == groups.main?.key }?.hit
             MainConversationRow(groups.main,
-                selected = shadeConversations && groups.main?.key == active && (merged != null || groups.main != null),
+                selected = mainSelected,
                 hasMain = hasMain,
-                onMain = {
-                    if (arranging) arranger?.done()
-                    val main = groups.main
-                    if (main != null && mainHit != null) MessageJumps.request(main.machineId, main.sessionId, mainHit.itemId)
-                    onMain()
-                }, onEnd = groups.main?.let { m -> onEnd?.let { action -> { action(m) } } },
+                onMain = openMain, onEnd = mainEnd,
                 onCopy = { groups.main?.let(onCopy) },
-                onEditTags = groups.main?.let { m -> onEditTags?.let { action -> { action(m) } } },
-                onDiagnostics = groups.main?.let { m -> onDiagnostics?.let { action -> { action(m) } } },
+                onEditTags = mainEditTags,
+                onDiagnostics = mainDiagnostics,
                 said = mainHit?.let(::markedSnippet))
         }
         if (merged != null) mainRow()
@@ -2082,21 +2063,30 @@ internal fun AssistantDrawer(
             onInbox = onInbox, inboxCount = inboxCount, showTodos = showTodos, onTodos = onTodos, todoCount = todoCount,
             showSchedule = showSchedule, showKnowledge = merged?.showKnowledge != false, onHealth = onHealth,
             onInfo = onInfo, pages = pages, onPage = onPage, shadedPlace = shadedPlace, onSettings = onSettings,
+            settingsCount = settingsCount, settingsDot = settingsDot || settingsBadge != null,
         )
         val pageRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            sidebarPageSections(
-                entries = sidebarPageEntries,
-                prefs = sidebarPrefs,
-                drawer = drawer,
-                merged = merged != null,
-                moreExpanded = morePagesExpanded,
-                onToggleMore = { morePagesExpanded = !morePagesExpanded },
-            )
+            if (narrowDrawer) {
+                sidebarNavGridSections(
+                    entries = sidebarPageEntries,
+                    prefs = sidebarPrefs,
+                    moreExpanded = morePagesExpanded,
+                    onToggleMore = { morePagesExpanded = !morePagesExpanded },
+                )
+            } else {
+                sidebarPageSections(
+                    entries = sidebarPageEntries,
+                    prefs = sidebarPrefs,
+                    drawer = drawer,
+                    merged = merged != null,
+                    moreExpanded = morePagesExpanded,
+                    onToggleMore = { morePagesExpanded = !morePagesExpanded },
+                )
+            }
         }
         val chatRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            // Regular window: the field lives in the full-window search; compact keeps the inline field (and any stale
-            // query typed before unfolding remains clearable until blank).
-            if (!arranging && merged == null && ((!fullWindowSearch && (!drawer || searchVisible)) || query.isNotBlank())) {
+            // Regular window: the field lives in full-window search; any stale query typed before unfolding remains clearable.
+            if (!narrowDrawer && !arranging && merged == null && query.isNotBlank()) {
                 item { JSearchField(query, onQuery, stringResource(R.string.assistant_search_chats)) }
             }
             if (!arranging) {
@@ -2178,6 +2168,9 @@ internal fun AssistantDrawer(
                     JEmptyState(stringResource(R.string.assistant_empty_title), stringResource(R.string.assistant_empty_detail))
                 }
             } else if (found != null) {
+                if (narrowDrawer && groups.main != null && found.any { it.session.key == groups.main.key }) {
+                    item(key = "found-main") { mainRow() }
+                }
                 val rows = found.filter { groups.main == null || it.session.key != groups.main.key }
                 itemsIndexed(rows, key = { _, row -> "found-" + row.session.key.path }) { index, row ->
                     val external = groups.externalDirections[row.session.sessionId]
@@ -2215,6 +2208,9 @@ internal fun AssistantDrawer(
                     JEmptyState(stringResource(R.string.assistant_no_match), stringResource(R.string.assistant_no_match_detail))
                 }
             } else {
+            if (narrowDrawer && activeTag != null && groups.main != null) {
+                item(key = "tag-filtered-main") { mainRow() }
+            }
             // The leader conversations, "常驻" (#4331), under their names, each saying what it has open. Whether a chat
             // is one is the hub's answer for every device: the row's menu makes it one or ends that.
             if (groups.directions.isNotEmpty()) item(key = "directions-header") {
@@ -2311,8 +2307,9 @@ internal fun AssistantDrawer(
             }
             }
         }
+        val chatsSummary = remember(groups) { sidebarChatsFoldSummary(groups) }
         val assistantRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            if (merged == null && (activeTag == null || groups.main != null)) item(key = "persona") {
+            if (!narrowDrawer && merged == null && (activeTag == null || groups.main != null)) item(key = "persona") {
                 mainRow()
                 JDivider(Modifier.padding(vertical = Tokens.Space.s))
             }
@@ -2330,46 +2327,36 @@ internal fun AssistantDrawer(
                 } else item(key = "sidebar-spaces") { JSectionHeader(stringResource(R.string.assistant_sidebar_spaces)) }
                 if (merged == null || !spacesFolded) spaceRows(spaces, shadedPlace ?: frontSpace?.let(AssistantSidebarShade::space), onSpace, onNewSpace)
             }
-            if (drawer && merged == null) item { JDivider(Modifier.padding(vertical = Tokens.Space.s)) }
-            if (merged != null) item(key = "sidebar-persona-chats") {
-                JSidebarSectionHeading(stringResource(R.string.assistant_sidebar_chats), open = !chatsFolded,
-                    onToggle = { chatsFolded = !chatsFolded; foldStore.setChatsFolded(chatsFolded) })
-            }
-            if (merged == null || !chatsFolded) {
-                chatRows()
+            if (narrowDrawer) {
+                item(key = "sidebar-persona-chats") {
+                    NarrowChatsSectionHeader(
+                        open = narrowChatsOpen,
+                        summary = chatsSummary,
+                        onToggle = { chatsFolded = !chatsFolded; foldStore.setChatsFolded(chatsFolded) },
+                        onNew = onNew,
+                    )
+                }
+                if (narrowChatsOpen) {
+                    chatRows()
+                }
+            } else {
+                if (drawer && merged == null) item { JDivider(Modifier.padding(vertical = Tokens.Space.s)) }
+                if (merged != null) item(key = "sidebar-persona-chats") {
+                    JSidebarSectionHeading(stringResource(R.string.assistant_sidebar_chats), open = !chatsFolded,
+                        onToggle = { chatsFolded = !chatsFolded; foldStore.setChatsFolded(chatsFolded) })
+                }
+                if (merged == null || !chatsFolded) {
+                    chatRows()
+                }
             }
         }
         val footer: @Composable () -> Unit = {
-            merged?.usage?.invoke()
-            val footerPadding = Modifier.then(if (drawer) Modifier.padding(horizontal = Tokens.Space.l) else Modifier)
-                .padding(vertical = if (drawer) Tokens.Space.m else Tokens.Space.s)
-            val newChatLabel = stringResource(R.string.assistant_new_conversation)
-            val settings: @Composable () -> Unit = {
-                Box {
-                    JIconButton(PhIcons.Gear, stringResource(R.string.assistant_open_settings), onSettings,
-                        raised = drawer && merged == null)
-                    when {
-                        settingsBadge != null -> JTag(settingsBadge, Modifier.align(Alignment.TopEnd))
-                        settingsCount > 0 -> JBadge(settingsCount, Modifier.align(Alignment.TopEnd))
-                        settingsDot -> JStatusDot(Status.NeedsYou, Modifier.align(Alignment.TopEnd), breathes = false)
-                    }
-                }
-            }
-            if (merged != null) {
-                JSidebarFooterActions(newChatLabel, onNew, footerPadding) {
-                    JIconButton(PhIcons.MagnifyingGlass, stringResource(R.string.assistant_sidebar_search), onFullSearch, raised = false)
-                    settings()
-                }
-            } else {
-                Row(footerPadding, verticalAlignment = Alignment.CenterVertically) {
-                    JSidebarNewChat(newChatLabel, onNew, if (drawer) Modifier else Modifier.weight(1f))
-                    if (drawer) Spacer(Modifier.weight(1f))
-                    settings()
-                }
-            }
+            SidebarDrawerFooter(drawer, merged, onNew, onFullSearch, onSettings, settingsCount, settingsDot, settingsBadge)
         }
         if (merged != null) {
             Box(Modifier.weight(1f)) { merged.list(listState, assistantRows, footer, onAgentSearch) }
+        } else if (narrowDrawer) {
+            LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = Tokens.Space.l), content = assistantRows)
         } else {
             LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 12.dp.dense), content = assistantRows)
             footer()

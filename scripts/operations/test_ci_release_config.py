@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_release_config as config
@@ -53,6 +54,94 @@ class CIReleaseConfigTests(unittest.TestCase):
             self.assertEqual(data["app_store"]["external"]["group"], "Friends")
             self.assertNotIn("private-key-text", path.read_text())
             self.assertEqual((root / "AuthKey.p8").stat().st_mode & 0o777, 0o600)
+
+    def test_main_rejects_symlink_directory_without_modifying_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target"
+            target.mkdir(mode=0o755)
+            target.chmod(0o755)
+            link = root / "link-dir"
+            link.symlink_to(target)
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "nwverse/persona"}):
+                with self.assertRaisesRegex(config.ConfigurationError, "symlink"):
+                    config.main(["public", "--directory", str(link)])
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_write_private_refuses_symlinks_and_creates_with_strict_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            decoy = root / "decoy.txt"
+            decoy.write_bytes(b"original")
+            link = root / "AuthKey.p8"
+            link.symlink_to(decoy)
+            with self.assertRaisesRegex(config.ConfigurationError, "symlink|regular"):
+                config.write_private(link, b"secret-key")
+            self.assertEqual(decoy.read_bytes(), b"original")
+
+            out = root / "nested" / "key.p8"
+            with patch.object(config.os, "open", wraps=os.open) as open_spy:
+                config.write_private(out, b"secret-key")
+            self.assertEqual(out.read_bytes(), b"secret-key")
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(open_spy.called)
+            flags = open_spy.call_args.args[1]
+            mode = open_spy.call_args.args[2]
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            self.assertEqual(mode, 0o600)
+
+    def test_prepare_android_falls_back_to_android_sdk_root_when_android_home_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for blank in ("", "   "):
+                with self.subTest(android_home=blank):
+                    env = {
+                        "GITHUB_REPOSITORY": "nwverse/persona",
+                        "ANDROID_HOME": blank,
+                        "ANDROID_SDK_ROOT": "/sdk-root",
+                        "GITHUB_WORKSPACE": str(root),
+                        "PERSONA_ANDROID_CERTIFICATE_SHA256": "a" * 64,
+                        "PERSONA_ANDROID_KEYSTORE_BASE64": base64.b64encode(b"fixture keystore").decode(),
+                        "PERSONA_ANDROID_KEY_ALIAS": "release",
+                        "PERSONA_ANDROID_APPLICATION_ID": "example.app",
+                    }
+                    path = config.prepare_android(root, env)
+                    data = json.loads(path.read_text())
+                    self.assertEqual(data["build_environment"]["ANDROID_HOME"], "/sdk-root")
+
+    def test_invalid_github_repository_rejected_across_all_platforms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for bad_repo in ("../evil", "nwverse/..", "./persona", "nwverse/persona?x=1", "nwverse/persona extra", "onlyname"):
+                with self.subTest(bad_repo=bad_repo):
+                    android_env = {
+                        "GITHUB_REPOSITORY": bad_repo,
+                        "ANDROID_HOME": "/sdk",
+                        "GITHUB_WORKSPACE": str(root),
+                        "PERSONA_ANDROID_CERTIFICATE_SHA256": "a" * 64,
+                        "PERSONA_ANDROID_KEYSTORE_BASE64": base64.b64encode(b"fixture keystore").decode(),
+                        "PERSONA_ANDROID_KEY_ALIAS": "release",
+                        "PERSONA_ANDROID_APPLICATION_ID": "example.app",
+                    }
+                    apple_env = {
+                        "GITHUB_REPOSITORY": bad_repo,
+                        "PERSONA_APPLE_API_KEY": "private-key-text",
+                        "PERSONA_APPLE_API_KEY_ID": "key",
+                        "PERSONA_APPLE_API_ISSUER": "issuer",
+                        "PERSONA_APPLE_APP_ID": "123",
+                        "PERSONA_APPLE_TEAM_ID": "team",
+                        "PERSONA_APP_BUNDLE_ID": "example.app",
+                        "PERSONA_TESTFLIGHT_FEEDBACK_EMAIL": "me@example.com",
+                        "PERSONA_TESTFLIGHT_EXTERNAL_JSON": '{"group":"Friends"}',
+                    }
+                    for prepare, env in (
+                        (config.prepare_android, android_env),
+                        (config.prepare_apple, apple_env),
+                        (config.prepare_public, {"GITHUB_REPOSITORY": bad_repo}),
+                    ):
+                        with self.assertRaisesRegex(config.ConfigurationError, "repository"):
+                            prepare(root, env)
 
 
 if __name__ == "__main__":

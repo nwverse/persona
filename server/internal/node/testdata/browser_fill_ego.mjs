@@ -1,0 +1,232 @@
+// A fake `ego-browser nodejs` for the secret fill tests (browser_fill_test.go): it runs the script on stdin with a
+// task space whose pages live in a JSON file (PERSONA_FAKE_EGO_STATE), so the node's processes (the wrapped script, a
+// fill, a clearing) see one browser, as with ego. Pages hold flat lists of fields; a field may sit in a frame of
+// another origin. Each process's script is saved in PERSONA_FAKE_EGO_SCRIPTS, for the tests to read what went where.
+import { appendFileSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+const statePath = process.env.PERSONA_FAKE_EGO_STATE;
+const source = readFileSync(0, "utf8");
+if (process.env.PERSONA_FAKE_EGO_SCRIPTS) {
+  mkdirSync(process.env.PERSONA_FAKE_EGO_SCRIPTS, { recursive: true });
+  writeFileSync(join(process.env.PERSONA_FAKE_EGO_SCRIPTS, `${Date.now()}-${process.pid}.js`), source);
+}
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const load = () => JSON.parse(readFileSync(statePath, "utf8"));
+const save = (s) => writeFileSync(statePath, JSON.stringify(s, null, 1));
+const log = (o) => { if (process.env.PERSONA_FAKE_EGO_LOG) appendFileSync(process.env.PERSONA_FAKE_EGO_LOG, JSON.stringify(o) + "\n"); };
+const originOf = (url) => { try { return new URL(url).origin; } catch (e) { return "null"; } };
+
+// ---- a tiny DOM over a page's fields ----
+
+class FakeEvent { constructor(type) { this.type = type; } }
+class FakeElement {
+  constructor(doc, data) { this.ownerDocument = doc; this.data = data; this.tagName = (data.tag || "INPUT").toUpperCase(); }
+  getAttribute(n) { if (n === "type") return this.data.type ?? null; if (n === "id") return this.data.id ?? null; if (n === "name") return this.data.name ?? null; return this.data.attrs?.[n] ?? null; }
+  setAttribute(n, v) { if (n === "type") this.data.type = String(v); else (this.data.attrs ||= {})[n] = String(v); }
+  removeAttribute(n) { if (this.data.attrs) delete this.data.attrs[n]; }
+  get disabled() { return !!this.data.disabled; }
+  get readOnly() { return !!this.data.readonly; }
+  get type() { return (this.data.type || "text").toLowerCase(); }
+  dispatchEvent(e) { (this.data.events ||= []).push(e.type); return true; }
+  focus() { this.ownerDocument.focus(this); }
+  select() {}
+  get contentDocument() { return this.child && this.child.sameOrigin ? this.child.doc : null; }
+}
+class FakeInput extends FakeElement {}
+Object.defineProperty(FakeInput.prototype, "value", { get() { return this.data.value ?? ""; }, set(v) { this.data.value = String(v); } });
+class FakeTextArea extends FakeInput {}
+const fakeWindow = { HTMLInputElement: FakeInput, HTMLTextAreaElement: FakeTextArea, Event: FakeEvent };
+
+function matches(el, sel) {
+  const m = /^([a-zA-Z]*)(#[\w-]+)?((?:\[[^\]]+\])*)$/.exec(sel.trim());
+  if (!m) throw new Error("fake ego: selector " + sel);
+  if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+  if (m[2] && el.getAttribute("id") !== m[2].slice(1)) return false;
+  for (const a of m[3].match(/\[[^\]]+\]/g) || []) {
+    const am = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(a);
+    const got = el.getAttribute(am[1]);
+    if (am[2] === undefined ? got === null : got !== am[2]) return false;
+  }
+  return true;
+}
+
+class FakeDocument {
+  constructor(origin, fields, top) {
+    this.origin = origin;
+    this.defaultView = fakeWindow;
+    this.body = new FakeElement(this, { tag: "BODY" });
+    this.documentElement = new FakeElement(this, { tag: "HTML" });
+    this.activeElement = this.body;
+    this.top = top || this;
+    this.elements = fields.map((f) => {
+      if (f.tag === "IFRAME") {
+        const el = new FakeElement(this, f);
+        el.child = { sameOrigin: f.origin === origin, doc: new FakeDocument(f.origin, f.fields || [], this.top) };
+        return el;
+      }
+      return f.tag === "TEXTAREA" ? new FakeTextArea(this, f) : (f.tag && f.tag !== "INPUT" ? new FakeElement(this, f) : new FakeInput(this, f));
+    });
+  }
+  get location() { return { origin: this.origin }; }
+  focus(el) {
+    this.activeElement = el;
+    let doc = this;
+    while (doc !== this.top) { // the frames above take focus on the iframe that holds it
+      const holder = this.top.allFrames().find((f) => f.child.doc === doc);
+      holder.ownerDocument.activeElement = holder;
+      doc = holder.ownerDocument;
+    }
+  }
+  allFrames() {
+    const out = [];
+    for (const el of this.elements) if (el.tagName === "IFRAME") out.push(el, ...el.child.doc.allFrames());
+    return out;
+  }
+  querySelectorAll(sel) { return this.elements.filter((el) => sel.split(",").some((s) => matches(el, s))); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+// ---- pages ----
+
+function docOf(state, label) {
+  const p = state.pages[label];
+  if (!p) throw new Error("fake ego: no page " + label);
+  const doc = new FakeDocument(originOf(p.url), p.fields);
+  const restore = (d) => { if (p.active) { const [frameIdx, id] = p.active; const target = locate(doc, (el) => el.data.id === id, frameIdx); if (target) target.focus(); } };
+  restore(doc);
+  return { p, doc };
+}
+
+// locate finds an element anywhere: the top document first, then every frame (as ego's actions search them).
+function locate(doc, test) {
+  const top = doc.elements.find((el) => el.tagName !== "IFRAME" && test(el));
+  if (top) return top;
+  for (const f of doc.allFrames()) {
+    const hit = f.child.doc.elements.find((el) => el.tagName !== "IFRAME" && test(el));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function resolve(state, doc, label, target) {
+  const ref = /^(?:@|ref=)(\d+)$/.exec(target);
+  if (ref) {
+    const r = state.refs[ref[1]];
+    if (!r || r.page !== label) throw new Error("Stale ref: " + target);
+    const el = locate(doc, (el) => el.data.id === r.id);
+    if (!el) throw new Error("Stale ref: " + target);
+    return el;
+  }
+  const el = locate(doc, (el) => matches(el, target));
+  if (!el) throw new Error("fake ego: no element for " + target);
+  return el;
+}
+
+function remember(p, el) { p.active = [0, el.data.id]; }
+
+function makePage(label) {
+  const act = (fn) => async (...args) => {
+    const state = load();
+    const { p, doc } = docOf(state, label);
+    const out = await fn(state, p, doc, ...args);
+    save(state);
+    return out;
+  };
+  const page = {
+    label, spaceId: 4, openedBy: "persona",
+    url: act((s, p) => p.url),
+    title: act((s, p) => p.title || ""),
+    goto: act((s, p, doc, url) => {
+      const site = s.sites[url];
+      if (!site) throw new Error("fake ego: no site " + url);
+      p.url = url; p.title = site.title; p.fields = JSON.parse(JSON.stringify(site.fields)); p.active = null;
+      return { url };
+    }),
+    snapshot: act((s, p, doc) => {
+      const lines = [`[${label} "${p.title}"]`, "root"];
+      const walk = (d, depth) => {
+        for (const el of d.elements) {
+          if (el.tagName === "IFRAME") { lines.push("  ".repeat(depth) + "iframe"); walk(el.child.doc, depth + 1); continue; }
+          const ref = String(s.nextRef++);
+          s.refs[ref] = { page: label, id: el.data.id };
+          lines.push("  ".repeat(depth) + `textbox [ref=${ref}, loc=css:input[name="${el.data.name || el.data.id}"]]`);
+          if (el.type !== "password" && el.value) lines.push("  ".repeat(depth + 1) + `text "${el.value}"`);
+        }
+      };
+      walk(doc, 1);
+      return lines.join("\n");
+    }),
+    focus: act((s, p, doc, target) => { const el = resolve(s, doc, label, target); el.focus(); remember(p, el); }),
+    fill: act((s, p, doc, target, value) => {
+      if (typeof value !== "string") throw new Error("fill: value must be a string");
+      const el = resolve(s, doc, label, target);
+      el.value = value; el.focus(); remember(p, el);
+      log({ fill: label, id: el.data.id, pid: process.pid });
+    }),
+    click: act((s, p, doc, target) => {
+      const el = resolve(s, doc, label, target);
+      if (el.data.reveal) { const t = locate(doc, (x) => x.data.id === el.data.reveal); t.data.type = t.data.type === "password" ? "text" : "password"; }
+      if (el.data.navigate) { const site = s.sites[el.data.navigate]; p.url = el.data.navigate; p.title = site.title; p.fields = JSON.parse(JSON.stringify(site.fields)); p.active = null; }
+      return { popups: [] };
+    }),
+    press: act(() => undefined),
+    waitForSelector: act(() => undefined),
+    waitForTimeout: act(() => undefined),
+    waitForLoadState: act(() => undefined),
+    waitForURL: act(() => undefined),
+    waitForFunction: act(() => true),
+    cdp: act(() => ({})),
+    fetch: act(() => ({})),
+    events: act(() => []),
+    screenshot: act((s, p, doc, opts) => {
+      // a 1x1 PNG; what the page showed goes into the state, for the tests
+      writeFileSync(opts.path, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+      s.rendered = doc.elements.filter((el) => el.tagName !== "IFRAME").map((el) => el.type === "password" ? "•".repeat(el.value.length) : el.value);
+      return opts.path;
+    }),
+    evaluate: act(async (s, p, doc, fn, arg) => {
+      if (s.failClear && source.includes("let cleared = 0")) throw new Error("fake ego: the page did not answer");
+      const saved = [globalThis.document, globalThis.location];
+      globalThis.document = doc;
+      globalThis.location = doc.location;
+      try {
+        const out = typeof fn === "function" ? await fn(arg) : null;
+        const active = doc.activeElement;
+        if (active && active.data && active.data.id) remember(p, active);
+        return out === undefined ? undefined : JSON.parse(JSON.stringify(out));
+      } finally {
+        [globalThis.document, globalThis.location] = saved;
+      }
+    }),
+  };
+  page.keyboard = {
+    press: act(() => undefined),
+    type: act((s, p, doc, text) => { if (doc.activeElement.data) doc.activeElement.value += text; }),
+    insertText: act((s, p, doc, text) => { if (doc.activeElement.data) doc.activeElement.value += text; }),
+    paste: act(() => undefined), down: act(() => undefined), up: act(() => undefined),
+  };
+  page.mouse = { click: act(() => undefined), move: act(() => undefined), wheel: act(() => undefined), down: act(() => undefined), up: act(() => undefined) };
+  return page;
+}
+
+const pages = new Map();
+const pageOf = (label) => { if (!pages.has(label)) pages.set(label, makePage(label)); return pages.get(label); };
+const task = {
+  spaceId: 4, name: "fake", ownership: "agent",
+  page: (label) => pageOf(label),
+  pages: async () => Object.keys(load().pages).map(pageOf),
+  tabs: async () => Object.keys(load().pages).map((label) => ({ label, page: pageOf(label), targetId: label, title: "", url: "", active: label === "p1", openedBy: "persona" })),
+  newPage: async () => { const s = load(); const label = "p" + (Object.keys(s.pages).length + 1); s.pages[label] = { url: "about:blank", fields: [] }; save(s); return pageOf(label); },
+  cdp: async () => ({}),
+  finish: async () => ({}),
+};
+globalThis.taskSpace = async () => task;
+
+try {
+  await new AsyncFunction(source)();
+} catch (error) {
+  console.error(error && error.stack || String(error));
+  process.exitCode = 1;
+}
+setTimeout(() => process.exit(process.exitCode || 0), 20).unref();

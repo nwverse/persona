@@ -401,3 +401,56 @@ func TestReadProcessHandlesGlobPathsOutOfOrderSamplesAndEmptySlice(t *testing.T)
 		}
 	})
 }
+
+func TestReadProcessSkipsMinutesBeforeFirstSample(t *testing.T) {
+	start := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+
+	writeLinear := func(t *testing.T, statsDir string, firstOffset, lastOffset time.Duration) {
+		t.Helper()
+		var b bytes.Buffer
+		for off := firstOffset; off <= lastOffset; off += 5 * time.Second {
+			at := start.Add(off)
+			sec := (off - firstOffset).Seconds()
+			if err := json.NewEncoder(&b).Encode(soakSampleLine{
+				UnixMilli:    at.UnixMilli(),
+				AllocBytes:   uint64(sec * (1 << 20)),
+				AllocObjects: uint64(sec * 1000),
+				LiveBytes:    8 << 20,
+				CPUSeconds:   sec / 100,
+				GCCPUSeconds: sec / 1000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(statsDir, "assistant-55.jsonl"), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("late_start_skips_zero_and_partial_minutes", func(t *testing.T) {
+		dir := t.TempDir()
+		// Samples begin 90s after start (skipping minute 0 completely and half of minute 1);
+		// only minute 2 ([120s, 180s]) is bracketed on both sides.
+		writeLinear(t, dir, 90*time.Second, 185*time.Second)
+		p, err := readProcess(dir, "assistant", start, 3)
+		if err != nil {
+			t.Fatalf("readProcess failed: %v", err)
+		}
+		if len(p.PerMinute) != 1 {
+			t.Fatalf("got %d minutes (%+v), want 1 fully bracketed minute", len(p.PerMinute), p.PerMinute)
+		}
+		got := p.PerMinute[0]
+		if got.AllocMB < 59.9 || got.AllocMB > 60.1 || got.CPUMs < 599 || got.CPUMs > 601 {
+			t.Fatalf("minute 0 = %+v, want ~60 MB and ~600 ms CPU", got)
+		}
+	})
+
+	t.Run("no_bracketed_minute_returns_error", func(t *testing.T) {
+		dir := t.TempDir()
+		// Minute 0 ([0s, 60s]) is only sampled from +30s to +65s.
+		writeLinear(t, dir, 30*time.Second, 65*time.Second)
+		if p, err := readProcess(dir, "assistant", start, 1); err == nil {
+			t.Fatalf("readProcess succeeded with unbracketed start minute: %+v", p)
+		}
+	})
+}

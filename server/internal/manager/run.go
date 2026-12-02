@@ -233,6 +233,11 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 // starts again in place on a new file where it runs from, one that runs, once it is idle (binaryWatch): nothing else
 // restarts its service after an update.
 func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
+	return RunBuiltinWithCutover(ctx, build, out, nil, nil)
+}
+
+// RunBuiltinWithCutover exposes the installed service's existing startup and replacement decisions to its launcher.
+func RunBuiltinWithCutover(ctx context.Context, build update.Build, out io.Writer, admit func() error, drain func() bool) error {
 	home := dataDir()
 	dir := managerconf.DefaultDir(home)
 	// One at a time: a second one on the same binding would take turns on the bus with the first, both running the
@@ -241,15 +246,20 @@ func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
 		return err
 	}
 	if !managerupdate.IsUpdateWorker(dir, build) {
-		if err := lockFile(filepath.Join(dir, builtinLock)); err != nil {
+		if err := lockFile(managerconf.BuiltinServiceLock(home)); err != nil {
 			if errors.Is(err, errLocked) {
 				return ConfigError{errors.New("another persona-manager assistant runs on this data directory as a service already")}
 			}
 			return err
 		}
 	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			return err
+		}
+	}
 	err := managerupdate.RunDevelopment(ctx, dir, build, out, func(ctx context.Context) error {
-		return runBuiltinBound(ctx, build, out, home, dir)
+		return runBuiltinBound(ctx, build, out, home, dir, admit, drain)
 	}, "assistant")
 	if errors.Is(err, managerupdate.ErrReloadLauncher) && !managerupdate.IsUpdateWorker(dir, build) {
 		return nil
@@ -257,7 +267,7 @@ func RunBuiltin(ctx context.Context, build update.Build, out io.Writer) error {
 	return err
 }
 
-func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, home, dir string) error {
+func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, home, dir string, admit func() error, drain func() bool) error {
 	l := i18n.Terminal()
 	env := os.Environ()
 	var watch *binaryWatch
@@ -272,6 +282,11 @@ func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, hom
 		watch.hostDataDir = home
 	}
 	for {
+		if admit != nil {
+			if err := admit(); err != nil {
+				return err
+			}
+		}
 		before, err := managerconf.ReadBinding(home)
 		if err != nil { // not bound, or a manager.json that does not read: restarting cannot fix it (exit 2)
 			return ConfigError{err}
@@ -288,9 +303,16 @@ func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, hom
 				(*fn)(v)
 			}
 		}
-		var renew atomic.Bool
+		var renew, drained atomic.Bool
 		watched := make(chan struct{})
 		if watch != nil {
+			if drain != nil {
+				watch.drainForCutover = func() bool {
+					shouldDrain := drain()
+					drained.Store(shouldDrain)
+					return shouldDrain
+				}
+			}
 			go func() {
 				defer close(watched)
 				if watch.nextWith(run, func() assistant.Idle {
@@ -318,6 +340,10 @@ func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, hom
 		})
 		stop()
 		<-watched
+		if drained.Load() {
+			// The supervisor must exit too: it holds the service lock until the worker finishes shutting down.
+			return managerupdate.ErrReloadLauncher
+		}
 		if renew.Load() && ctx.Err() == nil {
 			if worker {
 				if watch.prepareExitForNew(ctx) {
@@ -364,9 +390,6 @@ func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, hom
 
 // runAssistant is the built-in manager itself (tests: a stand-in).
 var runAssistant = assistant.MainWith
-
-// builtinLock is the file in the built-in manager's directory its own service holds a lock on while it runs.
-const builtinLock = ".service.lock"
 
 // errLocked: another process holds the lock (lockFile).
 var errLocked = errors.New("locked by another process")

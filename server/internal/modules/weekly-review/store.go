@@ -12,12 +12,13 @@ import (
 )
 
 // The module's records, kept through the port (WeeklyReviewPort.Load and Save): an index of the reviews, newest
-// first; each review whole under its own key; the week the schedule last prepared one for; and the week the owner was
-// last pushed about.
+// first; each review whole under its own key; the week the schedule last prepared one for; the week the owner was last
+// pushed about; and what the meeting's clock did about the newest booked meeting (call.go).
 const (
 	indexKey    = "index"
 	scheduleKey = "schedule"
 	pushedKey   = "pushed"
+	meetingKey  = "meeting"
 	reviewKey   = "review."
 	// keptReviews is how many reviews the index keeps; an older one's record is cleared when it leaves.
 	keptReviews = 26
@@ -134,6 +135,25 @@ func (s records) markWeek(ctx context.Context, key string, id assistantwire.Week
 		Week assistantwire.WeeklyReviewID `json:"week"`
 	}{id})
 	return s.port.Save(ctx, key, raw)
+}
+
+// meeting is what the meeting's clock last did (a zero record when it never did anything).
+func (s records) meeting(ctx context.Context) (meetingRecord, error) {
+	var rec meetingRecord
+	raw, err := s.port.Load(ctx, meetingKey)
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return rec, err
+	}
+	return rec, json.Unmarshal(raw, &rec)
+}
+
+func (s records) putMeeting(ctx context.Context, rec meetingRecord) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return s.port.Save(ctx, meetingKey, raw)
 }
 
 func summaryOf(r assistantwire.WeeklyReview) assistantwire.WeeklyReviewSummary {

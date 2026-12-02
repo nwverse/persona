@@ -24,6 +24,9 @@ type CallRing struct {
 	Title          string                 `json:"title"`           // what the lock screen shows, a few words
 	ConversationID wireids.ConversationID `json:"conversation_id"` // the matter's conversation, where the voice call talks
 	Attempt        int                    `json:"attempt"`         // 1 the first ring, 2 the retry after a missed one
+	// Kind is what the call is about: absent (or urgent) a matter that can't wait, review the weekly review meeting the
+	// owner booked (#19127). The phone names the call by it before it reads the call; one from before it says urgent.
+	Kind UrgentCallKind `json:"kind,omitempty"`
 	// TTL is how many seconds APNs keeps trying to deliver it (0: the relay's default, 30); a phone that was offline
 	// longer is not rung.
 	TTL int `json:"ttl,omitempty"`

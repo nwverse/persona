@@ -18,8 +18,8 @@ const nonBlank = (v: unknown): string | undefined => {
 };
 /** A whole number; anything else (a fraction, a string, too large) takes the default. */
 const whole = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) ? v : undefined);
-/** A rate must be a positive number below a million. */
-const rate = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 1 && v < 1_000_000 ? Math.floor(v) : undefined);
+/** A rate must yield at least one sample per 20 ms frame (50 Hz) and stay below a million. */
+const rate = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 50 && v < 1_000_000 ? Math.floor(v) : undefined);
 
 function target(v: unknown): VoiceTargetInfo | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;

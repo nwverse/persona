@@ -18,7 +18,6 @@ const PAGE_NAMES: Partial<Record<Route["name"], string>> = {
   inbox: "sidebar.nav_inbox",
   "workspace-board": "sidebar.nav_board",
   todos: "sidebar.nav_todos",
-  tasks: "sidebar.nav_tasks",
   routines: "sidebar.nav_routines",
   kb: "sidebar.nav_kb",
   machines: "sidebar.nav_machines",

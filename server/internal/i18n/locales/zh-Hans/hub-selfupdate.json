@@ -98,7 +98,7 @@
   "upgrade_restart_edge": "主机的入口进程无法保护此次数据库更新。请用当前程序重启主机服务，再检查更新。",
   "upgrade_split_node": "计算机服务与主机使用同一个程序。请将该服务切换到独立的 persona-node 程序，或停止并禁用该服务，再更新。",
   "upgrade_install_pg_dump": "主机找不到 pg_dump。请在主机的运行环境中安装 PostgreSQL 客户端工具，再更新。",
-  "upgrade_restore_permission": "主机无法确认能否恢复备份。请确认已安装 pg_restore，并且备份账号能在主数据库服务器上创建数据库。",
-  "upgrade_backup_space": "备份文件夹空间不足或无法确认。请释放磁盘空间，或选择足够容纳数据库的备份文件夹。",
+  "upgrade_restore_permission": "主机无法确认能否恢复备份。请确认已安装 pg_restore 和 psql，并且备份账号能在主数据库服务器上创建和重命名数据库。",
+  "upgrade_backup_space": "主机无法确认数据库备份有足够空间。请在主机上释放磁盘空间，再检查更新。",
   "upgrade_controlled_runner": "此版本需要停止写入并验证备份后迁移数据库。请使用支持该流程的安装程序。"
 }

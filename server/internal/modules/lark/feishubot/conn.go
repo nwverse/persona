@@ -47,6 +47,7 @@ const (
 	minBackoff    = 2 * time.Second
 	maxBackoff    = time.Minute
 	partsLifetime = 10 * time.Second
+	maxParts      = 1024
 )
 
 // Conn is one app's long connection.
@@ -281,15 +282,25 @@ func (c *Conn) once(ctx context.Context) error {
 
 // data handles one data frame (or a part of one) and answers it.
 func (c *Conn) data(ctx context.Context, f *Frame, write func(*Frame) error) {
-	payload := f.Payload
-	if sum := f.headerInt("sum"); sum > 1 {
-		if payload = c.combine(ctx, f.Header("message_id"), sum, f.headerInt("seq"), payload); payload == nil {
-			return
-		}
-	}
 	typ := f.Header("type")
 	if typ != "event" && typ != "card" {
 		return
+	}
+	payload := f.Payload
+	if f.Header("sum") != "" {
+		sum, ok := f.headerInt("sum")
+		if !ok || sum < 1 {
+			return
+		}
+		if sum > 1 {
+			seq, ok := f.headerInt("seq")
+			if !ok {
+				return
+			}
+			if payload = c.combine(ctx, f.Header("message_id"), sum, seq, payload); payload == nil {
+				return
+			}
+		}
 	}
 	c.mu.Lock()
 	c.state.LastEvent = time.Now()
@@ -333,8 +344,11 @@ func (c *Conn) combine(ctx context.Context, id string, sum, seq int, b []byte) [
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil || seq < 0 || seq >= sum {
+	if ctx.Err() != nil || id == "" || sum < 2 || sum > maxParts || seq < 0 || seq >= sum {
 		return nil
+	}
+	if b == nil {
+		b = []byte{}
 	}
 	p := c.parts[id]
 	if p == nil || len(p.bufs) != sum {
@@ -350,7 +364,7 @@ func (c *Conn) combine(ctx context.Context, id string, sum, seq int, b []byte) [
 			delete(c.parts, k)
 		}
 	}
-	var all []byte
+	all := []byte{}
 	for _, part := range p.bufs {
 		if part == nil {
 			return nil

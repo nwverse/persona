@@ -211,6 +211,32 @@ test("/dl/*.gz answers 304 when the client has it", async () => {
   assert.equal(r.status, 412);
 });
 
+test("/dl/*.gz HEAD evaluates conditional request headers without reading the object", async () => {
+  const DL = bucket({ "a/x.gz": "0123456789" });
+  const env = { ASSETS: dlAssets("a"), DL };
+  const head = (headers) => worker.fetch(new Request("https://site.example/dl/x.gz", { method: "HEAD", headers }), env);
+  for (const [headers, want] of [
+    [{ "if-none-match": '"a/x.gz"' }, 304],
+    [{ "if-none-match": 'W/"a/x.gz"' }, 304],
+    [{ "if-none-match": "*" }, 304],
+    [{ "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 304],
+    [{ "if-none-match": '"other"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 200],
+    [{ "if-match": '"wrong"', "if-none-match": '"a/x.gz"' }, 412],
+    [{ "if-match": 'W/"a/x.gz"' }, 412],
+    [{ "if-match": '"a/x.gz"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 304],
+    [{ "if-unmodified-since": "Mon, 30 Nov 2026 00:00:00 GMT" }, 412],
+    [{ "if-unmodified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 200],
+    [{ "if-modified-since": "not-a-date" }, 200],
+  ]) {
+    const r = await head(headers);
+    assert.equal(r.status, want, JSON.stringify(headers));
+    assert.equal(await r.text(), "");
+    assert.equal(r.headers.get("etag"), '"a/x.gz"');
+    if (want === 200) assert.equal(r.headers.get("content-length"), "10", JSON.stringify(headers));
+  }
+  assert.ok(DL.calls.every((c) => c[0] === "head"), "HEAD never reads object bodies");
+});
+
 test("/relay/* returns 503 on invalid RELAY_ORIGIN and 502 on upstream fetch failure", async () => {
   for (const origin of ["not a url", "javascript:alert(1)"]) {
     const r = await worker.fetch(new Request("https://site.example/relay/v1/health"), {
@@ -579,6 +605,83 @@ test("/extensions/icons/<id> returns 502 on mid-stream body failure and rejects 
   const chunkedLarge = await icon();
   assert.equal(chunkedLarge.status, 502);
   assert.equal(await chunkedLarge.text(), "icon too large");
+});
+
+test("/extensions/icons/<id> aborts oversized streamed icons early and catalog refresh cancels non-OK bodies", async () => {
+  edge();
+  let mode = "chunked-stream";
+  let pulled = 0;
+  let iconCancelled = 0;
+  let catalogCancelled = 0;
+  upstream((url) => {
+    if (url.endsWith("persona-extensions.json")) {
+      if (mode === "catalog-error") {
+        const body = new ReadableStream({
+          cancel() {
+            catalogCancelled++;
+          },
+        }, { highWaterMark: 0 });
+        return new Response(body, { status: 502 });
+      }
+      return Response.json(index([entry("github", "GitHub", { icon_url: "https://icons.example/gh.png" })]));
+    }
+    if (mode === "multi-chunk-ok") {
+      const parts = [new Uint8Array([0x89, 0x50, 0x4e, 0x47]), new Uint8Array([0x0d, 0x0a, 0x1a, 0x0a])];
+      let i = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (i < parts.length) controller.enqueue(parts[i++]);
+          else controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    }
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        pulled++;
+        sent++;
+        if (sent <= 10) controller.enqueue(new Uint8Array(200 * 1024));
+        else controller.close();
+      },
+      cancel() {
+        iconCancelled++;
+      },
+    }, { highWaterMark: 0 });
+    const headers = { "content-type": "image/png" };
+    if (mode === "lying-length") headers["content-length"] = "1024";
+    return new Response(body, { headers });
+  });
+  const icon = () => worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+
+  // Chunked icon without Content-Length: stops on chunk 3 (600 KiB > 512 KiB) instead of buffering all 10 chunks (2 MiB).
+  const chunked = await icon();
+  assert.equal(chunked.status, 502);
+  assert.equal(await chunked.text(), "icon too large");
+  assert.equal(pulled, 3, "must stop pulling chunks once cumulative size exceeds 512 KiB");
+  assert.equal(iconCancelled, 1, "oversized streamed icon body must be cancelled");
+
+  // Under-declared Content-Length still enforces the streaming byte cap and cancels upstream.
+  pulled = 0;
+  mode = "lying-length";
+  const lying = await icon();
+  assert.equal(lying.status, 502);
+  assert.equal(await lying.text(), "icon too large");
+  assert.equal(pulled, 3, "must stop pulling chunks even when Content-Length under-declares");
+  assert.equal(iconCancelled, 2);
+
+  // Valid multi-chunk icon is reassembled intact.
+  mode = "multi-chunk-ok";
+  const ok = await icon();
+  assert.equal(ok.status, 200);
+  assert.deepEqual(new Uint8Array(await ok.arrayBuffer()), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+  // Non-OK catalog response cancels its unread body.
+  edge();
+  mode = "catalog-error";
+  const unavailable = await catalog();
+  assert.equal(unavailable.status, 503);
+  assert.equal(catalogCancelled, 1, "non-OK catalog upstream body must be cancelled");
 });
 
 test("the page itself and other /extensions paths are static files", async () => {

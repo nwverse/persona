@@ -287,9 +287,9 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
                 )}
                 <div className="min-w-0">
-                  <h1 className="truncate text-[16px] font-semibold text-ink">{t("tasks-core.title")}</h1>
+                  <h1 className="truncate text-base font-semibold text-ink">{t("tasks-core.title")}</h1>
                   {!kernelUnavailable && cachedList && (
-                    <p className="truncate text-[11.5px] text-ink-3 tabular-nums">
+                    <p className="truncate text-submeta text-ink-3 tabular-nums">
                       {t("tasks-core.subtitle_counts", {
                         open: counts.open,
                         needs_you: counts.needs_you,
@@ -369,14 +369,14 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                         data-selected={selected ? "true" : "false"}
                         onClick={() => setFilter(item.id)}
                         className={cx(
-                          "relative z-[1] flex min-w-0 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[12.5px] font-medium transition-colors whitespace-nowrap",
+                          "relative z-[1] flex min-w-0 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-tree-row font-medium transition-colors whitespace-nowrap",
                           selected ? "text-ink" : "text-ink-2 hover:text-ink",
                         )}
                       >
                         <span className="truncate">{item.label}</span>
                         <span
                           className={cx(
-                            "text-[11px] tabular-nums",
+                            "text-submeta tabular-nums",
                             item.id === "needs_you" && item.count > 0 ? "font-semibold text-attention" : "text-ink-3",
                           )}
                         >
@@ -405,8 +405,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
               ) : kernelUnavailable ? (
                 <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" data-testid="tasks-kernel-off">
                   <Icon name="target" size={24} className="text-ink-3" />
-                  <h2 className="text-[15px] font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
-                  <p className="max-w-xs text-[13px] text-ink-2">{t("tasks-core.kernel_off_body")}</p>
+                  <h2 className="text-[length:var(--chat-body)] font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
+                  <p className="max-w-xs text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <Button tone="primary" size="sm" onClick={() => navigate("/settings?tab=labs")}>
                       {t("tasks-core.open_labs")}
@@ -419,10 +419,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
               ) : listError && !cachedList ? (
                 <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" role="alert" data-testid="tasks-list-error">
                   <Icon name="alertCircle" size={24} className="text-orange" />
-                  <h2 className="text-[15px] font-semibold text-ink">
+                  <h2 className="text-[length:var(--chat-body)] font-semibold text-ink">
                     {managerOffline ? t("tasks-core.offline_title") : t("tasks-core.list_error_title")}
                   </h2>
-                  <p className="max-w-xs text-[13px] text-ink-2">
+                  <p className="max-w-xs text-meta text-ink-2">
                     {managerOffline ? t("tasks-core.offline_body") : errorText(listError)}
                   </p>
                   <Button tone="secondary" size="sm" icon="retry" onClick={refreshList}>
@@ -432,8 +432,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
               ) : visible.length === 0 ? (
                 <div className="flex flex-col items-center gap-2 px-6 py-12 text-center" data-testid="tasks-list-empty">
                   <Icon name="target" size={22} className="text-ink-3" />
-                  <p className="text-[14px] font-medium text-ink">{emptyState().title}</p>
-                  <p className="max-w-xs text-[12.5px] text-ink-3">{emptyState().body}</p>
+                  <p className="text-sm font-medium text-ink">{emptyState().title}</p>
+                  <p className="max-w-xs text-tree-row text-ink-3">{emptyState().body}</p>
                 </div>
               ) : (
                 <>
@@ -458,14 +458,14 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                             <span className="tasks-core-dot" data-tone={tone} aria-hidden="true" />
                             <div className="flex min-w-0 flex-1 flex-col gap-1">
                               <div className="flex items-baseline justify-between gap-2">
-                                <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink">
+                                <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">
                                   {task.title}
                                 </span>
-                                <span className="shrink-0 text-[11.5px] text-ink-3 tabular-nums">
+                                <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                                   {ago(task.updated_at) || formatDate(task.updated_at)}
                                 </span>
                               </div>
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-ink-2">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2">
                                 <span className="tasks-core-pill" data-tone={tone}>
                                   {phaseLabel(task.phase)}
                                 </span>
@@ -515,8 +515,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
           ) : (
             <div className="tasks-core-detail-pane items-center justify-center p-8 text-center" data-testid="tasks-detail-placeholder">
               <Icon name="target" size={28} className="mb-3 text-ink-3" />
-              <p className="text-[14px] font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
-              <p className="mt-1 max-w-xs text-[12.5px] text-ink-3">{t("tasks-core.empty_select_body")}</p>
+              <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
+              <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
             </div>
           )
         )}
