@@ -2196,21 +2196,6 @@ final class AppModel {
         Task { await readiness.refresh(api: api, force: true, modelPick: assistantMain.flatMap { session($0) }?.modelPick) }
     }
 
-    func setAssistantLauncher(_ launcher: String) async {
-        guard let api else { return }
-        do {
-            let st = try await api.setAssistant(launcher: launcher)
-            guard showsPage(of: api) else { return }
-            assistantConfig = st
-            // The main conversation follows the setting (the hub resumes it on this launcher): drop a one-off pick.
-            if let main = assistantMain {
-                assistantLaunchers[main] = nil
-                assistantModels[main] = nil
-            }
-            toast = Toast(String(localized: "Persona will use \(launcher) from the next message"), style: .success)
-        } catch { show(error) }
-    }
-
     /// Settings › Assistant › notify main-chat tasks only in the main chat (#1731). Shown at once, put back if the hub says no; tasks already
     /// started keep how they were made.
     func setMainTasksQuiet(_ on: Bool) async {
@@ -2367,23 +2352,6 @@ final class AppModel {
             assistantConfig = st
         } catch {
             if showsPage(of: api) { assistantConfig?.mainSupervisesOwnTasks = was }
-            show(error)
-        }
-    }
-
-    /// Settings › Meetings (#2981): the role every meeting recording starts with. Shown at once, put back if the hub says no.
-    func setMeetingAttendanceDefault(_ role: MeetingAttendance) async {
-        guard let api else { return }
-        // Before the assistant settings are in, the hub's answer brings them.
-        let was = assistantConfig?.meetingAttendanceDefault
-        assistantConfig?.meetingAttendanceDefault = role.rawValue
-        MeetingAttendanceDefaults.remember(offered: true, role: role)
-        do {
-            let st = try await api.setAssistant(meetingAttendanceDefault: role.rawValue)
-            guard showsPage(of: api) else { return }
-            assistantConfig = st
-        } catch {
-            if showsPage(of: api) { assistantConfig?.meetingAttendanceDefault = was }
             show(error)
         }
     }
@@ -3090,8 +3058,6 @@ final class AppModel {
     func canScrollTerminal(_ group: String) -> Bool { features(group).contains("terminal_scroll") }
     /// The hub takes a tap on a terminal the app drives (terminal_input click) to herdr as a click.
     func canClickTerminal(_ group: String) -> Bool { features(group).contains("terminal_click") }
-    /// The hub takes the whole mouse on a terminal the app drives (terminal_input mouse: press, drag, release, buttons).
-    func canMouseTerminal(_ group: String) -> Bool { features(group).contains("terminal_mouse") }
     /// The hub-level group's socket is up.
     var isLive: Bool { live.state == .connected }
     /// A group's socket is up.
@@ -3152,14 +3118,6 @@ final class AppModel {
     func terminalClick(_ key: SessionKey, column: Int, row: Int) {
         guard canUseTerminal(key) else { return }
         socket(key.group)?.send(["type": "terminal_input", "machine_id": key.machineID, "session_id": key.sessionID, "click": [column, row]])
-    }
-
-    /// The pointer on a terminal the app drives (docs/integrations/terminal.md section 25): action down / up / drag, button left /
-    /// middle / right, at a cell of its screen (0-based), mods herdr's bits (shift 1, ctrl 2, alt 4).
-    func terminalMouse(_ key: SessionKey, action: String, button: String, column: Int, row: Int, mods: Int) {
-        guard canUseTerminal(key) else { return }
-        socket(key.group)?.send(["type": "terminal_input", "machine_id": key.machineID, "session_id": key.sessionID,
-                                 "mouse": ["action": action, "button": button, "at": [column, row], "mods": mods]])
     }
 
     func terminalUnsubscribe(_ key: SessionKey) {
@@ -3323,19 +3281,27 @@ final class AppModel {
 
     /// Starts the chat over from the latest page (the hole was too big, or the transcript was replaced).
     func reload(_ key: SessionKey, shouldApply: (@MainActor () -> Bool)? = nil) async {
-        guard shouldApply?() ?? true, let api = api(key.group) else { return }
+        guard shouldApply?() ?? true, let api = api(key.group) else {
+            if shouldApply?() ?? true { chat(key).clearPendingReload() }
+            return
+        }
+        var applied = false
         #if DEBUG && os(iOS)
         var completed = false
         let store = chat(key)
-        defer {
-            if !completed { ProductionContinuityShadow.shared.failed(.fillFailed, in: store) }
-        }
         #endif
+        defer {
+            if !applied { chat(key).clearPendingReload() }
+            #if DEBUG && os(iOS)
+            if !completed { ProductionContinuityShadow.shared.failed(.fillFailed, in: store) }
+            #endif
+        }
         do {
             let page = try await api.items(key, beforeSeq: nil)
             guard shouldApply?() ?? true else { return }
             let targetStore = chat(key)
             replaceBatch(targetStore, items: page.items, hasMore: page.hasMore, span: page.span)
+            applied = true
             targetStore.applyBranchOverlay(items: page.items, tailBranches: page.tailBranches)
             #if os(iOS)
             pendingSpeechBacklog.remove(key)
@@ -6254,8 +6220,6 @@ final class AppModel {
         pinsStore(k.group)?.togglePin(session: Self.pinKey(session: k))
         if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
     }
-    /// Where a pinned agent sits among its group's pinned agents (the newest pin first).
-    func pinOrder(_ k: SessionKey) -> Int { pinsStore(k.group)?.pins.sessions.firstIndex(of: Self.pinKey(session: k)) ?? 0 }
     func loadPins() async {
         // Every group at once: one hub out of reach held the later ones' pins back by its requests' timeouts (#4705).
         await withTaskGroup(of: Void.self) { tasks in

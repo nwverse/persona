@@ -319,21 +319,21 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 	for _, c := range cands {
 		if c.Launcher != "" {
 			launchers[c.Launcher] = true
+			continue
 		}
 		if c.Spec.Runtime != "" {
 			runtimes[c.Spec.Runtime] = true
+			continue
 		}
-		if c.Launcher == "" && c.Spec.Runtime == "" {
-			if c.Spec.Model != "" {
-				models[c.Spec.Model] = true
+		if c.Spec.Model != "" {
+			models[c.Spec.Model] = true
+		}
+		if c.Spec.Channel != "" {
+			if decl == nil {
+				decl = s.h.ExecDecl(ctx)
 			}
-			if c.Spec.Channel != "" {
-				if decl == nil {
-					decl = s.h.ExecDecl(ctx)
-				}
-				for _, name := range decl.LaunchersForChannel(c.Spec.Channel) {
-					launchers[name] = true
-				}
+			for _, name := range decl.LaunchersForChannel(c.Spec.Channel) {
+				launchers[name] = true
 			}
 		}
 	}
@@ -354,11 +354,15 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 				continue
 			}
 			matched := false
-			if sess.Launcher != "" && launchers[sess.Launcher] {
+			if sess.Launcher != "" {
+				matched = launchers[sess.Launcher]
+			} else if sess.Agent != "" && launchers[sess.Agent] {
 				matched = true
-			} else if sess.Agent != "" && runtimes[sess.Agent] {
+			}
+			if !matched && sess.Agent != "" && runtimes[sess.Agent] {
 				matched = true
-			} else if sess.Model != "" && models[sess.Model] {
+			}
+			if !matched && sess.Model != "" && models[sess.Model] {
 				matched = true
 			}
 			if matched {

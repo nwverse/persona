@@ -48,6 +48,7 @@ type taskDetailRow struct {
 	Brief           *TaskBrief                     `json:"brief,omitempty"`
 	Supervision     *Supervision                   `json:"supervision,omitempty"`
 	Ask             *todoAsk                       `json:"ask,omitempty"`
+	DecisionReview  *decisionReview                `json:"decision_review,omitempty"`
 	Delivery        *TodoDelivery                  `json:"delivery,omitempty"`
 	Check           *TodoCheck                     `json:"check,omitempty"`
 	ResultReport    *taskResultReport              `json:"result_report,omitempty"`
@@ -96,12 +97,7 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	result := taskDetails{
 		Task: s.taskDetailRow(t, ext), Rounds: nonNilSlice(history.Rounds), Results: history.Results, Recap: history.Recap,
-		Decisions: nonNilSlice(decisions), Criteria: []BriefCriterion{},
-	}
-	if t.Brief != nil {
-		result.Criteria = nonNilSlice(briefCriteriaFrom(t.Todo, *t.Brief))
-	} else if t.Supervision != nil {
-		result.Criteria = nonNilSlice(briefCriteriaFrom(t.Todo, TaskBrief{Criteria: t.Supervision.DoneWhen}))
+		Decisions: nonNilSlice(decisions), Criteria: taskCriteria(t.Todo),
 	}
 	if fullRole(r) {
 		if err := s.readTaskRecords(ctx, id, &result); err != nil {
@@ -117,13 +113,24 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, result)
 }
 
+func taskCriteria(t Todo) []BriefCriterion {
+	switch {
+	case t.Brief != nil:
+		return nonNilSlice(briefCriteriaFrom(t, *t.Brief))
+	case t.Supervision != nil:
+		return nonNilSlice(briefCriteriaFrom(t, TaskBrief{Criteria: t.Supervision.DoneWhen}))
+	default:
+		return []BriefCriterion{}
+	}
+}
+
 func (s *Service) taskDetailRow(t listedTodo, ext bool) taskDetailRow {
 	row := taskDetailRow{
 		TaskSummary: s.taskSummary(t), Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID, DoneAt: t.DoneAt,
 		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason,
 		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision, RuntimePhase: t.Phase, WaitState: t.WaitState,
-		Ask: t.Ask, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
+		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
 	if !ext {
 		row.Images = slices.Clone(t.Images)

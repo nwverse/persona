@@ -81,6 +81,11 @@ type Task struct {
 	// A one-off ignores it: checkTask clears it, and the scheduler does not expire a one-off that still has one.
 	Until   time.Time `json:"until,omitempty"`
 	Enabled bool      `json:"enabled"`
+	// WakeOn: a one-off that also runs as soon as someone else writes in a chat (schedule_followup's wake_on,
+	// schedule_wake_on.go). Set by the tool only (an app's edit keeps it); checkTask drops it from a repeating task.
+	WakeOn *taskWakeOn `json:"wake_on,omitempty"`
+	// wakeText is the run's wake_on block (taskWakeText); set on the copy a run is made from, never stored.
+	wakeText string
 	// Push is what of a run reaches the phone (schedule_push.go): "" every run's answer, "asked" only what the run
 	// pushes itself (notify_user). Set where the request has it; a client that leaves it out keeps it (PUT, the old
 	// app's routines PUT, the tools without push).
@@ -101,6 +106,8 @@ type Task struct {
 	RunIf  *routineCheck `json:"run_if,omitempty"`
 	// factsText is the run's facts as the model is given them (briefing.go); set on the copy a run is made from, never stored.
 	factsText string
+	// quietOK: this run may end as nothing to report (schedule_quiet.go); set on the copy a run is made from, never stored.
+	quietOK bool
 	// Contributions belong to this run snapshot and never enter the stored routine.
 	routineContributions []modapi.RoutineContribution
 	// kbDir is the knowledge directory the run's hint names (a daily run with the knowledge base on); set on the copy, never stored.
@@ -129,6 +136,9 @@ type Task struct {
 	ModelRevision  int64  `json:"model_revision,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
 	Effort         string `json:"effort,omitempty"`
+	// Tier names a tier of the model profile in use instead of a launcher and model (schedule_tier.go): each run
+	// resolves it again, as a plan task's tier is. While it is set the task's own launcher / model / effort are empty.
+	Tier string `json:"tier,omitempty"`
 	// Space is the space of the conversation that set it up (e.g. "health", docs/assistant/health.md): a run that starts a conversation
 	// starts it there. "" is the assistant's own.
 	Space string `json:"space,omitempty"`
@@ -351,6 +361,13 @@ type ScheduleRun struct {
 	// Ended: the task reached its end time and was turned off. Not a missed run: it does not count toward the
 	// streak of runs that did not go through, and it ends that streak (schedule_streak.go).
 	Ended bool `json:"ended,omitempty"`
+	// Quiet: the run ended as nothing to report (schedule_quiet.go, #20495): its status stays ok, Summary is its one
+	// line, and it was neither pushed nor left its conversation unread. QuietRev and QuietAt are that conversation's
+	// revision and time at the run's end: while it is still there, it does not read unread (applyQuietRunUnread).
+	Quiet    bool      `json:"quiet,omitempty"`
+	Summary  string    `json:"summary,omitempty"`
+	QuietRev int64     `json:"quiet_rev,omitempty"`
+	QuietAt  time.Time `json:"quiet_at,omitzero"`
 	// of is when the scheduler started this run (the task's LastRun then; "Run now"'s tap): a run that finishes after a
 	// newer one started is history only, it does not overwrite the newer one's status (recordRun).
 	of time.Time
@@ -365,8 +382,81 @@ const (
 	runSkipped = "skipped"
 )
 
-// maxRuns: how much history is kept.
+// maxRuns: how much history is kept overall.
 const maxRuns = 200
+
+// minEnabledRecurringRuns: per-task retention floor for each currently enabled repeating task, so
+// high-frequency patrols cannot evict low-frequency recurring tasks or break streak alerts.
+const minEnabledRecurringRuns = 10
+
+// trimRuns caps runs to maxRuns while preserving up to minEnabledRecurringRuns newest entries per currently
+// enabled repeating task. If many enabled repeating tasks exceed maxRuns together, slots are allocated
+// round-robin by per-task recency rank (newest first). The newest entry (runs[len(runs)-1]) is always kept
+// so callers that append a run can index it at len(runs)-1. Relative chronological order is preserved.
+func trimRuns(runs []ScheduleRun, tasks []Task) []ScheduleRun {
+	if len(runs) <= maxRuns {
+		return runs
+	}
+	enabledRecurring := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		if t.Enabled && t.Repeat != repeatOnce {
+			enabledRecurring[t.ID] = true
+		}
+	}
+	if len(enabledRecurring) == 0 {
+		return slices.Clone(runs[len(runs)-maxRuns:])
+	}
+	keep := make([]bool, len(runs))
+	kept := 0
+	keep[len(runs)-1] = true
+	kept++
+
+	perTask := make(map[string][]int, len(enabledRecurring))
+	for i := len(runs) - 1; i >= 0; i-- {
+		ref := runs[i].RefID
+		if !enabledRecurring[ref] {
+			continue
+		}
+		if list := perTask[ref]; len(list) < minEnabledRecurringRuns {
+			perTask[ref] = append(list, i)
+		}
+	}
+	rankIndices := make([]int, 0, len(perTask))
+	for rank := 0; rank < minEnabledRecurringRuns && kept < maxRuns; rank++ {
+		rankIndices = rankIndices[:0]
+		for _, list := range perTask {
+			if rank < len(list) {
+				rankIndices = append(rankIndices, list[rank])
+			}
+		}
+		if len(rankIndices) == 0 {
+			break
+		}
+		slices.SortFunc(rankIndices, func(a, b int) int { return b - a })
+		for _, idx := range rankIndices {
+			if kept >= maxRuns {
+				break
+			}
+			if !keep[idx] {
+				keep[idx] = true
+				kept++
+			}
+		}
+	}
+	for i := len(runs) - 1; i >= 0 && kept < maxRuns; i-- {
+		if !keep[i] {
+			keep[i] = true
+			kept++
+		}
+	}
+	out := make([]ScheduleRun, 0, kept)
+	for i, r := range runs {
+		if keep[i] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 const (
 	tasksKey     = "assistant.tasks"
@@ -413,6 +503,8 @@ type schedule struct {
 	deletedBy map[string]taskDeletion
 	// limitWait: tests' wait before retrying a run a usage limit stopped (nil: until the reset, limitRetryWait).
 	limitWait func(reset, now time.Time) time.Duration
+	// now: tests' clock override for scheduled-dispatch recovery (nil: time.Now).
+	now func() time.Time
 }
 
 // taskDeletion is who deleted a task: the conversation (session id) whose tool did, at that time.
@@ -546,6 +638,7 @@ func (s *Service) loadSchedule(ctx context.Context) *schedule {
 	}
 	failureNotices.init()
 	sc.tasks, sc.runs, sc.briefFallbacks, sc.failureNotices, sc.loaded = tasks, runs, briefFallbacks, failureNotices, true
+	s.quietRuns.restore(sc.runs) // quiet runs' conversations stay out of Unread across a restart
 	upgraded := slices.Clone(sc.tasks)
 	if upgradeDefaultRoutines(upgraded) {
 		if err := s.saveLocked(sc, upgraded); err == nil {
@@ -622,10 +715,7 @@ func (s *Service) saveScheduleLocked(sc *schedule, tasks []Task, ownerSkips []Sc
 	defer cancel()
 	dropEditedTaskGrants(sc.tasks, tasks)
 	if len(ownerSkips) > 0 {
-		runs := append(slices.Clone(sc.runs), ownerSkips...)
-		if len(runs) > maxRuns {
-			runs = slices.Clone(runs[len(runs)-maxRuns:])
-		}
+		runs := trimRuns(append(slices.Clone(sc.runs), ownerSkips...), tasks)
 		st, ok := s.store().(scheduleSkipStore)
 		if !ok {
 			return errScheduleSave
@@ -757,8 +847,9 @@ func stopsAt(t Task, loc *time.Location) string {
 }
 
 // scheduleHeader is the first line of a run's message (taskPrompt, prompts/assistant/task_run.md) and the notes under it. A patrol told to
-// "schedule the next one with the same prompt" copies them along; they are dropped so they don't pile up.
-var scheduleHeader = lazyre.New(`^(?:⏰[^\n]*（[^\n]*(?:跟进|定时任务)[^\n]*）|（本该[^\n]*）|（(?:Persona|Persona) 会[^\n]*）|（又到时间了[^\n]*）|（这个任务只在你用 notify_user[^\n]*）|（没有变化就立即结束，不做长汇报。）|（Saved state from this scheduled task[^\n]*）|（At the end of this run, if the task state changed,[^\n]*）)\s*`)
+// "schedule the next one with the same prompt" copies them along; they are dropped so they don't pile up. Every note
+// task_run.md can write is listed, the "nothing to report" one (schedule_run_quiet, #20495) too.
+var scheduleHeader = lazyre.New(`^(?:⏰[^\n]*（[^\n]*(?:跟进|定时任务)[^\n]*）|（本该[^\n]*）|（(?:Persona|Persona) 会[^\n]*）|（又到时间了[^\n]*）|（这个任务只在你用 notify_user[^\n]*）|（如果任务说明只在某种情况下才要告诉用户[^\n]*）|（没有变化就立即结束，不做长汇报。）|（Saved state from this scheduled task[^\n]*）|（At the end of this run, if the task state changed,[^\n]*）)\s*`)
 
 func stripScheduleHeader(p string) string {
 	p = strings.TrimSpace(p)
@@ -816,21 +907,42 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		Prompt          string          `json:"prompt"`
 		Title           string          `json:"title"`
 		NewConversation bool            `json:"new_conversation"`
-		Push            *string         `json:"push"`  // left out: a new follow-up pushes every run, one rescheduled keeps its push
+		Push            *string         `json:"push"`  // left out: new recurring defaults to asked, new one-off pushes every run, rescheduled keeps its push
 		Inbox           *string         `json:"inbox"` // left out: a new follow-up puts nothing in the Inbox, one rescheduled keeps its setting
 		Until           json.RawMessage `json:"until"`
 		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string         `json:"launcher"`
-		Model    *string         `json:"model"`
-		Effort   *string         `json:"effort"`
+		Launcher *string `json:"launcher"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
+		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
+		WakeOn   json.RawMessage `json:"wake_on"` // a one-off's: also run on a reply in a chat (schedule_wake_on.go)
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
+	tier := ""
+	if a.Tier != nil {
+		tier = strings.TrimSpace(*a.Tier)
+		if tier != "" {
+			if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+				return "", i18n.Err("assistant-schedule.tier_with_model")
+			}
+			cleared := ""
+			a.Launcher, a.Model, a.Effort = &cleared, &cleared, &cleared // the routine's own go: the tier decides them
+		}
+	}
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
 		return "", err
+	}
+	wakeOn, err := wakeOnArg(a.WakeOn)
+	if err != nil {
+		return "", err
+	}
+	if wakeOn != nil && (a.Every != "" || strings.TrimSpace(a.Cron) != "") {
+		return "", errWakeOnRepeats
 	}
 	if err := s.validateScheduleTodo(ctx, sessionID, a.TodoID); err != nil {
 		return "", err
@@ -892,10 +1004,15 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	if at.Before(now.Add(-time.Minute)) {
 		return "", fmt.Errorf("%s is in the past", at.In(loc).Format("2006-01-02 15:04"))
 	}
+	if wakeOn != nil {
+		if err := s.prepareWakeOn(ctx, wakeOn, now); err != nil {
+			return "", err
+		}
+	}
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort)
 	// A one-off ignores until, even a bad one. An interval task takes it; scheduleOwn applies it when this run is
 	// rescheduling its own task (including a one-off this call turns into an interval).
-	if out, id, ok, err := s.scheduleOwn(ctx, sessionID, a.Title, a.Prompt, prompt, a.At, at, every, rule, push, inbox, a.FreshEachRun, a.Until, a.Launcher, a.Model, a.Effort, a.TodoID, delivery, hasDelivery); ok || err != nil {
+	if out, id, ok, err := s.scheduleOwn(ctx, sessionID, a.Title, a.Prompt, prompt, a.At, at, every, rule, push, inbox, a.FreshEachRun, a.Until, a.Launcher, a.Model, a.Effort, a.TodoID, delivery, hasDelivery, wakeOn); ok || err != nil {
 		if err == nil && id != "" {
 			err = s.setTaskModel(ctx, id, a.Launcher, a.Model, a.Effort)
 		}
@@ -903,7 +1020,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	}
 	space, _ := s.selfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Prompt: prompt, Repeat: repeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", CreatedAt: now.UTC()}
+		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", CreatedAt: now.UTC(), WakeOn: wakeOn}
 	if every > 0 || rule.spec != nil {
 		if rule.spec != nil {
 			t.Repeat, t.Cron, t.At = repeatCron, rule.expr, time.Time{}
@@ -932,6 +1049,8 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	}
 	if push != nil {
 		t.Push = *push
+	} else {
+		t.Push = defaultNewTaskPush(t.Repeat)
 	}
 	if inbox != nil {
 		t.Inbox = *inbox
@@ -968,7 +1087,10 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		return fmt.Sprintf("Scheduled %s every %s, first at %s (%s); %s. It repeats by itself: don't schedule the next run from a run.",
 			t.ID, everyText(every), first.In(loc).Format("01-02 15:04 Mon"), until(first), pushText(t)) + stopsAt(t, loc), nil
 	}
-	return fmt.Sprintf("Scheduled %s for %s (%s); %s.", t.ID, at.In(loc).Format("01-02 15:04 Mon"), until(at), pushText(t)), nil
+	if t.WakeOn != nil {
+		s.wakeOns.kick() // its chat is watched from now on
+	}
+	return fmt.Sprintf("Scheduled %s for %s (%s); %s.", t.ID, at.In(loc).Format("01-02 15:04 Mon"), until(at), pushText(t)) + wakeOnReply(t), nil
 }
 
 // scheduleOwn handles a run scheduling its own next run ("finally use schedule_followup (at=30m, same prompt as this one)
@@ -976,8 +1098,9 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 // follow-up per run. A one-off rescheduled by a relative time becomes a task every that long; one that already
 // repeats stays as it is (a changed prompt is taken). A task deleted while its run was going stays deleted: the run is
 // told so, nothing is scheduled (#4792), unless this conversation deleted it itself (#9090). A one-off given a cron rule (`cron`, zero spec for none) runs on it from now on. ok is false when this conversation's latest run isn't one of the task's
-// (rawPrompt is what was asked, before stripScheduleHeader), or the title and prompt are another task's.
-func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronRule, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, todoID *string, delivery *TaskDelivery, hasDelivery bool) (string, string, bool, error) {
+// (rawPrompt is what was asked, before stripScheduleHeader), or the title and prompt are another task's. A one-off
+// given wakeOn waits for a reply again and stays a one-off; one asked without it no longer waits (schedule_wake_on.go).
+func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, prompt, atArg string, at time.Time, every int, cron cronRule, push, inbox *string, freshEachRun *bool, untilRaw json.RawMessage, launcher, model, effort, todoID *string, delivery *TaskDelivery, hasDelivery bool, wakeOn *taskWakeOn) (string, string, bool, error) {
 	if sessionID == "" {
 		return "", "", false, nil
 	}
@@ -1058,8 +1181,8 @@ func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, 
 		out = fmt.Sprintf("%s「%s」 already repeats (%s); next run %s (%s). Kept its prompt up to date. Don't schedule its next run yourself.",
 			t.ID, t.label(), ruleText(*t, loc), next.In(loc).Format("01-02 15:04 Mon"), until(next))
 	default:
-		// Only within the app's range (checkTask); a longer one stays a one-off.
-		if d, ok := relative(atArg); every == 0 && cron.spec == nil && ok && d >= minEvery*time.Minute && d <= maxEvery*time.Minute {
+		// Only within the app's range (checkTask); a longer one stays a one-off, and so does one waiting for a reply.
+		if d, ok := relative(atArg); every == 0 && cron.spec == nil && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= maxEvery*time.Minute {
 			every = int(d.Minutes())
 		}
 		t.At, t.Enabled = at.UTC(), true
@@ -1081,6 +1204,12 @@ func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, 
 	if freshEachRun != nil && t.Repeat != repeatOnce {
 		t.FreshEachRun = *freshEachRun
 	}
+	if wakeOn != nil && t.Repeat != repeatOnce {
+		sc.mu.Unlock()
+		return "", t.ID, true, errWakeOnRepeats
+	}
+	t.WakeOn = wakeOn.after(previous.WakeOn)
+	out += wakeOnReply(*t)
 	if err := bindScheduleTodo(t, todoID); err != nil {
 		sc.mu.Unlock()
 		return "", t.ID, true, err
@@ -1120,6 +1249,9 @@ func (s *Service) scheduleOwn(ctx context.Context, sessionID, title, rawPrompt, 
 		return "", t.ID, true, err
 	}
 	s.broadcastSchedule()
+	if wakeOn != nil {
+		s.wakeOns.kick()
+	}
 	return out, t.ID, true, nil
 }
 
@@ -1264,6 +1396,9 @@ func (s *Service) describeSchedule(ctx context.Context, space string) string {
 		if t.PageID != "" {
 			b.WriteString(", dashboard " + t.PageID)
 		}
+		if t.waitsForReply(now) {
+			b.WriteString(", or earlier on a reply in " + t.WakeOn.label())
+		}
 		if t.LastStatus != "" {
 			fmt.Fprintf(&b, ", last run %s %s", t.lastShown().In(loc).Format("01-02 15:04"), t.LastStatus)
 		}
@@ -1292,18 +1427,31 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		Cron         string          `json:"cron"`
 		Enabled      *bool           `json:"enabled"`
 		Report       *bool           `json:"report"` // left out: kept
-		Push         *string         `json:"push"`   // left out: a new routine pushes every run, an existing one keeps its push
+		Push         *string         `json:"push"`   // left out: a new routine defaults to asked, an existing one keeps its push
 		Inbox        *string         `json:"inbox"`  // left out: a new routine puts nothing in the Inbox, an existing one keeps its setting
 		Until        json.RawMessage `json:"until"`
 		RunIf        json.RawMessage `json:"run_if"`
 		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string         `json:"launcher"`
-		Model    *string         `json:"model"`
-		Effort   *string         `json:"effort"`
+		Launcher *string `json:"launcher"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
+		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	tier := ""
+	if a.Tier != nil {
+		tier = strings.TrimSpace(*a.Tier)
+		if tier != "" {
+			if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+				return "", i18n.Err("assistant-schedule.tier_with_model")
+			}
+			cleared := ""
+			a.Launcher, a.Model, a.Effort = &cleared, &cleared, &cleared // the routine's own go: the tier decides them
+		}
 	}
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
@@ -1381,7 +1529,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		}
 	}
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort)
-	changesRun := needsOwn || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
+	changesRun := needsOwn || a.Tier != nil || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
 		a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.Report != nil || a.RunIf != nil || a.TodoID != nil || a.PageID != nil || hasDelivery
 	title := strings.TrimSpace(a.Title)
 	requiresOwner := func(t Task) bool {
@@ -1427,6 +1575,16 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 					return "", err
 				}
 			}
+			if tier != "" {
+				if _, err := s.taskTierBinding(ctx, tier, s.taskMachine(ctx, prev)); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	if a.ID == "" && tier != "" {
+		if _, err := s.taskTierBinding(ctx, tier, s.taskMachine(ctx, Task{Space: space})); err != nil {
+			return "", err
 		}
 	}
 	if runIf != nil && !unchangedRunIf {
@@ -1500,6 +1658,8 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 	}
 	if push != nil {
 		t.Push = *push
+	} else if i < 0 {
+		t.Push = defaultNewTaskPush(t.Repeat)
 	}
 	if inbox != nil {
 		t.Inbox = *inbox
@@ -1512,6 +1672,11 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 	}
 	if hasDelivery {
 		t.Delivery = delivery
+	}
+	if a.Tier != nil {
+		t.Tier = tier
+	} else if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+		t.Tier = "" // a launcher, model or effort of its own replaces the tier
 	}
 	if t.PageID != "" {
 		t.Push = pushAsked
@@ -1636,6 +1801,9 @@ func checkTask(t *Task, now time.Time) error {
 	}
 	if t.Repeat != repeatCron {
 		t.Cron = ""
+	}
+	if t.Repeat != repeatOnce {
+		t.WakeOn = nil // only a one-off waits for a reply (schedule_wake_on.go)
 	}
 	switch t.Repeat {
 	case repeatDaily:
@@ -1772,7 +1940,8 @@ func weekdayText(ds []int) string {
 // Run runs what the assistant does on its own until ctx ends: the scheduled tasks, closing finished tasks' agents, the
 // knowledge base.
 func (s *Service) Run(ctx context.Context) {
-	s.running.Store(&ctx)
+	runCtx := ctx
+	s.running.Store(&runCtx)
 	// Everything below is the assistant's own work, not a request: it borrows from the background pool, so a stuck
 	// loop cannot take the connections requests need (#18578). s.running stays unmarked for the work requests start.
 	ctx = db.Background(ctx)
@@ -1791,7 +1960,9 @@ func (s *Service) Run(ctx context.Context) {
 	s.recoverIdleArchiveAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
 	cancel()
-	go s.delayedWaitsRecoveryLoop(ctx)     // usage-limit retries and task receipt rechecks left by the previous manager
+	if !s.restoreDelayedWaits(ctx) {
+		go s.delayedWaitsRecoveryLoop(ctx) // usage-limit retries, pending dispatches and task receipt rechecks left by the previous manager
+	}
 	go s.failedStartBatchRecoveryLoop(ctx) // deferred leader failures, including when every failed to-do is closed
 	go s.taskCloseLoop(ctx)                // the agents of finished tasks (tasks_close.go)
 	go s.projectReviewLoop(ctx)            // owner input and task events to the configured review session (project_review.go)
@@ -1807,6 +1978,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.kbLoop(ctx)                       // the knowledge base (kb.go)
 	go s.kbHistoryLoop(ctx)                // importing chats' older history into it, off by default (kbhistory/history.go)
 	go s.memoryDreamLoop(ctx)              // consolidating assistant memory, off by default
+	go s.mainAutoRotateLoop(ctx)           // archiving idle main chats with a summary handoff, off by default
 	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
 	go s.viewActionLoop(ctx)               // durable card reply outbox
 	go s.pagesLoop(ctx)                    // the taps on pages and the pages' upkeep (pages_actions.go)
@@ -1826,6 +1998,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
+	go s.wakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	s.scheduleLoop(ctx)
 	s.todoViewsStop() // the To-dos view's timers (todo_view_push.go)
 	s.stopIdleArchiveAuditRetry()
@@ -1850,11 +2023,15 @@ func (s *Service) scheduleLoop(ctx context.Context) {
 				s.cleanOrphanPageRoutines(cctx)
 				ccancel()
 			}
-			s.runDue(ctx, now)
-			if next := s.nextDue(ctx, now); !next.IsZero() && next.Sub(now) < wait {
-				wait = max(next.Sub(now), 50*time.Millisecond)
-				if !next.After(now) {
-					wait = time.Second // runDue moves a due task on; one still past could not run (its list was not read): retry, not spin
+			if !s.delayedRestoredDone.Load() && !s.restoreDelayedWaits(ctx) {
+				wait = time.Second
+			} else {
+				s.runDue(ctx, now)
+				if next := s.nextDue(ctx, now); !next.IsZero() && next.Sub(now) < wait {
+					wait = max(next.Sub(now), 50*time.Millisecond)
+					if !next.After(now) {
+						wait = time.Second // runDue moves a due task on; one still past could not run (its list was not read): retry, not spin
+					}
 				}
 			}
 		}
@@ -1947,6 +2124,10 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 			}
 		}
 		if !t.Enabled {
+			continue
+		}
+		if t.continuesSource() && s.directionClearInProgress(ctx, t.MachineID, t.SessionID) {
+			held[t.ID] = now.Add(scheduleIdle)
 			continue
 		}
 		// End time reached: turn it off and record a skip. Do not run, and do not move At.
@@ -2059,8 +2240,26 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 		}
 		kept = append(kept, t)
 	}
+	var pendingDispatches []delayedWait
+	if changed && len(due) > 0 && s.store() != nil {
+		readyAt := s.scheduleNow().UTC()
+		pendingDispatches = make([]delayedWait, len(due))
+		for i, d := range due {
+			pendingDispatches[i] = newScheduledDispatchWait(d.t, d.due, now, readyAt)
+		}
+		if err := s.persistScheduledDispatches(ctx, pendingDispatches); err != nil {
+			s.logf("persist pending scheduled dispatches: %v", err)
+			sc.mu.Unlock()
+			return // none of this batch was consumed: leave it due for the next turn
+		}
+	}
 	if changed {
 		if err := s.saveScheduleLocked(sc, kept, ownerSkips); err != nil {
+			if len(pendingDispatches) > 0 {
+				if cerr := s.cancelUnclaimedScheduledDispatches(context.Background(), pendingDispatches); cerr != nil {
+					s.logf("clean up uncommitted scheduled dispatches: %v", cerr)
+				}
+			}
 			sc.mu.Unlock()
 			return // none of this batch was consumed: leave it due for the next turn
 		}
@@ -2076,8 +2275,16 @@ func (s *Service) runDue(ctx context.Context, now time.Time) {
 		s.snapshotOld()
 	}
 	s.broadcastSchedule()
-	for _, d := range due {
+	for i, d := range due {
 		sc.inflight.Add(1)
+		if len(pendingDispatches) > 0 {
+			w := pendingDispatches[i]
+			go func() {
+				defer sc.inflight.Done()
+				s.runScheduledDispatch(ctx, w, d.t, false)
+			}()
+			continue
+		}
 		go func() {
 			defer sc.inflight.Done()
 			_, _ = s.runTask(d.t, d.due, now, false, false)
@@ -2108,9 +2315,7 @@ func (s *Service) recordRunResult(r ScheduleRun) (string, bool) {
 		return "", false
 	}
 	sc.runs = append(sc.runs, r)
-	if len(sc.runs) > maxRuns {
-		sc.runs = append([]ScheduleRun(nil), sc.runs[len(sc.runs)-maxRuns:]...)
-	}
+	sc.runs = trimRuns(sc.runs, sc.tasks)
 	if i := sc.indexLocked(r.RefID); i >= 0 && (r.of.IsZero() || !sc.tasks[i].LastRun.After(r.of)) {
 		t := &sc.tasks[i]
 		t.ended(r.Status, r.Error, r.of)
@@ -2177,13 +2382,17 @@ func (s *Service) updateRunResultMissing(r ScheduleRun, status, errText string, 
 		}
 		r.Status, r.Error = status, errText
 		sc.runs = append(sc.runs, r)
-		if len(sc.runs) > maxRuns {
-			sc.runs = append([]ScheduleRun(nil), sc.runs[len(sc.runs)-maxRuns:]...)
-		}
+		sc.runs = trimRuns(sc.runs, sc.tasks)
 		i = len(sc.runs) - 1
 	}
 	wasOK := sc.runs[i].Status == runOK
 	sc.runs[i].Status, sc.runs[i].Error = status, errText
+	if r.DeliveryUnknown {
+		sc.runs[i].DeliveryUnknown = true
+	}
+	if r.Ended {
+		sc.runs[i].Ended = true
+	}
 	if j := sc.indexLocked(r.RefID); j >= 0 && (r.of.IsZero() || !sc.tasks[j].LastRun.After(r.of)) {
 		sc.tasks[j].ended(status, errText, r.of)
 	}
@@ -2227,6 +2436,10 @@ func taskMessageSource(t Task) *proto.MessageSource {
 }
 
 func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (proto.Session, error) {
+	return s.runTaskTracked(t, due, now, manual, retried, nil)
+}
+
+func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried bool, dispatch *scheduledDispatchTracker) (proto.Session, error) {
 	policy := taskExecutionPolicyOf(s.hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(context.Background()))
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+policy.wait)
@@ -2331,7 +2544,7 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 	startRun := func(m *Device) {
 		draftHandedOff = true
 		taskRunCompatibilityEvidence(ctx, &run)
-		s.startScheduledRun(run, t, m)
+		s.startScheduledRunTracked(run, t, m, dispatch)
 	}
 	if t.Repeat != repeatOnce {
 		// Refresh the note under the schedule lock after acquiring the send slot.
@@ -2352,6 +2565,7 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 		t.kbDir = s.kb.dir // the hint names where the knowledge base is, not the default
 	}
 	s.prepareRoutineFacts(ctx, &t, time.Now()) // the run's facts, worked out once (north_star.go)
+	t.wakeText = s.taskWakeText(ctx, t)        // what answered in the chat it waited on (schedule_wake_on.go)
 	t, trainingDay := s.workoutPromptNow(ctx, t)
 	if trainingDay != "" {
 		if ref, ok := s.trainingChat(ctx, trainingDay); ok {
@@ -2365,6 +2579,9 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 	}
 	isolateScheduledConversation(&t, s.mayBeMainNow(ctx))
 	s.retargetFormerMainTask(ctx, &t, &run)
+	// Told it may end as nothing to report only where that can hold: not a briefing or a dashboard routine, and not in
+	// the main conversation (nor one that may be it). Its own or a new conversation never is; the tool checks again.
+	t.quietOK = t.mayEndQuiet() && (t.SessionID == "" || !s.mayBeMain(ctx, t.SessionID))
 	// A schedule the owner let start some kinds by itself runs each round in a new conversation of its own whose
 	// context leaves out the live snapshot (schedule_grant.go cleanRound): only such a round may use the grant. Not a
 	// retry: it goes on in the round's conversation, which has its earlier work, and its plans ask.
@@ -2777,6 +2994,10 @@ const runRetryDelay = 3 * time.Minute
 // told; the watcher records it as failed, pushes it, and retries once (the task as it is then, see watchScheduledRun).
 // m is the machine the run went to (nil: none).
 func (s *Service) startScheduledRun(run ScheduleRun, t Task, m *Device) {
+	s.startScheduledRunTracked(run, t, m, nil)
+}
+
+func (s *Service) startScheduledRunTracked(run ScheduleRun, t Task, m *Device, dispatch *scheduledDispatchTracker) {
 	s.sched.mu.Lock()
 	delete(s.sched.waitTold, t.ID) // it runs again: a later wait on the user is news again
 	s.sched.mu.Unlock()
@@ -2796,19 +3017,51 @@ func (s *Service) startScheduledRun(run ScheduleRun, t Task, m *Device) {
 		return
 	}
 	s.registerFailureNoticeRun(t, run) // before the watcher: an earlier pending run orders a later outcome
-	go s.watchScheduledRun(run, t, *m)
+	var watch []scheduledRunWatch
+	if dispatch != nil && dispatch.waitID != "" {
+		dispatch.watching = true
+		watch = []scheduledRunWatch{{waitID: dispatch.waitID, token: dispatch.token}}
+		wctx, cancel := context.WithTimeout(db.Background(context.Background()), 5*time.Second)
+		if err := s.markScheduledDispatchWatching(wctx, dispatch.waitID, dispatch.token, run, m.Name, t.promptRunID, t.quietOK); err != nil {
+			s.logf("mark scheduled dispatch %s watching: %v", dispatch.waitID, err)
+		}
+		cancel()
+	}
+	go s.watchScheduledRun(run, t, *m, watch...)
 }
 
-func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
+func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...scheduledRunWatch) {
 	defer s.takeTaskStateDraft(t.stateRunKey)
 	s.registerFailureNoticeRun(t, run) // a directly watched run (tests, an older path) is ordered too
-	ctx, cancel := context.WithTimeout(context.Background(), runWatchTimeout)
+	var watch scheduledRunWatch
+	if len(opts) > 0 {
+		watch = opts[0]
+	}
+	baseCtx := db.Background(s.runCtx())
+	watchTimeout := watch.timeout
+	if watchTimeout <= 0 {
+		watchTimeout = runWatchTimeout
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, watchTimeout)
 	defer cancel()
-	ended, ran := s.waitTurnEnd(ctx, m.ID, run.SessionID)
+	waitID, waitToken := watch.waitID, watch.token
+	finishWatch := func() {
+		if waitID != "" {
+			if err := s.completeScheduledDispatchWatch(db.Background(context.Background()), waitID, waitToken, run.ID); err != nil {
+				s.logf("finish scheduled watch %s: %v", waitID, err)
+			}
+			waitID = ""
+		}
+	}
+	ended, ran := s.waitTurnEndTracked(ctx, m.ID, run.SessionID, nil, watch.rebuilt)
 	// Its turn ended (or is no longer followed): a later turn there is not its round, and a retry below notes its own.
 	s.endRound(m.ID, run.SessionID, t.ID)
 	if !ended {
+		if baseCtx.Err() != nil {
+			return // manager is shutting down: keep the watching record in delayed_waits for the next manager
+		}
 		s.abandonFailureNoticeRun(t, run) // the existing 30-minute bound is not a success
+		finishWatch()
 		return
 	}
 	text := s.lastTurnAPIError(ctx, m.ID, run.SessionID)
@@ -2837,6 +3090,11 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
 			s.finishTaskStateRun(ctx, t, run, m.ID, failedSession) // may wait for the run's background work
 		}
 		s.finishScheduledTodo(ctx, t, run)
+		if hasSession {
+			if call, quiet := s.quietRunTurn(ctx, m.ID, failedSession); quiet && call.task == t.ID {
+				s.recordQuietRun(run, call, m.ID, failedSession) // nothing to report: quiet in the history (#20495)
+			}
+		}
 		if failureNoticeTracked(t, run) {
 			// NeedsYou and a session that can no longer be read are not completed successes.
 			if hasSession && failedSession.State != proto.StateNeedsYou {
@@ -2845,6 +3103,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
 				s.settleFailureNoticeNeutral(t, run)
 			}
 		}
+		finishWatch()
 		return
 	}
 	full := text
@@ -2865,6 +3124,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
 	case !streak: // the streak notice already said it failed, with this reason
 		s.notifyScheduleFailed(ctx, t, run, &m, text)
 	}
+	finishWatch()
 	if run.Retried {
 		return
 	}
@@ -3165,6 +3425,10 @@ func (s *Service) waitTurnEnd(ctx context.Context, machine, sid string) (ended, 
 }
 
 func (s *Service) waitTurnEndOnReady(ctx context.Context, machine, sid string, onReady func()) (ended, ran bool) {
+	return s.waitTurnEndTracked(ctx, machine, sid, onReady, false)
+}
+
+func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool) (ended, ran bool) {
 	poll := turnPollInterval
 	if s.turnPoll > 0 {
 		poll = s.turnPoll
@@ -3199,9 +3463,18 @@ func (s *Service) waitTurnEndOnReady(ctx context.Context, machine, sid string, o
 			}
 			continue
 		}
+		if rebuilt && c.Starting {
+			idle = 0
+			continue
+		}
 		if !ran {
 			if id, ok := s.lastItemID(ctx, machine, sid); ok && beforeOK && id != before {
 				return true, false
+			}
+			if rebuilt {
+				if idle++; idle >= 2 {
+					return true, false
+				}
 			}
 			continue
 		}
@@ -3363,8 +3636,8 @@ func taskPrompt(t Task, due, now time.Time, loc *time.Location, manual, kb, cont
 	prefix, body := t.promptParts()
 	r := prompts.TaskRun{Label: t.label(), TodoID: t.TodoID, Once: t.Repeat == repeatOnce, Interval: t.Repeat == repeatInterval, Due: due.In(loc),
 		Prompt: body, KBHint: kb && t.calendar() && t.PageID == "", KnowledgeDir: t.kbDir, Continued: continued,
-		PushAsked: t.pushesOnlyAsked() && t.PageID == "", InboxWorthy: t.inboxWorthy(), InboxEvery: t.inboxEvery(),
-		Facts: t.factsText, DirectionTodos: t.directionTodos, State: taskStatePrompt(t), PageHeader: t.pageHeader}
+		PushAsked: t.pushesOnlyAsked() && t.PageID == "", QuietOK: t.quietOK, InboxWorthy: t.inboxWorthy(), InboxEvery: t.inboxEvery(),
+		Facts: t.factsText, DirectionTodos: t.directionTodos, State: taskStatePrompt(t), PageHeader: t.pageHeader, Wake: t.wakeText}
 	if r.Interval {
 		r.Every = everyText(t.EveryMinutes)
 	}
@@ -3396,13 +3669,17 @@ func humanDuration(d time.Duration) string {
 // broadcastSchedule: the list changed. The scheduler re-reads it, the apps are told (event assistant_schedule) and
 // the hub gets the tasks in the snapshot.
 func (s *Service) broadcastSchedule() {
-	select { // the scheduler re-reads the list
-	case s.sched.wakeup() <- struct{}{}:
-	default:
-	}
+	s.wakeSchedule()
 	ctx := context.Background()
 	s.publish(ctx)
 	s.event(ctx, map[string]any{"type": "assistant_schedule"})
+}
+
+func (s *Service) wakeSchedule() {
+	select {
+	case s.sched.wakeup() <- struct{}{}:
+	default:
+	}
 }
 
 // taskViews are the tasks as the snapshot reports them; nil while the schedule can't be read.
@@ -3589,7 +3866,7 @@ func (s *Service) scheduleRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		push, _, err := pushIn(raw)
+		push, hasPush, err := pushIn(raw)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -3636,6 +3913,9 @@ func (s *Service) scheduleRoutes() {
 		t := editTask(Task{ID: "task_" + randomHex(4), CreatedAt: now.UTC()}, in, now)
 		if _, rich := raw["structured_prompt"]; rich {
 			t.PromptSelections = true
+		}
+		if !hasPush {
+			push = defaultNewTaskPush(t.Repeat)
 		}
 		t.SessionID, t.Push, t.Inbox, t.RunIf, t.Delivery = "", push, inbox, runIf, delivery
 		if err := editTaskState(&t, in, raw, now); err != nil {

@@ -158,5 +158,8 @@
   "assistant_data_detail": "プログラムが書いたテキストを、アシスタントの指示とスキル、Agent のプロジェクト背景、受信箱の仕分けと下書きに、サイズ上限の範囲で加えられます。各項目は詳細画面で個別にオフにできます",
   "web_shells_title": "カスタム Web・デスクトップ UI を提供",
   "web_shells_more_title": "追加のカスタム Web・デスクトップ UI を提供",
-  "web_shells_detail": "{names} を選択式の Web / デスクトップ画面シェルとして提供します。インストールだけでは切り替わらず、選択した場合のみ hub と同一オリジンで動作します。いつでも ?shell=builtin で組み込み画面に戻せます"
+  "web_shells_detail": "{names} を選択式の Web / デスクトップ画面シェルとして提供します。インストールだけでは切り替わらず、選択した場合のみ hub と同一オリジンで動作します。いつでも ?shell=builtin で組み込み画面に戻せます",
+  "skills_agents_title": "すべてのコンピュータの Agent にスキルを渡す",
+  "skills_agents_more_title": "すべてのコンピュータの Agent にさらにスキルを渡す",
+  "skills_agents_detail": "Persona が各コンピュータで起動する Agent にも、Persona 自身のスキルと並べて {names} を渡します。公式マーケットのパッケージだけが対象です"
 }

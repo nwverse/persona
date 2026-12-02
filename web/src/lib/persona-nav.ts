@@ -59,7 +59,7 @@ export function firstAndCurrent<T>(list: readonly T[], n: number, isCurrent: (x:
 /** The page entries under Persona, in the sidebar's order (the app's "Assistant" first, then Overview, Inbox, Messages
  *  when enabled in Settings › Messages, and the rest of its drawer). The extensions' pages (nav_page) go right before
  *  "Settings". The enabled feature modules' pages (core/module-host.ts navItems) go right after the page each names (`after`). */
-export const NAV_PAGES = ["home", "inbox", "messages", "starred", "workspace-board", "todos", "routines", "kb", "machines", "terminal", "settings"] as const;
+export const NAV_PAGES = ["home", "inbox", "messages", "starred", "workspace-board", "todos", "tasks", "routines", "kb", "machines", "terminal", "settings"] as const;
 
 /**
  * Where the page goes when another assistant becomes the current one (the sidebar's switcher): a page about one thing
@@ -87,6 +87,8 @@ export function routeAfterSwitch(route: Route): Route | null {
       const { id: _id, ...list } = route;
       return list;
     }
+    case "tasks":
+      return route.id ? { name: "tasks" } : null;
     case "agents":
       return route.id ? { name: "agents" } : null;
     case "extension":

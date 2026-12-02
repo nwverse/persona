@@ -94,11 +94,11 @@ test("X-Forwarded-For is not believed without the right edge secret", async () =
 });
 
 // A fake R2 bucket: objects by key, with the parts of R2's API serveDownload uses.
-function bucket(objects) {
+function bucket(objects, uploaded = new Date("2026-12-01T12:00:00Z")) {
   const meta = (key) => {
     const data = objects[key];
     return {
-      key, size: data.length, httpEtag: `"${key}"`,
+      key, size: data.length, httpEtag: `"${key}"`, uploaded,
       writeHttpMetadata(h) { h.set("content-type", "application/gzip"); },
     };
   };
@@ -109,8 +109,23 @@ function bucket(objects) {
       this.calls.push(["get", key, opts]);
       if (!(key in objects)) return null;
       const m = meta(key);
-      const inm = opts.onlyIf?.get?.("if-none-match");
-      if (inm && inm === m.httpEtag) return m; // no body: the condition did not hold
+      const onlyIf = opts.onlyIf;
+      if (onlyIf?.get) {
+        const im = onlyIf.get("if-match");
+        if (im !== null) {
+          if (im !== "*" && im !== m.httpEtag) return m;
+        } else {
+          const ius = onlyIf.get("if-unmodified-since");
+          if (ius !== null && m.uploaded.getTime() > Date.parse(ius)) return m;
+        }
+        const inm = onlyIf.get("if-none-match");
+        if (inm !== null) {
+          if (inm === "*" || inm === m.httpEtag) return m;
+        } else {
+          const ims = onlyIf.get("if-modified-since");
+          if (ims !== null && m.uploaded.getTime() <= Date.parse(ims)) return m;
+        }
+      }
       let data = objects[key];
       const header = opts.range?.get?.("range");
       if (header) {
@@ -175,8 +190,72 @@ test("/dl/*.gz serves a range so a cut download resumes", async () => {
 
 test("/dl/*.gz answers 304 when the client has it", async () => {
   const DL = bucket({ "a/x.gz": "0123456789" });
-  const r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { "if-none-match": '"a/x.gz"' } }), { ASSETS: dlAssets("a"), DL });
+  const env = { ASSETS: dlAssets("a"), DL };
+  let r = await worker.fetch(new Request("https://site.example/dl/x.gz", { headers: { "if-none-match": '"a/x.gz"' } }), env);
   assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" },
+  }), env);
+  assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-match": '"a/x.gz"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" },
+  }), env);
+  assert.equal(r.status, 304);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-match": '"wrong"', "if-none-match": '"a/x.gz"' },
+  }), env);
+  assert.equal(r.status, 412);
+  r = await worker.fetch(new Request("https://site.example/dl/x.gz", {
+    headers: { "if-unmodified-since": "Mon, 30 Nov 2026 00:00:00 GMT", "if-none-match": '"other"' },
+  }), env);
+  assert.equal(r.status, 412);
+});
+
+test("/dl/*.gz HEAD evaluates conditional request headers without reading the object", async () => {
+  const DL = bucket({ "a/x.gz": "0123456789" });
+  const env = { ASSETS: dlAssets("a"), DL };
+  const head = (headers) => worker.fetch(new Request("https://site.example/dl/x.gz", { method: "HEAD", headers }), env);
+  for (const [headers, want] of [
+    [{ "if-none-match": '"a/x.gz"' }, 304],
+    [{ "if-none-match": 'W/"a/x.gz"' }, 304],
+    [{ "if-none-match": "*" }, 304],
+    [{ "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 304],
+    [{ "if-none-match": '"other"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 200],
+    [{ "if-match": '"wrong"', "if-none-match": '"a/x.gz"' }, 412],
+    [{ "if-match": 'W/"a/x.gz"' }, 412],
+    [{ "if-match": '"a/x.gz"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 304],
+    [{ "if-unmodified-since": "Mon, 30 Nov 2026 00:00:00 GMT" }, 412],
+    [{ "if-unmodified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 200],
+    [{ "if-modified-since": "not-a-date" }, 200],
+  ]) {
+    const r = await head(headers);
+    assert.equal(r.status, want, JSON.stringify(headers));
+    assert.equal(await r.text(), "");
+    assert.equal(r.headers.get("etag"), '"a/x.gz"');
+    if (want === 200) assert.equal(r.headers.get("content-length"), "10", JSON.stringify(headers));
+  }
+  assert.ok(DL.calls.every((c) => c[0] === "head"), "HEAD never reads object bodies");
+});
+
+test("/relay/* returns 503 on invalid RELAY_ORIGIN and 502 on upstream fetch failure", async () => {
+  for (const origin of ["not a url", "javascript:alert(1)"]) {
+    const r = await worker.fetch(new Request("https://site.example/relay/v1/health"), {
+      ASSETS: assets, RELAY_ORIGIN: origin, RELAY_PROXY_SECRET: "s3cret",
+    });
+    assert.equal(r.status, 503, origin);
+    assert.deepEqual(await r.json(), { error: "push relay not configured" });
+  }
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => { throw new TypeError("fetch failed"); };
+    const r = await worker.fetch(new Request("https://site.example/relay/v1/push", { method: "POST", body: "{}" }), {
+      ASSETS: assets, RELAY_ORIGIN: "https://origin.example", RELAY_PROXY_SECRET: "s3cret",
+    });
+    assert.equal(r.status, 502);
+    assert.deepEqual(await r.json(), { error: "push relay unavailable" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("/dl/*.gz is 404 for a missing file or no slot, 405 for other methods", async () => {
@@ -528,6 +607,83 @@ test("/extensions/icons/<id> returns 502 on mid-stream body failure and rejects 
   assert.equal(await chunkedLarge.text(), "icon too large");
 });
 
+test("/extensions/icons/<id> aborts oversized streamed icons early and catalog refresh cancels non-OK bodies", async () => {
+  edge();
+  let mode = "chunked-stream";
+  let pulled = 0;
+  let iconCancelled = 0;
+  let catalogCancelled = 0;
+  upstream((url) => {
+    if (url.endsWith("persona-extensions.json")) {
+      if (mode === "catalog-error") {
+        const body = new ReadableStream({
+          cancel() {
+            catalogCancelled++;
+          },
+        }, { highWaterMark: 0 });
+        return new Response(body, { status: 502 });
+      }
+      return Response.json(index([entry("github", "GitHub", { icon_url: "https://icons.example/gh.png" })]));
+    }
+    if (mode === "multi-chunk-ok") {
+      const parts = [new Uint8Array([0x89, 0x50, 0x4e, 0x47]), new Uint8Array([0x0d, 0x0a, 0x1a, 0x0a])];
+      let i = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (i < parts.length) controller.enqueue(parts[i++]);
+          else controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    }
+    let sent = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        pulled++;
+        sent++;
+        if (sent <= 10) controller.enqueue(new Uint8Array(200 * 1024));
+        else controller.close();
+      },
+      cancel() {
+        iconCancelled++;
+      },
+    }, { highWaterMark: 0 });
+    const headers = { "content-type": "image/png" };
+    if (mode === "lying-length") headers["content-length"] = "1024";
+    return new Response(body, { headers });
+  });
+  const icon = () => worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+
+  // Chunked icon without Content-Length: stops on chunk 3 (600 KiB > 512 KiB) instead of buffering all 10 chunks (2 MiB).
+  const chunked = await icon();
+  assert.equal(chunked.status, 502);
+  assert.equal(await chunked.text(), "icon too large");
+  assert.equal(pulled, 3, "must stop pulling chunks once cumulative size exceeds 512 KiB");
+  assert.equal(iconCancelled, 1, "oversized streamed icon body must be cancelled");
+
+  // Under-declared Content-Length still enforces the streaming byte cap and cancels upstream.
+  pulled = 0;
+  mode = "lying-length";
+  const lying = await icon();
+  assert.equal(lying.status, 502);
+  assert.equal(await lying.text(), "icon too large");
+  assert.equal(pulled, 3, "must stop pulling chunks even when Content-Length under-declares");
+  assert.equal(iconCancelled, 2);
+
+  // Valid multi-chunk icon is reassembled intact.
+  mode = "multi-chunk-ok";
+  const ok = await icon();
+  assert.equal(ok.status, 200);
+  assert.deepEqual(new Uint8Array(await ok.arrayBuffer()), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+  // Non-OK catalog response cancels its unread body.
+  edge();
+  mode = "catalog-error";
+  const unavailable = await catalog();
+  assert.equal(unavailable.status, 503);
+  assert.equal(catalogCancelled, 1, "non-OK catalog upstream body must be cancelled");
+});
+
 test("the page itself and other /extensions paths are static files", async () => {
   for (const p of ["/extensions/", "/extensions", "/extensions/icons/a/b", "/extensions/catalog.json.bak"]) {
     const r = await worker.fetch(new Request("https://site.example" + p), { ASSETS: assets }, {});
@@ -750,4 +906,55 @@ test("localized 404 subrequests ignore the missing URL's validators and ranges",
   } });
   assert.equal(unavailable.status, 404);
   assert.equal(await unavailable.text(), "original missing", "a non-200 error asset is never relabeled as a full 404");
+});
+
+test("localized 404 handling cancels discarded asset response bodies", async () => {
+  const trackedResponse = (text, status) => {
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { response: new Response(stream, { status }), isCancelled: () => cancelled };
+  };
+
+  // Path 1: localized 404 succeeds (200) -> original 404 body must be cancelled.
+  const orig1 = trackedResponse("default 404", 404);
+  const localized1 = trackedResponse("English 404", 200);
+  const res1 = await worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+    fetch: async (req) => new URL(req.url).pathname === "/en/404.html" ? localized1.response : orig1.response,
+  } });
+  assert.equal(res1.status, 404);
+  assert.equal(await res1.text(), "English 404");
+  assert.equal(orig1.isCancelled(), true, "original 404 body should be cancelled when replaced");
+  assert.equal(localized1.isCancelled(), false);
+
+  // Path 2: localized 404 returns non-200 -> discarded notFound body must be cancelled.
+  const orig2 = trackedResponse("original 404", 404);
+  const localized2 = trackedResponse("service error", 503);
+  const res2 = await worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+    fetch: async (req) => new URL(req.url).pathname === "/en/404.html" ? localized2.response : orig2.response,
+  } });
+  assert.equal(res2.status, 404);
+  assert.equal(await res2.text(), "original 404");
+  assert.equal(localized2.isCancelled(), true, "non-200 localized 404 body should be cancelled on fallback");
+  assert.equal(orig2.isCancelled(), false);
+
+  // Path 3: localized 404 fetch rejects -> original 404 body must still be cancelled.
+  const orig3 = trackedResponse("default 404", 404);
+  await assert.rejects(
+    worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+      fetch: async (req) => {
+        if (new URL(req.url).pathname === "/en/404.html") throw new Error("assets unavailable");
+        return orig3.response;
+      },
+    } }),
+    /assets unavailable/,
+  );
+  assert.equal(orig3.isCancelled(), true, "original 404 body should be cancelled when localized fetch throws");
 });

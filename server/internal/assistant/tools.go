@@ -37,7 +37,7 @@ import (
 
 // toolNames are the tools only assistant conversations get; their descriptions and schemas are in prompts/mcp
 // (docs/assistant/prompts.md).
-var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish", "schedule_followup", "schedule_routine", "schedule_state_set", "delete_routine", "list_followups",
+var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish", "schedule_followup", "schedule_routine", "schedule_state_set", "schedule_run_quiet", "delete_routine", "list_followups",
 	"cancel_followup", "list_places", "save_place", "machines_list", "machine_redeploy", "agents_list", "agent_read", "agent_send", "agent_modes", "agent_switch", "agents_switch", "agent_interrupt", "agent_start", "agent_supervise", "agent_transfer", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt", "interaction_answer", "ask_escalate", "inbox_suggest", "inbox_draft",
 	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume", "persona_settings", "secret_run", "skill_import",
 	"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback", "model_profile_capture",
@@ -59,6 +59,9 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	}
 	if s.storeFn.Load() != nil && s.settings(ctx).todosV2On() {
 		tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run"})...)
+	}
+	if s.tasksKernelEnabled(ctx) {
+		tools = append(tools, toolsNamed(taskKernelToolNames)...)
 	}
 	if s.urgentOn(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -304,22 +307,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("notify_user is not available to a dashboard routine; update the dashboard with page patch and Persona handles alerts")
 		}
-		var a struct {
-			Title      string `json:"title"`
-			Body       string `json:"body"`
-			PushLevel  string `json:"push_level"`
-			RelatedKey string `json:"related_key"`
-		}
-		if err := json.Unmarshal(args, &a); err != nil || strings.TrimSpace(a.Title+a.Body) == "" {
-			return "", fmt.Errorf("title and body are required")
-		}
-		// An empty level is passed through, not normalised to P1: with ln mode on the hub decides by conversation
-		// (the main conversation's ordinary notices still interrupt, fleet_link.go pushGradingNotifyLevel); with it off the
-		// hub derives P1 for a NotifyPush anyway (hub/push_grading.go levelFor), so delivery there is unchanged.
-		switch a.PushLevel {
-		case "", assistantwire.LevelP0, assistantwire.LevelP1:
-		default:
-			return "", fmt.Errorf("push_level must be P0 or P1")
+		a, err := parseNotifyUserArgs(args)
+		if err != nil {
+			return "", err
 		}
 		if s.justMeNow(machine, self) {
 			// A Just me turn (meeting_justme.go): no push and no copy anywhere; the text stays in the conversation,
@@ -385,6 +375,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolConversationSend(ctx, self, args)
 	case "schedule_state_set":
 		return s.toolScheduleStateSet(ctx, machine, self, args)
+	case scheduleRunQuietTool:
+		return s.toolScheduleRunQuiet(ctx, machine, self, args)
 	case "list_followups":
 		space, _ := s.knownSpace(ctx, self)
 		return s.describeSchedule(ctx, space), nil
@@ -1352,6 +1344,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
 			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning), nil
 	}
+	if slices.Contains(taskKernelToolNames, name) && s.tasksKernelEnabled(ctx) {
+		return s.toolKernelTask(ctx, machine, self, name, args)
+	}
 	if out, err, ok := s.runModuleTool(ctx, machine, self, name, args); ok {
 		return out, err
 	}
@@ -1869,7 +1864,7 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 			return ActionResult{}, err
 		}
 	}
-	r.Pending, r.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
+	r.Pending, r.ApprovalID, r.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
 	if mine, err := s.sessionReviewAction(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
@@ -2492,4 +2487,29 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 		return nil
 	}
 	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+}
+
+// notifyUserArgs is what notify_user is called with.
+type notifyUserArgs struct {
+	Title      string `json:"title"`
+	Body       string `json:"body"`
+	PushLevel  string `json:"push_level"`
+	RelatedKey string `json:"related_key"`
+}
+
+// parseNotifyUserArgs reads and checks a notify_user call. An empty level is passed through, not normalised to P1: with
+// push grading on the hub decides by conversation (the main conversation's ordinary notices still interrupt,
+// fleet_link.go pushGradingNotifyLevel); with it off the hub derives P1 for a NotifyPush anyway (hub/push_grading.go
+// levelFor), so delivery there is unchanged. The notify judgment evaluation reads the model's calls with it too.
+func parseNotifyUserArgs(args json.RawMessage) (notifyUserArgs, error) {
+	var a notifyUserArgs
+	if err := json.Unmarshal(args, &a); err != nil || strings.TrimSpace(a.Title+a.Body) == "" {
+		return a, fmt.Errorf("title and body are required")
+	}
+	switch a.PushLevel {
+	case "", assistantwire.LevelP0, assistantwire.LevelP1:
+	default:
+		return a, fmt.Errorf("push_level must be P0 or P1")
+	}
+	return a, nil
 }

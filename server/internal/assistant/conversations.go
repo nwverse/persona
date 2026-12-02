@@ -171,11 +171,15 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 		return false, err
 	}
 	if on {
-		_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
-		s.handOverArchivedSide(ctx, id)
+		s.afterConversationArchived(ctx, machine, id)
 	}
 	s.publish(ctx) // the apps get the list with the flag now
 	return true, nil
+}
+
+func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
+	_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
+	s.handOverArchivedSide(ctx, id)
 }
 
 // unarchiveOnSend brings an archived conversation back when something is sent to it (the user from the app,
@@ -290,6 +294,9 @@ type relayMsg struct {
 	// ContinuationDigest binds that instruction to the exact journal occurrence,
 	// not to whichever grant later reuses the interaction ID.
 	ContinuationDigest string `json:"continuation_digest,omitempty"`
+	// ApprovalResultMarker travels beside Text so old journal results and the
+	// body used for relay identity survive upgrades and interrupted delivery.
+	ApprovalResultMarker string `json:"approval_result_marker,omitempty"`
 	// Answer: it answers a request the receiver sent (hopLocked, #7391), so it starts no exchange of its own: what
 	// the receiver sends next costs a hop.
 	Answer bool `json:"answer,omitempty"`
@@ -1214,6 +1221,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 // relayDeliveryText sends cards, notices, supervision messages and answers as written.
 // A message from another conversation says where it comes from.
 func relayDeliveryText(msg relayMsg) string {
+	if msg.ApprovalResultMarker != "" {
+		return msg.ApprovalResultMarker + "\n" + msg.Text
+	}
 	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
 		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == extensionEventTool {
 		return msg.Text
@@ -1390,7 +1400,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		} else if list[i].Assistant && list[i].Cwd == "" && list[i].Space == "" {
 			placeholders[i] = s.isLogicalOfflineRow(list[i])
 		}
-		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID)
+		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID) || s.directionClearInProgress(context.Background(), machine, list[i].SessionID)
 	}
 	b := &s.relays
 	b.mu.Lock()
@@ -1452,6 +1462,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		if i < 0 {
 			held[id] = wait
 			continue
+		}
+		if c.Status == proto.StatusBlocked && b.st.Queue[id][i].Continuation {
+			continue // The runtime may still be holding the original request.
 		}
 		last, stuck := b.stuck[id]
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
@@ -2294,7 +2307,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Queued for %q: %d %s in the last %d minutes already (at most %d). It goes in at about %s (in %d min), once, after what waits before it (%d waiting); no need to send it again.%s",
 			name, adm.count, adm.what, int(relayWindow.Minutes()), adm.limit, at.Format("15:04"), int(math.Ceil(time.Until(msg.Due).Minutes())), n, back), nil
 	}
-	if running := c.Status == proto.StatusWorking || c.Starting; running || s.relayWaits(c.SessionID, msg) {
+	if running := c.Status == proto.StatusWorking || c.Starting; running || s.relayWaits(c.SessionID, msg) || s.directionClearInProgress(ctx, c.MachineID, c.SessionID) {
 		n := s.queueRelay(c.SessionID, msg)
 		if n > 0 {
 			fanoutAccepted = true

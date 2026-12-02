@@ -63,6 +63,8 @@ import { useSidebarTransition, type MacContourDriver, type SidebarMode } from ".
 import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
+import { ShellLive } from "./core/ShellSlots";
+import { IncomingCallHost } from "./views/assistant/IncomingCallHost";
 import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
@@ -88,6 +90,9 @@ connectModuleHub(getState, subscribe);
 // The sign-in page is only for a browser that isn't signed in yet (#4603): every load after that would carry it on the
 // first screen for nothing. Its chunk (and its words, the login namespace) loads when it is drawn.
 const Login = lazyPage(() => import("./views/Login").then((m) => m.Login));
+// the folded sidebar unfolding over the page while the pointer rests on the rail (views/SidebarPeek.tsx)
+// (fetched when a pointer first comes onto the rail, which a peek has to rest on anyway; the idle tier has no room)
+const SidebarPeek = lazyPage(() => import("./views/SidebarPeek").then((m) => m.default));
 const AgentsView = lazyPage(() => import("./views/agents/AgentsView").then((m) => m.AgentsView), { routes: ["agents"] });
 const AgentArchives = lazyPage(() => import("./views/agents/AgentArchives").then((m) => m.AgentArchives), { routes: ["agent-archives"] });
 const CompareRuns = lazyPage(() => import("./views/CompareRuns").then((m) => m.CompareRuns), { routes: ["compare"] });
@@ -112,6 +117,7 @@ const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m)
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TodosView = lazyPage(() => import("./views/Todos").then((m) => m.TodosView), { routes: ["todos"] });
+const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
 // an address that is no page (lib/router.ts "not-found"): loaded only by one
 const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound));
 // Keep the shortcut palette warm. The new-agent dialog loads only when opened.
@@ -498,6 +504,14 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const a11y = drawerA11y(narrow, drawer);
   // folded to its icons on a wide screen (⌘⌥B, kept in this browser); a narrow screen keeps the full drawer
   const rail = !narrow && sidebarRail(layout);
+  const [peek, setPeek] = useState(false);
+  if (peek && !rail) setPeek(false);
+  // folded away by a press or Esc while the pointer is on the rail: it unfolds again only once the pointer has left it
+  const peekMuted = useRef(false);
+  const onPeek = useCallback((on: boolean) => {
+    if (!on) peekMuted.current = false;
+    else if (!peekMuted.current) setPeek(true);
+  }, []);
   const macChrome = useMacChromeMode();
   const macWindowed = macChrome === "windowed" && !narrow;
   const sidebarMode: SidebarMode = rail ? "rail" : sidebarShown(layout) ? "expanded" : "hidden";
@@ -607,7 +621,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "", extensionPicked ?? undefined)?.title;
   const title =
     inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title")
-      : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? route.space : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings")
+      : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? route.space : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
 
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
@@ -679,6 +693,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       break;
     case "todos":
       main = <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />;
+      break;
+    case "tasks":
+      main = <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
       break;
     case "agents":
       main = <AgentsView key={route.id ?? ""} id={route.id} onToggleSidebar={toggle} />;
@@ -786,8 +803,15 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
                   : "w-full",
             )}
           >
-            <SidebarRail route={route} onSearch={() => openPalette("jump")} onNewAgent={openNewAgent} hideCollapse={macWindowed} />
+            <SidebarRail route={route} onSearch={() => openPalette("jump")} onNewAgent={openNewAgent} hideCollapse={macWindowed} onPeek={onPeek} />
           </div>
+        )}
+        {rail && peek && !sidebarAnimating && (
+          <Suspense fallback={null}>
+            <SidebarPeek onClose={(muted) => { peekMuted.current = muted; setPeek(false); }}>
+              <Sidebar route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+            </SidebarPeek>
+          </Suspense>
         )}
         {!narrow && !rail && sidebarShown(layout) && <SidebarResize column={sidebarId} />}
       </div>
@@ -819,6 +843,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             </Button>
           </div>
         )}
+        {/* a narrow screen has no sidebar on screen: what a module keeps live away from its page is a strip over it (#20622) */}
+        {narrow && <ShellLive place="top" />}
         <Collapse open={conn !== "online" && loaded && !offline} lazy unclipped className="shrink-0">
           <div className="flex justify-center px-4 pt-2 pb-1">
             <ConnectionPill />
@@ -833,6 +859,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       {macBay && <MacBayTools bay={macBay} onSearch={() => openPalette("jump")} />}
       <SidebarRowHoverHost />
       <SidePanelHost />
+      {/* an urgent call ringing this page (#20818): nothing until one does */}
+      <IncomingCallHost />
       {paletteOpened && (
         <OverlayBoundary open={palette.open} onClose={closePalette}>
           <Suspense fallback={null}>

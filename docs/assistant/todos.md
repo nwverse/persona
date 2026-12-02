@@ -1796,7 +1796,7 @@ Task Workspace serves people coordinating multiple Agent tasks. It starts off. D
 (#19908), a manager loads it on restart when `tasks_kernel` is on and the standard `modules.enabled` list includes
 `task-workspace`. The manager announces `module.task-workspace` while loaded.
 
-The Hub forwards these full-device routes to the selected manager, or to the default manager when none is selected.
+The Hub forwards these full-device routes to the selected manager. Reads use the default manager when none is selected.
 A connected manager with the module off returns 404 for every route under `/api/v1/modules/task-workspace`.
 
 | Request | Response |
@@ -1817,8 +1817,81 @@ personal reminder fields. The flat Core task list and the legacy to-do list have
 
 Filters combine and the counts and folding reflect the matches. Invalid Stale values return `400`.
 
-The manager migration adds `tw_attention_prefs` for a future workspace digest window. The table starts empty.
-The existing Assistant settings continue to govern notifications, and legacy to-do clients keep using the same ledger.
+### Workspace configuration
+
+Paths below are relative to `/api/v1/modules/task-workspace`. Configuration writes and repository previews require
+an explicit manager in `X-Persona-Manager` or the `manager` query parameter. If a request sends both, they must agree.
+
+| Request | Configuration |
+| --- | --- |
+| `GET /directions`, `GET /directions/{id}` | List directions or read one, including its notes and `notes_at` revision. |
+| `POST /directions` | Create an outside direction with `name` and `project`. The optional `machine_id` and `session_id` refer to an Agent on this manager. |
+| `PUT /directions/{id}/name`, `PUT /directions/{id}/notes`, `POST /directions/{id}/end` | Rename, replace notes, or end a direction. A notes edit sends the `notes_at` it read. Use an empty `notes` string to clear and `null` for the revision when there were no notes. A stale edit returns `409` with the current notes and revision. |
+| `GET /repositories`, `GET /repositories/{id}`, `GET /repositories/providers` | Read the manager's catalog, one binding, or the available providers. The catalog includes saved references awaiting verification. |
+| `POST /repositories/preview`, `POST /repositories`, `PUT /repositories/{id}` | Preview, create, or update a binding with the existing repository settings fields. Preview normalizes the identity. Saving applies the catalog's existing verification rules. |
+| `DELETE /repositories/{id}`, `POST /repositories/{id}/restore` | Remove a binding and return an undo `receipt`. Send it to restore the binding within ten minutes. |
+| `GET /workspace-profiles`, `PUT /workspace-profiles` | Read or patch this manager's workspace rules and `task_workspace_preference`. The response includes saved rules, effective rules, system defaults, and the naming version. A `null` rule restores the default. |
+| `GET /attention-prefs`, `PUT /attention-prefs` | Read or save `digest_window_minutes`. Valid values are 0, 30, 60 and 120. Zero turns grouping off. |
+
+The direction book, repository catalog, and workspace naming settings are shared with the compatibility routes
+under `/api/v1/assistant`. Saved task plans and running workspace operations still use their original snapshots.
+
+The digest reads the existing Assistant preference until the first workspace save. From that point, the single
+`tw_attention_prefs` row is authoritative. The compatibility settings route reads and writes that same value.
+The notification gate honors it after a restart with Task Workspace off, subject to the existing `todos_v2`
+switch and notification exemptions. Quiet hours and the other to-do preferences keep using Assistant settings.
+
+The `workspace_directions`, `workspace_repositories`, `workspace_profiles`, and `workspace_attention_prefs` tools
+are available when the module loads. Assistant sessions with tool discovery defer all four by default. The tools
+inspect the same manager's saved configuration and use the existing owner confirmation cards for changes.
+
+### Workspace orchestration
+
+Paths are relative to `/api/v1/modules/task-workspace`. Writes require an explicit manager, as for workspace
+configuration. The commands use the same task ledger and topology rules as the legacy routes. The module's switch
+controls these routes independently of the legacy To-dos v2 switch.
+
+| Request | Response |
+| --- | --- |
+| `GET /hierarchy/{task_id}` | Read the task's `part_of` and immediate child IDs. An empty `part_of` identifies a root. |
+| `PUT /hierarchy/{task_id}`, `DELETE /hierarchy/{task_id}` | Set `part_of` to the given parent ID or detach the task. A move preserves the task's children, direction ownership, and prerequisites. The manager refuses cycles. |
+| `POST /tasks/{id}/split` | Create one to twenty `children` on the source task in a single transaction. `after_indices` are zero-based positions in that request. The command can move active blockers and copy repository links as references. A retry with the same split reuses the child IDs. |
+| `POST /tasks/{id}/merge` | Transfer a `source_id` into the target. The command moves the child relations and transfers links, blockers, and decisions before closing the source in the same transaction. Merging a source with an active Agent requires the explicit `force_with_active_agent` option. |
+| `GET /write-conflicts` | Project overlapping write scopes from the current saved plan assignments for open tasks. Supply `task_id` to see only pairs involving that task. A parallel override can allow a static overlap. Shared changed files still call for serial work. |
+| `GET /mergetrain` | Read the queue and positions of open delivery PRs from saved observations. The historical `auto_merge` policy label identifies an approved PR. Reading the queue only reports those facts. |
+
+`workspace_hierarchy_get`, `workspace_hierarchy_set`, `workspace_split`, `workspace_merge`,
+`workspace_write_conflicts`, and `workspace_merge_train` use these same commands and projections. Assistant
+sessions with tool discovery defer all six by default. In `workspace_hierarchy_set`, an empty `part_of` detaches
+the task. Both legacy split and merge tools remain available under the To-dos v2 switch.
+
+### Workspace governance and causal trace
+
+These routes serve people coordinating several Agent tasks. They use the owner credentials and manager selection
+described above. Paths are relative to `/api/v1/modules/task-workspace`.
+
+| Request | Response |
+| --- | --- |
+| `GET /decisions/groups` | Group decisions currently awaiting the owner by shared blocker, PR, parent, or reason in the same direction or project. A question without a shared cause gets its own group. `total_pending` counts eligible task decisions. Each item includes `task_id`, `ask_id`, `asked_at`, and the question with its answer options. |
+| `POST /decisions/batch` | Submit 1 to 50 `items` with `task_id`, either `option` or `reply`, and both `expected_ask_id` and `expected_asked_at` from the question shown. The response reports `succeeded`, `failed`, and `results` in request order. |
+| `POST /reorganize` | Move one or more `ids` to a parent or direction using the existing topology command. An empty `part_of` or `direction_id` clears that field. `include_children` extends the direction change to descendants. `transfer_supervision` can hand supervision to an active direction lead. The receipt lists updated rows and any transferred IDs. |
+| `POST /retitle` | Apply the existing cleanup of old task titles copied from their prompts. `dry_run=1` previews the proposed names. The `todos` array reports each `id`, `old_title`, and `new_title`. |
+| `GET /tasks/{id}/trace` | Read the task's Core lifecycle events and their recorded causes. `nodes` are identified by `kind` and `id`. An `edges` entry links its `cause` to the event at the zero-based `event_index` of `task_id`. |
+
+Batch decisions validate the two fields for each item against the current Core ask. A refused item carries an `error`
+with a status, message, and a code when available. A missing field returns `ask_fence_required`. A replaced or
+answered question returns `ask_stale`. Refresh the question before asking for a new answer. `send_in_doubt` means
+the answer may already have reached the Agent. Check the task before retrying. An `ok` receipt means Core settled
+the question and handled any delivery or hand-off.
+
+The trace follows task causes upstream within the selected manager for up to eight task links. The response retains
+each recorded edge, including links to a task already visited. A non-task cause or deleted task appears as a reference
+without events. `truncated` indicates there are further tasks beyond the depth limit. The module builds the trace from
+Core timelines on request.
+
+`workspace_decision_groups`, `workspace_decisions_batch`, `workspace_reorganize`, `workspace_retitle`, and
+`workspace_task_trace` use the same operations. Sessions with tool discovery defer all five by default. Tool writes
+use the owner's confirmation card. Reads and retitle previews run as soon as requested.
 
 ## Calendar
 
@@ -1942,7 +2015,7 @@ conflicts. Write-scope advisories use the current saved plan bindings for open t
 | --- | --- | --- |
 | `todo_list` | Open to-dos and failed starts by default, earliest due first (none last), filtered by state, due before / after, overdue, with or without agents, project, words | — |
 | `todo_get` | One in full: notes, agents, the task it is, its pending user decision and decisions in force | — |
-| `todo_create` | `title`, `notes`, `due` (a day, a moment in the user's time zone or RFC 3339, `2h` / `3d`), `remind` (a moment, not past), `priority`, `project`, `part_of`, `after` ("Requests in pieces"); an open to-do with the same title and due date is returned instead of made twice | No |
+| `todo_create` | `title`, `notes`, `due` (a day, a moment in the user's time zone or RFC 3339, `2h` / `3d`), `remind` (a moment, not past), `priority`, `project`, `part_of`, `after` ("Requests in pieces"). An open to-do with the same title, due date, kind and project is returned on retry. A different requested parent is reported as a conflict. | No |
 | `todo_update` | Title, notes, due, remind, priority, project, `part_of`, `after`; `""` / `[]` clears | No |
 | `todo_complete` / `todo_reopen` | Mark done / open again | Only for a task, or a to-do agents work on (completing closes its agents) |
 | `todo_delete` | Delete for good | Always |
@@ -2422,7 +2495,9 @@ These routes require full credentials for extension access, like machine worktre
 removal. The extension scopes for to-do metadata and naming plans do not grant physical worktree access.
 
 The assistant's `todo_workspace` tool exposes inspect, prepare, cancel and cleanup with the same
-contract. Preparation and cleanup never start an Agent or change task stage. Missing support returns
+contract. Cancel and cleanup require an explicit `operation_id`. If it is missing, the tool includes
+the current operation ID when available so the caller can name its intended target. Preparation and
+cleanup never start an Agent or change task stage. Missing support returns
 `unsupported`; it never falls back to engine creation. Errors carry code, stage, operation, repository,
 path and available actions; partial results remain in the operation record. Raw Git stderr and embedded
 credentials are not returned. Default refs are discovered from remote HEAD and fetched on the Node;
@@ -2490,6 +2565,12 @@ the launch use lock and start the session at the container root. Pass
 launch directly into an existing saved or prepared `container` workspace (a
 non-container `root` plan is rejected). The `new`, `existing` and `none` choices
 remain available. A capable Node prepares an isolated `new` workspace.
+
+Continuing or re-dispatching a to-do with `workspace: "new"` on a different computer requires
+a clean source checkout and confirmed release of every prior use. The Manager checks the original
+Node and reserves a separate workspace on the destination. The original checkout stays on disk and
+its operation remains available for inspection and explicit cleanup. The move is refused if the
+original Node cannot confirm the checkout's identity, cleanliness and lack of active owners.
 
 For an owner starting a to-do directly, including one created by hand, use
 `POST /api/v1/todos/{id}/backend-workspace/start`. Send `operation_id`,

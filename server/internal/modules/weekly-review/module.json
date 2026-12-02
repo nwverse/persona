@@ -14,5 +14,5 @@
     "GET /api/v1/weekly-review/settings",
     "PUT /api/v1/weekly-review/settings"
   ],
-  "background_jobs": ["weekly-review"]
+  "background_jobs": ["weekly-review", "weekly-review-meeting"]
 }

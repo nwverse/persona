@@ -39,8 +39,10 @@ import { cardState } from "../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../lib/pins";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { recentConversations } from "../lib/conversation-origins";
+import { groupConversationsByPinnedTags } from "../lib/conversation-tag-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
+import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { countsLabel, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
 import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection, type SidebarDirectionEntry } from "./SidebarDirections";
 import { conversationPage } from "../lib/conversation-page";
@@ -65,7 +67,6 @@ import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog } from "./chat/Ses
 import { AGENT_ARCHIVES_FEATURE } from "../lib/agent-archives";
 import { AgentRowMenu, MarkSeenDialog as MarkSeenDialogContent, NodeMenu, SpaceMenu } from "./AgentMenus";
 import { SPACE_CLOSE_FEATURE } from "../lib/close-space-request";
-import { SidebarUsage as SidebarUsageContent } from "./UsageBars";
 import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
 import { useSidebarTerminals } from "../lib/sidebar-terminals";
@@ -73,7 +74,7 @@ import { usePanes } from "../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../lib/terminals";
 import type { LinkTargetSpace } from "./LinkTodoDialog";
 import { lazyDialog } from "./LazyOverlay";
-import { lazyPage } from "../lib/lazy-page";
+import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
 import { FoldScope, useFolded } from "../lib/use-folded";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { AGENTS_FOLD, onGrouping, pagedAgentList, PREVIOUS_GROUPING_KEY } from "../lib/sidebar-api";
@@ -106,6 +107,7 @@ import { AssistantSwitcher } from "./AssistantSwitcher";
 import { sidebarPending } from "./sidebar-pending";
 import { usePendingWorkSessions } from "./sidebar-pending-sessions";
 import { useMainWaiting } from "./assistant/use-main-waiting";
+import { ShellLive } from "../core/ShellSlots";
 // Declared in the files split out of this one; re-exported so the files that import them from here stay as they are.
 export { useNavPages, type NavPage } from "./SidebarParts";
 export { AgentRow, PersonaRow, SessionRow, ShellRow } from "./SidebarRows";
@@ -117,25 +119,30 @@ export { SidebarRail } from "./SidebarRail";
 // loads. A chunk that will not load is reported, and the next mount asks again.
 const HerdrNoticesContent = lazyPage(() => import("./agents/HerdrNotices").then((m) => m.HerdrNotices));
 const SidebarSpacesLazy = lazy(() => import("./SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
-export const HerdrNotices = memo(function HerdrNotices() {
-  const [ready, setReady] = useState(HerdrNoticesContent.ready);
-  useEffect(() => {
-    if (ready) return;
-    let live = true;
-    HerdrNoticesContent.preload().then(
-      () => live && setReady(true),
-      (error: unknown) => reportBoundary(error, "herdr_notices", isChunkError(error)),
-    );
-    return () => {
-      live = false;
-    };
-  }, [ready]);
-  return ready ? <HerdrNoticesContent /> : null;
-});
+/** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
+function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
+  return memo(function DrawnWhenIn() {
+    const [ready, setReady] = useState(Content.ready);
+    useEffect(() => {
+      if (ready) return;
+      let live = true;
+      Content.preload().then(
+        () => live && setReady(true),
+        (error: unknown) => reportBoundary(error, report, isChunkError(error)),
+      );
+      return () => {
+        live = false;
+      };
+    }, [ready]);
+    return ready ? <Content /> : null;
+  });
+}
+export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
 
 // Skip parent pushes with unchanged props; each leaf still receives its own state and subscription updates.
 const HubNoticeLine = memo(HubNoticeLineContent);
-const SidebarUsage = memo(SidebarUsageContent);
+// The usage card (#2432) draws nothing until a reading is in, so its code waits off the first screen too (#20767).
+const SidebarUsage = drawnWhenIn(lazyPage(() => import("./UsageBars").then((m) => m.SidebarUsage)), "sidebar_usage");
 const LinkTodoDialog = memo(lazyDialog(() => import("./LinkTodoDialog").then((m) => m.LinkTodoDialog)));
 // All Persona chats as a panel beside the sidebar, from its own chunk on the first open
 const AllChatsPopover = lazyDialog(() => import("./assistant/AllChatsPopover").then((m) => m.AllChatsPopover));
@@ -143,6 +150,8 @@ const BotmuxModeChip = lazy(() => import("./BotmuxModeChip"));
 // Menus and edit controls load on intent; the ordinary sidebar keeps its first-screen budget (#12017).
 const ConversationRowMenu = lazy(() => import("./ConversationRowMenu"));
 const SidebarConversationArrange = lazy(() => import("./assistant/SidebarConversationArrange"));
+const SidebarTagGroups = lazy(() => import("./SidebarTagGroups"));
+const SidebarTagGroupsEditor = lazy(() => import("./assistant/SidebarTagGroupsEditor"));
 const ClearSeenButton = lazy(() => import("./agents/ClearSeenButton"));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
 
@@ -402,10 +411,20 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = useRecentCount();
   const ownChats = recentConversations(allConversations, assistant?.main, leaders, assistant?.background_supervisor, assistant?.recent_task_chats === true, assistant?.conversation_order);
+  const tagFiltersSupported = assistant?.conversation_tag_filters !== undefined;
+  const tagFiltersCustomized = Array.isArray(assistant?.conversation_tag_filters);
   const [arranging, setArranging] = useState(false);
+  const [editingTagGroups, setEditingTagGroups] = useState(false);
   // the newest few (the setting's count); the rest are one click away under All chats, with its count: no Show more
-  // row repeating what that row says
-  const recent = ownChats.slice(0, recentCount);
+  // row repeating what that row says. When pinned tag groups are on, pinned-tag chats render in their groups while
+  // ungrouped chats stay capped to recentCount, so header counts only see rows actually drawn in the sidebar.
+  const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
+    () => groupConversationsByPinnedTags(ownChats, assistant?.conversation_tag_filters),
+    [ownChats, assistant?.conversation_tag_filters],
+  );
+  const hasPinnedTags = pinnedTagGroups.length > 0;
+  const recent = useMemo(() => ungroupedChats.slice(0, recentCount), [ungroupedChats, recentCount]);
+  const { isFolded: isTagGroupFolded, toggle: toggleTagGroup } = useTagGroupFolds(pinnedTagGroups, activeKey);
   const plans = useFeed((s) => s.plans);
   useEffect(() => { if (active && assistant?.main) void loadFeed(assistant.main); }, [active, assistant?.main, manager]);
   const counts = useMemo(() => {
@@ -421,7 +440,13 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const onConvMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at })), []);
   const onMainMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, main: true })), []);
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
-  const [personaFolded, togglePersona] = useFolded("persona", false, { holds: activeKey === "history" || activeKey === "j:new" || directions.some((d) => activeKey === `j:${d.id}`) || recent.some((c) => activeKey === `j:${c.session_id}`) });
+  const [personaFolded, togglePersona] = useFolded("persona", false, {
+    holds: activeKey === "history"
+      || activeKey === "j:new"
+      || directions.some((d) => activeKey === `j:${d.id}`)
+      || pinnedTagGroups.some((g) => g.items.some((c) => activeKey === `j:${c.session_id}`))
+      || recent.some((c) => activeKey === `j:${c.session_id}`),
+  });
   // 最近 folds on its own too (#6228): the choice is kept in this browser, and it opens by itself while it holds the
   // open conversation, so folding never hides where a message lands. The Agents block's Recent uses another key.
   const [recentFolded, toggleRecent] = useFolded("recent-chats", false, { holds: recent.some((c) => activeKey === `j:${c.session_id}`) });
@@ -430,8 +455,15 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // which the seen outbox already holds seen (lib/store.ts holdSeen), so a chat just opened is not counted
   // A pinned direction counts through its conversation; an external one (#12557) has no chat row, so no Unread mark.
   const unreadPinned = directions.filter((d) => d.conversation !== undefined && unreadShown(d.conversation)).length;
+  const unreadPinnedTags = pinnedTagGroups.reduce((n, g) => n + g.items.filter(unreadShown).length, 0);
   const unreadRecent = recent.filter(unreadShown).length;
-  const leaderTotal = visibleSectionCounts(counts, directions.map((d) => d.id), recentFolded ? [] : recent.map((c) => c.session_id));
+  const unreadDrawn = unreadPinned + unreadPinnedTags + unreadRecent;
+  const visibleChatIds = [
+    ...pinnedTagGroups.flatMap((g) => (isTagGroupFolded(g.tag) ? [] : g.items.map((c) => c.session_id))),
+    ...(recentFolded ? [] : recent.map((c) => c.session_id)),
+  ];
+  const leaderTotal = visibleSectionCounts(counts, directions.map((d) => d.id), visibleChatIds);
+  const hasSubgroups = directions.length > 0 || hasPinnedTags;
   const { nav, track, reg, hover, highlight } = useGlide(activeKey);
   const go = useGo(onNavigate);
 
@@ -546,38 +578,74 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                     {userCheckLabel(leaderTotal, t) && <span data-direction-user-check className="truncate">{userCheckLabel(leaderTotal, t)}</span>}
                   </span>
                 )}
-                {personaFolded && <UnreadTally n={unreadPinned + unreadRecent} />}
+                {personaFolded && <UnreadTally n={unreadDrawn} />}
+                {tagFiltersSupported && (
+                  <SectionAdd
+                    icon="tag"
+                    label={t("sidebar.tag_groups_customize")}
+                    active={editingTagGroups}
+                    className={!hasPinnedTags && !editingTagGroups ? "opacity-0 group-hover/sec:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100" : undefined}
+                    onClick={() => {
+                      if (personaFolded) togglePersona();
+                      setArranging(false);
+                      setEditingTagGroups((v) => !v);
+                    }}
+                  />
+                )}
                 <SectionAdd icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
               </>
             }
           >
-            {/* one list of chats starts at the title's edge; with 常驻 chats the two subgroups sit a level in */}
-            <div className={directions.length > 0 ? "sidebar-indent" : undefined}>
+            {/* one list of chats starts at the title's edge; with 常驻 chats or pinned tag groups the subgroups sit a level in */}
+            <div className={hasSubgroups ? "sidebar-indent" : undefined}>
               <SidebarDirectionsSection directions={directions} nameOf={directionName} renderRow={directionRow} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+              {editingTagGroups && tagFiltersSupported && (
+                <Suspense fallback={null}>
+                  <SidebarTagGroupsEditor filters={assistant?.conversation_tag_filters} chats={ownChats} customized={tagFiltersCustomized} onClose={() => setEditingTagGroups(false)} />
+                </Suspense>
+              )}
               {arranging ? ownChats.length > 0 && (
                 <Suspense fallback={null}>
                   <SidebarConversationArrange rows={ownChats} row={recentRow} onClose={() => setArranging(false)} />
                 </Suspense>
-              ) : recent.length > 0 && (directions.length === 0 ? (
-                // with no 常驻 chats there is one list, on a group's fill as the Agents' groups are; All Persona chats is its
-                // last row
-                <InGroupFill.Provider value>
-                  <div className={GROUP_FILL}>
-                    {recent.map(recentRow)}
-                    {allChatsRow}
-                  </div>
-                </InGroupFill.Provider>
+              ) : hasPinnedTags ? (
+                <Suspense fallback={null}>
+                  <SidebarTagGroups
+                    groups={pinnedTagGroups}
+                    recent={recent}
+                    isGroupFolded={isTagGroupFolded}
+                    onToggleGroup={toggleTagGroup}
+                    recentFolded={recentFolded}
+                    onToggleRecent={toggleRecent}
+                    counts={counts}
+                    renderRow={recentRow}
+                    allChatsRow={allChatsRow}
+                  />
+                </Suspense>
               ) : (
                 <>
-                  <SubHeading label={t("sidebar.recent_chats")} folded={recentFolded} onToggle={toggleRecent} help={t("sidebar.recent_chats_help")} tally={recentFolded && <UnreadTally n={unreadRecent} />} />
-                  <Collapse open={!recentFolded} sidebarFold>
-                    <div className="sidebar-indent" inert={recentFolded || undefined}>
-                      {recent.map(recentRow)}
-                    </div>
-                  </Collapse>
+                  {recent.length > 0 && (directions.length === 0 ? (
+                    // with no 常驻 chats there is one list, on a group's fill as the Agents' groups are; All Persona chats is its
+                    // last row
+                    <InGroupFill.Provider value>
+                      <div className={GROUP_FILL}>
+                        {recent.map(recentRow)}
+                        {allChatsRow}
+                      </div>
+                    </InGroupFill.Provider>
+                  ) : (
+                    <>
+                      <SubHeading label={t("sidebar.recent_chats")} folded={recentFolded} onToggle={toggleRecent} help={t("sidebar.recent_chats_help")} tally={recentFolded && <UnreadTally n={unreadRecent} />} />
+                      <Collapse open={!recentFolded} sidebarFold>
+                        <div className="sidebar-indent" inert={recentFolded || undefined}>
+                          {recent.map(recentRow)}
+                        </div>
+                      </Collapse>
+                    </>
+                  ))}
+                  {(directions.length > 0 || recent.length === 0) && allChatsRow}
                 </>
-              ))}
-              {(directions.length > 0 || recent.length === 0) && allChatsRow}
+              )}
             </div>
           </Section>
           </div>
@@ -606,11 +674,14 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               at={convMenu.at}
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
-              onArrange={ownChats.includes(activeSession) ? () => setArranging(true) : undefined}
+              onArrange={ownChats.includes(activeSession) ? () => { setEditingTagGroups(false); setArranging(true); } : undefined}
+              onEditTagGroups={tagFiltersSupported ? () => { if (personaFolded) togglePersona(); setArranging(false); setEditingTagGroups(true); } : undefined}
             />
           </Suspense>
         );
       })()}
+      {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
+      <ShellLive place="sidebar" />
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
       <SidebarUsage />
     </aside>

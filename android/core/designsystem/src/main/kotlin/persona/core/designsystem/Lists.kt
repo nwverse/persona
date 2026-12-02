@@ -256,6 +256,8 @@ fun JGroupItem(
     separate: Boolean = false,
     holder: Status? = null,
     grouped: Boolean = false,
+    dividerInset: Dp? = null,
+    showTopDivider: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -277,14 +279,14 @@ fun JGroupItem(
                     .then(if (separate) Modifier.border(1.dp, Brush.verticalGradient(listOf(palette.strokeTop, palette.strokeBottom)), shape) else Modifier)
                     .drawBehind {
                         if (!separate && position.first) drawLine(palette.strokeTop.copy(alpha = 0.6f), Offset(radius.toPx(), 0f), Offset(size.width - radius.toPx(), 0f), 1.dp.toPx())
-                        if (!separate && !position.first) drawLine(palette.line, Offset(16.dp.toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1.dp.toPx())
+                        if (!separate && !position.first && showTopDivider) drawLine(palette.line, Offset((dividerInset ?: 16.dp).toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1.dp.toPx())
                     },
                 content = content,
             )
             AppStyle.Brief -> Column(
                 Modifier.fillMaxWidth()
                     .then(if (separate) Modifier.clip(shape).background(palette.surface) else Modifier)
-                    .drawBehind { if (!separate && !position.first) drawLine(palette.line, Offset(0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) },
+                    .drawBehind { if (!separate && !position.first && showTopDivider) drawLine(palette.line, Offset(dividerInset?.toPx() ?: 0f, 0f), Offset(size.width, 0f), 1.dp.toPx()) },
                 content = content,
             )
             AppStyle.Board -> if (separate) Column(
@@ -299,7 +301,7 @@ fun JGroupItem(
                         drawLine(palette.line, Offset(0f, 0f), Offset(0f, size.height), w)
                         drawLine(palette.line, Offset(size.width - w, 0f), Offset(size.width - w, size.height), w)
                         if (position.first) drawLine(palette.line, Offset(0f, w / 2), Offset(size.width, w / 2), w)
-                        else drawLine(palette.line, Offset(14.dp.toPx(), 0f), Offset(size.width, 0f), w)
+                        else if (showTopDivider) drawLine(palette.line, Offset((dividerInset ?: 14.dp).toPx(), 0f), Offset(size.width, 0f), w)
                         if (position.last) drawLine(palette.line, Offset(0f, size.height - w / 2), Offset(size.width, size.height - w / 2), w)
                     },
                 content = content,

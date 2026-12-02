@@ -44,16 +44,84 @@ type bindingRuntime struct {
 	// unsaved is a rotated token pair the settings could not take yet: the old refresh token no longer works, so it
 	// is kept here and saved before anything else is asked of the binding.
 	unsaved *larksyncwire.Token
-	running atomic.Bool
+	// refreshActive counts callers holding or waiting on refreshMu (protected by s.rtMu), so tryDropRuntime never
+	// detaches a runtime while an accessToken refresh or adopt shares its refreshMu.
+	refreshActive int
+	running       atomic.Bool
+
+	// runMu protects gen, revoked, cursorsPendingDelete and runCancel (innermost leaf lock; never held across I/O).
+	runMu                sync.Mutex
+	gen                  uint64
+	revoked              bool
+	cursorsPendingDelete bool
+	runCancel            context.CancelFunc
+
+	// commitMu serializes CommitLarkSyncRun against DeleteLarkSyncCursors for this key so a revoked run never
+	// writes stale cursors after deletion and a delayed forget never wipes a re-authorized binding's cursors.
+	commitMu sync.Mutex
 
 	syncerMu sync.Mutex
 	syncer   larksyncwire.Syncer
+}
+
+func (rt *bindingRuntime) beginRun(cancel context.CancelFunc) uint64 {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	rt.runCancel = cancel
+	return rt.gen
+}
+
+func (rt *bindingRuntime) endRun(gen uint64) {
+	rt.runMu.Lock()
+	if rt.gen == gen {
+		rt.runCancel = nil
+	}
+	rt.runMu.Unlock()
+}
+
+func (rt *bindingRuntime) isRevoked(gen uint64) bool {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	return rt.gen != gen
+}
+
+func (rt *bindingRuntime) markRevoked() context.CancelFunc {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	rt.gen++
+	rt.revoked = true
+	rt.cursorsPendingDelete = true
+	cancel := rt.runCancel
+	rt.runCancel = nil
+	return cancel
+}
+
+func (rt *bindingRuntime) clearRevoked() {
+	rt.runMu.Lock()
+	rt.revoked = false
+	rt.runMu.Unlock()
+}
+
+func (rt *bindingRuntime) hasPendingCursorDelete() bool {
+	rt.runMu.Lock()
+	defer rt.runMu.Unlock()
+	return rt.cursorsPendingDelete
+}
+
+func (rt *bindingRuntime) clearPendingCursorDelete() {
+	rt.runMu.Lock()
+	rt.cursorsPendingDelete = false
+	rt.runMu.Unlock()
 }
 
 // runtime is key's runtime, made on first use.
 func (s *Service) runtime(key string) *bindingRuntime {
 	s.rtMu.Lock()
 	defer s.rtMu.Unlock()
+	return s.runtimeLocked(key)
+}
+
+func (s *Service) runtimeLocked(key string) *bindingRuntime {
 	if s.runtimes == nil {
 		s.runtimes = map[string]*bindingRuntime{}
 	}
@@ -65,11 +133,86 @@ func (s *Service) runtime(key string) *bindingRuntime {
 	return rt
 }
 
-// dropRuntime forgets key's runtime (the binding was removed).
-func (s *Service) dropRuntime(key string) {
+// acquireRefreshRuntime pins key's runtime while a caller uses rt.refreshMu so deleting the binding cannot detach
+// the runtime and split refreshMu across a concurrent re-authorization.
+func (s *Service) acquireRefreshRuntime(key string) (*bindingRuntime, func()) {
 	s.rtMu.Lock()
-	delete(s.runtimes, key)
+	rt := s.runtimeLocked(key)
+	rt.refreshActive++
 	s.rtMu.Unlock()
+	return rt, func() {
+		s.rtMu.Lock()
+		rt.refreshActive--
+		s.tryDropRuntimeLocked(key, rt)
+		s.rtMu.Unlock()
+	}
+}
+
+// claimRun acquires key's runtime and marks it running under s.rtMu so deletion cannot detach it before running is
+// observed. Returns nil when a run is already under way on key.
+func (s *Service) claimRun(key string) *bindingRuntime {
+	s.rtMu.Lock()
+	defer s.rtMu.Unlock()
+	rt := s.runtimeLocked(key)
+	if !rt.running.CompareAndSwap(false, true) {
+		return nil
+	}
+	return rt
+}
+
+func (s *Service) releaseRun(key string, rt *bindingRuntime) {
+	s.rtMu.Lock()
+	rt.running.Store(false)
+	s.tryDropRuntimeLocked(key, rt)
+	s.rtMu.Unlock()
+}
+
+// tryDropRuntime removes rt from s.runtimes once it is revoked, has flushed its pending cursor deletion, and has no
+// active run or token refresh referencing it.
+func (s *Service) tryDropRuntime(key string, rt *bindingRuntime) {
+	s.rtMu.Lock()
+	s.tryDropRuntimeLocked(key, rt)
+	s.rtMu.Unlock()
+}
+
+func (s *Service) tryDropRuntimeLocked(key string, rt *bindingRuntime) {
+	if s.runtimes[key] != rt || rt.running.Load() || rt.refreshActive != 0 {
+		return
+	}
+	rt.runMu.Lock()
+	drop := rt.revoked && !rt.cursorsPendingDelete
+	rt.runMu.Unlock()
+	if drop {
+		delete(s.runtimes, key)
+	}
+}
+
+// markRevokedLocked marks each deleted binding's runtime revoked and returns any active run cancel functions for the
+// caller to invoke after releasing s.mu.
+func (s *Service) markRevokedLocked(keys ...string) []context.CancelFunc {
+	var cancels []context.CancelFunc
+	s.rtMu.Lock()
+	for _, k := range keys {
+		if cancel := s.runtimeLocked(k).markRevoked(); cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+	}
+	s.rtMu.Unlock()
+	return cancels
+}
+
+// flushPendingCursorDelete removes deleted cursors once under rt.commitMu. cursorsPendingDelete stays true until
+// DeleteLarkSyncCursors completes so tryDropRuntime cannot detach rt while cursor deletion is in flight.
+func (s *Service) flushPendingCursorDelete(ctx context.Context, key string, rt *bindingRuntime) {
+	if !rt.hasPendingCursorDelete() {
+		return
+	}
+	if store := s.host.SyncStore(); store != nil {
+		if err := store.DeleteLarkSyncCursors(context.WithoutCancel(ctx), key); err != nil {
+			s.host.Logf("lark sync: %s: drop cursors: %v", key, err)
+		}
+	}
+	rt.clearPendingCursorDelete()
 }
 
 // readerOf is the runtime's reader, made on first use.
@@ -120,11 +263,15 @@ func (s *Service) tokenFunc(key string) (token func(ctx context.Context) (string
 // saved and does not refresh again. The rotated pair is saved, sealed, before it is handed out; an invalid grant marks
 // the binding needs_reauth, and nothing tries again until the owner authorizes again.
 func (s *Service) accessToken(ctx context.Context, key, refused string) (string, error) {
-	rt := s.runtime(key)
+	rt, release := s.acquireRefreshRuntime(key)
+	defer release()
 	rt.refreshMu.Lock()
 	defer rt.refreshMu.Unlock()
 	if rt.unsaved != nil {
 		if err := s.saveToken(ctx, key, *rt.unsaved); err != nil {
+			if errors.Is(err, errNoBinding) {
+				rt.unsaved = nil
+			}
 			return "", err
 		}
 		rt.unsaved = nil
@@ -179,7 +326,9 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 		tok.RefreshToken = refresh // a platform that did not rotate it
 	}
 	if err := s.saveToken(ctx, key, tok); err != nil {
-		rt.unsaved = &tok
+		if !errors.Is(err, errNoBinding) {
+			rt.unsaved = &tok
+		}
 		return "", err
 	}
 	return tok.AccessToken, nil
@@ -227,12 +376,12 @@ func errorDetail(err error) string {
 
 // startRun starts a full run of key unless one is running; false when one is.
 func (s *Service) startRun(ctx context.Context, key string) bool {
-	rt := s.runtime(key)
-	if !rt.running.CompareAndSwap(false, true) {
+	rt := s.claimRun(key)
+	if rt == nil {
 		return false
 	}
 	go func() {
-		defer rt.running.Store(false)
+		defer s.releaseRun(key, rt)
 		if err := s.runHeld(ctx, key, larksyncwire.ModeFull, rt); err != nil {
 			s.host.Logf("lark sync: %s: %v", key, err)
 		}
@@ -248,11 +397,11 @@ func (s *Service) runSync(ctx context.Context, key string) error {
 // runMode runs key in mode (ModeFull or ModeIM) and waits for it; errRunning when a run of either mode
 // is already under way on this binding (full and IM incremental runs share rt.running and never overlap).
 func (s *Service) runMode(ctx context.Context, key, mode string) error {
-	rt := s.runtime(key)
-	if !rt.running.CompareAndSwap(false, true) {
+	rt := s.claimRun(key)
+	if rt == nil {
 		return errRunning
 	}
-	defer rt.running.Store(false)
+	defer s.releaseRun(key, rt)
 	return s.runHeld(ctx, key, mode, rt)
 }
 
@@ -265,16 +414,28 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	if store == nil {
 		return errUnavailable
 	}
-	st, err := s.load(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runGen := rt.beginRun(cancelRun)
+	defer func() {
+		rt.endRun(runGen)
+		cancelRun()
+	}()
+	st, err := s.load(runCtx)
 	if err != nil {
+		if rt.isRevoked(runGen) {
+			return errNoBinding
+		}
 		return err
 	}
 	b := st.binding(key)
 	if b == nil || b.pending() {
 		return errNoBinding
 	}
-	app, err := s.app(ctx, &st, b.BotID)
+	app, err := s.app(runCtx, &st, b.BotID)
 	if err != nil {
+		if rt.isRevoked(runGen) {
+			return errNoBinding
+		}
 		s.finishRun(ctx, key, mode, larksyncwire.Result{}, err, nil, false, 0, 0, b.AuthorizedAt, namesRound{})
 		return err
 	}
@@ -296,8 +457,11 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	}
 	binding := larksyncwire.Binding{Key: key, BotID: b.BotID, AccountID: b.AccountID, Label: label, Tier: tier, Mode: mode,
 		App: app, Backfill: backfillWindow, Budget: budget, AuthorizedAt: b.AuthorizedAt, GrantedScopes: slices.Clone(b.GrantedScopes)}
-	cursors, err := store.LarkSyncCursors(ctx, key)
+	cursors, err := store.LarkSyncCursors(runCtx, key)
 	if err != nil {
+		if rt.isRevoked(runGen) {
+			return errNoBinding
+		}
 		s.finishRun(ctx, key, mode, larksyncwire.Result{}, nil, err, false, 0, 0, b.AuthorizedAt, namesRound{})
 		return err
 	}
@@ -305,7 +469,7 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	remediatedQueue := ""
 	runCursors := cursors
 	if tier == larksyncwire.TierFull && b.LinksBackfillVersion < linksBackfillVersion {
-		if updated, done := s.prepareDroppedLinksBackfill(ctx, store, binding, &st, reader, cursors); done {
+		if updated, done := s.prepareDroppedLinksBackfill(runCtx, store, binding, &st, reader, cursors); done {
 			linksBackfillVer = linksBackfillVersion
 			if updated != "" {
 				remediatedQueue = updated
@@ -317,10 +481,19 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			}
 		}
 	}
-	token, handed := s.tokenFunc(key)
+	rawToken, handed := s.tokenFunc(key)
+	token := func(tctx context.Context) (string, error) {
+		if rt.isRevoked(runGen) {
+			return "", errNoBinding
+		}
+		return rawToken(tctx)
+	}
 	idx := &runStagingIndex{store: store}
-	res, runErr := reader.Run(ctx, binding, token, runCursors, idx)
-	if errorKindOf(runErr) == larksyncwire.ErrKindAuth && ctx.Err() == nil {
+	res, runErr := reader.Run(runCtx, binding, token, runCursors, idx)
+	if rt.isRevoked(runGen) {
+		return errNoBinding
+	}
+	if errorKindOf(runErr) == larksyncwire.ErrKindAuth && runCtx.Err() == nil {
 		// The access token was refused before it ran out (revoked, or the app's secret changed): refresh once and
 		// read again from the same cursors, with nothing of the first try kept. A refused refresh is an invalid grant
 		// (needs_reauth); refused again after a good refresh, the run ends as auth (needs_reauth too).
@@ -328,12 +501,25 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			// No token was ever handed: the token func itself failed (the settings, the seal), which the reader
 			// reports as auth. That is not the owner's to fix by authorizing again.
 			runErr = &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "token", Msg: errorDetail(runErr)}
-		} else if _, err := s.accessToken(ctx, key, refused); err != nil {
+		} else if _, err := s.accessToken(runCtx, key, refused); err != nil {
 			runErr = err
+		} else if rt.isRevoked(runGen) {
+			return errNoBinding
 		} else {
 			idx = &runStagingIndex{store: store}
-			res, runErr = reader.Run(ctx, binding, token, runCursors, idx)
+			res, runErr = reader.Run(runCtx, binding, token, runCursors, idx)
 		}
+	}
+	if rt.isRevoked(runGen) {
+		return errNoBinding
+	}
+	commitRun := func(cctx context.Context, moved map[string]string, recs []larksyncwire.IndexRecord, rows []larksyncwire.OutboxRow) (bool, error) {
+		rt.commitMu.Lock()
+		defer rt.commitMu.Unlock()
+		if rt.isRevoked(runGen) {
+			return true, nil
+		}
+		return false, store.CommitLarkSyncRun(cctx, key, moved, recs, rows)
 	}
 	var commitErr error
 	var chats, docs int
@@ -351,10 +537,17 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		progress = madeProgress(cursors, res, moved)
 		var rows []larksyncwire.OutboxRow
 		rows, chats, docs = outboxRows(binding, res, s.clock())
-		commitErr = store.CommitLarkSyncRun(ctx, key, moved, idx.records(), rows)
+		var revoked bool
+		revoked, commitErr = commitRun(runCtx, moved, idx.records(), rows)
+		if revoked {
+			return errNoBinding
+		}
 		if commitErr == nil {
 			s.logUnreadable(key, res)
 			committedLinksBackfillVer = linksBackfillVer
+			if rt.isRevoked(runGen) {
+				return errNoBinding
+			}
 			if len(res.Messages) > 0 {
 				s.host.EmitLarkMessages(binding.Key, res.Messages)
 			}
@@ -364,7 +557,10 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 					book = v
 				}
 				prog := cursors[larksyncwire.SenderNamesProgressCursor]
-				repaired, done, repairErr := s.backfillSenderNames(ctx, store, binding, &st, reader, token, handed, book, prog)
+				repaired, done, repairErr := s.backfillSenderNames(runCtx, store, binding, &st, reader, token, handed, book, prog, commitRun)
+				if rt.isRevoked(runGen) {
+					return errNoBinding
+				}
 				chats += repaired
 				names.ran = true
 				if repairErr != nil {
@@ -386,9 +582,21 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 			}
 		}
 	}
+	if rt.isRevoked(runGen) {
+		return errNoBinding
+	}
 	if gone := s.finishRun(ctx, key, mode, res, runErr, commitErr, progress, backfillVer, committedLinksBackfillVer, b.AuthorizedAt, names); gone {
-		// The binding was removed while it ran: what the run committed stays in the knowledge base, its cursors go.
-		s.forget(ctx, key)
+		// The binding was removed while it ran without going through the delete route: drop its cursors only if it is
+		// still absent so a concurrent re-authorization's cursors are never wiped.
+		rt.commitMu.Lock()
+		if cur, err := s.load(context.WithoutCancel(ctx)); err == nil {
+			if curBinding := cur.binding(key); curBinding == nil || curBinding.pending() {
+				if derr := store.DeleteLarkSyncCursors(context.WithoutCancel(ctx), key); derr != nil {
+					s.host.Logf("lark sync: %s: drop cursors: %v", key, derr)
+				}
+			}
+		}
+		rt.commitMu.Unlock()
 		return errNoBinding
 	}
 	if runErr == nil && commitErr == nil {
@@ -440,6 +648,7 @@ func (s *Service) backfillSenderNames(
 	handed func() string,
 	nameBook string,
 	progress string,
+	commitRun func(ctx context.Context, moved map[string]string, recs []larksyncwire.IndexRecord, rows []larksyncwire.OutboxRow) (bool, error),
 ) (repairedChats int, done bool, repairErr error) {
 	chatResolver, hasChatResolver := reader.(larksyncwire.ChatNameResolver)
 	legacyResolver, hasLegacyResolver := reader.(larksyncwire.NameResolver)
@@ -699,7 +908,11 @@ func (s *Service) backfillSenderNames(
 	}
 	if len(res.UserNames) == 0 && len(res.P2PChatNames) == 0 {
 		if len(cursorUpdates) > 0 {
-			if cerr := store.CommitLarkSyncRun(ctx, binding.Key, cursorUpdates, nil, nil); cerr != nil {
+			revoked, cerr := commitRun(ctx, cursorUpdates, nil, nil)
+			if revoked {
+				return 0, false, errNoBinding
+			}
+			if cerr != nil {
 				s.host.Logf("lark sync: %s: sender-name backfill progress: %v", binding.Key, cerr)
 				return 0, false, cerr
 			}
@@ -790,7 +1003,11 @@ func (s *Service) backfillSenderNames(
 		}
 	}
 	if len(repairRows) > 0 || len(cursorUpdates) > 0 {
-		if cerr := store.CommitLarkSyncRun(ctx, binding.Key, cursorUpdates, nil, repairRows); cerr != nil {
+		revoked, cerr := commitRun(ctx, cursorUpdates, nil, repairRows)
+		if revoked {
+			return 0, false, errNoBinding
+		}
+		if cerr != nil {
 			s.host.Logf("lark sync: %s: sender-name backfill commit: %v", binding.Key, cerr)
 			return 0, false, cerr
 		}

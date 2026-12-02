@@ -146,8 +146,10 @@ type Manifest struct {
 	Unlisted     []string `json:"unlisted,omitempty"`
 	// ConfirmAlways: see connector.Manifest.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
-	PollSeconds   int      `json:"poll_seconds,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
+	// WritePolicies: see connector.Manifest.
+	WritePolicies []connector.WritePolicy `json:"write_policies,omitempty"`
+	PollSeconds   int                     `json:"poll_seconds,omitempty"`
+	Kinds         []string                `json:"kinds,omitempty"`
 	// ArchiveSources: connector.Manifest.ArchiveSources.
 	ArchiveSources []string `json:"archive_sources,omitempty"`
 	// MetaDescription: connector.Manifest.MetaDescription.
@@ -314,7 +316,7 @@ const (
 // ItemOf is a connector's manifest as a contribution to the connectors extension point.
 func ItemOf(m Manifest) extension.ConnectorItem {
 	return extension.ConnectorItem{ID: m.ID, Name: m.Name, Capabilities: m.Capabilities, Hosts: m.Hosts, AgentTools: m.AgentTools,
-		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
+		Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways, WritePolicies: m.WritePolicies, PollSeconds: m.PollSeconds, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
 		MetaDescription: m.MetaDescription, CLI: m.CLI}
 }
 
@@ -322,7 +324,7 @@ func ItemOf(m Manifest) extension.ConnectorItem {
 func ManifestOf(c connector.Connector) Manifest {
 	cm := c.Manifest()
 	m := Manifest{Protocol: Protocol, ID: c.ID(), Name: c.Name(), Capabilities: []string{}, Hosts: cm.Hosts, AgentTools: cm.AgentTools,
-		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
+		Unlisted: cm.Unlisted, ConfirmAlways: cm.ConfirmAlways, WritePolicies: cm.WritePolicies, PollSeconds: int(cm.Poll / time.Second), Kinds: cm.Kinds,
 		ArchiveSources: cm.ArchiveSources, MetaDescription: cm.MetaDescription, CLI: cm.CLI}
 	for _, cp := range cm.Capabilities {
 		m.Capabilities = append(m.Capabilities, string(cp))
@@ -333,7 +335,7 @@ func ManifestOf(c connector.Connector) Manifest {
 // Of is the connector.Manifest a program sent (a proxy's: it answers for the program).
 func (m Manifest) Of() connector.Manifest {
 	out := connector.Manifest{Hosts: m.Hosts, AgentTools: m.AgentTools, Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways,
-		Poll: time.Duration(m.PollSeconds) * time.Second, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
+		WritePolicies: m.WritePolicies, Poll: time.Duration(m.PollSeconds) * time.Second, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
 		MetaDescription: m.MetaDescription, CLI: m.CLI, Proxy: true}
 	for _, cp := range m.Capabilities {
 		out.Capabilities = append(out.Capabilities, connector.Capability(cp))

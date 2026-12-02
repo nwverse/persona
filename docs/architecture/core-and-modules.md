@@ -193,7 +193,14 @@ Because a missing flag means off, every flag a client gates on has to be announc
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
   next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
   manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
-  exactly as one left out of the build; a client-only one loses its hub flag, so the clients hide it. There is no settings screen yet; the settings registry of #13395 remains its intended UI home.
+  exactly as one left out of the build; a client-only one loses its hub flag, so the clients hide it.
+- `GET /api/v1/assistant/modules` lets an owner read the saved `enabled` and `disabled` lists, the known
+  opt-in IDs in `opt_in`, and the loaded built-in IDs in `loaded`. The selected Assistant Manager computes
+  `restart_required` by comparing its loaded built-ins with the saved switch evaluated with the current `tasks_kernel`
+  setting for that build. `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
+  same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
+  switches.
+  Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
 - **One predicate for the seams** (#14405): `server/internal/moduleswitch`. A module that reaches the core through a
   provider seam (a port its file in a composition root fills in `init`, "Provider seams" below) is switched off by that
   port: the port is a `moduleswitch.Port`, which keeps the provider under the module's id and hands it out (`Get`)
@@ -227,7 +234,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
-| `server/internal/knowledgeuihost` | `knowledge-ui` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, days carry no sent marks |
+| `server/internal/knowledgeuihost` | `knowledge-ui` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, an installed provider's checkpoint and markers are refused; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
 | `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
@@ -783,9 +790,12 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
 `knowledge-ui` (`server/internal/modules/knowledge-ui`, Go package `knowledgeui`, #14407) is the knowledge pages'
 pipelines that are not the core's memory (#13430 section 2): the import of the connectors' older chat history
 (`kbhistory`: the `kb_history_plan`, `kb_history_status`, `kb_history_stop` and `kb_history_resume` tools, the driver
-its loop runs, the chat lists of the selection page) and the marks of the lines a knowledge base day shows that the
-owner sent from Persona (`kbsent`, by the sent-as-user ledger). Its manifest declares `feature: module.knowledge-ui`,
-so the flag the clients gate the knowledge pages on is the kernel's to announce, no longer `modapi.ClientModules`'.
+its loop runs, the chat lists of the selection page, and the checkpoint an installed provider reads). Its manifest
+declares `feature: module.knowledge-ui`, so the flag the clients gate the knowledge pages on is the kernel's to
+announce, no longer `modapi.ClientModules`'.
+The marks of the lines a knowledge base day shows that the owner sent from Persona are the core's
+(`server/internal/assistant/kbsent`, #16266): they read only the sent-as-user ledger and the day files,
+both core data, and the evolution guide keeps reading existing data in the core.
 
 - **The seam**: `server/internal/knowledgeuihost`, as recording's (`Layer`: core -> module; `Host`: module -> core,
   in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgeui.go`
@@ -794,17 +804,18 @@ so the flag the clients gate the knowledge pages on is the kernel's to announce,
   the import's shared state (one call in flight, the source running, the process's instance); the core keeps the
   loop that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its
   candidates route, which asks the layer for the chats and what each would be read as.
-- **Shared with the core**: the knowledge base (`knowledge-ui internal/kb`, "Guards" above) and the sent-as-user row,
-  `connectorwire.SentAsUser` (`db.SentAsUser` is an alias). Prompts (`mcp/kb_history_*`) and strings stay where
-  they were.
-- **Tests**: the import's and the marks' own tests moved with them (`kbhistory`, `kbsent`); the assistant's tests of
-  the tools, the candidates route and the marked days through the Service stay in `internal/assistant`, read the
-  import's files from the knowledge base's directory and skip without the module (`needsKnowledgeUIModule`).
+- **Shared with the core**: the knowledge base (`knowledge-ui internal/kb`, "Guards" above). Prompts
+  (`mcp/kb_history_*`) and strings stay where they were.
+- **Tests**: the import's own tests moved with it (`kbhistory`); the assistant's tests of the tools and the
+  candidates route through the Service stay in `internal/assistant`, read the import's files from the knowledge
+  base's directory and skip without the module (`needsKnowledgeUIModule`). The marks' tests are the assistant's
+  and run in every build.
 - **With the module absent** (`persona_without_knowledge_ui`, `persona_core_only`, or switched off) the four
   `kb_history_*` tools are not offered and answer as unknown, no import runs, `GET /api/v1/kb/selection/candidates`
-  answers that the source has no history (404) without asking it, a knowledge base day comes without sent marks
-  (`sent_origin` "unavailable"), and `module.knowledge-ui` is not announced (`TestKnowledgeUIFollowsItsModule`). What
-  an import wrote stays in the knowledge base.
+  answers that the source has no history (404) without asking it, an installed provider's `kb.import_checkpoint`
+  and `kb.sent_markers` answer `permission_denied` (there is no importer to report on), and `module.knowledge-ui`
+  is not announced (`TestKnowledgeUIFollowsItsModule`). An extension's `kb.day` with `sent.read` keeps its marks,
+  and what an import wrote stays in the knowledge base.
 
 ### Lark
 

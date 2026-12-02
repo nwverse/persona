@@ -606,6 +606,9 @@ describe("New Agent with an omp launcher (#11964)", () => {
     await act(async () => pill().click());
     await act(async () => vi.dynamicImportSettled());
     await flush();
+    // four-dimension picker: New Agent opens on model + effort; these checks are of the engine & channel view
+    await act(async () => document.body.querySelector<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click());
+    await flush();
     const header = document.querySelector<HTMLButtonElement>(`[data-panel-launcher="${name}"][aria-expanded=false]`);
     if (header) await act(async () => header.click());
   }

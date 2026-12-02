@@ -70,6 +70,8 @@ type Service struct {
 	refreshAccess func(*OAuthCreds) (string, error)
 	// sendMail delivers a rendered message over SMTP; nil uses the real network.
 	sendMail func(ctx context.Context, a *MailAccount, from string, to []string, raw []byte) error
+	// beforeBatchChunk runs before each write chunk in moveMessagesChecked; tests use it to synchronize disconnects.
+	beforeBatchChunk func(chunk int, c *imapclient.Client)
 }
 
 // accountCommitMutex has a usable zero value, including for Services without a

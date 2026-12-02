@@ -94,6 +94,24 @@ func (s *Service) mainPendingPlans(ctx context.Context) ([]*TaskPlan, error) {
 	return out, nil
 }
 
+func todoHasStartedAgent(todo Todo) bool {
+	return slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
+		return a.StartError == "" && a.SessionID != ""
+	})
+}
+
+func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
+	p, _, err := s.currentPlanAssignment(ctx, todo)
+	if err != nil {
+		return
+	}
+	s.tasks.planEdits.acquire(p.ID)
+	if current, err := s.loadPlan(ctx, p.ID); err == nil {
+		s.publishTaskPlan(ctx, current)
+	}
+	s.tasks.planEdits.release(p.ID)
+}
+
 func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 	if p == nil {
 		return nil
@@ -106,7 +124,12 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 			continue
 		}
 		todo := s.todos.todos[task.TodoID]
-		if todo == nil || todo.DoneAt == nil || todo.failedStart() {
+		if todo == nil {
+			continue
+		}
+		closedClean := todo.DoneAt != nil && !todo.failedStart()
+		startedClean := todo.DoneAt == nil && todo.StartError == "" && todoHasStartedAgent(*todo)
+		if !closedClean && !startedClean {
 			continue
 		}
 		task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
@@ -121,6 +144,7 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 	if space, known := s.conversationSpace(ctx, p.Conversation); known {
 		cp.Space = space
 	}
+	cp.Resolution = planResolution(&cp)
 	cp.Start = s.planStartPresentation(ctx, &cp)
 	return &cp
 }
@@ -131,40 +155,66 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 	if p == nil || p.State != planOpen {
 		return nil
 	}
+	overlaps := s.planOverlaps(ctx, p)
+	confirmedOverlap := make(map[int]bool, len(overlaps))
+	for _, ov := range overlaps {
+		if ov.Certainty == assistantwire.PlanOverlapCertaintyConfirmed {
+			confirmedOverlap[ov.TaskIndex] = true
+		}
+	}
 	orchestrates := s.isLeader(ctx, p.Conversation) || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
 	outbound := s.trackPolicy(ctx, p.Space).ConfirmOutbound || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-		return len(task.MemoryTopic) > 0
+		return !task.Skipped && len(task.MemoryTopic) > 0
 	})
 	legacy := false
+	hasRequestGate := false
+	hasContinuation := false
+	var activeTasks []PlanTask
 	for _, task := range p.Tasks {
+		if task.Skipped {
+			continue
+		}
+		activeTasks = append(activeTasks, task)
 		if task.ConfirmOutbound == nil {
 			legacy = true
 		} else if *task.ConfirmOutbound {
 			outbound = true
+		}
+		if task.RequestGate != "" {
+			hasRequestGate = true
+		}
+		if task.continuationNeedsOwner(orchestrates) {
+			hasContinuation = true
 		}
 	}
 	reason := assistantwire.PlanStartReasonStartAuthorization
 	switch {
 	case outbound:
 		reason = assistantwire.PlanStartReasonOutboundConfirmation
-	case planOwnerStep(p.Tasks) != "":
+	case planOwnerStep(activeTasks) != "":
 		reason = assistantwire.PlanStartReasonOwnerStep
-	case slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" }):
+	case hasRequestGate:
 		reason = assistantwire.PlanStartReasonRequestGate
-	case slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.continuationNeedsOwner(orchestrates) }):
+	case hasContinuation:
 		reason = assistantwire.PlanStartReasonContinuation
 	case legacy:
 		// An old plan without the decision cannot be classified without calling the tagging model on every read. Keep its
 		// previous client behavior rather than claiming a known gate or a useful trust offer.
-		return nil
+		if len(overlaps) == 0 {
+			return nil
+		}
+		return &assistantwire.PlanStartView{
+			Reason:   assistantwire.PlanStartReasonStartAuthorization,
+			Overlaps: overlaps,
+		}
 	}
-	start := &assistantwire.PlanStartView{Reason: reason}
+	start := &assistantwire.PlanStartView{Reason: reason, Overlaps: overlaps}
 	if reason != assistantwire.PlanStartReasonStartAuthorization {
 		return start
 	}
 	covered := s.trustCover(ctx)
 	for i, task := range p.Tasks {
-		if !task.Readonly && !trustedTask(covered, task) {
+		if !task.Skipped && !confirmedOverlap[i] && !task.Readonly && !trustedTask(covered, task) {
 			start.Remember = append(start.Remember, i)
 		}
 	}

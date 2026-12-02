@@ -47,6 +47,17 @@ replacing an entry outside the rulebook is refused.
   roles name; the entry is stored as `by: "enkeep"`, `trust: "agent"`, whatever the request claimed. The session is the
   extension's statement, so it decides who may write, never whose words the rule is.
 
+## Writes through a connector action
+
+A memory extension usually writes rules through one of its own connector actions, which the assistant calls; that
+action passes the connector write gate before the extension relays `assistant.entries.write`. When the action declares
+`write_policies: [{action, reversible: true, resource_arg, ledger: "rulebook"}]`, the gate asks the hub whether the
+calling conversation holds one of the named rulebook's `writers.roles` (`rulebooks.writer_check`, an internal manager
+call) and runs it with no card when it does (`docs/extensions/connectors.md` "Write policies"). A conversation outside
+the roles, a rulebook that is not set up, an extension without the grant or a remote one, and an explicit
+`connector_gate` rule all keep the card. The relayed write is checked again, and a role writer's entry keeps the
+conversation the hub checked as its `source.session`.
+
 ## One write, one transaction
 
 `db.WriteAssistantRuleEntry` runs under the ledger's advisory lock: the idempotent replay (the id is derived from the

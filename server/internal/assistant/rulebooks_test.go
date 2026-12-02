@@ -191,6 +191,9 @@ func TestRulebookWriteWithdrawAndRead(t *testing.T) {
 	if err := rulebookCall(t, e.s, agent, assistantwire.MethodAssistantEntriesWrite, assistantwire.EntriesWriteParams{Entry: rule("reply.tone", "Be brief."), CallerSession: "box/main-example", IdempotencyKey: "k1"}, &w); err != nil {
 		t.Fatal(err)
 	}
+	if w.Entry.Source.Session != "box/main-example" { // the conversation whose writer role the hub checked
+		t.Fatalf("writer conversation not kept: %+v", w.Entry.Source)
+	}
 	if w.Entry.By != "enkeep" || w.Entry.Trust != "agent" || string(w.ID) != w.Entry.ID || w.HeadID != w.ID || !slices.Contains(w.Entry.Tag, "rulebook:example-book") {
 		t.Fatalf("agent write: %+v", w)
 	}

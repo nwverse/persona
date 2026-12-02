@@ -45,7 +45,14 @@ func StepsJS(defaultApp string, steps json.RawMessage) (string, error) {
 		if tool == "" {
 			return "", errSteps
 		}
-		app, _ := args["app"].(string)
+		var app string
+		if rawApp, hasApp := args["app"]; hasApp && rawApp != nil {
+			s, ok := rawApp.(string)
+			if !ok {
+				return "", errSteps
+			}
+			app = s
+		}
 		if app == "" {
 			app = defaultApp
 		}
@@ -82,7 +89,9 @@ func stepTool(step map[string]json.RawMessage) (string, map[string]any) {
 			return "", nil
 		}
 		if a, ok := step["args"]; ok {
-			_ = json.Unmarshal(a, &args)
+			if json.Unmarshal(a, &args) != nil {
+				return "", nil
+			}
 		}
 		if args == nil {
 			args = map[string]any{}
@@ -96,7 +105,9 @@ func stepTool(step map[string]json.RawMessage) (string, map[string]any) {
 		return "", nil
 	}
 	tool := actions[0]
-	_ = json.Unmarshal(step[tool], &args)
+	if json.Unmarshal(step[tool], &args) != nil {
+		return "", nil
+	}
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -106,7 +117,14 @@ func stepTool(step map[string]json.RawMessage) (string, map[string]any) {
 func stepJS(tool, app string, args map[string]any) (string, bool) {
 	switch tool {
 	case "launch_app":
-		name, _ := args["name"].(string)
+		var name string
+		if rawName, hasName := args["name"]; hasName && rawName != nil {
+			s, ok := rawName.(string)
+			if !ok {
+				return "", false
+			}
+			name = s
+		}
 		if name == "" {
 			name = app
 		}
@@ -125,7 +143,10 @@ func stepJS(tool, app string, args map[string]any) (string, bool) {
 	case "set_value":
 		return callApp(app, "setValue", args), true
 	case "type_text":
-		text, _ := args["text"].(string)
+		text, ok := args["text"].(string)
+		if !ok || text == "" {
+			return "", false
+		}
 		return "await (await appNamed(" + jsString(app) + ")).typeText(" + jsString(text) + ");", true
 	case "press_key":
 		key, _ := args["key"].(string)
@@ -152,14 +173,16 @@ func callApp(app, method string, args map[string]any) string {
 func hotkey(v any) string {
 	switch t := v.(type) {
 	case string:
-		return t
+		return strings.TrimSpace(t)
 	case []any:
 		parts := make([]string, 0, len(t))
 		for _, p := range t {
-			s, _ := p.(string)
-			if s != "" {
-				parts = append(parts, s)
+			s, ok := p.(string)
+			s = strings.TrimSpace(s)
+			if !ok || s == "" {
+				return ""
 			}
+			parts = append(parts, s)
 		}
 		return strings.Join(parts, "+")
 	default:

@@ -5,11 +5,11 @@
 
 // OSC: ends at BEL, ST (ESC \ or U+009C) or, unterminated, the end of the line or text.
 const OSC = /\u001b\][^\n]*?(?:\u0007|\u001b\\|\u009c|(?=\n)|$)/g;
-const C1_OSC = /\u009d[^\n]*?(?:\u0007|\u009c|(?=\n)|$)/g;
+const C1_OSC = /\u009d[^\n]*?(?:\u0007|\u001b\\|\u009c|(?=\n)|$)/g;
 
 // DCS, SOS, PM and APC: the same terminators.
 const STRING = /\u001b[PX^_][^\n]*?(?:\u0007|\u001b\\|\u009c|(?=\n)|$)/g;
-const C1_STRING = /[\u0090\u0098\u009e\u009f][^\n]*?(?:\u0007|\u009c|(?=\n)|$)/g;
+const C1_STRING = /[\u0090\u0098\u009e\u009f][^\n]*?(?:\u0007|\u001b\\|\u009c|(?=\n)|$)/g;
 
 // CSI: parameters, intermediates, final byte.
 const CSI = /\u001b\[[0-9:;<=>?]*[ -/]*[@-~]/g;
@@ -125,7 +125,7 @@ export function parseAnsi(text: string): AnsiRun[] | null {
   while ((m = PARSE_CSI_RE.exec(cleaned)) !== null) {
     if (m.index > last) push(cleaned.slice(last, m.index));
     last = PARSE_CSI_RE.lastIndex;
-    if (m[3] !== "m" || m[2] !== "" || /^[<=>?]/.test(m[1] ?? "")) continue;
+    if (m[3] !== "m" || m[2] !== "" || /[<=>?]/.test(m[1] ?? "")) continue;
     const raw = m[1] ?? "";
     const parts = raw === "" ? ["0"] : raw.split(";");
     for (let i = 0; i < parts.length; i++) {
@@ -148,7 +148,7 @@ export function parseAnsi(text: string): AnsiRun[] | null {
           italic = false;
         } else if (code === 24) {
           underline = false;
-        } else if (code === 39) {
+        } else if (code === 38 || code === 39) {
           fg = undefined;
         }
         continue;
@@ -178,6 +178,7 @@ export function parseAnsi(text: string): AnsiRun[] | null {
       } else if (c === 39) {
         fg = undefined;
       } else if (c === 38 || c === 48 || c === 58) {
+        if (c === 38) fg = undefined;
         const next = parts[i + 1];
         if (next !== undefined && !next.includes(":")) {
           const mode = Number(next);

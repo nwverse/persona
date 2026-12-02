@@ -126,6 +126,8 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		n.deltaMu.Lock()
 		_ = n.peer.Notify("session.delta", params)
 		n.deltaMu.Unlock()
+	case "session.live":
+		n.runtimeLiveEvent(h, params)
 	case "interaction.cancel":
 		if n.peer != nil {
 			_ = n.peer.Notify("interaction.cancel", params)
@@ -151,9 +153,10 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 	if label == "" {
 		label = rt
 	}
+	noSendReason := label + " 没有开放从手机发消息"
 	readOnly := ""
 	if !caps.Send {
-		readOnly = label + " 没有开放从手机发消息"
+		readOnly = noSendReason
 	}
 	// A row names the workspace it is in only for an engine runtime whose workspaces are the catalog's
 	// (runtimeworkspaces.go): the apps tie the session to that catalog row by it. Any other runtime's workspace_id is no
@@ -234,7 +237,7 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		// Rename and rewind (#6294) are for the runtime's own top-level sessions, not a sub-Agent's row: a "<session>@<id>"
 		// is an agent inside a session, not one the runtime lists, and a session another one started folds under it.
 		sub := s.IsSubagent || strings.Contains(s.SessionID, subagentSep)
-		// A row may narrow what the runtime declared for its own session: its rewind, its modes and its model (what the
+		// A row may narrow what the runtime declared for its own session: sending, rewind, modes and model (what the
 		// agent behind it can do: Paseo's providers differ, and Paseo changes nothing of an agent it keeps archived,
 		// #8133). Only a row may offer to restore the files with a rewind. A row that says nothing keeps what the runtime
 		// declared (an older bridge's rows).
@@ -242,6 +245,13 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		if s.Capabilities != nil {
 			own = *s.Capabilities
 		}
+		// An explicit read-only reason and read capability distinguish this restriction from older rows whose
+		// capabilities only describe another feature and whose Send field is consequently the zero value.
+		rowReadOnly := readOnly
+		if caps.Send && own.Read && !own.Send && s.ReadOnlyReason != "" {
+			rowReadOnly = noSendReason
+		}
+		canSend := caps.Send && rowReadOnly == ""
 		keeps := func(c *bool) bool { return c == nil || *c }
 		rewind := caps.Rewind && !sub && keeps(own.Rewind)
 		rewindCode := rewind && own.RewindCode != nil && *own.RewindCode
@@ -259,8 +269,8 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent) {
 			permissionModes = 0
 		}
-		rowCaps := proto.SessionCapabilities{Read: true, Send: caps.Send, Interrupt: caps.Interrupt, Approve: true,
-			A2AWakeOnSend:     caps.Send && own.A2AWakeOnSend && !sub && !s.Archived,
+		rowCaps := proto.SessionCapabilities{Read: true, Send: canSend, Interrupt: caps.Interrupt, Approve: true,
+			A2AWakeOnSend:     canSend && own.A2AWakeOnSend && !sub && !s.Archived,
 			SupervisionPolicy: caps.Assistant && caps.SupervisionPolicy && !sub,
 			Close:             capBool(caps.Close), Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub,
@@ -272,7 +282,7 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 			*s.Capabilities = rowCaps
 			capsByValue[rowCaps] = s.Capabilities
 		}
-		s.ReadOnlyReason, s.Attached, s.CodexRoute, s.CodexRouteNote = readOnly, false, "", ""
+		s.ReadOnlyReason, s.Attached, s.CodexRoute, s.CodexRouteNote = rowReadOnly, false, "", ""
 		// The pane is the engine's to show (pi.go joins it with the engine's pane), not part of the runtime's row.
 		if s.PaneID != "" && validPane(s.PaneID) {
 			panes[s.SessionID] = s.PaneID
@@ -352,16 +362,19 @@ func (n *Node) runtimeWatch(h *runtimeConn, id string, since int) error {
 // next node with the same id.
 func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMessage) (any, error) {
 	var p struct {
-		Interaction proto.Interaction `json:"interaction"`
+		Interaction struct {
+			proto.Interaction
+			PermissionMode string `json:"permission_mode"`
+		} `json:"interaction"`
 		// TimeoutSeconds: how long the runtime waits at most (default: the hook timeout).
 		TimeoutSeconds int `json:"timeout_seconds"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, fmt.Errorf("bad interaction: %w", err)
 	}
-	ix := p.Interaction
+	ix := p.Interaction.Interaction
 	switch ix.Kind {
-	case proto.IxQuestion, proto.IxPlan, proto.IxPermission:
+	case proto.IxQuestion, proto.IxPlan, proto.IxPermission, proto.IxElicitation:
 	default:
 		return nil, fmt.Errorf("unsupported interaction kind %q", ix.Kind)
 	}
@@ -487,6 +500,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	}
 	now := time.Now().UTC()
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
+	ix.GatedCommand = nil
 	if isAsstSession {
 		if sessionCwd != "" && execCwd != "" {
 			ix.Cwd = identity.CardCwd(sessionCwd, execCwd)
@@ -516,9 +530,16 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128).
 	ix.Resumable = ownID || ix.ToolUseID != ""
 	if h.assistantEnvironment() && ix.Kind == proto.IxPermission && strings.EqualFold(ix.ToolName, "Bash") && isAsstSession {
-		if res, handled, err := n.runtimeAssistantCommandGate(ctx, ix, assistantSid, sessionCwd, execCwd, hasRow, s); handled || err != nil {
+		requestMode := ""
+		if rt == agyRuntimeID && ix.SessionID == assistantSid {
+			requestMode = p.Interaction.PermissionMode
+		}
+		if res, handled, err := n.runtimeAssistantCommandGate(ctx, ix, assistantSid, sessionCwd, execCwd, hasRow, s, requestMode); handled || err != nil {
 			return res, err
 		}
+	}
+	if ix.ContinueApprovalID != "" {
+		return proto.Resolution{Dismiss: true}, nil
 	}
 	res, ok, err := n.ask(ctx, ix)
 	if errors.Is(err, errNodeGone) {
@@ -538,8 +559,9 @@ var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节�
 // runtimeAssistantCommandGate runs a local assistant_environment runtime's Bash command through Persona's shared
 // Lark/command gate (larkCheck) before ordinary permission prompting: classified reads auto-allow, writes confirm on
 // the phone and issue one-use gateProxy grants, and configured or exfiltration rules deny. Truncated or empty commands
-// fail closed to ordinary confirmation. Non-gated commands auto-allow only for non-guest sessions in bypass mode.
-func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interaction, session, sessionCwd, execCwd string, hasRow bool, s proto.Session) (any, bool, error) {
+// fail closed to ordinary confirmation. Non-gated commands auto-allow only for non-guest sessions in bypass mode;
+// guest sessions still enforce gate deny rules and explicit card confirmations, but never auto-allow.
+func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interaction, session, sessionCwd, execCwd string, hasRow bool, s proto.Session, requestMode string) (any, bool, error) {
 	var bashIn struct {
 		Command string `json:"command"`
 	}
@@ -572,8 +594,15 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	if err != nil {
 		return nil, true, err
 	}
+	nonGuest := n.guestOf(session) == nil
 	switch out.decision {
 	case "allow":
+		if ix.ContinueApprovalID != "" && out.approvalID != string(ix.ContinueApprovalID) {
+			return proto.Resolution{Dismiss: true}, true, nil
+		}
+		if !nonGuest && out.card.Kind != proto.LarkThroughCard {
+			return nil, false, nil
+		}
 		if editable && out.editedText != "" && out.editedText != original {
 			card := out.card
 			if card.InteractionID == "" {
@@ -583,18 +612,21 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 				return proto.Resolution{Allow: proto.Bool(false), Message: err.Error(), Reason: "gate_rule"}, true, nil
 			}
 		}
-		return proto.Resolution{Allow: proto.Bool(true), Message: out.reason}, true, nil
+		return proto.Resolution{Allow: proto.Bool(true), ApprovalID: out.approvalID, Message: out.reason}, true, nil
 	case "deny":
 		if out.pending {
 			return proto.Resolution{Dismiss: true, Pending: true, ApprovalID: out.approvalID, Message: out.reason}, true, nil
 		}
 		if out.dismiss {
-			return proto.Resolution{Dismiss: true, ApprovalID: out.approvalID, Message: out.reason}, true, nil
+			return proto.Resolution{Dismiss: true, ApprovalID: out.approvalID, Reason: out.reasonCode, Message: out.reason}, true, nil
 		}
 		if out.userDenied {
 			return proto.Resolution{Allow: proto.Bool(false), Message: out.userNote}, true, nil
 		}
 		return proto.Resolution{Allow: proto.Bool(false), Message: out.reason, Reason: "gate_rule"}, true, nil
+	}
+	if ix.ContinueApprovalID != "" {
+		return proto.Resolution{Dismiss: true}, true, nil
 	}
 	mode, _ := n.modesOf(session)
 	rowMode := ""
@@ -602,7 +634,11 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 		rowMode = s.PermissionMode
 	}
 	isInbox := n.assistantOrigin(session) == originInbox
-	nonGuest := n.guestOf(session) == nil
+	// Antigravity's inventory push can lag behind the permission request after a mode change. A request's own
+	// bypass mode can replace the inventory mode only when the node also has the conversation in bypass.
+	if !isInbox && requestMode != "" && (requestMode != proto.ModeBypass || mode == proto.ModeBypass) {
+		rowMode = requestMode
+	}
 	nodeBypass := mode == proto.ModeBypass && (rowMode == "" || rowMode == proto.ModeBypass)
 	rowFallbackBypass := !isInbox && (mode == "" || mode == "auto") && rowMode == proto.ModeBypass
 	if nonGuest && (nodeBypass || rowFallbackBypass) {

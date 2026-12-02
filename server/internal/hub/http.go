@@ -698,6 +698,9 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	params := map[string]any{"session_id": r.PathValue("sid")}
+	if q.Get("include_before_clear") == "1" {
+		params["include_before_clear"] = true
+	}
 	strict := q.Get("strict") == "1"
 	if strict {
 		params["strict_read"] = true
@@ -1973,14 +1976,23 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	if items == nil {
 		items = []proto.Item{}
 	}
+	loggedDowngrade := false
 	buildFrames := func(items []proto.Item) [][]byte {
-		frames, _ := marshalItemsFrames(itemsFrameOpts{
+		frames, downgraded, _ := marshalItemsFramesWithLimits(itemsFrameOpts{
 			machineID: machineID,
 			sessionID: sessionID,
 			items:     items,
 			span:      span,
 			moreAfter: moreAfter,
-		})
+		}, wsItemsFrameBudgetBytes, wsRewriteBroadcastMaxBytes, wsRewriteBroadcastMaxFrames)
+		if downgraded && !loggedDowngrade && h.logger != nil {
+			loggedDowngrade = true
+			to := 0
+			if span.ToSeq != nil {
+				to = *span.ToSeq
+			}
+			h.logf("warn: downgraded oversized rewrite items broadcast machine_id=%q session_id=%q items=%d to_seq=%d", machineID, sessionID, len(items), to)
+		}
 		return frames
 	}
 	// One message per language and image mode: the node's Chinese lines read in each connection's (transcript_text.go).
@@ -2518,9 +2530,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 // the batch continues from (only for batches that continue: catch-up, live pushes, after_seq), to_seq the last line it
 // accounts for. Older nodes send none of it.
 type itemSpan struct {
-	History string `json:"history,omitempty"`
-	FromSeq *int   `json:"from_seq,omitempty"`
-	ToSeq   *int   `json:"to_seq,omitempty"`
+	History       string `json:"history,omitempty"`
+	FromSeq       *int   `json:"from_seq,omitempty"`
+	ToSeq         *int   `json:"to_seq,omitempty"`
+	ClearFloorSeq *int   `json:"clear_floor_seq,omitempty"`
 }
 
 func (sp itemSpan) into(m map[string]any) map[string]any {
@@ -2532,6 +2545,9 @@ func (sp itemSpan) into(m map[string]any) map[string]any {
 	}
 	if sp.ToSeq != nil {
 		m["to_seq"] = *sp.ToSeq
+	}
+	if sp.ClearFloorSeq != nil {
+		m["clear_floor_seq"] = *sp.ClearFloorSeq
 	}
 	return m
 }

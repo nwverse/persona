@@ -6,6 +6,7 @@
   "err_outdated_install": "The personad on this computer is too old to install ego lite. Redeploy it",
   "confirm_script": "Run a script in the browser on “{machine}”: {line}",
   "confirm_download": "Retrieve “{filename}” from Persona browser downloads on “{source}” for “{destination}”",
+  "fill_agent": "Browser",
   "rpc_missing": "ego lite is not installed on this Mac",
   "rpc_setup": "ego lite first-time setup is not complete",
   "rpc_unsupported_os": "macOS {current} is below ego lite's minimum requirement ({required})",

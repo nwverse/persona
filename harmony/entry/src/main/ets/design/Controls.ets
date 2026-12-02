@@ -1,5 +1,6 @@
 import { Tokens } from './Tokens';
 import { Colors } from './Colors';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 type PersonaButtonRole = 'primary' | 'secondary' | 'quiet' | 'chrome' | 'icon' | 'iconPrimary';
 
@@ -22,7 +23,10 @@ class PersonaButtonModifier implements AttributeModifier<ButtonAttribute> {
         .responseRegion({ x: -Tokens.fine, y: -Tokens.fine, width: Tokens.touch, height: Tokens.touch });
       return;
     }
-    button.constraintSize({ minHeight: Tokens.touch }).fontSize(Tokens.body)
+    button.constraintSize({ minHeight: Tokens.touch })
+      .fontSize(Tokens.typeSize('buttonPrimary', false))
+      .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+      .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
       .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
       .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap });
     if (this.role === 'primary') button.buttonStyle(ButtonStyleMode.EMPHASIZED).backgroundColor(Colors.action)
@@ -52,10 +56,24 @@ export class ButtonStyles {
 /** Native Select remains the picker; compact text treatment avoids another filled action slab. */
 class PersonaSelectModifier implements AttributeModifier<SelectAttribute> {
   applyNormalAttribute(select: SelectAttribute): void {
-    select.controlSize(ControlSize.SMALL).constraintSize({ minHeight: Tokens.touch }).font({ size: Tokens.body, weight: FontWeight.Normal })
+    const size = Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab);
+    select.controlSize(ControlSize.SMALL).constraintSize({ minHeight: Tokens.touch })
+      .font({ size, weight: FontWeight.Normal })
+      .optionFont({ size, weight: FontWeight.Normal })
       .fontColor(Colors.secondary).backgroundColor(Color.Transparent);
   }
 }
 export class SelectStyles {
   static readonly inline: AttributeModifier<SelectAttribute> = new PersonaSelectModifier();
+}
+
+/** Keep the first row in place when a sheet gains a field, an error, or a result. */
+class FormScrollModifier implements AttributeModifier<ScrollAttribute> {
+  applyNormalAttribute(scroll: ScrollAttribute): void {
+    scroll.align(Alignment.Top).scrollBar(BarState.Auto);
+  }
+}
+
+export class ScrollStyles {
+  static readonly form: AttributeModifier<ScrollAttribute> = new FormScrollModifier();
 }
