@@ -108,6 +108,7 @@ describe("the review meeting", () => {
     expect(hub.picks).toEqual([{ choice: "call" }]);
     act(() => root.render(<MeetingBar review={withCall("ended")} onReview={() => {}} onStale={() => {}} />));
     expect(host.textContent).toContain(t("weekly-review.meeting_call_ended", { time: meetingTime(at) }));
+    expect(button(t("weekly-review.meeting_call_now"))).toBeUndefined(); // held: its to-do is done, the hub refuses
     act(() => root.render(<MeetingBar review={withCall("notified")} onReview={() => {}} onStale={() => {}} />));
     expect(host.textContent).toContain(t("weekly-review.meeting_booked", { time: meetingTime(at) }));
     for (const call of ["ringing", "answered"]) {

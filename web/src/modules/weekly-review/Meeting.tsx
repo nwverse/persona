@@ -2,7 +2,7 @@
 // offers as buttons, "Just the document" and "Skip this week"; once booked, the time and Change. A pick is one tap: the
 // hub books (or moves) the meeting's to-do and answers the review, which replaces the one shown. Once booked, what came
 // of the booked time's call (#19127): Persona calling, on the call, missed, held; and Call Me Now while no call rings or
-// is on (`choice: "call"`, the iPhone's WeeklyReviewMeeting). While one rings or is on, the review is read again every
+// is on and the meeting was not held (`choice: "call"`, the iPhone's WeeklyReviewMeeting). While one rings or is on, the review is read again every
 // few seconds so the bar follows the call.
 import { useEffect, useRef, useState } from "react";
 import { formatLocale, t } from "../../i18n";
@@ -24,6 +24,11 @@ const CALL_POLL_MS = 5000;
 /** Persona rings, or the owner is on the call: no second call. */
 function onCall(m: WeeklyReviewMeeting | undefined): boolean {
   return m?.call === "ringing" || m?.call === "answered";
+}
+
+/** Call Me Now while no call rings or is on, and not once the meeting was held (its to-do is done: the hub refuses). */
+function canCallNow(m: WeeklyReviewMeeting | undefined): boolean {
+  return !onCall(m) && m?.call !== "ended";
 }
 
 /** A booked meeting's line, with what came of its call. */
@@ -109,7 +114,7 @@ export function MeetingBar({ review, onReview, onStale }: { review: WeeklyReview
             {meetingTime(at)}
           </Button>
         ))}
-        {state === "booked" && !changing && !calling && (
+        {state === "booked" && !changing && canCallNow(m) && (
           <Button size="sm" testId="weekly-review-call-now" busy={busy === "call"} disabled={busy !== null} onClick={() => send("call", { choice: "call" })}>
             {t("weekly-review.meeting_call_now")}
           </Button>
