@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -68,11 +69,7 @@ func startCalibrationFixture(t *testing.T, s *Service, title string, override an
 	var distinct []TaskDistinctFrom
 	s.todos.mu.RLock()
 	for _, existing := range s.todos.todos {
-		// Comparable fixtures share their title on purpose (that is what calibration learns from), so each says it is
-		// separate work: from the ones still open, and from the ones closed so recently that the same title would be
-		// that task again (#20861).
-		recent := existing.DoneAt != nil && time.Since(*existing.DoneAt) <= dispatchRecentClose
-		if (existing.DoneAt == nil || recent) && !existing.Cancelled() {
+		if existing.DoneAt == nil && !existing.Cancelled() {
 			distinct = append(distinct, TaskDistinctFrom{TodoID: existing.ID, Reason: "separate calibration fixture task"})
 		}
 	}
@@ -238,8 +235,10 @@ func TestTaskEstimateCalibrationAfterProcessRestart(t *testing.T) {
 		ctx := t.Context()
 		var completed []string
 		var pending Todo
-		for _, duration := range []int{8, 10, 12, 14, 120} {
-			todo, brief, _ := startCalibrationFixture(t, s, "Comparable fixture task", nil)
+		for i, duration := range []int{8, 10, 12, 14, 120} {
+			// Comparable is the cohort (kind, role, tier, machine, repository), not the title: each fixture has a title
+			// of its own, since the same title just after an earlier one closed would be that task again (#20861).
+			todo, brief, _ := startCalibrationFixture(t, s, fmt.Sprintf("Comparable fixture task %d", i+1), nil)
 			if brief.EstimateSourceNow != briefEstimateSystemDefault {
 				t.Fatalf("learned too early from %+v", brief.EstimateEvidenceNow)
 			}
