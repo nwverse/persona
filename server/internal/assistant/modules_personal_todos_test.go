@@ -271,11 +271,11 @@ func TestPersonalTodosReminderLoopOnAndOff(t *testing.T) {
 		return string(raw)
 	}
 	item := personalRequest[personalItemResponse](t, on, "POST", personalItems, schedule("New checklist reminder"), 201).Item
-	awaitReminder := func(e *todoEnv, id string, run func(context.Context)) {
+	awaitReminder := func(e *todoEnv, id string) {
 		t.Helper()
 		ctx, stop := context.WithCancel(t.Context())
 		done := make(chan struct{})
-		go func() { defer close(done); run(ctx) }()
+		go func() { defer close(done); e.s.Run(ctx) }()
 		defer func() { stop(); <-done }()
 		pushes := e.f.pushedBy(time.Now().Add(5 * time.Second))
 		wantKey := "todo-remind:" + id + "@" + past.Format(time.RFC3339)
@@ -283,23 +283,14 @@ func TestPersonalTodosReminderLoopOnAndOff(t *testing.T) {
 			t.Fatalf("reminder pushes = %+v, want %s at P0", pushes, wantKey)
 		}
 	}
-	i := slices.IndexFunc(on.s.modules.BackgroundJobs(), func(j modapi.BackgroundJob) bool { return j.Name == modapi.TodoRemindersJob })
-	if i < 0 {
-		t.Fatal("enabled module registered no reminder job")
-	}
-	job := on.s.modules.BackgroundJobs()[i]
-	awaitReminder(on, string(item.ID), func(ctx context.Context) {
-		if err := job.Run(ctx); err != nil {
-			t.Error(err)
-		}
-	})
+	awaitReminder(on, string(item.ID))
 	setPersonalModule(t, st, true, ModuleSwitch{})
 	off := personalTodoEnv(t, st)
 	var created struct{ Todo Todo }
 	if err := json.Unmarshal(off.must("POST", "/api/v1/todos", schedule("Legacy reminder while off")).Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	awaitReminder(off, created.Todo.ID, off.s.Run)
+	awaitReminder(off, created.Todo.ID)
 	if got := off.get(string(item.ID)); got.RemindedAt == nil {
 		t.Fatal("module reminder claim was lost on restart")
 	}

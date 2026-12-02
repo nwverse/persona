@@ -396,15 +396,19 @@ func (s *Service) runModuleTool(ctx context.Context, machine, self, name string,
 	return res.Text, err, true
 }
 
-// runModuleJobs starts every loaded module's loop under the Service Run context. Cancellation is normal shutdown.
+// runModuleJobs starts the loaded modules' loops. The shared reminder loop starts after recovery, as it does
+// when no module provides the job.
 func (s *Service) runModuleJobs(ctx context.Context) {
 	for _, job := range s.modules.BackgroundJobs() {
-		job := job
-		go func() {
-			if err := job.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				s.logf("module background job %s: %v", job.Name, err)
-			}
-		}()
+		if job.Name != modapi.TodoRemindersJob {
+			go s.runModuleJob(ctx, job)
+		}
+	}
+}
+
+func (s *Service) runModuleJob(ctx context.Context, job modapi.BackgroundJob) {
+	if err := job.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		s.logf("module background job %s: %v", job.Name, err)
 	}
 }
 

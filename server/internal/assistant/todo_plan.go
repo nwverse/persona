@@ -537,13 +537,16 @@ func (s *Service) remindSoon() {
 	}
 }
 
-// startTodoReminderFallback keeps the existing reminders running when the module does not start the shared loop.
-func (s *Service) startTodoReminderFallback(ctx context.Context) {
-	if !slices.ContainsFunc(s.modules.BackgroundJobs(), func(job modapi.BackgroundJob) bool {
-		return job.Name == modapi.TodoRemindersJob
-	}) {
-		go s.remindLoop(ctx)
+// startTodoReminders starts the shared loop after recovery, with the legacy runner for builds and settings without
+// a module job.
+func (s *Service) startTodoReminders(ctx context.Context) {
+	for _, job := range s.modules.BackgroundJobs() {
+		if job.Name == modapi.TodoRemindersJob {
+			go s.runModuleJob(ctx, job)
+			return
+		}
 	}
+	go s.remindLoop(ctx)
 }
 
 // remindLoop pushes the todos' reminders when they are due, sleeping until the next one.
