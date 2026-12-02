@@ -1,5 +1,13 @@
 # Lessons: web UI and interactions
 
+## Worktree creation must not require a secure context (#21315)
+
+LAN HTTP pages have `crypto.getRandomValues` but may not have `crypto.subtle`.
+Credential-partitioned worktree receipts must use the same SHA-256 bytes on HTTP and HTTPS;
+a weaker hash or a shared fallback partition breaks recovery or credential isolation.
+Test creation with SubtleCrypto absent, then reload under HTTPS and recover the same receipt.
+Verify the fallback against standard SHA-256 across UTF-8 input and block-padding boundaries.
+
 ## Inbox handoff previews need their item identity across a reload (#20746)
 
 A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
@@ -1821,3 +1829,27 @@ and use the existing message outline when the passage cannot be matched in the d
 ## Keep active rolling text in flex flow inside `<button>`
 
 In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
+
+## Targeted quota checks must not fan out to other collectors (#19387)
+
+After a native launcher query has collected its windows, read back the hub's stored windows with GET. Do not follow it
+with the all-account Refresh action: another provider's collector can time out and keep the target's successful query
+waiting. Propagate readback failures to the check button instead of swallowing them and reporting success. Preserve the
+shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
+both a successful native check followed by changed readings and a successful check followed by a failed readback.
+
+## New Agent directory labels are not launch paths (#21085)
+
+Inbox forwards context without a directory preset. New Agent restores the computer's last folder from browser storage;
+nonempty text there is not proof of an absolute path. Gate both the Start button and keyboard admission, and send the
+resolved directory through normal starts, worktree preparation and comparisons. A tilde expansion belongs to the matching
+computer, manager, credential and directory request. Keep discovery failures and blocked-start recovery visible even when
+Advanced options is collapsed.
+
+
+## Cached discovery and acknowledged mutations (#21085)
+
+A quick snapshot read is not a refresh-after-write barrier. Keep ordinary polling fast, but explicitly request bounded
+fresh discovery after a workspace mutation or a user's refresh. An already-running poll can have captured the host
+before the mutation: finish it, then read again within the same deadline. Mark timeout fallback stale, and never
+mutate a shared flight's response map to annotate one caller.
