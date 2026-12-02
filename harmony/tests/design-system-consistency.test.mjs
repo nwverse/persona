@@ -129,11 +129,19 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'components/ConnectorThreadSheet.ets',
     'components/FileInfoSheet.ets',
     'components/SessionComposerModeChip.ets',
+    'components/ComposerTalkCapsule.ets',
+    'components/ConversationTopicsSection.ets',
     'models/KnowledgeListPresentation.ets',
     'widget/pages/PersonaWidgetCard.ets',
     'formability/PersonaFormAbility.ets',
     'platform/NativeFormSync.ets',
-    'platform/NativeHealthSync.ets'
+    'platform/NativeHealthSync.ets',
+    'components/NativeImageInspectorSheet.ets',
+    'platform/NativeShortcutsSync.ets',
+    'platform/NativeReadAloud.ets',
+    'platform/NativeHarmonyShare.ets',
+    'platform/NativeVisionTools.ets',
+    'platform/NativeHandPreference.ets'
   ];
 
   for (const file of guardedFiles) {
@@ -510,7 +518,9 @@ test('Wave 15: primary slab-phone interactive Buttons meet >=44vp height or decl
     'components/Conversation.ets',
     'components/SettingsPage.ets',
     'components/PhonePairingForm.ets',
-    'components/LiveViewSettingsCard.ets'
+    'components/LiveViewSettingsCard.ets',
+    'components/ComposerTalkCapsule.ets',
+    'components/ConversationTopicsSection.ets'
   ];
   for (const rel of guarded) {
     const lines = readEts(rel).split('\n');
@@ -595,4 +605,143 @@ test('Wave 15 architecture guards: zero JSON.stringify in ForEach keys, cachedCo
   ]) {
     assert.match(readEts(rel), /\.symbolEffect\(/, `${rel} wires native SymbolGlyph.symbolEffect`);
   }
+});
+
+test('Wave 16: TalkCapsule, ConversationTopics, NeedsYouTime, BottomToast, and Smoke selectors remain intact', () => {
+  const talk = readEts('components/ComposerTalkCapsule.ets');
+  assert.match(talk, /id\('composer\.talk\.toggle'\)/);
+  assert.match(talk, /id\('composer\.talk\.capsule'\)/);
+
+  const topics = readEts('components/ConversationTopicsSection.ets');
+  assert.match(topics, /id\('chat\.topics\.badge'\)/);
+  assert.match(topics, /PersonaSheetHeader\(/);
+
+  const toast = readEts('components/FloatingToastOverlay.ets');
+  assert.match(toast, /dockedBottom/);
+  assert.match(toast, /bottomOffset/);
+
+  const conv = readEts('components/Conversation.ets');
+  assert.match(conv, /id\('chat\.turn\.prev'\)/);
+  assert.match(conv, /id\('chat\.turn\.next'\)/);
+  assert.match(conv, /id\('chat\.unread\.separator'\)/);
+  assert.match(conv, /id\('chat\.suggestion\.' \+ String\(index\)\)/);
+
+  // Verify NativeUiSmoke selectors across components
+  const firstRun = readEts('components/PhoneFirstRun.ets');
+  assert.match(firstRun, /\.id\('welcome\.' \+ kind\)/);
+  assert.match(firstRun, /shortcut\('demo'/);
+  assert.match(readEts('pages/Index.ets'), /shell\.quick\.palette/);
+  assert.match(readEts('components/InteractionDecisionForm.ets'), /interaction\.task\.approve/);
+  assert.match(readEts('components/InteractionDecisionForm.ets'), /interaction\.task\.edits/);
+  assert.match(readEts('components/TodoWorkspacePage.ets'), /todo\.wait\.line\./);
+  assert.match(readEts('components/TodoStageBar.ets'), /todo\.stage/);
+  assert.match(readEts('components/TodoDecisionsSection.ets'), /todo\.decisions\.section/);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.kind\./);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.entry\./);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.recording\.minutes/);
+  assert.match(readEts('components/StarredMessagesSheet.ets'), /starred\.card\./);
+  assert.match(readEts('components/TokenUsageSheet.ets'), /token\.usage\.summary/);
+  assert.match(readEts('components/SpacesSheet.ets'), /spaces\.md\.edit/);
+  assert.match(readEts('components/DirectionsSheet.ets'), /directions\.sheet/);
+  assert.match(readEts('components/StorageUsageSheet.ets'), /storage\.map\.volume/);
+  assert.match(readEts('components/ChatExportSheet.ets'), /chat\.export\.card\.canvas/);
+  assert.match(readEts('components/KnowledgeWorkspacePage.ets'), /knowledge\.recording\.read_aloud/);
+  assert.match(readEts('components/NativeImageInspectorSheet.ets'), /image\.inspector\.sheet/);
+  assert.match(readEts('components/XiaoYiSettingsPage.ets'), /AddFormMenuItem\(/);
+  assert.match(readEts('components/MarkdownText.ets'), /SelectionContainer\(/);
+});
+
+function maskCommentsAndStrings(src) {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') { out += ' '; i++; }
+    } else if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < src.length) { out += '  '; i += 2; }
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ' ';
+      i++;
+      while (i < src.length && src[i] !== quote) {
+        if (src[i] === '\\' && i + 1 < src.length) { out += '  '; i += 2; continue; }
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < src.length) { out += ' '; i++; }
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
+function isInsideTryCatch(masked, idx) {
+  let depth = 0;
+  for (let i = idx - 1; i >= 0; i--) {
+    const ch = masked[i];
+    if (ch === '}') {
+      depth++;
+    } else if (ch === '{') {
+      depth--;
+      if (depth < 0) {
+        depth = 0;
+        if (/\btry\s*$/.test(masked.slice(0, i))) {
+          let fwd = 1;
+          let j = i + 1;
+          while (j < masked.length && fwd > 0) {
+            if (masked[j] === '{') fwd++;
+            else if (masked[j] === '}') fwd--;
+            j++;
+          }
+          if (fwd === 0 && /^\s*catch\b/.test(masked.slice(j))) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+test('every .requestFocus( call across harmony/entry/src/main/ets/ is guarded in try/catch or requestFocusSafely', () => {
+  const convSrc = readEts('components/Conversation.ets');
+  const convMasked = maskCommentsAndStrings(convSrc);
+  const safeStart = convMasked.indexOf('private requestFocusSafely(');
+  assert.ok(safeStart >= 0, 'Conversation.ets must define requestFocusSafely');
+  let safeBodyStart = convMasked.indexOf('{', safeStart);
+  let depth = 1;
+  let safeEnd = safeBodyStart + 1;
+  while (safeEnd < convMasked.length && depth > 0) {
+    if (convMasked[safeEnd] === '{') depth++;
+    else if (convMasked[safeEnd] === '}') depth--;
+    safeEnd++;
+  }
+  assert.equal(depth, 0, 'requestFocusSafely block should be balanced');
+
+  const unguarded = [];
+  for (const file of listEtsFiles()) {
+    const src = readEts(file);
+    const masked = maskCommentsAndStrings(src);
+    for (const m of masked.matchAll(/\.requestFocus\s*\(/g)) {
+      const idx = m.index;
+      const inSafeHelper = file === 'components/Conversation.ets' && idx >= safeStart && idx < safeEnd;
+      if (!inSafeHelper && !isInsideTryCatch(masked, idx)) {
+        const line = src.slice(0, idx).split('\n').length;
+        unguarded.push(`${file}:${line}`);
+      }
+      if (file === 'components/Conversation.ets' && !inSafeHelper) {
+        const line = src.slice(0, idx).split('\n').length;
+        unguarded.push(`${file}:${line} (outside requestFocusSafely)`);
+      }
+    }
+  }
+  assert.deepEqual(unguarded, [], `Unguarded .requestFocus( occurrences: ${unguarded.join(', ')}`);
 });

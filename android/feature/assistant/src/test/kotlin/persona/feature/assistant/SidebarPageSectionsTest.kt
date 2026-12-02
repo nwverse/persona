@@ -28,13 +28,16 @@ import persona.core.designsystem.icons.PersonaIcons
 class SidebarPageSectionsTest {
     @get:Rule val rule = createComposeRule()
 
-    @Test fun hidesPagesAndOverflowExtensionsUnderCollapsibleMore() {
+    @Test fun defaultVisibilityMatchesWebTopPagesGroupedExtensionsAndMoreFolding() {
         var opened: String? = null
         var moreExpanded by mutableStateOf(false)
-        val extensions = (1..4).map { i ->
-            NavItem("extension:ext/p$i", "Ext $i", PersonaIcons.skills, badge = if (i == 4) 2 else 0)
-        }
-        val prefs = SidebarPrefs(hidden = listOf("routines"))
+        val extensions = listOf(
+            NavItem("extension:ext/ungrouped", "Ungrouped Ext", PersonaIcons.skills, badge = 2),
+            NavItem("extension:fin/p1", "Fin 1", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
+            NavItem("extension:fin/p2", "Fin 2", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
+            NavItem("extension:fin/p3", "Fin 3", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
+            NavItem("extension:fin/p4", "Fin 4", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
+        )
         rule.setContent {
             PersonaTheme(reduceMotion = true) {
                 val entries = buildSidebarPageEntries(
@@ -45,18 +48,18 @@ class SidebarPageSectionsTest {
                     todoCount = 0,
                     showSchedule = true,
                     showKnowledge = true,
-                    onHealth = null,
+                    onHealth = { opened = "health" },
                     onInfo = { opened = it.name },
                     pages = extensions,
                     onPage = { opened = it },
                     shadedPlace = null,
+                    onSettings = { opened = "settings" },
                 )
                 LazyColumn {
                     sidebarPageSections(
                         entries = entries,
-                        extraEntries = emptyList(),
-                        prefs = prefs,
-                        drawer = true,
+                        prefs = SidebarPrefs.Empty,
+                        drawer = false,
                         merged = false,
                         moreExpanded = moreExpanded,
                         onToggleMore = { moreExpanded = !moreExpanded },
@@ -64,32 +67,51 @@ class SidebarPageSectionsTest {
                 }
             }
         }
-        // Visible: inbox, todos, kb, Ext 1..3 + More toggle. Hidden: routines & Ext 4.
+        // Top everyday pages + first 3 grouped extensions are visible; secondary built-ins, ungrouped extension,
+        // 4th grouped extension, and Settings start folded under More. Engineering items never appear in Places.
         rule.onNodeWithText("Inbox").assertExists()
-        rule.onNodeWithText("Ext 3").assertExists()
+        rule.onNodeWithText("To-dos").assertExists()
+        rule.onNodeWithText("Finance").assertExists()
+        rule.onNodeWithText("Fin 1").assertExists()
+        rule.onNodeWithText("Fin 3").assertExists()
         rule.onNodeWithTag("sidebar-more-toggle").assertExists()
-        rule.onAllNodesWithText("Ext 4").assertCountEquals(0)
-        rule.onAllNodesWithTag("sidebar-more-item-routines").assertCountEquals(0)
+        rule.onAllNodesWithText("Scheduled tasks").assertCountEquals(0)
+        rule.onAllNodesWithText("Knowledge").assertCountEquals(0)
+        rule.onAllNodesWithText("Health").assertCountEquals(0)
+        rule.onAllNodesWithText("Ungrouped Ext").assertCountEquals(0)
+        rule.onAllNodesWithText("Fin 4").assertCountEquals(0)
+        rule.onAllNodesWithText("Settings").assertCountEquals(0)
+        rule.onAllNodesWithText("Session info").assertCountEquals(0)
+        rule.onAllNodesWithText("Launcher").assertCountEquals(0)
 
-        // Expanding More reveals hidden & overflow items and dispatches clicks.
+        // Expanding More reveals folded pages (including Settings) and dispatches clicks.
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
         rule.onNodeWithTag("sidebar-more-item-routines").assertExists()
-        rule.onNodeWithTag("sidebar-more-item-p:ext/p4").assertExists().performClick()
-        assertEquals("extension:ext/p4", opened)
+        rule.onNodeWithTag("sidebar-more-item-kb").assertExists()
+        rule.onNodeWithTag("sidebar-more-item-health").assertExists()
+        rule.onNodeWithTag("sidebar-more-item-p:ext/ungrouped").assertExists().performClick()
+        assertEquals("extension:ext/ungrouped", opened)
+        rule.onNodeWithTag("sidebar-more-item-p:fin/p4").assertExists()
+        rule.onNodeWithTag("sidebar-more-item-settings").assertExists().performClick()
+        assertEquals("settings", opened)
 
         // Collapsing hides them again.
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
-        rule.onAllNodesWithTag("sidebar-more-item-p:ext/p4").assertCountEquals(0)
+        rule.onAllNodesWithTag("sidebar-more-item-settings").assertCountEquals(0)
     }
 
-    @Test fun rendersCustomAndExtensionGroupsWithHeadings() {
-        val prefs = SidebarPrefs(
-            groups = listOf(
-                SidebarPageGroup("u:daily", "Daily"),
-                SidebarPageGroup(""),
+    @Test fun settingsFollowsCustomGroupsAndRemainsReachableWhenAllPagesHidden() {
+        var opened: String? = null
+        var prefs by mutableStateOf(
+            SidebarPrefs(
+                groups = listOf(
+                    SidebarPageGroup("u:daily", "Daily"),
+                    SidebarPageGroup(""),
+                ),
+                assign = mapOf("inbox" to "u:daily", "settings" to "u:daily"),
             ),
-            assign = mapOf("inbox" to "u:daily"),
         )
+        var moreExpanded by mutableStateOf(false)
         val ext = listOf(
             NavItem("extension:fin/budget", "Budget", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
         )
@@ -108,16 +130,16 @@ class SidebarPageSectionsTest {
                     pages = ext,
                     onPage = {},
                     shadedPlace = null,
+                    onSettings = { opened = "settings" },
                 )
                 LazyColumn {
                     sidebarPageSections(
                         entries = entries,
-                        extraEntries = emptyList(),
                         prefs = prefs,
                         drawer = true,
                         merged = false,
-                        moreExpanded = false,
-                        onToggleMore = {},
+                        moreExpanded = moreExpanded,
+                        onToggleMore = { moreExpanded = !moreExpanded },
                     )
                 }
             }
@@ -126,6 +148,16 @@ class SidebarPageSectionsTest {
         rule.onNodeWithText("Pages").assertExists()
         rule.onNodeWithText("Finance").assertExists()
         rule.onNodeWithText("Budget").assertExists()
+        rule.onNodeWithText("Settings").assertExists().performClick()
+        assertEquals("settings", opened)
         rule.onAllNodesWithTag("sidebar-more-toggle").assertCountEquals(0)
+
+        // Hiding every page still keeps More visible and Settings reachable inside More.
+        opened = null
+        prefs = SidebarPrefs(hidden = listOf("inbox", "todos", "p:fin/budget", "settings"))
+        rule.waitForIdle()
+        rule.onNodeWithTag("sidebar-more-toggle").assertExists().performClick()
+        rule.onNodeWithTag("sidebar-more-item-settings").assertExists().performClick()
+        assertEquals("settings", opened)
     }
 }

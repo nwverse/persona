@@ -205,3 +205,16 @@ export function scheduleWidgetSnapshotSync(context: common.Context, model: Clien
 export function clearWidgetSnapshot(context: common.Context): Promise<void> {
   return formSyncController.clear(context);
 }
+
+export async function refreshWidgetFromModelNow(context: common.Context, model: ClientModel): Promise<void> {
+  if (model.ready) {
+    await formSyncController.syncNow(context, buildWidgetSnapshotFromModel(model));
+    return;
+  }
+  try {
+    const store = await preferences.getPreferences(context, WIDGET_PREFS_NAME);
+    const raw = store.getSync(WIDGET_SNAPSHOT_KEY, '') as string;
+    const snap = buildWidgetSnapshot(raw ? JSON.parse(raw) as Record<string, Object> : defaultWidgetSnapshot());
+    await applyWidgetSnapshot(context, snap);
+  } catch (_) {}
+}

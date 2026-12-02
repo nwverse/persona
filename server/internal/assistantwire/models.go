@@ -197,13 +197,13 @@ var modelRoutes = []string{
 	"GET /api/v1/execution/discovered", // auto-scanned external tools and opt-in status (execution_discovered.go)
 	"PUT /api/v1/execution/discovered",
 	"POST /api/v1/execution/validate",
-	"GET /api/v1/execution/pools", // execution pools across machines (execution_pools_routes.go)
+	"GET /api/v1/execution/pools", // execution pools across machines (internal/modules/execution-pools)
 	"GET /api/v1/execution/pools/{id}",
 	"PUT /api/v1/execution/pools/{id}",
 	"DELETE /api/v1/execution/pools/{id}",
 	"POST /api/v1/execution/pools/rollback",
 	"POST /api/v1/execution/pools/resolve",
-	"GET /api/v1/execution/topology", // network device topology zones and project placement rules (execution_topology.go)
+	"GET /api/v1/execution/topology", // network device topology zones and project placement rules (internal/modules/execution-pools)
 	"PUT /api/v1/execution/topology",
 	"GET /api/v1/assistant/conversations/{id}/model/last-good", // a conversation's last known good execution (execution_lastgood.go)
 	"POST /api/v1/assistant/conversations/{id}/model/restore",

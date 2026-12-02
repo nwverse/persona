@@ -11,6 +11,7 @@ registerHooks({
       if (specifier === './HubRepository') return { url: 'persona-session:repository', shortCircuit: true };
       if (specifier === '../platform/HubTransport') return { url: 'persona-session:transport', shortCircuit: true };
       if (specifier === '../core/FilePermissions') return { url: new URL('../core/FilePermissions.ts', context.parentURL).href, shortCircuit: true };
+      if (specifier === '../core/TerminalFit') return { url: new URL('../core/TerminalFit.ts', context.parentURL).href, shortCircuit: true };
     }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
       return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
@@ -650,4 +651,36 @@ test('branch feedback distinguishes a definite refusal from an unconfirmed pull'
   assert.equal(workspace.canPullGit(),false);
   assert.equal(await workspace.pullGit(),false);
   assert.equal(state.calls.filter(call=>call.path.endsWith('/git/pull')).length,2);
+});
+
+test('terminal_control handles Hub state "fitted" and "taken" with server error cleanly', async (t) => {
+  const { repository, workspace } = fixture(t, { features: ['terminal_stream', 'terminal_control', 'terminal_fit'] });
+  const sent = [];
+  repository.transport = { send: (raw) => sent.push(JSON.parse(raw)) };
+  try {
+    workspace.onConnected();
+    workspace.selectTab(2);
+    workspace.setTerminalControl(true);
+    const sub = sent.filter((m) => m.type === 'terminal_subscribe').pop();
+    assert.equal(sub?.fit, true);
+
+    workspace.onEvent({ type: 'terminal_control', machine_id: 'm1', session_id: 's1', state: 'fitted', cols: 44, rows: 28 });
+    await waitForTurn();
+    assert.equal(workspace.terminalControlState, 'fitted');
+    assert.equal(workspace.terminalFitted, true);
+    assert.equal(workspace.terminalFitCols, 44);
+    assert.equal(workspace.terminalFitRows, 28);
+    assert.equal(workspace.terminalTakenBack, false);
+
+    workspace.onEvent({ type: 'terminal_control', machine_id: 'm1', session_id: 's1', state: 'taken', error: 'Control taken at desktop' });
+    assert.equal(workspace.terminalTakenBack, true);
+    assert.equal(workspace.terminalControlRequested, false);
+    assert.equal(workspace.terminalControlState, 'taken');
+    assert.equal(workspace.terminalFitted, false);
+    assert.equal(workspace.terminalFitCols, 0);
+    assert.equal(workspace.terminalFitRows, 0);
+    assert.equal(workspace.terminalError, 'Control taken at desktop');
+  } finally {
+    workspace.hide();
+  }
 });

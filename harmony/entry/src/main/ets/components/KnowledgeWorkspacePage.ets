@@ -48,6 +48,7 @@ import { NativeRecording } from '../platform/NativeRecording';
 import { KnowledgeRecordingView } from './KnowledgeRecordingView';
 import { LengthMetrics, UIUtils } from '@kit.ArkUI';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeReadAloud';
 import { PhoneMeetingOptions, meetingCaptureHeight, meetingDefaultTitle, meetingPlaceholderVp } from '../models/PhoneMeetingOptions';
 import { PhoneMeetingTranscription } from '../models/PhoneMeetingTranscription';
 import { MeetingHubChoice } from '../models/MeetingHubAudio';
@@ -182,6 +183,7 @@ struct RecordingProfileCard {
 export struct KnowledgeWorkspacePage {
   @Local look: DeviceLook = deviceLook;
   @Local environment:NativeEnvironment=nativeEnvironment;
+  @Local private readAloud: NativeReadAloudController = nativeReadAloud;
   @Local private rootWidth: number = 0;
   @Local dispatchExpanded: boolean = false;
   @Local facts: RecordingFactsDraft = new RecordingFactsDraft();
@@ -1896,8 +1898,45 @@ export struct KnowledgeWorkspacePage {
   @Builder recordingSection(detail: Binding<Record<string, Object>>) {
     Column({ space: Tokens.gap }) {
       if (Object.keys(Wire.object(detail.value, 'minutes')).length) {
-        PersonaSectionLabel({ text: tr('knowledge_minutes') })
-          .id('knowledge.recording.minutes')
+        Row({ space: Tokens.spaceS }) {
+          PersonaSectionLabel({ text: tr('knowledge_minutes') })
+            .layoutWeight(1)
+            .id('knowledge.recording.minutes')
+          if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) {
+            Button({ type: ButtonType.Capsule }) {
+              Row({ space: Tokens.spaceXs }) {
+                SymbolGlyph($r('sys.symbol.speaker_wave_2'))
+                  .fontSize('14vp')
+                  .fontColor([this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.onAction : Colors.ink])
+                Text(tr(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? 'read_aloud_stop' : 'read_aloud'))
+                  .fontSize(Tokens.typeCaption)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.onAction : Colors.ink)
+                  .maxLines(1)
+              }
+            }
+            .height(Tokens.controlCompact)
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .backgroundColor(this.readAloud.active && this.readAloud.activeArticleId === ('minutes:' + (this.row?.id || 'rec')) ? Colors.action : Colors.control)
+            .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+            .accessibilityText(tr('read_aloud'))
+            .onClick(() => {
+              const articleId = 'minutes:' + (this.row?.id || 'rec');
+              if (this.readAloud.active && this.readAloud.activeArticleId === articleId) {
+                void this.readAloud.stop();
+                return;
+              }
+              const md = Wire.text(Wire.object(detail.value, 'minutes'), 'markdown');
+              const title = this.row?.title || tr('knowledge_minutes');
+              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+              void this.readAloud.speak(ctx, md, title, articleId);
+            })
+            .id('knowledge.recording.read_aloud')
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
         if (Wire.text(Wire.object(detail.value, 'minutes'), 'markdown')) MarkdownText({ text: Wire.text(Wire.object(detail.value, 'minutes'), 'markdown'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
         this.minutesDebatesSection(detail.value)
         ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {

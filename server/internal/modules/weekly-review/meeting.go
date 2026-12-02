@@ -53,6 +53,10 @@ func (s *service) withMeeting(ctx context.Context, r assistantwire.WeeklyReview,
 	if r.State != assistantwire.WeeklyReviewStateReady || (r.Meeting == nil && !newest) {
 		return r
 	}
+	if !newest && r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked {
+		r.Meeting = nil
+		return r
+	}
 	m := assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateOffered, Minutes: meetingMinutes}
 	if r.Meeting != nil {
 		m = *r.Meeting
@@ -224,7 +228,7 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	if err != nil {
 		return r, err
 	}
-	if !newest && r.Meeting == nil {
+	if !newest && (r.Meeting == nil || r.Meeting.State != assistantwire.WeeklyReviewMeetingStateBooked) {
 		return r, errMeetingNotReady // an older review offers no meeting
 	}
 	todos, err := s.port.Todos(ctx)
@@ -233,7 +237,12 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 	}
 	var booked wireids.TodoID
 	if r.Meeting != nil && r.Meeting.State == assistantwire.WeeklyReviewMeetingStateBooked {
-		booked = r.Meeting.TodoID
+		if t, ok := todoOf(todos, r.Meeting.TodoID); ok && t.State != modapi.WeeklyReviewTodoCancelled && !t.Due.IsZero() {
+			booked = r.Meeting.TodoID
+		}
+	}
+	if !newest && booked == "" {
+		return r, errMeetingNotReady
 	}
 	loc := s.port.Location(ctx)
 	l := s.lang(ctx)
@@ -265,10 +274,17 @@ func (s *service) pick(ctx context.Context, id assistantwire.WeeklyReviewID, p a
 		r.Meeting = &assistantwire.WeeklyReviewMeeting{State: assistantwire.WeeklyReviewMeetingStateBooked, At: stamp(at, loc),
 			TodoID: todo, Minutes: meetingMinutes}
 	case assistantwire.WeeklyReviewMeetingChoiceDocument, assistantwire.WeeklyReviewMeetingChoiceSkip:
+		if p.At != "" {
+			return r, errPickInvalid
+		}
 		if booked != "" {
 			if err := s.port.CancelMeeting(ctx, booked); err != nil {
 				return r, err
 			}
+		}
+		if !newest {
+			r.Meeting = nil
+			break
 		}
 		state := assistantwire.WeeklyReviewMeetingStateDocument
 		if p.Choice == assistantwire.WeeklyReviewMeetingChoiceSkip {
