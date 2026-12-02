@@ -349,12 +349,29 @@ func historySpan(a kb.PositionAnchor, span int) int64 {
 
 // historyWindows are the anchors' windows (historySpan on each side), merged where they overlap or touch, oldest first.
 func historyWindows(anchors []kb.PositionAnchor, span int) []historyWindow {
-	var out []historyWindow
-	for _, a := range anchors { // sorted by position
-		r := historySpan(a, span)
-		w := historyWindow{max(0, a.Pos-r), a.Pos + r}
-		if n := len(out); n > 0 && w.lo <= out[n-1].hi+1 {
-			out[n-1].hi = max(out[n-1].hi, w.hi)
+	if len(anchors) == 0 {
+		return nil
+	}
+	raw := make([]historyWindow, len(anchors))
+	for i, a := range anchors {
+		r := max(int64(0), historySpan(a, span))
+		hi := a.Pos + r
+		if a.Pos > math.MaxInt64-r {
+			hi = math.MaxInt64
+		}
+		raw[i] = historyWindow{lo: max(0, a.Pos-r), hi: hi}
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		if raw[i].lo != raw[j].lo {
+			return raw[i].lo < raw[j].lo
+		}
+		return raw[i].hi < raw[j].hi
+	})
+	out := raw[:1]
+	for _, w := range raw[1:] {
+		last := &out[len(out)-1]
+		if last.hi == math.MaxInt64 || w.lo <= last.hi+1 {
+			last.hi = max(last.hi, w.hi)
 			continue
 		}
 		out = append(out, w)

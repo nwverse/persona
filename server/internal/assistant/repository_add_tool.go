@@ -20,6 +20,10 @@ func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, r
 	if err := repositoryArguments(raw, &in); err != nil {
 		return "", repositoryAddNotApplied(err)
 	}
+	return s.proposeRepositoryAdd(ctx, machine, self, "repository_add", in)
+}
+
+func (s *Service) proposeRepositoryAdd(ctx context.Context, machine, self, tool string, in repositorySaveRequest) (string, error) {
 	binding, err := s.repositorySaveBinding(withProviderBudget(ctx), in, "")
 	if err != nil {
 		return "", repositoryAddNotApplied(s.repositoryToolError(ctx, err))
@@ -50,7 +54,7 @@ func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, r
 	}
 	now := time.Now().UTC()
 	outcome, err := s.waitPreparedCard(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self,
-		Kind: proto.IxPermission, ToolName: "repository_add", Summary: summary, ToolInput: repositoryAddCard(binding, in.SaveMode), SessionTitle: "Persona",
+		Kind: proto.IxPermission, ToolName: tool, Summary: summary, ToolInput: repositoryAddCard(binding, in.SaveMode), SessionTitle: "Persona",
 		DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}, approvalops.Operation{
 		Replacement: machine + "\x00" + self + "\x00repository\x00" + binding.Identity.Provider + "\x00" + binding.Identity.CanonicalURL,
 		Denied:      "The user declined the change: nothing changed.",

@@ -225,9 +225,11 @@ export struct AssistantSearchSheet {
     Row({ space: Tokens.spaceXs }) {
       Button(tr('assistant_search_scope_chats'), { type: ButtonType.Capsule })
         .layoutWeight(1)
-        .height(Tokens.controlBar)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .fontWeight(this.scope === 'chats' ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.scope === 'chats' ? Colors.ink : Colors.secondary)
         .backgroundColor(this.scope === 'chats' ? Colors.sheetCard : Color.Transparent)
@@ -237,9 +239,11 @@ export struct AssistantSearchSheet {
 
       Button(tr('agents'), { type: ButtonType.Capsule })
         .layoutWeight(1)
-        .height(Tokens.controlBar)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .fontWeight(this.scope === 'agents' ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.scope === 'agents' ? Colors.ink : Colors.secondary)
         .backgroundColor(this.scope === 'agents' ? Colors.sheetCard : Color.Transparent)
@@ -256,7 +260,7 @@ export struct AssistantSearchSheet {
   @Builder searchField() {
     Row({ space: Tokens.spaceS }) {
       SymbolGlyph(Symbols.search)
-        .fontSize('16vp')
+        .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
         .fontColor([Colors.secondary])
       TextInput({
         text: this.query,
@@ -264,9 +268,10 @@ export struct AssistantSearchSheet {
         placeholder: tr(this.scope === 'chats' ? 'flow_search_chats' : 'search_sessions')
       })
         .layoutWeight(1)
-        .height(Tokens.controlBar - Tokens.spaceXs)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar - Tokens.spaceXs })
+        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.secondary)
         .backgroundColor(Color.Transparent)
@@ -317,7 +322,7 @@ export struct AssistantSearchSheet {
       Row({ space: Tokens.spaceM }) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(entry.session.main ? $r('sys.symbol.house') : Symbols.persona)
-            .fontSize('16vp')
+            .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([entry.session.main ? Colors.link : Colors.secondary])
         }
         .width(Tokens.controlCompact)
@@ -328,8 +333,9 @@ export struct AssistantSearchSheet {
 
         Column({ space: Tokens.spaceXxs }) {
           Text(entry.session.title)
-            .fontSize(Tokens.typeBody)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
@@ -347,15 +353,17 @@ export struct AssistantSearchSheet {
                 (part: SearchTextPart, idx: number) => JSON.stringify([idx, part.matched, part.text])
               )
             }
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .id('assistant.search.snippet')
           } else if (entry.session.last_text) {
             Text(entry.session.last_text)
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -399,7 +407,7 @@ export struct AssistantSearchSheet {
       Row({ space: Tokens.spaceM }) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(Symbols.agent)
-            .fontSize('16vp')
+            .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([Colors.secondary])
         }
         .width(Tokens.controlCompact)
@@ -410,16 +418,18 @@ export struct AssistantSearchSheet {
 
         Column({ space: Tokens.spaceXxs }) {
           Text(this.agentDisplayTitle(item))
-            .fontSize(Tokens.typeBody)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           Text([item.machine_name, item.branch, item.last_text || item.cwd].filter((s: string | undefined) => !!s).join(' · '))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -488,7 +498,9 @@ export struct AssistantSearchSheet {
             Column({ space: Tokens.spaceS }) {
               SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
               Text(this.query.trim() ? tr('no_results') : tr('empty'))
-                .fontSize(Tokens.typeSecondary)
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.secondary)
             }
             .width('100%')
@@ -508,8 +520,9 @@ export struct AssistantSearchSheet {
               if (this.remoteAnswer?.partial || this.remoteFailed) {
                 ListItem() {
                   Text(tr(this.remoteFailed ? 'flow_search_local' : 'flow_search_partial'))
-                    .fontSize(Tokens.typeCaption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontColor(Colors.secondary)
                     .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceM })
                 }
@@ -531,7 +544,9 @@ export struct AssistantSearchSheet {
             Column({ space: Tokens.spaceS }) {
               SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
               Text(this.query.trim() ? tr('no_results') : tr('empty'))
-                .fontSize(Tokens.typeSecondary)
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
                 .fontColor(Colors.secondary)
             }
             .width('100%')

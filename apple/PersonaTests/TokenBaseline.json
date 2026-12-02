@@ -174,7 +174,7 @@
   },
   "Persona\/Views\/Session\/SessionPanes.swift" : {
     "animation" : 1,
-    "padding" : 2
+    "padding" : 1
   },
   "Persona\/Views\/Session\/Terminal\/TerminalTheme.swift" : {
     "hexColor" : 100

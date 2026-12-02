@@ -989,10 +989,3 @@ struct TaskMentionList: View {
         return at..<draft.endIndex
     }
 }
-
-extension View {
-    /// The shape a long press lifts for the context menu's preview.
-    @ViewBuilder func menuPreviewShape(_ shape: some Shape) -> some View {
-        contentShape(.contextMenuPreview, shape)
-    }
-}

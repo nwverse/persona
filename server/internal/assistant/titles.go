@@ -40,6 +40,8 @@ const (
 	maxTitleHint  = 80 // characters of an extension's title (titleHinted) the model reads
 	titlesKey     = "assistant.titles"
 	titleTask     = "定时"
+	// titleReview is a weekly review meeting's conversation (#19127): "review | the meeting's name".
+	titleReview = "评审" // i18n-ignore: one of titleKinds, the words a title's kind is written in
 	// titleInbox is the inbox's AI twin's kind (#3264): the hub's own, not one the model picks (titleKinds).
 	titleInbox    = "收件箱"
 	titleFallback = "探索"

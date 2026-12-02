@@ -123,7 +123,14 @@ export struct InboxRemoteImage {
 
   @Builder fullView() {
     Column() {
-      Row() { Text(this.name).layoutWeight(1).maxLines(1); Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('close')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('close', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('close')).bindTips(tr('close')).onClick(() => this.full = false) }
+      Row() {
+        Text(this.name)
+          .fontSize(Tokens.typeSize('navTitle', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('navTitle'))
+          .maxFontScale(Tokens.typeMaxScale('navTitle'))
+          .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('close')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('close', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('close')).bindTips(tr('close')).onClick(() => this.full = false)
+      }
         .padding(Tokens.page).width('100%')
       if (this.pixels) Image(this.pixels).objectFit(ImageFit.Contain).width('100%').layoutWeight(1)
     }.width('100%').height('100%').backgroundColor($r('app.color.persona_canvas'))
@@ -179,27 +186,37 @@ export struct InboxMessageParts {
     if (Wire.text(part, 'kind') === 'divider') Divider().strokeWidth(Tokens.hairline).width('100%')
     else if (Wire.text(part, 'kind') === 'image' || Wire.text(part, 'kind') === 'sticker') {
       if (Wire.text(part, 'media')) InboxRemoteImage({ workspace: this.workspace, media: Wire.text(part, 'media'), name: Wire.text(part, 'name', tr('image')), expectedMime: Wire.text(part, 'mime') })
-      else if (Wire.text(part, 'text')) Text(Wire.text(part, 'text')).width('100%')
+      else if (Wire.text(part, 'text')) Text(Wire.text(part, 'text')).fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading')).width('100%')
     } else if (Wire.text(part, 'kind') === 'file' || Wire.text(part, 'kind') === 'video' || Wire.text(part, 'kind') === 'audio') {
       Row({ space: Tokens.gap }) {
-        Text(this.line(part)).layoutWeight(1).wordBreak(WordBreak.BREAK_WORD)
+        Text(this.line(part)).fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).layoutWeight(1).wordBreak(WordBreak.BREAK_WORD)
         if (Wire.text(part, 'media')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('download')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('download', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).onClick(() => this.onSaveMedia(Wire.text(part, 'media'), Wire.text(part, 'name', Wire.text(part, 'kind')), Wire.text(part, 'mime')))
       }.width('100%').alignItems(VerticalAlign.Center)
     } else if ((Wire.text(part, 'kind') === 'link' || Wire.text(part, 'kind') === 'text') && Wire.text(part, 'url')) {
-      Text(this.line(part)).fontColor($r('sys.color.font_emphasize')).decoration({ type: TextDecorationType.Underline, color: $r('sys.color.font_emphasize') })
+      Text(this.line(part)).fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .fontColor($r('sys.color.font_emphasize')).decoration({ type: TextDecorationType.Underline, color: $r('sys.color.font_emphasize') })
         .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part)).width('100%').onClick(() => this.onLink(Wire.text(part, 'url')))
     } else if (Wire.text(part, 'kind') === 'code') {
-      Text(this.line(part)).fontFamily('monospace').fontSize(Tokens.meta).copyOption(CopyOptions.LocalDevice).width('100%')
+      Text(this.line(part)).fontFamily('monospace').fontSize(Tokens.typeSize('codeBlock', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('codeBlock')).maxFontScale(Tokens.typeMaxScale('codeBlock')).copyOption(CopyOptions.LocalDevice).width('100%')
         .padding(Tokens.inset).backgroundColor($r('sys.color.comp_background_tertiary'))
     } else if (Wire.text(part, 'kind') === 'share' && Wire.text(part, 'url')) {
       Column({ space: Tokens.gap }) {
-        if (this.line(part)) Text(this.line(part)).fontSize(Tokens.body).width('100%').copyOption(CopyOptions.LocalDevice)
+        if (this.line(part)) Text(this.line(part)).fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading')).width('100%').copyOption(CopyOptions.LocalDevice)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('open')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('open', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('open')).bindTips(tr('open')).onClick(() => this.onLink(Wire.text(part, 'url')))
       }.width('100%').alignItems(HorizontalAlign.Start)
     } else if (Wire.text(part, 'kind') === 'system') {
-      Text(this.line(part)).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%').textAlign(TextAlign.Center)
+      Text(this.line(part)).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary')).width('100%').textAlign(TextAlign.Center)
     } else if (this.line(part)) {
-      Text(this.line(part)).fontSize(Tokens.body).fontColor($r('sys.color.font_primary')).wordBreak(WordBreak.BREAK_WORD)
+      Text(this.line(part)).fontSize(Tokens.typeSize('bodyReading', nativeEnvironment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .fontColor($r('sys.color.font_primary')).wordBreak(WordBreak.BREAK_WORD)
         .fontWeight(this.partWeight(part)).fontStyle(this.partStyle(part)).copyOption(CopyOptions.LocalDevice).width('100%')
     }
   }
@@ -374,6 +391,9 @@ export struct InboxWorkspacePage {
     this.error = '';
     this.onOpen(row);
   }
+  private listCompact(): boolean {
+    return this.environment.isCompactSlab || Tokens.isCompactWidth(this.paneWidth);
+  }
   private inboxColumns(): number {
     return workspaceGridColumns(this.paneWidth, this.environment.fontScale, 2);
   }
@@ -402,7 +422,8 @@ export struct InboxWorkspacePage {
         SymbolGlyph(this.workspace.isHandled(row) ? $r('sys.symbol.arrow_counterclockwise') : Symbols.check)
           .fontSize('18vp').fontColor([Color.White])
         Text(tr(this.workspace.isHandled(row) ? 'reopen' : 'done'))
-          .fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Color.White)
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium).fontColor(Color.White)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
     .backgroundColor(Colors.swipePositiveBg)
@@ -418,7 +439,9 @@ export struct InboxWorkspacePage {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceXs }) {
         SymbolGlyph($r('sys.symbol.paperplane')).fontSize('18vp').fontColor([Colors.onAction])
-        Text(tr('inbox_handoff_title')).fontSize(Tokens.typeCaption).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+        Text(tr('inbox_handoff_title'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
       }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
     }
     .backgroundColor(Colors.action)
@@ -590,12 +613,16 @@ export struct InboxWorkspacePage {
   }
 
   @Builder inboxSearch(weighted: boolean) {
-    Search({ value: this.workspace.search, placeholder: tr('phone_inbox_search') }).maxFontScale(Tokens.interfaceFontMaxScale)
+    Search({ value: this.workspace.search, placeholder: tr('phone_inbox_search') })
+      .textFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
+      .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
+      .minFontScale(Tokens.typeMinScale('bodyUi'))
+      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
       .onChange((value: string) => this.workspace.setSearch(value)).id('inbox.search').width('100%').layoutWeight(weighted ? 1 : 0)
   }
   @Builder inboxActions() {
     Badge({ count: (this.workspace.sourceFilter !== 'all' ? 1 : 0) + (this.workspace.accountFilter !== 'all' ? 1 : 0),
-      style: { color: Colors.onAction, badgeColor: Colors.action, borderWidth: 0, borderColor: Color.Transparent, badgeSize: Tokens.body, fontSize: Tokens.caption } }) {
+      style: { color: Colors.onAction, badgeColor: Colors.action, borderWidth: 0, borderColor: Color.Transparent, badgeSize: Tokens.body, fontSize: '11vp' } }) {
       Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.filter).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }
         .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('agent_filter_button') + ' · ' + this.sourceLabel(this.workspace.sourceFilter) + ' · ' + (this.workspace.accountFilter === 'all' ? tr('all') : this.workspace.accountName(this.workspace.accountFilter)))
         .bindMenu(this.inboxFilters).id('inbox.filters')
@@ -680,16 +707,17 @@ export struct InboxWorkspacePage {
         ForEach(this.choices,(choice:InboxQuickFilter) => {
           Button({type:ButtonType.Capsule}) {
             Row({space:5}) {
-              Text(tr(inboxTierLabel(choice.key))).fontSize(14).maxFontScale(Tokens.navigationTextMaxScale).maxLines(1)
-                .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? FontWeight.Bold : FontWeight.Medium)
+              Text(tr(inboxTierLabel(choice.key))).fontSize(14).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
+                .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
                 .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
-              if (choice.count && ['action','working','fyi'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count)).fontSize(Tokens.typeLabel)
-                .maxFontScale(Tokens.navigationTextMaxScale).maxLines(1).fontWeight(FontWeight.Bold)
+              if (choice.count && ['action','working','fyi'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
+                .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
                 .fontColor(this.countInk(choice.key))
-                .textAlign(TextAlign.Center).padding({left:6,right:6}).constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale)})
-                .height(PhoneStyle.formSize(17.7,25.7,this.environment.fontScale))
+                .textAlign(TextAlign.Center).padding({left:6,right:6})
+                .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
                 .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
-            }.padding({left:8,right:8}).height(PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)).borderRadius(Tokens.radiusCapsule)
+            }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
               .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
               .animation(Motion.state(this.environment.reduceMotion))
           }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
@@ -710,10 +738,11 @@ export struct InboxWorkspacePage {
       Row({space:4}) {
         if (value!=='all') SymbolGlyph(account ? Symbols.inbox : value==='lark' ? Symbols.persona : Symbols.apps)
           .fontSize('13vp').fontColor([this.chipSelected(value,account) ? Colors.onAction : Colors.ink])
-        Text(account ? this.workspace.filterAccountName(value) : this.sourceLabel(value)).fontSize(Tokens.typeCaption)
+        Text(account ? this.workspace.filterAccountName(value) : this.sourceLabel(value))
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.navigationTextMaxScale).maxLines(1).fontColor(this.chipSelected(value,account) ? Colors.onAction : Colors.ink)
       }
-    }.height(PhoneStyle.formSize(30,37.3,this.environment.fontScale)).responseRegion(this.chipTouchRegion()).padding({left:13,right:13,top:3,bottom:3})
+    }.constraintSize({minHeight:PhoneStyle.formSize(30,37.3,this.environment.fontScale)}).responseRegion(this.chipTouchRegion()).padding({left:13,right:13,top:3,bottom:3})
       .backgroundColor(this.chipSelected(value,account) ? Colors.action : Colors.control)
       .animation(Motion.state(this.environment.reduceMotion)).accessibilitySelected(this.chipSelected(value,account))
       .onClick(() => {
@@ -741,8 +770,9 @@ export struct InboxWorkspacePage {
         Divider().vertical(true).height(19).color(Colors.divider)
         ForEach(['mention','dm','group','mail','agent'],(kind:string) => {
           Button(tr(kind==='mail' || kind==='agent' ? kind : 'phone_inbox_'+kind),{type:ButtonType.Capsule})
-            .height(PhoneStyle.formSize(30,37.3,this.environment.fontScale)).responseRegion(this.chipTouchRegion()).padding({left:13,right:13,top:3,bottom:3})
-            .fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).backgroundColor(this.workspace.kindFilter===kind ? Colors.action : Colors.subtle)
+            .constraintSize({minHeight:PhoneStyle.formSize(30,37.3,this.environment.fontScale)}).responseRegion(this.chipTouchRegion()).padding({left:13,right:13,top:3,bottom:3})
+            .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.navigationTextMaxScale).backgroundColor(this.workspace.kindFilter===kind ? Colors.action : Colors.subtle)
             .animation(Motion.state(this.environment.reduceMotion))
             .fontColor(this.workspace.kindFilter===kind ? Colors.onAction : Colors.ink).accessibilitySelected(this.workspace.kindFilter===kind)
             .onClick(() => { Haptics.selection(); Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => { this.workspace.kindFilter=this.workspace.kindFilter===kind ? '' : kind; }); }).id('inbox.kind.'+kind)
@@ -861,8 +891,11 @@ export struct InboxWorkspacePage {
     Row({space:5}) {
       if (section.sourceGroup) SymbolGlyph(this.collapsedSources.includes(section.key) ? Symbols.expand : Symbols.down).fontSize('11vp').fontColor([Colors.secondary])
       Text(section.sourceGroup ? this.subheading(section) : tr(inboxTierLabel(section.tier))+' ·')
-        .fontSize(Tokens.typeSectionHeader).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSectionHeader)).fontWeight(FontWeight.Medium).fontColor(section.sourceGroup ? Colors.secondary : Colors.ink)
-      Text(String(section.count)).fontSize(Tokens.typeCaption).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontColor(section.sourceGroup ? Colors.secondary : Colors.ink).layoutWeight(1)
+        .fontSize(Tokens.typeSize('sectionHeader', this.listCompact())).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .fontWeight(600).fontColor(section.sourceGroup ? Colors.secondary : Colors.ink)
+      Text(String(section.count))
+        .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals).fontColor(section.sourceGroup ? Colors.secondary : Colors.ink).layoutWeight(1)
       if (!section.sourceGroup && this.workspace.statusFilter==='all' && ['done','noise'].includes(section.tier))
         SymbolGlyph(this.groupOpen(section.tier) ? Symbols.down : Symbols.expand).fontSize('13vp').fontColor([Colors.secondary])
     }.constraintSize({minHeight:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).width('100%').padding({left:4,right:4,top:4,bottom:4})
@@ -876,7 +909,9 @@ export struct InboxWorkspacePage {
         if (!this.toolbarActions) this.inboxActions()
       }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8})
       Column() { this.sourceBar() }.width('100%').margin({top:5})
-      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
+      if (this.workspace.error) Text(tr(this.workspace.error))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
       if (this.workspace.loading && !this.refreshing) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
       Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 10 }) {
@@ -889,16 +924,24 @@ export struct InboxWorkspacePage {
               this.requestAvatar(binding.value,binding.key)
               Column({ space: 4 }) {
                 Row({space:5}) {
-                  Text(binding.value.title || tr('inbox')).fontSize(Tokens.typeHeading).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+                  Text(binding.value.title || tr('inbox'))
+                    .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .fontWeight(600).fontColor(Colors.ink)
                     .layoutWeight(1).maxLines(binding.value.kind === 'session' ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
                   if (this.rowTime(binding.value))
-                    Text(this.rowTime(binding.value)).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor(Colors.secondary)
+                    Text(this.rowTime(binding.value))
+                      .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
                 }.width('100%').alignItems(VerticalAlign.Top)
-                if (this.rowPreview(binding.value)) Text(this.rowPreview(binding.value)).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontColor(binding.value.kind==='session' ? Colors.ink : Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-                Flex({wrap:FlexWrap.Wrap,space:{main:LengthMetrics.vp(5),cross:LengthMetrics.vp(2)}}) {
-                  Text(binding.value.kind === 'session' ? this.requestLabel(binding.value) : tr(inboxTierLabel(inboxTier(binding.value.data())))).fontSize(Tokens.typeLabel).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                if (this.rowPreview(binding.value)) Text(this.rowPreview(binding.value))
+                  .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(binding.value.kind==='session' ? Colors.ink : Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+                Flex({wrap:FlexWrap.Wrap,space:{main:LengthMetrics.vp(5),cross:LengthMetrics.vp(2)},alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+                  Text(binding.value.kind === 'session' ? this.requestLabel(binding.value) : tr(inboxTierLabel(inboxTier(binding.value.data()))))
+                    .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                     .fontWeight(FontWeight.Medium).fontColor(Colors.link)
-                  Text(binding.value.kind === 'session' ? '· '+(this.model.machineName(binding.value.machine) || tr('agent')) : this.rowSource(binding.value)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+                  Text(binding.value.kind === 'session' ? '· '+(this.model.machineName(binding.value.machine) || tr('agent')) : this.rowSource(binding.value))
+                    .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                     .fontColor(Colors.secondary).id('inbox.row.source.' + binding.key)
                 }.width('100%')
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -933,12 +976,18 @@ export struct InboxWorkspacePage {
         },(section:BoundInboxSection) => section.key)
         if (this.workspace.statusFilter === 'done' && !this.workspace.historyEnded && (this.workspace.haveDoneDays || this.workspace.doneItems.length)) ListItemGroup() {
           ListItem() {
-            Button(tr('flow_inbox_older_done'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).enabled(!this.workspace.historyBusy)
+            Button(tr('flow_inbox_older_done'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+              .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .constraintSize({minHeight:Tokens.controlBar}).enabled(!this.workspace.historyBusy)
               .onClick(() => { Haptics.tap(); this.workspace.loadOlderDone(); }).id('inbox.history.more')
           }
         }
         if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
-          ListItem() { Text(tr(this.workspace.search.trim() ? 'no_results' : 'flow_inbox_section_empty')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).padding(Tokens.page).width('100%') }
+          ListItem() {
+            Text(tr(this.workspace.search.trim() ? 'no_results' : 'flow_inbox_section_empty'))
+              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.secondary).padding(Tokens.page).width('100%')
+          }
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
         .width('100%').height('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),bottom:Tokens.inset})
@@ -954,19 +1003,28 @@ export struct InboxWorkspacePage {
   @Builder header() {
     Row({ space: Tokens.gap }) {
       Text(this.workspace.isReference() ? this.workspace.referenceSourceLabel() + (this.workspace.replyAccountLabel() ? ' · ' + this.workspace.replyAccountLabel() : '')
-        : this.rowSource(this.workspace.selected)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).maxLines(1).layoutWeight(1)
+        : this.rowSource(this.workspace.selected))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
       Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).enabled(!this.workspace.detailLoading)
         .onClick(() => this.workspace.refreshDetail())
     }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap })
   }
 
   @Builder rowStatus() {
-    Row({ space: Tokens.gap }) {
-      Text(this.workspace.isHandled() ? tr('done') : tr('inbox_open')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+      Text(this.workspace.isHandled() ? tr('done') : tr('inbox_open'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
-      if (Wire.bool(this.workspace.detail, 'urgent')) Text(tr('inbox_urgent')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger'))
-      if (Wire.text(this.workspace.detail, 'tier')) Text(tr('inbox_tier_' + Wire.text(this.workspace.detail, 'tier'))).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
-      if (Wire.text(this.workspace.detail, 'folder')) Text(Wire.text(this.workspace.detail, 'folder')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
+      if (Wire.bool(this.workspace.detail, 'urgent')) Text(tr('inbox_urgent'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger'))
+      if (Wire.text(this.workspace.detail, 'tier')) Text(tr('inbox_tier_' + Wire.text(this.workspace.detail, 'tier')))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(this.workspace.detail, 'folder')) Text(Wire.text(this.workspace.detail, 'folder'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary'))
     }.width('100%')
   }
 
@@ -994,14 +1052,16 @@ export struct InboxWorkspacePage {
             .fontColor([Colors.ai])
           Column({ space: Tokens.spaceXxs }) {
             Text(tr('kb_chat_knowledge_page'))
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-              .fontWeight(FontWeight.Medium)
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(600)
               .fontColor(Colors.ink)
               .maxLines(1)
             Text(this.workspace.selected.title || this.linkedKnowledgeChat()!.id)
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(Tokens.typeSize('label', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.secondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1033,18 +1093,21 @@ export struct InboxWorkspacePage {
   @Builder summary() {
     Column({ space: Tokens.gap }) {
       this.rowStatus()
-      if (Wire.text(this.workspace.detail, 'sender')) Text(Wire.text(this.workspace.detail, 'sender')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).width('100%')
-      if (Wire.text(this.workspace.detail, 'summary')) MarkdownText({ text: Wire.text(this.workspace.detail, 'summary'), onLink: (address: string) => this.onLink(address) })
-      if (Wire.text(this.workspace.detail, 'preview')) MarkdownText({ text: Wire.text(this.workspace.detail, 'preview'), onLink: (address: string) => this.onLink(address) })
-      if (Wire.text(this.workspace.detail, 'reason')) Text(Wire.text(this.workspace.detail, 'reason')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary'))
-      if (Wire.text(this.workspace.detail, 'recap')) MarkdownText({ text: Wire.text(this.workspace.detail, 'recap'), onLink: (address: string) => this.onLink(address) })
+      if (Wire.text(this.workspace.detail, 'sender')) Text(Wire.text(this.workspace.detail, 'sender'))
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).width('100%')
+      if (Wire.text(this.workspace.detail, 'summary')) MarkdownText({ text: Wire.text(this.workspace.detail, 'summary'), chatReply: true, onLink: (address: string) => this.onLink(address) })
+      if (Wire.text(this.workspace.detail, 'preview')) MarkdownText({ text: Wire.text(this.workspace.detail, 'preview'), chatReply: true, onLink: (address: string) => this.onLink(address) })
+      if (Wire.text(this.workspace.detail, 'reason')) Text(Wire.text(this.workspace.detail, 'reason'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(this.workspace.detail, 'recap')) MarkdownText({ text: Wire.text(this.workspace.detail, 'recap'), chatReply: true, onLink: (address: string) => this.onLink(address) })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   @Builder trail() {
     if (this.chain().length || Object.keys(this.handling()).length || Object.keys(this.suggestion()).length > 0 || Wire.rows(this.workspace.detail, 'handoffs').length) {
       Column({ space: Tokens.gap }) {
-        Text(tr('inbox_processing')).fontSize(Tokens.title).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Medium)
+        Text(tr('inbox_processing')).fontSize(Tokens.typeSize('sectionHeader', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
         ForEach(this.chain(), (entry: Record<string, Object>) => {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(entry, 'text', Wire.text(entry, 'kind')),
             secondaryText: [Wire.text(entry, 'detail'), Wire.text(entry, 'at')].filter((value: string) => !!value).join(' · ') || undefined }) })
@@ -1054,14 +1117,16 @@ export struct InboxWorkspacePage {
             Row({ space: Tokens.spaceS }) {
               Column({ space: Tokens.spaceXxs }) {
                 Text(tr('inbox_handling_' + Wire.text(this.handling(), 'state')))
-                  .fontSize(Tokens.typeSecondary)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
-                  .fontWeight(FontWeight.Medium)
+                  .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontWeight(600)
                   .fontColor(Wire.text(this.handling(), 'state') === 'failed' ? Colors.danger : Colors.ink)
                 if ([Wire.text(this.handling(), 'owner'), Wire.text(this.handling(), 'error')].filter((value: string) => !!value).join(' · ')) {
                   Text([Wire.text(this.handling(), 'owner'), Wire.text(this.handling(), 'error')].filter((value: string) => !!value).join(' · '))
-                    .fontSize(Tokens.typeCaption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontColor(Colors.secondary)
                 }
               }
@@ -1077,14 +1142,15 @@ export struct InboxWorkspacePage {
                       SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize('14vp').fontColor([Colors.link])
                     }
                     Text(tr('inbox_try_again'))
-                      .fontSize(Tokens.typeCaption)
-                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                      .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontWeight(FontWeight.Medium)
                       .fontColor(Colors.link)
                       .maxLines(1)
                   }
                 }
-                .height(Tokens.controlBar)
+                .constraintSize({ minHeight: Tokens.controlBar })
                 .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                 .backgroundColor(Colors.selection)
                 .enabled(!this.workspace.retryBusy && this.workspace.canWrite())
@@ -1100,14 +1166,18 @@ export struct InboxWorkspacePage {
 
             if (this.workspace.retryNotice) {
               Text(trError(this.workspace.retryNotice))
-                .fontSize(Tokens.typeCaption)
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.working)
                 .width('100%')
                 .id('inbox.handling.retry_notice')
             }
             if (this.workspace.retryError) {
               Text(trError(this.workspace.retryError))
-                .fontSize(Tokens.typeCaption)
+                .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.danger)
                 .width('100%')
                 .id('inbox.handling.retry_error')
@@ -1121,7 +1191,7 @@ export struct InboxWorkspacePage {
         if (Object.keys(this.suggestion()).length) {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_suggestion_' + Wire.text(this.suggestion(), 'kind')),
             secondaryText: Wire.text(this.suggestion(), 'note') || undefined }) })
-          if (Wire.text(this.suggestion(), 'text')) MarkdownText({ text: Wire.text(this.suggestion(), 'text'), onLink: (address: string) => this.onLink(address) })
+          if (Wire.text(this.suggestion(), 'text')) MarkdownText({ text: Wire.text(this.suggestion(), 'text'), chatReply: true, onLink: (address: string) => this.onLink(address) })
         }
         ForEach(Wire.rows(this.workspace.detail, 'handoffs'), (entry: Record<string, Object>) => {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_handed_to'),
@@ -1137,41 +1207,60 @@ export struct InboxWorkspacePage {
   @Builder messageCard(message: InboxMessage) {
     Column({ space: Tokens.gap }) {
       Row({ space: Tokens.gap }) {
-        Text(message.sender || (message.mine ? tr('you') : tr('message'))).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontWeight(FontWeight.Medium).layoutWeight(1)
-        if (message.state) Text(tr('inbox_message_' + message.state)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
-        if (Wire.bool(message.data(), 'recalled')) Text(tr('inbox_recalled')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
+        Text(message.sender || (message.mine ? tr('you') : tr('message')))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(600).layoutWeight(1)
+        if (message.state) Text(tr('inbox_message_' + message.state))
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor($r('sys.color.font_secondary'))
+        if (Wire.bool(message.data(), 'recalled')) Text(tr('inbox_recalled'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor($r('sys.color.font_secondary'))
       }.width('100%')
       if (this.hasQuote(message)) {
-        Text(Wire.text(this.quote(message), 'sender_name') + ': ' + Wire.text(this.quote(message), 'summary')).fontSize(Tokens.meta)
+        Text(Wire.text(this.quote(message), 'sender_name') + ': ' + Wire.text(this.quote(message), 'summary'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor($r('sys.color.font_secondary')).width('100%')
       }
       if (this.messageParts(message).length) InboxMessageParts({ workspace: this.workspace, parts: this.messageParts(message),
         onLink: (address: string) => this.onLink(address), onSaveMedia: (media: string, name: string, mime: string) => this.saveMessageMedia(media, name, mime) })
-      else if (message.text) MarkdownText({ text: message.text, onLink: (address: string) => this.onLink(address) })
+      else if (message.text) MarkdownText({ text: message.text, chatReply: true, onLink: (address: string) => this.onLink(address) })
       ForEach(this.messageDecorations(message), (item: Record<string, Object>) => {
-        Text(Wire.text(item, 'text')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+        Text(Wire.text(item, 'text')).fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor($r('sys.color.font_secondary')).width('100%')
       }, (item: Record<string, Object>, index: number) => String(index) + Wire.text(item, 'text'))
-      if (Wire.bool(message.data(), 'edited')) Text(tr('inbox_edited')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
+      if (Wire.bool(message.data(), 'edited')) Text(tr('inbox_edited'))
+        .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor($r('sys.color.font_secondary'))
       ForEach(this.messageReactions(message), (reaction: Record<string, Object>) => {
-        if (this.workspace.canReact(message)) Button(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')),
-          { buttonStyle: ButtonStyleMode.TEXTUAL }).height(Tokens.touch).onClick(() => this.workspace.react(message, Wire.text(reaction, 'key')))
-        else Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count'))).fontSize(Tokens.meta)
+        if (this.workspace.canReact(message)) Button({ buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+        }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, Wire.text(reaction, 'key')))
+        else Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals)
       }, (reaction: Record<string, Object>) => Wire.text(reaction, 'key'))
       if (this.canOpenMessageThread(message) && (this.workspace.isTopicList || Object.keys(this.messageThread(message)).length)) {
-        Button(tr('inbox_open_thread') + (Wire.number(this.messageThread(message), 'count') ? ' · ' + String(Wire.number(this.messageThread(message), 'count')) : ''),
-          { buttonStyle: ButtonStyleMode.TEXTUAL }).maxFontScale(Tokens.interfaceFontMaxScale).height(Tokens.touch).onClick(() => this.workspace.openThread(message))
+        Button({ buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          Text(tr('inbox_open_thread') + (Wire.number(this.messageThread(message), 'count') ? ' · ' + String(Wire.number(this.messageThread(message), 'count')) : ''))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontFeature(Tokens.tabularNumerals)
+        }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.openThread(message))
       }
       if (!this.workspace.isThreadReference() && this.workspace.canReplyToMessage(message)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('reply')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('reply', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('reply')).bindTips(tr('reply')).onClick(() => this.workspace.setThreadTarget(message.id, false))
       if (this.workspace.canReact(message) && this.workspace.quickReactions.length) {
-        Row({ space: Tokens.fine }) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.fine), cross: LengthMetrics.vp(Tokens.fine) } }) {
           ForEach(this.workspace.quickReactions, (key: string) => {
-            Button(key, { buttonStyle: ButtonStyleMode.TEXTUAL }).height(Tokens.touch).onClick(() => this.workspace.react(message, key))
+            Button(key, { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, key))
           }, (key: string) => key)
         }.width('100%')
       }
       if (this.workspace.capability('edit_history') && this.messageHistory(message).length) {
         ForEach(this.messageHistory(message), (entry: Record<string, Object>) => {
-          Text(Wire.text(entry, 'text', new InboxMessage(entry).text)).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
+          Text(Wire.text(entry, 'text', new InboxMessage(entry).text))
+            .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor($r('sys.color.font_secondary')).width('100%')
         }, (entry: Record<string, Object>, index: number) => String(index) + Wire.text(entry, 'edited_at'))
       }
     }.width('100%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
@@ -1185,7 +1274,9 @@ export struct InboxWorkspacePage {
     if (this.workspace.hasConversation()) {
       Column({ space: Tokens.gap }) {
         Row({ space: Tokens.gap }) {
-          Text(tr(this.workspace.isTopicList ? 'inbox_topics' : 'inbox_conversation')).fontSize(Tokens.title).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Medium).layoutWeight(1)
+          Text(tr(this.workspace.isTopicList ? 'inbox_topics' : 'inbox_conversation'))
+            .fontSize(Tokens.typeSize('sectionHeader', this.listCompact())).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+            .fontWeight(600).layoutWeight(1)
           if (this.workspace.threadRoot && !this.workspace.isThreadReference()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('back')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('back', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('back')).bindTips(tr('back')).onClick(() => this.workspace.closeThread())
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).enabled(!this.workspace.feedLoading).onClick(() => this.workspace.refreshConversation())
         }.width('100%')
@@ -1200,8 +1291,11 @@ export struct InboxWorkspacePage {
   @Builder threadReferenceContent() {
     if (this.workspace.isThreadReference() && !this.workspace.hasConversation()) {
       Column({ space: Tokens.gap }) {
-        Text(this.workspace.workspaceThreadTitle() || this.workspace.referenceThreadId).fontSize(Tokens.title).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Medium).width('100%')
-        if (this.workspace.referenceThreadId) Text(this.workspace.referenceThreadId).fontSize(Tokens.meta)
+        Text(this.workspace.workspaceThreadTitle() || this.workspace.referenceThreadId)
+          .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+          .fontWeight(600).width('100%')
+        if (this.workspace.referenceThreadId) Text(this.workspace.referenceThreadId)
+          .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
           .fontColor($r('sys.color.font_secondary')).copyOption(CopyOptions.LocalDevice).width('100%')
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.inset)
         .backgroundColor($r('sys.color.comp_background_tertiary'))
@@ -1222,16 +1316,26 @@ export struct InboxWorkspacePage {
 
   @Builder mailMessage(message: InboxMailMessage) {
     Column({ space: Tokens.gap }) {
-      Text(this.shownMailSubject(message)).fontSize(Tokens.title).maxFontScale(Tokens.interfaceScaleFor(Tokens.title)).fontWeight(FontWeight.Medium).width('100%')
-      Text(message.from + (message.to ? ' · ' + message.to : '')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).width('100%')
-      if (message.date) Text(message.date).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).width('100%')
+      Text(this.shownMailSubject(message))
+        .fontSize(Tokens.typeSize('cardTitle', this.listCompact())).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontWeight(600).width('100%')
+      Text(message.from + (message.to ? ' · ' + message.to : ''))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('sys.color.font_secondary')).width('100%')
+      if (message.date) Text(message.date)
+        .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals).fontColor($r('sys.color.font_secondary')).width('100%')
       if (this.workspace.showOriginal || !Wire.text(this.workspace.mailTranslation, 'text'))
-        MarkdownText({ text: this.shownMailText(message), onLink: (address: string) => this.onLink(address) })
-      else Text(this.shownMailText(message)).fontSize(Tokens.body).width('100%').copyOption(CopyOptions.LocalDevice)
+        MarkdownText({ text: this.shownMailText(message), chatReply: true, onLink: (address: string) => this.onLink(address) })
+      else Text(this.shownMailText(message))
+        .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .width('100%').copyOption(CopyOptions.LocalDevice)
       if (Wire.rows(message.data(), 'attachments').length) {
         ForEach(Wire.rows(message.data(), 'attachments'), (attachment: Record<string, Object>) => {
           Row({ space: Tokens.gap }) {
-            Text(Wire.text(attachment, 'filename', tr('attachment')) + ' · ' + inboxBytesText(Wire.number(attachment, 'size'))).layoutWeight(1).maxLines(2)
+            Text(Wire.text(attachment, 'filename', tr('attachment')) + ' · ' + inboxBytesText(Wire.number(attachment, 'size')))
+              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontFeature(Tokens.tabularNumerals).layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
             Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.mediaBusy ? 'loading' : 'save')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol('download')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('download', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.mediaBusy ? 'loading' : 'save')).bindTips(tr(this.mediaBusy ? 'loading' : 'save')).enabled(!this.mediaBusy).onClick(() => this.saveMailAttachment(message, attachment))
           }.width('100%')
         }, (attachment: Record<string, Object>) => Wire.text(attachment, 'id'))
@@ -1243,8 +1347,12 @@ export struct InboxWorkspacePage {
         Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.workspace.translationBusy ? 'loading' : this.workspace.translationError ? 'retry' : 'translation')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(this.workspace.translationBusy ? 'loading' : this.workspace.translationError ? 'retry' : 'translation')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.workspace.translationBusy ? 'loading' : this.workspace.translationError ? 'retry' : 'translation', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(this.workspace.translationBusy ? 'loading' : this.workspace.translationError ? 'retry' : 'translation')).bindTips(tr(this.workspace.translationBusy ? 'loading' : this.workspace.translationError ? 'retry' : 'translation')).enabled(!this.workspace.translationBusy).onClick(() => this.workspace.translateMail(message))
         if (this.hasMailTranslation(message)) Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.workspace.showOriginal ? 'inbox_show_translation' : 'inbox_show_original')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(this.workspace.showOriginal ? 'inbox_show_translation' : 'inbox_show_original')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.workspace.showOriginal ? 'inbox_show_translation' : 'inbox_show_original', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(this.workspace.showOriginal ? 'inbox_show_translation' : 'inbox_show_original')).bindTips(tr(this.workspace.showOriginal ? 'inbox_show_translation' : 'inbox_show_original')).onClick(() => this.workspace.toggleOriginal())
       }.width('100%')
-      if (this.workspace.translationError) Text(tr(this.workspace.translationError)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).width('100%')
-      if (this.hasMailTranslation(message) && Wire.bool(this.workspace.mailTranslation, 'clipped')) Text(tr('inbox_translation_clipped')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary'))
+      if (this.workspace.translationError) Text(tr(this.workspace.translationError))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger')).width('100%')
+      if (this.hasMailTranslation(message) && Wire.bool(this.workspace.mailTranslation, 'clipped')) Text(tr('inbox_translation_clipped'))
+        .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor($r('sys.color.font_secondary'))
     }.width('100%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
       .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
@@ -1260,7 +1368,7 @@ export struct InboxWorkspacePage {
         }.width('100%').alignItems(HorizontalAlign.Start)
       } else if (Wire.text(this.workspace.detail, 'context')) {
         Column({ space: Tokens.gap }) {
-          MarkdownText({ text: Wire.text(this.workspace.detail, 'context'), onLink: (address: string) => this.onLink(address) })
+          MarkdownText({ text: Wire.text(this.workspace.detail, 'context'), chatReply: true, onLink: (address: string) => this.onLink(address) })
         }.width('100%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
           .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
@@ -1275,16 +1383,20 @@ export struct InboxWorkspacePage {
         if (Wire.text(this.connector(), 'label')) {
           PersonaStatusPill({ tone: 'needs', label: Wire.text(this.connector(), 'label') })
         }
-        if (Wire.text(this.connector(), 'reply_to')) Text(tr('inbox_reply_to') + ': ' + Wire.text(this.connector(), 'reply_to')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).width('100%')
+        if (Wire.text(this.connector(), 'reply_to')) Text(tr('inbox_reply_to') + ': ' + Wire.text(this.connector(), 'reply_to'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).width('100%')
         Row({ space: Tokens.gap }) {
           if (Wire.text(this.connector(), 'thread')) {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
-                SymbolGlyph(Symbols.persona).fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale)).fontColor([Colors.onAction])
-                Text(tr('connector_thread_open')).fontSize(Tokens.typeSecondary).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary)).fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
+                SymbolGlyph(Symbols.persona).fontSize(Tokens.cappedFontVp('secondary', this.environment.fontScale, this.listCompact())).fontColor([Colors.onAction])
+                Text(tr('connector_thread_open'))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
               }
             }
-            .height(Tokens.controlBar)
+            .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
             .backgroundColor(Colors.action)
             .onClick(() => {
@@ -1332,18 +1444,25 @@ export struct InboxWorkspacePage {
       : this.workspace.canReplyToItem() || this.workspace.isGeneric()) && !this.workspace.isHandled() &&
       !(this.workspace.isGeneric() && this.workspace.threadRoot && !this.workspace.threadReplyTo)) {
       Column({ space: Tokens.gap }) {
-        if (this.workspace.replyTargetChanged) Text(tr('inbox_reply_target_changed')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).width('100%')
+        if (this.workspace.replyTargetChanged) Text(tr('inbox_reply_target_changed'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('app.color.persona_danger')).width('100%')
         if (this.workspace.threadReplyTo) Row({ space: Tokens.gap }) {
           Text(tr(this.workspace.threadReply ? 'inbox_thread_reply' : 'inbox_message_reply') + ' · ' + this.workspace.threadReplyTo)
-            .fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).layoutWeight(1)
+            .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary')).layoutWeight(1)
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('close')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('close', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('close')).bindTips(tr('close')).onClick(() => this.workspace.setThreadTarget('', false))
         }.width('100%')
-        TextArea({ text: this.workspace.replyDraft, placeholder: tr('reply') }).height(Tokens.inputExpanded)
+        TextArea({ text: this.workspace.replyDraft, placeholder: tr('reply') })
+          .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .constraintSize({ minHeight: Tokens.inputExpanded })
           .enabled(this.workspace.draftReady && !this.workspace.draftLoading && !['sending', 'pending', 'unknown'].includes(this.workspace.writeState))
           .onChange((value: string) => this.workspace.setReplyDraft(value)).id('inbox.reply')
         if (this.workspace.isGeneric()) {
           if (this.workspace.attachment) Row({ space: Tokens.gap }) {
-            Text(this.workspace.attachment.name + ' · ' + inboxBytesText(this.workspace.attachment.size)).layoutWeight(1)
+            Text(this.workspace.attachment.name + ' · ' + inboxBytesText(this.workspace.attachment.size))
+              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontFeature(Tokens.tabularNumerals).layoutWeight(1)
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove') + ' ' + this.workspace.attachment.name).bindTips(tr('remove') + ' ' + this.workspace.attachment.name).enabled(this.workspace.canWrite()).onClick(() => this.workspace.removeAttachment())
             Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.attachmentSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(this.attachmentSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.attachmentSendKey(), false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(this.attachmentSendKey())).bindTips(tr(this.attachmentSendKey()))
               .enabled(this.workspace.canSendGeneric()).onClick(() => this.confirmAttachmentSend())
@@ -1363,7 +1482,9 @@ export struct InboxWorkspacePage {
             .enabled(this.workspace.replyDraft.trim().length > 0 && this.workspace.draftReady && this.workspace.canWrite())
             .onClick(() => this.confirmReply())
         }
-        if (this.workspace.writeState) Text(tr('inbox_write_' + this.workspace.writeState)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).width('100%')
+        if (this.workspace.writeState) Text(tr('inbox_write_' + this.workspace.writeState))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor($r('sys.color.font_secondary')).width('100%')
       }.width('100%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
     }
   }
@@ -1372,8 +1493,12 @@ export struct InboxWorkspacePage {
     Column() {
       this.header()
       if (this.workspace.detailLoading) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
-      if (this.error) Text(tr(this.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
-      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
+      if (this.error) Text(tr(this.error))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
+      if (this.workspace.error) Text(tr(this.workspace.error))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       Scroll() {
         Column({ space: Tokens.section }) {
           if (this.workspace.isReference()) {
@@ -1407,28 +1532,46 @@ export struct InboxWorkspacePage {
     Column({ space: Tokens.gap }) {
       if (this.workspace.mailAccounts.length > 1) Select(this.optionList(this.workspace.mailAccounts.map((item: Record<string, Object>) => this.workspace.mailAccountName(Wire.text(item, 'id'))))).attributeModifier(SelectStyles.inline)
         .selected(this.mailAccountIndex()).onSelect((index: number) => this.workspace.selectMailComposeAccount(Wire.text(this.workspace.mailAccounts[index], 'id')))
-      TextInput({ text: this.workspace.mailComposeTo, placeholder: tr('to') }).enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
+      TextInput({ text: this.workspace.mailComposeTo, placeholder: tr('to') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
         .onChange((value: string) => this.workspace.setMailComposeField('to', value))
-      TextInput({ text: this.workspace.mailComposeCc, placeholder: tr('cc') }).enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
+      TextInput({ text: this.workspace.mailComposeCc, placeholder: tr('cc') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
         .onChange((value: string) => this.workspace.setMailComposeField('cc', value))
-      TextInput({ text: this.workspace.mailComposeBcc, placeholder: tr('bcc') }).enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
+      TextInput({ text: this.workspace.mailComposeBcc, placeholder: tr('bcc') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
         .onChange((value: string) => this.workspace.setMailComposeField('bcc', value))
-      TextInput({ text: this.workspace.mailComposeSubject, placeholder: tr('subject') }).enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
+      TextInput({ text: this.workspace.mailComposeSubject, placeholder: tr('subject') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked)
         .onChange((value: string) => this.workspace.setMailComposeField('subject', value))
-      TextArea({ text: this.workspace.mailComposeText, placeholder: tr('message') }).height(Tokens.inputExpanded)
+      TextArea({ text: this.workspace.mailComposeText, placeholder: tr('message') })
+        .fontSize(Tokens.typeSize('bodyReading', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
+        .constraintSize({ minHeight: Tokens.inputExpanded })
         .enabled(this.workspace.mailComposeReady && !this.workspace.mailComposeBlocked).onChange((value: string) => this.workspace.setMailComposeField('text', value))
-      if (this.workspace.mailComposeError) Text(tr(this.workspace.mailComposeError)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger'))
-      if (this.workspace.mailComposeBlocked) Text(tr('inbox_write_' + this.workspace.mailComposeState)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger'))
+      if (this.workspace.mailComposeError) Text(tr(this.workspace.mailComposeError))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger'))
+      if (this.workspace.mailComposeBlocked) Text(tr('inbox_write_' + this.workspace.mailComposeState))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger'))
       Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.mailSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.mailSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.mailSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.mailSendKey())).bindTips(tr(this.mailSendKey())).enabled(this.workspace.mailComposeValid() && !this.workspace.mailComposeBusy).onClick(() => this.confirmCompose()).alignSelf(ItemAlign.End)
     }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
   }
 
   @Builder handoffComposer() {
     Column({ space: Tokens.gap }) {
-      TextArea({ text: this.handoffText, placeholder: tr('inbox_handoff_instruction') }).height(Tokens.inputExpanded)
+      TextArea({ text: this.handoffText, placeholder: tr('inbox_handoff_instruction') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.inputExpanded })
         .enabled(!['pending', 'unknown'].includes(this.workspace.writeState))
         .onChange((value: string) => { this.handoffText = value; this.workspace.handoffDraft = value; })
-      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('app.color.persona_danger'))
+      if (this.workspace.error) Text(tr(this.workspace.error))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor($r('app.color.persona_danger'))
       Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.handoffSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.handoffSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.handoffSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.handoffSendKey())).bindTips(tr(this.handoffSendKey()))
         .enabled(!!this.handoffText.trim() && this.workspace.canWrite()).onClick(() => this.confirmHandoff()).alignSelf(ItemAlign.End)
     }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)

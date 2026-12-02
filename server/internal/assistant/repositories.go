@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 const repositoriesKey = "assistant.repositories"
@@ -82,16 +83,7 @@ func (doc repositoryDocument) taskCatalog() repository.Catalog {
 	return out
 }
 
-type repositoryInput struct {
-	URL           string   `json:"url"`
-	Provider      string   `json:"provider"`
-	Name          string   `json:"name"`
-	Aliases       []string `json:"aliases"`
-	Purpose       string   `json:"purpose"`
-	CloneURL      *string  `json:"clone_url,omitempty"`
-	TaskWorkflow  string   `json:"task_workflow,omitempty"`
-	AgentCheckURL string   `json:"agent_check_url,omitempty"`
-}
+type repositoryInput modapi.WorkspaceRepositoryInput
 
 const repositorySaveReference = "reference"
 
@@ -397,6 +389,23 @@ func includeRepositoryReferences(r *http.Request) bool {
 	return r.URL.Query().Get("include_references") == "true"
 }
 
+// listRepositoryProviders gives providers a moment to register after a Manager restart.
+func (s *Service) listRepositoryProviders(ctx context.Context) []repository.ProviderInfo {
+	wait, cancel := context.WithTimeout(ctx, providersListWait)
+	defer cancel()
+	s.awaitProviders(wait)
+	return s.repositoryProviders()
+}
+
+func (s *Service) saveRepositoryInput(ctx context.Context, id string, in repositorySaveRequest) (RepositoryBinding, error) {
+	ctx = withProviderBudget(ctx) // the provider's parse and check share one budget
+	binding, err := s.repositorySaveBinding(ctx, in, id)
+	if err != nil {
+		return RepositoryBinding{}, err
+	}
+	return s.saveRepository(ctx, id, binding)
+}
+
 func (s *Service) repositoryRoutes() {
 	s.handle("GET /api/v1/assistant/repositories", func(w http.ResponseWriter, r *http.Request) {
 		doc, err := s.repositoryDocument(r.Context())
@@ -428,10 +437,7 @@ func (s *Service) repositoryRoutes() {
 	// The sources of repositories: GitHub, GitLab, then the extensions' providers, on or off. Right after a restart it
 	// waits a moment for the extensions to start, then answers the providers listed by then.
 	s.handle("GET /api/v1/assistant/repositories/providers", func(w http.ResponseWriter, r *http.Request) {
-		wait, cancel := context.WithTimeout(r.Context(), providersListWait)
-		s.awaitProviders(wait)
-		cancel()
-		apierr.WriteJSON(w, map[string]any{"manager": s.managerIdentity(), "providers": s.repositoryProviders()})
+		apierr.WriteJSON(w, map[string]any{"manager": s.managerIdentity(), "providers": s.listRepositoryProviders(r.Context())})
 	})
 	s.handle("POST /api/v1/assistant/repositories/preview", func(w http.ResponseWriter, r *http.Request) {
 		var in repositorySaveRequest
@@ -460,11 +466,7 @@ func (s *Service) repositoryRoutes() {
 		if !repositoryBody(w, r, &in) {
 			return
 		}
-		ctx := withProviderBudget(r.Context()) // the provider's parse and check share one budget
-		binding, err := s.repositorySaveBinding(ctx, in, r.PathValue("id"))
-		if err == nil {
-			binding, err = s.saveRepository(ctx, r.PathValue("id"), binding)
-		}
+		binding, err := s.saveRepositoryInput(r.Context(), r.PathValue("id"), in)
 		if err != nil {
 			repositoryError(w, err)
 			return

@@ -245,7 +245,11 @@ func toNum(v value) (float64, bool) {
 	case 0:
 		return 0, true
 	case 's':
-		f, err := strconv.ParseFloat(strings.TrimSpace(v.str), 64)
+		s := strings.TrimSpace(v.str)
+		if strings.ContainsAny(s, "_xXpP") {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
 		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	}
 	return 0, false

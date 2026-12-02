@@ -8,12 +8,13 @@ import { health } from "./health/module";
 import { lark } from "./lark/module";
 import { mail } from "./mail/module";
 import { office } from "./office/module";
+import { personalTodos } from "./personal-todos/module";
 import { recording } from "./recording/module";
 import { STANDALONE_MODULES } from "./standalone";
 import { voice } from "./voice/module";
 import { weeklyReview } from "./weekly-review/module";
 
-export const MODULES: readonly ModuleDescriptor[] = [health, voice, recording, lark, office, mail, weeklyReview, executionPools, ...STANDALONE_MODULES];
+export const MODULES: readonly ModuleDescriptor[] = [health, voice, recording, lark, office, mail, weeklyReview, executionPools, personalTodos, ...STANDALONE_MODULES];
 
 /**
  * Registers each module once (a second call, a hot reload or a test importing the list again, is a no-op). This runs

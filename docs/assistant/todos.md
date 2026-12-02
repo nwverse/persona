@@ -1796,7 +1796,7 @@ Task Workspace serves people coordinating multiple Agent tasks. It starts off. D
 (#19908), a manager loads it on restart when `tasks_kernel` is on and the standard `modules.enabled` list includes
 `task-workspace`. The manager announces `module.task-workspace` while loaded.
 
-The Hub forwards these full-device routes to the selected manager, or to the default manager when none is selected.
+The Hub forwards these full-device routes to the selected manager. Reads use the default manager when none is selected.
 A connected manager with the module off returns 404 for every route under `/api/v1/modules/task-workspace`.
 
 | Request | Response |
@@ -1817,8 +1817,33 @@ personal reminder fields. The flat Core task list and the legacy to-do list have
 
 Filters combine and the counts and folding reflect the matches. Invalid Stale values return `400`.
 
-The manager migration adds `tw_attention_prefs` for a future workspace digest window. The table starts empty.
-The existing Assistant settings continue to govern notifications, and legacy to-do clients keep using the same ledger.
+### Workspace configuration
+
+Paths below are relative to `/api/v1/modules/task-workspace`. Configuration writes and repository previews require
+an explicit manager in `X-Persona-Manager` or the `manager` query parameter. If a request sends both, they must agree.
+
+| Request | Configuration |
+| --- | --- |
+| `GET /directions`, `GET /directions/{id}` | List directions or read one, including its notes and `notes_at` revision. |
+| `POST /directions` | Create an outside direction with `name` and `project`. The optional `machine_id` and `session_id` refer to an Agent on this manager. |
+| `PUT /directions/{id}/name`, `PUT /directions/{id}/notes`, `POST /directions/{id}/end` | Rename, replace notes, or end a direction. A notes edit sends the `notes_at` it read. Use an empty `notes` string to clear and `null` for the revision when there were no notes. A stale edit returns `409` with the current notes and revision. |
+| `GET /repositories`, `GET /repositories/{id}`, `GET /repositories/providers` | Read the manager's catalog, one binding, or the available providers. The catalog includes saved references awaiting verification. |
+| `POST /repositories/preview`, `POST /repositories`, `PUT /repositories/{id}` | Preview, create, or update a binding with the existing repository settings fields. Preview normalizes the identity. Saving applies the catalog's existing verification rules. |
+| `DELETE /repositories/{id}`, `POST /repositories/{id}/restore` | Remove a binding and return an undo `receipt`. Send it to restore the binding within ten minutes. |
+| `GET /workspace-profiles`, `PUT /workspace-profiles` | Read or patch this manager's workspace rules and `task_workspace_preference`. The response includes saved rules, effective rules, system defaults, and the naming version. A `null` rule restores the default. |
+| `GET /attention-prefs`, `PUT /attention-prefs` | Read or save `digest_window_minutes`. Valid values are 0, 30, 60 and 120. Zero turns grouping off. |
+
+The direction book, repository catalog, and workspace naming settings are shared with the compatibility routes
+under `/api/v1/assistant`. Saved task plans and running workspace operations still use their original snapshots.
+
+The digest reads the existing Assistant preference until the first workspace save. From that point, the single
+`tw_attention_prefs` row is authoritative. The compatibility settings route reads and writes that same value.
+The notification gate honors it after a restart with Task Workspace off, subject to the existing `todos_v2`
+switch and notification exemptions. Quiet hours and the other to-do preferences keep using Assistant settings.
+
+The `workspace_directions`, `workspace_repositories`, `workspace_profiles`, and `workspace_attention_prefs` tools
+are available when the module loads. Assistant sessions with tool discovery defer all four by default. The tools
+inspect the same manager's saved configuration and use the existing owner confirmation cards for changes.
 
 ## Calendar
 
@@ -1942,7 +1967,7 @@ conflicts. Write-scope advisories use the current saved plan bindings for open t
 | --- | --- | --- |
 | `todo_list` | Open to-dos and failed starts by default, earliest due first (none last), filtered by state, due before / after, overdue, with or without agents, project, words | — |
 | `todo_get` | One in full: notes, agents, the task it is, its pending user decision and decisions in force | — |
-| `todo_create` | `title`, `notes`, `due` (a day, a moment in the user's time zone or RFC 3339, `2h` / `3d`), `remind` (a moment, not past), `priority`, `project`, `part_of`, `after` ("Requests in pieces"); an open to-do with the same title and due date is returned instead of made twice | No |
+| `todo_create` | `title`, `notes`, `due` (a day, a moment in the user's time zone or RFC 3339, `2h` / `3d`), `remind` (a moment, not past), `priority`, `project`, `part_of`, `after` ("Requests in pieces"). An open to-do with the same title, due date, kind and project is returned on retry. A different requested parent is reported as a conflict. | No |
 | `todo_update` | Title, notes, due, remind, priority, project, `part_of`, `after`; `""` / `[]` clears | No |
 | `todo_complete` / `todo_reopen` | Mark done / open again | Only for a task, or a to-do agents work on (completing closes its agents) |
 | `todo_delete` | Delete for good | Always |

@@ -182,7 +182,7 @@ export const encodeState = (v: unknown) => JSON.stringify(v);
 export const image = (mime: string, bytes: Uint8Array, maxAge = 60): wire.UIImage => ({
   mime: mime || imageType(bytes),
   data: imageBase64(bytes),
-  max_age: Math.min(Math.max(maxAge, 0), 86400),
+  max_age: Number.isFinite(maxAge) ? Math.min(Math.max(Math.trunc(maxAge), 0), 86400) : 0,
 });
 
 function imageBase64(bytes: Uint8Array): string {
@@ -297,9 +297,20 @@ export class Hub {
   call<T = unknown>(method: string, params: unknown = {}): Promise<T> {
     if (this.closed) return Promise.reject(new ExtError("the hub has gone"));
     const id = `p${++this.next}`;
+    let line: string;
+    try {
+      line = JSON.stringify({ id, method, params });
+    } catch (err) {
+      return Promise.reject(err);
+    }
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.write(JSON.stringify({ id, method, params }));
+      try {
+        this.write(line);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -400,6 +411,22 @@ export function connect(prog: Program, write: Write) {
     return undefined;
   };
 
+  const ownEntries = <T>(record: Record<string, T> | undefined): [string, T][] => {
+    if (!record) return [];
+    const entries: [string, T][] = [];
+    const seen = new Set<string>();
+    for (let cur: object | null = record; cur && cur !== Object.prototype; cur = Object.getPrototypeOf(cur)) {
+      for (const [key, desc] of Object.entries(Object.getOwnPropertyDescriptors(cur))) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (cur !== record && key === "constructor" && !desc.enumerable && typeof desc.value === "function"
+            && Object.getOwnPropertyDescriptor(desc.value, "prototype")?.value === cur) continue;
+        entries.push([key, record[key]]);
+      }
+    }
+    return entries;
+  };
+
   async function request(method: string, params: any, rawFrame: string, signal?: AbortSignal): Promise<unknown> {
     if (method === "initialize") {
       if (params?.protocol !== PROTOCOL) {
@@ -420,7 +447,7 @@ export function connect(prog: Program, write: Write) {
         }
       }
       return { protocol: PROTOCOL, id: prog.id, version: prog.version,
-        ...(Object.values(prog.ui ?? {}).some(isComponentPage) ? { ui_page_cancellation: 1 } : {}),
+        ...(ownEntries(prog.ui).some(([, page]) => isComponentPage(page)) ? { ui_page_cancellation: 1 } : {}),
         ...(contributes ? { contributes } : {}) };
     }
     if (method === "manifest") {
@@ -431,7 +458,7 @@ export function connect(prog: Program, write: Write) {
     if (!initialized && initializing) await initializing.catch(() => {});
     if (!initialized) throw new ExtError("not initialized", "not_initialized");
     if (method === "ping") return {};
-    if (method === "ui.page.supported") return { contributions: Object.entries(prog.ui ?? {}).filter(([, page]) => isComponentPage(page)).map(([id]) => id) };
+    if (method === "ui.page.supported") return { contributions: ownEntries(prog.ui).filter(([, page]) => isComponentPage(page)).map(([id]) => id) };
     if (method.startsWith("ui.page.")) return pageBridge.call(method.slice(8), params ?? {}, signal);
     const dot = method.indexOf(".");
     if (dot < 0) throw unknownMethod(method);
@@ -456,8 +483,9 @@ export function connect(prog: Program, write: Write) {
     if (ns === "routine_facts" && prog.routineFacts) {
       if (rest !== "collect") throw unknownMethod(method);
       const id = params?.contribution;
-      if (typeof id !== "string" || !Object.hasOwn(prog.routineFacts, id)) throw noContribution(id);
-      return prog.routineFacts[id](params);
+      const collect = own(prog.routineFacts, id);
+      if (!collect) throw noContribution(String(id ?? ""));
+      return collect(params);
     }
     throw unknownMethod(method);
   }

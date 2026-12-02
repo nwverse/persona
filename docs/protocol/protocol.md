@@ -1569,6 +1569,19 @@ with the ordinary `{"answers":{"<original question text>":"<option label>"}}`; t
 the persisted report. Send uses a normal source-session message (resuming a stopped source at the owner's explicit
 request), while Dismiss sends nothing. Review cards have no notification quick answer and expire after seven days.
 
+### Gated command summaries
+
+A permission interaction raised by the node's command gate may include `gated_command`. Its `risk` is `read` when
+the node can classify the command as a read, `write` when it detects a write, or `unknown` when it cannot verify
+either. The optional `script` flag marks a whole-command approval. `line_count`, `interpreters`, `references`, and
+`local_files` describe clues in the submitted text. References can appear in code the node cannot follow, so they
+do not establish what will execute.
+
+The node derives these fields from the actual command and discards values supplied by Agent runtimes. The metadata
+is for display and carries no approval authority. Web renders the risk and clues in its interface language and
+discloses the unchanged `tool_input` on request. Older clients can ignore the optional field and still receive
+`summary` and the original review material.
+
 ### Editable Lark approval text
 
 Only the Claude Code Bash `PreToolUse` gate, a local `assistant_environment` runtime's command gate (`runtimeAssistantCommandGate`, such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`) declare `editable_text`, and only for one static, proxy-authenticated Lark message send/reply whose JSON object has a non-empty top-level `text`. Codex, remote or non-`assistant_environment` Bash runtimes, lark-cli, file-backed or dynamic bodies, multi-call commands and non-message routes keep the ordinary permission card. The field carries the current text alone: no route, method, query, recipient, mention or tool argument is editable.
@@ -3767,6 +3780,11 @@ Once the client sees that the server supports `client_hello`, it may send:
 The web client's `device_id` is its notification device id (`web-<uuid>`, #7459): while a connection that named it is open, the hub pushes nothing to that browser's Web Push subscription ("Web Push (browsers)" above). This metadata is only recorded on the current connection and doesn't change the authenticated device identity or permissions. `build` currently accepts any JSON.
 
 **App version.** The hub also keeps, per device credential, the app version each client last reported, so the assistant can say which build is installed while the app is in the background or offline (Postgres hub setting `hub.client_apps`; `devices.list` gives the manager `apps`, `assistantwire.ClientApp`; `server/internal/hub/client_apps.go`). It reads the fields above: the Apple apps send the two halves of their `X-Persona-Client` header (`"platform":"ios-app"`, `"version":"1.4.0+52"`: the version, then the build after `+`) and `os` (`{"name":"iOS"|"iPadOS"|"watchOS"|"macOS"|"visionOS","version":"26.1"}`); Android sends `"platform":"android"`, its `versionName` and its `versionCode` in `build`. HarmonyOS sends `"platform":"harmony"`, its bundle version and build, and the reported HarmonyOS version in `os`. Only `ios`, `macos`, `watchos`, `visionos`, `android` and `harmony` (an Apple `-app` suffix is dropped) with a short version-like `version` are kept; the web is not (the hub serves it, so its version is the hub's), nor a pairing token or the hub's main token (no credential: a simulator on it could never be marked as one). A credential that registers as a simulator (`register_phone`'s `simulator`) is marked so, and the assistant prefers a real device over it. Entries unseen for 180 days are dropped, and at most 32 are kept; an unchanged report is saved again at most hourly. Another client reports its version by sending these fields; nothing else is needed. Each `client_hello` replaces the client's capability set, and omitting `features` clears it; don't substitute the server's capability list for the capabilities the client itself supports.
+
+`client_protocol` and `min_hub_protocol` are optional integers on `client_hello`. The first is the client's protocol
+level and the second is the minimum Hub protocol that app requires. Omission leaves that capability unknown.
+A candidate with explicit client compatibility requirements uses these values during update preflight. Hello and
+the update API stay available so any device can see the Hub version and request an update.
 
 The seconds below are all negotiation bounds and timer settings in the code; **network latency, actual packet frequency, battery use and carrier idle timeouts have not been measured**.
 
