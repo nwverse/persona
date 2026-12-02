@@ -74,6 +74,8 @@ export interface LocalCLIDefault {
 }
 
 export interface LauncherModels {
+  /** Hub-confirmed per-model quota blocks; null means the reset is unknown. */
+  unavailable_models?: Record<string, string | null>;
   /** What the launcher runs: claude, codex, traex, a runtime's agent. */
   agent: string;
   /** Empty: this agent has no list (no picker). */
@@ -147,6 +149,8 @@ export interface UnavailableLauncher {
   /** not_main_chat, api_protocol, launcher_out_of_scope, launcher_own_service, launcher_unhealthy */
   code?: string;
   reason: string;
+  /** Known subscription reset for an unavailable launcher; older hubs omit it. */
+  resets_at?: string;
 }
 
 /** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). `host`: what a start in

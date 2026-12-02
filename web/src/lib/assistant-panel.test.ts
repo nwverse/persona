@@ -548,3 +548,27 @@ describe("synthetic execution provider IDs and runtime alias matching", () => {
     ]);
   });
 });
+
+it("keeps an exhausted current launcher unavailable with its reset", () => {
+  const reset = "2026-12-03T06:58:15Z";
+  const unavailable = { name: "agy", display_name: "Antigravity", agent: "agy", code: "launcher_unhealthy", reason: "Subscription quota exhausted", resets_at: reset };
+  const result = assistantPanel({ provider: "agy", source: "pick" }, { launchers: [], unavailable: [unavailable] }, listOf);
+  const provider = result.providers.find((p) => p.id === "agy")!;
+  expect(result.providers.filter((p) => p.id === "agy")).toHaveLength(1);
+  expect(provider.unavailable).toBe(unavailable.reason);
+  expect(provider.unavailableUntil).toBe(reset);
+  expect(provider.models).toBeNull();
+});
+
+
+it("projects hub model quota metadata without disabling AGY", () => {
+  const info = { launchers: [{ name: "agy", agent: "agy" }], unavailable: [], def: { provider: "agy" } } as AssistantLaunchers;
+  const result = assistantPanel({ provider: "agy", source: "own" }, info, () => ({ list: {
+    agent: "agy", models: [{ id: "gemini-4-carbon", name: "Carbon" }, { id: "gemini-4-neon-high", name: "Neon" }],
+    unavailable_models: { "gemini-4-carbon": "2026-12-03T06:58:00Z" },
+  } }));
+  expect(result.providers[0].unavailable).toBeUndefined();
+  expect(result.providers[0].models?.[0].unavailable).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(result.providers[0].models?.[0].unavailable).toContain(t("ui-modelpanel.quota_reset_estimate", { reset: "" }).trim());
+  expect(result.providers[0].models?.[1].unavailable).toBeUndefined();
+});
