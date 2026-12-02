@@ -39,10 +39,29 @@ type ControlledBackup struct {
 	fromVersion, toVersion string
 	files, previous        []string
 	lang                   i18n.Lang
+	standalone             bool
 }
 
 func NewControlledBackup(home, fromVersion, toVersion string, files []string, lang i18n.Lang) ControlledBackup {
 	return ControlledBackup{home: home, fromVersion: fromVersion, toVersion: toVersion, files: slices.Clone(files), lang: lang}
+}
+
+// NewManagerControlledBackup collects the standalone Manager's private configuration and keys.
+func NewManagerControlledBackup(home, fromVersion, toVersion, packageState string, lang i18n.Lang) (ControlledBackup, error) {
+	files := []string{filepath.Join(home, "manager.json"), filepath.Join(home, "hub.json")}
+	for _, name := range managerconf.OwnFiles {
+		files = append(files, filepath.Join(home, name))
+	}
+	key := filepath.Join(home, managerconf.SecretKey)
+	next, err := filepath.Glob(secretkey.NextGlob(key))
+	if err != nil {
+		return ControlledBackup{}, err
+	}
+	files = append(files, secretkey.PrevPath(key))
+	files = append(files, packageState)
+	archive := NewControlledBackup(home, fromVersion, toVersion, append(files, next...), lang)
+	archive.standalone = true
+	return archive, nil
 }
 
 // NewHubControlledBackup collects the Hub's recovery material and the local built-in Manager's own files.
@@ -360,11 +379,15 @@ func RotateControlledBackups(root string) error {
 }
 
 func (a ControlledBackup) recoverySteps() []string {
+	stop, retire := "upgrade-recovery.stop_writers", "upgrade-recovery.retire_attempt"
+	if a.standalone {
+		stop, retire = "upgrade-recovery.stop_standalone_writers", "upgrade-recovery.retire_standalone_attempt"
+	}
 	return []string{
-		i18n.T(a.lang, "upgrade-recovery.stop_writers"),
+		i18n.T(a.lang, stop),
 		i18n.T(a.lang, "upgrade-recovery.verify_snapshot"),
 		i18n.T(a.lang, "upgrade-recovery.park_and_restore"),
 		i18n.T(a.lang, "upgrade-recovery.restore_programs"),
-		i18n.T(a.lang, "upgrade-recovery.retire_attempt"),
+		i18n.T(a.lang, retire),
 	}
 }

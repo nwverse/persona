@@ -447,6 +447,13 @@ func (s core) feishuCardBack(ix proto.Interaction, grace time.Duration) {
 			}
 		}
 		ok = pending && d.card.MessageID != ""
+	} else if ok {
+		owner := d.card.Ix
+		if owner.MachineID != ix.MachineID || owner.SessionID != ix.SessionID ||
+			(!owner.CreatedAt.IsZero() && !ix.CreatedAt.IsZero() && ix.CreatedAt.Before(owner.CreatedAt)) {
+			dc.mu.Unlock()
+			return // a notice for another session or an older generation must not take this message
+		}
 	}
 	delete(dc.cards, ix.ID)
 	back := false
@@ -464,24 +471,42 @@ func (s core) feishuCardBack(ix proto.Interaction, grace time.Duration) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	clearCard := func() {
+		s.book(context.Background(), func(b chatBook) {
+			if c, still := b.Card(ix.ID); still && c.MessageID == d.card.MessageID && !differentBotCardOccurrence(c.Ix, ix) {
+				b.KeepCard(ix.ID, nil)
+			}
+		})
+	}
 	select {
 	case <-d.closed:
 	case <-ctx.Done():
+		clearCard()
 		return
 	}
 	if err := s.botUpdateCard(ctx, d.card.MessageID, interactionCard(s.botLang(ctx), ix, s.h.AskView(ctx, ix))); err != nil {
 		s.logf("bots: reopen card %s: %v", ix.ID, err)
-		s.book(ctx, func(b chatBook) {
-			if c, still := b.Card(ix.ID); still && c.MessageID == d.card.MessageID {
-				b.KeepCard(ix.ID, nil)
-			}
-		})
+		clearCard()
 		return
 	}
-	still := false
-	s.book(ctx, func(b chatBook) { _, still = b.Card(ix.ID) })
-	if _, pending := s.h.AskState(ix.ID); !still || !pending { // answered or ended meanwhile: it says so again
-		s.book(ctx, func(b chatBook) { b.KeepCard(ix.ID, nil) })
+	_, pending := s.h.AskState(ix.ID)
+	if pending {
+		if current, hasPending := s.h.AskPending(ix.ID); hasPending && differentBotCardOccurrence(current, ix) {
+			pending = false
+		}
+	}
+	closeOld := false
+	s.book(ctx, func(b chatBook) {
+		c, ok := b.Card(ix.ID)
+		same := ok && c.MessageID == d.card.MessageID && !differentBotCardOccurrence(c.Ix, ix)
+		if !same || !pending {
+			closeOld = true
+			if same {
+				b.KeepCard(ix.ID, nil)
+			}
+		}
+	})
+	if closeOld { // answered, ended, or replaced meanwhile: it says so again
 		s.botCardDone(ctx, d.card.MessageID, ix, i18n.T(s.botLang(ctx), "assistant-feishu_cards.handled"))
 	}
 }

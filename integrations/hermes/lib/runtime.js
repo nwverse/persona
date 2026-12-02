@@ -118,7 +118,10 @@ export function createHermesRuntime({
   }
 
   async function scan() {
-    if (scanning) return (rescanning ||= scanning.then(() => { rescanning = undefined; return scan() }))
+    if (scanning) {
+      const rerun = () => { rescanning = undefined; return scan() }
+      return (rescanning ||= scanning.then(rerun, rerun))
+    }
     scanning = (async () => {
       if (stopped) return
       if (catalog && !catalog.writable) {

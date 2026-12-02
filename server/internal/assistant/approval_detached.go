@@ -281,6 +281,9 @@ func (s *Service) consumeDetachedGrant(ctx context.Context, ix proto.Interaction
 		candFingerprint string
 	)
 	for _, id := range ids {
+		if ix.ContinueApprovalID != "" && string(ix.ContinueApprovalID) != id {
+			continue
+		}
 		grant := b.grants[id]
 		if !grant.ExpiresAt.After(now) {
 			continue
@@ -435,6 +438,9 @@ func (s *Service) journaledDetachedReplay(ctx context.Context, ix proto.Interact
 	}
 	r.Allow, r.Approve, r.Pending = nil, nil, false
 	r.Dismiss, r.ApprovalID = true, ix.ID
+	if entry.Continuation && entry.Status == "approved" {
+		r.Reason = proto.ReasonDetachedApproved
+	}
 	return r, true, nil
 }
 
@@ -676,8 +682,12 @@ func (s *Service) waitDetachedCard(ctx context.Context, ix proto.Interaction) (p
 		// This also closes a resumable interaction.create replay after its grant
 		// was consumed; an immediate Allow has no ApprovalID and keeps the ordinary
 		// resumable-hook behavior.
-		return proto.Resolution{Dismiss: true, ApprovalID: res.ApprovalID,
-			Message: "The one-time continuation for this approval was already consumed or must be consumed by its exact retry; do not replay the original approval."}, nil
+		r := proto.Resolution{Dismiss: true, ApprovalID: res.ApprovalID,
+			Message: "The one-time continuation for this approval was already consumed or must be consumed by its exact retry; do not replay the original approval."}
+		if !res.Remembered {
+			r.Reason = proto.ReasonDetachedApproved
+		}
+		return r, nil
 	}
 	return res, nil
 }
@@ -686,6 +696,10 @@ func detachedWaitingResolution(id string) proto.Resolution {
 	return proto.Resolution{Dismiss: true, Pending: true, ApprovalID: id, Message: approvalops.WaitingText + " The command was not executed."}
 }
 
+const detachedApprovalResultSummary = "Terminal"
+
+// detachedContinuationText is the exact retry instruction. The approval journal
+// adds display metadata at relay delivery, outside these model-facing words.
 func detachedContinuationText(ix proto.Interaction, r proto.Resolution) string {
 	if r.EditedText != "" {
 		if displayInput, _, ok := detachedEditedToolInput(ix.ToolInput, ix.EditableText, r.EditedText); ok {

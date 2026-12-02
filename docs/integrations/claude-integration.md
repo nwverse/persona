@@ -846,8 +846,8 @@ installs and updates it.
 - **Managed settings can keep the classic hooks away**: on a computer whose device management installs a Claude Code
   `managed-settings.json`, the built-in `cc-plugin-sec-default@builtin` guard can seat itself in the `prepend` tier and
   pass every `classic.*` event over user-tier plugins to the `append` tier. Persona cannot and does not work around that
-  organization policy. After a main-loop turn uses tools but no `classic.PreToolUse` reaches the plugin, the plugin adds
-  `classic_passed_over: true` to `/poll`; the node stops authorizing plugin permissions for that session, refuses a
+  organization policy. After two consecutive main-loop turns use hook-eligible tools without a `classic.PreToolUse`,
+  the plugin adds `classic_passed_over: true` to `/poll`. The node stops authorizing plugin permissions, refuses a
   direct `/permission` call with `passthrough`, withdraws any active plugin permission card, and does not set
   `capabilities.approve` from the plugin alone. A blocked row says the request must be approved on the computer or the
   session started from Persona in a terminal engine (herdr, Orca, and the rest) to approve from the phone, in `en`,
@@ -981,7 +981,8 @@ Before, its status file's `idle` was listed `idle`, which the hub takes as seen:
 - **The old way:** when the link cannot be opened at all (no app handles it), nothing was started, and the session is resumed as before. So is any session the index does not list.
 - **macOS only** (`claudeDesktopOpens`): on Windows the index is read for the list alone; the app is never asked to open a session, and a send is handled as it was before the index was read there (a session nothing runs is a stopped agent).
 - **Launcher and model:** the app resumes the session with its own settings. A launcher or model picked on the phone for resuming does not apply to it.
-- Tests: `node/claudedesktop_open_test.go`.
+- **Capabilities while resting:** `decorateClaudeDesktop` (`node/desktop_workspaces.go`) gives resting `claude_desktop` rows explicit `capabilities` (`read: true`, `modes: false`, `queue_edit: false`, `queue_send_now: false`) without overwriting live `outsideCapabilities`, setting `send: true` only when `claudeDesktopOpens` is enabled and the session can be woken through `sendThroughDesktopApp` (indexed `local` id or active pending `claude-desktop` import) or `desktopWentOn` (unarchived successor). `newDesktopSession` and `resumeDesktopSession` (`node/claudedesktop_new.go`) return matching capabilities.
+- Tests: `node/claudedesktop_open_test.go`, `node/claudedesktop_offline_caps_test.go`.
 
 ### New sessions in the desktop app
 
