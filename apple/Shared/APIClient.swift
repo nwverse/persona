@@ -2165,9 +2165,13 @@ nonisolated struct APIClient: Sendable {
         var permissionMode: String?
         var effort: String?
         var includesModelSettings = true
+        /// Whether `encode(to:)` writes `push`. On PUT, editors and models set this to `false` when `push` is
+        /// unchanged from the hub's saved task so existing tasks keep their stored setting untouched.
+        var includesPush = true
         /// Push When Done (hubs with the task_push feature, docs/assistant/assistant.md「Push after running」): nil or "" every run's answer is pushed,
-        /// "asked" only what a run sends with notify_user. Such a task always runs in its own conversation. Sent only when
-        /// set: a hub keeps it when left out, and an older hub never gets it.
+        /// "asked" only what a run sends with notify_user. Such a task always runs in its own conversation.
+        /// Newly created recurring tasks default to "asked" and always send `push` explicitly on POST (including "" for Every Run);
+        /// new one-offs omit "" on POST, and PUT sends `push` only when changed.
         var push: String?
         /// When Done, Put It in the Inbox (hubs with the task_inbox feature, docs/assistant/assistant.md「Put it in the Inbox when done」): nil or ""
         /// nothing, "worthy" a row only when a run finds something worth a look, "every" a row after every run. Independent of `push`.
@@ -2194,6 +2198,11 @@ nonisolated struct APIClient: Sendable {
         /// Push When Done is Only Its Alerts: a run's answer is not pushed, only what it sends with notify_user.
         var pushesOnlyAsked: Bool { push == Self.pushAsked }
         static let pushAsked = "asked"
+        /// Default push mode for a newly created task: recurring tasks (daily, interval, cron) push only what a run
+        /// sends with notify_user ("asked"), while one-shot follow-ups keep pushing every run ("").
+        static func defaultNewTaskPush(for repeats: Repeat) -> String {
+            repeats == .once ? "" : pushAsked
+        }
         /// The hub feature that says it takes `push`; without it the editor leaves the setting out.
         static let pushFeature = "task_push"
         /// The hub feature that says it takes `inbox`; without it the editor leaves the setting out.
@@ -2205,9 +2214,10 @@ nonisolated struct APIClient: Sendable {
             return SessionKey(machineID: m, sessionID: s)
         }
         init(id: String = "", title: String, prompt: String, repeats: Repeat = .daily, at: Date? = nil, time: String = "09:00",
-             weekdays: [Int] = [], everyMinutes: Int = 30, enabled: Bool = true) {
+             weekdays: [Int] = [], everyMinutes: Int = 30, enabled: Bool = true, push: String? = nil) {
             self.id = id; self.title = title; self.prompt = prompt; self.repeats = repeats; self.at = at; self.time = time
             self.weekdays = weekdays; self.everyMinutes = everyMinutes; self.enabled = enabled
+            self.push = push ?? (id.isEmpty && repeats != .once ? Self.pushAsked : nil)
         }
         init(from d: Decoder) throws {
             let c = try d.container(keyedBy: CodingKeys.self)
@@ -2243,7 +2253,19 @@ nonisolated struct APIClient: Sendable {
             if !cron.isEmpty { try c.encode(cron, forKey: .cron) } // only a cron task has one: an older hub never gets it
             try c.encode(enabled, forKey: .enabled); try c.encode(sessionID ?? "", forKey: .sessionID)
             try c.encode(permissionMode ?? "", forKey: .permissionMode)
-            try c.encodeIfPresent(push, forKey: .push)
+            if includesPush {
+                if id.isEmpty {
+                    // Creating (POST): recurring tasks always send push explicitly (including "" for Every Run so it
+                    // overrides the hub's "asked" default); one-offs omit "" and send push only when set to "asked".
+                    if repeats != .once {
+                        try c.encode(push ?? "", forKey: .push)
+                    } else if let push, !push.isEmpty {
+                        try c.encode(push, forKey: .push)
+                    }
+                } else {
+                    try c.encodeIfPresent(push, forKey: .push)
+                }
+            }
             try c.encodeIfPresent(inbox, forKey: .inbox)
             if includesModelSettings {
                 try c.encode(launcher ?? "", forKey: .launcher)
