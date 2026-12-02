@@ -2675,10 +2675,14 @@ When the opt-in Assistant Labs switch **Highlight important turns in chat timeli
 #18867) is enabled, the rail distinguishes four importance categories using four redundant cues — existing semantic
 color tokens (`--orange`, `--attention`, `--accent`, `--green`), bar width and thickness, a 5–6 px left geometric
 micro-shape (`◆` Needs you, `★` Starred, `◇` Decision, `■` Conclusion), and a preview-card semantic pill row (plus full
-spoken labels). Process noise (`error`, `interrupted`, `delivered`, `changed_files`) is excluded: `needs_you` and
-`starred` are purely deterministic, while `decision` (direction setting, pivots, vetoes, corrections, plus substantive
-decision cards excluding tool permissions) and `conclusion` (substantive answers, root causes, final wrap-ups) are
-classified asynchronously in the background for Assistant chats (`timeline.importance`). Ordinary user turns remain
+spoken labels). Process noise (`error`, `interrupted`, `delivered`, `changed_files`) is excluded: `needs_you` (strictly
+live owner-facing cards and open owner-waiting plans, drawn steady without an infinite opacity pulse) and `starred` are
+purely deterministic, while `decision` (direction setting, pivots, vetoes, corrections, plus decision cards answered
+directly by the owner — excluding task dispatches, supervisor/assistant-answered cards, deadline defaults, and tool
+permissions) and `conclusion` (substantive answers, root causes, final wrap-ups) are classified asynchronously in the
+background for Assistant chats (`timeline.importance`) and capped together at `<= 10%` of turns (at least one on short
+conversations, exempting `needs_you` and `starred`). Background highlight refreshes reconcile in place without
+unmounting the rail or resetting active filters. Ordinary user turns remain
 muted baseline marks (`6 × 1 px`, follow-ups `4 × 1 px`). The active reading turn keeps its semantic color and shape
 instead of overwriting them with `--ink`, adding a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain
 recognizable while reading. Visible non-user turns that carry an importance mark shorten by 3 px with a dashed bar and

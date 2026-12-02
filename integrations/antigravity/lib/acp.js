@@ -2,20 +2,47 @@ import { isAuthenticationRequired, nativeAuthError } from "./errors.js";
 import { NativeOAuthRecovery, isNativeOAuthChannel } from "./pool.js";
 import { fileSignInEnv } from "./sign-in.js";
 import{RpcError}from"../../runtime-sdk/index.js";
-import{assistantSearchPaths}from"./compat.js";import{nativeMethodMissing,nativePortOf}from"./probe.js";import{spawn}from"node:child_process";import{EventEmitter}from"node:events";import{createInterface}from"node:readline";import{existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,writeFileSync}from"node:fs";import{tmpdir}from"node:os";import{join,dirname,delimiter,isAbsolute,sep}from"node:path";import{request}from"node:http";const launchPath=(value,cwd)=>value.split(delimiter).map(entry=>isAbsolute(entry)?entry:cwd+sep+entry).join(delimiter),sessionPath=(value,cwd)=>value&&!isAbsolute(value)?cwd+sep+value:value,INBOX_ATTESTED_METHODS=new Set(["session/resume","session/load","session/prompt","session/set_model","session/set_mode","session/set_config_option"]);class AgyAcpClient extends EventEmitter{constructor(options={}){super(),this.beforeStart=options.beforeStart,this.onStartError=options.onStartError,this.startAbort=new AbortController,this.startFlight=null,this.bin=options.bin||"agy",/[/\\]/.test(this.bin)&&!isAbsolute(this.bin)&&(this.bin=process.cwd()+sep+this.bin),this.proxy=options.proxy,this.env={...options.env||{}},this.unsetEnv=Array.isArray(options.unsetEnv)?[...options.unsetEnv]:[],this.authMethod=options.authMethod||"",this.channelSpec=options.channelSpec,this.authRecovery=options.authRecovery||new NativeOAuthRecovery,this.authMethods=[],this.promptAttempts=new Set,this.args=options.args||["acp"],this.log=options.log||(()=>{}),this.onPermissionRequest=options.onPermissionRequest||null,this.onElicitationRequest=options.onElicitationRequest||null,this.inbox=options.inbox===!0,this.guest=options.guest===!0,this.attestedProc=null,this.attestedPid=0,this.proc=null,this.readyPromise=null,this.nextId=1,this.pending=new Map,this.permissionRequests=0,this.loadedSessions=new Map,this.availableModels=null,this.agentVersion="",this.supportsAdditionalDirectories=!1,this.closed=!1,this.initTimeoutMs=options.initTimeoutMs??6e4,this.promptInactivityMs=options.promptInactivityMs??promptInactivityFromEnv(),this.hasLiveBackground=options.hasLiveBackground||null,this.killGraceMs=options.killGraceMs??3e3,this.dying=new Set,this.nativeLogs=new Map,this.launchCwd=process.cwd()}async ensureStarted(timeoutMs = 0) {
+import{assistantSearchPaths}from"./compat.js";import{nativeMethodMissing,nativePortOf}from"./probe.js";import{spawn}from"node:child_process";import{EventEmitter}from"node:events";import{createInterface}from"node:readline";import{existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,writeFileSync}from"node:fs";import{tmpdir}from"node:os";import{join,dirname,delimiter,isAbsolute,sep}from"node:path";import{request}from"node:http";const launchPath=(value,cwd)=>value.split(delimiter).map(entry=>isAbsolute(entry)?entry:cwd+sep+entry).join(delimiter),sessionPath=(value,cwd)=>value&&!isAbsolute(value)?cwd+sep+value:value,INBOX_ATTESTED_METHODS=new Set(["session/resume","session/load","session/prompt","session/set_model","session/set_mode","session/set_config_option"]);class AgyAcpClient extends EventEmitter{constructor(options={}){super(),this.beforeStart=options.beforeStart,this.onStartError=options.onStartError,this.startAbort=new AbortController,this.startFlight=null,this.bin=options.bin||"agy",/[/\\]/.test(this.bin)&&!isAbsolute(this.bin)&&(this.bin=process.cwd()+sep+this.bin),this.proxy=options.proxy,this.env={...options.env||{}},this.unsetEnv=Array.isArray(options.unsetEnv)?[...options.unsetEnv]:[],this.authMethod=options.authMethod||"",this.channelSpec=options.channelSpec,this.authRecovery=options.authRecovery||new NativeOAuthRecovery,this.authMethods=[],this.promptAttempts=new Set,this.args=options.args||["acp"],this.log=options.log||(()=>{}),this.onPermissionRequest=options.onPermissionRequest||null,this.onElicitationRequest=options.onElicitationRequest||null,this.inbox=options.inbox===!0,this.guest=options.guest===!0,this.attestedProc=null,this.attestedPid=0,this.proc=null,this.readyPromise=null,this.nextId=1,this.pending=new Map,this.permissionRequests=0,this.loadedSessions=new Map,this.availableModels=null,this.agentVersion="",this.supportsAdditionalDirectories=!1,this.closed=!1,this.initTimeoutMs=options.initTimeoutMs??6e4,this.promptInactivityMs=options.promptInactivityMs??promptInactivityFromEnv(),this.hasLiveBackground=options.hasLiveBackground||null,this.killGraceMs=options.killGraceMs??3e3,this.dying=new Set,this.nativeLogs=new Map,this.launchCwd=process.cwd()}async ensureStarted(timeoutMs = 0, callerSignal = null) {
+  if(callerSignal?.aborted)throw callerSignal.reason??new RpcError("request cancelled","cancelled");
   if(this.proxy&&!this.closed)await this.proxy.check();
+  if(callerSignal?.aborted)throw callerSignal.reason??new RpcError("request cancelled","cancelled");
   if(this.closed)throw stoppedError();
-  const waitForStart=(flight,onTimeout)=>{
-    if(!(timeoutMs>0))return flight;
+  const makeTimeoutError=()=>{
+    const stage=this.startStage;
+    const msg=`agy acp startup timed out after ${timeoutMs}ms`;
+    if(stage==="pool_admission")return Object.assign(new RpcError(msg,"agy_pool_full",{delivered:"none",retryable:true}),{acpTimeout:true});
+    if(stage==="cold_start")return Object.assign(new RpcError(msg,"agy_cold_start_timeout",{delivered:"none",retryable:true}),{acpTimeout:true});
+    return Object.assign(new Error(msg),{acpTimeout:true});
+  };
+  const waitForStart=(flight,onAbort)=>{
+    if(!(timeoutMs>0)&&!callerSignal)return flight;
     let timer;
-    const timeout=new Promise((_,reject)=>{
-      timer=setTimeout(()=>{
-        const error=Object.assign(new Error(`agy acp startup timed out after ${timeoutMs}ms`),{acpTimeout:true});
-        onTimeout?.(error);
-        reject(error);
-      },timeoutMs);
+    let onSignal;
+    const race=[flight];
+    if(timeoutMs>0){
+      race.push(new Promise((_,reject)=>{
+        timer=setTimeout(()=>{
+          const error=makeTimeoutError();
+          onAbort?.(error);
+          reject(error);
+        },timeoutMs);
+      }));
+    }
+    if(callerSignal){
+      race.push(new Promise((_,reject)=>{
+        onSignal=()=>{
+          const reason=callerSignal.reason instanceof Error?callerSignal.reason:new RpcError("request cancelled","cancelled");
+          onAbort?.(reason);
+          reject(reason);
+        };
+        if(callerSignal.aborted)onSignal();
+        else callerSignal.addEventListener("abort",onSignal,{once:true});
+      }));
+    }
+    return Promise.race(race).finally(()=>{
+      clearTimeout(timer);
+      if(callerSignal&&onSignal)callerSignal.removeEventListener("abort",onSignal);
     });
-    return Promise.race([flight,timeout]).finally(()=>clearTimeout(timer));
   };
   if(this.startFlight)return waitForStart(this.startFlight);
   if(this.proc&&this.readyPromise)return this.readyPromise;
@@ -25,9 +52,10 @@ import{assistantSearchPaths}from"./compat.js";import{nativeMethodMissing,nativeP
   else this.startAbort.signal.addEventListener("abort",stopped,{once:true});
   const flight=(async()=>{
     try {
-      // A caller that owns this startup may bound its pre-spawn admission wait. Joining callers only bound their own
-      // wait and never cancel a startup owned by somebody else.
+      // A caller that owns this startup may bound or cancel its pre-spawn admission wait. Joining callers only
+      // bound their own wait and never cancel a startup owned by somebody else.
       if(this.beforeStart)await this.beforeStart(startupAbort.signal);
+      startupAbort.signal.throwIfAborted();
       if(this.closed)throw stoppedError();
       return await (this.readyPromise=this._start());
     } catch (error) {
