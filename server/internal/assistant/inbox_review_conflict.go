@@ -81,6 +81,7 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 		Tags:        []connector.Tag{{Key: connector.TagRepo, Value: strings.ToLower(identity.Path), Name: identity.Path}, {Key: connector.TagSender, Value: "persona-review-monitor", Name: i18n.T(lang, "assistant-review_conflict.sender")}},
 		ThreadState: "open", Tier: connector.TierAction, Why: i18n.T(lang, "assistant-review_conflict.reason")}
 	b.mu.Lock()
+	b.externalCapture = s.externalInboxDB() != nil
 	b.batch = newInboxBatch()
 	changed := b.applyConnector(source, name, []connector.InboxThing{thing}, at)
 	// Keep the ordinary mute and rollback rules, scoped to this new activity.
@@ -89,6 +90,11 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 		b.batch.only[it.ID] = true
 	}
 	changed = append(changed, b.roundMuted(b.applyMutes(at, b.batch.only))...)
+	b.mu.Unlock()
+	// Resolve scoped-source admission just like an ordinary collection. Until
+	// this finishes, externalChecking deliberately excludes legacy forwarding.
+	s.prepareExternalInbox(ctx, changed)
+	b.mu.Lock()
 	b.settleRound()
 	writes := b.roundSaved(changed)
 	b.batch = nil
@@ -99,8 +105,9 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 	if err := st.PutSetting(ctx, key, at); err != nil {
 		return err
 	}
-	s.logf("inbox: synthesized review conflict %s head=%s base=%s", link.CanonicalURL, status.HeadOID, status.BaseOID)
-	if s.inboxTodoForwardOn(ctx) {
+	forward := s.inboxTodoForwardOn(ctx)
+	s.logf("inbox: synthesized review conflict %s head=%s base=%s item=%s forwarding=%t", link.CanonicalURL, status.HeadOID, status.BaseOID, connectorInboxItemID(source, thing.Thread, thing.Last), forward)
+	if forward {
 		s.forwardInboxSoon(ctx)
 	}
 	return nil

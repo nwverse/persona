@@ -497,6 +497,15 @@ These items use the existing Inbox task-link forwarding, visibility, mute and de
 opt-in. While it owns a conflict wake, the older direct PR-event path does not send a second wake for that observation.
 No automation schedule or new delivery channel is added.
 
+Synthetic ingestion completes the same scoped-source admission step as an ordinary collection before persisting
+the item. Otherwise a captured event stays pending admission and is excluded from legacy forwarding. The item lives
+in the `inbox_items` database table, with its own review-conflict thread; it does not append a GitHub chat transcript
+under the knowledge-base data directory. A synthesized-event log proves ingestion, not delivery to an Agent.
+
+The sweep's minute tick does not refresh every PR every minute: the existing `deployRecheck` freshness window is
+ten minutes for both linked delivery discovery and PR observations. A live deduplication check must include fresh
+observations after that window, rather than infer repeated provider reads from several minute ticks.
+
 ## Connector: GitHub (2026-11-02)
 
 Connector activity needing me (`docs/plans/plan-connectors.md`) also enters the Inbox. A connector implements `connector.Inbox`, returning candidates (`InboxThing`, one per thread),

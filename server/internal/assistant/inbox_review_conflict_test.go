@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,9 +10,96 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// The production store captures scoped events, unlike the in-memory Inbox fixture.
+// A conflict must finish source admission before either forwarding path can own it.
+func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
+	for _, tc := range []struct{ scoped, collected bool }{{false, true}, {true, true}, {true, false}} {
+		t.Run(fmt.Sprintf("scoped=%t/collected=%t", tc.scoped, tc.collected), func(t *testing.T) {
+			ctx := t.Context()
+			f := newExternalRoutingFixture(t)
+			target := f.todo(t, "todo_conflict", "conflict_agent")
+			const url = "https://github.com/example/repo/pull/303"
+			if _, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit"); err != nil {
+				t.Fatal(err)
+			}
+			f.todos.mu.Lock()
+			f.todos.todos[string(target.ID)].PRURL = url
+			f.todos.mu.Unlock()
+			turnInboxTodoForwardOn(t, f.Service)
+			// An ordinary collection enables production external-source capture.
+			if tc.collected {
+				f.collect(t, w.InboxSource{ID: "github"})
+			}
+			if tc.scoped {
+				path, err := externalbindingadapt.Path(githubExternalRef(connector.InboxThing{URL: url}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.bind(t, path[0], target, externalRealtime())
+			}
+			status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "conflict-head", BaseOID: "base-one", CheckedAt: time.Now()}
+			if err := f.publishReviewConflict(ctx, string(target.ID), status); err != nil {
+				t.Fatal(err)
+			}
+			f.inbox.forwarding.Lock()
+			f.inbox.forwarding.Unlock()
+			f.inbox.mu.Lock()
+			for _, it := range f.inbox.items {
+				if it.Kind == "review_conflict" && it.externalChecking {
+					f.inbox.mu.Unlock()
+					t.Fatal("synthetic conflict is stuck awaiting source admission")
+				}
+				if tc.scoped && it.Kind == "review_conflict" && it.ExternalRouteOf != status.HeadOID {
+					f.inbox.mu.Unlock()
+					t.Fatal("synthetic conflict bypassed its configured scoped route")
+				}
+			}
+			f.inbox.mu.Unlock()
+			f.forwardInboxToTodos(ctx)
+			f.sweep(t, time.Now())
+			// A collection-triggered pass may already own the durable delivery
+			// claim; observe its completion rather than race that background pass.
+			waitFor(t, "conflict delivery", func() bool { return len(f.sent()) > 0 })
+			if got := f.sent(); len(got) != 1 || got[0] != "conflict_agent" {
+				t.Fatalf("want one linked Agent delivery, got %v", got)
+			}
+			persisted := 0
+			if err := f.store.InboxItems(ctx, time.Time{}, func(raw []byte) error {
+				var it InboxItem
+				if err := json.Unmarshal(raw, &it); err != nil {
+					return err
+				}
+				if it.Kind == "review_conflict" && it.Last == status.HeadOID {
+					persisted++
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if persisted != 1 {
+				t.Fatalf("persisted conflicts = %d, want 1", persisted)
+			}
+			for range 3 {
+				status.BaseOID = "base-two"
+				if err := f.publishReviewConflict(ctx, string(target.ID), status); err != nil {
+					t.Fatal(err)
+				}
+				f.forwardInboxToTodos(ctx)
+				f.sweep(t, time.Now().Add(time.Minute))
+			}
+			if got := f.sent(); len(got) != 1 {
+				t.Fatalf("same head redelivered: %v", got)
+			}
+		})
+	}
+}
 
 func TestReviewConflictInboxDedupAndForward(t *testing.T) {
 	ctx := context.Background()
