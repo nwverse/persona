@@ -69,6 +69,9 @@ const (
 	interceptReasonP1    = "ln_p1_held"   // P1 while push grading is on: kept for the list / briefing
 	interceptReasonP2    = "ln_p2_silent" // P2 while push grading is on: silent
 	interceptReasonDedup = "ln_dedup_12h" // the same related key pushed within the last 12 hours
+	// These are delivery-drop reasons, not grading holds: neither creates a held-push intercept.
+	interceptReasonMuted          = "muted"                  // the owner muted this session or its space
+	interceptReasonNotifyCooldown = "ln_notify_cooldown_10m" // the same keyless alert already reached a device route
 )
 
 // summaryBody keeps at most pushInterceptBodyMaxRunes runes of a held push's body, adding an ellipsis where it cut.

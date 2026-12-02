@@ -1,5 +1,7 @@
 {
   "ln_held_notice": "Held by push grading or attention mode (only P0 pushes or main-conversation notices alert the phone). The user was not alerted, it will not be re-pushed later, and it is not automatically included in the briefing (only recorded in Held pushes).",
+  "muted_notice": "Not delivered: this session or its space is muted, so the user was not alerted. This was not recorded as a held push or added to the briefing. Do not say the user was notified.",
+  "cooldown_notice": "Not delivered: an identical notification was already passed to a device for delivery within the last 10 minutes. This repeat was dropped, not recorded as a held push or added to the briefing. Do not say the user was notified.",
   "sent_notice_one": "Notification sent to {count} device.",
   "sent_notice_other": "Notification sent to {count} devices.",
   "kept_notice_one": "Not delivered yet: no device that takes notifications is connected now, so the user has not been alerted. It waits for {count} device and shows when that device connects again within 30 minutes (it is lost if the hub restarts first). A chat channel with pushes on, if one is set up, still gets its copy.",

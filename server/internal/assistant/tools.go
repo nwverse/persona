@@ -332,13 +332,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode held
-		// the notice for the briefing (a P1 one, or a repeat of a related key within 12 hours): a copy there would
-		// interrupt where the phone does not, as a conclusion's card would (push_quiet.go). A held notice marks no
-		// channel pushed, so a turn-end mirror goes as it would without it (#8268).
+		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub deliberately suppressed
+		// this exact notice through grading, a session mute or the keyless cooldown: a copy there would interrupt where
+		// the phone does not. A suppressed notice marks no channel pushed, so a turn-end mirror goes as it would without
+		// it (#8268). no_device and filtered outcomes keep their existing channel-copy behavior.
 		var copies *copyReport
-		if res.Held {
-			s.logf("assistant: notify_user held by low-distraction mode (%s): no copy to the chat channels", res.Reason)
+		if notifySuppressesCopies(res) {
+			s.logf("assistant: notify_user suppressed (%s): no copy to the chat channels", res.Reason)
 		} else {
 			copies = s.channelsCopied(machine, self, a.Title, a.Body)
 		}
