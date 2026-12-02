@@ -499,7 +499,15 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			restore(ctx)
 			return toast("error", clip(oneLine(o.err.Error()), 80))
 		case !o.ok:
-			return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+			// Not taken: answered elsewhere while this press was out, as a late press can be. The card left the records
+			// above, so its interaction.ended finds nothing to close (#12499): put it back while it still waits, else
+			// close it here as handled, its buttons gone.
+			lost := i18n.T(l, "assistant-feishu_cards.already_handled")
+			if restore(ctx) {
+				return toast("info", lost)
+			}
+			return &botcard.CardResponse{Toast: &botcard.Toast{Type: "info", Content: lost},
+				Card: s.answeredCard(ctx, ix, i18n.T(l, "assistant-feishu_cards.handled")).Raw()}
 		}
 		return &botcard.CardResponse{Toast: &botcard.Toast{Type: "success", Content: how}, Card: s.answeredCard(ctx, ix, how).Raw()}
 	case <-time.After(s.timing("card_answer_wait")):
