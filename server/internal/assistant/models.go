@@ -63,6 +63,7 @@ type ModelProvider struct {
 	assistantMachines        []string
 	assistantCheckedMachines []string
 	inboxMachines            []string
+	guestMachines            []string
 }
 
 type ModelChoice = assistantwire.ModelChoice
@@ -304,8 +305,9 @@ type modelsState struct {
 	localDefaultsAt map[string]time.Time // machine \x00 launcher (or \x00 agent:<name>) → LocalCLIDefault cache timestamp
 	localDefaults   map[string]*proto.LocalCLIDefault
 
-	customMu    sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
-	requestedMu sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
+	customMu     sync.Mutex // one change of the remembered typed ids at a time (models_custom.go)
+	requestedMu  sync.Mutex // one change of the extensions' requested candidate lists at a time (model_candidates.go)
+	discoveredMu sync.Mutex // serializes first-boot grandfathering and updates of execution.discovered_opt_in
 
 	zshrcMu           sync.Mutex
 	zshrcWrite        sync.Mutex // serialize source-scoped snapshot persistence without holding the reader lock
@@ -517,7 +519,7 @@ func (s *Service) modelProviders(ctx context.Context) []ModelProvider {
 				}
 			}
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.modelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: v.HasKey, PermissionModes: v.PermissionModes, Models: v.Models, ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRunMachines: v.modelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}

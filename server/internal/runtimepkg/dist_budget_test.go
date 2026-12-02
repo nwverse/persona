@@ -148,9 +148,14 @@ import (
 // Immediately recycling stalled Antigravity ACP processes on promptInactive and making usageWindowsTtlMs configurable (15m default) brings the total to 347,842 B.
 // Backfilling missing Antigravity Desktop cwd (workspace context, subagent parent inheritance, home fallback) and untitled stand-in titles from transcript prompts adds 865 B (347,842 B -> 348,707 B).
 // Built-in Antigravity Desktop supervision support (--parent-stdin, --instance, ANTIGRAVITY_APP_DATA_DIR, and active store lease registration in desktop.mjs and lib/desktop.js; #19757) adds 137 B (348,707 B -> 348,844 B).
+// Mapping Antigravity update_steps tool calls (live ACP stream and transcript replay with incremental summary-state caching) to Session.plan (#19626) adds 1,068 B (348,844 B -> 349,912 B).
+// Main's DSH opt-in provider-launcher guard (#19897) brought generated packages to 349,969 B (+57 B);
+// emitting bounded PlanInfo.items (<= 12 active-window steps with 120-rune single-line clipping and list-summary byte accounting; #19903) adds 427 B (349,969 B -> 350,396 B).
+// Antigravity agent_introduced classification (summary-db optional parent/depth columns, opening subagent step detection, and runtime/desktop agent_introduced row flagging, #19545), combined with main's agy file sign-in env (#19916), brings the generated total to 351,421 B (350,396 B -> 351,421 B).
+// Antigravity opt-in guest isolation attestation (`session.attest_guest`, `caps.guest_isolation`), isolated `--settings`/`--gemini-dir` guest policy denying all built-in host tools, fail-closed Persona MCP allowlist permission gate, and direct `PERSONA_GUEST=1` MCP wiring (#20011) add 3,184 B (351,421 B -> 354,605 B).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 348_844
+	const budget = 354_605
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

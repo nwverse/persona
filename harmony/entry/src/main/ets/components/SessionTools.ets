@@ -1017,6 +1017,7 @@ export struct SessionTools {
           Blank().layoutWeight(1)
           Button({type:ButtonType.Circle}) { this.horizontalMenuGlyph() }
             .width(36).height(36).padding(0).backgroundColor(Colors.control)
+            .responseRegion(ButtonStyles.touchRegion(36))
             .border({width:0.5,color:this.cardRim(),radius:Tokens.radiusCapsule})
             .bindMenu(this.fileMenu).accessibilityText(tr('more')).id('session.files.more')
             .bindSheet($$this.transferOpen,this.fileTransferForm(),{title:{title:tr('file_transfer_title')},height:SheetSize.LARGE,showClose:true})
@@ -1046,6 +1047,7 @@ export struct SessionTools {
               Image($r('app.media.phone_search_clear'))
                 .width(PhoneStyle.formSize(18,26,nativeEnvironment.fontScale)).aspectRatio(1).fillColor(Colors.tertiary)
             }.width(38).height('100%').margin({right:10}).padding(0).backgroundColor(Color.Transparent)
+              .responseRegion({ x: -3, y: 0, width: Tokens.controlBar, height: '100%' })
               .accessibilityText(tr('clear')).onClick(() => { this.fileQuery=''; this.fileSearchField.stopEditing(); }).id('session.files.query.clear')
           }
         }.height(Math.max(34,20*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(15))+9))
@@ -1882,6 +1884,7 @@ export struct SessionTools {
         }
       }
         .height(28).padding({ left: 10, right: 10 })
+        .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
         .backgroundColor(Colors.control)
         .border({ width: 0.5, color: this.cardRim(), radius: Tokens.radiusCapsule })
         .onClick(() => this.copyText(patch))
@@ -1899,6 +1902,7 @@ export struct SessionTools {
       if (this.gitDiffHasBoth()) Row({space:3}) {
         ForEach(['session_tools_unstaged','session_tools_staged'],(key:string,i:number) => {
           Button(tr(key),{type:ButtonType.Normal}).layoutWeight(1).height(40).fontSize(14).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Medium).padding(0)
+            .responseRegion({ x: 0, y: -2, width: '100%', height: Tokens.controlBar })
             .fontColor(this.workspace.gitDiffStaged===(i===1) ? Colors.ink : Colors.secondary)
             .backgroundColor(this.workspace.gitDiffStaged===(i===1) ? Colors.surface : Color.Transparent).borderRadius(Tokens.radiusControl - 1)
             .shadow(this.workspace.gitDiffStaged===(i===1) ? PhoneStyle.surfaceShadow({ radius: 4, color: Colors.hairlineGlass, offsetY: 1 }) : { radius: 0, color: Color.Transparent })
@@ -2070,6 +2074,7 @@ export struct SessionTools {
     Button(label, { type: ButtonType.Normal })
       .height(36)
       .padding({ left: 12, right: 12 })
+      .responseRegion({ x: 0, y: -4, width: '100%', height: Tokens.controlBar })
       .fontSize(13)
       .maxFontScale(Tokens.interfaceScaleFor(13))
       .fontFamily('monospace')
@@ -2104,7 +2109,7 @@ export struct SessionTools {
             Circle()
               .width(8)
               .height(8)
-              .fill(this.workspace.terminalControlState === 'active'
+              .fill(this.workspace.terminalControlState === 'active' || this.workspace.terminalControlState === 'fitted'
                 ? Colors.positive
                 : this.workspace.terminalControlState === 'busy' || this.workspace.terminalControlState === 'starting'
                   ? Colors.workingMark
@@ -2114,7 +2119,7 @@ export struct SessionTools {
           }
           Text(this.controlDescription()).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        if (this.workspace.terminalControlState === 'active') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('release')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('release', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('release')).bindTips(tr('release')).onClick(() => { Haptics.tap(); this.workspace.setTerminalControl(false); })
+        if (this.workspace.terminalControlState === 'active' || this.workspace.terminalControlState === 'fitted') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('release')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('release', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('release')).bindTips(tr('release')).onClick(() => { Haptics.tap(); this.workspace.setTerminalControl(false); })
         else if (this.workspace.terminalControlState === 'busy') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('takeover')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('takeover', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('takeover')).bindTips(tr('takeover')).enabled(this.workspace.canControlTerminal())
           .onClick(() => { Haptics.tap(); this.confirmTerminalControl(true); })
         else Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('control')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('control', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('control')).bindTips(tr('control')).enabled(this.workspace.canControlTerminal()).onClick(() => { Haptics.tap(); this.confirmTerminalControl(); })
@@ -2139,7 +2144,7 @@ export struct SessionTools {
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
         .onAreaChange((_oldArea: Area, newArea: Area) => this.measureTerminal(newArea))
-      if (this.workspace.terminalControlState === 'active') {
+      if (this.workspace.terminalControlState === 'active' || this.workspace.terminalControlState === 'fitted' || this.workspace.terminalControlState === 'unsupported') {
         Column({ space: 8 }) {
           Row({ space: 8 }) {
             TextArea({ text: this.terminalInput, placeholder: tr('session_tools_terminal_input') })
@@ -2304,8 +2309,14 @@ export struct SessionTools {
   private controlDescription(): string {
     const state = this.workspace.terminalControlState;
     if (state === 'active') return tr('session_tools_control_active');
+    if (state === 'fitted') {
+      const cols = this.workspace.terminalFitCols || this.workspace.terminalCols;
+      const rows = this.workspace.terminalFitRows || this.workspace.terminalRows;
+      return tr('session_tools_control_fitted').replace('{cols}', String(cols)).replace('{rows}', String(rows));
+    }
     if (state === 'starting') return tr('session_tools_control_starting');
     if (state === 'busy') return tr('session_tools_control_busy');
+    if (this.workspace.terminalTakenBack) return tr('session_tools_control_taken_back');
     if (state === 'unsupported') return tr('session_tools_view_only');
     return tr('session_tools_control_off');
   }

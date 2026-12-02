@@ -272,6 +272,13 @@ func NodeCode(err error) string {
 	return "internal"
 }
 
+// StatusClientClosedRequest is the de facto status (nginx's 499) for a request whose client gave up before the
+// answer (page navigation, app backgrounding, connection close). It is not an HTTP standard status but is the hub's
+// established client-cancel marker (see internal/hub callErr/readCallErr). The decision that the *HTTP client* left
+// must be made from the request context (r.Context().Err()), not from the error type alone: hub-internal
+// cancellations can surface as context.Canceled while the caller is still connected (#19729 review).
+const StatusClientClosedRequest = 499
+
 // Call writes the error of a call that went to a machine's node (or further): offline or reconnecting is 503, a
 // session or file the node says is not there (not_found) 404, any other refusal the node coded 409 with its details,
 // anything else 502.
@@ -825,6 +832,10 @@ var engineMissingKeys = map[string]string{
 	"start_failed":       "rpc-errors.engine_start_failed",
 	"resume_unavailable": "rpc-errors.engine_resume_unavailable",
 	"not_enabled":        "rpc-errors.engine_not_enabled",
+	// the classic herdr server answered but its pane layout was stale (pane_not_found on the start path) and the
+	// node's one-shot resync+recycle recovery could not restore it (#19711); the words tell the owner to restart
+	// herdr on the computer.
+	"herdr_degraded": "rpc-errors.engine_herdr_degraded",
 }
 
 // engineNoneReason is engine_missing's reason on a computer that turns on no engine at all (node/engine.go

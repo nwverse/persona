@@ -1,5 +1,19 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A Claude Code `queued_command` absorbed mid-turn is delivery of that supervision send (#20091). The parser sets
+  `Item.Queued` on the user text item; a matching `relay_id` in its message-source block completes confirmation.
+  Do not require a non-queued user line, and do not read the attachment's `delivery_id` — that UUID is the runtime's,
+  not the `relay-` id. `assistant.send` returning `queued: true` is a different flag: no transcript item exists yet,
+  so the relay waits without spending confirmation retries (#19292). When confirmation is exhausted, keep the notice
+  with `keepRelayLater` for `nonOwnerCardTarget`. Do not push it; `relay_refusal` is none of the six card kinds.
+
+- A completed Agent can leave the live session inventory before its read-only result is accepted (#19860). Absence alone
+  never proves settlement: require a known current-connection list, a fresh node probe that omits both the session id
+  and every alias (any alias fork fails closed), no pending interaction, and a persisted closed turn or an exact
+  `turnDone` receipt. Keep supersession fixed to the actual live rows so a synthetic archived row cannot hide an older
+  active worker. The acceptance transaction's final guard must recheck current-list absence, connectivity and pending
+  interactions without RPC or database reads.
+
 - An Outbox-owned wake always waits in the relay queue, so the drain's recheck routes every one of them (#19003). The
   recheck sends a signal of a ledger with no assignment source to its recorded supervisor, while dispatch sends it to
   main, so the wake left main's queue for a side conversation. Compare a queued relay with the conversation dispatch
@@ -635,6 +649,10 @@ blocked and again after the queue removal is durable. A pending card gets a fres
 wake against the current route before looking for an earlier send in the transcript, so the previous route's retry
 timer cannot delay the fresh wake.
 
+For the explicit handoff without a supervised to-do (#20059), check the current reviewer and release the route in
+one operation. Retire the wake for that route generation. A late delivery or retry may still refer to the old route
+after the owner can answer, so recheck it before registering another wake.
+
 ## One `todos` event per write, and nothing that copies every finished task on a timer (#5995)
 
 Every `{"type":"todos"}` makes every app read the whole `GET /api/v1/todos` (about 1 MB at ~500 to-dos), and one step of
@@ -1022,6 +1040,11 @@ An idle-close fence waits with both writers free. Reorganize, split and merge va
 side effects, commit the rows and their related records in PostgreSQL, then publish one in-memory batch.
 A split retry uses the existing child identities, and a merge's source closes only after its target's changes.
 Auto-seen checks both the completion and reopen timestamps. A reopen clears the previous round's seen and Undo marks.
+
+Lock the owning to-do and its prerequisites in the same ID order for dispatch claims and topology writes.
+Read the gates again after acquiring the locks. The read that selected the lock targets can still reflect the
+previous edge epoch while a reopen is committing. Keep the upstream ID when it is deleted so the wait can still be
+released explicitly. Check both active waits and previously settled waits after deletion, cancellation or a failed start.
 
 ## Reserve a conversation for replacement in the same step as the check that nothing goes in (#7315)
 

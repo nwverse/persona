@@ -451,6 +451,71 @@ test("/extensions/icons/<id> proxies only the catalog's icon, and only images", 
   assert.equal((await icon("github")).status, 502, "not an image");
 });
 
+test("/extensions/icons/<id> returns 502 on mid-stream body failure and rejects oversized Content-Length before reading", async () => {
+  edge();
+  let mode = "abort";
+  let pulled = 0;
+  let cancelled = 0;
+  upstream((url) => {
+    if (url.endsWith("persona-extensions.json")) {
+      return Response.json(index([entry("github", "GitHub", { icon_url: "https://icons.example/gh.png" })]));
+    }
+    if (mode === "abort") {
+      const body = new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+          controller.error(new DOMException("stream timed out", "TimeoutError"));
+        },
+      });
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    }
+    if (mode === "declared-large") {
+      const body = new ReadableStream({
+        pull(controller) {
+          pulled++;
+          controller.enqueue(new Uint8Array(600 * 1024));
+          controller.close();
+        },
+        cancel() {
+          cancelled++;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "image/png", "content-length": String(600 * 1024) } });
+    }
+    if (mode === "bad-type") {
+      const body = new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(new Uint8Array(600 * 1024), { headers: { "content-type": "image/png" } });
+  });
+  const icon = () => worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+
+  const aborted = await icon();
+  assert.equal(aborted.status, 502);
+  assert.equal(await aborted.text(), "icon unavailable");
+
+  mode = "declared-large";
+  const declaredLarge = await icon();
+  assert.equal(declaredLarge.status, 502);
+  assert.equal(await declaredLarge.text(), "icon too large");
+  assert.equal(pulled, 0, "oversized Content-Length must not buffer the body");
+  assert.equal(cancelled, 1, "rejected upstream body is cancelled");
+
+  mode = "bad-type";
+  const badType = await icon();
+  assert.equal(badType.status, 502);
+  assert.equal(cancelled, 2, "non-image upstream body is cancelled");
+
+  mode = "chunked-large";
+  const chunkedLarge = await icon();
+  assert.equal(chunkedLarge.status, 502);
+  assert.equal(await chunkedLarge.text(), "icon too large");
+});
+
 test("the page itself and other /extensions paths are static files", async () => {
   for (const p of ["/extensions/", "/extensions", "/extensions/icons/a/b", "/extensions/catalog.json.bak"]) {
     const r = await worker.fetch(new Request("https://site.example" + p), { ASSETS: assets }, {});
