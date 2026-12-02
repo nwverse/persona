@@ -79,10 +79,11 @@ func (s *Service) runTodoCategoryQueue(ctx context.Context, job todoCategoryJob)
 			b.mu.Unlock()
 			return
 		}
-		job = b.pending[0]
+		next := b.pending[0]
 		b.pending[0] = todoCategoryJob{}
 		b.pending = b.pending[1:]
-		b.running = new(job)
+		b.running = &next
+		job = next
 		b.mu.Unlock()
 	}
 }

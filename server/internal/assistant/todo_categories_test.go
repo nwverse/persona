@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,6 +107,60 @@ func TestTodoCategoriesSettingsAndLegacyReads(t *testing.T) {
 			if got.Revision != cfg.Revision || recovered.get(created.ID).TodoCategoryAssignment != want {
 				t.Fatalf("category state at restart: %+v, row %+v", got, recovered.get(created.ID))
 			}
+		}
+	})
+}
+
+func TestTodoCategoryPausedAssignmentsSurviveEdits(t *testing.T) {
+	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		var modelCalls atomic.Int32
+		e.s.categories.classify = func(_ context.Context, job todoCategoryJob) assistantwire.TodoCategoryID {
+			modelCalls.Add(1)
+			return job.cfg.wire.Categories[0].ID
+		}
+		cfg := saveCategoryFixture(t, e, assistantwire.TodoCategorySettings{
+			Enabled: true, UseAI: true, Categories: []assistantwire.TodoCategory{
+				{Name: "Review", Rules: []assistantwire.TodoCategoryRule{{Kind: assistantwire.TodoCategoryKeyword, Value: "review"}}},
+				{Name: "Delivery", Rules: []assistantwire.TodoCategoryRule{{Kind: assistantwire.TodoCategoryKeyword, Value: "ship"}}},
+			},
+		})
+		byRule := e.create("Review the catalog")
+		byAI := e.create("Prepare the catalog")
+		waitFor(t, "an AI assignment before pause", func() bool {
+			item := e.get(byAI.ID)
+			return item != nil && item.CategorySource == assistantwire.TodoCategoryByAI
+		})
+		cfg.Categories[0].Paused = true
+		cfg = saveCategoryFixture(t, e, cfg)
+
+		for _, item := range []struct {
+			id     string
+			source assistantwire.TodoCategorySource
+		}{
+			{byRule.ID, assistantwire.TodoCategoryByRule},
+			{byAI.ID, assistantwire.TodoCategoryByAI},
+		} {
+			t.Run(string(item.source), func(t *testing.T) {
+				want := assistantwire.TodoCategoryAssignment{CategoryID: cfg.Categories[0].ID, CategorySource: item.source}
+				if before := e.get(item.id); before == nil || before.TodoCategoryAssignment != want {
+					t.Fatalf("assignment before editing = %+v, want %+v", before, want)
+				}
+				for _, title := range []string{"Update the catalog", "Ship the catalog"} {
+					e.must(http.MethodPatch, "/api/v1/todos/"+item.id, `{"title":"`+title+`"}`)
+					if edited := e.get(item.id); edited == nil || edited.TodoCategoryAssignment != want {
+						t.Fatalf("assignment after editing title to %q = %+v, want %+v", title, edited, want)
+					}
+				}
+			})
+		}
+
+		waitFor(t, "category queue to drain", func() bool {
+			e.s.categories.mu.Lock()
+			defer e.s.categories.mu.Unlock()
+			return e.s.categories.running == nil
+		})
+		if got := modelCalls.Load(); got != 1 {
+			t.Errorf("model calls = %d, want only the initial AI fallback", got)
 		}
 	})
 }

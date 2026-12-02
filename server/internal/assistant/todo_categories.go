@@ -281,8 +281,12 @@ func (s *Service) classifyTodoByRuleLocked(ctx context.Context, id string) error
 		return nil
 	}
 	rows, err := s.todoCategoryRowsLocked(ctx, []string{id})
-	if err != nil || rows[id].CategorySource == assistantwire.TodoCategoryManual {
+	assignment := rows[id]
+	if err != nil || assignment.CategorySource == assistantwire.TodoCategoryManual {
 		return err
+	}
+	if category, ok := cfg.category(assignment.CategoryID); ok && category.Paused {
+		return nil
 	}
 	signals, err := s.todoCategorySignals(ctx, todo)
 	if err != nil {
@@ -293,7 +297,7 @@ func (s *Service) classifyTodoByRuleLocked(ctx context.Context, id string) error
 			CategoryID: category, CategorySource: assistantwire.TodoCategoryByRule,
 		})
 	}
-	replacedAssignment := rows[id].CategorySource != ""
+	replacedAssignment := assignment.CategorySource != ""
 	if replacedAssignment {
 		if err := s.setTodoCategoryLocked(ctx, id, assistantwire.TodoCategoryAssignment{}); err != nil {
 			return err
