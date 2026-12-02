@@ -30,8 +30,9 @@ const ModuleID = "knowledge-ui"
 // Layer is what the core asks of the knowledge pages' module.
 type Layer interface {
 	// ProviderCheckpoint is the import's durable progress for the chat an installed provider's binding names
-	// (kb.import_checkpoint, kb.sent_markers; docs/assistant/knowledge.md "Installed import provider"): false unless
-	// the owner's approved plan lists that exact chat and still covers what the selection reads of it.
+	// (kb.import_checkpoint, kb.sent_markers; docs/assistant/knowledge.md "Reading a selected import from an
+	// extension"): false unless the owner's approved plan lists that exact chat and still covers what the selection
+	// reads of it.
 	ProviderCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool)
 	// Tool runs one of the history import's assistant tools (kb_history_plan, kb_history_status, kb_history_stop,
 	// kb_history_resume).
