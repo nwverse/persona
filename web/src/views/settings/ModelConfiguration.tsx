@@ -771,7 +771,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
           {claudeCodeOnly(p) && <span id={onlyClaudeID} data-testid="claude-code-only" className="mt-1 block text-submeta text-ink-3">{t("settings-modelconfiguration.claude_code_only")}</span>}
         </div>}
         {previewForm && <div data-execution-preview><Pill wrap>{previewForm.label} · {previewForm.backend}</Pill></div>}
-        <ClaudeAPIWarning warning={apiRisk.warning || (runsOn === p.effective.provider ? p.api_warning : "")} />
+        <ClaudeAPIWarning warning={apiRisk.ready ? apiRisk.warning : (runsOn === p.effective.provider ? p.api_warning : "")} />
         {apiRisk.loaded && directAPI && <DirectAPIEditor key={`${manager}:${chosen.id}:${draft.provider}`} manager={manager} purpose={p} provider={chosen} draft={draft}
           disabled={busy} effortAllowed={effortAllowed} onChange={(patch) => setDraft((value) => ({ ...value, ...patch }))} />}
         {apiRisk.loaded && editableModel && apiModelProvider && <PurposeApiModelSelect key={apiModelProvider.id} manager={manager} provider={apiModelProvider}
