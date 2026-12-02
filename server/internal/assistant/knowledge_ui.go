@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -21,7 +22,7 @@ import (
 // out of the build (persona_without_knowledge_ui, persona_core_only) or switched off (the modules row), and then the
 // core offers no kb_history_* tool, runs no import and answers the selection page's chat list as a source without
 // history. The knowledge base itself stays in the core, and so do the marks of what the owner sent from Persona on a
-// knowledge base day (kb_sent_marks.go) and an installed provider's view of an import (kb_import_checkpoint.go).
+// knowledge base day (internal/assistant/kbsent) and an installed provider's view of an import (kb_import_checkpoint.go).
 
 // historyToolNames are the module's assistant tools, in the order toolNames lists them.
 var historyToolNames = []string{"kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume"}
@@ -57,10 +58,10 @@ func (s *Service) historyTool(ctx context.Context, name string, args json.RawMes
 	return s.ui.Tool(ctx, name, args)
 }
 
-// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kb_sent_marks.go):
-// the core's, with or without the module.
+// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the
+// core's, with or without the module.
 func (s *Service) kbDaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return kbSentDay(ctx, s.store(), dayStart, e, p)
+	return kbsent.Day(ctx, s.store(), dayStart, e, p)
 }
 
 // knowledgeUIHost is the Service as the module reaches it (knowledgeuihost.Host).

@@ -787,7 +787,7 @@ its loop runs, the chat lists of the selection page, and the checkpoint an insta
 declares `feature: module.knowledge-ui`, so the flag the clients gate the knowledge pages on is the kernel's to
 announce, no longer `modapi.ClientModules`'.
 The marks of the lines a knowledge base day shows that the owner sent from Persona are the core's
-(`server/internal/assistant/kb_sent_marks.go`, #16266): they read only the sent-as-user ledger and the day files,
+(`server/internal/assistant/kbsent`, #16266): they read only the sent-as-user ledger and the day files,
 both core data, and the evolution guide keeps reading existing data in the core.
 
 - **The seam**: `server/internal/knowledgeuihost`, as recording's (`Layer`: core -> module; `Host`: module -> core,

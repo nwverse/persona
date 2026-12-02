@@ -4,7 +4,7 @@
 // The composition root (internal/modules/all) provides the module in the init of its file, under the module's build
 // constraint; without it nothing is provided and the core runs with no such layer: no history import, its tools and
 // its chat lists, and no checkpoint for an installed import provider to read. The marks of what the owner sent from
-// Persona on a knowledge base day are the core's (internal/assistant kb_sent_marks.go): the sent-as-user ledger and
+// Persona on a knowledge base day are the core's (internal/assistant/kbsent): the sent-as-user ledger and
 // the day files they are read from both are.
 //
 // The module is provided while the program initializes, before main runs, and only read afterwards.
