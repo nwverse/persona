@@ -523,4 +523,28 @@ describe("synthetic execution provider IDs and runtime alias matching", () => {
       t("chat-modelpanel.other_engine", { from: agentName("agy"), to: agentName("claude") }),
     );
   });
+
+  it("preserves hub-provided edge_tier on launcher models", () => {
+    const relayInfo: AssistantLaunchers = {
+      launchers: [{ name: "relay", source: "persona", agent: "claude", display_name: "RelayGate" }],
+      def: { provider: "relay" },
+      unavailable: [],
+    };
+    const relayList = (): ModelList => ({
+      list: {
+        agent: "claude",
+        models: [
+          { id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "high"] },
+          { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "high"], edge_tier: "bridged_stable" },
+          { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", efforts: ["low", "high"], edge_tier: "bridged_experimental" },
+        ],
+      },
+    });
+    const { providers } = assistantPanel({ provider: "relay", model: "claude-opus-5-5", source: "own" }, relayInfo, relayList);
+    expect(providers[0].models?.filter((m) => !m.providerDefault).map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-opus-5-5", undefined],
+      ["gemini-4-neon", "bridged_stable"],
+      ["gpt-6.2-sol", "bridged_experimental"],
+    ]);
+  });
 });

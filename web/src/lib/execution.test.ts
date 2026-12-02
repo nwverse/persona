@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
 import {
   anyBlocked, channelLabel, channelOptions, choosePick, cleanSpec, conversationLastGood, deleteExecutionChannel, effortOptions,
-  executionCatalog, modelEdgeTier, modelOptions, narrowSpec, passthroughModelProviders, pickEfforts, pickModels, pickOfSpec,
-  reconcileCatalogModelEdges, recommendedPicks, reportBlocked, restoreConversationLastGood, rollbackExecutionChannels,
+  executionCatalog, modelOptions, narrowSpec, passthroughModelProviders, pickEfforts, pickModels, pickOfSpec,
+  recommendedPicks, reportBlocked, restoreConversationLastGood, rollbackExecutionChannels,
   saveExecutionChannel, validateExecution, writableChannel,
   type CombinationVerdict, type ExecutionCatalog,
 } from "./execution";
@@ -176,9 +176,9 @@ describe("a form that holds a blocked combination", () => {
 describe("cross-protocol edge filtering and compatibility bridge tagging", () => {
   const relayCatalog: ExecutionCatalog = {
     runtimes: [
-      { runtime: "claude", protocols: ["anthropic_messages"], families: ["claude"], managed: true },
-      { runtime: "codex", protocols: ["openai_responses"], families: ["gpt"], managed: true },
-      { runtime: "agy", protocols: ["gemini_native"], families: ["gemini"], managed: true },
+      { runtime: "claude", protocols: ["anthropic_messages"], managed: true },
+      { runtime: "codex", protocols: ["openai_responses"], managed: true },
+      { runtime: "agy", protocols: ["gemini_native"], managed: true },
     ],
     channels: [
       {
@@ -214,24 +214,9 @@ describe("cross-protocol edge filtering and compatibility bridge tagging", () =>
       },
     ],
     machines: [{ machine: "workstation", online: true, known: true, runtimes: ["claude", "codex", "agy"], channels: ["relaygate"] }],
-    aliases: [
-      { launcher: "relaygate", spec: { runtime: "claude", channel: "relaygate" } },
-      { launcher: "relaygate-codex", spec: { runtime: "codex", channel: "relaygate" } },
-    ],
   };
 
-  it("classifies native, bridged, and incompatible protocol edges", () => {
-    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "claude-opus-5-5")).toBe("native");
-    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "gemini-4-neon")).toBe("bridged_stable");
-    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "gpt-6.2-sol")).toBeNull();
-    expect(modelEdgeTier(relayCatalog, "relaygate", "claude", "gemini-4-argon")).toBeNull();
-    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "gpt-6.2-sol")).toBe("native");
-    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "claude-sonnet-5-5")).toBe("bridged_experimental");
-    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "claude-opus-5-5")).toBeNull();
-    expect(modelEdgeTier(relayCatalog, "relaygate", "codex", "gemini-4-neon")).toBeNull();
-  });
-
-  it("filters incompatible models from passthroughModelProviders and tags bridged ones", () => {
+  it("filters incompatible models from passthroughModelProviders and tags bridged ones from declared edges", () => {
     const providers = passthroughModelProviders(relayCatalog, "workstation");
     const claude = providers.find((p) => p.runtime === "claude")!;
     const codex = providers.find((p) => p.runtime === "codex")!;
@@ -252,30 +237,21 @@ describe("cross-protocol edge filtering and compatibility bridge tagging", () =>
     ]);
   });
 
-  it("reconciles launcher-derived providers against catalog edges while preserving default and custom rows", () => {
-    const reconciled = reconcileCatalogModelEdges(
-      [
-        {
-          id: "relaygate-codex",
-          name: "Codex · RelayGate",
-          engine: "codex",
-          models: [
-            { id: "default", name: "跟随启动器默认", providerDefault: true, efforts: [] },
-            { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", efforts: [] },
-            { id: "claude-opus-5-5", name: "claude-opus-5-5", efforts: [] },
-            { id: "claude-sonnet-5-5", name: "claude-sonnet-5-5", efforts: [] },
-            { id: "gemini-4-argon", name: "gemini-4-argon", efforts: [] },
-            { id: "typed-custom-model", name: "typed-custom-model", custom: true, efforts: [] },
-          ],
-        },
+  it("prefers hub-authoritative catalog.verdicts over raw channel edges when verdicts are present", () => {
+    const catalogWithVerdicts: ExecutionCatalog = {
+      ...relayCatalog,
+      verdicts: [
+        verdict({ runtime: "claude", channel: "relaygate", model: "claude-opus-5-5" }, { level: "allowed", tier: "native" }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "claude-sonnet-5-5" }, { level: "blocked", recommended: false }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "gpt-6.2-sol" }, { level: "blocked", recommended: false }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "gemini-4-neon" }, { level: "notice", tier: "bridged_experimental", recommended: false }),
+        verdict({ runtime: "claude", channel: "relaygate", model: "gemini-4-argon" }, { level: "blocked", recommended: false }),
       ],
-      relayCatalog,
-    );
-    expect(reconciled[0].models?.map((m) => [m.id, m.edgeTier])).toEqual([
-      ["default", undefined],
-      ["gpt-6.2-sol", undefined],
-      ["claude-sonnet-5-5", "bridged_experimental"],
-      ["typed-custom-model", undefined],
+    };
+    const claude = passthroughModelProviders(catalogWithVerdicts, "workstation").find((p) => p.runtime === "claude")!;
+    expect(claude.models?.map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-opus-5-5", undefined],
+      ["gemini-4-neon", "bridged_experimental"],
     ]);
   });
 });
