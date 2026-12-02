@@ -443,7 +443,7 @@ func TestBoolSettingsSet(t *testing.T) {
 			t.Error("no card on the phone")
 			return
 		}
-		if q.Summary != card {
+		if cardChange(q.Summary) != card {
 			t.Errorf("card %q, want %q", q.Summary, card)
 		}
 		raw, _ := json.Marshal(proto.Resolution{Allow: &allow})

@@ -571,6 +571,10 @@ func (l *sessionLanes) waitGrant(ctx context.Context, t laneTarget, w *laneWaite
 		select {
 		case <-w.ready:
 			l.mu.Unlock()
+			if t.lane == sessionLaneControl {
+				// Queued control waiters claim inflightIx only after waitGrant succeeds; release ctrlActive only.
+				t.interactionID = ""
+			}
 			l.release(t, false)
 			return laneWaitError{err: ctx.Err()}
 		default:

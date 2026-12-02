@@ -25,6 +25,7 @@ export const BUILTIN_PAGE_COLORS: Record<Exclude<(typeof NAV_PAGES)[number], "te
   messages: "green",
   "workspace-board": "yellow",
   todos: "blue",
+  tasks: "pink",
   routines: "purple",
   kb: "indigo",
   machines: "teal",

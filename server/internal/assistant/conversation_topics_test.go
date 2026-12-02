@@ -1,15 +1,21 @@
 package assistant
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/conversationtopicsadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 var conversationTopicTestAt = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -211,7 +217,7 @@ func TestConversationTopicsOversizeGoalCommitsFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Board.Freshness != "error" || snapshot.Board.LastError != "organization_failed" || snapshot.Board.Goal != "Keep the existing goal" || snapshot.Board.Version != 2 {
+	if snapshot.Board.Freshness != "error" || snapshot.Board.LastError != string(assistantwire.ConversationTopicBoardInvalid) || snapshot.Board.Goal != "Keep the existing goal" || snapshot.Board.Version != 2 {
 		t.Fatalf("oversize goal did not commit a recoverable failure: %+v", snapshot.Board)
 	}
 }
@@ -233,7 +239,7 @@ func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 	resolved.logical.History = "new-history"
 	resolved.logical.Epoch = 5
 	resolved.logical.ProjectionVersion = 10
-	if err := s.commitConversationTopicFailure(ctx, resolved, snapshot); err != nil {
+	if err := s.commitConversationTopicFailure(ctx, resolved, snapshot, assistantwire.ConversationTopicModelError, errors.New("upstream timeout")); err != nil {
 		t.Fatal(err)
 	}
 	got, err := d.AssistantConversationTopics(ctx, resolved.key)
@@ -243,7 +249,342 @@ func TestConversationTopicsFailureKeepsTheOldHistoryGeneration(t *testing.T) {
 	if got.Board.History != "old-history" || got.Board.Epoch != 4 || got.Board.ProjectionVersion != 9 || got.Board.CoveredThroughSeq != 12 {
 		t.Fatalf("failure rebound an old cursor to a new generation: %+v", got.Board)
 	}
-	if got.Board.Freshness != "error" || got.Board.LastError != "organization_failed" {
+	if got.Board.Freshness != "error" || got.Board.LastError != string(assistantwire.ConversationTopicModelError) {
 		t.Fatalf("failure did not persist its stable diagnostic: %+v", got.Board)
+	}
+}
+
+func TestConversationTopicsModelRequestOptionsAndFailureCauses(t *testing.T) {
+	var (
+		logMu sync.Mutex
+		logs  []string
+	)
+	capture := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	s, f, d, runtime, model := conversationTopicIntegrationFixtureWithLog(t, capture)
+	ctx := t.Context()
+	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Truncation records model_truncated, preserves watermark 0, and sends DisableThinking + BoundOutput.
+	model.errs = []error{fmt.Errorf("%w (max_tokens 8000)", ai.ErrTruncated)}
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	req := model.LastRequest()
+	if !req.DisableThinking || !req.BoundOutput || req.MaxTokens != conversationTopicMaxTokens {
+		t.Fatalf("model request = %+v, want DisableThinking=true BoundOutput=true MaxTokens=%d", req, conversationTopicMaxTokens)
+	}
+	snap, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap == nil || snap.Board.Freshness != "error" || snap.Board.LastError != string(assistantwire.ConversationTopicModelTruncated) || snap.Board.CoveredThroughSeq != 0 {
+		t.Fatalf("truncated failure board = %+v, %v", snap, err)
+	}
+
+	// 2. Non-truncation model error records model_error.
+	s.conversationTopicsClearBackoff(resolved.key)
+	model.errs = []error{nil, errors.New("upstream 502")}
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap.Board.LastError != string(assistantwire.ConversationTopicModelError) {
+		t.Fatalf("model_error board = %+v, %v", snap, err)
+	}
+
+	// 3. Invalid source_item_id records invalid_source.
+	s.conversationTopicsClearBackoff(resolved.key)
+	model.errs = nil
+	model.results = []conversationTopicModelResult{
+		{}, {},
+		{Goal: "Plan", Topics: []conversationTopicModelTopic{{ID: "t1", Title: "Bad source", Status: "needs_action", SourceItemID: "missing-item"}}},
+	}
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap.Board.LastError != string(assistantwire.ConversationTopicInvalidSource) {
+		t.Fatalf("invalid_source board = %+v, %v", snap, err)
+	}
+
+	// 4. Reconcile failure (duplicate topic IDs) records reconcile.
+	s.conversationTopicsClearBackoff(resolved.key)
+	model.results = append(model.results, conversationTopicModelResult{
+		Goal: "Plan",
+		Topics: []conversationTopicModelTopic{
+			{ID: "dup", Title: "First", Status: "needs_action", SourceItemID: "item-1"},
+			{ID: "dup", Title: "Second", Status: "needs_action", SourceItemID: "item-1"},
+		},
+	})
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap.Board.LastError != string(assistantwire.ConversationTopicReconcileFailed) {
+		t.Fatalf("reconcile board = %+v, %v", snap, err)
+	}
+
+	// 5. History read failure records read_history.
+	s.conversationTopicsClearBackoff(resolved.key)
+	runtime.mu.Lock()
+	runtime.offline = true
+	runtime.mu.Unlock()
+	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Archived: true, Rev: 101})
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap.Board.LastError != string(assistantwire.ConversationTopicReadHistoryFailed) {
+		t.Fatalf("read_history board = %+v, %v", snap, err)
+	}
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	for _, want := range []string{"model_truncated", "max_tokens 8000", "model_error", "upstream 502", "invalid_source", "reconcile", "read_history"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("failure logs missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestConversationTopicsErrorBackoffAndImmediateWake(t *testing.T) {
+	s, _, d, _, model := conversationTopicIntegrationFixture(t)
+	ctx := t.Context()
+	now := conversationTopicTestAt
+	s.conversationTopicWorkers.now = func() time.Time { return now }
+
+	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First failure arms 30s backoff.
+	model.errs = []error{fmt.Errorf("%w (max_tokens 8000)", ai.ErrTruncated)}
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 1 {
+		t.Fatalf("calls = %d, want 1", model.Calls())
+	}
+
+	// Repeated settled pass during backoff window does not call the model.
+	now = now.Add(15 * time.Second)
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 1 {
+		t.Fatalf("backoff did not skip retry: calls = %d", model.Calls())
+	}
+
+	// After 30s, second failure doubles backoff to 1m.
+	now = now.Add(20 * time.Second)
+	model.errs = []error{nil, fmt.Errorf("%w (max_tokens 8000)", ai.ErrTruncated)}
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 2 {
+		t.Fatalf("after first backoff elapsed: calls = %d, want 2", model.Calls())
+	}
+	now = now.Add(45 * time.Second)
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 2 {
+		t.Fatalf("second doubled backoff did not hold at 45s: calls = %d", model.Calls())
+	}
+
+	// New message marks board stale and immediately wakes the next pass.
+	s.conversationTopicsItems("server", []byte(`{"session_id":"side-chat"}`))
+	model.errs = []error{nil, nil, fmt.Errorf("%w (max_tokens 8000)", ai.ErrTruncated)}
+	if err := s.organizeConversationTopics(ctx, resolved); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 3 {
+		t.Fatalf("stale board did not wake immediately: calls = %d, want 3", model.Calls())
+	}
+
+	// Manual force refresh wakes immediately even inside active error backoff and clears backoff on success.
+	model.errs = nil
+	model.results = []conversationTopicModelResult{
+		{}, {}, {},
+		{Goal: "Recovered", Topics: []conversationTopicModelTopic{{ID: "t1", Title: "Ship release", Status: "needs_action", SourceItemID: "item-1"}}},
+	}
+	if _, err := s.organizeConversationTopicsWithOptions(ctx, resolved, true); err != nil {
+		t.Fatal(err)
+	}
+	if model.Calls() != 4 {
+		t.Fatalf("manual refresh did not wake immediately: calls = %d, want 4", model.Calls())
+	}
+	snap, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil || snap.Board.Freshness != "fresh" || snap.Board.LastError != "" || len(snap.Topics) != 1 {
+		t.Fatalf("recovered board = %+v, %v", snap, err)
+	}
+	if delay := conversationTopicBackoffDelay(10); delay != conversationTopicErrorBackoffMax {
+		t.Fatalf("backoff cap = %s, want %s", delay, conversationTopicErrorBackoffMax)
+	}
+}
+
+func TestConversationTopicsMaterialsAttachConversationSendResult(t *testing.T) {
+	items := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu-sent", ToolName: "mcp__persona__conversation_send",
+			ToolInput: []byte(`{"id":"conv-alpha-00000001","text":"Please take item 1"}`)},
+		{ID: "r1", Seq: 2, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu-sent",
+			Text: "Sent to 「Alpha」 (conv-alpha-00000001)."},
+		{ID: "u2", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu-queued", ToolName: "mcp__persona__conversation_send",
+			ToolInput: []byte(`{"id":"conv-alpha-00000001","text":"Please take item 2"}`)},
+		{ID: "r2", Seq: 4, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu-queued",
+			Text: `"Alpha" is running: the message is queued (1 waiting) and goes in when its current turn ends.`},
+		{ID: "u3", Seq: 5, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu-other", ToolName: "bash",
+			ToolInput: []byte(`{"cmd":"echo hi"}`)},
+		{ID: "r3", Seq: 6, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu-other",
+			Text: "unrelated tool output"},
+	}
+	materials, truncated, cutoff := conversationTopicMaterials(items)
+	if truncated || cutoff != 0 || len(materials) != 3 {
+		t.Fatalf("materials = %d truncated=%v cutoff=%d", len(materials), truncated, cutoff)
+	}
+	if !strings.Contains(materials[0].Text, "result: Sent to 「Alpha」 (conv-alpha-00000001).") {
+		t.Fatalf("sent tool_result missing from material: %q", materials[0].Text)
+	}
+	if !strings.Contains(materials[1].Text, "result: \"Alpha\" is running: the message is queued (1 waiting)") {
+		t.Fatalf("queued tool_result missing from material: %q", materials[1].Text)
+	}
+	if strings.Contains(materials[2].Text, "unrelated tool output") {
+		t.Fatalf("non-send tool_result leaked into material: %q", materials[2].Text)
+	}
+}
+
+func TestConversationTopicsSourceIndexShortRefsAndCompatibility(t *testing.T) {
+	const (
+		segOneID   = "0123456789abcdef0123456789abcdef"
+		segTwoID   = "fedcba9876543210fedcba9876543210"
+		uuidItem   = "11111111-2222-4333-8444-555555555555#0"
+		segItemRaw = "93@aaaaaaaaaaaaaaaaaaaa#1"
+		segItem    = "segment:" + segOneID + ":" + segItemRaw
+		sendItem   = "segment:" + segOneID + ":93@aaaaaaaaaaaaaaaaaaaa#2"
+		currOldID  = "segment:" + segTwoID + ":138@bbbbbbbbbbbbbbbbbbbb#0"
+		sharedRaw  = "dup-raw#0"
+		dupSegOne  = "segment:" + segOneID + ":" + sharedRaw
+		dupSegTwo  = "segment:" + segTwoID + ":" + sharedRaw
+	)
+	deletedAt := conversationTopicTestAt
+	current := []db.AssistantConversationTopicRow{
+		{ID: "topic-existing", Title: "Old topic", Status: "needs_action", SourceItemID: currOldID},
+		{ID: "topic-owner", Title: "Owner manual topic", Status: "needs_action", SourceItemID: "", UserOverride: true},
+		{ID: "topic-deleted", Title: "Deleted topic", Status: "needs_action", SourceItemID: "deleted-src", DeletedAt: &deletedAt},
+		{ID: "topic-overlap", Title: "Overlaps new history", Status: "needs_action", SourceItemID: uuidItem},
+	}
+	history := conversationTopicHistory{
+		items: []proto.Item{
+			{ID: uuidItem, Seq: 91, Role: "user", Kind: proto.KindText, Text: "Choose release date"},
+			{ID: segItem, Seq: 93, Role: "assistant", Kind: proto.KindText, Text: "Handing off now"},
+			{ID: sendItem, Seq: 93, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__conversation_send"},
+			{ID: dupSegOne, Seq: 95, Role: "user", Kind: proto.KindText, Text: "Seg one"},
+			{ID: dupSegTwo, Seq: 96, Role: "user", Kind: proto.KindText, Text: "Seg two"},
+		},
+		materials: []conversationTopicMaterial{
+			{ItemID: uuidItem, Seq: 91, Role: "user", Kind: proto.KindText, Text: "Choose release date"},
+			{ItemID: segItem, Seq: 93, Role: "assistant", Kind: proto.KindText, Text: "Handing off now"},
+			{ItemID: sendItem, Seq: 93, Role: "assistant", Kind: proto.KindToolUse, Text: "conversation_send"},
+			{ItemID: dupSegOne, Seq: 95, Role: "user", Kind: proto.KindText, Text: "Seg one"},
+			{ItemID: dupSegTwo, Seq: 96, Role: "user", Kind: proto.KindText, Text: "Seg two"},
+		},
+	}
+
+	idx := newConversationTopicSourceIndex(current, history)
+
+	// 1. Model-facing new_history and current_topics use short monotonic refs instead of long opaque IDs.
+	if len(idx.modelNew) != 5 || idx.modelNew[0].ItemID != "m1" || idx.modelNew[1].ItemID != "m2" || idx.modelNew[2].ItemID != "m3" {
+		t.Fatalf("modelNew refs = %+v", idx.modelNew)
+	}
+	if len(idx.modelCurrent) != 3 {
+		t.Fatalf("modelCurrent count = %d, want 3 (deleted topic excluded)", len(idx.modelCurrent))
+	}
+	if idx.modelCurrent[0].SourceItemID != "c1" {
+		t.Fatalf("existing topic ref = %q, want c1", idx.modelCurrent[0].SourceItemID)
+	}
+	if idx.modelCurrent[1].SourceItemID != "" {
+		t.Fatalf("owner topic without source got ref %q", idx.modelCurrent[1].SourceItemID)
+	}
+	if idx.modelCurrent[2].SourceItemID != "m1" {
+		t.Fatalf("overlapping topic ref = %q, want m1", idx.modelCurrent[2].SourceItemID)
+	}
+
+	// 2. Short refs, canonical IDs, unique unprefixed segment IDs, and bare seq numbers resolve cleanly.
+	cases := []struct {
+		name      string
+		candidate conversationTopicModelTopic
+		want      string
+		ok        bool
+	}{
+		{"short ref new UUID", conversationTopicModelTopic{SourceItemID: "m1"}, uuidItem, true},
+		{"short ref new segment", conversationTopicModelTopic{SourceItemID: "m2"}, segItem, true},
+		{"short ref current", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: "c1"}, currOldID, true},
+		{"empty source inherits existing", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: ""}, currOldID, true},
+		{"canonical UUID compat", conversationTopicModelTopic{SourceItemID: uuidItem}, uuidItem, true},
+		{"canonical segment compat", conversationTopicModelTopic{SourceItemID: segItem}, segItem, true},
+		{"canonical current compat", conversationTopicModelTopic{ID: "topic-existing", SourceItemID: currOldID}, currOldID, true},
+		{"unprefixed unique segment suffix", conversationTopicModelTopic{SourceItemID: segItemRaw}, segItem, true},
+		{"ambiguous unprefixed segment suffix rejected", conversationTopicModelTopic{SourceItemID: sharedRaw}, "", false},
+		{"bare seq unique", conversationTopicModelTopic{SourceItemID: "91"}, uuidItem, true},
+		{"bare seq multi-item prefers conversation_send for handoff", conversationTopicModelTopic{Status: "handed_off", TargetConversationID: "conv-b", SourceItemID: "93"}, sendItem, true},
+		{"bare seq multi-item default first material", conversationTopicModelTopic{Status: "needs_action", SourceItemID: "93"}, segItem, true},
+		{"dropped hex char rejected", conversationTopicModelTopic{SourceItemID: "138@bbbbbbbbbbbbbbbbbbb#0"}, "", false},
+		{"mistyped UUID rejected", conversationTopicModelTopic{SourceItemID: "11111111-2222-4333-8444-555555555556#0"}, "", false},
+		{"placeholder rejected", conversationTopicModelTopic{SourceItemID: "1016-placeholder"}, "", false},
+		{"unknown seq rejected", conversationTopicModelTopic{SourceItemID: "9999"}, "", false},
+		{"deleted source rejected for new topic id", conversationTopicModelTopic{ID: "topic-new", SourceItemID: "deleted-src"}, "", false},
+		{"deleted source matches tombstone when id empty", conversationTopicModelTopic{ID: "", SourceItemID: "deleted-src"}, "deleted-src", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := idx.resolve(tc.candidate)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("resolve(%+v) = (%q, %v), want (%q, %v)", tc.candidate, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+	if !idx.isNonWritableExisting("topic-owner") || !idx.isNonWritableExisting("topic-deleted") || idx.isNonWritableExisting("topic-existing") {
+		t.Fatal("non-writable existing topic classification failed")
+	}
+}
+
+func TestConversationTopicsHistoryNotReadyClassification(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		ctx := i18n.With(t.Context(), lang)
+		if !isConversationTopicHistoryNotReady(ctx, logicalRefusal(ctx, "missing_generation")) {
+			t.Fatalf("missing_generation (%s) not classified as transient history-not-ready", lang)
+		}
+		// Even a plain rpc.Error carrying the localized message or raw code is recognized.
+		if !isConversationTopicHistoryNotReady(ctx, &rpc.Error{Code: CodeBadRequest, Message: i18n.T(lang, "assistant-conversation_segments.missing_generation")}) {
+			t.Fatalf("localized rpc missing_generation (%s) not classified", lang)
+		}
+	}
+	for _, err := range []error{
+		errHistoryGenerationUnavailable,
+		fmt.Errorf("wrapped: %w", errHistoryGenerationUnavailable),
+		db.ErrConversationHistoryChanged,
+		db.ErrConversationSwitchBusy,
+		&rpc.Error{Code: "missing_generation", Message: "history not ready"},
+	} {
+		if !isConversationTopicHistoryNotReady(t.Context(), err) {
+			t.Fatalf("expected transient history-not-ready for %v", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		errors.New("machine offline"),
+		logicalRefusal(t.Context(), "unavailable"),
+		db.ErrConversationDeleted,
+		&rpc.Error{Code: codeSessionNotFound, Message: "session not found"},
+	} {
+		if isConversationTopicHistoryNotReady(t.Context(), err) {
+			t.Fatalf("non-transient error %v misclassified as history-not-ready", err)
+		}
 	}
 }

@@ -387,6 +387,15 @@ class PublisherTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'rolled back'):
             promoter.promote(self.payload)
 
+    def test_controller_reports_recovery_after_the_ordinary_startup_deadline(self):
+        self.statuses = iter([{'phase': 'applied', 'controlled': True},
+                              {'phase': 'recovery_blocked', 'error': 'fixture recovery checklist'}])
+        promoter.time.monotonic.side_effect = [0, 1, 241]
+        with self.assertRaisesRegex(RuntimeError, 'local recovery: fixture recovery checklist'):
+            promoter.promote(self.payload)
+        self.assertNotIn('rollback', self.commands)
+        self.assertNotIn('confirm', self.commands)
+
     def test_original_publication_lock_excludes_manager_activation(self):
         import fcntl
         with (self.root / 'releases/hub/.publish.lock').open('r+') as lock:
@@ -432,6 +441,23 @@ class PublisherTransactionTests(unittest.TestCase):
         with patch('builtins.ExceptionGroup', None):
             with self.assertRaisesRegex(RuntimeError, 'rollback'):
                 promoter.promote(self.payload)
+
+
+class ManagerDigestCompatibilityTests(unittest.TestCase):
+    # #20478: manager_target runs on managed Macs whose system Python may be
+    # 3.9/3.10 without hashlib.file_digest; digest() must be chunked and match
+    # the standard SHA-256 vector.
+    def test_digest_matches_sha256_without_file_digest(self):
+        # Larger than digest()'s 1 MiB read chunk so the multi-chunk loop and
+        # the b'' sentinel are exercised (ARK P3 on #20481).
+        payload = bytes((i * 53 + 7) % 256 for i in range(2_500_000))
+        expected = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'candidate'
+            path.write_bytes(payload)
+            with patch.object(hashlib, 'file_digest', create=True,
+                               side_effect=AssertionError('Python 3.11+ file_digest used')):
+                self.assertEqual(target_module.digest(path), expected)
 
 
 if __name__ == '__main__':

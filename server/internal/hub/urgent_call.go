@@ -22,15 +22,16 @@ import (
 )
 
 // Urgent calls (docs/assistant/urgent-call.md): a manager decides a matter may ring the owner's phone and asks the
-// hub (call.ring); the hub only delivers the ring, a VoIP push to every phone that registered a PushKit token. The
-// phone opens it, reports the call and asks the manager for the matter. The hub keeps no state about calls.
+// hub (call.ring); the hub only delivers the ring, a VoIP push to every phone that registered a PushKit token, and,
+// when the manager says the computers ring too, to the computers that ring (urgent_call_web.go). The phone opens it,
+// reports the call and asks the manager for the matter. The hub keeps no state about calls.
 
 func init() {
 	handleTypedBus(assistantwire.CallRingMethod, assistantwire.MethodCallRing+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.CallRingRequest) (assistantwire.CallRingResult, error) {
 		if p.Call.ID == "" || p.Call.Title == "" {
 			return assistantwire.CallRingResult{}, &rpc.Error{Code: bus.CodeInvalidParams, Message: assistantwire.MethodCallRing + ": id and title are required"}
 		}
-		return h.push.ringCall(ctx, c.managerID(), p.Call), nil
+		return h.ringCall(ctx, c.managerID(), p.Call), nil
 	})
 	// A manager's tools changed (urgent_call comes with its switch): asked for again, so the conversations it starts
 	// from now on list them.

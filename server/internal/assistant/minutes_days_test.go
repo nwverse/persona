@@ -89,7 +89,7 @@ func TestMinutesDaysSettingsTool(t *testing.T) {
 	approve := func(card string) {
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 				return
 			}
@@ -266,7 +266,7 @@ func TestRecordingDaysSettingsTool(t *testing.T) {
 	approve := func(card string) {
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 				return
 			}

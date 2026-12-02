@@ -2659,22 +2659,29 @@ first. Selecting a question opens and highlights its context. Jump to bottom res
 implementation and checks are in [User-input rail](../web/web.md#user-input-rail-15813).
 
 When the opt-in Assistant Labs switch **Highlight important turns in chat timeline** (`timeline_highlights`, #18813,
-#18867) is enabled, the rail distinguishes five deterministic importance tiers using four redundant cues — existing
-semantic color tokens (`--orange`, `--red`, `--attention`, `--green`), bar width and thickness, a 5–6 px left geometric
-micro-shape (`◆` Needs your input, `▲` Error/Interrupted, `★` Starred, `◇` Confirmed, `■` Delivered), and a preview-card
-semantic pill row (plus full spoken labels). Ordinary user turns remain muted baseline marks (`6 × 1 px`, follow-ups
-`4 × 1 px`). The active reading turn keeps its semantic color and shape instead of overwriting them with `--ink`, adding
-a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain recognizable while reading. Visible non-user turns
-that hit an important category (for example supervision confirmation cards, failed scheduled tasks, or accepted reports)
-shorten by 3 px with a dashed bar and carry an origin label in the preview card; silently folded background rounds stay
-excluded. When a turn carries both P0/P1 and `starred`, a 3 px `--attention` dot sits at the bar's right end so stars
-are never hidden. Above 120 turns, the rail defaults to an important-preserving compressed overview that folds ordinary
-stretches into expandable micro-dots while guaranteeing 1:1 slots for all important, active, and recent turns (with top
-and bottom overflow jump badges when important turns exceed viewport capacity, and an inline toggle back to all ticks).
-Collapsed-by-default hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a
-rail-only category filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the
-chat `⋯` menu. Turning `timeline_highlights` off restores the exact baseline rail with zero impact on first-screen
-bundle size.
+#18867) is enabled, the rail distinguishes four importance categories using four redundant cues — existing semantic
+color tokens (`--orange`, `--attention`, `--accent`, `--green`), bar width and thickness, a 5–6 px left geometric
+micro-shape (`◆` Needs you, `★` Starred, `◇` Decision, `■` Conclusion), and a preview-card semantic pill row (plus full
+spoken labels). Process noise (`error`, `interrupted`, `delivered`, `changed_files`) is excluded: `needs_you` and
+`starred` are purely deterministic, while `decision` (direction setting, pivots, vetoes, corrections, plus substantive
+decision cards excluding tool permissions) and `conclusion` (substantive answers, root causes, final wrap-ups) are
+classified asynchronously in the background for Assistant chats (`timeline.importance`). Ordinary user turns remain
+muted baseline marks (`6 × 1 px`, follow-ups `4 × 1 px`). The active reading turn keeps its semantic color and shape
+instead of overwriting them with `--ink`, adding a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain
+recognizable while reading. Visible non-user turns that carry an importance mark shorten by 3 px with a dashed bar and
+carry an origin label in the preview card; silently folded background rounds stay excluded. When a turn carries both
+`needs_you` and `starred`, a 3 px `--attention` dot sits at the bar's right end so stars are never hidden. Above 120
+turns, the rail defaults to an important-preserving compressed overview that folds ordinary stretches into expandable
+micro-dots while guaranteeing 1:1 slots for all important, active, and recent turns (with top and bottom overflow jump
+badges when important turns exceed viewport capacity, and an inline toggle back to all ticks). Collapsed-by-default
+hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a rail-only category
+filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the chat `⋯` menu (with
+a subtle non-blocking status line while recent turns of an older conversation are being backfilled). When the hub allows
+writable stars, the hover preview card and **Important turns** drawer rows include a quiet one-click Star / Unstar
+button that gives immediate local-first feedback, records optional `seq` for cold non-persisted node sessions (#19893),
+and reuses the reversible Undo toast on unstar. Turning
+`timeline_highlights` off restores the exact baseline rail with zero impact on first-screen bundle size and stops all
+background model calls immediately.
 
 ### 4.8 Pending requests
 
@@ -3293,7 +3300,7 @@ catalogs and `Localizable.xcstrings`.
 - A date, or a date and a time, in a form row is a `FormDatePicker` (`apple/Persona/DesignSystem/FormDatePicker.swift`, #6108): the system's compact picker beside its label at the usual sizes; at the accessibility sizes, where the compact date and time are wider than the row and were cut off, the label on its own line and a wheel under it across the row (the wheel's words don't grow; that is the system's wheel). A sheet holding one sets its height with `formSheetDetents`, which opens it full height at those sizes. Used by New To-Do, the to-do's page (Due, Remind At) and "Change Due Date…"; new date rows use it too.
 - Caps are allowed for glyphs in fixed-size buttons and for top bars that must fit a small iPhone. They must be named, and the control must keep a 44 pt hit area.
 - A bar of fixed items (the message long-press bar, `MessageActionBar`) keeps its items at the default text size (`barTypeSize`), as the system's tab bars and toolbars do, so every word that fits there fits up to the accessibility sizes; each item has the Large Content Viewer (`accessibilityShowsLargeContentViewer`), so a long press shows its name large. Its words are short enough for their items at that size in every language (rule 3 (a) in section 1.2; Japanese 「文字選択」 for Select Text). At the accessibility sizes the actions become a list, one a row with its icon and whole name, growing up to `listTypeSize` (xxxLarge), and the lifted message is placed by the list's measured size (rule 3 (c)); never "…", never an icon left alone (#5019).
-- The to-do page's bottom buttons (Hand to Agent, Done / Reopen) are a `StackingButtonRow` (3.7). On an iPhone 17 Pro they sit side by side through xxxLarge in Chinese and through xLarge in English and Japanese, and stack beyond that, Hand to Agent first, each across the page; side by side, those labels were cut to "Hand to A…". The button's Japanese is the shorter 「エージェントへ」 (key `Hand to Agent [To-do Page Button]`), which fits the half-width button wherever the English does; the hand-off sheet's title keeps 「エージェントに任せる」 (#6151). They are pills floating over the notes (`floatingPill` in a `floatingFooter`, 3.7 and 3.12; #9008): Hand to Agent the Theme Color's, the one solid button, Done / Reopen the glass one, 46 pt as the Sidebar layout's New Chat, with no band of page color behind them, the notes scrolling on under a blur. On a wide page (an iPad) their row is no wider than `Theme.Size.readable`, centered, as the Inbox's hand-off bar. At the large control size across the whole page they were 61 pt tall and on an iPad 380 pt wide each; a first fix at 44 pt sat them on a white strip. Android's bottom bar is capped the same way: no wider than `Tokens.Size.readable` (560dp), centered (2.5, #9009).
+- The to-do page's bottom buttons (Hand to Agent, Done / Reopen) are a `StackingButtonRow` (3.7). On an iPhone 17 Pro they sit side by side through xxxLarge in Chinese and through xLarge in English and Japanese, and stack beyond that, Hand to Agent first, each across the page; side by side, those labels were cut to "Hand to A…". The button's Japanese is the shorter 「エージェントへ」 (key `Hand to Agent [To-do Page Button]`), which fits the half-width button wherever the English does; the hand-off sheet's title keeps 「エージェントに任せる」 (#6151). They are pills floating over the notes (`floatingPill` in a `floatingFooter`, 3.7 and 3.12; #9008), 46 pt as the Sidebar layout's New Chat, with no band of page color behind them, the notes scrolling on under a blur. Exactly one is solid: normally Hand to Agent uses the Theme Color and Done / Reopen is glass; for an open stopped or unread task with no retry or active subtasks, Done is solid and Hand to Agent becomes glass, so the available completion action does not look disabled. On a wide page (an iPad) their row is no wider than `Theme.Size.readable`, centered, as the Inbox's hand-off bar. At the large control size across the whole page they were 61 pt tall and on an iPad 380 pt wide each; a first fix at 44 pt sat them on a white strip. Android's bottom bar is capped the same way: no wider than `Tokens.Size.readable` (560dp), centered (2.5, #9009).
 - Never shrink to hide truncation of body text. For button labels `minimumScaleFactor` is a last resort only; follow rule 3 in section 1.2 (shorten the copy, reconsider the control, stack the group at accessibility sizes).
 
 ### 6.3 Accessibility baseline (the contract every component meets)

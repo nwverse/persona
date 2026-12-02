@@ -61,7 +61,7 @@
   "integrations_v2_saved": "保存しました。次の画面表示またはリクエストからすぐに反映されます。",
   "integrations_v2_unsupported": "この設定を変更するには、アシスタントを更新してください。",
   "timeline_highlights_title": "チャットタイムラインで重要なやり取りを強調表示",
-  "timeline_highlights_hint": "要対応、エラー・中断、お気に入り、確認済み、成果物のあるやり取りを左側のタイムライン上で色・長さ・記号で区別し、移動や絞り込みを使えるようにします。",
+  "timeline_highlights_hint": "チャット左側のタイムライン上で「あなた待ち」「方針決定」「結論」「お気に入り」のやり取りを強調表示し、移動や絞り込みを使えるようにします。アシスタント会話では軽量モデル（「仕分け」のモデル）をバックグラウンドで使用し少額のモデル費用がかかります。オフにすると即座に停止します。",
   "timeline_highlights_scope": "選択中のアシスタントに適用されます（現在はウェブ版とデスクトップ版で表示）。",
   "timeline_highlights_activation": "開いているチャットにも新しく開くチャットにもすぐに反映されます。",
   "timeline_highlights_rollback": "いつでもオフにして元の均一なタイムラインに戻せます。会話内容やお気に入り、履歴には影響しません。",
@@ -91,5 +91,11 @@
   "personal_todos_requires_kernel": "個人ToDoを使うには、まず上の Task Kernel をオンにしてください。オフにしても既存のメモ・リマインダー・データはそのまま残ります。",
   "personal_todos_restart_note": "ここでの切り替えはこのブラウザにすぐ反映されます。Manager 側の内蔵モジュール設定の変更は Manager の再起動後に反映され、既存データは常に保持されます。",
   "personal_todos_pending_restart": "Task Kernel はオンですが、この Manager ではまだ個人ToDoが読み込まれていません。Manager の内蔵モジュール設定で personal-todos を有効にして Manager を再起動してください。既存データは保持されます。",
-  "personal_todos_open": "個人ToDoを開く"
+  "personal_todos_open": "個人ToDoを開く",
+  "task_workspace_module_title": "タスクワークスペース",
+  "task_workspace_module_hint": "/tasks に複数バケットのボード、方向・リポジトリ・停滞フィルター、詳細コンテキストを追加します。",
+  "task_workspace_requires_kernel": "タスクワークスペースを使うには、まず上の Task Kernel をオンにしてください。オフにしても既存のタスクやデータはすべて保持されます。",
+  "task_workspace_restart_note": "ここでの切り替えはこのブラウザにすぐ反映されます。Manager 側の task-workspace 設定は Manager の再起動後に反映され、既存データは常に保持されます。",
+  "task_workspace_pending_restart": "Task Kernel はオンですが、この Manager ではまだタスクワークスペースが読み込まれていません。Manager の内蔵モジュール設定で task-workspace を有効にして Manager を再起動してください。既存データは保持されます。",
+  "task_workspace_open": "タスクワークスペースを開く"
 }

@@ -10,7 +10,10 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.navigation3.runtime.NavKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +80,7 @@ class AssistantArchiveNavigationTest {
     }
 
     private fun archiveFirst() {
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("归档").performClick()
         rule.onNodeWithText("对话列表").assertExists()
     }
@@ -97,7 +100,7 @@ class AssistantArchiveNavigationTest {
 
     @Test fun archivingAnotherConversationKeepsTheActiveOne() {
         val hub = show(first)
-        rule.onAllNodesWithContentDescription("对话操作")[2].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
         rule.onNodeWithText("归档").performClick()
         assertEquals(listOf(second.key), hub.archived)
         rule.onNodeWithText(first.title!!).assertExists()
@@ -138,7 +141,7 @@ class AssistantArchiveNavigationTest {
 
     @Test fun endingTheActiveConversationStillOpensTheMainOneWithoutClosingTheList() {
         val hub = show(first)
-        rule.onAllNodesWithContentDescription("对话操作")[1].performClick()
+        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("结束…").performClick()
         rule.onNodeWithText("结束对话").performClick()
         assertEquals(listOf(first.key), hub.ended)
@@ -169,7 +172,7 @@ class AssistantArchiveNavigationTest {
 
     @Test fun theMainConversationStillHasNoArchiveAction() {
         show()
-        rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
+        rule.onNodeWithTag("sidebar-header-main").performTouchInput { longClick() }
         rule.onAllNodesWithText("归档").assertCountEquals(0)
     }
 

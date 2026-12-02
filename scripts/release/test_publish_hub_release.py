@@ -1,5 +1,9 @@
 """SSH publication setup fails closed without leaking proxy connections."""
 import copy
+import gzip
+import hashlib
+import http.client
+import io
 import json
 from pathlib import Path
 import sys
@@ -410,6 +414,125 @@ class PublisherSetupTests(unittest.TestCase):
                         'credentials_command': ['credentials'], 'ssh_proxy': 'http://proxy.invalid:8080'})
                 client.assert_not_called()
                 conn.assert_not_called()
+
+
+class DigestCompatibilityTests(unittest.TestCase):
+    # #20478: promote_hub_release runs on remote Hub hosts with Python 3.9/3.10,
+    # where hashlib.file_digest does not exist. The chunked helpers must not
+    # call it and must produce the standard SHA-256 vector for files and
+    # gzip streams.
+    def test_digest_matches_sha256_without_file_digest(self):
+        # Larger than the helpers' 1 MiB read chunk so the loop runs at least
+        # two read iterations plus the b'' sentinel (ARK P3 on #20481).
+        payload = bytes((i * 37 + 11) % 256 for i in range(2_500_000))
+        expected = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'artifact.gz'
+            path.write_bytes(payload)
+            with patch.object(hashlib, 'file_digest', create=True,
+                               side_effect=AssertionError('Python 3.11+ file_digest used')):
+                self.assertEqual(promoter.digest(path), expected)
+                self.assertEqual(promoter._sha256_stream(io.BytesIO(payload)), expected)
+
+    def test_gzip_stream_binary_checksum_uses_chunked_helper(self):
+        # Raw payload exceeds 1 MiB so the chunked read loop spans iterations
+        # through the gzip decompression stream.
+        raw = b'persona-manager-binary' * 60_000
+        compressed = gzip.compress(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        with patch.object(hashlib, 'file_digest', create=True,
+                          side_effect=AssertionError('Python 3.11+ file_digest used')):
+            with gzip.open(io.BytesIO(compressed), 'rb') as stream:
+                self.assertEqual(promoter._sha256_stream(stream), expected)
+
+
+class PromoteHubResilienceTests(unittest.TestCase):
+    def _stage_hub_release(self, root):
+        staged = root / ('releases/hub/.upload-202612020001-' + 'a' * 32)
+        staged.mkdir(parents=True)
+        (root / 'hub.json').write_text('{}')
+        (root / 'bin').mkdir()
+        raw = b'persona-hub-binary'
+        (root / 'bin/personad').write_bytes(raw)
+        compressed = gzip.compress(raw)
+        name = 'personad-linux-amd64-' + hashlib.sha256(compressed).hexdigest() + '.gz'
+        (staged / name).write_bytes(compressed)
+        manifest = {
+            'version': 'master-aaaaaaaaaaaa-202612020001',
+            'build': 202612020001,
+            'commit': 'a' * 40,
+            'files': {
+                'linux-amd64': {
+                    'name': name,
+                    'size': len(compressed),
+                    'sha256': hashlib.sha256(compressed).hexdigest(),
+                    'binary_sha256': hashlib.sha256(raw).hexdigest(),
+                }
+            },
+        }
+        (staged / 'latest.json').write_text(json.dumps(manifest))
+        return staged, name, manifest
+
+    def test_slot_polling_retries_http_exceptions_during_hub_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staged, _, manifest = self._stage_hub_release(root)
+            binary_sha = manifest['files']['linux-amd64']['binary_sha256']
+            health_ok = {'ok': True, 'build': manifest['build'], 'version': manifest['version']}
+            update_ok = {'auto': True, 'can_update': True, 'state': 'idle', 'confirmed': True}
+            responses = iter([
+                update_ok,  # initial hub/update check
+                {},         # POST hub/update/check
+                http.client.IncompleteRead(b'truncated'),
+                http.client.BadStatusLine(''),
+                health_ok,
+                update_ok,
+                [],         # hub/update/history
+            ])
+
+            def fake_api(_root, path, method='GET', body=None):
+                item = next(responses)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            real_digest = promoter.digest
+
+            def fake_digest(path):
+                if str(path) == '/proc/4242/exe':
+                    return binary_sha
+                return real_digest(path)
+
+            with patch.object(promoter, 'api', side_effect=fake_api), \
+                    patch.object(promoter, 'nodes', return_value={}), \
+                    patch.object(promoter, 'digest', side_effect=fake_digest), \
+                    patch.object(promoter.subprocess, 'check_output', return_value='active pid 4242\n'), \
+                    patch.object(promoter.time, 'sleep'):
+                promoter.promote({'root': directory, 'staged': str(staged), 'timeout': 30})
+            self.assertFalse(staged.exists())
+
+    def test_failed_hub_artifact_staging_cleans_up_next_temp_file(self):
+        for failure_mode in ('copy_error', 'checksum_mismatch'):
+            with self.subTest(failure_mode=failure_mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                staged, name, _ = self._stage_hub_release(root)
+                releases = root / 'releases/hub'
+                temp_path = releases / ('.' + name + '.next')
+                state = {'auto': True, 'can_update': True}
+
+                def broken_copy(reader, writer):
+                    writer.write(b'partial-corrupt-bytes')
+                    if failure_mode == 'copy_error':
+                        raise OSError('simulated disk full')
+
+                with patch.object(promoter, 'api', return_value=state), \
+                        patch.object(promoter, 'nodes', return_value={}), \
+                        patch.object(promoter.shutil, 'copyfileobj', side_effect=broken_copy):
+                    expected = OSError if failure_mode == 'copy_error' else ValueError
+                    with self.assertRaises(expected):
+                        promoter.promote({'root': directory, 'staged': str(staged)})
+                self.assertFalse(temp_path.exists(), f'leaked temporary artifact {temp_path.name}')
+                self.assertFalse((releases / name).exists())
 
 
 if __name__ == '__main__':

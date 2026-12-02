@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -380,5 +381,62 @@ func TestCoreTaskReadsRetryIncompleteExtensionLists(t *testing.T) {
 		!strings.Contains(w.Body.String(), `"code":"todo_not_told_yet"`) || w.Header().Get("ETag") != "" ||
 		w.Header().Get(assistantwire.TaskRevisionHeader) != "" {
 		t.Fatalf("incomplete Core list: %d %s %v", w.Code, w.Body, w.Header())
+	}
+}
+
+type coreTaskDetailTestStore struct{ *memStore }
+
+func (*coreTaskDetailTestStore) FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, error) {
+	return nil, nil
+}
+
+func TestCoreTaskDetailExposesDecisionReviewDismissal(t *testing.T) {
+	st := &coreTaskDetailTestStore{memStore: &memStore{}}
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+	e := newTodoEnv(t, st)
+	e.s.todos.loaded = true
+	e.s.todos.todos = map[string]*Todo{"task": {ID: "task", Title: "Example task", Supervision: &Supervision{
+		State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
+	}}}
+	e.s.accept.loaded = true
+	e.s.accept.asks = map[string]*acceptAsk{"task": {
+		AskedAt: at.Add(time.Second), Conclusion: true, Outcome: outcomeDecide,
+		Reason: "Which option?", Recommend: "Option A",
+		Options:  []DecisionOption{{Label: "Option A"}, {Label: "Option B"}},
+		Deadline: at.Add(-time.Minute), Reversible: true,
+	}}
+	enableCoreTaskReads(t, e.s)
+
+	readDetail := func() taskDetails {
+		t.Helper()
+		var detail taskDetails
+		w := e.must(http.MethodGet, "/api/v1/tasks/task", "")
+		if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("decode task detail: %v (%s)", err, w.Body)
+		}
+		return detail
+	}
+
+	before := readDetail()
+	if before.Task.Ask == nil || before.Task.DecisionReview == nil || !before.Task.DecisionReview.ReviewAt.Equal(at) || before.Task.DecisionReview.DismissalID != "" {
+		t.Fatalf("before dismiss: ask=%+v decision_review=%+v", before.Task.Ask, before.Task.DecisionReview)
+	}
+
+	dismissed := e.must(http.MethodPost, "/api/v1/tasks/task/decision-dismiss", dismissalBody(at, ""))
+	var receipt decisionReview
+	if err := json.Unmarshal(dismissed.Body.Bytes(), &receipt); err != nil || receipt.DismissalID == "" || !receipt.ReviewAt.Equal(at) {
+		t.Fatalf("dismiss receipt: %s (%v)", dismissed.Body, err)
+	}
+
+	afterDismiss := readDetail()
+	if afterDismiss.Task.Ask == nil || afterDismiss.Task.DecisionReview == nil ||
+		afterDismiss.Task.DecisionReview.DismissalID != receipt.DismissalID || !afterDismiss.Task.DecisionReview.ReviewAt.Equal(at) {
+		t.Fatalf("after dismiss detail: ask=%+v decision_review=%+v", afterDismiss.Task.Ask, afterDismiss.Task.DecisionReview)
+	}
+
+	e.must(http.MethodPost, "/api/v1/tasks/task/decision-undo-dismiss", dismissalBody(at, receipt.DismissalID))
+	afterUndo := readDetail()
+	if afterUndo.Task.DecisionReview == nil || afterUndo.Task.DecisionReview.DismissalID != "" || !afterUndo.Task.DecisionReview.ReviewAt.Equal(at) {
+		t.Fatalf("after undo detail: decision_review=%+v", afterUndo.Task.DecisionReview)
 	}
 }

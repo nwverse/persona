@@ -1,0 +1,1902 @@
+// Independent cold-read Core Task detail view (#19908, P2-9).
+// Fetches GET /api/v1/tasks/{id} and GET /api/v1/tasks/{id}/timeline by (manager, id),
+// even when the flat list does not contain the task. Only strict `404 task_not_found`
+// reports a deleted task; offline / transient / 409 errors preserve the URL and offer Retry.
+// Covers all 5 Core single-task closed loops:
+// 1. Basic info editing & lifecycle actions (complete/reopen/delete/quiet/seen/done-check)
+// 2. Brief, acceptance criteria & estimate/review rounds
+// 3. Needs-you decision/ask card interaction & recorded decisions
+// 4. Execution gates, generic links (delivery/reference/context), timeline (with cause_ref) & images
+// 5. Linked agent navigation & external_run state
+
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { TaskDetailSlot } from "../../core/TasksSlots";
+import { formatDate, t } from "../../i18n";
+import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { ago, safeWebURL } from "../../lib/format";
+import { openFromPage } from "../../lib/handoff";
+import { lazyPage } from "../../lib/lazy-page";
+import { defaultManager } from "../../lib/manager-choice";
+import { useRoster } from "../../lib/managers";
+import { navigate } from "../../lib/router";
+import { askOptions, askTake, openAsk, type AskResponse, type TodoAgent, type TodoImage } from "../../lib/todos";
+import { Button, cx, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
+import { AttachmentTray } from "../../ui/AttachmentTray";
+import { Icon } from "../../ui/icons";
+import {
+  acceptTask,
+  addTaskGate,
+  addTaskLink,
+  answerTaskAsk,
+  applyTaskWrittenToCache,
+  clearTaskExternalRun,
+  deleteTask,
+  dismissTaskDecision,
+  doneCheckTask,
+  editTask,
+  getCachedTaskDetail,
+  isTaskManagerOfflineError,
+  isTaskNotFoundError,
+  isTasksContractsUnavailableError,
+  isTerminalTaskPhase,
+  markTaskSeen,
+  parseCoreTaskPhase,
+  parseTaskExternalRunStatus,
+  putTaskExternalRun,
+  readTaskDetail,
+  readTaskImageBlob,
+  readTaskTimeline,
+  recordTaskDecision,
+  removeTaskFromCache,
+  removeTaskGate,
+  removeTaskLink,
+  retryTaskStart,
+  satisfyTaskGate,
+  setCachedTaskDetail,
+  setCachedTaskTimeline,
+  setTaskQuiet,
+  TASK_EXTERNAL_RUN_STATUSES,
+  TASK_GATE_KINDS,
+  TASK_LINK_ROLES,
+  taskExternalRunID,
+  taskExternalRunSource,
+  taskImagePath,
+  taskPhaseTone,
+  taskWaitKey,
+  unbindTaskAgent,
+  undoDismissTaskDecision,
+  unmarkTaskSeen,
+  type TaskDetailRow,
+  type TaskDetailsResponse,
+  type TaskExternalRunStatus,
+  type TaskGateKind,
+  type TaskLinkRole,
+  type TaskTimeline,
+} from "../../features/tasks";
+
+const TaskImageViewer = lazyPage(() => import("../chat/ImageViewer").then((m) => m.ImageViewer));
+
+export interface TaskDetailViewProps {
+  taskId: string;
+  manager?: string;
+  /** Whether the owning manager supports write routes (`tasks_write_routes_v1`). */
+  canWrite?: boolean;
+  /** Narrow screen back button handler; omitted on wide split pane. */
+  onBack?: () => void;
+  /** Called after mutations so the flat list can revalidate counts/order. */
+  onMutated?: () => void;
+  /** Called after deletion so the parent can clear selection. */
+  onDeleted?: () => void;
+  /** Optional mobile sidebar trigger when opened directly on narrow screens. */
+  onToggleSidebar?: () => void;
+}
+
+function phaseLabel(phase: string): string {
+  const parsed = parseCoreTaskPhase(phase);
+  if (typeof parsed === "string") return t(`tasks-core.phase_${parsed}`);
+  return t("tasks-core.phase_unknown");
+}
+
+function taskDecisionReviewAt(task: TaskDetailRow | undefined): string {
+  if (!task) return "";
+  const latest = task.supervision?.reviews?.at(-1);
+  if (latest?.at) return latest.at;
+  return task.decision_review?.review_at || task.ask?.asked_at || "";
+}
+
+function sameInstant(a: string, b: string): boolean {
+  if (a === b) return true;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  return !Number.isNaN(ta) && !Number.isNaN(tb) && ta === tb;
+}
+
+function externalRunStatusLabel(status: string): string {
+  const parsed = parseTaskExternalRunStatus(status);
+  if (typeof parsed === "string") return t(`tasks-core.external_run_status_${parsed}`);
+  return t("tasks-core.external_run_status_unknown");
+}
+
+function externalRunTone(status: string): "green" | "orange" | "danger" | "muted" {
+  const parsed = parseTaskExternalRunStatus(status);
+  if (parsed === "running" || parsed === "done") return "green";
+  if (parsed === "waiting") return "orange";
+  if (parsed === "failed") return "danger";
+  return "muted";
+}
+
+function criterionStateTone(state: string): "green" | "danger" | "muted" {
+  if (state === "met") return "green";
+  if (state === "not_met") return "danger";
+  return "muted";
+}
+
+function criterionStateLabel(state: string): string {
+  if (state === "met") return t("tasks-core.criterion_met");
+  if (state === "not_met") return t("tasks-core.criterion_not_met");
+  if (state === "dropped") return t("tasks-core.criterion_dropped");
+  return t("tasks-core.criterion_unchecked");
+}
+
+function gateStateTone(state: string): "orange" | "green" | "muted" {
+  if (state === "active") return "orange";
+  if (state === "satisfied") return "green";
+  return "muted";
+}
+
+function gateStateLabel(state: string): string {
+  if (state === "active") return t("tasks-core.gate_state_active");
+  if (state === "satisfied") return t("tasks-core.gate_state_satisfied");
+  return t("tasks-core.gate_state_cancelled");
+}
+
+function gateKindLabel(kind: string): string {
+  if (kind === "todo_done") return t("tasks-core.gate_kind_todo_done");
+  if (kind === "pr_merged") return t("tasks-core.gate_kind_pr_merged");
+  if (kind === "manual_wait") return t("tasks-core.gate_kind_manual_wait");
+  return kind;
+}
+
+function linkRoleTone(role: string): "green" | "ai" | "muted" {
+  if (role === "delivery") return "green";
+  if (role === "context") return "ai";
+  return "muted";
+}
+
+function linkRoleLabel(role: string): string {
+  if (role === "delivery") return t("tasks-core.link_role_delivery");
+  if (role === "context") return t("tasks-core.link_role_context");
+  return t("tasks-core.link_role_reference");
+}
+
+function eventLabel(kind: string): string {
+  switch (kind) {
+    case "created":
+      return t("tasks-core.event_created");
+    case "started":
+      return t("tasks-core.event_started");
+    case "delivered":
+      return t("tasks-core.event_delivered");
+    case "reopened":
+      return t("tasks-core.event_reopened");
+    case "closed":
+      return t("tasks-core.event_closed");
+    case "cancelled":
+      return t("tasks-core.event_cancelled");
+    default:
+      return kind;
+  }
+}
+
+function causeLabel(kind: string): string {
+  switch (kind) {
+    case "task":
+      return t("tasks-core.cause_task");
+    case "decision":
+      return t("tasks-core.cause_decision");
+    case "gate":
+      return t("tasks-core.cause_gate");
+    case "external_run":
+      return t("tasks-core.cause_external_run");
+    default:
+      return kind;
+  }
+}
+
+function TaskImagesStrip({
+  taskId,
+  manager,
+  images,
+  owner,
+}: {
+  taskId: string;
+  manager: string;
+  images: readonly TodoImage[];
+  owner: string;
+}) {
+  const valid = useMemo(
+    () => images.filter((img) => Boolean(taskImagePath(taskId, img.id, img.url))),
+    [taskId, images],
+  );
+  const [entries, setEntries] = useState<Record<string, { state: "loading" | "ready" | "failed"; url?: string }>>({});
+  const [openId, setOpenId] = useState<string>();
+  const urlsRef = useRef<Map<string, string>>(new Map());
+  const inFlightRef = useRef<Map<string, AbortController>>(new Map());
+  const scope = `${owner}/${manager}/${taskId}`;
+
+  const loadOne = useCallback(
+    (img: TodoImage) => {
+      inFlightRef.current.get(img.id)?.abort();
+      const ac = new AbortController();
+      inFlightRef.current.set(img.id, ac);
+      setEntries((prev) => ({ ...prev, [img.id]: { state: "loading" } }));
+      void readTaskImageBlob(taskId, img.id, { manager, rawUrl: img.url, signal: ac.signal, owner })
+        .then((blob) => {
+          if (inFlightRef.current.get(img.id) === ac) inFlightRef.current.delete(img.id);
+          if (ac.signal.aborted || credentialOwner() !== owner) return;
+          const prevUrl = urlsRef.current.get(img.id);
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          const url = URL.createObjectURL(blob);
+          urlsRef.current.set(img.id, url);
+          setEntries((prev) => ({ ...prev, [img.id]: { state: "ready", url } }));
+        })
+        .catch(() => {
+          if (inFlightRef.current.get(img.id) === ac) inFlightRef.current.delete(img.id);
+          if (ac.signal.aborted || credentialOwner() !== owner) return;
+          setEntries((prev) => ({ ...prev, [img.id]: { state: "failed" } }));
+        });
+    },
+    [taskId, manager, owner],
+  );
+
+  // Revoke object URLs and abort in-flight downloads only on (owner, manager, taskId) change or unmount.
+  useEffect(() => {
+    const urls = urlsRef.current;
+    const inFlight = inFlightRef.current;
+    setEntries({});
+    setOpenId(undefined);
+    return () => {
+      inFlight.forEach((ac) => ac.abort());
+      inFlight.clear();
+      urls.forEach((u) => URL.revokeObjectURL(u));
+      urls.clear();
+    };
+  }, [scope]);
+
+  // Incrementally sync attachments across detail reloads without revoking already-loaded blob URLs.
+  useEffect(() => {
+    const tokenSnapshot = getToken();
+    void tokenSnapshot;
+    const urls = urlsRef.current;
+    const inFlight = inFlightRef.current;
+    const validIds = new Set(valid.map((img) => img.id));
+    const removed: string[] = [];
+
+    for (const [id, ac] of inFlight) {
+      if (!validIds.has(id)) {
+        ac.abort();
+        inFlight.delete(id);
+        removed.push(id);
+      }
+    }
+    for (const [id, url] of urls) {
+      if (!validIds.has(id)) {
+        URL.revokeObjectURL(url);
+        urls.delete(id);
+        removed.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      const removedSet = new Set(removed);
+      setEntries((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (removedSet.has(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setOpenId((cur) => (cur && removedSet.has(cur) ? undefined : cur));
+    }
+
+    for (const img of valid) {
+      if (!urls.has(img.id) && !inFlight.has(img.id)) {
+        loadOne(img);
+      }
+    }
+  }, [scope, valid, loadOne]);
+
+  if (!valid.length) return null;
+
+  const shown = valid.map((img, i) => ({
+    img,
+    entry: entries[img.id],
+    name: img.name?.trim() || t("tasks-core.image_fallback", { n: i + 1 }),
+  }));
+  const ready = shown.flatMap(({ img, entry, name }) => (entry?.url ? [{ id: img.id, name, url: entry.url, mime: img.mime }] : []));
+  const failed = shown.filter(({ entry }) => entry?.state === "failed");
+  const openAt = ready.findIndex((item) => item.id === openId);
+
+  return (
+    <section className="tasks-core-card" aria-label={t("tasks-core.section_images", { count: valid.length })}>
+      <div className="tasks-core-section-title">
+        <span>{t("tasks-core.section_images", { count: valid.length })}</span>
+      </div>
+      {ready.length > 0 && (
+        <AttachmentTray
+          attachments={ready}
+          onOpen={setOpenId}
+          openLabel={(name) => t("tasks-core.image_open", { name })}
+        />
+      )}
+      {ready.length === 0 && failed.length === 0 && (
+        <p className="text-tree-row text-ink-3">{t("tasks-core.images_loading")}</p>
+      )}
+      {failed.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          {failed.map(({ img, name }) => (
+            <Button
+              key={img.id}
+              tone="quiet"
+              icon="retry"
+              onClick={() => loadOne(img)}
+            >
+              {t("tasks-core.image_retry", { name })}
+            </Button>
+          ))}
+        </div>
+      )}
+      {openAt >= 0 && (
+        <Suspense fallback={null}>
+          <TaskImageViewer
+            images={ready.map((item) => ({ id: item.id, src: item.url, mime: item.mime, label: item.name, name: item.name }))}
+            start={openAt}
+            onClose={() => setOpenId(undefined)}
+          />
+        </Suspense>
+      )}
+    </section>
+  );
+}
+
+export function TaskDetailView({
+  taskId,
+  manager: requestedManager,
+  canWrite = true,
+  onBack,
+  onMutated,
+  onDeleted,
+  onToggleSidebar,
+}: TaskDetailViewProps) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const roster = useRoster();
+  const effectiveManager = requestedManager?.trim() || defaultManager();
+  const cached = getCachedTaskDetail(effectiveManager, taskId);
+
+  const [detail, setDetail] = useState<TaskDetailsResponse | null>(() => cached?.detail ?? null);
+  const [timeline, setTimeline] = useState<TaskTimeline | null>(() => cached?.timeline ?? null);
+  const [loading, setLoading] = useState(!cached);
+  const [error, setError] = useState<unknown>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  // Editable draft fields (Loop 1)
+  const [titleDraft, setTitleDraft] = useState(cached?.detail.task.title ?? "");
+  const [notesDraft, setNotesDraft] = useState(cached?.detail.task.notes ?? "");
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+
+  // Loop 3: Ask reply & manual decision recording
+  const [askReplyText, setAskReplyText] = useState("");
+  const [dismissReceipt, setDismissReceipt] = useState<{ dismissalId: string; reviewAt: string } | null>(null);
+  const [decisionFormOpen, setDecisionFormOpen] = useState(false);
+  const [decisionQuestion, setDecisionQuestion] = useState("");
+  const [decisionChoice, setDecisionChoice] = useState("");
+  const [decisionReason, setDecisionReason] = useState("");
+
+  // Loop 4: Gates & Links add forms
+  const [gateFormOpen, setGateFormOpen] = useState(false);
+  const [gateKind, setGateKind] = useState<TaskGateKind>("todo_done");
+  const [gateTarget, setGateTarget] = useState("");
+
+  const [linkFormOpen, setLinkFormOpen] = useState(false);
+  const [linkRole, setLinkRole] = useState<TaskLinkRole>("reference");
+  const [linkKind, setLinkKind] = useState("");
+  const [linkRef, setLinkRef] = useState("");
+  const [linkLabel, setLinkLabel] = useState("");
+  const [linkUrl, setLinkUrl] = useState("");
+
+  // Loop 5: External run editor
+  const [extRunFormOpen, setExtRunFormOpen] = useState(false);
+  const [extSource, setExtSource] = useState("");
+  const [extRunId, setExtRunId] = useState("");
+  const [extStatus, setExtStatus] = useState<TaskExternalRunStatus>("running");
+  const [extSummary, setExtSummary] = useState("");
+  const [extUrl, setExtUrl] = useState("");
+
+  // Reset per-task transient ask state only when switching to a different (owner, manager, taskId).
+  useEffect(() => {
+    setDismissReceipt(null);
+    setAskReplyText("");
+  }, [taskId, effectiveManager, owner]);
+
+  // Reset drafts & load fresh cold-read detail + timeline whenever (owner, effectiveManager, taskId, reloadTick) changes.
+  useEffect(() => {
+    const ac = new AbortController();
+    const existing = getCachedTaskDetail(effectiveManager, taskId);
+    setDetail(existing?.detail ?? null);
+    setTimeline(existing?.timeline ?? null);
+    setTitleDraft(existing?.detail.task.title ?? "");
+    setNotesDraft(existing?.detail.task.notes ?? "");
+    setError(null);
+    setLoading(!existing);
+
+    const load = async () => {
+      try {
+        const fetched = await readTaskDetail(taskId, {
+          manager: requestedManager || undefined,
+          signal: ac.signal,
+          owner,
+          dedupe: false,
+        });
+        if (ac.signal.aborted || credentialOwner() !== owner) return;
+        setDetail(fetched);
+        setTitleDraft(fetched.task.title);
+        setNotesDraft(fetched.task.notes ?? "");
+        const fetchedReviewAt = taskDecisionReviewAt(fetched.task);
+        setDismissReceipt((prev) => {
+          if (!prev) return null;
+          if (isTerminalTaskPhase(fetched.task.phase)) return null;
+          if (fetchedReviewAt && !sameInstant(fetchedReviewAt, prev.reviewAt)) return null;
+          if (fetched.task.decision_review && !fetched.task.decision_review.dismissal_id) return null;
+          return prev;
+        });
+        setCachedTaskDetail(fetched.task.manager || effectiveManager, taskId, fetched);
+        setLoading(false);
+        // Fetch lifecycle timeline independently (failure is non-fatal to detail display).
+        readTaskTimeline(taskId, {
+          manager: fetched.task.manager || requestedManager || undefined,
+          signal: ac.signal,
+          owner,
+          dedupe: false,
+        })
+          .then((tl) => {
+            if (ac.signal.aborted || credentialOwner() !== owner) return;
+            setTimeline(tl);
+            setCachedTaskTimeline(fetched.task.manager || effectiveManager, taskId, tl);
+          })
+          .catch(() => {
+            // Keep detail visible even if timeline fails transiently.
+          });
+      } catch (err) {
+        if (ac.signal.aborted || credentialOwner() !== owner) return;
+        setError(err);
+        setLoading(false);
+      }
+    };
+    void load();
+    return () => ac.abort();
+  }, [taskId, requestedManager, effectiveManager, owner, reloadTick]);
+
+  const reload = useCallback(() => {
+    setReloadTick((n) => n + 1);
+  }, []);
+
+  const task = detail?.task;
+  const targetManager = task?.manager || requestedManager || undefined;
+  const managerDisplayName = useMemo(() => {
+    const id = task?.manager || requestedManager;
+    if (!id) return undefined;
+    return roster?.managers.find((m) => m.id === id)?.name ?? id;
+  }, [roster, task?.manager, requestedManager]);
+
+  const metaDirty = Boolean(task && (titleDraft.trim() !== task.title || notesDraft !== (task.notes ?? "")));
+
+  const saveMeta = async () => {
+    if (!task || !canWrite || !metaDirty || savingMeta) return;
+    const trimmedTitle = titleDraft.trim();
+    if (!trimmedTitle) return;
+    setSavingMeta(true);
+    try {
+      const patch: { title?: string; notes?: string } = {};
+      if (trimmedTitle !== task.title) patch.title = trimmedTitle;
+      if (notesDraft !== (task.notes ?? "")) patch.notes = notesDraft;
+      const reply = await editTask(task.id, patch, targetManager);
+      applyTaskWrittenToCache(reply.task);
+      toast(t("tasks-core.saved"), "ok");
+      onMutated?.();
+      reload();
+    } catch (err) {
+      toast(t("tasks-core.save_failed", { error: errorText(err) }), "error");
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const runAction = async (key: string, fn: () => Promise<void>) => {
+    if (busyAction) return;
+    setBusyAction(key);
+    try {
+      await fn();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === "ask_stale") {
+        toast(t("tasks-core.ask_stale"), "ok");
+        reload();
+        onMutated?.();
+      } else {
+        toast(t("tasks-core.action_failed", { error: errorText(err) }), "error");
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const toggleDone = () => {
+    if (!task || !canWrite) return;
+    const nextDone = !isTerminalTaskPhase(task.phase);
+    void runAction("done", async () => {
+      const reply = await editTask(task.id, { done: nextDone }, targetManager);
+      applyTaskWrittenToCache(reply.task);
+      toast(t(nextDone ? "tasks-core.marked_done" : "tasks-core.reopened"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const toggleQuiet = () => {
+    if (!task || !canWrite) return;
+    const nextQuiet = !task.quiet;
+    void runAction("quiet", async () => {
+      const reply = await setTaskQuiet(task.id, nextQuiet, targetManager);
+      applyTaskWrittenToCache(reply.task);
+      toast(t(nextQuiet ? "tasks-core.quiet_enabled" : "tasks-core.quiet_disabled"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const toggleSeen = () => {
+    if (!task || !canWrite) return;
+    const mark = !task.seen_at;
+    void runAction("seen", async () => {
+      const reply = mark
+        ? await markTaskSeen(task.id, targetManager)
+        : await unmarkTaskSeen(task.id, targetManager);
+      applyTaskWrittenToCache(reply.task);
+      toast(t(mark ? "tasks-core.seen_marked" : "tasks-core.seen_cleared"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const runDoneCheck = () => {
+    if (!task || !canWrite) return;
+    void runAction("done-check", async () => {
+      const res = await doneCheckTask(task.id, true, targetManager);
+      const verdict = res.verdict || "ok";
+      toast(
+        res.applied
+          ? t("tasks-core.done_check_applied", { verdict })
+          : t("tasks-core.done_check_result", { verdict }),
+        "ok",
+      );
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const confirmDelete = () => {
+    if (!task || !canWrite) return;
+    void runAction("delete", async () => {
+      await deleteTask(task.id, targetManager);
+      removeTaskFromCache(targetManager, task.id);
+      setDeleteDialogOpen(false);
+      toast(t("tasks-core.deleted"), "ok");
+      onDeleted?.();
+      onMutated?.();
+    });
+  };
+
+  // Loop 3: Ask & Decision interactions
+  const ask = task ? openAsk({ ask: task.ask ?? undefined }) : undefined;
+  const currentReviewAt = taskDecisionReviewAt(task);
+  const serverDismissal =
+    task?.decision_review?.dismissal_id &&
+    (!currentReviewAt || sameInstant(task.decision_review.review_at, currentReviewAt))
+      ? { dismissalId: task.decision_review.dismissal_id, reviewAt: task.decision_review.review_at }
+      : null;
+  const localDismissal =
+    dismissReceipt && (!currentReviewAt || sameInstant(dismissReceipt.reviewAt, currentReviewAt))
+      ? dismissReceipt
+      : null;
+  const activeDismissal = serverDismissal ?? localDismissal;
+  const decisionIsDismissed = Boolean(activeDismissal && ask?.outcome === "decide");
+  const visibleAsk = decisionIsDismissed ? undefined : ask;
+  const options = visibleAsk ? askOptions(visibleAsk) : [];
+  const takeKind = visibleAsk ? askTake(visibleAsk) : undefined;
+  const decisionAskId = visibleAsk?.asked_at ? `todo:decision@${visibleAsk.asked_at}` : undefined;
+
+  const answerAskOption = (option: string) => {
+    if (!task || !ask || !canWrite) return;
+    void runAction(`opt:${option}`, async () => {
+      if (decisionAskId && ask.outcome === "decide") {
+        await answerTaskAsk(task.id, decisionAskId, { option }, targetManager);
+      } else {
+        await acceptTask(task.id, { asked_at: ask.asked_at, option }, targetManager);
+      }
+      toast(t("tasks-core.ask_answered"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const answerAskResponse = (response: AskResponse) => {
+    if (!task || !ask || !canWrite) return;
+    void runAction(`resp:${response}`, async () => {
+      if (decisionAskId && ask.outcome === "decide") {
+        await answerTaskAsk(task.id, decisionAskId, { response }, targetManager);
+      } else {
+        await acceptTask(task.id, { asked_at: ask.asked_at, response }, targetManager);
+      }
+      toast(t("tasks-core.ask_answered"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const answerAskText = () => {
+    if (!task || !decisionAskId || !canWrite) return;
+    const text = askReplyText.trim();
+    if (!text) return;
+    void runAction("ask-text", async () => {
+      await answerTaskAsk(task.id, decisionAskId, { text }, targetManager);
+      setAskReplyText("");
+      toast(t("tasks-core.ask_answered"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const acceptCurrentAsk = () => {
+    if (!task || !ask || !canWrite) return;
+    void runAction("accept", async () => {
+      await acceptTask(task.id, { asked_at: ask.asked_at }, targetManager);
+      toast(t("tasks-core.ask_answered"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const handleDismissAsk = () => {
+    if (!task || !ask || !canWrite) return;
+    const reviewAt = taskDecisionReviewAt(task) || ask.asked_at;
+    if (!reviewAt) return;
+    const dismissedTaskId = task.id;
+    const dismissedManager = targetManager;
+    const dismissedOwner = owner;
+    void runAction("dismiss", async () => {
+      const res = await dismissTaskDecision(dismissedTaskId, reviewAt, dismissedManager);
+      const receipt = res.dismissal_id
+        ? { dismissalId: res.dismissal_id, reviewAt: res.review_at || reviewAt }
+        : null;
+      if (receipt) {
+        setDismissReceipt(receipt);
+        setDetail((cur) =>
+          cur && cur.task.id === dismissedTaskId
+            ? {
+                ...cur,
+                task: {
+                  ...cur.task,
+                  decision_review: { review_at: receipt.reviewAt, dismissal_id: receipt.dismissalId },
+                },
+              }
+            : cur,
+        );
+      }
+      toast(
+        t("tasks-core.ask_answered"),
+        "ok",
+        receipt
+          ? {
+              label: t("tasks-core.ask_undo_dismiss"),
+              run: async () => {
+                if (credentialOwner() !== dismissedOwner) return;
+                try {
+                  const restored = await undoDismissTaskDecision(
+                    dismissedTaskId,
+                    receipt.reviewAt,
+                    receipt.dismissalId,
+                    dismissedManager,
+                  );
+                  setDismissReceipt((cur) => (cur?.dismissalId === receipt.dismissalId ? null : cur));
+                  setDetail((cur) =>
+                    cur && cur.task.id === dismissedTaskId
+                      ? {
+                          ...cur,
+                          task: {
+                            ...cur.task,
+                            decision_review: { review_at: restored.review_at || receipt.reviewAt },
+                          },
+                        }
+                      : cur,
+                  );
+                  onMutated?.();
+                  reload();
+                } catch (err) {
+                  if (credentialOwner() === dismissedOwner) {
+                    toast(t("tasks-core.action_failed", { error: errorText(err) }), "error");
+                  }
+                }
+              },
+            }
+          : undefined,
+      );
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const handleUndoDismiss = () => {
+    if (!task || !activeDismissal || !canWrite) return;
+    const receipt = activeDismissal;
+    const undoneTaskId = task.id;
+    void runAction("undo-dismiss", async () => {
+      const restored = await undoDismissTaskDecision(undoneTaskId, receipt.reviewAt, receipt.dismissalId, targetManager);
+      setDismissReceipt((cur) => (cur?.dismissalId === receipt.dismissalId ? null : cur));
+      setDetail((cur) =>
+        cur && cur.task.id === undoneTaskId
+          ? {
+              ...cur,
+              task: {
+                ...cur.task,
+                decision_review: { review_at: restored.review_at || receipt.reviewAt },
+              },
+            }
+          : cur,
+      );
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const handleAskLater = () => {
+    if (!task || !decisionAskId || !canWrite) return;
+    void runAction("ask-later", async () => {
+      await answerTaskAsk(task.id, decisionAskId, { outcome: "later" }, targetManager);
+      toast(t("tasks-core.ask_answered"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const handleRetryStart = () => {
+    if (!task || !canWrite) return;
+    void runAction("retry", async () => {
+      await retryTaskStart(task.id, undefined, targetManager);
+      toast(t("tasks-core.retried"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const submitDecision = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!task || !canWrite) return;
+    const question = decisionQuestion.trim();
+    const choice = decisionChoice.trim();
+    if (!question || !choice) return;
+    void runAction("record-decision", async () => {
+      await recordTaskDecision(
+        task.id,
+        { question, choice, ...(decisionReason.trim() ? { reason: decisionReason.trim() } : {}) },
+        targetManager,
+      );
+      setDecisionQuestion("");
+      setDecisionChoice("");
+      setDecisionReason("");
+      setDecisionFormOpen(false);
+      toast(t("tasks-core.decision_saved"), "ok");
+      reload();
+    });
+  };
+
+  // Loop 4: Gates & Links
+  const submitGate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!task || !canWrite) return;
+    const target = gateTarget.trim();
+    if (!target) return;
+    void runAction("add-gate", async () => {
+      await addTaskGate(task.id, { kind: gateKind, target }, targetManager);
+      setGateTarget("");
+      setGateFormOpen(false);
+      toast(t("tasks-core.gate_added"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const submitLink = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!task || !canWrite) return;
+    const kind = linkKind.trim();
+    const external_ref = linkRef.trim();
+    if (!kind || !external_ref) return;
+    void runAction("add-link", async () => {
+      await addTaskLink(
+        task.id,
+        {
+          kind,
+          external_ref,
+          role: linkRole,
+          ...(linkLabel.trim() ? { label: linkLabel.trim() } : {}),
+          ...(linkUrl.trim() ? { url: linkUrl.trim() } : {}),
+        },
+        targetManager,
+      );
+      setLinkKind("");
+      setLinkRef("");
+      setLinkLabel("");
+      setLinkUrl("");
+      setLinkFormOpen(false);
+      toast(t("tasks-core.link_added"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  // Loop 5: External run & agent open/unbind
+  const openExternalRunEditor = () => {
+    const current = task?.external_run;
+    setExtSource(current?.source ?? "");
+    setExtRunId(current?.run_id ?? "");
+    const parsedStatus = current ? parseTaskExternalRunStatus(current.status) : "running";
+    setExtStatus(typeof parsedStatus === "string" ? parsedStatus : "running");
+    setExtSummary(current?.summary ?? "");
+    setExtUrl(current?.url ?? "");
+    setExtRunFormOpen(true);
+  };
+
+  const submitExternalRun = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!task || !canWrite) return;
+    const source = extSource.trim();
+    const runId = extRunId.trim();
+    if (!source || !runId) return;
+    void runAction("put-external-run", async () => {
+      const reply = await putTaskExternalRun(
+        task.id,
+        {
+          source: taskExternalRunSource(source),
+          run_id: taskExternalRunID(runId),
+          status: extStatus,
+          updated_at: new Date().toISOString(),
+          ...(extSummary.trim() ? { summary: extSummary.trim() } : {}),
+          ...(extUrl.trim() ? { url: extUrl.trim() } : {}),
+        },
+        targetManager,
+      );
+      applyTaskWrittenToCache(reply.task);
+      setExtRunFormOpen(false);
+      toast(t("tasks-core.external_run_saved"), "ok");
+      onMutated?.();
+      reload();
+    });
+  };
+
+  const openAgentSession = (agent: TodoAgent) => {
+    openFromPage({ name: "session", mid: agent.machine_id, sid: agent.session_id });
+  };
+
+  // ── Error & Loading states (strict 404 vs preserved URL + Retry) ──────────
+
+  const headerBar = (onBack || onToggleSidebar) && (
+    <header className={cx("tasks-core-header", !onBack && "lg:hidden")}>
+      <div className="flex min-w-0 items-center gap-2">
+        {onToggleSidebar && !onBack && (
+          <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+        )}
+        {onBack && (
+          <Button tone="quiet" icon="arrowLeft" onClick={onBack} className="whitespace-nowrap">
+            {t("tasks-core.back_to_list")}
+          </Button>
+        )}
+      </div>
+      <IconButton icon="retry" label={t("tasks-core.refresh")} onClick={reload} />
+    </header>
+  );
+
+  if (loading && !task) {
+    return (
+      <div className="tasks-core-detail-pane" data-testid="task-detail-loading">
+        {headerBar}
+        <div className="flex flex-1 items-center justify-center p-6">
+          <Loading />
+        </div>
+      </div>
+    );
+  }
+
+  if (error && !task) {
+    // STRICT 404 rule: ONLY `status === 404 && code === "task_not_found"` is treated as deleted.
+    if (isTaskNotFoundError(error)) {
+      return (
+        <div className="tasks-core-detail-pane" data-testid="task-detail-deleted">
+          {headerBar}
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <Icon name="info" size={24} className="text-ink-3" />
+            <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.detail_deleted_title")}</h2>
+            <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.detail_deleted_body")}</p>
+            <Button tone="secondary" onClick={() => navigate({ name: "tasks" })}>
+              {t("tasks-core.return_to_tasks")}
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    if (isTasksContractsUnavailableError(error)) {
+      return (
+        <div className="tasks-core-detail-pane" data-testid="task-detail-unavailable">
+          {headerBar}
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <Icon name="target" size={24} className="text-ink-3" />
+            <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
+            <p className="max-w-sm text-meta text-ink-2">{t("tasks-core.kernel_off_body")}</p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button tone="primary" onClick={() => navigate("/settings?tab=labs")}>
+                {t("tasks-core.open_labs")}
+              </Button>
+              <Button tone="secondary" icon="retry" onClick={reload}>
+                {t("tasks-core.retry")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const offline = isTaskManagerOfflineError(error);
+    return (
+      <div className="tasks-core-detail-pane" data-testid="task-detail-error">
+        {headerBar}
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center" role="alert">
+          <Icon name="alertCircle" size={24} className="text-orange" />
+          <h2 className="text-card-title font-semibold text-ink">
+            {offline ? t("tasks-core.offline_title") : t("tasks-core.detail_error_title")}
+          </h2>
+          <p className="max-w-sm text-meta text-ink-2">
+            {offline ? t("tasks-core.offline_body") : errorText(error)}
+          </p>
+          <Button tone="secondary" icon="retry" onClick={reload}>
+            {t("tasks-core.retry")}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!task || !detail) return null;
+
+  const terminal = isTerminalTaskPhase(task.phase);
+  const tone = taskPhaseTone(task.phase);
+  const waitKey = taskWaitKey(task.wait);
+  const waitReasonText = task.wait?.reason?.trim() || (waitKey ? t(`tasks-core.wait_${waitKey}`) : "");
+  const gates = detail.gates ?? [];
+  const links = detail.links ?? [];
+  const decisions = detail.decisions ?? [];
+  const criteria = detail.criteria ?? [];
+  const rounds = detail.rounds ?? [];
+  const events = timeline?.events ?? [];
+
+  return (
+    <div className="tasks-core-detail-pane" data-testid="task-detail-view" data-task-id={task.id} data-task-manager={task.manager}>
+      {headerBar}
+      <div className="tasks-core-scroll">
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-5 sm:px-6">
+          {/* Transient refresh error banner when cached detail is still on screen */}
+          {Boolean(error) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-inset px-3 py-2 text-tree-row text-ink-2" role="status">
+              <span className="min-w-0 flex-1">{errorText(error)}</span>
+              <Button tone="quiet" size="sm" icon="retry" onClick={reload}>
+                {t("tasks-core.retry")}
+              </Button>
+            </div>
+          )}
+
+          {!canWrite && (
+            <div className="rounded-xl border border-line bg-inset px-3 py-2 text-tree-row text-ink-2">
+              {t("tasks-core.readonly_notice")}
+            </div>
+          )}
+
+          {/* Loop 1: Header, editable title & notes, lifecycle actions */}
+          <section className="tasks-core-card flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="tasks-core-pill" data-tone={tone}>
+                  {phaseLabel(task.phase)}
+                </span>
+                {waitReasonText && (
+                  <span className="tasks-core-pill" data-tone="orange">
+                    {waitReasonText}
+                    {task.wait?.until ? ` · ${t("tasks-core.wait_until", { time: formatDate(task.wait.until) })}` : ""}
+                  </span>
+                )}
+                {task.quiet && (
+                  <span className="tasks-core-pill" data-tone="muted">
+                    {t("tasks-core.action_quiet_on")}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-submeta text-ink-3 tabular-nums">
+                {managerDisplayName && <span>{t("tasks-core.meta_manager", { name: managerDisplayName })}</span>}
+                <span>{t("tasks-core.meta_updated", { time: ago(task.updated_at) || formatDate(task.updated_at) })}</span>
+                <span>{t("tasks-core.meta_created", { time: formatDate(task.created_at) })}</span>
+              </div>
+            </div>
+
+            <textarea
+              aria-label={t("tasks-core.title_label")}
+              value={titleDraft}
+              disabled={!canWrite}
+              rows={1}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  if (metaDirty) void saveMeta();
+                }
+              }}
+              className="tasks-core-title-input"
+            />
+
+            <textarea
+              aria-label={t("tasks-core.notes_label")}
+              value={notesDraft}
+              disabled={!canWrite}
+              rows={3}
+              placeholder={t("tasks-core.notes_placeholder")}
+              onChange={(e) => setNotesDraft(e.target.value)}
+              className="tasks-core-input resize-y"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {metaDirty && canWrite && (
+                  <Button tone="primary" size="sm" busy={savingMeta} onClick={() => void saveMeta()}>
+                    {t("tasks-core.save")}
+                  </Button>
+                )}
+                <Button
+                  tone={terminal ? "secondary" : "primary"}
+                  size="sm"
+                  icon={terminal ? "undo" : "check"}
+                  disabled={!canWrite}
+                  busy={busyAction === "done"}
+                  onClick={toggleDone}
+                >
+                  {terminal ? t("tasks-core.action_reopen") : t("tasks-core.action_complete")}
+                </Button>
+                <Button
+                  tone="secondary"
+                  size="sm"
+                  icon="retry"
+                  disabled={!canWrite}
+                  busy={busyAction === "done-check"}
+                  onClick={runDoneCheck}
+                >
+                  {t("tasks-core.action_done_check")}
+                </Button>
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  icon={task.quiet ? "bell" : "bellOff"}
+                  disabled={!canWrite}
+                  busy={busyAction === "quiet"}
+                  onClick={toggleQuiet}
+                >
+                  {task.quiet ? t("tasks-core.action_quiet_off") : t("tasks-core.action_quiet_on")}
+                </Button>
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  icon={task.seen_at ? "eyeOff" : "eye"}
+                  disabled={!canWrite}
+                  busy={busyAction === "seen"}
+                  onClick={toggleSeen}
+                >
+                  {task.seen_at ? t("tasks-core.action_unsee") : t("tasks-core.action_mark_seen")}
+                </Button>
+              </div>
+              {canWrite && (
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  icon="trash"
+                  busy={busyAction === "delete"}
+                  onClick={() => setDeleteDialogOpen(true)}
+                  className="text-red"
+                >
+                  {t("tasks-core.action_delete")}
+                </Button>
+              )}
+            </div>
+          </section>
+
+          {/* Optional module detail context slot (zero-cost when no enabled module fills tasks.detail) */}
+          <TaskDetailSlot
+            taskId={task.id}
+            manager={task.manager || effectiveManager}
+            detail={detail}
+            canWrite={canWrite}
+            onOpenTask={(nextId, nextManager) =>
+              navigate({
+                name: "tasks",
+                id: nextId,
+                ...((nextManager || targetManager) ? { manager: nextManager || targetManager } : {}),
+              })
+            }
+            onMutated={() => {
+              onMutated?.();
+              reload();
+            }}
+          />
+
+          {/* Loop 3 (part A): Start failure retry card */}
+          {task.start_error && (
+            <section className="tasks-core-card flex flex-col gap-2" data-emphasis="danger" data-testid="task-start-error">
+              <div className="flex items-center gap-2 text-meta font-semibold text-ink">
+                <Icon name="alertCircle" size={15} className="shrink-0 text-red" />
+                <span>{t("tasks-core.start_failed_title")}</span>
+              </div>
+              <p className="text-meta text-ink [overflow-wrap:anywhere]">{task.start_error}</p>
+              {canWrite && (
+                <div className="pt-1">
+                  <Button tone="secondary" size="sm" icon="retry" busy={busyAction === "retry"} onClick={handleRetryStart}>
+                    {t("tasks-core.retry_start")}
+                  </Button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Loop 3 (part B): Needs-you Ask / Decision interaction card */}
+          {(visibleAsk || activeDismissal) && (
+            <section
+              className="tasks-core-card flex flex-col gap-3"
+              data-emphasis={visibleAsk ? "attention" : undefined}
+              data-testid="task-ask-card"
+            >
+              <div className="tasks-core-section-title mb-0">
+                <span className={cx("flex items-center gap-1.5", visibleAsk ? "text-attention" : "text-ink-2")}>
+                  <Icon name="hand" size={14} />
+                  {visibleAsk ? t("tasks-core.section_ask") : t("tasks-core.ask_dismissed_label")}
+                </span>
+                {activeDismissal && canWrite && (
+                  <Button tone="quiet" size="sm" busy={busyAction === "undo-dismiss"} onClick={handleUndoDismiss}>
+                    {t("tasks-core.ask_undo_dismiss")}
+                  </Button>
+                )}
+              </div>
+
+              {visibleAsk && (
+                <>
+                  <p className="text-sm font-medium text-ink [overflow-wrap:anywhere]">{visibleAsk.verdict}</p>
+
+                  {options.length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {options.map((opt) => {
+                        const isRec = Boolean(visibleAsk.recommend && opt.label === visibleAsk.recommend);
+                        return (
+                          <Button
+                            key={opt.label}
+                            tone={isRec ? "primary" : "secondary"}
+                            size="sm"
+                            disabled={!canWrite}
+                            busy={busyAction === `opt:${opt.label}`}
+                            onClick={() => answerAskOption(opt.label)}
+                          >
+                            {opt.label}
+                            {isRec ? ` · ${t("tasks-core.ask_recommended")}` : ""}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  ) : takeKind ? (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        tone="primary"
+                        size="sm"
+                        disabled={!canWrite}
+                        busy={busyAction === "accept"}
+                        onClick={acceptCurrentAsk}
+                      >
+                        {takeKind === "ack" ? t("tasks-core.ask_ack") : t("tasks-core.ask_accept")}
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  {visibleAsk.outcome === "decide" && canWrite && (
+                    <>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button tone="quiet" size="sm" busy={busyAction === "resp:decide_yourself"} onClick={() => answerAskResponse("decide_yourself")}>
+                          {t("tasks-core.ask_decide_yourself")}
+                        </Button>
+                        <Button tone="quiet" size="sm" busy={busyAction === "resp:explain_first"} onClick={() => answerAskResponse("explain_first")}>
+                          {t("tasks-core.ask_explain_first")}
+                        </Button>
+                        <Button tone="quiet" size="sm" busy={busyAction === "resp:not_what_i_asked"} onClick={() => answerAskResponse("not_what_i_asked")}>
+                          {t("tasks-core.ask_not_what_i_asked")}
+                        </Button>
+                        <Button tone="quiet" size="sm" busy={busyAction === "ask-later"} onClick={handleAskLater}>
+                          {t("tasks-core.ask_later")}
+                        </Button>
+                        <Button tone="quiet" size="sm" busy={busyAction === "dismiss"} onClick={handleDismissAsk}>
+                          {t("tasks-core.ask_dismiss")}
+                        </Button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={askReplyText}
+                          placeholder={t("tasks-core.ask_reply_placeholder")}
+                          onChange={(e) => setAskReplyText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && askReplyText.trim()) {
+                              e.preventDefault();
+                              answerAskText();
+                            }
+                          }}
+                          className="tasks-core-input flex-1"
+                        />
+                        <Button
+                          tone="secondary"
+                          size="sm"
+                          disabled={!askReplyText.trim()}
+                          busy={busyAction === "ask-text"}
+                          onClick={answerAskText}
+                        >
+                          {t("tasks-core.ask_send")}
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </section>
+          )}
+
+          {/* Loop 2: Brief, acceptance criteria & estimate rounds */}
+          {(task.brief || criteria.length > 0 || rounds.length > 0) && (
+            <section className="tasks-core-card flex flex-col gap-3" data-testid="task-brief-section">
+              <div className="tasks-core-section-title mb-0">
+                <span>{t("tasks-core.section_brief")}</span>
+                {task.brief?.expect_minutes ? (
+                  <span className="font-normal text-ink-3">
+                    {t("tasks-core.brief_expect")}: {t("tasks-core.brief_expect_minutes", { minutes: task.brief.expect_minutes })}
+                  </span>
+                ) : null}
+              </div>
+
+              {task.brief?.goal && (
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_goal")}</span>
+                  <p className="text-meta text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{task.brief.goal}</p>
+                </div>
+              )}
+
+              {task.brief?.out_of_bounds && task.brief.out_of_bounds.length > 0 && (
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_out_of_bounds")}</span>
+                  <ul className="list-disc pl-4 text-tree-row text-ink-2">
+                    {task.brief.out_of_bounds.map((item, idx) => (
+                      <li key={idx} className="[overflow-wrap:anywhere]">{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {criteria.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_criteria")}</span>
+                  <ul className="flex flex-col gap-2">
+                    {criteria.map((c, idx) => (
+                      <li key={idx} className="flex flex-col gap-1 rounded-lg bg-inset px-3 py-2">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <span className="min-w-0 flex-1 text-meta text-ink [overflow-wrap:anywhere]">{c.criterion}</span>
+                          <span className="tasks-core-pill" data-tone={criterionStateTone(c.state)}>
+                            {criterionStateLabel(c.state)}
+                          </span>
+                        </div>
+                        {c.evidence && (
+                          <p className="text-label text-ink-2 [overflow-wrap:anywhere]">{c.evidence}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {rounds.length > 0 && (
+                <details className="rounded-lg bg-inset px-3 py-2">
+                  <summary className="cursor-pointer text-tree-row font-medium text-ink-2">
+                    {t("tasks-core.brief_rounds", { count: rounds.length })}
+                  </summary>
+                  <ul className="mt-2 flex flex-col gap-1.5">
+                    {rounds.map((r, idx) => (
+                      <li key={idx} className="flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-1.5 text-label text-ink-2">
+                        <span className="font-medium text-ink">
+                          {t("tasks-core.round_label", { round: r.round ?? idx + 1 })}
+                          {r.verdict ? ` · ${r.verdict}` : r.status ? ` · ${r.status}` : ""}
+                        </span>
+                        <span className="text-ink-3 tabular-nums">
+                          {r.estimate_minutes ? t("tasks-core.brief_expect_minutes", { minutes: r.estimate_minutes }) : ""}
+                          {r.at ? ` · ${formatDate(r.at)}` : ""}
+                        </span>
+                        {(r.summary || r.note) && (
+                          <p className="w-full text-ink-2 [overflow-wrap:anywhere]">{r.summary || r.note}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </section>
+          )}
+
+          {/* Loop 3 (part C): Recorded Decisions */}
+          <section className="tasks-core-card flex flex-col gap-2.5" data-testid="task-decisions-section">
+            <div className="tasks-core-section-title mb-0">
+              <span>{t("tasks-core.section_decisions")}</span>
+              {canWrite && (
+                <Button tone="quiet" size="sm" icon="plus" onClick={() => setDecisionFormOpen((v) => !v)}>
+                  {t("tasks-core.decision_add")}
+                </Button>
+              )}
+            </div>
+
+            {decisionFormOpen && canWrite && (
+              <form onSubmit={submitDecision} className="flex flex-col gap-2 rounded-lg bg-inset p-3">
+                <input
+                  type="text"
+                  value={decisionQuestion}
+                  placeholder={t("tasks-core.decision_question_placeholder")}
+                  onChange={(e) => setDecisionQuestion(e.target.value)}
+                  className="tasks-core-input"
+                  required
+                />
+                <input
+                  type="text"
+                  value={decisionChoice}
+                  placeholder={t("tasks-core.decision_choice_placeholder")}
+                  onChange={(e) => setDecisionChoice(e.target.value)}
+                  className="tasks-core-input"
+                  required
+                />
+                <input
+                  type="text"
+                  value={decisionReason}
+                  placeholder={t("tasks-core.decision_reason_placeholder")}
+                  onChange={(e) => setDecisionReason(e.target.value)}
+                  className="tasks-core-input"
+                />
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button tone="quiet" size="sm" onClick={() => setDecisionFormOpen(false)}>
+                    {t("tasks-core.cancel")}
+                  </Button>
+                  <Button tone="primary" size="sm" type="submit" busy={busyAction === "record-decision"}>
+                    {t("tasks-core.save")}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {decisions.length === 0 ? (
+              <p className="text-tree-row text-ink-3">{t("tasks-core.decisions_empty")}</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {decisions.map((d) => (
+                  <li key={d.id} className="flex flex-col gap-0.5 rounded-lg bg-inset px-3 py-2">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="text-tree-row font-medium text-ink [overflow-wrap:anywhere]">{d.question}</span>
+                      <span className="text-submeta text-ink-3 tabular-nums">{ago(d.created_at) || formatDate(d.created_at)}</span>
+                    </div>
+                    <p className="text-meta text-ink [overflow-wrap:anywhere]">{d.choice}</p>
+                    {d.reason && <p className="text-label text-ink-2 [overflow-wrap:anywhere]">{d.reason}</p>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* Loop 4 (part A): Execution Gates */}
+          <section className="tasks-core-card flex flex-col gap-2.5" data-testid="task-gates-section">
+            <div className="tasks-core-section-title mb-0">
+              <span>{t("tasks-core.section_gates")}</span>
+              {canWrite && !terminal && (
+                <Button tone="quiet" size="sm" icon="plus" onClick={() => setGateFormOpen((v) => !v)}>
+                  {t("tasks-core.gate_add")}
+                </Button>
+              )}
+            </div>
+
+            {gateFormOpen && canWrite && (
+              <form onSubmit={submitGate} className="flex flex-col gap-2 rounded-lg bg-inset p-3">
+                <div className="flex flex-wrap gap-2">
+                  {TASK_GATE_KINDS.map((kind) => (
+                    <Button
+                      key={kind}
+                      tone={gateKind === kind ? "primary" : "secondary"}
+                      size="sm"
+                      onClick={() => setGateKind(kind)}
+                    >
+                      {gateKindLabel(kind)}
+                    </Button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={gateTarget}
+                  placeholder={t("tasks-core.gate_target_placeholder")}
+                  onChange={(e) => setGateTarget(e.target.value)}
+                  className="tasks-core-input"
+                  required
+                />
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button tone="quiet" size="sm" onClick={() => setGateFormOpen(false)}>
+                    {t("tasks-core.cancel")}
+                  </Button>
+                  <Button tone="primary" size="sm" type="submit" busy={busyAction === "add-gate"}>
+                    {t("tasks-core.save")}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {gates.length === 0 ? (
+              <p className="text-tree-row text-ink-3">{t("tasks-core.gates_empty")}</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {gates.map((g) => (
+                  <li key={g.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2">
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="tasks-core-pill" data-tone={gateStateTone(g.state)}>
+                          {gateStateLabel(g.state)}
+                        </span>
+                        <span className="text-tree-row font-medium text-ink">{gateKindLabel(g.kind)}</span>
+                        <span className="text-submeta text-ink-3">{t("tasks-core.gate_epoch", { epoch: g.edge_epoch })}</span>
+                      </div>
+                      <span className="truncate text-tree-row text-ink-2" title={g.target}>{g.target}</span>
+                    </div>
+                    {canWrite && g.state === "active" && (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          tone="secondary"
+                          size="sm"
+                          busy={busyAction === `sat:${g.id}`}
+                          onClick={() =>
+                            void runAction(`sat:${g.id}`, async () => {
+                              await satisfyTaskGate(task.id, g.id, targetManager);
+                              toast(t("tasks-core.gate_satisfied"), "ok");
+                              onMutated?.();
+                              reload();
+                            })
+                          }
+                        >
+                          {t("tasks-core.gate_satisfy")}
+                        </Button>
+                        <Button
+                          tone="quiet"
+                          size="sm"
+                          busy={busyAction === `rmg:${g.id}`}
+                          onClick={() =>
+                            void runAction(`rmg:${g.id}`, async () => {
+                              await removeTaskGate(task.id, g.id, targetManager);
+                              toast(t("tasks-core.gate_removed"), "ok");
+                              onMutated?.();
+                              reload();
+                            })
+                          }
+                        >
+                          {t("tasks-core.gate_remove")}
+                        </Button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* Loop 4 (part B): Generic External Links (delivery / reference / context) */}
+          <section className="tasks-core-card flex flex-col gap-2.5" data-testid="task-links-section">
+            <div className="tasks-core-section-title mb-0">
+              <span>{t("tasks-core.section_links")}</span>
+              {canWrite && (
+                <Button tone="quiet" size="sm" icon="plus" onClick={() => setLinkFormOpen((v) => !v)}>
+                  {t("tasks-core.link_add")}
+                </Button>
+              )}
+            </div>
+
+            {linkFormOpen && canWrite && (
+              <form onSubmit={submitLink} className="flex flex-col gap-2 rounded-lg bg-inset p-3">
+                <div className="flex flex-wrap gap-2">
+                  {TASK_LINK_ROLES.map((role) => (
+                    <Button
+                      key={role}
+                      tone={linkRole === role ? "primary" : "secondary"}
+                      size="sm"
+                      onClick={() => setLinkRole(role)}
+                    >
+                      {linkRoleLabel(role)}
+                    </Button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={linkKind}
+                    placeholder={t("tasks-core.link_kind_placeholder")}
+                    onChange={(e) => setLinkKind(e.target.value)}
+                    className="tasks-core-input"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={linkRef}
+                    placeholder={t("tasks-core.link_ref_placeholder")}
+                    onChange={(e) => setLinkRef(e.target.value)}
+                    className="tasks-core-input"
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={linkLabel}
+                    placeholder={t("tasks-core.link_label_placeholder")}
+                    onChange={(e) => setLinkLabel(e.target.value)}
+                    className="tasks-core-input"
+                  />
+                  <input
+                    type="url"
+                    value={linkUrl}
+                    placeholder={t("tasks-core.link_url_placeholder")}
+                    onChange={(e) => setLinkUrl(e.target.value)}
+                    className="tasks-core-input"
+                  />
+                </div>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button tone="quiet" size="sm" onClick={() => setLinkFormOpen(false)}>
+                    {t("tasks-core.cancel")}
+                  </Button>
+                  <Button tone="primary" size="sm" type="submit" busy={busyAction === "add-link"}>
+                    {t("tasks-core.save")}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {links.length === 0 ? (
+              <p className="text-tree-row text-ink-3">{t("tasks-core.links_empty")}</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {links.map((lk) => {
+                  const safeUrl = safeWebURL(lk.url);
+                  return (
+                  <li key={lk.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2" data-link-role={lk.role}>
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="tasks-core-pill" data-tone={linkRoleTone(lk.role)}>
+                          {linkRoleLabel(lk.role)}
+                        </span>
+                        {lk.role === "delivery" && lk.delivery_state && (
+                          <span className="tasks-core-pill" data-tone="muted">
+                            {lk.delivery_state}
+                          </span>
+                        )}
+                        <span className="truncate text-meta font-medium text-ink">
+                          {lk.label?.trim() || lk.external_ref}
+                        </span>
+                      </div>
+                      <span className="truncate text-submeta text-ink-3">
+                        {lk.kind} · {lk.external_ref}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {safeUrl && (
+                        <Button tone="quiet" size="sm" icon="external" href={safeUrl}>
+                          {t("tasks-core.link_open")}
+                        </Button>
+                      )}
+                      {canWrite && (
+                        <Button
+                          tone="quiet"
+                          size="sm"
+                          busy={busyAction === `rml:${lk.id}`}
+                          onClick={() =>
+                            void runAction(`rml:${lk.id}`, async () => {
+                              await removeTaskLink(task.id, lk.id, targetManager);
+                              toast(t("tasks-core.link_removed"), "ok");
+                              onMutated?.();
+                              reload();
+                            })
+                          }
+                        >
+                          {t("tasks-core.link_remove")}
+                        </Button>
+                      )}
+                    </div>
+                  </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* Loop 4 (part C): Private Image Attachments */}
+          {task.images && task.images.length > 0 && (
+            <TaskImagesStrip
+              taskId={task.id}
+              manager={task.manager || effectiveManager}
+              images={task.images}
+              owner={owner}
+            />
+          )}
+
+          {/* Loop 5 (part A): Linked Agents */}
+          <section className="tasks-core-card flex flex-col gap-2.5" data-testid="task-agents-section">
+            <div className="tasks-core-section-title mb-0">
+              <span>{t("tasks-core.section_agents")}</span>
+              {task.agents.length > 0 && (
+                <span className="font-normal text-ink-3">
+                  {t("tasks-core.agent_count", { count: task.agents.length })}
+                </span>
+              )}
+            </div>
+
+            {task.agents.length === 0 ? (
+              <p className="text-tree-row text-ink-3">{t("tasks-core.agents_empty")}</p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {task.agents.map((ag) => {
+                  const released = Boolean(ag.released_at || ag.dismissed_at);
+                  return (
+                    <li
+                      key={`${ag.machine_id}/${ag.session_id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Icon name="agent" size={14} className="shrink-0 text-ink-2" />
+                          <span className="truncate text-meta font-medium text-ink">
+                            {ag.title?.trim() || ag.session_id}
+                          </span>
+                          <span className="tasks-core-pill" data-tone={released ? "muted" : "green"}>
+                            {released ? t("tasks-core.agent_released") : t("tasks-core.agent_active")}
+                          </span>
+                        </div>
+                        <span className="truncate text-submeta text-ink-3">
+                          {[ag.machine_id, ag.agent, ago(ag.linked_at)].filter(Boolean).join(" · ")}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          tone="secondary"
+                          size="sm"
+                          icon="arrowUpRight"
+                          onClick={() => openAgentSession(ag)}
+                        >
+                          {t("tasks-core.agent_open")}
+                        </Button>
+                        {canWrite && (
+                          <Button
+                            tone="quiet"
+                            size="sm"
+                            busy={busyAction === `ub:${ag.machine_id}/${ag.session_id}`}
+                            onClick={() =>
+                              void runAction(`ub:${ag.machine_id}/${ag.session_id}`, async () => {
+                                await unbindTaskAgent(task.id, ag.machine_id, ag.session_id, targetManager);
+                                toast(t("tasks-core.agent_unlinked"), "ok");
+                                onMutated?.();
+                                reload();
+                              })
+                            }
+                          >
+                            {t("tasks-core.agent_unbind")}
+                          </Button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* Loop 5 (part B): External Run state */}
+          <section className="tasks-core-card flex flex-col gap-2.5" data-testid="task-external-run-section">
+            <div className="tasks-core-section-title mb-0">
+              <span>{t("tasks-core.section_external_run")}</span>
+              {canWrite && (
+                <div className="flex items-center gap-1.5">
+                  <Button tone="quiet" size="sm" icon="pencil" onClick={openExternalRunEditor}>
+                    {t("tasks-core.external_run_edit")}
+                  </Button>
+                  {task.external_run && (
+                    <Button
+                      tone="quiet"
+                      size="sm"
+                      busy={busyAction === "clear-ext"}
+                      onClick={() =>
+                        void runAction("clear-ext", async () => {
+                          const reply = await clearTaskExternalRun(task.id, targetManager);
+                          applyTaskWrittenToCache(reply.task);
+                          toast(t("tasks-core.external_run_cleared"), "ok");
+                          onMutated?.();
+                          reload();
+                        })
+                      }
+                    >
+                      {t("tasks-core.external_run_clear")}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {extRunFormOpen && canWrite && (
+              <form onSubmit={submitExternalRun} className="flex flex-col gap-2 rounded-lg bg-inset p-3">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={extSource}
+                    placeholder={t("tasks-core.external_run_source_placeholder")}
+                    onChange={(e) => setExtSource(e.target.value)}
+                    className="tasks-core-input"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={extRunId}
+                    placeholder={t("tasks-core.external_run_id_placeholder")}
+                    onChange={(e) => setExtRunId(e.target.value)}
+                    className="tasks-core-input"
+                    required
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {TASK_EXTERNAL_RUN_STATUSES.map((st) => (
+                    <Button
+                      key={st}
+                      tone={extStatus === st ? "primary" : "secondary"}
+                      size="sm"
+                      onClick={() => setExtStatus(st)}
+                    >
+                      {externalRunStatusLabel(st)}
+                    </Button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={extSummary}
+                    placeholder={t("tasks-core.external_run_summary_placeholder")}
+                    onChange={(e) => setExtSummary(e.target.value)}
+                    className="tasks-core-input"
+                  />
+                  <input
+                    type="url"
+                    value={extUrl}
+                    placeholder={t("tasks-core.external_run_url_placeholder")}
+                    onChange={(e) => setExtUrl(e.target.value)}
+                    className="tasks-core-input"
+                  />
+                </div>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button tone="quiet" size="sm" onClick={() => setExtRunFormOpen(false)}>
+                    {t("tasks-core.cancel")}
+                  </Button>
+                  <Button tone="primary" size="sm" type="submit" busy={busyAction === "put-external-run"}>
+                    {t("tasks-core.save")}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {!task.external_run ? (
+              <p className="text-tree-row text-ink-3">{t("tasks-core.external_run_empty")}</p>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="tasks-core-pill" data-tone={externalRunTone(task.external_run.status)}>
+                      {externalRunStatusLabel(task.external_run.status)}
+                    </span>
+                    <span className="truncate text-meta font-medium text-ink">
+                      {task.external_run.source} / {task.external_run.run_id}
+                    </span>
+                  </div>
+                  {task.external_run.summary && (
+                    <p className="text-tree-row text-ink-2 [overflow-wrap:anywhere]">{task.external_run.summary}</p>
+                  )}
+                  <span className="text-submeta text-ink-3 tabular-nums">
+                    {t("tasks-core.meta_updated", { time: ago(task.external_run.updated_at) || formatDate(task.external_run.updated_at) })}
+                  </span>
+                </div>
+                {(() => {
+                  const safeRunUrl = safeWebURL(task.external_run.url);
+                  return safeRunUrl ? (
+                    <Button tone="quiet" size="sm" icon="external" href={safeRunUrl}>
+                      {t("tasks-core.link_open")}
+                    </Button>
+                  ) : null;
+                })()}
+              </div>
+            )}
+          </section>
+
+          {/* Loop 4 (part D): Lifecycle Timeline with cause_ref */}
+          <section className="tasks-core-card flex flex-col gap-2" data-testid="task-timeline-section">
+            <div className="tasks-core-section-title mb-0">
+              <span>{t("tasks-core.section_timeline")}</span>
+            </div>
+            {events.length === 0 ? (
+              <p className="text-tree-row text-ink-3">{t("tasks-core.timeline_empty")}</p>
+            ) : (
+              <ol className="flex flex-col">
+                {events.map((ev, idx) => (
+                  <li key={`${ev.kind}-${ev.at}-${idx}`} className="tasks-core-timeline-item">
+                    <span className="tasks-core-timeline-dot" data-kind={ev.kind} aria-hidden="true" />
+                    <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-meta font-medium text-ink">{eventLabel(ev.kind)}</span>
+                        {ev.cause_ref && (
+                          <span className="tasks-core-pill" data-tone="muted" data-cause-kind={ev.cause_ref.kind}>
+                            {causeLabel(ev.cause_ref.kind)}: {ev.cause_ref.id}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-submeta text-ink-3 tabular-nums">
+                        {formatDate(ev.at, { dateStyle: "medium", timeStyle: "short" })}
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </section>
+        </div>
+      </div>
+
+      {/* Confirmation Dialog for permanent deletion (never window.confirm) */}
+      <Dialog
+        open={deleteDialogOpen}
+        onClose={() => setDeleteDialogOpen(false)}
+        title={t("tasks-core.delete_confirm_title")}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button tone="secondary" onClick={() => setDeleteDialogOpen(false)}>
+              {t("tasks-core.cancel")}
+            </Button>
+            <Button tone="danger" busy={busyAction === "delete"} onClick={confirmDelete}>
+              {t("tasks-core.action_delete")}
+            </Button>
+          </div>
+        }
+      >
+        <p className={cx("text-meta leading-relaxed text-ink-2 [overflow-wrap:anywhere]")}>
+          {t("tasks-core.delete_confirm_body", { title: task.title })}
+        </p>
+      </Dialog>
+    </div>
+  );
+}
