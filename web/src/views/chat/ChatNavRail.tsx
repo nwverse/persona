@@ -35,14 +35,24 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
   questionsOn: boolean; loading: boolean; busy?: string; retainedBusy?: boolean;
   highlightsOn?: boolean; drawerOpen?: boolean; onCloseDrawer?: () => void;
 }) {
+  const hasItems = (retained ?? items).length > 0;
   const revision = useMemo(() => userInputRevision(retained ?? items), [retained, items]);
-  const { scope, index, historyChanged, refresh } = useUserInputs(mid, sid, history, revision, !loading, reload, replaceEpoch, highlightsOn);
+  const { scope, index, invalidated, historyChanged, refresh } = useUserInputs(mid, sid, history, revision, !loading && hasItems, reload, replaceEpoch, highlightsOn);
+  const railStableKey = `${mid}/${sid}/${replaceEpoch ?? 0}/${highlightsOn ? 1 : 0}`;
+  const lastStableIndex = useRef<{ key: string; index: NonNullable<typeof index> } | null>(null);
+  const activeIndex = loading || !hasItems || invalidated ? null : index;
+  if (loading || !hasItems || invalidated) {
+    if (lastStableIndex.current?.key === railStableKey) lastStableIndex.current = null;
+  } else if (activeIndex) {
+    lastStableIndex.current = { key: railStableKey, index: activeIndex };
+  }
+  const effectiveIndex = activeIndex ?? (!loading && hasItems && !invalidated && lastStableIndex.current?.key === railStableKey ? lastStableIndex.current.index : null);
   const inputIndex = useMemo(() => {
-    if (!index || stretchStart === undefined) return index;
+    if (!effectiveIndex || stretchStart === undefined) return effectiveIndex;
     // In A → B → A, previous stretches have their own rows and remain outside the live stretch's navigation.
-    const inputs = index.inputs.filter((input) => input.seq >= stretchStart);
-    return { ...index, total: inputs.length, inputs };
-  }, [index, stretchStart]);
+    const inputs = effectiveIndex.inputs.filter((input) => input.seq >= stretchStart);
+    return { ...effectiveIndex, total: inputs.length, inputs };
+  }, [effectiveIndex, stretchStart]);
   const live = useMemo(() => retained ? { items: retained, lines: chatLines(retained) } : undefined, [retained]);
   const markLines = useMemo(() => {
     if (!live) return lines;
@@ -78,16 +88,17 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
     if (!highlightsOn) return baseTicks;
     return overlayLocalHighlights(baseTicks, markLines, overlayItems, mid, sid, starredRows, interactions);
   }, [highlightsOn, baseTicks, markLines, overlayItems, mid, sid, starredRows, interactions]);
-  const { loadPreview, previewAt } = useInputPreviews(mid, sid, scope, inputIndex, ticks, historyChanged, highlightsOn);
+  const staleHistory = Boolean(history && inputIndex?.history && inputIndex.history !== history);
+  const { loadPreview, previewAt } = useInputPreviews(mid, sid, scope, staleHistory ? index : inputIndex, ticks, historyChanged, highlightsOn);
   const [marks, setMarks] = useState<ReadonlyMap<string, QuestionMark>>();
   const questionOpened = useRef<((id: string) => void) | undefined>(undefined);
   const setOpened = useCallback((callback: ((id: string) => void) | undefined) => { questionOpened.current = callback; }, []);
   const openQuestion = useCallback(async (id: string) => {
-    const input = inputIndex?.inputs.find((item) => id === `seg:${item.id}`);
+    const input = inputIndex && !staleHistory ? inputIndex.inputs.find((item) => id === `seg:${item.id}`) : undefined;
     if (await onJump(id, input && inputIndex ? { input, history: inputIndex.history, historyChanged } : undefined)) {
       questionOpened.current?.(id);
     }
-  }, [onJump, inputIndex, historyChanged]);
+  }, [onJump, inputIndex, staleHistory, historyChanged]);
   const turnStar = useMemo(() => {
     if (!highlightsOn || !hubCanStar || !chat) return undefined;
     return (tick: (typeof ticks)[number], nextTickSeq?: number): TurnStarControl | undefined =>
@@ -100,7 +111,7 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
           <QuestionMarksHost mid={mid} sid={sid} on={!loading} lines={markLines} busy={lastBusy} ticks={ticks} scroller={scroller} onMarks={setMarks} onOpened={setOpened} />
         </Suspense>
       )}
-      {Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={scope} marks={marks}
+      {Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={`${mid}/${sid}/${replaceEpoch ?? 0}`} marks={marks}
         highlights={highlightsOn} onPreview={loadPreview} previewAt={previewAt} turnStar={turnStar} />}
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>

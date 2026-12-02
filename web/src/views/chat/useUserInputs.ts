@@ -16,7 +16,7 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
     refresh();
     reloadNow.current?.();
   }, []);
-  const [state, setState] = useState<{ scope: string; index: UserInputIndex } | null>(null);
+  const [state, setState] = useState<{ scope: string; index: UserInputIndex | null } | null>(null);
   useEffect(() => {
     if (!enabled || !highlights) return;
     const offStarred = onHubEvent("assistant_starred", () => refresh());
@@ -57,7 +57,7 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
         if (scopeNow.current !== scope) return;
         if (history && index.history && index.history !== history) {
           // A complete scan can discover a historical rewrite outside the tail. Refresh bodies before accepting it.
-          setState(null);
+          setState({ scope, index: null });
           reloadNow.current?.();
           return;
         }
@@ -78,5 +78,11 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
     load();
     return () => { alive = false; finish("aborted"); ctl.abort(); window.clearTimeout(timer); };
   }, [mid, sid, history, newestInput, enabled, scope, highlights]);
-  return { scope, index: enabled && state?.scope === scope ? state.index : null, historyChanged, refresh };
+  return {
+    scope,
+    index: enabled && state?.scope === scope ? state.index : null,
+    invalidated: enabled && state?.scope === scope && state.index === null,
+    historyChanged,
+    refresh,
+  };
 }
