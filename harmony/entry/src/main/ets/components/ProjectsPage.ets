@@ -713,7 +713,7 @@ export struct ProjectsPage {
   @Builder headerLine(line:ProjectLine) {
     Row({space:8}) {
       if (line.kind === 'host') {
-        Stack() { SymbolGlyph(Symbols.device).fontSize('17vp').fontColor([Colors.ink]) }.width(29).height(29).backgroundColor(Colors.surface).borderRadius(Tokens.radiusControl)
+        Stack() { SymbolGlyph(Symbols.machine).fontSize('17vp').fontColor([Colors.ink]) }.width(29).height(29).backgroundColor(Colors.surface).borderRadius(Tokens.radiusControl)
         Column({ space: 3 }) {
           Text(line.project.machine).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
             .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).id('projects.host_name')
@@ -907,7 +907,7 @@ export struct ProjectsPage {
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(5)}}) {
           Button({type:ButtonType.Capsule}) {
             Row({space:6}) {
-              SymbolGlyph(Symbols.device).fontSize(String(19*this.spaceCaptionScale(13))+'vp').fontColor([Colors.link])
+              SymbolGlyph(Symbols.machine).fontSize(String(19*this.spaceCaptionScale(13))+'vp').fontColor([Colors.link])
                 .width(22.5*this.spaceCaptionScale(13)).height(15.5*this.spaceCaptionScale(13))
               Text(tree.machineTitle).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(600).fontColor(Colors.link).maxLines(2)
               SymbolGlyph(Symbols.expand).fontSize(String(11*this.spaceCaptionScale(12))+'vp').fontColor([Colors.link])

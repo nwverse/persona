@@ -66,7 +66,6 @@ import { IMAGE_LIMIT_CODE } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
 import { canResendFailedTurn, compactResendSupport, failedTurnToResend, isImageLimitError, resolveFailedTurnPayload, type OutgoingPayload } from "../../lib/compact-resend";
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../lib/main-clear";
-import { PendingCards } from "./Interactions";
 import { splitTurnAsks } from "../../lib/turn-asks";
 import { focusedCard, focusedFirst } from "../../lib/card-focus";
 import { COMPOSER_INPUT, lostWith } from "../../lib/dock-focus";
@@ -75,6 +74,9 @@ import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
 import { AWAIT_MS, awaitingTurn, COMMAND_DOCK_MAX, DOCK_MAX, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
+// The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
+// they load with a chat's first card, drawn the moment their chunk is in.
+const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { switchRefused } from "../../lib/session-models";
@@ -451,6 +453,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // The main conversation is always Persona (#1313): not its first message, the node's title for it.
   const assistantInfo = useStore((s) => s.assistant);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  // a card waiting anywhere: its chunk comes now, so the chat it is in draws it at once
+  const anyCard = useStore((s) => s.interactions.length > 0);
+  useEffect(() => {
+    if (anyCard) void PendingCards.preload().catch(() => {});
+  }, [anyCard]);
   const mainConversation = assistantInfo?.main;
   const isMain = Boolean(assistant && (mainCache || sid === mainConversation));
   // Full Agent pages and non-main Persona conversations may offer a way back; side panels, Team panels and the main chat do not.
@@ -2828,18 +2835,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const trayAsks = useMemo(() => (assistant ? splitTurnAsks(interactions, mid, sid).rest : interactions), [assistant, interactions, mid, sid]);
   const actionBarAsks = useMemo(() => (isMain ? docked : trayAsks).filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [isMain, docked, trayAsks, taskDecisionKeys]);
   const commandInSlot = stacked.some((request) => request.id === commandReveal?.id);
-  const pendingCards = (
-    <PendingCards
+  const answeredHere = teamShown || sideShown || subagentShown ? answered.filter((a) => !elsewhere(a.ix)) : answered;
+  const delegatedHere = teamShown || sideShown || subagentShown ? delegated.filter((d) => !elsewhere(d.ix)) : delegated;
+  const pendingCards = (stacked.length > 0 || answeredHere.length > 0 || delegatedHere.length > 0) && (
+    <Suspense fallback={null}><PendingCards
       interactions={focusedFirst(stacked, commandInSlot ? commandReveal?.id : focusedCard())}
-      answered={teamShown || sideShown || subagentShown ? answered.filter((a) => !elsewhere(a.ix)) : answered}
-      delegated={teamShown || sideShown || subagentShown ? delegated.filter((d) => !elsewhere(d.ix)) : delegated}
+      answered={answeredHere}
+      delegated={delegatedHere}
       offerNext={inPage && !assistant ? { mid, sid } : undefined}
       narrow={compactDock}
       short={short && !cardField}
       keyboard={keyboard}
       reveal={commandInSlot && commandReveal?.pending === true}
       onDismissKeyboard={() => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur()}
-    />
+    /></Suspense>
   );
 
   const overviewId = useId();

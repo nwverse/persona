@@ -333,6 +333,9 @@ have a usable launcher, and can host its workspace. It reserves a slot on the al
 The check and reservation share one critical section (`claimIfAllowed`), so concurrent starts cannot take the same
 last slot. The task holds its claim until its Agent links to the to-do or the start fails. An `agent_start` call holds
 its claim across its start attempt. Moving computers does not free a direction or launcher group slot.
+If the search runs out of alternatives and a blocked computer satisfies the workspace, launcher and admission checks,
+placement rechecks the highest-ranked such computer and returns its active scheduler block as HTTP 422 with one audit entry.
+An explicitly justified force can override the block and is audited on the selected computer.
 
 The manager keeps each decision in `agent_placements`, including the requested machine, candidates, filter keys and
 readings, scores used to pick an alternative, choice and built-in policy version. A queued attempt has no bound machine.
