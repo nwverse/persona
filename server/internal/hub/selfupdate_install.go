@@ -459,6 +459,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
+		adoption = p // cleanup must carry the same attempt ID as the bound development journal
 		pauseCtx, cancel := context.WithTimeout(context.Background(), developmentQuiesceWait)
 		paused = true // even on a drain timeout, rollback must release the admission gate
 		err := u.h.quiesce.pause(pauseCtx)
