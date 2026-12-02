@@ -49,6 +49,9 @@ var workGuideTools = []string{
 	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_tags_set", "conversation_new",
 	"conversation_send", "conversation_archive", "conversation_unarchive", "repositories_list", "repository_get",
 	"repository_add", "todo_repositories_get", "todo_repositories_set", "todo_repository_links_add", "todo_repository_links_set",
+	// Agent-to-Agent: a conversation in a space hands work to its own Agents with a2a_sessions (presets) and a2a_send
+	// (persona-work's delegate.md); listed only where the session gets them (sessionMCPToolsVisible).
+	"a2a_sessions", "a2a_send", "a2a_get", "a2a_cancel", "a2a_read", "a2a_report",
 }
 
 // withToolLoading is a conversation's tools with DeferLoading set by the manager alone, whatever the list came with (a

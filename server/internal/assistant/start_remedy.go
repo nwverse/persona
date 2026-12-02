@@ -415,6 +415,7 @@ func (s *Service) toolTaskRetry(ctx context.Context, self string, args json.RawM
 		}
 		t.RetryFromAgent, t.RetryFromAllowAll = pt.RetryFromAgent, pt.RetryFromAllowAll
 		t.Start.Attempt, t.Start.By, t.Start.At = attempt, "assistant", time.Now().UTC()
+		t.WorkspaceError = nil
 		t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", nil, nil
 	}); err != nil {
 		s.endTaskStart(todo.ID, st, proto.Session{})

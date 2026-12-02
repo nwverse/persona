@@ -2685,6 +2685,12 @@ RUNS = sorted([
     run("run_morning_3", "routine", "morning", "早报", prev_at("09:00", WEEKDAYS, back=3), "ok", machine_id="server", session_id=ASK2),
     run("run_morning_4", "routine", "morning", "早报", prev_at("09:00", WEEKDAYS, back=4), "ok", machine_id="server", session_id=ASK2),
 ], key=lambda r: r["at"], reverse=True)
+# MOCK_QUIET_RUN=1 (#20495, docs/assistant/assistant.md "Nothing to report (#20495)"): the last patrol but one ended as
+# nothing to report, as the run history shows it.
+if os.environ.get("MOCK_QUIET_RUN") == "1":
+    for _r in RUNS:
+        if _r["id"] == "run_patrol_1":
+            _r.update(quiet=True, summary="各项目都正常，没有新的问题")
 if os.environ.get("MOCK_SCHEDULE") == "empty":
     SCHEDULE[:], RUNS[:] = [], []
 SCHEDULE_START = copy.deepcopy({"schedule": SCHEDULE, "runs": RUNS})  # a dict, so scripts/android.sh anonymises it too
@@ -8023,7 +8029,7 @@ def recordings_route_locked(h, method, p):
     if not isinstance(body, dict): return h.send_json({"error": "invalid recording"}, 400) or True
     kind = recording_kind(body)  # unknown is a 400, as the hub's clean()
     if type(body.get("revision")) is not int or body["revision"] <= 0 or not body.get("started_at") \
-            or body.get("device") not in ("phone", "watch") or kind is None:
+            or body.get("device") not in ("phone", "watch", "computer") or kind is None:
         return h.send_json({"error": "参数不对"}, 400) or True
     have = RECORDINGS.get(rid)
     if have and (have.get("kind") == "day") != (kind == "day"):

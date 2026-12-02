@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -232,9 +233,10 @@ func (s *Service) ownerResultArchivedInteractionPending(machine, session string)
 
 func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent proto.Session, turn taskTurn) turnClose {
 	var page historyPage
-	if agent.Starting || s.call(ctx, agent.MachineID, DeviceSessionItems, map[string]any{
+	meta := &historyPageMeta{}
+	if agent.Starting || s.call(withHistoryPageMeta(ctx, meta), agent.MachineID, DeviceSessionItems, map[string]any{
 		"session_id": agent.SessionID, "turns": 1, "lazy_images": true,
-	}, &page) != nil || page.Partial {
+	}, &page) != nil || !ownerResultPageUsable(page, meta, false) {
 		return turnClose{}
 	}
 	_, items := splitLastTurn(page.Items)
@@ -265,7 +267,9 @@ func (s *Service) ownerResultHistory(ctx context.Context, machine, conversation 
 			historyPage
 			MoreBefore bool `json:"more_before"`
 		}
-		if err := s.call(ctx, machine, DeviceSessionItems, params, &page); err != nil || page.Partial || len(page.Items) == 0 {
+		meta := &historyPageMeta{}
+		if err := s.call(withHistoryPageMeta(ctx, meta), machine, DeviceSessionItems, params, &page); err != nil ||
+			!ownerResultPageUsable(page.historyPage, meta, true) || len(page.Items) == 0 {
 			break
 		}
 		if before > 0 && page.History != history {
@@ -284,6 +288,62 @@ func (s *Service) ownerResultHistory(ctx context.Context, machine, conversation 
 		before = first
 	}
 	return replyID, supervising
+}
+
+// ownerResultPageUsable accepts a fresh, coverage-complete durable history page whose
+// Partial flag comes solely from truncated payloads that cannot affect reply, round, or
+// turn-boundary classification. Real coverage gaps, offline/fallback snapshots, external
+// partial responses, and truncated text/boundary/supervision-tool items stay fail-closed.
+func ownerResultPageUsable(page historyPage, meta *historyPageMeta, checkSupervisionTools bool) bool {
+	if !page.Partial {
+		return true
+	}
+	if page.Fallback || meta == nil || !meta.observed || meta.coveragePartial || !meta.payloadIncomplete {
+		return false
+	}
+	var uses map[string]proto.Item
+	if checkSupervisionTools {
+		uses = make(map[string]proto.Item)
+		for _, it := range page.Items {
+			if it.Kind == proto.KindToolUse && it.ToolUseID != "" {
+				uses[it.ToolUseID] = it
+			}
+		}
+	}
+	for _, it := range page.Items {
+		if it.Stored == nil || it.Stored.Complete {
+			continue
+		}
+		if !ownerResultIncompleteItemSafe(it, uses, checkSupervisionTools) {
+			return false
+		}
+	}
+	return true
+}
+
+func ownerResultIncompleteItemSafe(it proto.Item, uses map[string]proto.Item, checkSupervisionTools bool) bool {
+	if it.Wake || it.SupervisionUser || it.Injected != nil || it.Fold != nil {
+		return false
+	}
+	switch it.Kind {
+	case proto.KindToolResult:
+		if !checkSupervisionTools || it.ToolUseID == "" {
+			return true
+		}
+		use, ok := uses[it.ToolUseID]
+		return ok && !transcript.IsSupervisionToolName(use.ToolName)
+	case proto.KindToolUse:
+		if !checkSupervisionTools {
+			return true
+		}
+		return !transcript.IsSupervisionToolName(it.ToolName)
+	case proto.KindThinking:
+		return true
+	case proto.KindImage, proto.KindVisualization:
+		return it.FullSize == 0 && it.Stored != nil && it.Stored.SourceBytes <= conversationlog.MaxItemBytes
+	default:
+		return false
+	}
 }
 
 func (d *ownerResultDelivery) messageID() string {

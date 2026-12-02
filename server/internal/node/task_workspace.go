@@ -113,6 +113,17 @@ func (e *workspaceExecutor) owned(path string) bool {
 	id, err := workspaceFileID(path)
 	return err == nil && e.journal.Identities[path] != "" && id == e.journal.Identities[path] && workspaceNoLinks(path) == nil
 }
+func (e *workspaceExecutor) ownershipProblem(path string) string {
+	if e.owned(path) {
+		return ""
+	}
+	if e.journal.Identities[path] != "" && workspaceNoLinks(filepath.Dir(path)) == nil {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return "workspace_drift"
+		}
+	}
+	return "identity_mismatch"
+}
 func (e *workspaceExecutor) claimDir(path string) error {
 	if e.owned(path) {
 		return nil
@@ -537,9 +548,11 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 		if j.Launch != nil && j.Launch.SessionID == "" && j.Launch.ExpectedSessionID != "" {
 			e.observedLaunch(ctx)
 		}
-		if j.State == "ready" && !e.owned(j.Plan.RootPath) {
-			j.Error = taskworkspace.Failure("identity_mismatch", method, j.OperationID, "", j.Plan.RootPath)
-			return j.Record, nil
+		if j.State == "ready" {
+			if code := e.ownershipProblem(j.Plan.RootPath); code != "" {
+				j.Error = taskworkspace.Failure(code, method, j.OperationID, "", j.Plan.RootPath)
+				return j.Record, nil
+			}
 		}
 		for i := range j.Repositories {
 			r := &j.Repositories[i]
@@ -584,8 +597,8 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 		if j.State != "ready" || j.Cleanup != nil || !workspacenaming.ValidOperationID(req.UseID) {
 			return e.fail("not_ready", method, "", j.Plan.RootPath), nil
 		}
-		if !e.owned(j.Plan.RootPath) {
-			return e.fail("identity_mismatch", method, "", j.Plan.RootPath), nil
+		if code := e.ownershipProblem(j.Plan.RootPath); code != "" {
+			return e.fail(code, method, "", j.Plan.RootPath), nil
 		}
 		for i := range j.Repositories {
 			if code := e.inspect(ctx, &j.Repositories[i]); code != "" {

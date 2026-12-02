@@ -64,6 +64,7 @@ import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
 import { ShellLive } from "./core/ShellSlots";
+import { IncomingCallHost } from "./views/assistant/IncomingCallHost";
 import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
@@ -840,6 +841,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       {macBay && <MacBayTools bay={macBay} onSearch={() => openPalette("jump")} />}
       <SidebarRowHoverHost />
       <SidePanelHost />
+      {/* an urgent call ringing this page (#20818): nothing until one does */}
+      <IncomingCallHost />
       {paletteOpened && (
         <OverlayBoundary open={palette.open} onClose={closePalette}>
           <Suspense fallback={null}>

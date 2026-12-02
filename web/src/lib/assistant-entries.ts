@@ -3,6 +3,7 @@ import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./backg
 import { cardDismissed, cardFiled, cardSent, startFailure, type FeedItem, type TaskPlan } from "./feed";
 import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
+import { isFinishedCleared } from "./finished-cleared";
 import { finishedAt, hubNeedsYou, JUST_DONE_MS, openByView, supersededFailedStarts, triage } from "./todo-triage";
 import { activeSubtaskStatus, awaitsReview, dockAgents, heldDelivery, heldForSupervisor, isCancelled, isClosedForHistory, makeSessionLookup, openAsk, taskReviewDecisionAsk, todoRank, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { byTime } from "./times";
@@ -93,6 +94,8 @@ export interface AssistantEntriesInput {
   now?: number;
   /** Tasks the user brought back from shelved, by id: when (ms). */
   restored?: ReadonlyMap<string, number>;
+  /** Finished rows the user took off Finished with its ×, by id: when that completion finished (ms, lib/finished-cleared). */
+  clearedFinished?: ReadonlyMap<string, number>;
 }
 
 /** Task states that wait on the user: an agent asks, or its turn broke off on an error (a failed start is below). */
@@ -369,7 +372,8 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       const tr = triage(todo, lookup, now, input.restored?.get(todo.id) ?? 0, superseded.has(todo.id));
       const ended = finishedAt(todo, tr);
       const seenAt = Date.parse(todo.seen_at ?? "");
-      if ((tr.section === "just_done" || tr.section === "done") && status !== "failed" && todo.origin && ended > 0 && now - ended < JUST_DONE_MS) {
+      if ((tr.section === "just_done" || tr.section === "done") && status !== "failed" && todo.origin && ended > 0 && now - ended < JUST_DONE_MS &&
+        !isFinishedCleared(input.clearedFinished, todo.id, ended)) {
         // Closed and accepted work is already Done on the To-dos page (#5732); Finished has its own unseen marker.
         finished.push({ kind: "task", key, card, todo, status, fresh: Number.isNaN(seenAt) || seenAt < ended, at: ended });
       }

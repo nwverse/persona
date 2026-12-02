@@ -666,4 +666,94 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(revokeSpy).toHaveBeenCalledTimes(1);
     root = createRoot(host);
   });
+
+  it("drops unsafe URL schemes and userinfo URLs from task links and external run", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) {
+          return json({ id: "todo_xss_1", manager: "team-mgr", events: [] });
+        }
+        const detail = makeRichDetail({
+          id: "todo_xss_1",
+          title: "Untrusted links task",
+          images: [],
+          external_run: {
+            source: "ci",
+            run_id: "run-bad",
+            status: "running",
+            updated_at: "2026-12-01T10:25:00Z",
+            url: "javascript:alert(1)",
+          },
+        });
+        return json({
+          ...detail,
+          links: [
+            {
+              id: "lk_js",
+              kind: "doc",
+              external_ref: "bad-js",
+              role: "reference",
+              label: "JS Link",
+              url: "javascript:alert(1)",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_data",
+              kind: "doc",
+              external_ref: "bad-data",
+              role: "reference",
+              label: "Data Link",
+              url: "data:text/html,<script>alert(1)</script>",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_userinfo",
+              kind: "doc",
+              external_ref: "bad-userinfo",
+              role: "reference",
+              label: "Userinfo Link",
+              url: "https://user:pass@evil.example/secret",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_rel",
+              kind: "doc",
+              external_ref: "bad-rel",
+              role: "reference",
+              label: "Single Slash Bypass",
+              url: "https:/admin",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_ok",
+              kind: "github_pr",
+              external_ref: "example/repo#99",
+              role: "delivery",
+              delivery_state: "open",
+              label: "Safe PR",
+              url: " https://example.com/pr/99 ",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+          ],
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_xss_1" manager="team-mgr" />));
+    await flush();
+
+    const linksSection = host.querySelector('[data-testid="task-links-section"]')!;
+    const linkAnchors = [...linksSection.querySelectorAll("a")];
+    expect(linkAnchors.map((a) => a.getAttribute("href"))).toEqual(["https://example.com/pr/99"]);
+
+    const extSection = host.querySelector('[data-testid="task-external-run-section"]')!;
+    expect(extSection.querySelectorAll("a").length).toBe(0);
+  });
 });

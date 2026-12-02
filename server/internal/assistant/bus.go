@@ -922,7 +922,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			// A write is checked and counted under conversationWrites, which is never held across a node call
 			// (conversation_inflight.go).
 			if conversationWrite(p.Method) {
-				leave, err := s.admitConversationWrite(p.Params, check)
+				leave, err := s.admitConversationWrite(pre, p.Params, check)
 				if err != nil {
 					return nil, entryDeadline(pre, err)
 				}
