@@ -193,7 +193,39 @@ func (s *Service) announce(ix proto.Interaction) {
 	if s.handNonOwnerCard(ix) {
 		return
 	}
+	if !s.wasEscalated(context.Background(), ix) && s.holdUnroutedInternalAgentCard(ix, "route_unavailable") {
+		return
+	}
 	s.tell(ix)
+}
+
+// holdUnroutedInternalAgentCard keeps a non-six-class Agent card on the apps when no supervisor route can hold it.
+// Explicit owner-facing routes bypass this guard. A stale internal announcement also never becomes owner work.
+func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason string) bool {
+	if !s.unroutedInternalAgentCard(ix) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !s.internalAgentReviewExpected(ctx, ix) {
+		return false
+	}
+	src := s.inputCardSource(ix, false)
+	s.fleet.mu.Lock()
+	p := s.fleet.interactions[ix.ID]
+	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		s.fleet.mu.Unlock()
+		return true
+	}
+	p.route = nil
+	p.ix.Delegating = false
+	shown := p.ix
+	s.fleet.mu.Unlock()
+	s.show(shown)
+	s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{
+		"id": ix.ID, "source": src, "reason": reason,
+	})
+	return true
 }
 
 // ownerQuestionRingFor is how long a pushed owner-turn question still counts as that session's open ask after its
