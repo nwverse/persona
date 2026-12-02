@@ -2134,7 +2134,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Assistant-injected rounds are background model turns, not runtime background commands. Reuse the
   // transcript's source contract even while that round streams; a new owner input takes foreground control.
   const roundInput = segs.findLast((seg) => seg.user)?.user;
-  const backgroundRound = Boolean(assistant && outgoing === 0 && !awaiting &&
+  const backgroundRound = Boolean((assistant || session?.assistant) && outgoing === 0 && !awaiting &&
     (roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item))));
   // Also cover runtime background agents/workflows where backgroundTurn returns null while the hub still reports background-only state.
   const backgroundEnded =

@@ -6,7 +6,8 @@ Runtime background flags describe commands, workflows and subagents after a fore
 supervision round is itself a model turn, so those flags can remain absent while the transcript correctly folds it
 as background activity. Reuse its supervision source and `backgroundSource` for the latest input-bearing segment
 when presenting Send/Stop, including streamed background output. A new owner input must restore foreground controls. Test both empty and
-typed drafts, sending, and the transition back to an interruptible owner turn.
+typed drafts, sending, and the transition back to an interruptible owner turn. Include generic session routes:
+the session's Assistant identity is authoritative even when the page does not pass the `assistant` prop.
 
 ## Worktree creation must not require a secure context (#21315)
 

@@ -73,7 +73,7 @@ describe("Assistant background supervision composer (#21177)", () => {
     '<persona-context kind="message-source">{"kind":"supervision","title":"Background check"}</persona-context>\nCheck the fictional task.',
     // i18n-ignore: legacy supervision protocol fixture.
     '📋 督办：你派出去的任务有 2 个要你处理\n<persona-supervision level="triage" />\n这是 Persona 的督办消息\nCheck the fictional task.',
-  ])("shows Send for a background supervision round, including its streamed output (%#)", async (text) => {
+  ].flatMap((text) => [true, false].map((assistantPage) => ({ text, assistantPage }))))("shows Send for a background supervision round, including its streamed output (%#)", async ({ text, assistantPage }) => {
     const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
     captured.session = {
@@ -84,7 +84,7 @@ describe("Assistant background supervision composer (#21177)", () => {
     } as Session;
     transcript.items = [{ id: "bg#0", seq: 1, role: "user", kind: "text", text }];
     transcript.streaming = "Checking the fictional task";
-    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistantPage} />));
     await flush();
 
     expect(stopBtn()).toBeNull();
@@ -110,7 +110,7 @@ describe("Assistant background supervision composer (#21177)", () => {
     // The owner's next foreground turn remains interruptible even with background work present.
     transcript.items = [...transcript.items, { id: "owner#0", seq: 2, role: "user", kind: "text", text: "A new owner request" }];
     captured.session = { ...captured.session, background: [{ id: "task", kind: "monitor", description: "Background check", started_at: "2026-11-13T01:00:02Z" }] };
-    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistantPage} />));
     await flush();
     expect(stopBtn()).not.toBeNull();
     escapeKey();
