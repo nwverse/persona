@@ -69,6 +69,8 @@
   "replace_confirm": "End and Call",
   "live_on_call": "On call {time}",
   "live_back": "Back to Chat",
+  "on_call": "On call",
+  "pip": "Picture in Picture",
   "interrupt": "Interrupt the voice",
   "more": "More",
   "type_line": "Type a line",

@@ -230,7 +230,7 @@ const CALL_ONLY = /(?:^|\/)(?:call-stack|conversation|audio|uplink|resample|capt
 
 describe("the voice module's entry chunk", () => {
   // (the bar, notes.ts and bar-line.ts are in VoiceCall.tsx's chunk, which a call's start loads with the call's code)
-  it.each(["./calls.ts", "./support.ts", "./wire.ts", "./availability.ts", "./chat/VoiceParts.tsx", "./chat/slots.tsx", "./chat/LiveCall.tsx"])("%s does not bring the call's code in", (file) => {
+  it.each(["./calls.ts", "./support.ts", "./wire.ts", "./availability.ts", "./chat/VoiceParts.tsx", "./chat/slots.tsx", "./chat/LiveCall.tsx", "./outside.ts", "./live-clock.ts"])("%s does not bring the call's code in", (file) => {
     expect(staticImports(read(file)).filter((s) => CALL_ONLY.test(s))).toEqual([]);
   });
 
