@@ -32,9 +32,19 @@ type kbSentLine struct {
 // DayStart is the start of the day that now is in, in now's zone.
 type DayStart func(now time.Time) time.Time
 
+func kbZone(zone *time.Location) *time.Location {
+	if zone == nil {
+		return time.UTC
+	}
+	return zone
+}
+
 // Day is the day p names, each of its lines marked as sent by the user when the store's ledger says so. st is the
 // assistant's store: one without the ledger gives the day as it is, SentOrigin "unavailable".
 func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+	if e == nil {
+		return assistantwire.KBDayResult{Day: p.Day, Messages: []kb.DayMessage{}, SentOrigin: "unavailable"}, errors.New("knowledge base unavailable")
+	}
 	messages, prev, next, identity, err := e.DayWithIdentity(p.ID.String(), p.Day)
 	out := assistantwire.KBDayResult{Day: p.Day, Messages: messages, Prev: prev, Next: next, SentOrigin: "unavailable"}
 	if out.Messages == nil {
@@ -54,9 +64,18 @@ func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assista
 	if connector == "" {
 		return out, nil
 	}
-	day, err := time.ParseInLocation("2006-01-02 15:04", p.Day+" 12:00", identity.Zone)
+	zone := kbZone(identity.Zone)
+	identity.Zone = zone
+	day, err := time.ParseInLocation("2006-01-02 15:04", p.Day+" 12:00", zone)
 	if err != nil {
 		return out, err
+	}
+	if dayStart == nil {
+		dayStart = func(now time.Time) time.Time {
+			local := now.In(zone)
+			y, m, d := local.Date()
+			return time.Date(y, m, d, 0, 0, 0, 0, zone)
+		}
 	}
 	var lines []kbSentLine
 	lines = append(lines, kbSentLines(messages, identity, p.Day)...)
@@ -71,6 +90,9 @@ func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assista
 		if err != nil {
 			return out, err
 		}
+		if ids.Zone == nil {
+			ids.Zone = zone
+		}
 		lines = append(lines, kbSentLines(ms, ids, date)...)
 	}
 	rows, err := ledger.SentAsUsersForArchive(ctx, connector, dayStart(day).Add(-kbSentSlack), dayStart(day.AddDate(0, 0, 1)).Add(kbSentSlack))
@@ -83,14 +105,15 @@ func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assista
 }
 
 func kbSentLines(messages []kb.DayMessage, identity kb.DayIdentity, day string) []kbSentLine {
+	zone := kbZone(identity.Zone)
 	out := make([]kbSentLine, 0, len(messages))
 	for i := range messages {
 		m := &messages[i]
 		if len(m.Text) < 7 {
 			continue
 		}
-		at, err := time.ParseInLocation("2006-01-02 15:04", day+" "+m.Text[:5], identity.Zone)
-		if err != nil || m.Text[5] != ' ' || at.In(identity.Zone).Format("2006-01-02 15:04") != day+" "+m.Text[:5] {
+		at, err := time.ParseInLocation("2006-01-02 15:04", day+" "+m.Text[:5], zone)
+		if err != nil || m.Text[5] != ' ' || at.In(zone).Format("2006-01-02 15:04") != day+" "+m.Text[:5] {
 			continue
 		}
 		// Repeated DST wall-clock minutes do not identify one instant. Leave them
@@ -104,13 +127,18 @@ func kbSentLines(messages []kb.DayMessage, identity kb.DayIdentity, day string) 
 		if known {
 			mine = id.Mine && !id.Ambiguous
 		}
+		bodyKey := kbSentText(body)
+		var extras []time.Time
 		if !id.At.IsZero() {
 			at = id.At.Truncate(time.Minute)
-		} else if kbSentRepeatedMinute(at, identity.Zone) {
+		} else if extras = kbSentRepeatedInstants(at, zone); len(extras) > 0 {
 			mine = false
 			id.Ambiguous = true
 		}
-		out = append(out, kbSentLine{message: m, identity: id, minute: at, body: kbSentText(body), mine: mine})
+		out = append(out, kbSentLine{message: m, identity: id, minute: at, body: bodyKey, mine: mine})
+		for _, shifted := range extras {
+			out = append(out, kbSentLine{message: m, identity: kb.MessageIdentity{Ambiguous: true}, minute: shifted, body: bodyKey})
+		}
 	}
 	return out
 }
@@ -122,11 +150,7 @@ func kbSentText(s string) string { return strings.Join(strings.Fields(s), "") }
 func kbMarkSent(lines []kbSentLine, chat *kb.Chat, rows []connectorwire.SentAsUser) {
 	byRef := map[string][]int{}
 	byText := map[string][]int{}
-	ambiguousText := map[string]bool{}
 	for i, l := range lines {
-		if l.identity.Ambiguous {
-			ambiguousText[l.body] = true
-		}
 		if !l.mine && !l.identity.Ambiguous {
 			continue
 		}
@@ -178,9 +202,6 @@ func kbMarkSent(lines []kbSentLine, chat *kb.Chat, rows []connectorwire.SentAsUs
 			continue
 		}
 		text := kbSentText(row.Text)
-		if ambiguousText[text] {
-			continue
-		}
 		ids := byText[text]
 		start := sort.Search(len(ids), func(i int) bool { return lines[ids[i]].minute.Add(time.Minute + kbSentSlack).After(row.At) })
 		for _, i := range ids[start:] {
@@ -241,10 +262,13 @@ func kbSentRef(row connectorwire.SentAsUser) string {
 }
 
 // Inspect both adjacent zone offsets, including half-hour DST rollbacks.
-func kbSentRepeatedMinute(at time.Time, zone *time.Location) bool {
+func kbSentRepeatedInstants(at time.Time, zone *time.Location) []time.Time {
+	zone = kbZone(zone)
 	local := at.In(zone)
+	clock := local.Format("2006-01-02 15:04")
 	start, end := local.ZoneBounds()
 	_, offset := local.Zone()
+	var extras []time.Time
 	for _, edge := range []time.Time{start, end} {
 		if edge.IsZero() {
 			continue
@@ -255,12 +279,26 @@ func kbSentRepeatedMinute(at time.Time, zone *time.Location) bool {
 				continue
 			}
 			shifted := at.Add(time.Duration(offset-other) * time.Second)
-			if shifted.In(zone).Format("2006-01-02 15:04") == local.Format("2006-01-02 15:04") {
-				return true
+			if shifted.In(zone).Format("2006-01-02 15:04") != clock || shifted.Equal(at) {
+				continue
+			}
+			dup := false
+			for _, ex := range extras {
+				if ex.Equal(shifted) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				extras = append(extras, shifted)
 			}
 		}
 	}
-	return false
+	return extras
+}
+
+func kbSentRepeatedMinute(at time.Time, zone *time.Location) bool {
+	return len(kbSentRepeatedInstants(at, zone)) > 0
 }
 
 // These providers issue globally unique message IDs (GitHub's resource kind is
