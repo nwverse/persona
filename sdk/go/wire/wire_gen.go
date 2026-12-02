@@ -4615,6 +4615,8 @@ type ConnectorOutboundPrepareResult struct {
 	// Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to
 	// re-probe peer connectors in a second prepare phase.
 	CanonicalTarget string `json:"canonical_target,omitempty"`
+	// Optional concise single-line preview of the replied-to message when reply_to was verified in this conversation.
+	ReplyPreview string `json:"reply_preview,omitempty"`
 }
 
 // ConnectorOutboundSendParams: outbound.send delivers one message after explicit owner approval on the chosen sender

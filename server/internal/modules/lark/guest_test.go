@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -514,5 +518,259 @@ func TestGuestTickNoReplyRetiresOldSessionDuringNextStart(t *testing.T) {
 	late, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "sess_old", botGroupReplyTool, json.RawMessage(`{"text":"late answer"}`))
 	if !own || !late.IsError || len(*posts) != postsBefore {
 		t.Fatalf("retired session posted during replacement startup: %+v posts %v", late, *posts)
+	}
+}
+
+// Concurrent calls into a freshly created Layer must initialize the guest book without a data race.
+func TestGuestLazyInitConcurrentSafe(t *testing.T) {
+	s, _ := guestReady(t)
+	ctx := context.Background()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.layer.GuestTick(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			s.layer.GuestToolCall(ctx, "oc_a/om_1", "s1", botGroupReplyTool, json.RawMessage(`{"text":"hello"}`))
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+// Only one concurrent bot_group_reply call may post for a turn; while that post is in flight, neither a second
+// reply call, GuestTick, nor a timed-out guestBegin takeover may post again, close, or replace the turn.
+func TestGuestConcurrentReplyPostsOnce(t *testing.T) {
+	s, _ := guestReady(t)
+	f := s.hub.(*fakeHub)
+	ctx := context.Background()
+	var nowMu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	b := s.chat().t.guests()
+	b.mu.Lock()
+	b.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	b.mu.Unlock()
+
+	if _, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_1"); err != nil {
+		t.Fatal(err)
+	}
+	s.chat().guestBind("oc_a/om_1", "m1", "s1", nil)
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unlock()
+	var textCalls atomic.Int32
+	f.answerAppBlocking(AppFeishu, assistantwire.FeishuText, func(json.RawMessage) (any, error) {
+		if textCalls.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		return map[string]any{"message_id": "om_posted"}, nil
+	})
+
+	type replyOut struct {
+		res proto.ToolResult
+		own bool
+	}
+	firstCh := make(chan replyOut, 1)
+	go func() {
+		res, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "s1", botGroupReplyTool, json.RawMessage(`{"text":"first reply"}`))
+		firstCh <- replyOut{res, own}
+	}()
+	<-started
+
+	second, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "s1", botGroupReplyTool, json.RawMessage(`{"text":"duplicate reply"}`))
+	if !own || !second.IsError {
+		t.Fatalf("concurrent duplicate reply was not rejected: own=%v res=%+v", own, second)
+	}
+
+	nowMu.Lock()
+	now = now.Add(guestTurnRunningFor + time.Minute)
+	nowMu.Unlock()
+	s.layer.GuestTick(ctx)
+
+	busy, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_2")
+	if err != nil || !busy {
+		t.Fatalf("guestBegin while reply is in flight: busy=%v err=%v, want busy=true", busy, err)
+	}
+
+	unlock()
+	first := <-firstCh
+	if !first.own || first.res.IsError || first.res.Content[0].Text != "posted" {
+		t.Fatalf("first reply failed: own=%v res=%+v", first.own, first.res)
+	}
+	if got := textCalls.Load(); got != 1 {
+		t.Fatalf("FeishuText calls = %d, want 1", got)
+	}
+	if ends := f.appParams(AppFeishu, assistantwire.FeishuGuestEnd); len(ends) != 0 {
+		t.Fatalf("GuestTick ended turn while post was in flight: %+v", ends)
+	}
+	r := guestRecord(t, s, "oc_a/om_1")
+	if r.Turn == nil || r.Turn.ID != "bg_1" || r.Turn.State != guestStatePosted || r.Session != "s1" {
+		t.Fatalf("unexpected record after in-flight post: %+v", r)
+	}
+}
+
+// A delayed runGuest failure from an expired turn must not close a newer turn, wipe its session,
+// close its COT bubble, or send FeishuGuestEnd for the newer turn.
+func TestGuestStaleRunFailureDoesNotClobberNewerTurn(t *testing.T) {
+	s, _ := guestReady(t)
+	f := s.hub.(*fakeHub)
+	ctx := context.Background()
+	var nowMu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	b := s.chat().t.guests()
+	b.mu.Lock()
+	b.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	b.mu.Unlock()
+
+	bg1InStart := make(chan struct{})
+	releaseBg1 := make(chan struct{})
+	bg2Bound := make(chan struct{})
+	var startCount atomic.Int32
+	s.guests().onStart = func(string) (string, string, error) {
+		if startCount.Add(1) == 1 {
+			close(bg1InStart)
+			<-releaseBg1
+			return "", "", errors.New("start timed out")
+		}
+		defer close(bg2Bound)
+		return "m2", "s2", nil
+	}
+
+	if err := s.layer.Guest(ctx, guestTurn("bg_1", "oc_a", "om_1", "first", []string{"wiki_search"})); err != nil {
+		t.Fatal(err)
+	}
+	<-bg1InStart
+
+	nowMu.Lock()
+	now = now.Add(guestTurnRunningFor + time.Minute)
+	nowMu.Unlock()
+
+	if err := s.layer.Guest(ctx, guestTurn("bg_2", "oc_a", "om_1", "second", []string{"wiki_search"})); err != nil {
+		t.Fatal(err)
+	}
+	<-bg2Bound
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if r := s.chat().guestGet("oc_a/om_1"); r != nil && r.Session == "s2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bg_2 session was not bound")
+		}
+		runtime.Gosched()
+	}
+
+	done2 := s.layer.GuestToolStep(ctx, "oc_a/om_1", "wiki_search")
+	done2(false)
+
+	close(releaseBg1)
+	waitGuest(t, s)
+
+	r := guestRecord(t, s, "oc_a/om_1")
+	if r.Turn == nil || r.Turn.ID != "bg_2" || r.Turn.State != guestStateAccepted || r.Session != "s2" {
+		t.Fatalf("stale bg_1 failure clobbered bg_2: %+v", r)
+	}
+	if ends := f.appParams(AppFeishu, assistantwire.FeishuGuestEnd); len(ends) != 0 {
+		t.Fatalf("stale bg_1 failure sent FeishuGuestEnd: %+v", ends)
+	}
+	if closes := f.appParams(AppFeishu, assistantwire.FeishuCotComplete); len(closes) != 0 {
+		t.Fatalf("stale bg_1 failure closed bg_2 COT bubble: %+v", closes)
+	}
+	res, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "s2", botGroupReplyTool, json.RawMessage(`{"text":"answer 2"}`))
+	if !own || res.IsError {
+		t.Fatalf("bg_2 could not post after stale bg_1 failure: own=%v res=%+v", own, res)
+	}
+}
+
+// When a turn posts its reply and a newer turn immediately starts before the prior turn's COT finish acquires
+// cotLock, the prior turn must still finish its own COT bubble rather than skipping it or closing the newer turn's.
+func TestGuestStaleCotFinishFinishesOwnBubble(t *testing.T) {
+	s, _ := guestReady(t)
+	f := s.hub.(*fakeHub)
+	ctx := context.Background()
+	if _, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_1"); err != nil {
+		t.Fatal(err)
+	}
+	s.chat().guestBind("oc_a/om_1", "m1", "s1", nil)
+
+	done1 := s.layer.GuestToolStep(ctx, "oc_a/om_1", "wiki_search")
+
+	inResult := make(chan struct{})
+	releaseResult := make(chan struct{})
+	var blocked atomic.Bool
+	f.answerAppBlocking(AppFeishu, assistantwire.FeishuCotAppend, func(json.RawMessage) (any, error) {
+		if blocked.CompareAndSwap(false, true) {
+			close(inResult)
+			<-releaseResult
+		}
+		return map[string]any{}, nil
+	})
+
+	resultDone := make(chan struct{})
+	go func() {
+		defer close(resultDone)
+		done1(false)
+	}()
+	<-inResult
+
+	replyDone := make(chan proto.ToolResult, 1)
+	go func() {
+		res, _ := s.layer.GuestToolCall(ctx, "oc_a/om_1", "s1", botGroupReplyTool, json.RawMessage(`{"text":"answer 1"}`))
+		replyDone <- res
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if r := s.chat().guestGet("oc_a/om_1"); r != nil && r.Turn != nil && r.Turn.State == guestStatePosted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bg_1 did not transition to posted")
+		}
+		runtime.Gosched()
+	}
+
+	busy, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_2")
+	if err != nil || busy {
+		t.Fatalf("guestBegin for bg_2: busy=%v err=%v", busy, err)
+	}
+
+	close(releaseResult)
+	<-resultDone
+	res := <-replyDone
+	if res.IsError {
+		t.Fatalf("bg_1 reply failed: %+v", res)
+	}
+
+	var finishedBg1 bool
+	for _, p := range f.appParams(AppFeishu, assistantwire.FeishuCotAppend) {
+		if p["cot_id"] != "cot_1" {
+			continue
+		}
+		raw, _ := json.Marshal(p["events"])
+		if strings.Contains(string(raw), "RUN_FINISHED") && strings.Contains(string(raw), "bg_1") {
+			finishedBg1 = true
+		}
+	}
+	if !finishedBg1 {
+		t.Fatalf("bg_1 COT bubble cot_1 was not finished after bg_2 started; appends=%+v", f.appParams(AppFeishu, assistantwire.FeishuCotAppend))
 	}
 }

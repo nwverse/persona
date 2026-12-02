@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
+
+- A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
+  that flushes is buffered, so the app sees nothing until it returns. The WebSocket is no way round it either: a manager's
+  `ws.broadcast` goes to every app and into the hub's replay log (2000 events, 15 minutes), a new type needs the hub's
+  `managerMessageTypes`, and a client whose queue (512) fills is disconnected. A reply's translation streams by polling
+  the same route instead: start, then `{id, after}` held by the manager until there is more. Keep the hold under the hub's
+  slow-request log line (2 s): a longer one writes a log line per poll.
+- A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
+  the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
+  `io.ReadAll(r.Body)` first.
+- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
+  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
 - systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
@@ -1294,6 +1308,13 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - Such a write has to check that its version is still the installed one, under the same lock as the cleanup (`keepNodeState`, `nodePackage`). A check made before taking the lock, like the old `reg.Get(id) != nil` in front of `set`, still leaves a gap. With the check under the lock, a write either lands before the cleanup, which then removes it, or is refused.
 - A test that asserts the cleanup on disk first has to wait for the work in flight. A refused sync can still create a file and remove it a moment later, and a glob can catch it in between. Running a sync first does the waiting, because syncs share a lock per machine.
 - Keep a test that reaches the check that decides. An early check of the same condition outside the lock (here, before building the package) refused every stale snapshot first. With the locked check deleted, the test still passed 1,000 of 1,000. Without the early check, deleting the locked one fails the test 1,000 of 1,000. An optimisation for a rare race is not worth hiding the check that matters.
+
+## Batch answers bind to the question the owner saw (#19908)
+
+Copy both the ask ID and the time it was asked into each answer. A replacement question can offer the same options.
+Use the single-task answer path for each item so the round is checked under the existing action lock and against the
+durable ask. Exercise the gap between a persisted replacement and its publication to the Manager as well as callbacks
+with stale inputs.
 
 ## Shared bot identities across managers (2026-11-06, #5826)
 

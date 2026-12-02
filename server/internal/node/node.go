@@ -231,6 +231,8 @@ type Node struct {
 	spare               *assistantProc                    // warm process waiting for the next new conversation
 	akeys               map[string]*assistantProc         // the key a Codex conversation's MCP server reports until its thread exists
 	lastList            string                            // serialized last sessions.changed payload
+	sessionProbeList    []proto.Session                   // latest complete visible list, for sessions.exists
+	sessionProbeAt      time.Time                         // when sessionProbeList finished building
 	sent                sentList                          // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
@@ -1927,9 +1929,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		list := n.sessionList(ctx, true)
+		visible := n.visibleSessions(list)
+		n.rememberSessionProbeList(visible)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
 		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
-		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
+		return map[string]any{"sessions": visible, "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:

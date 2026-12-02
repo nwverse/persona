@@ -810,10 +810,7 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 
 // sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
 func sessionNamesID(row proto.Session, id string) bool {
-	if row.SessionID == id {
-		return true
-	}
-	return slices.Contains(row.Aliases(), id)
+	return proto.SessionNamesID(row, id)
 }
 
 // otherTodoOwnsNamedSession reports whether an ACTIVE row id/alias the machine lists for a.SessionID is

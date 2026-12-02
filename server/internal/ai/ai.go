@@ -212,6 +212,12 @@ type Request struct {
 	// as text can leak cut-off monologue fragments into the answer. It wins over Config.ReasoningEffort for this
 	// request only; protocols and models that cannot express "off" keep ApplyReasoningEffort's compatibility rules.
 	DisableThinking bool
+	// OnText, when set, is told each piece of the answer's text as the stream brings it, in order: the Messages
+	// API's text deltas, the Responses API's output_text deltas, Chat Completions' content. Thinking and refusals are
+	// never told. A reply that arrives whole (a server that ignores "stream", a launcher's CLI) tells nothing: the
+	// caller reads Reply.Text. A stream that fails after some text has told that text, so a caller that shows it
+	// must be ready to take it back. It runs on the reading goroutine; a slow callback slows the read.
+	OnText func(text string)
 }
 
 // effortForRequest is the reasoning effort to encode for one call. Request.DisableThinking forces the generic
@@ -441,7 +447,7 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 	if wholeMessage(in) {
 		return readMessage(in)
 	}
-	return readMessageStream(in)
+	return readMessageStreamTo(in, r.OnText)
 }
 
 // wholeMessage says the answer is one JSON message rather than an event stream: its first byte past any white space
@@ -605,7 +611,15 @@ func messageReply(text, stopReason, model string, usage Usage) (Reply, bool, err
 // and the usage totals from message_delta. message_stop ends it. A stream that ends with neither message_stop nor a
 // stop reason was cut (streamCut). An error event, read leniently (errorOf: an object or a string, with or without
 // the event's own type), is the failure it reports (messageFailure). Data that isn't JSON is skipped.
-func readMessageStream(body io.Reader) (Reply, bool, error) {
+func readMessageStream(body io.Reader) (Reply, bool, error) { return readMessageStreamTo(body, nil) }
+
+// readMessageStreamTo is readMessageStream that tells onText (Request.OnText) each piece of text as it is read.
+func readMessageStreamTo(body io.Reader, onText func(string)) (Reply, bool, error) {
+	tell := func(text string) {
+		if onText != nil && text != "" {
+			onText(text)
+		}
+	}
 	var (
 		b              strings.Builder
 		model          string
@@ -655,10 +669,12 @@ func readMessageStream(body io.Reader) (Reply, bool, error) {
 		case "content_block_start":
 			if ev.ContentBlock.Type == "text" {
 				b.WriteString(ev.ContentBlock.Text)
+				tell(ev.ContentBlock.Text)
 			}
 		case "content_block_delta":
 			if ev.Delta.Type == "text_delta" {
 				b.WriteString(ev.Delta.Text)
+				tell(ev.Delta.Text)
 			}
 		case "message_delta":
 			stop = cmp.Or(ev.Delta.StopReason, stop)
@@ -836,6 +852,9 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 		switch eventType {
 		case "response.output_text.delta":
 			b.WriteString(ev.Delta)
+			if r.OnText != nil && ev.Delta != "" {
+				r.OnText(ev.Delta)
+			}
 		case "response.refusal.delta", "response.refusal.done":
 			refused = true
 		case "response.content_part.added", "response.content_part.done":

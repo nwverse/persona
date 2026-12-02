@@ -259,10 +259,13 @@ func (c *Conn) Run(ctx context.Context) {
 		}
 		c.setDown(why)
 		c.cfg.Logf("connector %s: the program stopped (%v), again in %s", c.cfg.ID, ch.err(err), wait)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
+			c.setDown(c.cfg.Name + " 已停止")
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 		wait = min(wait*2, restartLast)
 	}

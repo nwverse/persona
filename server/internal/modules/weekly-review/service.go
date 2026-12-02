@@ -178,12 +178,13 @@ func (s *service) prepare(ctx context.Context, id assistantwire.WeeklyReviewID) 
 	}
 	from, err1 := time.Parse(time.RFC3339, r.From)
 	to, err2 := time.Parse(time.RFC3339, r.To)
-	loc := s.port.Location(ctx)
+	loc := zoneOrUTC(s.port.Location(ctx))
 	l := s.lang(ctx)
 	out := r
 	if err := errors.Join(err1, err2); err != nil {
 		out.State, out.Problem = assistantwire.WeeklyReviewStateFailed, i18n.T(l, "weekly-review.problem_window")
 	} else {
+		from, to = from.In(loc), to.In(loc)
 		in := s.gather(ctx, l, loc, from, to)
 		out.Pages, out.Sources = pagesOf(l, loc, from, to, in)
 		out.State = assistantwire.WeeklyReviewStateReady
