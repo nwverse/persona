@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { dirname, posix, win32 } from "node:path";
 
@@ -64,21 +64,30 @@ export function sanitize(value, run, paths = []) {
   let text = String(value ?? "")
     .replace(/(?:persona|jarvis):\/\/(?:link|pair)\?[^\s"']*/gi, "<pairing-link>");
   text = redactPathString(text, run, paths)
-    .replace(/\b(?:PERSONA_|JARVIS_)?(?:TOKEN|PASSWORD|SECRET|CODE|FP)=\S+/g, match => `${match.slice(0, match.indexOf("=") + 1)}<redacted>`)
-    .replace(/([?&](?:token|code|fp|password)=)[^\s&"']*/gi, "$1<redacted>")
-    .replace(/Bearer\s+[\x21-\x7e]+/g, "Bearer <redacted>");
+    .replace(/\b(?:[A-Za-z0-9_]*_)?(?:TOKEN|PASSWORD|SECRET|CODE|FP)=\S+/g, match => `${match.slice(0, match.indexOf("=") + 1)}<redacted>`)
+    .replace(/([?&#](?:token|code|fp|password)=)[^\s&"']*/gi, "$1<redacted>")
+    .replace(/\bbearer\s+[\x21-\x7e]+/gi, "Bearer <redacted>");
   if (text.length > 128 * 1024) {
     const marker = "\n<evidence truncated after sanitization>";
-    text = `${text.slice(0, 128 * 1024 - marker.length)}${marker}`;
+    let end = 128 * 1024 - marker.length;
+    const lastCode = end > 0 ? text.charCodeAt(end - 1) : 0;
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    text = `${text.slice(0, end)}${marker}`;
   }
   return text.replace(/[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "");
 }
 
+let atomicWriteSequence = 0;
+
 export async function atomicWriteJSON(file, value) {
   await mkdir(dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await rename(temporary, file);
+  const temporary = `${file}.${process.pid}.${++atomicWriteSequence}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+    await rename(temporary, file);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
 }
 
 /** Redact each string before serializing; never truncate a complete JSON document into invalid syntax. */
