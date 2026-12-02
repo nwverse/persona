@@ -1264,13 +1264,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if before.failedStart() {
-			if p, _, err := s.currentPlanAssignment(ctx, before); err == nil {
-				s.tasks.planEdits.acquire(p.ID)
-				if current, err := s.loadPlan(ctx, p.ID); err == nil {
-					s.publishTaskPlan(ctx, current)
-				}
-				s.tasks.planEdits.release(p.ID)
-			}
+			s.republishTodoPlan(ctx, before)
 		}
 		s.afterReviewClose(ctx, before, row, close.accepted)
 	}, nil
