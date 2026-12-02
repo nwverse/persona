@@ -50,10 +50,19 @@ type WorkspaceDecisionReceipt = assistantwire.WorkspaceDecisionReceipt
 type WorkspaceReorganizeRequest = assistantwire.WorkspaceReorganizeRequest
 type WorkspaceReorganizeResult = assistantwire.WorkspaceReorganizeResult
 type WorkspaceRetitleResult = assistantwire.WorkspaceRetitleResult
+type WorkspaceTaskTimeline = assistantwire.TaskTimeline
+type WorkspaceTaskEvent = assistantwire.TaskLifecycleEvent
+type WorkspaceTaskCauseRef = assistantwire.TaskCauseRef
+type WorkspaceTaskCauseID = assistantwire.TaskCauseID
+type WorkspaceTaskTrace = assistantwire.WorkspaceTaskTrace
+type WorkspaceTraceNode = assistantwire.WorkspaceTraceNode
+type WorkspaceTraceEdge = assistantwire.WorkspaceTraceEdge
 
 const WorkspaceDecisionBatchLimit = 50
+const WorkspaceTaskCauseTask = assistantwire.TaskCauseTask
 
 var ErrWorkspaceDecisionBatchSize = errors.New("invalid decision batch size")
+var ErrWorkspaceTraceTaskNotFound = errors.New("task not found")
 
 // WorkspaceGovernancePort serves individual decisions and maintenance commands over the shared task ledger.
 type WorkspaceGovernancePort interface {
@@ -64,6 +73,8 @@ type WorkspaceGovernancePort interface {
 	AnswerDecision(context.Context, WorkspaceDecisionAnswer) WorkspaceDecisionResult
 	Reorganize(context.Context, WorkspaceReorganizeRequest) (WorkspaceReorganizeResult, error)
 	Retitle(ctx context.Context, dryRun bool) (WorkspaceRetitleResult, error)
+	// TaskTimeline reads an owner's Core lifecycle events. Found is false for an unknown task.
+	TaskTimeline(context.Context, WorkspaceTaskID) (timeline WorkspaceTaskTimeline, found bool, err error)
 }
 
 // WorkspaceOrchestrationPort exposes commands over the shared task ledger and projections over saved task facts.

@@ -24,6 +24,9 @@ func governanceRoutes(p modapi.WorkspaceGovernancePort) []workspaceRoute {
 			dry := r.URL.Query().Get("dry_run")
 			return p.Retitle(r.Context(), dry != "" && dry != "0" && dry != "false")
 		})},
+		{"GET", "/tasks/{id}/trace", serveWorkspace(p, func(r *http.Request) (modapi.WorkspaceTaskTrace, error) {
+			return traceTask(r.Context(), modapi.WorkspaceTaskID(r.PathValue("id")), p.TaskTimeline)
+		})},
 	}
 }
 

@@ -37,6 +37,7 @@ func init() {
 		"POST "+TaskWorkspacePath+"/decisions/batch",
 		"POST "+TaskWorkspacePath+"/reorganize",
 		"POST "+TaskWorkspacePath+"/retitle",
+		"GET "+TaskWorkspacePath+"/tasks/{id}/trace",
 	)
 }
 

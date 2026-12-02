@@ -31,6 +31,8 @@ func (p workspaceGovernancePort) WriteError(w http.ResponseWriter, err error) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-tasks.workspace_decision_batch_size", i18n.Args{"limit": modapi.WorkspaceDecisionBatchLimit}))
 	case errors.As(err, &badReorganization):
 		apierr.Write(w, http.StatusBadRequest, err)
+	case errors.Is(err, modapi.ErrWorkspaceTraceTaskNotFound):
+		writeTaskNotFound(w)
 	default:
 		writeTopologyError(w, err)
 	}
@@ -164,4 +166,21 @@ func (p workspaceGovernancePort) Retitle(ctx context.Context, dryRun bool) (moda
 		})
 	}
 	return out, nil
+}
+
+func (p workspaceGovernancePort) TaskTimeline(ctx context.Context, id modapi.WorkspaceTaskID) (modapi.WorkspaceTaskTimeline, bool, error) {
+	s := p.s
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return modapi.WorkspaceTaskTimeline{}, false, errTodosUnavailable
+	}
+	t, found := s.todoNow(id.String())
+	if !found {
+		return modapi.WorkspaceTaskTimeline{}, false, nil
+	}
+	timeline, err := s.taskTimeline(ctx, t, true, false)
+	if err != nil {
+		s.logf("task %s: lifecycle feed: %v", id, err)
+		return modapi.WorkspaceTaskTimeline{}, false, errTodosUnavailable
+	}
+	return timeline, true, nil
 }

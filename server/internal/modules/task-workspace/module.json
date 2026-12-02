@@ -38,7 +38,8 @@
     "GET /api/v1/modules/task-workspace/decisions/groups",
     "POST /api/v1/modules/task-workspace/decisions/batch",
     "POST /api/v1/modules/task-workspace/reorganize",
-    "POST /api/v1/modules/task-workspace/retitle"
+    "POST /api/v1/modules/task-workspace/retitle",
+    "GET /api/v1/modules/task-workspace/tasks/{id}/trace"
   ],
   "mcp_tools": [
     "workspace_directions",
