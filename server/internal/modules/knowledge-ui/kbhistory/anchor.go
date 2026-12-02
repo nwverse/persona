@@ -66,6 +66,11 @@ func (c *historyAnchorsCache) since() time.Time {
 	return c.Years[len(c.Years)-1].Since
 }
 
+// covers says whether the cache finished gathering anchors back to cut.
+func (c *historyAnchorsCache) covers(cut time.Time) bool {
+	return c.Done && len(c.Years) > 0 && !cut.Before(c.since())
+}
+
 // reach makes the years go back to cut: the years missing are added, and one that was cut short is gathered again
 // from the start (its anchors found twice count once).
 func (c *historyAnchorsCache) reach(now, cut time.Time, zone *time.Location) {
@@ -80,6 +85,7 @@ func (c *historyAnchorsCache) reach(now, cut time.Time, zone *time.Location) {
 			c.Done = false
 		case y.Since.Before(c.Years[i].Since):
 			c.Years[i].Since, c.Years[i].Cursor, c.Years[i].Done = y.Since, "", false
+			c.Years[i].Hits, c.Years[i].Partial = 0, false
 			c.Done = false
 		}
 	}
@@ -155,7 +161,7 @@ func (d *historyDriver) gatherAnchors(ctx context.Context) error {
 	sel, ret := Selection(e)
 	days, need := 0, false
 	if u := Need(sel, ret, d.source, PlanChat{Kind: Unlisted}); u.Read {
-		days, need = u.Days, !cache.Done
+		days, need = u.Days, !cache.covers(e.CutoffFor(u.Days))
 	}
 	for _, r := range p.reading(sel, ret) {
 		if r.need.Whole {
@@ -624,16 +630,27 @@ func (d *historyDriver) keepAnchorHits(ctx context.Context, e *kb.Engine, w hist
 	if err != nil {
 		return nil
 	}
+	cut := e.CutoffFor(w.need.Days)
 	var msgs []kb.SourceMessage
 	for _, a := range cache.Anchors {
-		if a.Chat == w.chat.ID && a.Message != nil {
-			m := *a.Message
-			if m.At.IsZero() {
-				m.At = a.At
-			}
-			m.Mine = m.Mine || a.Mine
-			msgs = append(msgs, m)
+		if a.Chat != w.chat.ID || a.Message == nil {
+			continue
 		}
+		if _, ok := historyAnchorKind(a, w.need); !ok {
+			continue
+		}
+		m := *a.Message
+		if m.At.IsZero() {
+			m.At = a.At
+		}
+		if !m.At.IsZero() && m.At.Before(cut) {
+			continue
+		}
+		m.Mine = m.Mine || a.Mine
+		if a.Mention && !historyMention(m) {
+			m.Mentioned = true
+		}
+		msgs = append(msgs, m)
 	}
 	saved := d.info.Media
 	d.info.Media = false // the chat cannot be read: nor can its images

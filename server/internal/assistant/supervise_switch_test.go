@@ -646,7 +646,7 @@ func TestAutoSupervisionPersonaSettingsToolSwitchesAtOnce(t *testing.T) {
 			if !ok {
 				return
 			}
-			if wantCard != "" && q.Summary != wantCard {
+			if wantCard != "" && cardChange(q.Summary) != wantCard {
 				t.Errorf("approval card: %q want %q", q.Summary, wantCard)
 			}
 			answer, _ := json.Marshal(proto.Resolution{Allow: &allow})
@@ -1118,7 +1118,7 @@ func TestAutoSupervisionModePersonaSettingsTool(t *testing.T) {
 			if !ok {
 				return
 			}
-			if wantCard != "" && q.Summary != wantCard {
+			if wantCard != "" && cardChange(q.Summary) != wantCard {
 				t.Errorf("approval card: %q want %q", q.Summary, wantCard)
 			}
 			allow := true

@@ -213,9 +213,6 @@ func (r *Registry) Open(pair string, rfb io.ReadWriteCloser) (*Session, io.ReadW
 	s := &Session{pair: pair, token: newToken(), limits: r.limits, logf: r.logf, now: time.Now, direct: direct,
 		chans: map[byte]*channel{}, ts: map[*transport]bool{}, done: make(chan struct{})}
 	s.cond = sync.NewCond(&s.mu)
-	r.mu.Lock()
-	r.byPair[pair] = s
-	r.mu.Unlock()
 	s.onEnd = func() {
 		r.mu.Lock()
 		if r.byPair[pair] == s {
@@ -227,19 +224,31 @@ func (r *Registry) Open(pair string, rfb io.ReadWriteCloser) (*Session, io.ReadW
 			direct.leave(s)
 		}
 	}
+	s.mu.Lock()
+	ch := s.addChannelLocked(RFB, rfb, s.limits.WindowRFB)
+	relay := s.addTransportLocked(true, RFB, false)
+	ch.active, ch.home = relay, relay
+	s.mu.Unlock()
 	paths := Paths{Version: 1, Token: s.token, Candidates: []Candidate{}}
 	if direct != nil {
 		paths = direct.join(s)
 	}
 	body, _ := json.Marshal(paths)
 	s.mu.Lock()
-	ch := s.addChannelLocked(RFB, rfb, s.limits.WindowRFB)
-	relay := s.addTransportLocked(true, RFB, false)
-	ch.active, ch.home = relay, relay
-	relay.ctl = append(relay.ctl, frame(TypePaths, body))
+	if len(relay.ctl) == 0 {
+		relay.ctl = append(relay.ctl, frame(TypePaths, body))
+	}
 	s.mu.Unlock()
+	theirs := s.startTransport(relay)
 	go s.watch()
-	return s, s.startTransport(relay)
+	r.mu.Lock()
+	replaced := r.byPair[pair]
+	r.byPair[pair] = s
+	r.mu.Unlock()
+	if replaced != nil {
+		replaced.End()
+	}
+	return s, theirs
 }
 
 // Video starts a video channel around the helper's connection and returns the endpoint of its relay. Each video
@@ -332,7 +341,10 @@ func (s *Session) setPaths(p Paths) {
 	if s.ended {
 		return
 	}
-	t := s.chans[RFB].active
+	var t *transport
+	if ch := s.chans[RFB]; ch != nil {
+		t = ch.active
+	}
 	if t == nil || t.dead || t.pending {
 		for c := range s.ts {
 			if !c.dead && !c.pending && c.flow == nil {
@@ -432,11 +444,17 @@ func (s *Session) addTransportLocked(relay bool, homeFor byte, pending bool) *tr
 func (s *Session) startTransport(t *transport) io.ReadWriteCloser {
 	mine, theirs := net.Pipe()
 	s.mu.Lock()
+	if t.dead || s.ended {
+		s.mu.Unlock()
+		_ = mine.Close()
+		return theirs
+	}
 	t.conn = mine
+	pending := t.pending
 	s.mu.Unlock()
 	go s.writeLoop(t)
 	go s.readFrom(t, newReader(mine))
-	if t.pending {
+	if pending {
 		time.AfterFunc(s.limits.AttachWait, func() {
 			s.mu.Lock()
 			late := t.pending && !t.dead

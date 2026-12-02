@@ -354,7 +354,7 @@ export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { it
         }
         // its requests (feed, stop…) go to the item's manager; its page opens it there, the current assistant unchanged
         adoptConversation(item.manager, to.session_id, to.machine_id);
-        noteSent(to.machine_id, to.session_id, { text });
+        noteSent(to.machine_id, to.session_id, { text, inboxItemId: item.id });
         void refreshAssistant().catch(() => {});
         remember();
         toast(t("inbox-inboxdialogs.handed_to_persona"), "ok");

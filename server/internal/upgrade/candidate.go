@@ -73,6 +73,11 @@ func (b *candidateOutput) Write(p []byte) (int, error) {
 
 // ServeHubPreflight is the candidate's read-only command. It opens neither configuration nor PostgreSQL.
 func ServeHubPreflight(ctx context.Context, in io.Reader, out io.Writer, binaryBuild int64) error {
+	return ServeHubPreflightWithRegistry(ctx, in, out, binaryBuild, HubMigrationRegistry())
+}
+
+// ServeHubPreflightWithRegistry runs the read-only contract for the units wired into this candidate.
+func ServeHubPreflightWithRegistry(ctx context.Context, in io.Reader, out io.Writer, binaryBuild int64, registry Registry) error {
 	payload, err := io.ReadAll(io.LimitReader(in, preflightLimit+1))
 	if err != nil {
 		return err
@@ -87,6 +92,9 @@ func ServeHubPreflight(ctx context.Context, in io.Reader, out io.Writer, binaryB
 	}
 	policy, err := ParseHubPolicy(raw)
 	if err != nil {
+		return err
+	}
+	if err := policy.checkMigrations(registry); err != nil {
 		return err
 	}
 	if len(request.Snapshot.References) != len(policy.rules.Retired) || len(request.Snapshot.Config) != len(policy.rules.Config) {

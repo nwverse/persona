@@ -95,7 +95,7 @@ func (s *Service) getConn(ctx context.Context, a *MailAccount) (*imapclient.Clie
 	}
 	ch := make(chan result, 1)
 	go func() {
-		c, err := s.dialIMAP(context.Background(), a)
+		c, err := s.dialIMAP(ctx, a)
 		ch <- result{c, err}
 	}()
 	var c *imapclient.Client

@@ -566,6 +566,22 @@ If the node is offline, too old, fails to acknowledge the reset, or the conversa
 
 Assistant-owned cards that can prepare their operation also offer **Have a question** on Web and Feishu. The question leaves the same card pending and returns a non-final Clarifying tool result; only a later fresh owner Allow can execute it once. Owner routing, stale rechecks, the 24-hour answer-time budget, terminal delivery, restart behavior, and the `fleet.ask_prepared` compatibility protocol are specified in [Approval clarification](approval-clarification.md).
 
+## Setting cards
+
+A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
+change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
+owner's own words that asked for it, and whether it can be undone (`assistant/settings_card_context.go`). The tool takes
+`reason` and `user_quote` as optional inputs; without them the card says no reason was given, and a sensitive setting's
+card never shows them (they could carry what it redacts). Everything is in the card's `summary`, the text every client
+already shows, so an app that predates it needs no update. A setting classed irreversible (`proto.SettingDecisionClass`)
+says it cannot be fully undone; any other says it can be set back.
+
+Which settings change without a card stays as it was: only the reversible allowlist behind
+`assistant.auto_approve_reversible_settings`. Settings that grant authority (`assistant.rulebooks`, whose writers then
+write rules without a card, standing authorizations), credentials, outward identity and the irreversible ones keep their
+card; the context lines make it one informed tap rather than a question back. The hub's own settings (`app.tool
+persona_settings`) ignore the two inputs and keep their own cards.
+
 ## Password card (#1137)
 
 When the main chat needs a password only the user knows (typically a computer's sudo password), the Agent never asks for it in the chat. The assistant-only tool `secret_run` (`server/internal/assistant/secret_run.go`, description in `prompts/mcp/assistant/secret_run.md`) proposes the exact commands; the user reads them in the Persona app (iPhone, Mac, Vision Pro, Android or the web), types the password into the card and taps Run. The target computer's node runs exactly those commands, giving the password to the one that runs `sudo -S`. The Agent gets exit codes and output that never held the password, never the password.
@@ -2442,6 +2458,41 @@ conversation as a message kept without waking it (`keepRelayLater`, setting `ass
 of the six kinds, and kind 0 by source. It is never pushed to the owner and the briefing does not carry it. The ledger
 only records; which cards are pushed is decided where they are made. Its report is internal-only: it is kept for
 the main conversation but left out of the queue shown above the composer.
+
+### Tool risk classes (#19851)
+
+Every tool has a typed risk class, a closed set in the shared kernel `server/internal/toolrisk`, from least to most
+risky: `read_only`, `local_write` (changes something of the owner's inside Persona or on their own devices),
+`unknown`, `outward` (acts as the owner outside Persona: sends, replies, comments or posts in their name), `money`,
+`irreversible` (deletes or destroys what cannot be brought back) and `identity_only` (only the owner in person: secrets,
+forms, Persona's own settings and permissions, standing authorizations). `unknown` ranks above the two classes that need
+no owner decision and below every class that names one; `Class.Riskier` keeps the higher of two.
+
+Its adapter `server/internal/toolrisk/toolriskadapt` holds the rest:
+
+- **Built-in MCP tools**: one class per tool in `builtin.go`, the riskiest of what the tool does. Its ratchet
+  (`TestEveryBuiltinToolHasAClass`) fails on a tool of the prompts registry (`prompts.ToolNames`) without a class and on
+  a listed name that is no tool.
+- **Phone tools**: one class per name in `phone.go`. `TestEveryPhoneToolHasAClass` reads the names the iOS and Android
+  apps declare, file by file; CI's server lane watches those directories (`scripts/ci/paths.py`). A name the table does
+  not know is `unknown`.
+- **Connector and extension tools**: `ConnectorTool` and `ExtensionTool` derive the class from facts Persona already
+  has: whether the tool is a write behind the hub's gate, the write verb its name carries (`connector.WriteVerb`,
+  classed by `proto.ConnectorVerbDecisionClass`) and the connector's `sends_as_user`. An extension MCP server's allow and
+  deny lists say what runs without asking, not what a tool does, so they change nothing. No manifest field declares a
+  class yet. `Declared` is the rule for when one does: a declaration only raises the derived class, never lowers it.
+- **Wire names and decision classes**: `FromWire` decodes any name it does not know, the empty one included, to
+  `unknown`, never to a safer class. `DecisionClass` maps a class to the owner decision class above: none for
+  `read_only`, `local_write` and `unknown`, then `outward`, `money`, `irreversible` and `in_person`. A table test pins the
+  whole mapping.
+
+A class is the tool's worst case, not the decision for a call. A later policy decides each call from the class, the
+call's own typed facts (recipient, account, amount, target site) and the owner's explicit rules: an owner rule such as
+"mail to these contacts goes without a card" may let a single call of an `outward` or `irreversible` tool through. The
+floor that never auto-confirms by class alone limits extensions and unattested callers, not the owner's own rules. Such a
+policy must treat `unknown` as needing a card unless an owner rule names the call. Nothing reads the class yet: approval
+routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
+of #19440.
 
 ## Supervision by model (#5086)
 

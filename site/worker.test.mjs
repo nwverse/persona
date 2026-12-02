@@ -907,3 +907,54 @@ test("localized 404 subrequests ignore the missing URL's validators and ranges",
   assert.equal(unavailable.status, 404);
   assert.equal(await unavailable.text(), "original missing", "a non-200 error asset is never relabeled as a full 404");
 });
+
+test("localized 404 handling cancels discarded asset response bodies", async () => {
+  const trackedResponse = (text, status) => {
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { response: new Response(stream, { status }), isCancelled: () => cancelled };
+  };
+
+  // Path 1: localized 404 succeeds (200) -> original 404 body must be cancelled.
+  const orig1 = trackedResponse("default 404", 404);
+  const localized1 = trackedResponse("English 404", 200);
+  const res1 = await worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+    fetch: async (req) => new URL(req.url).pathname === "/en/404.html" ? localized1.response : orig1.response,
+  } });
+  assert.equal(res1.status, 404);
+  assert.equal(await res1.text(), "English 404");
+  assert.equal(orig1.isCancelled(), true, "original 404 body should be cancelled when replaced");
+  assert.equal(localized1.isCancelled(), false);
+
+  // Path 2: localized 404 returns non-200 -> discarded notFound body must be cancelled.
+  const orig2 = trackedResponse("original 404", 404);
+  const localized2 = trackedResponse("service error", 503);
+  const res2 = await worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+    fetch: async (req) => new URL(req.url).pathname === "/en/404.html" ? localized2.response : orig2.response,
+  } });
+  assert.equal(res2.status, 404);
+  assert.equal(await res2.text(), "original 404");
+  assert.equal(localized2.isCancelled(), true, "non-200 localized 404 body should be cancelled on fallback");
+  assert.equal(orig2.isCancelled(), false);
+
+  // Path 3: localized 404 fetch rejects -> original 404 body must still be cancelled.
+  const orig3 = trackedResponse("default 404", 404);
+  await assert.rejects(
+    worker.fetch(languageRequest("/missing", "en"), { ASSETS: {
+      fetch: async (req) => {
+        if (new URL(req.url).pathname === "/en/404.html") throw new Error("assets unavailable");
+        return orig3.response;
+      },
+    } }),
+    /assets unavailable/,
+  );
+  assert.equal(orig3.isCancelled(), true, "original 404 body should be cancelled when localized fetch throws");
+});

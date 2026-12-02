@@ -7,6 +7,11 @@
   so the relay waits without spending confirmation retries (#19292). When confirmation is exhausted, keep the notice
   with `keepRelayLater` for `nonOwnerCardTarget`. Do not push it; `relay_refusal` is none of the six card kinds.
 
+- A one-session absence check must not synchronously rebuild every host and historical directory (#20251).
+  `sessions.exists` reads only a fresh inventory already completed by the node and shares `proto.SessionNamesID` with
+  the manager, so runtime/host aliases and ambiguous forks keep exactly the `sessions.list` meaning. Missing or stale
+  inventory is an error, not absence; only an unsupported-method answer falls back to the old full-list probe.
+
 - A completed Agent can leave the live session inventory before its read-only result is accepted (#19860). Absence alone
   never proves settlement: require a known current-connection list, a fresh node probe that omits both the session id
   and every alias (any alias fork fails closed), no pending interaction, and a persisted closed turn or an exact

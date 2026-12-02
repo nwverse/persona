@@ -95,8 +95,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(events, [])
         send("POST", "/import/preview", dict(bundle, messages=[message, message]), status=400)
         item = {"machine_id": "box", "session_id": "example", "item_id": "example-message",
-                "conversation": "agent", "role": "user", "text": "Newer saved words"}
-        send("POST", body=item)
+                "conversation": "agent", "role": "user", "text": "Newer saved words", "seq": 17}
+        created = send("POST", body=item)["star"]
+        self.assertEqual(created["seq"], 17)
+        refs = send("GET", "?index=1")["refs"]
+        self.assertEqual(refs[0]["seq"], 17)
+        send("POST", body=dict(item, item_id="bad-seq", seq=-1), status=400)
         send("POST", "/import", dict(bundle, revision=first["revision"]), status=409)
 
         fresh = send("POST", "/import/preview", bundle)
@@ -188,6 +192,14 @@ class RegistryTests(unittest.TestCase):
                 self.assertTrue(r.http(hd, "POST", extension_map_mock.PAGE, json.dumps(payload).encode()))
                 items = hd.sent.pop()[1]["view"]["sections"][0]["items"]
                 self.assertFalse(any(i.get("type") == "map" for i in items))
+
+            ht = FakeHandler(extension_map_mock.TILES)
+            self.assertTrue(r.http(ht, "GET", extension_map_mock.TILES))
+            tiles = ht.sent.pop()[1]
+            self.assertEqual((tiles["tiles"], tiles["coords"]), ("/api/v1/map-tiles/{z}/{x}/{y}?v=mock", "wgs84"))
+            hz = FakeHandler(extension_map_mock.TILES + "/2/0/0")
+            self.assertTrue(r.http(hz, "GET", extension_map_mock.TILES + "/2/0/0"))
+            self.assertEqual(hz.sent.pop()[0], 404)
 
             folded = ns["fold_work"](ns["ITEMS"][extension_map_mock.ASK_MAP])
             fold_row = next(row for row in folded if row.get("kind") == "fold")

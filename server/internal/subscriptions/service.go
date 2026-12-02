@@ -1042,7 +1042,7 @@ func (s *Service) delete(ctx context.Context, id string, withData bool, by Actor
 		return conflictWith(sub)
 	}
 	if withData && s.o.Forget != nil {
-		if sub, err = s.switchOff(ctx, *sub); err != nil {
+		if sub, err = s.switchOff(ctx, *sub, expected); err != nil {
 			return err
 		}
 		if expected != nil && sub.Revision != *expected {
@@ -1084,9 +1084,10 @@ func (s *Service) delete(ctx context.Context, id string, withData bool, by Actor
 	return nil
 }
 
-// switchOff turns both destinations of sub off (a delete with its data, before the destinations remove theirs),
-// at whatever revision it is now.
-func (s *Service) switchOff(ctx context.Context, sub Subscription) (*Subscription, error) {
+// switchOff turns both destinations of sub off (a delete with its data, before the destinations remove theirs).
+// When expected is nil (unconditional Delete), it retries at whatever revision the subscription has now; when
+// expected is non-nil (DeleteAt), a CAS miss returns a conflict instead of overwriting a concurrent update.
+func (s *Service) switchOff(ctx context.Context, sub Subscription, expected *int64) (*Subscription, error) {
 	for range 3 {
 		if !on(sub) {
 			return &sub, nil
@@ -1109,6 +1110,9 @@ func (s *Service) switchOff(ctx context.Context, sub Subscription) (*Subscriptio
 		}
 		if cur == nil {
 			return nil, notFound("subscription")
+		}
+		if expected != nil {
+			return nil, conflictWith(cur)
 		}
 		sub = *cur
 	}

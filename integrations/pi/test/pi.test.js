@@ -1123,3 +1123,97 @@ test('session.image and session.item reject malformed item_id values and listDis
   assert.equal(badRow.updated_at, '1970-01-01T00:00:00.000Z')
   assert.equal(badRow.rev, 0)
 })
+
+test('session_shutdown and host.stop withdraw pending ask_user prompts and release dialogs', async (t) => {
+  const { n, a, status, ask } = await askSetup(t)
+  t.after(() => a.ctx.stopTurn())
+  a.ui.hang = true
+  heldPhone(n)
+  const asked = ask('q-drop', { question: 'Still there?', options: ['yes', 'no'] })
+  let done = false
+  asked.then(() => { done = true })
+  await until('card on the phone', () => n.asked.length === 1)
+  await until('listed as blocked', () => status() === 'blocked')
+
+  await a.fire('session_shutdown')
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(done, true, 'session_shutdown must withdraw a pending ask_user prompt')
+  const res = await asked
+  assert.equal(res.content[0].text, 'The question was withdrawn: the user stopped this turn.')
+  assert.equal(a.ui.dialogs[0].signal.aborted, true, 'local dialog must be aborted on shutdown')
+  await until('phone card cancelled', () => n.all('interaction.cancel').some((c) => c.id === n.asked[0].id))
+
+  // Stopping the host directly must also withdraw an active ask_user prompt.
+  const second = await askSetup(t)
+  t.after(() => second.a.ctx.stopTurn())
+  second.a.ui.hang = true
+  heldPhone(second.n)
+  const asked2 = second.ask('q-stop', { question: 'Keep going?' })
+  let done2 = false
+  asked2.then(() => { done2 = true })
+  await until('second card on the phone', () => second.n.asked.length === 1)
+  second.host.stop()
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  assert.equal(done2, true, 'host.stop() must withdraw pending ask_user prompts')
+  assert.equal((await asked2).content[0].text, 'The question was withdrawn: the user stopped this turn.')
+})
+
+test('a stale pi instance shutting down does not wake or cut off a replacement owner for the same session', async (t) => {
+  const { n, host } = await setup(t, { interruptSettleMs: 2_000 })
+  const first = piSession('s-handover')
+  const second = piSession('s-handover')
+  host.register(first.pi)
+  await first.fire('session_start')
+  await n.ready
+
+  host.register(second.pi)
+  await second.fire('session_start')
+  await n.peer.call('session.watch', { session_id: 's-handover' })
+  await second.fire('agent_start')
+  await second.fire('message_update', {
+    assistantMessageEvent: { type: 'text_delta', partial: { content: [{ type: 'text', text: 'live text' }] } },
+  })
+  await until('live stream delta emitted', () => n.all('session.delta').some((d) => d.text === 'live text'))
+
+  second.ctx.stuck = true
+  let settledEarly = false
+  const stopping = n.peer.call('session.interrupt', { session_id: 's-handover' })
+  stopping.then(() => { settledEarly = true }, () => { settledEarly = true })
+  await until('interrupt reached replacement session', () => second.ctx.aborted === 1)
+
+  // Stale owner shuts down: must leave the replacement session's settle waiter and live stream untouched.
+  await first.fire('session_shutdown')
+  // Round-trip over the same FIFO socket so any premature interrupt reply or streamEnd delta would have arrived.
+  await n.peer.call('session.items', { session_id: 's-handover' })
+  assert.equal(host.live.get('s-handover')?.pi, second.pi)
+  assert.equal(host.live.get('s-handover')?.settleWaiters?.size, 1, 'stale owner shutdown must not clear replacement settleWaiters')
+  assert.equal(settledEarly, false, 'stale owner shutdown must not wake replacement session settleWaiters')
+  assert.equal(n.all('session.delta').at(-1)?.text, 'live text', 'stale owner shutdown must not call streamEnd for replacement session')
+
+  await second.fire('agent_settled')
+  assert.deepEqual(await stopping, { ok: true, settled: true })
+})
+
+test('refreshBrowsers cancels non-OK debug response bodies', async (t) => {
+  const n = await startFakeNode(t)
+  let bodyCancelled = false
+  const host = createPiHost({
+    SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/', []) },
+    web: { port: 30141, host: '127.0.0.1', password: 'pw' },
+    fetch: async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array([110, 111])); },
+      cancel() { bodyCancelled = true },
+    }), { status: 404 }),
+    pid: 4242,
+  }, { socketPath: n.path, retryMs: 20, pushDelayMs: 5, approve: ['bash'] })
+  t.after(() => host.stop())
+
+  const a = piSession('s-dbg')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  n.resolve = () => ({ allow: true })
+  a.ui.answer = true
+  await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c-dbg', input: { command: 'ls' } })
+  assert.equal(bodyCancelled, true, 'non-OK /api/agent/debug response body must be cancelled')
+})
