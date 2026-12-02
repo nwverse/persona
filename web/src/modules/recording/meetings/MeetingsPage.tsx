@@ -17,6 +17,7 @@ import {
   type Finishing, type MeetingSource, type Recording,
 } from "./recorder";
 import { liveClock, sourceSupport } from "./meeting-parts";
+import { LiveAsk, useJustMeOn } from "./LiveAsk";
 import { PhotoButton, PhotoStrip, usePhotosOn } from "./LivePhotos";
 
 const SOURCE_KEY = "persona.meetings.source";
@@ -177,6 +178,7 @@ function QuickStart({ failed }: { failed: string | null }) {
 function LiveMeeting({ rec }: { rec: Recording }) {
   const [ending, setEnding] = useState(false);
   const photosOn = usePhotosOn();
+  const justMeOn = useJustMeOn();
   const shown = [...rec.lines.slice(-8), ...(rec.interim ? [{ ...rec.interim, n: -1 }] : [])];
   const paused = rec.phase === "paused";
   return (
@@ -210,6 +212,7 @@ function LiveMeeting({ rec }: { rec: Recording }) {
         )}
       </div>
       {photosOn && <PhotoStrip rec={rec} />}
+      {justMeOn && <LiveAsk rec={rec} />}
       <div className="flex items-center gap-2">
         <Button tone="secondary" icon="flag" testId="meeting-bookmark" onClick={bookmark} disabled={rec.phase === "starting"}>{t("recording.meet_bookmark")}</Button>
         <Button tone="secondary" icon={paused ? "play" : "pause"} testId="meeting-pause" onClick={() => pauseRecording(!paused)} disabled={rec.phase === "starting"}>
