@@ -3,6 +3,7 @@ package assistantwire
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -31,24 +32,71 @@ type DirectionClearRequest struct {
 	ConfirmationToken string                    `json:"confirmation_token,omitempty"`
 }
 
+// DirectionClearTurnStatus is the Node's observed physical session status.
+type DirectionClearTurnStatus string
+
+const (
+	DirectionClearTurnIdle        DirectionClearTurnStatus = proto.StatusIdle
+	DirectionClearTurnWorking     DirectionClearTurnStatus = proto.StatusWorking
+	DirectionClearTurnBlocked     DirectionClearTurnStatus = proto.StatusBlocked
+	DirectionClearTurnDone        DirectionClearTurnStatus = proto.StatusDone
+	DirectionClearTurnInterrupted DirectionClearTurnStatus = proto.StatusInterrupted
+	DirectionClearTurnOffline     DirectionClearTurnStatus = proto.StatusOffline
+	DirectionClearTurnUnknown     DirectionClearTurnStatus = proto.StatusUnknown
+)
+
+// Valid reports whether the Node reported a recognized session status.
+func (s DirectionClearTurnStatus) Valid() bool {
+	switch s {
+	case DirectionClearTurnIdle, DirectionClearTurnWorking, DirectionClearTurnBlocked, DirectionClearTurnDone,
+		DirectionClearTurnInterrupted, DirectionClearTurnOffline, DirectionClearTurnUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// DirectionClearPhase is the durable switch lifecycle exposed by the clear receipt.
+type DirectionClearPhase string
+
+const (
+	DirectionClearPreparing DirectionClearPhase = "preparing"
+	DirectionClearPrepared  DirectionClearPhase = "prepared"
+	DirectionClearActive    DirectionClearPhase = "active"
+	DirectionClearAccepted  DirectionClearPhase = "accepted"
+	DirectionClearRejected  DirectionClearPhase = "rejected"
+	DirectionClearInDoubt   DirectionClearPhase = "in_doubt"
+	DirectionClearUnknown   DirectionClearPhase = "unknown"
+)
+
+// Valid reports whether the phase is part of the known switch lifecycle.
+func (p DirectionClearPhase) Valid() bool {
+	switch p {
+	case DirectionClearPreparing, DirectionClearPrepared, DirectionClearActive, DirectionClearAccepted, DirectionClearRejected, DirectionClearInDoubt:
+		return true
+	default:
+		return false
+	}
+}
+
 // DirectionClearTurn is the current state reported by the node.
 type DirectionClearTurn struct {
-	Status    string             `json:"status"`
-	TurnID    SegmentTurnID      `json:"turn_id,omitempty"`
-	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
-	Reason    SegmentTurnRefusal `json:"reason,omitempty"`
+	Status    DirectionClearTurnStatus `json:"status"`
+	TurnID    SegmentTurnID            `json:"turn_id,omitempty"`
+	ExpiresAt time.Time                `json:"expires_at,omitzero"`
+	Reason    SegmentTurnRefusal       `json:"reason,omitempty"`
 }
 
 // DirectionClearResponse is the operation receipt or a refusal with current state.
 type DirectionClearResponse struct {
 	OperationID       DirectionClearOperationID `json:"operation_id"`
 	Epoch             int64                     `json:"epoch,omitempty"`
-	Phase             string                    `json:"phase,omitempty"`
+	Phase             DirectionClearPhase       `json:"phase,omitempty"`
 	Code              string                    `json:"code,omitempty"`
 	Message           string                    `json:"message,omitempty"`
 	State             *DirectionClearTurn       `json:"state,omitempty"`
 	ConfirmationToken string                    `json:"confirmation_token,omitempty"`
 	History           string                    `json:"history,omitempty"`
-	ClearFloorAt      *time.Time                `json:"clear_floor_at,omitempty"`
+	ClearFloorAt      time.Time                 `json:"clear_floor_at,omitzero"`
 	ClearFloorSeq     *int                      `json:"clear_floor_seq,omitempty"`
 }

@@ -103,7 +103,7 @@ func (s *Service) directionClearRoutes() {
 		switch {
 		case out.Code != "":
 			status = http.StatusConflict
-		case out.Phase != "accepted":
+		case out.Phase != assistantwire.DirectionClearAccepted:
 			status = http.StatusAccepted
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -145,8 +145,8 @@ func (s *Service) directionClearTurn(ctx context.Context, machine, session strin
 	if err := json.Unmarshal(body, &state); err != nil {
 		return nil, err
 	}
-	if state.Status == "" {
-		state.Status = proto.StatusUnknown
+	if !state.Status.Valid() {
+		state.Status = assistantwire.DirectionClearTurnUnknown
 	}
 	return &state, nil
 }
@@ -154,7 +154,7 @@ func (s *Service) directionClearTurn(ctx context.Context, machine, session strin
 func (s *Service) issueClearConfirmation(ctx context.Context, p assistantwire.DirectionClearRequest, id, machine, session string, state *assistantwire.DirectionClearTurn) (string, error) {
 	token := randomHex(32)
 	proof := directionClearPreflight{Machine: string(p.MachineID), Session: id, PhysicalMachine: machine, PhysicalSession: session,
-		Epoch: p.ExpectedEpoch, OperationID: p.OperationID, Proof: directionClearConfirmation{TurnID: state.TurnID, ExpiresAt: *state.ExpiresAt}, TokenHash: clearTokenHash(token)}
+		Epoch: p.ExpectedEpoch, OperationID: p.OperationID, Proof: directionClearConfirmation{TurnID: state.TurnID, ExpiresAt: state.ExpiresAt}, TokenHash: clearTokenHash(token)}
 	if err := s.store().PutSetting(ctx, clearPreflightKey(string(p.MachineID), id), proof); err != nil {
 		return "", err
 	}
@@ -245,7 +245,7 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 	if out.Epoch != p.ExpectedEpoch {
 		return clearRefusal(ctx, out, clearEpochChanged), nil
 	}
-	if state.Status == proto.StatusBlocked || row.PendingInteractions > 0 || s.clearHasInteraction(rootMachine, id, machine, session) {
+	if state.Status == assistantwire.DirectionClearTurnBlocked || row.PendingInteractions > 0 || s.clearHasInteraction(rootMachine, id, machine, session) {
 		return clearRefusal(ctx, out, clearInteractionPending), nil
 	}
 	if c != nil && c.Switch != nil {
@@ -260,14 +260,14 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 		if proof == nil {
 			return clearRefusal(ctx, out, clearConfirmationExpired), nil
 		}
-		if state.TurnID != proof.TurnID || state.Status != proto.StatusWorking {
+		if state.TurnID != proof.TurnID || state.Status != assistantwire.DirectionClearTurnWorking {
 			return clearRefusal(ctx, out, clearTurnChanged), nil
 		}
 		if state.Reason != "" {
 			return clearRefusal(ctx, out, string(state.Reason)), nil
 		}
-	} else if state.Status == proto.StatusWorking || s.conversationSwitchBusy(rootMachine, id, row) {
-		if state.TurnID == "" || state.ExpiresAt == nil || state.Reason != "" {
+	} else if state.Status == assistantwire.DirectionClearTurnWorking || s.conversationSwitchBusy(rootMachine, id, row) {
+		if state.TurnID == "" || state.ExpiresAt.IsZero() || state.Reason != "" {
 			return clearRefusal(ctx, out, cmp.Or(string(state.Reason), clearTurnUnverified)), nil
 		}
 		out.ConfirmationToken, err = s.issueClearConfirmation(ctx, p, id, machine, session, state)
@@ -275,7 +275,7 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 			return out, err
 		}
 		return clearRefusal(ctx, out, clearConfirmationRequired), nil
-	} else if state.Status != proto.StatusIdle && row.Status != proto.StatusIdle && row.Status != proto.StatusDone && row.Status != proto.StatusInterrupted {
+	} else if state.Status != assistantwire.DirectionClearTurnIdle && row.Status != proto.StatusIdle && row.Status != proto.StatusDone && row.Status != proto.StatusInterrupted {
 		return clearRefusal(ctx, out, clearTurnUnverified), nil
 	}
 	exec := conversationExecutionNow(machine, row, c)
@@ -347,9 +347,15 @@ func (s *Service) directionClearReceipt(ctx context.Context, st logicalSwitchSto
 			return out, db.ErrConversationDeleted
 		}
 	}
-	out.Phase, out.Epoch, out.ClearFloorSeq = op.Phase, c.Epoch, c.ClearFloorSeq
-	out.History, out.ClearFloorAt = c.History, c.ClearFloorAt
-	if op.Phase == "rejected" {
+	out.Phase = assistantwire.DirectionClearPhase(op.Phase)
+	if !out.Phase.Valid() {
+		out.Phase = assistantwire.DirectionClearUnknown
+	}
+	out.Epoch, out.ClearFloorSeq, out.History = c.Epoch, c.ClearFloorSeq, c.History
+	if c.ClearFloorAt != nil {
+		out.ClearFloorAt = *c.ClearFloorAt
+	}
+	if out.Phase == assistantwire.DirectionClearRejected {
 		if a, ok := c.Active(); ok && s.supportsDirectionClear(a.MachineID) {
 			out.State, _ = s.directionClearTurn(ctx, a.MachineID, a.SessionID)
 		}
@@ -526,10 +532,10 @@ func (s *Service) interruptDirectionTurn(ctx context.Context, st logicalSwitchSt
 		return clearInterruptUnconfirmed, nil
 	}
 	var reply struct {
-		Settled bool   `json:"settled"`
-		Status  string `json:"status"`
+		Settled bool                                   `json:"settled"`
+		Status  assistantwire.DirectionClearTurnStatus `json:"status"`
 	}
-	if json.Unmarshal(data, &reply) != nil || !reply.Settled || reply.Status != proto.StatusIdle {
+	if json.Unmarshal(data, &reply) != nil || !reply.Settled || reply.Status != assistantwire.DirectionClearTurnIdle {
 		return clearInterruptUnconfirmed, nil
 	}
 	return "", nil
