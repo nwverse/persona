@@ -36,6 +36,7 @@ func prepareControlledAttempt(t *testing.T, dir string) (installupgrade.InstallS
 }
 
 func TestHubUpgradeRecoveryBlocksAllUpdateTriggers(t *testing.T) {
+	t.Parallel()
 	h := newTestHub(t)
 	u := h.upd
 	u.dir = filepath.Join(t.TempDir(), "update")
@@ -82,7 +83,8 @@ func TestHubUpgradeRecoveryBlocksAllUpdateTriggers(t *testing.T) {
 }
 
 func TestEdgeControlledRollbackBoundary(t *testing.T) {
-	for _, phase := range []string{"ordinary", "prepared", "may_commit", "damaged", "unknown"} {
+	t.Parallel()
+	for _, phase := range []string{"ordinary", "prepared", "may_commit", "committed", "commit_unknown", "damaged", "unknown"} {
 		t.Run(phase, func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, "update")
@@ -94,13 +96,23 @@ func TestEdgeControlledRollbackBoundary(t *testing.T) {
 			} else {
 				store, pending := prepareControlledAttempt(t, dir)
 				p = pending
-				if phase == "may_commit" {
+				switch phase {
+				case "may_commit", "committed", "commit_unknown":
 					id, _ := installupgrade.ParseAttemptID(p.ControlledAttempt)
 					if err := store.MarkMayCommit(id); err != nil {
 						t.Fatal(err)
 					}
-				}
-				if phase == "damaged" || phase == "unknown" {
+					var err error
+					switch phase {
+					case "committed":
+						err = store.RecordCommitted(id)
+					case "commit_unknown":
+						err = store.RecordCommitUnknown(id)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				case "damaged", "unknown":
 					data := map[string]string{"damaged": "{", "unknown": `{"version":100}`}[phase]
 					path := filepath.Join(filepath.Dir(store.DiagnosticPath()), "attempt.json")
 					if err := os.WriteFile(path, []byte(data), 0600); err != nil {
@@ -127,8 +139,8 @@ func TestEdgeControlledRollbackBoundary(t *testing.T) {
 				if rolledBack || !errors.Is(err, installupgrade.ErrInstallState) || readErr != nil || string(data) != "candidate" {
 					t.Fatalf("unsafe rollback: %q %v %v, program %q %v", path, rolledBack, err, data, readErr)
 				}
-				if err := admitEdgeStart(dir, p.Prev, 0); err == nil {
-					t.Fatal("Edge allowed a fallback start")
+				if err := admitEdgeStart(dir, p.Prev, p.FromBuild); !errors.Is(err, installupgrade.ErrInstallState) {
+					t.Fatalf("Edge fallback start returned %v, want install-state refusal", err)
 				}
 				if _, err := os.Stat(installState(dir).DiagnosticPath()); err != nil {
 					t.Fatalf("local checklist: %v", err)

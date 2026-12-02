@@ -21,6 +21,7 @@ func testSwitchIntent(t *testing.T, home string) SwitchIntent {
 }
 
 func TestInstallStateBeforeAndAfterCommitBoundary(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	store := InstallStateAt(home)
 	if got, err := store.ClaimRollback(AttemptID{}); got != OrdinaryRollback() || err != nil {
@@ -67,6 +68,7 @@ func TestInstallStateBeforeAndAfterCommitBoundary(t *testing.T) {
 }
 
 func TestInstallStateInterruptedWriteAndStaleAttempt(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	store := InstallStateAt(home)
 	intent := testSwitchIntent(t, home)
@@ -117,6 +119,7 @@ func TestInstallStateInterruptedWriteAndStaleAttempt(t *testing.T) {
 }
 
 func TestInstallStateInvalidAttemptRequiresRecovery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		damage func(t *testing.T, path string)
@@ -174,6 +177,7 @@ func damageInstallRecord(t *testing.T, path string, f func(*installRecord)) {
 }
 
 func TestInstallStateRollbackAndCommitAreMutuallyExclusive(t *testing.T) {
+	t.Parallel()
 	for range 20 {
 		home := t.TempDir()
 		store := InstallStateAt(home)

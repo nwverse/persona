@@ -206,15 +206,6 @@
   pointer-events: none;
 }
 
-@keyframes nav-hl-needs-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.56; }
-}
-
-.nav-hl-pulse {
-  animation: nav-hl-needs-pulse 2.2s ease-in-out infinite;
-}
-
 /* Collapsed-by-default micro control bar above the rail. */
 .nav-hl-controls {
   display: flex;
@@ -765,9 +756,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .nav-hl-pulse {
-    animation: none;
-  }
   .nav-hl-bar,
   .nav-hl-controls,
   .nav-hl-lod,
