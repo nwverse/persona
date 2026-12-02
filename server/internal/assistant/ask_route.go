@@ -598,14 +598,14 @@ func (s *Service) noLeaderAskRoutable(ix proto.Interaction) bool {
 }
 
 // askLadder is where a card of machine/sid's goes first: the conversations supervising its task, nearest first, the
-// task, and the machine those conversations are on (the assistant's: its leaders and its main conversation). None when
-// the agent is no supervised task's, the task already waits for the user, or the agent is a supervising conversation
-// (supervisorConversation). Without configured leaders, parsed terminal dialogs and non-six-class agent permissions and
-// questions still route to the task's supervisor (noLeaderAskRoutable), while six-class owner cards and plans stay with
-// the user.
+// task, and the machine those conversations are on (the assistant's: its leaders, live side conversations, and its
+// main conversation). None when the agent is no supervised task's, the task already waits for the user, or the agent
+// is a supervising conversation (supervisorConversation). Without configured leaders, parsed terminal dialogs and
+// non-six-class agent permissions and questions still route to the task's supervisor (noLeaderAskRoutable), while
+// six-class owner cards and plans stay with the user.
 //
-// A task no leader supervises has one rung: the task's own supervisor (ownSupervisor, supervise_background.go — the
-// main conversation).
+// A task no leader or eligible side conversation supervises has one rung: the task's own supervisor (ownSupervisor,
+// supervise_background.go — the main conversation).
 func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder []string, todo, home string, ok bool) {
 	machine, sid := ix.MachineID, ix.SessionID
 	cfg := s.settings(ctx)
@@ -677,7 +677,63 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		}
 		return []string{lead, cfg.Main}, t.ID, home, true
 	}
+	if s.sideAskSupervisor(ctx, cfg, t, lead) {
+		if t.Supervision.assigned() {
+			return []string{lead}, t.ID, home, true // only owner-decision escalations go to main
+		}
+		return []string{lead, cfg.Main}, t.ID, home, true
+	}
 	return []string{s.ownSupervisor(cfg)}, t.ID, home, true
+}
+
+// sideAskSupervisor reports whether lead is a side conversation that can supervise non-screen interaction cards
+// (permission, question, plan) for task t. Archived, deleted, missing, inbox, guest, reporting, non-main-space,
+// outside-direction, former-main, or supervision-policy-incapable conversations return false so askLadder falls back
+// cleanly to ownSupervisor (main) instead of silently dropping cards. For an assigned side supervisor, a transient
+// home-machine disconnect or incomplete runtime inventory preserves lead instead of prematurely misrouting to main;
+// handOverUnreviewed transfers pending asks if the conversation turns out to be gone once the machine responds.
+func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, lead string) bool {
+	if cfg.MachineID == "" || !s.sideSupervisor(ctx, cfg, lead) || isFormerMain(cfg, lead) {
+		return false
+	}
+	if _, reports := s.reporterOf(ctx, lead); reports {
+		return false
+	}
+	if s.isArchived(lead) {
+		return false
+	}
+	inbox, known := s.inboxOrigin(ctx, cfg.MachineID, lead)
+	if !known || inbox {
+		return false
+	}
+	if _, guest, err := s.guestOf(ctx, cfg.MachineID, lead); err != nil || guest {
+		return false
+	}
+	if d, _, loaded := s.directionSnapshot(ctx, lead); loaded && d.Outside != nil {
+		return false
+	}
+	if c, ok := s.session(ctx, cfg.MachineID, lead); ok {
+		return c.Assistant && !c.IsDeleted() && !c.Archived && c.Space == "" && !runtimeSessionLacksSupervisionPolicy(c)
+	}
+	if !t.Supervision.assigned() {
+		return false
+	}
+	if d, ok := s.device(ctx, cfg.MachineID); !ok || !d.Online || !d.Reachable {
+		return true
+	}
+	list, err := s.sessions(ctx, cfg.MachineID)
+	if err != nil {
+		return true
+	}
+	for _, c := range list {
+		if c.SessionID == lead {
+			return c.Assistant && !c.IsDeleted() && !c.Archived && c.Space == "" && !runtimeSessionLacksSupervisionPolicy(c)
+		}
+	}
+	if _, deleted, err := s.deletedConversation(ctx, cfg.MachineID, lead); err == nil && deleted {
+		return false
+	}
+	return !sideRuntimeInventoryReady(lead, list)
 }
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.
