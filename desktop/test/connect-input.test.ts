@@ -87,3 +87,30 @@ test("parseConnectInput accepts schemeless host:port and preserves direct-TLS pi
   assert.deepEqual(httpsHashPin.pin, { origin: "https://192.0.2.10:18662", fp: SAMPLE_FP });
 });
 
+test("parseConnectInput accepts trailing-slash pair links, rejects malformed link URIs, and falls back past empty token/TLS params", () => {
+  const slashPair = parseConnectInput("persona://pair/?url=https%3A%2F%2Fhub.example.com%2Fpersona&token=jp_slash");
+  assert.equal(slashPair.kind, "hub");
+  assert.equal(slashPair.autoSignIn, true);
+  assert.equal(slashPair.hub.url.href, "https://hub.example.com/persona/");
+  assert.equal(slashPair.initialURL, "https://hub.example.com/persona/#token=jp_slash");
+
+  assert.throws(() => parseConnectInput("persona://pair/extra?url=https%3A%2F%2Fhub.example.com&token=jp_extra"));
+  assert.equal(extractPersonaLinkURL("persona://link?token=jp_link#frag"), undefined);
+  assert.equal(extractPersonaLinkURL("persona://link?token=jp_link\u0000"), undefined);
+  assert.equal(extractPersonaLinkURL("persona://link?token=jp_link\nextra"), undefined);
+  assert.throws(() => parseConnectInput("persona://link?token=jp_link#frag"));
+
+  const emptyHashToken = parseConnectInput("https://hub.example.com/persona/?token=jp_query#token=");
+  assert.equal(emptyHashToken.kind, "hub");
+  assert.equal(emptyHashToken.autoSignIn, true);
+  assert.equal(emptyHashToken.hub.url.href, "https://hub.example.com/persona/");
+  assert.equal(emptyHashToken.initialURL, "https://hub.example.com/persona/#token=jp_query");
+
+  const emptyQueryPin = parseConnectInput(`http://192.0.2.10:18660/?tls=&fp=&token=jp_pin#tls=18662&fp=${SAMPLE_FP}`);
+  assert.equal(emptyQueryPin.kind, "hub");
+  assert.equal(emptyQueryPin.autoSignIn, true);
+  assert.equal(emptyQueryPin.hub.url.href, "https://192.0.2.10:18662/");
+  assert.equal(emptyQueryPin.initialURL, "https://192.0.2.10:18662/#token=jp_pin");
+  assert.deepEqual(emptyQueryPin.pin, { origin: "https://192.0.2.10:18662", fp: SAMPLE_FP });
+});
+
