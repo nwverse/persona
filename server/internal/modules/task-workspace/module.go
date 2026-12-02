@@ -14,7 +14,7 @@ import (
 //go:embed module.json
 var manifest []byte
 
-// Module contributes Task Workspace's capability and readiness probes.
+// Module contributes the Task Workspace board and its capability and readiness probes.
 type Module struct{}
 
 func (Module) Info() modapi.Info {
@@ -32,6 +32,7 @@ func (m Module) Register(h modapi.Host) error {
 		pattern string
 		handle  http.HandlerFunc
 	}{
+		{"GET " + modapi.TaskWorkspacePath + "/board", boardHandler(todos, h.Logf)},
 		{"GET " + modapi.TaskWorkspacePath + "/health", func(w http.ResponseWriter, _ *http.Request) {
 			if tasks == nil || todos == nil || !tasks.FleetReady() || !todos.InventoryLoaded() {
 				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
