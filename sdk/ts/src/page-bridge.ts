@@ -67,7 +67,12 @@ function pageResult(value: unknown): Readonly<UIStreamActionResult> {
       if (Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) throw new Error("page results require plain JSON");
       const out: Record<string, unknown> = Object.create(null);
       for (const key in item) if (Object.prototype.hasOwnProperty.call(item, key)) {
-        string(key); out[key] = copy((item as Record<string, unknown>)[key], depth + 1);
+        const field = (item as Record<string, unknown>)[key];
+        if (field === undefined) {
+          if (++nodes > RESULT_NODES_MOST) throw new Error("page result structure limit");
+          continue;
+        }
+        string(key); out[key] = copy(field, depth + 1);
       }
       return Object.freeze(out);
     } finally { ancestors.delete(item); }
