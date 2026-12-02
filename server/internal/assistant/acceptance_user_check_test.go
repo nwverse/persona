@@ -28,7 +28,7 @@ func acceptedForUserCheckOn(t *testing.T, store Store) (*Service, *fakeHub, Todo
 		"verdict": "accepted", "user_check": true, "note": "Ready for the owner's check",
 		"checks": completeReviewChecks(todoNow(s, todo.ID)),
 	})
-	if !strings.Contains(receipt, "To-dos, then the task marked Awaiting your verification") || strings.Contains(receipt, "verification under Needs you") {
+	if !strings.Contains(receipt, "main conversation's Pending acceptance filter") || strings.Contains(receipt, "verification under Needs you") {
 		t.Fatalf("verification receipt must name its actual entry: %s", receipt)
 	}
 	return s, f, todoNow(s, todo.ID)
