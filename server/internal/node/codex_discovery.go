@@ -198,10 +198,9 @@ func codexProcessArgs(pid int, args []string, env string) (codexProcess, bool) {
 	if !ok {
 		return codexProcess{}, false
 	}
-	at := -1
-	if !gui {
-		at = codexAppServerIndex(rest)
-	}
+	// Run app-server detection even when gui is true: Windows packages bundle codex.exe under OpenAI.Codex, which
+	// matches codexDesktopAppGUI and can also be launched with `app-server [--listen ...]`.
+	at := codexAppServerIndex(rest)
 	p := codexProcess{pid: pid}
 	if at >= 0 {
 		p.endpoint = "stdio://"

@@ -80,6 +80,27 @@ func TestCodexProcessArgsMatching(t *testing.T) {
 			wantEndpoint: "ws://127.0.0.1:4500",
 		},
 		{
+			name:         "windows packaged OpenAI.Codex app-server stdio",
+			args:         []string{`C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0_x64__abc\app\codex.exe`, "app-server"},
+			wantOK:       true,
+			wantEndpoint: "stdio://",
+			wantDesktop:  true,
+		},
+		{
+			name:         "windows packaged OpenAI.Codex app-server with listen",
+			args:         []string{`C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0_x64__abc\app\codex.exe`, "app-server", "--listen", "127.0.0.1:5555"},
+			wantOK:       true,
+			wantEndpoint: "127.0.0.1:5555",
+			wantDesktop:  true,
+		},
+		{
+			name:         "windows packaged OpenAI.Codex GUI without app-server",
+			args:         []string{`C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0_x64__abc\Codex.exe`},
+			wantOK:       true,
+			wantEndpoint: "",
+			wantDesktop:  true,
+		},
+		{
 			name:         "node wrapper launching codex.js app-server",
 			args:         []string{"/usr/local/bin/node", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "app-server"},
 			wantOK:       true,
