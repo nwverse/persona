@@ -197,8 +197,9 @@ Because a missing flag means off, every flag a client gates on has to be announc
 - `GET /api/v1/assistant/modules` lets an owner read the saved `enabled` and `disabled` lists, the known
   opt-in IDs in `opt_in`, and the loaded built-in IDs in `loaded`. The selected Assistant Manager computes
   `restart_required` by comparing its loaded built-ins with the saved switch evaluated with the current `tasks_kernel`
-  setting for that build. `PUT /api/v1/assistant/modules` takes `{"module":"<id>","enabled":true}` (or `false`) and returns
-  the same view. It sets one override atomically, so saving a switch from one tab preserves switches saved in another.
+  setting for that build. `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
+  same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
+  switches.
   Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
 - **One predicate for the seams** (#14405): `server/internal/moduleswitch`. A module that reaches the core through a
   provider seam (a port its file in a composition root fills in `init`, "Provider seams" below) is switched off by that

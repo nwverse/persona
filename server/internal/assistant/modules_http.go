@@ -44,7 +44,7 @@ func (s *Service) putModuleHTTP(w http.ResponseWriter, r *http.Request) {
 	if !apierr.ReadAdminJSON(w, r, &in) {
 		return
 	}
-	if in.Module == "" || in.Enabled == nil {
+	if in.Module == "" || !in.State.Valid() {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.module_switch_request"))
 		return
 	}
@@ -71,10 +71,13 @@ func (s *Service) putModuleHTTP(w http.ResponseWriter, r *http.Request) {
 		matches := func(id string) bool { return id == in.Module }
 		sw.Enabled = slices.DeleteFunc(sw.Enabled, matches)
 		sw.Disabled = slices.DeleteFunc(sw.Disabled, matches)
-		if !*in.Enabled {
+		switch in.State {
+		case assistantwire.ModuleSwitchStateDisabled:
 			sw.Disabled = append(sw.Disabled, in.Module)
-		} else if slices.Contains(optIn, in.Module) {
-			sw.Enabled = append(sw.Enabled, in.Module)
+		case assistantwire.ModuleSwitchStateEnabled:
+			if slices.Contains(optIn, in.Module) {
+				sw.Enabled = append(sw.Enabled, in.Module)
+			}
 		}
 		sw = canonicalModuleSwitch(sw)
 		if before.equal(sw) {

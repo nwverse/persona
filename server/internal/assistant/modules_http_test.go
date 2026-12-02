@@ -46,7 +46,7 @@ func TestModuleSwitchHTTP(t *testing.T) {
 		!slices.Contains(v.OptIn, taskWorkspaceID) || !slices.Equal(v.Loaded, []string{defaultOn}) {
 		t.Fatalf("clean view = %+v", v)
 	}
-	const enable = `{"module":"task-workspace","enabled":true}`
+	const enable = `{"module":"task-workspace","state":"enabled"}`
 	for _, tc := range []struct {
 		method, path, selector, role, body string
 		status                             int
@@ -57,7 +57,10 @@ func TestModuleSwitchHTTP(t *testing.T) {
 		{http.MethodPut, assistantwire.ModulesPath, "elsewhere", roleFull, enable, http.StatusForbidden},
 		{http.MethodPut, assistantwire.ModulesPath + "?manager=elsewhere", manager, roleFull, enable, http.StatusBadRequest},
 		{http.MethodPut, assistantwire.ModulesPath, manager, roleFull, `{"module":"task-workspace"}`, http.StatusBadRequest},
-		{http.MethodPut, assistantwire.ModulesPath, manager, roleFull, `{"module":"unknown","enabled":true}`, http.StatusBadRequest},
+		{http.MethodPut, assistantwire.ModulesPath, manager, roleFull, `{"module":"task-workspace","state":"unknown"}`, http.StatusBadRequest},
+		{http.MethodPut, assistantwire.ModulesPath, manager, roleFull, `{"module":"task-workspace","state":true}`, http.StatusBadRequest},
+		{http.MethodPut, assistantwire.ModulesPath, manager, roleFull, `{"module":"task-workspace","enabled":true}`, http.StatusBadRequest},
+		{http.MethodPut, assistantwire.ModulesPath, manager, roleFull, `{"module":"unknown","state":"enabled"}`, http.StatusBadRequest},
 	} {
 		if w := request(tc.method, tc.path, tc.selector, tc.role, tc.body); w.Code != tc.status {
 			t.Errorf("%s %s (%q, %q, %q) = %d %s, want %d",
@@ -83,18 +86,18 @@ func TestModuleSwitchHTTP(t *testing.T) {
 		t.Fatalf("loaded experiment with Tasks Kernel switched off = %+v", v)
 	}
 	mustDo(t, st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": true}))
-	const disableDefault = `{"module":"default-on-test","enabled":false}`
+	const disableDefault = `{"module":"default-on-test","state":"disabled"}`
 	for range 2 {
 		if v := view(http.MethodPut, disableDefault); !v.RestartRequired || !slices.Equal(v.Disabled, []string{defaultOn}) ||
 			!slices.Equal(v.Enabled, []string{taskWorkspaceID}) {
 			t.Fatalf("pending disabled default-on module = %+v", v)
 		}
 	}
-	if v := view(http.MethodPut, `{"module":"default-on-test","enabled":true}`); v.RestartRequired || len(v.Disabled) != 0 ||
+	if v := view(http.MethodPut, `{"module":"default-on-test","state":"enabled"}`); v.RestartRequired || len(v.Disabled) != 0 ||
 		!slices.Equal(v.Enabled, []string{taskWorkspaceID}) {
 		t.Fatalf("re-enabled default-on module = %+v", v)
 	}
-	if v := view(http.MethodPut, `{"module":"task-workspace","enabled":false}`); !v.RestartRequired || len(v.Enabled) != 0 ||
+	if v := view(http.MethodPut, `{"module":"task-workspace","state":"disabled"}`); !v.RestartRequired || len(v.Enabled) != 0 ||
 		!slices.Equal(v.Disabled, []string{taskWorkspaceID}) {
 		t.Fatalf("pending disabled opt-in module = %+v", v)
 	}

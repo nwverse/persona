@@ -79,7 +79,7 @@ func TestAssistantModulesOverBus(t *testing.T) {
 		}
 		return v
 	}
-	const enable = `{"module":"task-workspace","enabled":true}`
+	const enable = `{"module":"task-workspace","state":"enabled"}`
 	request(http.MethodPut, "", enable, http.StatusBadRequest)
 	if got := request(http.MethodGet, "", "", http.StatusOK); len(got.Disabled) != 0 || len(got.Enabled) != 0 {
 		t.Fatalf("default manager switch = %+v", got)
