@@ -101,6 +101,8 @@ type Task struct {
 	RunIf  *routineCheck `json:"run_if,omitempty"`
 	// factsText is the run's facts as the model is given them (briefing.go); set on the copy a run is made from, never stored.
 	factsText string
+	// quietOK: this run may end as nothing to report (schedule_quiet.go); set on the copy a run is made from, never stored.
+	quietOK bool
 	// Contributions belong to this run snapshot and never enter the stored routine.
 	routineContributions []modapi.RoutineContribution
 	// kbDir is the knowledge directory the run's hint names (a daily run with the knowledge base on); set on the copy, never stored.
@@ -129,6 +131,9 @@ type Task struct {
 	ModelRevision  int64  `json:"model_revision,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
 	Effort         string `json:"effort,omitempty"`
+	// Tier names a tier of the model profile in use instead of a launcher and model (schedule_tier.go): each run
+	// resolves it again, as a plan task's tier is. While it is set the task's own launcher / model / effort are empty.
+	Tier string `json:"tier,omitempty"`
 	// Space is the space of the conversation that set it up (e.g. "health", docs/assistant/health.md): a run that starts a conversation
 	// starts it there. "" is the assistant's own.
 	Space string `json:"space,omitempty"`
@@ -351,6 +356,13 @@ type ScheduleRun struct {
 	// Ended: the task reached its end time and was turned off. Not a missed run: it does not count toward the
 	// streak of runs that did not go through, and it ends that streak (schedule_streak.go).
 	Ended bool `json:"ended,omitempty"`
+	// Quiet: the run ended as nothing to report (schedule_quiet.go, #20495): its status stays ok, Summary is its one
+	// line, and it was neither pushed nor left its conversation unread. QuietRev and QuietAt are that conversation's
+	// revision and time at the run's end: while it is still there, it does not read unread (applyQuietRunUnread).
+	Quiet    bool      `json:"quiet,omitempty"`
+	Summary  string    `json:"summary,omitempty"`
+	QuietRev int64     `json:"quiet_rev,omitempty"`
+	QuietAt  time.Time `json:"quiet_at,omitzero"`
 	// of is when the scheduler started this run (the task's LastRun then; "Run now"'s tap): a run that finishes after a
 	// newer one started is history only, it does not overwrite the newer one's status (recordRun).
 	of time.Time
@@ -546,6 +558,7 @@ func (s *Service) loadSchedule(ctx context.Context) *schedule {
 	}
 	failureNotices.init()
 	sc.tasks, sc.runs, sc.briefFallbacks, sc.failureNotices, sc.loaded = tasks, runs, briefFallbacks, failureNotices, true
+	s.quietRuns.restore(sc.runs) // quiet runs' conversations stay out of Unread across a restart
 	upgraded := slices.Clone(sc.tasks)
 	if upgradeDefaultRoutines(upgraded) {
 		if err := s.saveLocked(sc, upgraded); err == nil {
@@ -820,13 +833,26 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 		Inbox           *string         `json:"inbox"` // left out: a new follow-up puts nothing in the Inbox, one rescheduled keeps its setting
 		Until           json.RawMessage `json:"until"`
 		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string         `json:"launcher"`
-		Model    *string         `json:"model"`
-		Effort   *string         `json:"effort"`
+		Launcher *string `json:"launcher"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
+		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	tier := ""
+	if a.Tier != nil {
+		tier = strings.TrimSpace(*a.Tier)
+		if tier != "" {
+			if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+				return "", i18n.Err("assistant-schedule.tier_with_model")
+			}
+			cleared := ""
+			a.Launcher, a.Model, a.Effort = &cleared, &cleared, &cleared // the routine's own go: the tier decides them
+		}
 	}
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
@@ -1297,13 +1323,26 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		Until        json.RawMessage `json:"until"`
 		RunIf        json.RawMessage `json:"run_if"`
 		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string         `json:"launcher"`
-		Model    *string         `json:"model"`
-		Effort   *string         `json:"effort"`
+		Launcher *string `json:"launcher"`
+		Model    *string `json:"model"`
+		Effort   *string `json:"effort"`
+		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
+		Tier     *string         `json:"tier"`
 		Delivery json.RawMessage `json:"delivery"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	tier := ""
+	if a.Tier != nil {
+		tier = strings.TrimSpace(*a.Tier)
+		if tier != "" {
+			if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+				return "", i18n.Err("assistant-schedule.tier_with_model")
+			}
+			cleared := ""
+			a.Launcher, a.Model, a.Effort = &cleared, &cleared, &cleared // the routine's own go: the tier decides them
+		}
 	}
 	delivery, hasDelivery, err := deliveryRaw(a.Delivery)
 	if err != nil {
@@ -1381,7 +1420,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		}
 	}
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort)
-	changesRun := needsOwn || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
+	changesRun := needsOwn || a.Tier != nil || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
 		a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.Report != nil || a.RunIf != nil || a.TodoID != nil || a.PageID != nil || hasDelivery
 	title := strings.TrimSpace(a.Title)
 	requiresOwner := func(t Task) bool {
@@ -1427,6 +1466,16 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 					return "", err
 				}
 			}
+			if tier != "" {
+				if _, err := s.taskTierBinding(ctx, tier, s.taskMachine(ctx, prev)); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	if a.ID == "" && tier != "" {
+		if _, err := s.taskTierBinding(ctx, tier, s.taskMachine(ctx, Task{Space: space})); err != nil {
+			return "", err
 		}
 	}
 	if runIf != nil && !unchangedRunIf {
@@ -1512,6 +1561,11 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 	}
 	if hasDelivery {
 		t.Delivery = delivery
+	}
+	if a.Tier != nil {
+		t.Tier = tier
+	} else if nonEmpty(a.Launcher) || nonEmpty(a.Model) || nonEmpty(a.Effort) {
+		t.Tier = "" // a launcher, model or effort of its own replaces the tier
 	}
 	if t.PageID != "" {
 		t.Push = pushAsked
@@ -1807,6 +1861,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.kbLoop(ctx)                       // the knowledge base (kb.go)
 	go s.kbHistoryLoop(ctx)                // importing chats' older history into it, off by default (kbhistory/history.go)
 	go s.memoryDreamLoop(ctx)              // consolidating assistant memory, off by default
+	go s.mainAutoRotateLoop(ctx)           // archiving idle main chats with a summary handoff, off by default
 	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
 	go s.viewActionLoop(ctx)               // durable card reply outbox
 	go s.pagesLoop(ctx)                    // the taps on pages and the pages' upkeep (pages_actions.go)
@@ -2365,6 +2420,9 @@ func (s *Service) runTask(t Task, due, now time.Time, manual, retried bool) (pro
 	}
 	isolateScheduledConversation(&t, s.mayBeMainNow(ctx))
 	s.retargetFormerMainTask(ctx, &t, &run)
+	// Told it may end as nothing to report only where that can hold: not a briefing or a dashboard routine, and not in
+	// the main conversation (nor one that may be it). Its own or a new conversation never is; the tool checks again.
+	t.quietOK = t.mayEndQuiet() && (t.SessionID == "" || !s.mayBeMain(ctx, t.SessionID))
 	// A schedule the owner let start some kinds by itself runs each round in a new conversation of its own whose
 	// context leaves out the live snapshot (schedule_grant.go cleanRound): only such a round may use the grant. Not a
 	// retry: it goes on in the round's conversation, which has its earlier work, and its plans ask.
@@ -2837,6 +2895,11 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device) {
 			s.finishTaskStateRun(ctx, t, run, m.ID, failedSession) // may wait for the run's background work
 		}
 		s.finishScheduledTodo(ctx, t, run)
+		if hasSession {
+			if call, quiet := s.quietRunTurn(ctx, m.ID, failedSession); quiet && call.task == t.ID {
+				s.recordQuietRun(run, call, m.ID, failedSession) // nothing to report: quiet in the history (#20495)
+			}
+		}
 		if failureNoticeTracked(t, run) {
 			// NeedsYou and a session that can no longer be read are not completed successes.
 			if hasSession && failedSession.State != proto.StateNeedsYou {
@@ -3363,7 +3426,7 @@ func taskPrompt(t Task, due, now time.Time, loc *time.Location, manual, kb, cont
 	prefix, body := t.promptParts()
 	r := prompts.TaskRun{Label: t.label(), TodoID: t.TodoID, Once: t.Repeat == repeatOnce, Interval: t.Repeat == repeatInterval, Due: due.In(loc),
 		Prompt: body, KBHint: kb && t.calendar() && t.PageID == "", KnowledgeDir: t.kbDir, Continued: continued,
-		PushAsked: t.pushesOnlyAsked() && t.PageID == "", InboxWorthy: t.inboxWorthy(), InboxEvery: t.inboxEvery(),
+		PushAsked: t.pushesOnlyAsked() && t.PageID == "", QuietOK: t.quietOK, InboxWorthy: t.inboxWorthy(), InboxEvery: t.inboxEvery(),
 		Facts: t.factsText, DirectionTodos: t.directionTodos, State: taskStatePrompt(t), PageHeader: t.pageHeader}
 	if r.Interval {
 		r.Every = everyText(t.EveryMinutes)

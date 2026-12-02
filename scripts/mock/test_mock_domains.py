@@ -193,6 +193,14 @@ class RegistryTests(unittest.TestCase):
                 items = hd.sent.pop()[1]["view"]["sections"][0]["items"]
                 self.assertFalse(any(i.get("type") == "map" for i in items))
 
+            ht = FakeHandler(extension_map_mock.TILES)
+            self.assertTrue(r.http(ht, "GET", extension_map_mock.TILES))
+            tiles = ht.sent.pop()[1]
+            self.assertEqual((tiles["tiles"], tiles["coords"]), ("/api/v1/map-tiles/{z}/{x}/{y}?v=mock", "wgs84"))
+            hz = FakeHandler(extension_map_mock.TILES + "/2/0/0")
+            self.assertTrue(r.http(hz, "GET", extension_map_mock.TILES + "/2/0/0"))
+            self.assertEqual(hz.sent.pop()[0], 404)
+
             folded = ns["fold_work"](ns["ITEMS"][extension_map_mock.ASK_MAP])
             fold_row = next(row for row in folded if row.get("kind") == "fold")
             self.assertEqual(fold_row["fold"]["tool_views"][0]["tool"], "mcp__amap__maps_direction_driving")

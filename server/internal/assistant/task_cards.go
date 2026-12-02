@@ -130,6 +130,9 @@ func (s *Service) taskCards(ctx context.Context, items []FeedItem, feedPlans map
 			continue
 		}
 		for index, task := range p.Tasks {
+			if task.Skipped {
+				continue
+			}
 			if !feedHasPlan(items, id) && !todoRefs[task.TodoID] {
 				continue
 			}

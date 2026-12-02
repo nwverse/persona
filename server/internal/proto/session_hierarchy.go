@@ -580,6 +580,16 @@ func (s *Session) SetEngineHistory(legs []EngineLeg) {
 	s.setHierarchy(h)
 }
 
+// ConversationID is the machine-local ID used for archive and deletion records.
+// An identified Antigravity pane lists its conversation's own ID first among its aliases.
+// Other rows, including panes from older nodes without aliases, use their exact session ID.
+func (s *Session) ConversationID() string {
+	if aliases := s.Aliases(); s.Agent == "agy" && s.PaneID != "" && len(aliases) > 0 {
+		return aliases[0]
+	}
+	return s.SessionID
+}
+
 // SessionNamesID reports whether row is id or names id as another of its machine-known ids.
 // Node existence probes and manager inventory matching share this exact alias contract.
 func SessionNamesID(row Session, id string) bool {

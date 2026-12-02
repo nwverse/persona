@@ -1368,6 +1368,26 @@ Status above input (`MainConversationActionsView.swift`): "Compacting context…
 show `done` / `failed` only if this page observed `running` transition or completion is recent (within 1 / 10 minutes), never ancient results on opening (`MainConversationActions.shown`, same as web).
 New-chat confirmation is a form sheet, "Carry the old chat's summary" on by default; success returns to empty main-chat page, and the first message starts it via the no-main-chat flow. Divider wording matches web / Android.
 
+### Idle auto-rotation (#20711)
+
+**Settings › Persona › Auto-rotate main chat** serves people who keep one main chat for a long time. It defaults to off.
+The manager checks every minute while running. A known main chat must be idle for at least the configured time and have
+reached either the input count or the age limit. Active turns, compaction, pending questions and approvals, and queued
+or undelivered input defer rotation. Age starts when the chat starts. If the runtime leaves out the creation time,
+the manager uses activity near the start of the transcript as a lower bound. The manager counts the user's inputs
+from the chat's navigation index and reuses that count for an unchanged idle transcript.
+
+The manager reads the existing summary and recent messages with the same handoff as **New main chat**. A concurrent
+write during that read takes precedence. The final archive, handoff and main pointer are saved together so a failed
+write keeps the current chat. The next message starts the new main chat, with the same task and remembered-grant
+handover as a manual replacement. The web keeps an **Open previous chat** link above the main chat and its empty
+composer after the rotation. Use the manual `/clear` action to start from scratch.
+
+`GET/PUT /api/v1/assistant` exposes `idle_auto_rotate` (boolean), `idle_auto_rotate_minutes` (1–10,080, default 240),
+`idle_auto_rotate_turns` (1–10,000, default 100), and `idle_auto_rotate_days` (1–365, default 7). The same keys with
+the `assistant.` prefix are available in `persona_settings`, with owner approval for writes. `main_rotated_from`
+is the optional, read-only machine and session reference of the automatically archived predecessor.
+
 ### Clear context (2026-11-12, #5095)
 
 "Clear context" (web: `/clear` in the main chat and its ⋯ menu) is Cindy's `/clear` for the main chat: the context is cleared in place and the next message starts with a fresh one.
@@ -1623,6 +1643,16 @@ failed Codex steer becoming start is claimed by another input's `turn/started`; 
 Correctness requires correlating every input / completion id in core node message paths. Per-chat decisions avoid those races and have a fixed answer.
 
 App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` preserves it (old Apps); old `PUT /api/v1/assistant/routines` always preserves all.
+
+### Nothing to report (#20495)
+
+A task often says when it is worth telling the user ("tell me only if CI fails", "only new mail"). Most of its runs find nothing, yet each one was pushed (`push: ""`) or, with `push: "asked"`, still left its conversation unread and read "Ran" in the history like a run that reported. The run is the one that knows the condition was not met, so it says so with the deferred tool `schedule_run_quiet {summary}` (`assistant/schedule_quiet.go`, `prompts/mcp/schedule/schedule_run_quiet.md`), then ends its turn with one short line. The run's message (`task_run`, `QuietOK`) tells it when: the task's instructions report only on a condition and this run checked that it does not hold; for an `asked` task it replaces "just say a short line".
+
+- **Where**: only inside a scheduled run's own round (`scheduledRoundOf`: the hub's live round in that conversation, and a latest turn that began with that task's scheduled prompt with nothing else come into it, as `task_plan`'s schedule grant checks). Refused in the main conversation (or one that may be), for a briefing (`facts`, `report`) and a dashboard routine. The call is noted in memory by conversation.
+- **When the turn ends**: it is quiet when the conversation finished normally on an agent that reports its failures (`assistantwire.QuietTaskFinish`: no error, cut-off or blocked work), waits for nothing from the user (no card, Needs you or awaited reply), and its last turn (`quietRunItems`) is that round with a successful `schedule_run_quiet` and no `notify_user`, `ask_user` or `inbox_post`. The session must not change during the read. Then the finished push (`notifyFinishedNow`) and every channel mirror (`quietTaskTurn`: Lark, thread delivery, extension channels) leave it out, whatever the task's `push`.
+- **History**: the run's watcher records it `status: "ok"` with `quiet: true` and the `summary` (`ScheduleRun`), plus the conversation's revision and time at that turn (`quiet_rev`, `quiet_at`). The web's run history says "Nothing to report · <summary>"; older clients and the iOS and Android apps still show "Ran". The notifications log leaves quiet runs out. Streaks and missed-run checks count it as an ordinary successful run.
+- **Unread**: while the conversation is still at that turn (`rowAt`: same revision, else the same time), its row reads Idle rather than Unread (`applyQuietRunUnread`); Needs you, a card, an awaited reply or an error on the row keep it as it is, and any later turn reads as ever. The marks are rebuilt from the history when the schedule loads, so a restart keeps them.
+- **Never hidden**: an error, a usage limit, a cut-off, a stuck or blocked turn, a waiting card, a user message absorbed into the turn, a runtime that does not report its failures, or anything the hub cannot read or verify is pushed and unread as before. `inbox: "every"` still adds its row: the owner asked for one after every run.
 
 ### Put it in the Inbox when done (#6430)
 

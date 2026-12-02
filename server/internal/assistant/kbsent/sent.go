@@ -1,3 +1,6 @@
+// Package kbsent marks the lines of a knowledge base day that the owner sent from Persona, by the sent-as-user ledger
+// (docs/extensions/extensions.md "Messages sent as the user"). It is the core's: an extension's kb.day with sent.read
+// and an installed import provider's kb.sent_markers read it with or without the knowledge-ui module (#16266).
 package kbsent
 
 import (
@@ -40,7 +43,9 @@ func kbZone(zone *time.Location) *time.Location {
 }
 
 // Day is the day p names, each of its lines marked as sent by the user when the store's ledger says so. st is the
-// assistant's store: one without the ledger gives the day as it is, SentOrigin "unavailable".
+// assistant's store: one without the ledger gives the day as it is, SentOrigin "unavailable". The ledger (the
+// manager's Postgres) and the day files are both the core's, so the marks are too: they do not depend on the
+// knowledge-ui module or on an import provider (#16266).
 func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 	if e == nil {
 		return assistantwire.KBDayResult{Day: p.Day, Messages: []kb.DayMessage{}, SentOrigin: "unavailable"}, errors.New("knowledge base unavailable")

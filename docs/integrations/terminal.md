@@ -706,6 +706,7 @@ These suggestions apply only to creation and do not establish ownership for clos
   `<name>-1` instead). No terminal opens; the dialog's next step is Start Agent in the new workspace. Details in `docs/integrations/paseo.md` ("Spaces and workspaces").
 - **Old herdr without `worktree`, and Herdr App**: node falls back to `git worktree add` (existing local branch unchanged, otherwise `-b` from repository HEAD, no `--force`), then the host opens an ordinary workspace in the checkout (no native worktree grouping).
   If checkout succeeds but workspace creation fails, keep checkout and explain in error. Other hosts (Tern, botmux) don't support it; menu hidden.
+- **Local files**: whichever way it is made, the new checkout gets the ignored files the repository's `.worktreeinclude` names, such as `.env` ("Local files in a new worktree" below, #20492).
 - **Capability**: each host in `GET /machines/{mid}/panes` adds boolean `worktree` alongside `new_tab`; older nodes without it hide menu.
 - **Default path**: herdr convention `<worktrees.directory>/<repo name>/<branch slug>`, reading `[worktrees] directory` from the config file herdr reads (`$HERDR_CONFIG_PATH`, else `$XDG_CONFIG_HOME/herdr/config.toml`, else `~/.config/herdr/config.toml`, `%APPDATA%\herdr\config.toml` on Windows), default `~/.herdr/worktrees`; `~`/relative paths resolved against user home.
   Slug matches herdr: lowercase, consecutive non-ASCII-alphanumeric characters become one `-`, stripped from ends (`Feat/A_b.c` → `feat-a-b-c`, `fix/中文` → `fix`, demonstrating CJK stripping). Measured on herdr 0.9.5 on 2026-11-05; `herdr.WorktreeSlug` and web `branchSlug` both tested.
@@ -770,6 +771,46 @@ A new agent can start in a Git worktree of its own, so agents on the same reposi
   path", Orca 1.4.277 and 1.4.284), so `worktree/remove` removes such a worktree with git, after the same guards, and then has Orca forget
   that project (`repo.rm`, which keeps files; `orcaProjectRootAt` in `node/hostorca_agentworktree.go`).
 - All three are full-device routes like section 23's, and extension tokens never reach them. The body is read field by field, plus the two switches (`flags`, booleans only).
+
+### Local files in a new worktree (#20492)
+
+A checkout holds only tracked files, so a new worktree lacks what the repository keeps out of Git: `.env`, signing
+settings, local config. A `.worktreeinclude` file at the top of the main checkout names them, in gitignore syntax. It is
+the file Claude Code reads for its own worktrees (Claude Code docs, "Worktrees", "Copy gitignored files into
+worktrees"), so one file serves both:
+
+```gitignore
+.env
+.env.*
+!.env.example
+config/secrets.json
+```
+
+- **Where**: every worktree the node makes, or asks its engine to make, on this computer: an Agent's own (`worktree.add`,
+  git or Orca), section 23's New worktree… (herdr, Orca, the git fallback, automatic names, checkout-only task
+  worktrees), Paseo's (`workspace.create`), a reviewer's copy (`worktree.snapshot`, after its copied change) and a task
+  workspace made from a local checkout (`task.workspace.prepare`). The node copies once the checkout exists and before
+  it answers, so the Agent starts with the files (`node/worktree_include.go`).
+- **What**: files that match a pattern, are untracked and ignored in the main checkout, and are ignored in the new
+  checkout too (its branch's `.gitignore` may differ), so a copy never shows as a change and is never committed there.
+  Git's own matcher decides (`git ls-files --others --ignored --exclude-from`, `git check-ignore`), negations included;
+  a file inside an ignored folder counts. A worktree made from a linked worktree still takes them from the main
+  checkout; one of a bare repository from the checkout it was made from. A task workspace from a mirror gets none.
+- **Safety**: regular files only. A symbolic link, a path through one on either side, anything in `.git` or outside the
+  checkout is left out. A file the checkout already has is kept as it is. At most 1,000 files and 64 MiB per worktree,
+  within 30 seconds; the rest is left out. A `.worktreeinclude` that is a link or larger than 64 KiB is not read.
+- **Failures**: what was copied, kept or left out, and any error, goes to the node's log (`worktree <path>: …`). The
+  worktree and the Agent's start go on without the missing files.
+- **Not covered**: a worktree an engine makes on its own, outside Persona: Claude Code's `--worktree` and its desktop
+  app's sessions (they copy the same files themselves), and worktrees created in Orca's, herdr's or Codex's own
+  interface. An Orca SSH target's checkout is not on this computer and gets nothing. Removing a worktree removes its
+  copies: ignored files are no change to `worktree/remove` or `git worktree remove`.
+- **Tests**: `node/worktree_include_test.go`, on temporary repositories: matching at any depth and under ignored
+  folders, permissions kept, tracked, unignored, negated and unnamed files left out, a file the new branch does not
+  ignore left out, existing files kept, the count and byte bounds, links on either side and paths out of the checkout
+  refused, another repository refused, `includePathspecs`; and the node's ways in: `worktree.add`, `worktree.create`
+  through herdr, `worktree.snapshot` and a local task workspace. `node/worktree_live_test.go` (`herdrlive`) checks the
+  `.env` in a worktree a real herdr makes.
 
 ## 24. Full herdr UI: a PTY client, switchable beside Single pane (#2357)
 

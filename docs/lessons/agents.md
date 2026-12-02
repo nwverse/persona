@@ -882,7 +882,7 @@ Settle the pane before preparing its command. For classic herdr, use the shell i
 - **Allow rules use absolute paths, no wildcards**: `Bash(sh */x/scripts/run.sh *)` also allows an identically named script the Agent wrote in its own directory (acceptEdits doesn't ask before writing); confirmed it actually ran.
   Claude Code splits commands joined with `;` or `&&` and checks each individually; acceptEdits still asks for files under `.claude/`.
 - **An exact path is only as safe as what is at it** (#16265): the assistant's `.claude/skills/persona-office` could be a link the node made to the user's own skill of that name, and the no-ask rule went with it. Issue a rule only after checking that the directory and script are the node's own copy (no link on the way, the bytes the binary carries, the node's stamp naming it), and keep a granted name from being taken by a user's or an extension's skill.
-- **Never rewrite a directory a running session loaded**: a session reads its skills and runs their scripts from its `--plugin-dir` until it ends, so the Agents' plugin lives in `agent-plugin/<version>/`, written once; the next version goes beside it.
+- **Never rewrite a directory a running session loaded**: a session reads its skills and runs their scripts from its `--plugin-dir` until it ends, so the Agents' plugin lives in `agent-plugin/<version>/`, written once; the next version goes beside it. The version must name everything in it: once extension skills go in too, it hashes their digests with the built-ins', or a new skill set would be written over a directory a session loaded.
 - Once allowed, the command's capabilities no longer require human review: if arguments can specify output paths (`-o`), restrict them inside the command itself.
 - Don't approve test cards meant for the user's phone on their behalf: allow through rules first, or let the user approve.
 
@@ -2077,3 +2077,16 @@ supervisor-visible report with the candidate URL and a repair action; the tool e
 - In a report with several candidate PR URLs, inspect every candidate before returning an ownership read error.
   Keep independently verified deliveries even if another candidate fails, and decode each candidate into a fresh
   result so a partial response cannot borrow a previous candidate's viewer, branch or head SHA (#19603).
+
+## A node's session row never says Assistant (space A2A)
+
+A node knows only each conversation's directory, so every row it lists, a space conversation's included, has
+`Assistant=false` and no `Space`; only the hub's decorated lists set them. A2A code that read `nodeSession` or `session`
+directly refused every space conversation as a source and let peers `a2a_read` the main conversation, while tests passed
+because their fixtures set `Assistant: true` by hand. Decorate a raw row with `isAssistantRow` before reading the flag,
+and write fixtures the way a node sends them (directory only). A new conversation also lists its tools before its
+computer lists it: use the directory its node attests with the call (`callerCwd`), as `selfSpace` does.
+
+A caller's own `model` is only spelled-checked, so a family name (`gemini`) used to reach the launcher as a model ID
+and fail there with `Unknown model ID`. Hold it to the launcher's list before starting (`fitStartModel`), and after a
+model failure suggest the same launcher with its default model, not only the others.

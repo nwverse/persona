@@ -48,11 +48,11 @@ func (s *Service) taskTarget(ctx context.Context, t Task, mainLauncher string) (
 			return t.MachineID, launcher, false
 		}
 	}
-	launcher = mainLauncher
-	if b, err := s.resolveModel(ctx, "task."+t.ID); err == nil {
+	launcher, machine = mainLauncher, s.taskMachine(ctx, t)
+	if b, err := s.taskBinding(ctx, t, machine); err == nil {
 		launcher = strings.TrimPrefix(b.Provider, "launcher.")
 	}
-	return s.taskMachine(ctx, t), launcher, true
+	return machine, launcher, true
 }
 
 // readyFor reports whether the run of t can go by the readiness r: false, with the step, when a step that keeps the

@@ -1,9 +1,9 @@
 // The presenter's address, /reviews/<id> (docs/assistant/weekly-review.md): the review while the hub prepares it, why it
 // failed with Try again, or its pages. /reviews alone opens the review's Settings category, where the past ones are.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ModulePageProps } from "../../core/module-host";
 import { t } from "../../i18n";
-import { errorText } from "../../lib/api";
+import { credentialOwner, errorText } from "../../lib/api";
 import { navigate } from "../../lib/router";
 import { settingsHref } from "../../lib/settings-href";
 import { Button, IconButton, Loading, toast } from "../../ui/atoms";
@@ -22,16 +22,28 @@ export function ReviewPage({ path, onToggleSidebar }: ModulePageProps) {
 function ReviewView({ id, onToggleSidebar }: { id: string; onToggleSidebar?: () => void }) {
   const { review, error, reload, replace } = useReview(id);
   const [starting, setStarting] = useState(false);
+  const alive = useRef(true);
+  const startingRef = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   const again = async () => {
+    if (startingRef.current) return;
+    const owner = credentialOwner();
+    const current = () => alive.current && credentialOwner() === owner;
+    startingRef.current = true;
     setStarting(true);
     try {
       const r = await startReview();
+      if (!current()) return;
       if (r.id === id) reload();
       else navigate(reviewPath(r.id));
     } catch (e) {
-      toast(t("weekly-review.start_failed", { error: errorText(e) }), "error");
+      if (current()) toast(t("weekly-review.start_failed", { error: errorText(e) }), "error");
     } finally {
-      setStarting(false);
+      startingRef.current = false;
+      if (alive.current) setStarting(false);
     }
   };
   if (review?.state === "ready") return <Presenter review={review} onToggleSidebar={onToggleSidebar} onReview={replace} onStale={reload} />;

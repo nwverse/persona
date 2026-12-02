@@ -232,7 +232,10 @@ export function createGrokRuntime(options = {}) {
 
   async function scan() {
     // A caller arriving mid-scan waits for one more scan, which sees what changed after the running one began.
-    if (scanning) return (rescanning ||= scanning.then(() => { rescanning = null; return scan() }))
+    if (scanning) {
+      const rerun = () => { rescanning = null; return scan() }
+      return (rescanning ||= scanning.then(rerun, rerun))
+    }
     scanning = (async () => {
       await readTerminalHeld()
       let dirs = []
