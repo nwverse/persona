@@ -556,8 +556,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   while waiting. Fresh results preserve the selected identity while it is available.
 - Editing state (web, #4503): editing the last message puts its words and quotes back into the box under a one-line bar at the box's top, above the context chips and quote bars. The bar has an accent pencil, **Editing last message** (`ink-2`, medium), a truncating hint (`ink-3`, precise pointers only) and a × with the quote bar's 24 px look. It is the only sign of the state, and the text field stays the same field. The irreversible step (the rewind) waits for an explicit send, which the bar's hint names. Esc or × leaves with nothing changed (`docs/web/web.md` "Pages", **Edit last message**).
 - Queued messages (web, #5327): drawn as cindy's pending queue at the owner's request (where cindy and the older design
-  differ, cindy wins for this area). They sit in the composer's `top` slot, first in the card, flush with its border and
-  edges, with a `line` hairline between them and the input; the card's own border and focus ring hold both. List: at
+  differ, cindy wins for this area). They sit in the composer's `top` slot: a tab on the card's top edge (the owner, 2026-12-02),
+  16 px narrower than the card on each side, its top corners 12 px round, a `line` border on its top and sides, and its
+  foot tucked 4 px under the card's edge, so the queue reads as part of the composer without widening it. List: at
   most 196 px, then it scrolls; padding 4 px sides, 6 px top. Row: 8 px radius, 2 px vertical padding, 6 px gap, one
   line of 13 px / 1.25 text, `ink-2` at rest and `ink` with the `hover` fill while hovered or focused; no visible
   number (labels carry the index). Left, a 20 px drag handle (`grip` icon, 12 px, `ink-3`) shown with the row's actions;

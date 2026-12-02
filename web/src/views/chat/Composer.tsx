@@ -219,8 +219,8 @@ export const Composer = memo(function Composer({
   /** A module's action (core/module-host.ts `composer.trailingAction`, ChatView useComposerAction): a primary one takes
    *  the send button's place, round, with an empty box and an idle agent; otherwise it is a plain icon before send / stop. */
   action?: ComposerAction;
-  /** First in the card, flush with its top and edges, a hairline under it: the chat's queued messages (QueuePanel.tsx,
-   *  cindy's pending queue, #5327). Keep it the same object while nothing in it changes, as `footer`. */
+  /** A tab on the card's top edge, narrower than the card: the chat's queued messages (QueuePanel.tsx, cindy's pending
+   *  queue, #5327; a tab since 2026-12-02). Keep it the same object while nothing in it changes, as `footer`. */
   top?: React.ReactNode;
 }) {
   // Deferred saves and failed sends still belong to this account and conversation after unmount.
@@ -1064,6 +1064,13 @@ export const Composer = memo(function Composer({
 
       {pill && <Suspense fallback={null}><ComposerOverlay text={pill} onFill={() => fillSuggestion(pill)} onSend={suggestionRisky ? undefined : () => { setSentPill(pill); void submit([pill]); }} /></Suspense>}
 
+      {/* a tab on the card's top edge (the owner, 2026-12-02): narrower than the card, its top corners round, its foot
+          tucked under the card's edge; nothing drawn yet (its chunk on the way), nothing shown either */}
+      {top && (
+        <div data-composer-top className="relative mx-4 -mb-1 overflow-hidden border border-b-0 border-line bg-surface/95 pb-1 backdrop-blur-md empty:hidden" style={{ borderRadius: "12px 12px 0 0" }}>
+          {top}
+        </div>
+      )}
       <div
         className={cx(
           // a container: what sits in its bottom row (the model pill) takes its width modes from the card's own width
@@ -1073,8 +1080,6 @@ export const Composer = memo(function Composer({
         )}
       >
         {dragging && <Suspense fallback={null}><ComposerOverlay dropHint /></Suspense>}
-        {/* out to the card's border over its padding; nothing drawn yet (its chunk on the way), no gap either */}
-        {top && <div data-composer-top className="-mx-1.5 -mt-1.5 empty:hidden">{top}</div>}
         {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
         <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
         {quote && (

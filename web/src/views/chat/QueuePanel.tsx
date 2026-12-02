@@ -594,7 +594,7 @@ function QueuePanelBody({
       aria-label={t("chat-queuepanel.region")}
       data-queue-panel
       data-queue-strip={compact || undefined}
-      className={cx("w-full", compact ? "rounded-[12px] bg-surface p-1 shadow-card" : "border-b border-line")}
+      className={cx("w-full", compact && "rounded-[12px] bg-surface p-1 shadow-card")}
       style={{ animation: "fade-in 160ms ease-out both" }}
     >
       {compact ? (
