@@ -3560,7 +3560,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </div>
           <Suspense fallback={null}><CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} /></Suspense>
         </div>
-        {/* NavRail uses the natural left gutter beside the centered transcript. */}
+        {/* NavRail uses the natural right gutter beside the centered transcript, where the user's own messages sit. */}
         {railOn && (
           <Suspense fallback={null}>
             <ChatNavRail mid={mid} sid={sid} lines={lines} items={earlier.liveItems} retained={detached ? live.items : undefined}
