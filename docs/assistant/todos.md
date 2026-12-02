@@ -1697,6 +1697,10 @@ delivery state. The existing planning and approval flow starts execution on the 
 the route use the manager's main conversation when configured. Handoffs from an Assistant tool use the calling
 conversation.
 
+The module exposes `personal_todo_list`, `personal_todo_create`, `personal_todo_update`, `personal_todo_complete`
+and `personal_todo_delegate` while enabled. They are deferred by default in Assistant sessions with tool discovery,
+use the same checklist operations as the routes, and share the `persona-work` guide with the legacy tools.
+
 Both APIs use one reminder loop with the existing `reminded_at` claim. When the module is off, the manager still runs
 the loop, and older clients can still view and edit their to-dos and import Reminders.
 

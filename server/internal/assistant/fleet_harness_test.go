@@ -700,13 +700,13 @@ type fleetTest struct {
 }
 
 // newFleetTest is a manager carrying the machine "mac" (named "Mac") with a store, on a fake hub.
-func newFleetTest(t *testing.T) *fleetTest {
+func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	t.Helper()
 	f := newFakeHub()
 	d := newFleetDevs()
 	d.add("mac", "Mac")
 	st := newFleetMem()
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d})
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d, ModulesOff: modulesOff})
 	return &fleetTest{t: t, s: s, d: d, f: f, st: st}
 }
 

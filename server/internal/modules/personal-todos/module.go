@@ -15,7 +15,7 @@ import (
 //go:embed module.json
 var manifest []byte
 
-// Module contributes the personal checklist routes and runs the shared reminder loop when enabled.
+// Module contributes the personal checklist routes and tools and runs the shared reminder loop when enabled.
 type Module struct{}
 
 func (Module) Info() modapi.Info {
@@ -50,6 +50,11 @@ func (Module) Register(h modapi.Host) error {
 	}
 	for _, r := range routes {
 		if err := h.AddHubRoute(r.pattern, s.ownerRoute(r.handle)); err != nil {
+			return err
+		}
+	}
+	for _, tool := range s.tools() {
+		if err := h.AddMCPTool(tool); err != nil {
 			return err
 		}
 	}
