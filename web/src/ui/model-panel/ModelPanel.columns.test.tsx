@@ -9,6 +9,7 @@ import type { LauncherModels } from "../../lib/launcher-models";
 import type { PanelModel, PanelProvider, PanelState } from "../../lib/model-panel";
 import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
+import { LauncherRow } from "./LauncherRow";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -478,4 +479,84 @@ describe("the columns after a switch (live defects)", () => {
     const opusRow = rows().find((r) => r.dataset.panelRow === "model:relaygate\nclaude-opus-5-5")!;
     expect(opusRow.getAttribute("title")).toBe("自定义 Opus 模型（claude-opus-5-5）");
   });
+});
+
+it("shows the exhausted reset on a disabled narrow launcher row", () => {
+  const onToggle = vi.fn();
+  const reset = new Date(Date.now() + 48 * 3600_000).toISOString();
+  act(() => root.render(<LauncherRow provider={{ ...agy, models: null, unavailable: "Quota exhausted", unavailableUntil: reset }} state={state} expanded={false} frozen={false} onToggle={onToggle} />));
+  const blocked = host.querySelector<HTMLButtonElement>("[data-panel-launcher=agy]")!;
+  expect(blocked.disabled).toBe(true);
+  expect(blocked.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(blocked.textContent).toContain("重置");
+  act(() => blocked.click());
+  expect(onToggle).not.toHaveBeenCalled();
+});
+
+
+it("keeps AGY available when only one model is quota exhausted", async () => {
+  const onPick = vi.fn(async () => true);
+  const reason = "额度已用尽 · 12/3 14:58 重置"; // i18n-ignore
+  const provider: PanelProvider = { ...agy, models: [
+    { id: "gemini-4-carbon", name: "Gemini 4 Carbon", efforts: [], unavailable: reason },
+    { id: "gemini-4-neon-high", name: "Gemini 4 Neon", efforts: [] },
+  ] };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: null }} scope="assistant" onPick={onPick} />));
+  await flush();
+  expect(side("agy").disabled).toBe(false);
+  const rows = [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")];
+  const blocked = rows.find((r) => r.textContent?.includes("Gemini 4 Carbon"))!;
+  const healthy = rows.find((r) => r.textContent?.includes("Gemini 4 Neon"))!;
+  expect(blocked.getAttribute("aria-disabled")).toBe("true");
+  expect(blocked.textContent).toContain(reason);
+  act(() => { blocked.click(); blocked.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  expect(onPick).not.toHaveBeenCalled();
+  act(() => healthy.click());
+  await flush();
+  expect(onPick).toHaveBeenCalled();
+});
+
+it("does not disable healthy effort variants when one AGY tier is exhausted", async () => {
+  const onPick = vi.fn(async () => true);
+  const provider: PanelProvider = { ...agy, models: agy.models!.map((m) => m.defaultEffort === "high" ? { ...m, unavailable: "Quota exhausted" } : m) };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-low" } }} scope="assistant" onPick={onPick} />));
+  await flush();
+  const exhausted = rows().find((r) => r.dataset.panelRow === "model:agy\ngemini-4-neon-high")!;
+  expect(exhausted.getAttribute("aria-disabled")).toBe("true");
+  expect(levels().map((b) => b.dataset.panelLevel)).toEqual(["low", "medium", "xhigh"]);
+  act(() => levels().find((b) => b.dataset.panelLevel === "xhigh")!.click());
+  await flush();
+  expect(onPick).toHaveBeenCalledWith({ provider: "agy", model: "gemini-4-neon-xhigh" });
+});
+
+it("offers an immediate quota check beside the AGY launcher while a model is exhausted", async () => {
+  const onCheckQuota = vi.fn(async () => {});
+  const provider = { ...agy, models: [{ id: "carbon", name: "Carbon", efforts: [], unavailable: "Quota exhausted" }] };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={state} scope="assistant" onPick={async () => true} onCheckQuota={onCheckQuota} />));
+  await flush();
+  const check = document.body.querySelector<HTMLButtonElement>("[data-quota-recheck] button")!;
+  expect(check).not.toBeNull();
+  await act(async () => check.click());
+  expect(onCheckQuota).toHaveBeenCalledWith("agy");
+  expect(side("agy").disabled).toBe(false);
+});
+
+it("keeps the legacy reset visible while inspecting an exhausted route in the engine column", async () => {
+  const onPick = vi.fn(async () => true);
+  const reset = new Date(Date.now() + 48 * 3600_000).toISOString();
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[codex, { ...agy, models: null, unavailable: "Quota exhausted", unavailableUntil: reset }]} state={{ ...state, current: { provider: "codex", model: "gpt-5.5" } }} scope="assistant" onPick={onPick} />));
+  await flush();
+  const route = side("agy");
+  expect(route.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(route.textContent).toContain("重置");
+  act(() => route.click());
+  await flush();
+  expect(onPick).not.toHaveBeenCalled();
+});
+
+it("does not mark an AGY engine unavailable from an estimated reset alone", async () => {
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[{ ...agy, unavailableUntil: new Date(Date.now() + 48 * 3600_000).toISOString() }]} state={state} scope="assistant" onPick={async () => true} />));
+  await flush();
+  expect(side("agy").querySelector("[data-panel-axis-reason]")).toBeNull();
+  expect(side("agy").getAttribute("aria-disabled")).not.toBe("true");
 });

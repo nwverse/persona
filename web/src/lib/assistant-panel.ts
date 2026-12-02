@@ -9,6 +9,7 @@
 // same way, from the next message, so "Recommended" is the provider the chat runs on now and the others keep their own
 // groups. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
+import { quotaReset } from "./quota";
 import { agentId, agentName, providerAgent } from "./agent-kind";
 import { assistantEngineId } from "./assistant-execution";
 import { explicitLauncherModel } from "./compatibility";
@@ -95,7 +96,12 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       if (e.list?.locked) models = models.filter((m) => m.id === defaultModel(e.list?.models ?? [])?.id);
       // no list to read (a direct API the computer can't ask, an older hub): the model it is configured with
       if (!models.length && configured && validModelId(configured)) models = [{ id: configured, name: modelLabel(configured), efforts: kind === "claude" ? ALL_EFFORTS : [] }];
-      p.models = models;
+      p.models = models.map((m) => {
+        const limits = e.list?.unavailable_models;
+        if (!limits || !Object.prototype.hasOwnProperty.call(limits, m.id)) return m;
+        const reset = limits[m.id];
+        return { ...m, unavailable: [t("ui-modelpanel.quota_exhausted"), reset && t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(reset) })].filter(Boolean).join(" · ") };
+      });
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
     if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
@@ -105,7 +111,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   });
   // what the chat runs on, when the list doesn't have it (yet): plain claude is always there; another one is gone.
   // Synthetic `execution:<channel>:<runtime>` routes are added from the execution catalog, never fetched as launchers.
-  if (info && !isExecutionProviderId(setup.provider) && !providers.some((p) => p.id === setup.provider)) {
+  if (info && !isExecutionProviderId(setup.provider) && !providers.some((p) => p.id === setup.provider) && !info.unavailable.some((u) => u.name === setup.provider)) {
     const claude = setup.provider === "claude";
     const e = listOf(setup.provider);
     const models = e.list ? followDefault(e.list, engine, setup.provider).rows : setup.model ? [{ id: setup.model, name: modelLabel(setup.model), efforts: [] }] : [];
@@ -117,7 +123,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   // what can't run it, a Paseo provider among them: that provider is its engine, never "paseo" (#8142)
   for (const u of info?.unavailable ?? []) {
     if (providers.some((p) => p.id === u.name)) continue;
-    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason, ...(u.kind === "api" ? { direct: true } : {}) });
+    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason, ...(u.resets_at ? { unavailableUntil: u.resets_at } : {}), ...(u.kind === "api" ? { direct: true } : {}) });
   }
 
   const own = providers.find((p) => p.id === setup.provider);

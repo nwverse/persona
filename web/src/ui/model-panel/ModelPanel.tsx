@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, us
 import { createPortal } from "react-dom";
 import "./ModelPanel.css";
 import { t } from "../../i18n";
+import { QuotaRecheckButton } from "../QuotaRecheckButton";
 import { afterBack, useCloseOnBack } from "../../lib/back-close";
 import {
   cleanSetup,
@@ -26,7 +27,7 @@ import { launcherSections, launcherSearch, quickPicks } from "../../lib/launcher
 import { modelFirstView, type ModelFirstRecommendation } from "../../lib/model-first";
 import type { PanelBlock } from "../../lib/model-families";
 import { navigate } from "../../lib/router";
-import { weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
+import { quotaReset, weeklyQuota, type LauncherQuotaAnswer } from "../../lib/quota";
 import { hasFinePointer, keyboardFrame } from "../../lib/viewport";
 import { settingsHref } from "../../views/settings/nav";
 import { Button, cx, Spinner } from "../atoms";
@@ -54,6 +55,7 @@ export interface ModelPanelProps {
   onApplyCurrent?: (patch: PanelOverride) => Promise<boolean>;
   /** Refreshes a provider's catalog (also used for Retry). */
   onReload?: (provider: string) => void;
+  onCheckQuota?: (provider: string) => Promise<void>;
   /** Forgets a typed model ID (#1644). */
   onForget?: (provider: string, model: string) => void;
   /** Drawn inside the flyout of the model that runs now, under its controls (Claude Code's ultracode switch, #3428). */
@@ -123,7 +125,7 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
+export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, banner, routeNote, onInspect }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope);
   const listId = useId();
   const dualView = initialView !== undefined;
@@ -188,7 +190,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   const sideSection = columns && side !== SAVED_SIDE ? sections.find((s) => s.provider?.id === side) : undefined;
   // the four dimensions (four-dimension picker): the providers split into engines (runtimes only) and channels (gateways, sign-ins,
   // launchers); the side is the provider of the chosen engine × channel
-  const axes = useMemo(() => routeAxes(providers), [providers]);
+  const axes = useMemo(() => routeAxes(providers.map((p) => p.unavailable && p.unavailableUntil ? {
+    ...p,
+    unavailable: [p.unavailable, t("ui-modelpanel.quota_exhausted"), t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })].join(" · "),
+  } : p)), [providers]);
   // a hub route its launcher already stands for is found as that launcher (the route that runs now stays)
   const matches = providers.filter((p) => !entryOf(axes, p.id)?.alias || p.id === state.current?.provider).filter((p) =>
     query
@@ -599,7 +604,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     }
   };
   const levelOff = (row: PanelRow | undefined) =>
-    picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current)) && !(row.current && rowCustomizable(row, state, live)));
+    picking || Boolean(applying) || !row || row.kind === "preset" || row.kind === "typed" || (Boolean(rowBlock(row.provider, state, row.current, row.model)) && !(row.current && rowCustomizable(row, state, live)));
   const chooseSide = (id: string) => {
     setFly(null);
     setSelectedKey(null);
@@ -653,7 +658,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     } else if (e.key === "Enter" && searching) {
       // a search and Enter: the first row that can be picked (a typed ID's "Use …" too)
       e.preventDefault();
-      const first = rows.find((r) => !rowBlock(r.provider, state, r.current));
+      const first = rows.find((r) => !rowBlock(r.provider, state, r.current, r.model));
       if (first) void pick(first);
     }
   };
@@ -710,7 +715,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
         second={two.text}
         keepSecond={searching || row.kind === "recent" || row.kind === "favorite" || Boolean(modelFirst && !columns) || Boolean(row.kind === "model" && row.model.providerDefault)}
         describes={two.describes || row.kind === "preset"}
-        blocked={rowBlock(row.provider, state, row.current)}
+        blocked={rowBlock(row.provider, state, row.current, row.model)}
         customizable={customizable}
         flyoutOpen={fly?.key === row.key}
         starred={removes || flash === row.key}
@@ -764,7 +769,8 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
     const p = s.provider!;
     const loading = s.loading || p.loading;
     const refresh = onReload && p.models !== null && !p.error && !p.unavailable && !p.locked;
-    if (!loading && !refresh) return null;
+    const checkQuota = onCheckQuota && p.engine === "agy";
+    if (!loading && !refresh && !checkQuota) return null;
     return (
       <div className="flex items-center justify-end px-2">
         {loading && (
@@ -773,6 +779,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             {t("ui-modelpanel.loading")}
           </div>
         )}
+        {checkQuota && <QuotaRecheckButton onCheck={() => onCheckQuota!(p.id)} />}
         {refresh && (
           <Button
             tone="quiet"
