@@ -34,6 +34,8 @@ const pointer = (el: Element, type: string, pointerType = "mouse") =>
 const render = async () => {
   const blocks = splitQuotes(TEXT)!.quotes;
   await act(async () => root.render(<QuoteStack blocks={blocks} />));
+  // its face is drawn at once; the chip that opens comes with its card's module
+  await vi.waitFor(() => expect(host.querySelector("[data-sent-comments-live]")).not.toBeNull());
 };
 
 describe("SentCommentsChip", () => {

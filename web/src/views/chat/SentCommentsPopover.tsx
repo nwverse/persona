@@ -6,7 +6,8 @@ import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { EASE } from "../../ui/atoms";
 import { placeBeside } from "../../ui/place-beside";
-import { CommentBlock, type SentComment } from "./CommentCard";
+import { useHoverPopover } from "../../ui/useHoverPopover";
+import { CommentBlock, SentCommentsChipFace, type SentComment } from "./CommentCard";
 
 type Place = ReturnType<typeof placeBeside>;
 
@@ -64,5 +65,20 @@ export function SentCommentsPopover({ comments, chipRef, popRef, autoFocus, onCl
       ))}
     </div>,
     document.body,
+  );
+}
+
+/** The sent comments' chip with its hover and pin (CommentCard.tsx SentCommentsChip draws its face until this is in). */
+export function SentCommentsChipLive({ comments }: { comments: readonly SentComment[] }) {
+  const pop = useHoverPopover();
+  return (
+    <>
+      <SentCommentsChipFace ref={pop.anchorRef} data-sent-comments-live="" count={comments.length} open={Boolean(pop.open)}
+        onPointerEnter={pop.enter} onPointerLeave={pop.leave} onClick={pop.toggle} />
+      {pop.open && (
+        <SentCommentsPopover comments={comments} chipRef={pop.anchorRef} popRef={pop.popRef} autoFocus={pop.byKeyboard}
+          onClose={pop.close} onPointerEnter={pop.enter} onPointerLeave={pop.leave} />
+      )}
+    </>
   );
 }
