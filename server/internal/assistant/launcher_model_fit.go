@@ -74,7 +74,8 @@ func (s *Service) familyModelOn(ctx context.Context, machine, launcher, model, f
 	}
 	if set := s.launcherModelSet(ctx, machine, launcher); set != nil {
 		fit.known = true
-		fit.declared = s.declaredLauncherModels(ctx, machine, launcher)
+		// a copy: the cache owns its slice, and the managed launcher's own models are appended to it below
+		fit.declared = slices.Clone(s.declaredLauncherModels(ctx, machine, launcher))
 		if i := slices.IndexFunc(fit.declared, func(d string) bool { return strings.EqualFold(d, strings.TrimSpace(model)) }); i >= 0 {
 			fit.id = fit.declared[i] // listed under the family name itself: that entry, as the launcher spells it
 			return fit
