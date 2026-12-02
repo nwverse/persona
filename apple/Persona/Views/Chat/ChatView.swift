@@ -2420,6 +2420,7 @@ struct ChatView: View {
             persona: style == .assistant,
             hideAnswerID: hiddenUsageAnswer,
             canAsk: model.api(shownKey.group) != nil,
+            group: shownKey.group,
             catalog: { ids in
                 guard let api = model.api(shownKey.group) else { throw CancellationError() }
                 return try await api.catalogPrices(ids)
