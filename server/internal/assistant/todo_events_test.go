@@ -44,10 +44,10 @@ type todoEventEnv struct {
 
 // newTodoEventEnv is the assistant on a hub that takes todo events, st its store (nil: in memory), and a clock that
 // runs the one-second wait and the thread posts' waits only when advanced.
-func newTodoEventEnv(t *testing.T, st Store) *todoEventEnv {
+func newTodoEventEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv {
 	t.Helper()
 	f := &todoEventHub{fakeHub: newFakeHub().withMachine()}
-	opts := Options{Hub: f, Logf: testLogf(t)}
+	opts := Options{Hub: f, Logf: testLogf(t), ModulesOff: modulesOff}
 	if st != nil {
 		opts.Store = func() Store { return st }
 	}

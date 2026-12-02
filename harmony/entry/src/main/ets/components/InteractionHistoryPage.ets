@@ -8,6 +8,7 @@ import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct InteractionHistoryPage {
@@ -16,6 +17,7 @@ export struct InteractionHistoryPage {
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Local history: InteractionHistoryModel = new InteractionHistoryModel();
   @Local inspectorOpen: boolean = false;
+  @Local private env: NativeEnvironment = nativeEnvironment;
   private contextIdentity: string = '';
 
   aboutToAppear(): void { this.syncHistory(); }
@@ -104,7 +106,11 @@ export struct InteractionHistoryPage {
     Column() {
       if (this.history.error) {
         Row({ space: Tokens.gap }) {
-          Text(tr(this.history.error)).fontSize(Tokens.meta).fontColor($r('app.color.persona_danger')).layoutWeight(1)
+          Text(tr(this.history.error))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('app.color.persona_danger')).layoutWeight(1)
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.history.refresh())
         }.padding(Tokens.inset).width('100%')
       }
@@ -115,7 +121,11 @@ export struct InteractionHistoryPage {
         ForEach(this.history.rows, (entry: InteractionHistoryEntry) => this.historyRow(entry),
           (entry: InteractionHistoryEntry) => entry.request.id)
         if (!this.history.rows.length && !this.history.loading && !this.history.error) ListItem() {
-          Text(tr('empty')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).padding(Tokens.page).width('100%')
+          Text(tr('empty'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary')).padding(Tokens.page).width('100%')
         }.id('interaction.history.empty')
       }.width('100%').height('100%').padding({ bottom: Tokens.listTail })
     }.width('100%').height('100%')

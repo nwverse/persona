@@ -382,7 +382,7 @@ func (f *fakeDayRecap) TodaysRecordings(context.Context, time.Time, *time.Locati
 	return f.recs
 }
 
-type fakePrompts struct{}
+type fakePrompts struct{ modapi.PromptPort }
 
 func (fakePrompts) RenderBriefFacts(b modapi.BriefFacts) string {
 	return fmt.Sprintf("facts:waiting=%d,done=%d,failed=%d,accept=%d,later=%d",

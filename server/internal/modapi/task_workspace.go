@@ -1,9 +1,15 @@
 package modapi
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -22,3 +28,148 @@ type WorkspaceBoardQuery struct {
 
 // WorkspaceBoard uses the same wire contract as the board in the legacy to-do list.
 type WorkspaceBoard = assistantwire.TodoBoardProjection
+
+type WorkspaceManagerID = assistantwire.ManagerID
+type WorkspaceSessionID = wireids.SessionID
+
+// WorkspaceConfigPort edits the selected manager's workspace configuration through its existing owners.
+type WorkspaceConfigPort interface {
+	Manager() WorkspaceManagerID
+	CheckTarget(http.ResponseWriter, *http.Request) bool
+	WriteError(http.ResponseWriter, error)
+
+	Directions(context.Context) ([]WorkspaceDirection, error)
+	Direction(context.Context, WorkspaceDirectionID) (WorkspaceDirection, error)
+	CreateDirection(context.Context, WorkspaceDirectionCreate) (WorkspaceDirection, error)
+	RenameDirection(context.Context, WorkspaceDirectionID, string) (string, error)
+	EditDirectionNotes(context.Context, WorkspaceDirectionID, WorkspaceDirectionNotes) (WorkspaceDirectionNotes, error)
+	EndDirection(context.Context, WorkspaceDirectionID) (bool, error)
+
+	Repositories(context.Context) (WorkspaceRepositoryCatalog, error)
+	Repository(context.Context, WorkspaceRepositoryID) (WorkspaceRepository, error)
+	RepositoryProviders(context.Context) []WorkspaceRepositoryProvider
+	PreviewRepository(context.Context, WorkspaceRepositorySave) (WorkspaceRepository, error)
+	SaveRepository(context.Context, WorkspaceRepositoryID, WorkspaceRepositorySave) (WorkspaceRepository, error)
+	RemoveRepository(context.Context, WorkspaceRepositoryID) (string, error)
+	RestoreRepository(context.Context, WorkspaceRepositoryID, string) (WorkspaceRepository, error)
+
+	Profile(context.Context) (WorkspaceProfile, error)
+	EditProfile(context.Context, WorkspaceProfileEdit) (WorkspaceProfile, error)
+	AttentionPrefs(context.Context) (WorkspaceAttentionPrefs, error)
+	SaveAttentionPrefs(context.Context, int) (WorkspaceAttentionPrefs, error)
+
+	// Tool writes use the Manager's owner confirmation flow.
+	ProposeDirectionNotes(context.Context, ToolCall, string, WorkspaceDirectionID, string) (string, error)
+	ProposeRepository(context.Context, ToolCall, string, WorkspaceRepositorySave) (string, error)
+	ProposeProfile(context.Context, ToolCall, string, WorkspaceProfileEdit) (string, error)
+	ProposeAttentionPrefs(context.Context, ToolCall, string, int) (string, error)
+}
+
+var ErrWorkspaceConfigInvalid = errors.New("invalid workspace configuration")
+
+type WorkspaceDirectionCreate struct {
+	Name      string             `json:"name"`
+	Project   string             `json:"project"`
+	MachineID wireids.MachineID  `json:"machine_id,omitempty"`
+	SessionID WorkspaceSessionID `json:"session_id,omitempty"`
+}
+
+// WorkspaceNotesRevision is the last save time supplied with a notes edit, or null before any notes are set.
+type WorkspaceNotesRevision struct{ time.Time }
+
+type WorkspaceDirectionNotes struct {
+	Notes   string                  `json:"notes"`
+	NotesAt *WorkspaceNotesRevision `json:"notes_at"`
+}
+
+type WorkspaceDirection struct {
+	WorkspaceDirectionNotes
+	ID        WorkspaceDirectionID `json:"id"`
+	Name      string               `json:"name"`
+	Title     string               `json:"title"`
+	Project   string               `json:"project"`
+	At        time.Time            `json:"at"`
+	EndedAt   time.Time            `json:"ended_at,omitzero"`
+	External  bool                 `json:"external,omitempty"`
+	MachineID wireids.MachineID    `json:"machine_id,omitempty"`
+	SessionID WorkspaceSessionID   `json:"session_id,omitempty"`
+}
+
+type WorkspaceRepositoryInput struct {
+	URL           string   `json:"url"`
+	Provider      string   `json:"provider"`
+	Name          string   `json:"name"`
+	Aliases       []string `json:"aliases"`
+	Purpose       string   `json:"purpose"`
+	CloneURL      *string  `json:"clone_url,omitempty"`
+	TaskWorkflow  string   `json:"task_workflow,omitempty"`
+	AgentCheckURL string   `json:"agent_check_url,omitempty"`
+}
+
+type WorkspaceRepositorySave struct {
+	WorkspaceRepositoryInput
+	SaveMode string `json:"save_mode,omitempty"`
+}
+
+type WorkspaceRepositoryVerification string
+
+const (
+	WorkspaceRepositoryVerified   WorkspaceRepositoryVerification = "verified"
+	WorkspaceRepositoryUnverified WorkspaceRepositoryVerification = "unverified"
+)
+
+type WorkspaceRepository struct {
+	repositorywire.Identity
+	ID                 WorkspaceRepositoryID           `json:"id,omitempty"`
+	Name               string                          `json:"name,omitempty"`
+	Aliases            []string                        `json:"aliases,omitempty"`
+	Purpose            string                          `json:"purpose,omitempty"`
+	CloneURL           string                          `json:"clone_url,omitempty"`
+	ProviderName       string                          `json:"provider_name,omitempty"`
+	TaskWorkflow       string                          `json:"task_workflow,omitempty"`
+	AgentCheckURL      string                          `json:"agent_check_url,omitempty"`
+	VerifiedAt         time.Time                       `json:"verified_at,omitzero"`
+	VerificationStatus WorkspaceRepositoryVerification `json:"verification_status"`
+}
+
+type WorkspaceRepositoryCatalog struct {
+	Manager         WorkspaceManagerID    `json:"manager"`
+	Repositories    []WorkspaceRepository `json:"repositories"`
+	CatalogRevision int64                 `json:"catalog_revision"`
+}
+
+type WorkspaceRepositoryProvider = repositorywire.ProviderInfo
+type WorkspaceRules = repositorywire.WorkspaceRules
+type WorkspacePreference string
+
+// WorkspaceRulesPatch carries the existing naming patch, with null clearing a rule and omission keeping it.
+// workspacenaming.Patch validates the JSON and applies it to the current rules under the settings lock.
+type WorkspaceRulesPatch []byte
+
+func (p *WorkspaceRulesPatch) UnmarshalJSON(raw []byte) error {
+	*p = bytes.Clone(raw)
+	return nil
+}
+
+func (p WorkspaceRulesPatch) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(p).MarshalJSON()
+}
+
+type WorkspaceProfileEdit struct {
+	Rules      WorkspaceRulesPatch  `json:"workspace_rules,omitzero"`
+	Preference *WorkspacePreference `json:"task_workspace_preference,omitempty"`
+}
+
+type WorkspaceProfile struct {
+	Manager        WorkspaceManagerID  `json:"manager"`
+	Rules          WorkspaceRules      `json:"workspace_rules"`
+	EffectiveRules WorkspaceRules      `json:"effective_workspace_rules"`
+	SystemDefaults WorkspaceRules      `json:"system_defaults"`
+	NamingVersion  string              `json:"workspace_naming_version"`
+	Preference     WorkspacePreference `json:"task_workspace_preference"`
+}
+
+type WorkspaceAttentionPrefs struct {
+	Manager             WorkspaceManagerID `json:"manager"`
+	DigestWindowMinutes int                `json:"digest_window_minutes"`
+}
