@@ -51,15 +51,27 @@ type agentSkillsState struct {
 	// held: the extensions could not all be read at start (attachExtensions). Their skills would be missing from the
 	// set, and every computer would drop them; nothing is sent until the manager starts again.
 	held bool
-	// retries are the rounds waiting to be tried again (retry), one per computer.
+	// retries are the rounds waiting to be tried again (retry), one per computer; none once stopped.
 	retries map[string]*time.Timer
+	stopped bool
+}
+
+// stop cancels the rounds waiting to be tried again, and any later retry.
+func (st *agentSkillsState) stop() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.stopped = true
+	for _, t := range st.retries {
+		t.Stop()
+	}
+	st.retries = nil
 }
 
 // retry runs f once after d for machine, unless a retry of it is waiting already.
 func (st *agentSkillsState) retry(machine string, d time.Duration, f func()) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.retries[machine] != nil {
+	if st.stopped || st.retries[machine] != nil {
 		return
 	}
 	if st.retries == nil {
@@ -222,11 +234,11 @@ func agentSkillsList(skills []agentSkill, with string, files map[string][]byte) 
 	return list
 }
 
-// quietAgentSkillsError: err is one the computer gets over by itself, not worth a line: it went away (it is sent its set
-// when it connects again), it is a node from before the method, or it is restarting.
-func quietAgentSkillsError(err error) bool {
-	return errors.Is(err, errOffline) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		strings.Contains(err.Error(), "unknown method "+nodeproto.MethodAgentSkillsApply) || strings.Contains(err.Error(), nodeproto.CodeRestarting)
+// goneAgentSkillsError: err says the computer is not there to take a round, and needs no retry: it went away (it is
+// sent its set when it connects again), it is a node from before the method, or it is restarting (it connects again).
+func goneAgentSkillsError(err error) bool {
+	return errors.Is(err, errOffline) || strings.Contains(err.Error(), "unknown method "+nodeproto.MethodAgentSkillsApply) ||
+		strings.Contains(err.Error(), nodeproto.CodeRestarting)
 }
 
 // agentSkillsRetry is how long after a round that could not tell what to send it is tried again.
@@ -251,12 +263,15 @@ func (h *Manager) pendingMachines(ctx context.Context) ([]string, bool) {
 // does not call it.
 //
 // Nothing goes to a computer waiting for the owner to confirm it (docs/assistant/onboarding.md 4.2): it gets its set
-// when it is confirmed (Hello, and the retry below, whichever hears of it first). Nor while the markets cannot be read: an official package would count as any other and
-// every computer would drop its skills. Either round is tried again after agentSkillsRetry.
+// when it is confirmed (Hello, and the retry below, whichever hears of it first). Nor while the markets cannot be
+// read: an official package would count as any other and every computer would drop its skills.
 //
-// A skill whose files the computer would not take (CheckPluginSkillFiles), or did not keep, is left out of the set for
-// the rest of the round and logged; the last call lists the set without it, so the computer lacks nothing and writes
-// the plugin version (assistantskills.ApplyAgentSkills writes one only then).
+// The computer changes what its Agents load only when a call leaves it lacking nothing (assistantskills.ApplyAgentSkills
+// keeps the files of a round waiting until then). So a round that cannot finish (a call that failed, files that could
+// not be read, no answer in time) leaves the computer on the set it had, with what it took waiting, and is tried again
+// after agentSkillsRetry; so is one that could not tell what to send. A skill whose files the computer would not take
+// (CheckPluginSkillFiles), or did not keep, is left out of the set and logged: the last call lists the set without it,
+// and the computer writes the version.
 func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected bool) {
 	ps := h.extensions
 	if ps == nil || ps.reg == nil || ps.agentSkillsState.isHeld() || !m.isOnline() || !m.agentSkillsCapable() {
@@ -266,10 +281,13 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 	l := ps.agentSkillsState.lock(id)
 	l.Lock()
 	defer l.Unlock()
+	if connected {
+		ps.agentSkillsState.remember(id, "") // whichever round runs next, a retry folded with this one too, calls it
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentSkillsWait)
 	defer cancel()
 	later := func() {
-		ps.agentSkillsState.retry(id, agentSkillsRetry, func() { h.syncAgentSkills(context.WithoutCancel(ctx), m, connected) })
+		ps.agentSkillsState.retry(id, agentSkillsRetry, func() { h.syncAgentSkills(context.WithoutCancel(ctx), m, false) })
 	}
 	if pending, known := h.pendingMachines(ctx); !known {
 		later()
@@ -288,24 +306,35 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 	}
 	skills := ps.agentSkills(h.skillPlatform(id), h.marketSpec)
 	key := agentSkillsKey(skills)
-	if !connected && ps.agentSkillsState.took(id) == key {
+	if ps.agentSkillsState.took(id) == key {
 		return
 	}
 	ps.agentSkillsState.remember(id, "")
+	logKey := "agents/" + id + "/call"
 	apply := func(list []nodeproto.AgentSkill) ([]string, error) {
 		var out nodeproto.AgentSkillsApplied
 		err := m.call(ctx, nodeproto.MethodAgentSkillsApply, nodeproto.AgentSkillsApply{Skills: list}, &out)
-		if err != nil && !quietAgentSkillsError(err) {
-			h.logf("[%s] skills for Agents: %v", id, err)
+		switch {
+		case err == nil:
+			ps.dataLogged.Delete(logKey)
+		case !goneAgentSkillsError(err) && !errors.Is(err, context.DeadlineExceeded):
+			ps.dataLog(logKey, fmt.Sprintf("[%s] skills for Agents: %v", id, err)) // once while it lasts: retried
 		}
 		return out.Need, err
 	}
-	left := map[string]bool{} // left out for the rest of the round
+	// stop ends the round on err: tried again unless the computer is not there to take it.
+	stop := func(err error) {
+		if err == nil || !goneAgentSkillsError(err) {
+			later()
+		}
+	}
+	left := map[string]bool{} // left out of the set: files the computer would not take, or did not keep
 	kept := func() []agentSkill {
 		return slices.DeleteFunc(slices.Clone(skills), func(s agentSkill) bool { return left[s.wire.Name] })
 	}
 	need, err := apply(agentSkillsList(skills, "", nil))
 	if err != nil {
+		stop(err)
 		return
 	}
 	listed := skills // what the last call the computer took listed
@@ -317,7 +346,7 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 		}
 		s := skills[i]
 		files := s.files()
-		if files == nil { // changed since it was listed (logged): the round the change starts sends it
+		if files == nil { // could not be read, or changed since it was listed (logged): read again next round
 			complete = false
 			continue
 		}
@@ -328,10 +357,10 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 		}
 		still, err := apply(agentSkillsList(kept(), name, files))
 		if err != nil {
-			if quietAgentSkillsError(err) {
+			if goneAgentSkillsError(err) {
 				return
 			}
-			left[name] = true // refused: the others go all the same
+			complete = false // what the computer took waits there; the others go all the same
 			continue
 		}
 		need, listed = still, kept()
@@ -341,12 +370,14 @@ func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected boo
 		}
 	}
 	if !complete {
-		return // the computer keeps what it had, its plugin unchanged, until that round
+		stop(nil) // the computer keeps the set it had, its Agents' plugin unchanged, until the retry finishes
+		return
 	}
 	if len(need) > 0 || slices.ContainsFunc(listed, func(s agentSkill) bool { return left[s.wire.Name] }) {
 		// The set without what was left out, digests only: the computer lacks none of it now, and writes the version.
 		final, err := apply(agentSkillsList(kept(), "", nil))
 		if err != nil || len(final) > 0 {
+			stop(err)
 			return
 		}
 	}

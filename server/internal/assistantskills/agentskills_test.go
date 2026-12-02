@@ -749,3 +749,75 @@ func TestWritePluginHoldsTheLock(t *testing.T) {
 		t.Fatalf("versions %v", got)
 	}
 }
+
+// A round that stops halfway changes nothing an Agent loads: the first call, digests only, removes no skill from the
+// store although the set no longer lists it, the files of a skill that came wait aside, and a version built meanwhile
+// (a hub connection, doctor --fix) is the one before the round. The round tried again does not ask for what waits,
+// and when it finishes the store takes the whole set at once: the new skills in, the skill no longer listed out.
+func TestApplyAgentSkillsUnfinishedRoundChangesNothing(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	old := agentSkill("old", "ext.old", map[string]string{"SKILL.md": "# old\n"})
+	a1 := agentSkill("alpha", "ext.a", map[string]string{"SKILL.md": "# alpha 1\n"})
+	if need := applyAgentSkills(t, root, old, a1); len(need) != 0 {
+		t.Fatalf("first set: need %v", need)
+	}
+	before := PluginPath(root)
+	a2 := agentSkill("alpha", "ext.a", map[string]string{"SKILL.md": "# alpha 2\n"})
+	beta := agentSkill("beta", "ext.b", map[string]string{"SKILL.md": "# beta\n"})
+
+	// The round: digests (old is no longer listed), then alpha's files; beta's never come.
+	if need := applyAgentSkills(t, root, digestOnly(a2), digestOnly(beta)); !slices.Equal(need, []string{"alpha", "beta"}) {
+		t.Fatalf("digests: need %v", need)
+	}
+	if need := applyAgentSkills(t, root, a2, digestOnly(beta)); !slices.Equal(need, []string{"beta"}) {
+		t.Fatalf("alpha's files: need %v", need)
+	}
+	if got := AgentSkillNames(root); !slices.Equal(got, []string{"alpha", "old"}) {
+		t.Fatalf("the store changed before the round finished: %v", got)
+	}
+	if err := WritePlugin(root); err != nil { // a hub connection meanwhile
+		t.Fatal(err)
+	}
+	if got := PluginPath(root); got != before {
+		t.Fatalf("a version built meanwhile is not the one before the round: %s, want %s", got, before)
+	}
+	if got := readString(t, filepath.Join(before, "skills", "alpha", "SKILL.md")); got != "# alpha 1\n" {
+		t.Fatalf("the loaded version's alpha changed: %q", got)
+	}
+
+	// Tried again: alpha's files wait, so only beta is asked for; with them the round finishes.
+	if need := applyAgentSkills(t, root, digestOnly(a2), digestOnly(beta)); !slices.Equal(need, []string{"beta"}) {
+		t.Fatalf("tried again: need %v", need)
+	}
+	if need := applyAgentSkills(t, root, digestOnly(a2), beta); len(need) != 0 {
+		t.Fatalf("beta's files: need %v", need)
+	}
+	if got := AgentSkillNames(root); !slices.Equal(got, []string{"alpha", "beta"}) {
+		t.Fatalf("the finished round's set: %v", got)
+	}
+	after := PluginPath(root)
+	if after == before || readString(t, filepath.Join(after, "skills", "alpha", "SKILL.md")) != "# alpha 2\n" {
+		t.Fatalf("the new version holds the new alpha: %s", after)
+	}
+	if _, err := os.Lstat(filepath.Join(root, agentSkillsIncoming)); !os.IsNotExist(err) {
+		t.Fatalf("nothing waits once the round finished: %v", err)
+	}
+}
+
+// What waits from an earlier round goes when a set no longer lists it at that digest: the next round asks for the
+// skill's files again rather than taking stale ones.
+func TestApplyAgentSkillsDropsWhatNoLongerWaits(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	a1 := agentSkill("alpha", "ext.a", map[string]string{"SKILL.md": "# alpha 1\n"})
+	beta := agentSkill("beta", "ext.b", map[string]string{"SKILL.md": "# beta\n"})
+	if need := applyAgentSkills(t, root, a1, digestOnly(beta)); !slices.Equal(need, []string{"beta"}) {
+		t.Fatalf("need %v", need)
+	}
+	a2 := agentSkill("alpha", "ext.a", map[string]string{"SKILL.md": "# alpha 2\n"})
+	if need := applyAgentSkills(t, root, digestOnly(a2), digestOnly(beta)); !slices.Equal(need, []string{"alpha", "beta"}) {
+		t.Fatalf("alpha changed since its files waited: need %v", need)
+	}
+	if _, err := os.Lstat(filepath.Join(root, agentSkillsIncoming, "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("the stale copy still waits: %v", err)
+	}
+}

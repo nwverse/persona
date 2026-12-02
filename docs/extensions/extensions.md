@@ -2856,14 +2856,17 @@ skills; nothing else changes for them.
   files as that computer gets them, with or without programs. The node keeps a skill only when its files hash to it,
   checks it again when it builds a plugin version from it, and leaves out one that no longer does. The node keeps them
   in `agent-plugin/extension-skills` (a real directory: a link there is removed, never written through).
+- **A round changes the Agents all at once**: the files of a round wait aside (`agent-plugin/extension-skills.incoming`)
+  and the store keeps the set it had until a call leaves the node lacking nothing; then the waiting copies replace the
+  store's, the skills no longer listed leave it, and the node writes one plugin version. A round that stops halfway (a
+  call that failed, files the manager could not read, no answer in time) leaves the Agents on the set they had, with
+  what came waiting, and is tried again after a minute; the round tried again does not send what waits. Everything that
+  writes `agent-plugin` holds the lock file `agent-plugin/.persona-plugin-lock`, so a `personad node doctor --fix`
+  beside the node cannot prune what the node just wrote, and builds only from the store, never from half a round.
 - **A skill a computer will not take**: a skill whose files that computer would refuse (a path it cannot write, two
-  names that differ only by case), or that it did not keep, is left out of that computer's set for the round and
-  logged; the other skills go all the same.
-- **One version per round**: the node writes a plugin version only when it lacks none of the set, so a round makes one
-  version, never one per skill. When a skill is left out after the node last saw it listed, the round ends by sending
-  the set without it, digests only, so the node has all of it and writes the version. Everything that writes `agent-plugin` holds the lock file
-  `agent-plugin/.persona-plugin-lock`, so a `personad node doctor --fix` beside the node cannot prune what the node just
-  wrote.
+  names that differ only by case), or that it did not keep, is left out of that computer's set and logged; the round
+  ends by sending the set without it, digests only, so the node has all of it and writes the version. The other skills
+  go all the same.
 - **When**: when a computer connects, after the extensions are loaded, after any change to them (install, upgrade,
   switch, a contribution switched off, rollback, removal, `extension dev`), and when a market is added, removed or
   moved. A computer whose set did not change since the last one it took completely is not called again until it

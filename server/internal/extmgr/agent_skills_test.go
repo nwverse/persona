@@ -33,17 +33,23 @@ type agentSkillsNode struct {
 	files map[string]map[string][]byte // name → files kept
 	// fail, when set, is the error every call answers (a node from before the method, a full disk).
 	fail error
+	// called is signalled after every call (waitCalls).
+	called wakeup
 	// filesFail, by skill name, is the error a call answers when it carries that skill's files (a full disk while
 	// writing that one skill); the node keeps what it had.
 	filesFail map[string]error
 	// writes counts the calls that left the node lacking nothing: those a real node writes a plugin version on
 	// (assistantskills.ApplyAgentSkills).
 	writes int
+	// staged are the skills whose files came in a round not finished yet, name → digest, and their files.
+	staged      map[string]string
+	stagedFiles map[string]map[string][]byte
 }
 
 func (n *agentSkillsNode) apply(params nodeproto.AgentSkillsApply) (nodeproto.AgentSkillsApplied, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	defer n.called.fire()
 	n.calls = append(n.calls, params)
 	if n.fail != nil {
 		return nodeproto.AgentSkillsApplied{}, n.fail
@@ -57,18 +63,33 @@ func (n *agentSkillsNode) apply(params nodeproto.AgentSkillsApply) (nodeproto.Ag
 			return nodeproto.AgentSkillsApplied{}, err
 		}
 	}
-	have, files := map[string]string{}, map[string]map[string][]byte{}
+	// As assistantskills.ApplyAgentSkills: files wait (staged) until a call leaves nothing needed; then the set is
+	// what the node keeps (have), and a version is written.
+	if n.staged == nil {
+		n.staged, n.stagedFiles = map[string]string{}, map[string]map[string][]byte{}
+	}
 	need := []string{}
 	for _, s := range params.Skills {
 		switch {
 		case s.Files != nil && assistantskills.ProgramSkillDigest(s.Files) == s.Digest:
-			have[s.Name], files[s.Name] = s.Digest, s.Files
-		case s.Files == nil && n.have[s.Name] == s.Digest:
-			have[s.Name], files[s.Name] = s.Digest, n.files[s.Name]
+			n.staged[s.Name], n.stagedFiles[s.Name] = s.Digest, s.Files
+		case s.Files == nil && (n.have[s.Name] == s.Digest || n.staged[s.Name] == s.Digest):
 		default:
 			need = append(need, s.Name)
 		}
 	}
+	if len(need) > 0 {
+		return nodeproto.AgentSkillsApplied{Need: need}, nil
+	}
+	have, files := map[string]string{}, map[string]map[string][]byte{}
+	for _, s := range params.Skills {
+		if n.staged[s.Name] == s.Digest {
+			have[s.Name], files[s.Name] = s.Digest, n.stagedFiles[s.Name]
+		} else if n.have[s.Name] == s.Digest {
+			have[s.Name], files[s.Name] = s.Digest, n.files[s.Name]
+		}
+	}
+	n.staged, n.stagedFiles = nil, nil
 	n.have, n.files = have, files
 	if len(need) == 0 {
 		n.writes++
@@ -125,13 +146,43 @@ func (n *agentSkillsNode) keptFiles(name string) map[string][]byte {
 	return n.files[name]
 }
 
+// wakeup wakes a waiter (waitUntil) each time something it waits on happens; the zero value is ready.
+type wakeup struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (s *wakeup) c() chan struct{} {
+	s.once.Do(func() { s.ch = make(chan struct{}, 1) })
+	return s.ch
+}
+
+// fire wakes the waiter, if any; a wake-up not yet taken stands for this one too.
+func (s *wakeup) fire() {
+	select {
+	case s.c() <- struct{}{}:
+	default:
+	}
+}
+
+// waitUntil waits for done to hold, looking again each time s fires, for at most 5 seconds; false when it did not.
+func waitUntil(s *wakeup, done func() bool) bool {
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for !done() {
+		select {
+		case <-s.c():
+		case <-timeout.C:
+			return done()
+		}
+	}
+	return true
+}
+
 // waitCalls waits for the node to have had want calls in all, and fails on more or fewer.
 func (n *agentSkillsNode) waitCalls(t *testing.T, want int) []nodeproto.AgentSkillsApply {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for len(n.sent()) < want && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitUntil(&n.called, func() bool { return len(n.sent()) >= want })
 	got := n.sent()
 	if len(got) != want {
 		t.Fatalf("agent.skills.apply %d times, want %d: %+v", len(got), want, got)
@@ -235,6 +286,7 @@ func agentSkillsHubOn(t *testing.T, store Store) (*Manager, *agentSkillsLog) {
 	}
 	h.store = store
 	startTestExtensions(t, h)
+	t.Cleanup(h.extensions.agentSkillsState.stop) // no retry outlives the test
 	return h, l
 }
 
@@ -616,8 +668,7 @@ func TestAgentSkillsHeldSendsNothing(t *testing.T) {
 	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
 	h.extensions.agentSkillsState.hold()
 	h.syncAgentSkills(context.Background(), m, true)
-	h.syncAgentSkillsEverywhere(context.Background())
-	time.Sleep(50 * time.Millisecond)
+	h.syncAgentSkills(context.Background(), m, false)
 	if got := node.sent(); len(got) != 0 {
 		t.Fatalf("held, yet called: %+v", got)
 	}
@@ -671,6 +722,8 @@ type pendingDevices struct {
 	mu      sync.Mutex
 	pending []string
 	err     error
+	asked   int    // PendingMachineIDs calls so far
+	asking  wakeup // fired on each of them
 }
 
 func (d *pendingDevices) Has(string) bool { return false }
@@ -682,7 +735,17 @@ func (d *pendingDevices) CallNode(context.Context, string, string, json.RawMessa
 func (d *pendingDevices) PendingMachineIDs(context.Context) ([]string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer d.asking.fire()
+	d.asked++
 	return slices.Clone(d.pending), d.err
+}
+
+// waitAsked waits for the devices to have been asked n times in all.
+func (d *pendingDevices) waitAsked(t *testing.T, n int) {
+	t.Helper()
+	if !waitUntil(&d.asking, func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.asked >= n }) {
+		t.Fatalf("the devices were not asked %d times", n)
+	}
 }
 
 // set makes the devices answer pending and err from now on.
@@ -723,7 +786,7 @@ func TestAgentSkillsPendingComputerWaitsForConfirmation(t *testing.T) {
 
 	h.syncAgentSkills(ctx, m, true)
 	h.Hello(helloWith(t, "m0"))
-	time.Sleep(50 * time.Millisecond)
+	h.syncAgentSkills(ctx, m, false) // what the Hello starts, here and done
 	if got := node.sent(); len(got) != 0 {
 		t.Fatalf("waiting for the owner, yet called: %+v", got)
 	}
@@ -749,7 +812,7 @@ func TestAgentSkillsPendingUnknownRetries(t *testing.T) {
 	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
 
 	h.syncAgentSkills(context.Background(), m, true)
-	time.Sleep(150 * time.Millisecond) // some retries, each still unable to tell
+	devs.waitAsked(t, 3) // the round and two retries, each still unable to tell
 	if got := node.sent(); len(got) != 0 {
 		t.Fatalf("pending unknown, yet called: %+v", got)
 	}
@@ -764,10 +827,14 @@ func TestAgentSkillsPendingUnknownRetries(t *testing.T) {
 type unreadableMarketsStore struct {
 	*marketTestStore
 	failing atomic.Bool
+	failed  atomic.Int32 // reads refused so far
+	refused wakeup       // fired on each
 }
 
 func (s *unreadableMarketsStore) ExtensionMarkets(ctx context.Context) ([]extension.MarketRecord, error) {
 	if s.failing.Load() {
+		s.failed.Add(1)
+		s.refused.fire()
 		return nil, errors.New("database unavailable")
 	}
 	return s.marketTestStore.ExtensionMarkets(ctx)
@@ -789,7 +856,9 @@ func TestAgentSkillsMarketsUnreadableKeepsOfficialSkills(t *testing.T) {
 	store.failing.Store(true)
 	reloadMarkets(h)
 	h.syncAgentSkills(ctx, m, true)
-	time.Sleep(150 * time.Millisecond)
+	if !waitUntil(&store.refused, func() bool { return store.failed.Load() >= 3 }) { // the round and two retries
+		t.Fatal("the markets were not read again")
+	}
 	if got := node.sent(); len(got) != 2 {
 		t.Fatalf("markets unreadable, yet called: %+v", got[2:])
 	}
@@ -807,56 +876,41 @@ func TestAgentSkillsMarketsUnreadableKeepsOfficialSkills(t *testing.T) {
 	}
 }
 
-// A skill the computer refuses (its disk full while writing it) does not stop the others: they are sent all the
-// same, and the failure is logged once. When the call the computer last took still listed the refused skill, a last
-// call lists the set without it so the node lacks nothing and writes its version; when it did not, none is needed.
+// A skill the computer refuses for a while (its disk full while writing it) does not stop the others: they are sent
+// all the same. The round does not finish, so the computer keeps the set it had (nothing is dropped, no version
+// written) and the failure is logged once; the round is tried again, and once the computer takes the skill it has the
+// whole set, in one version.
 func TestAgentSkillsRefusedSkillDoesNotStopOthers(t *testing.T) {
-	t.Run("refused first", func(t *testing.T) {
-		h, logs := agentSkillsHub(t)
-		if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "two-dev", "alpha", "beta"), nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
-		node.refuseFiles("alpha", errors.New("disk full"))
+	shortAgentSkillsRetry(t, 50*time.Millisecond)
+	h, logs := agentSkillsHub(t)
+	if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "two-dev", "alpha", "beta"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
+	node.refuseFiles("alpha", errors.New("disk full"))
 
-		h.syncAgentSkills(context.Background(), m, true)
-		calls := node.waitCalls(t, 3)
-		if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"alpha"}) {
-			t.Fatalf("alpha's files first: %+v", calls[1])
-		}
-		if !slices.Equal(agentSkillNames(calls[2]), []string{"beta"}) || !slices.Equal(agentSkillsWithFiles(calls[2]), []string{"beta"}) {
-			t.Fatalf("then beta's, alpha left out: %+v", calls[2])
-		}
-		if got := node.kept(); len(got) != 1 || got["beta"] == "" || node.wrote() != 1 {
-			t.Fatalf("the node ends with beta, one version: %v, %d", got, node.wrote())
-		}
-		if got := logs.about(); len(got) != 1 || !strings.Contains(got[0], "disk full") {
-			t.Fatalf("the refusal is logged once: %v", got)
-		}
-	})
-	t.Run("refused last", func(t *testing.T) {
-		h, logs := agentSkillsHub(t)
-		if _, err := h.extensions.reg.AddDev(agentSkillsPackageWith(t, "two-dev", "alpha", "beta"), nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		m, node := connectAgentSkillsNode(t, h, "m1", "linux", "amd64", true)
-		node.refuseFiles("beta", errors.New("disk full"))
+	h.syncAgentSkills(context.Background(), m, true)
+	calls := node.waitCalls(t, 3)
+	if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"alpha"}) {
+		t.Fatalf("alpha's files first: %+v", calls[1])
+	}
+	if !slices.Equal(agentSkillNames(calls[2]), []string{"alpha", "beta"}) || !slices.Equal(agentSkillsWithFiles(calls[2]), []string{"beta"}) {
+		t.Fatalf("then beta's, alpha still listed: %+v", calls[2])
+	}
+	if got := node.kept(); len(got) != 0 || node.wrote() != 0 {
+		t.Fatalf("an unfinished round changes nothing the Agents load: %v, %d versions", got, node.wrote())
+	}
 
-		h.syncAgentSkills(context.Background(), m, true)
-		calls := node.waitCalls(t, 4)
-		if !slices.Equal(agentSkillsWithFiles(calls[1]), []string{"alpha"}) || !slices.Equal(agentSkillsWithFiles(calls[2]), []string{"beta"}) {
-			t.Fatalf("alpha's files, then beta's: %+v", calls)
-		}
-		if !slices.Equal(agentSkillNames(calls[3]), []string{"alpha"}) || agentSkillsWithFiles(calls[3]) != nil {
-			t.Fatalf("a last call lists alpha alone, digests only: %+v", calls[3])
-		}
-		if got := node.kept(); len(got) != 1 || got["alpha"] == "" || node.wrote() != 1 {
-			t.Fatalf("the node ends with alpha, one version: %v, %d", got, node.wrote())
-		}
-		if got := logs.about(); len(got) != 1 || !strings.Contains(got[0], "disk full") {
-			t.Fatalf("the refusal is logged once: %v", got)
-		}
-	})
+	node.refuseFiles("alpha", nil)
+	if !waitUntil(&node.called, func() bool { return len(node.kept()) == 2 }) {
+		t.Fatalf("the round tried again hands over the whole set: %v after %+v", node.kept(), node.sent())
+	}
+	if node.wrote() != 1 {
+		t.Fatalf("one version for the whole set: %d", node.wrote())
+	}
+	if got := logs.about(); len(got) != 1 || !strings.Contains(got[0], "disk full") {
+		t.Fatalf("the refusal is logged once: %v", got)
+	}
 }
 
 // A skill whose files a computer would not take (two paths the same once case is folded) is never sent with them: it

@@ -343,55 +343,14 @@ func stagePluginSkill(dir string, s PluginSkill, files map[string][]byte) error 
 // does not have (the hub sends them again). A skill with programs whose files do not check (checkProgramFiles) is
 // left as it is here and named in err, with need and the other skills applied all the same.
 func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
-	need, skipped, err := applyPlugins(dir, skills, false)
+	// Validate every skill and file path before creating or mutating PluginDir so invalid input
+	// has zero side effects and cannot partially modify or destroy existing plugin skills.
+	validatedFiles, skip, skipped, err := checkPluginSet(skills, false)
 	if err != nil {
 		return nil, err
 	}
-	return need, skipped
-}
-
-// applyPlugins is ApplyPlugins, with the skills whose files did not check in skipped and err only for a failure that
-// stopped it (before any change, when it refused the skills). checked holds every skill to its ProgramSkillDigest
-// (checkProgramFiles every), and keeps one listed without files only while the copy here still hashes to it
-// (copyHashesTo), so a copy changed on disk is asked for again.
-func applyPlugins(dir string, skills []PluginSkill, checked bool) (need []string, skipped, err error) {
-	// Validate every skill and file path before creating or mutating PluginDir so invalid input
-	// has zero side effects and cannot partially modify or destroy existing plugin skills.
-	seenNames := make(map[string]bool, len(skills))
-	validatedFiles := make([]map[string][]byte, len(skills))
-	skip := make([]bool, len(skills))
-	var skippedErrs []error
-	for idx, s := range skills {
-		if !validPluginSkillName(s.Name) {
-			return nil, nil, fmt.Errorf("plugin skill %q: not a name", s.Name)
-		}
-		if !validStampField(s.Plugin) || !validStampField(s.Digest) {
-			return nil, nil, fmt.Errorf("plugin skill %q: invalid metadata", s.Name)
-		}
-		key := foldPathKey(s.Name)
-		if seenNames[key] {
-			return nil, nil, fmt.Errorf("plugin skill %q: duplicate name", s.Name)
-		}
-		seenNames[key] = true
-		if err := checkProgramNames(s); err != nil {
-			return nil, nil, err
-		}
-		if err := checkProgramFiles(s, runtime.GOOS, checked); err != nil {
-			// Only this skill is left as it is here (the copy kept, nothing written); the others go on.
-			skippedErrs = append(skippedErrs, err)
-			skip[idx] = true
-			continue
-		}
-		if s.Files != nil {
-			files, err := validatePluginSkillFiles(s)
-			if err != nil {
-				return nil, nil, err
-			}
-			validatedFiles[idx] = files
-		}
-	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	keepNames := make(map[string]bool, len(skills))
 	keepInfos := make([]os.FileInfo, 0, len(skills))
@@ -405,7 +364,7 @@ func applyPlugins(dir string, skills []PluginSkill, checked bool) (need []string
 			continue
 		}
 		if s.Files == nil {
-			if stamp, ok := readPluginStamp(at); !ok || stamp != s.Plugin+" "+s.Digest || (checked && !copyHashesTo(at, s.Digest)) {
+			if stamp, ok := readPluginStamp(at); !ok || stamp != s.Plugin+" "+s.Digest {
 				need = append(need, s.Name)
 			}
 			if info, err := os.Lstat(at); err == nil {
@@ -414,12 +373,60 @@ func applyPlugins(dir string, skills []PluginSkill, checked bool) (need []string
 			continue
 		}
 		if err := stagePluginSkill(dir, s, validatedFiles[idx]); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if info, err := os.Lstat(at); err == nil {
 			keepInfos = append(keepInfos, info)
 		}
 	}
+	removeUnlisted(dir, keepNames, keepInfos)
+	return need, skipped
+}
+
+// checkPluginSet checks a set of plugin skills before anything is changed: every name a name, once (case and Unicode
+// form folded), its stamp fields and program names valid, and the paths of the files sent. err refuses the whole set.
+// A skill whose files do not check against its digest (checkProgramFiles; every: every skill, not only those with
+// programs) is marked in skip and named in skipped: only it is left as it is. files are the validated files by index.
+func checkPluginSet(skills []PluginSkill, every bool) (files []map[string][]byte, skip []bool, skipped, err error) {
+	seenNames := make(map[string]bool, len(skills))
+	files = make([]map[string][]byte, len(skills))
+	skip = make([]bool, len(skills))
+	var skippedErrs []error
+	for idx, s := range skills {
+		if !validPluginSkillName(s.Name) {
+			return nil, nil, nil, fmt.Errorf("plugin skill %q: not a name", s.Name)
+		}
+		if !validStampField(s.Plugin) || !validStampField(s.Digest) {
+			return nil, nil, nil, fmt.Errorf("plugin skill %q: invalid metadata", s.Name)
+		}
+		key := foldPathKey(s.Name)
+		if seenNames[key] {
+			return nil, nil, nil, fmt.Errorf("plugin skill %q: duplicate name", s.Name)
+		}
+		seenNames[key] = true
+		if err := checkProgramNames(s); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := checkProgramFiles(s, runtime.GOOS, every); err != nil {
+			// Only this skill is left as it is here (the copy kept, nothing written); the others go on.
+			skippedErrs = append(skippedErrs, err)
+			skip[idx] = true
+			continue
+		}
+		if s.Files != nil {
+			validated, err := validatePluginSkillFiles(s)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			files[idx] = validated
+		}
+	}
+	return files, skip, errors.Join(skippedErrs...), nil
+}
+
+// removeUnlisted removes every skill directory in dir that is not one of keepNames, nor the same directory as one kept
+// (keepInfos: a hard link or a case variant of its name).
+func removeUnlisted(dir string, keepNames map[string]bool, keepInfos []os.FileInfo) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || keepNames[e.Name()] {
@@ -439,7 +446,6 @@ func applyPlugins(dir string, skills []PluginSkill, checked bool) (need []string
 			_ = os.RemoveAll(at)
 		}
 	}
-	return need, errors.Join(skippedErrs...), nil
 }
 
 // pluginNames lists the plugin skills kept here.

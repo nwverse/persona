@@ -24,32 +24,90 @@ type agentPluginSkill struct {
 	files                map[string][]byte // slash path inside the skill → contents, the store's stamp left out
 }
 
-// ApplyAgentSkills makes the store under the plugin root hold exactly skills, as ApplyPlugins does with every skill held
-// to its ProgramSkillDigest, then, once it lacks none of them, writes the plugin version they make (WritePlugin). need
-// are the skills listed without files that are not here (or whose copy here no longer hashes to its digest); skipped
-// names those whose files did not check, which stay as they were, the others applied all the same; err is a failure
-// that stopped it (the skills refused before any change, or the plugin not written).
-//
-// A manager's round is one call with every digest, then one call per skill the store lacks, with its files: the
-// plugin is written only by the call that leaves nothing needed, so a round makes one version, not one per skill, and
-// the versions kept (pluginKeep) are the ones sessions started with. Until then the current version stays as it was.
+// agentSkillsIncoming is where the files of a round wait under the plugin root until it is complete: the store changes
+// only then, all at once (ApplyAgentSkills), so nothing that builds a version from it (a hub connection, doctor --fix)
+// ever sees half a round. prunePlugins leaves it: it is not a version's name.
+const agentSkillsIncoming = "extension-skills.incoming"
+
+// ApplyAgentSkills takes one call of a manager's round: the whole set of skills, files for some of them. Files that
+// come wait in the incoming directory, each skill held to its ProgramSkillDigest. need are the listed skills that are
+// neither in the store nor waiting with that digest (or whose copy no longer hashes to it). Once a call leaves nothing
+// needed, the round is complete: the waiting copies replace the store's, the skills not listed leave it, and the plugin
+// version they make is written (writePlugin), one per round. Until then the store, and the version sessions start
+// with, stay as they were, so a round that stops halfway changes nothing an Agent loads. skipped names the skills whose
+// files did not check: each stays as it was in the store, the others go on. err is a failure that stopped it (the set
+// refused as a whole before any change, or a write that failed).
 func ApplyAgentSkills(root string, skills []PluginSkill) (need []string, skipped, err error) {
 	release, err := holdPlugin(root)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer release()
-	store := filepath.Join(root, agentSkillsStore)
-	if err := ownRoot(store); err != nil { // a link there is not the node's: never written through
+	files, skip, skipped, err := checkPluginSet(skills, true)
+	if err != nil {
 		return nil, nil, err
 	}
-	need, skipped, err = applyPlugins(store, skills, true)
-	if err != nil || len(need) > 0 {
-		return need, skipped, err
+	store, incoming := filepath.Join(root, agentSkillsStore), filepath.Join(root, agentSkillsIncoming)
+	for _, dir := range []string{store, incoming} {
+		if err := ownRoot(dir); err != nil { // a link there is not the node's: never written through
+			return nil, nil, err
+		}
 	}
+	// What waits is only what this set lists, at its digest: copies an earlier round left that no longer match go.
+	listed := make(map[string]string, len(skills))
+	for _, s := range skills {
+		listed[s.Name] = s.Plugin + " " + s.Digest
+	}
+	entries, _ := os.ReadDir(incoming)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") && e.IsDir() {
+			continue // a staging directory of stagePluginSkill's
+		}
+		if stamp, ok := readPluginStamp(filepath.Join(incoming, e.Name())); !ok || stamp != listed[e.Name()] {
+			_ = os.RemoveAll(filepath.Join(incoming, e.Name()))
+		}
+	}
+	for idx, s := range skills {
+		switch {
+		case skip[idx]:
+		case s.Files != nil:
+			if err := stagePluginSkill(incoming, s, files[idx]); err != nil {
+				return nil, skipped, err
+			}
+		case !holdsCopy(store, s) && !holdsCopy(incoming, s):
+			need = append(need, s.Name)
+		}
+	}
+	if len(need) > 0 {
+		return need, skipped, nil
+	}
+	keepNames := make(map[string]bool, len(skills))
+	keepInfos := make([]os.FileInfo, 0, len(skills))
+	for idx, s := range skills {
+		keepNames[s.Name] = true
+		at := filepath.Join(store, s.Name)
+		if !skip[idx] && holdsCopy(incoming, s) {
+			_ = os.RemoveAll(at)
+			if err := os.Rename(filepath.Join(incoming, s.Name), at); err != nil {
+				return nil, skipped, err
+			}
+		}
+		if info, err := os.Lstat(at); err == nil {
+			keepInfos = append(keepInfos, info)
+		}
+	}
+	removeUnlisted(store, keepNames, keepInfos)
+	_ = os.RemoveAll(incoming)
 	// The version is built from the store as it is now: every skill is checked again there (keptAgentSkills), so a
 	// skill that does not hash to its digest never goes in.
-	return need, skipped, writePlugin(root)
+	return nil, skipped, writePlugin(root)
+}
+
+// holdsCopy says whether dir keeps a copy of s at its digest: stamped with its extension and digest, and hashing to it.
+func holdsCopy(dir string, s PluginSkill) bool {
+	at := filepath.Join(dir, s.Name)
+	stamp, ok := readPluginStamp(at)
+	return ok && stamp == s.Plugin+" "+s.Digest && copyHashesTo(at, s.Digest)
 }
 
 // CheckPluginSkillFiles says whether a computer takes files (slash path → contents) as skill name's: every path one it
