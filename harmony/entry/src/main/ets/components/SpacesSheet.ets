@@ -1,4 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
@@ -50,6 +51,7 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { MarkdownText } from './MarkdownText';
 
 type SpacesMode = 'list' | 'home' | 'edit_md' | 'create';
@@ -132,6 +134,7 @@ export struct SpacesSheet {
   private archiveSeq: number = 0;
   private createSeq: number = 0;
   private lastScope: string = '';
+  private harmonyShareId: string = 'spaces:' + util.generateRandomUUID();
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -140,7 +143,25 @@ export struct SpacesSheet {
     this.createBusy = false;
     this.lastScope = this.model.scope();
     this.onCanStepBackChange(this.mode !== 'list');
+    this.registerHarmonyShare();
     void this.loadTracks();
+  }
+
+  private registerHarmonyShare(): void {
+    const winId = nativeHarmonyShare.resolveWindowId(this.getUIContext());
+    if (winId <= 0) return;
+    nativeHarmonyShare.register(this.harmonyShareId, winId, async () => {
+      const track = this.activeTrack;
+      if (!this.mounted || this.mode !== 'home' || !track) {
+        return { clarifyMessage: tr('harmony_share_select_space') };
+      }
+      const title = trackDisplayName(track);
+      const mdBody = this.spaceMd?.content ? spaceMarkdownBody(this.spaceMd.content, title) : '';
+      const summary = [title, track.description, mdBody].filter((s: string) => s.trim().length > 0).join('\n\n');
+      const data = buildTextSharedData(title, summary);
+      if (!data) return { clarifyMessage: tr('harmony_share_empty') };
+      return { data: data };
+    });
   }
 
   @Monitor('mode')
@@ -155,6 +176,7 @@ export struct SpacesSheet {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    nativeHarmonyShare.unregister(this.harmonyShareId);
     this.listRevision++;
     this.detailRevision++;
     this.editorRevision++;

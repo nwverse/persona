@@ -475,8 +475,8 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 
 ## Tern
 
-[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/terncli`,
-`node/hosttern.go`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
+[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/modules/engines-extra/terncli`,
+`server/internal/modules/engines-extra/ternhost`, wired through `server/internal/node/engineport`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
 (`/Applications/Tern.app/Contents/MacOS/tern`), so a node with only the system's PATH (launchd, systemd) finds it too.
 
 - **Spaces, slots, panes**: Tern's sessions are spaces and their tabs slots; every terminal block is a pane, `tern:<block id>` (the number Tern
@@ -498,13 +498,13 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   directory, then the launcher is typed with `tern run`. `tern rename` names sessions and tabs. Closing a pane closes its block; a session left with
   no blocks that no window shows (one Persona opened) is ended, since Tern keeps an empty session otherwise.
 - **Not yet**: live terminal and phone takeover (no stream), new worktrees, events from windows other than the first.
-- **Live test**: `go test -tags ternlive -run TernLive ./internal/node/ -v` opens a hidden session of its own, drives it and closes it again;
+- **Live test**: `go test -tags ternlive -run TernLive ./internal/modules/engines-extra/ternhost -v` opens a hidden session of its own, drives it and closes it again;
   the user's own sessions are only counted. Pitfalls: `docs/lessons/tern.md`.
 
 ## Rex
 
-Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/rexcli`,
-`server/internal/node/hostrex.go`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
+Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/modules/engines-extra/rexcli`,
+`server/internal/modules/engines-extra/rexhost`, wired through `server/internal/node/engineport`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
 the Rex app bundles. Every command passes `--autostart=false` so probing and snapshotting never launch a Rex server
 unexpectedly.
@@ -733,8 +733,9 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
   Only with herdr or herdr + Herdr App, only classic herdr; herdr-core has its own lifecycle and is untouched. Not from polling,
   only those two occasions.
 - **How**: `herdr server` (v0.9.5 headless foreground server), in a separate session (`setsid`) so node restarts do not kill it.
-  On Linux with a systemd user manager, when a persistent `persona-herdr.service` user unit is installed and enabled (or already active/activating) for the default server, the node delegates to `systemctl --user start persona-herdr.service` (or waits when it is already active/activating) instead of launching a competing transient unit; otherwise Linux systemd-user nodes use `systemd-run --user --unit=persona-herdr-server` (stopping the node unit kills its whole cgroup).
+  On Linux with a systemd user manager, when a persistent `persona-herdr.service` user unit is installed and enabled (or already active/activating) for the default server, the node delegates to `systemctl --user start persona-herdr.service` (or waits when it is already active/activating) instead of launching a competing transient unit; otherwise Linux systemd-user nodes use `systemd-run --user --unit=persona-herdr-server` (stopping the node unit kills its whole cgroup). With systemd 243 or later that transient unit gets `-p OOMPolicy=continue`, so a kernel OOM kill of one pane's process does not make systemd stop the server and every pane in it (#18675).
   Wait for connectable socket (at most 20 seconds) before create / continue.
+- **Each Agent in its own scope (Linux, #18675)**: a start that runs from a start file (herdr, herdr-core, Orca; a POSIX pane shell, not fish or PowerShell) first moves the pane's shell into a transient `persona-agent-<session>-<hash>.scope` of the user's systemd manager (`busctl --user call … StartTransientUnit` with the shell's PID, `CollectMode=inactive-or-failed`, and `OOMPolicy=continue` on systemd 253 or later), and waits up to about a second until `/proc/$$/cgroup` shows it. The Agent and everything it runs are then accounted and OOM-killed apart from herdr, the node and the other Agents. Any failure is ignored and the Agent starts where it would have before. The node uses it when it finds a reachable systemd user manager and `busctl`; `PERSONA_AGENT_SCOPE=off` in the node's environment turns it off (`server/internal/node/agentscope.go`).
 - **Clean environment**: herdr server passes its environment to every pane and claude. Node uses `env -i` with only `HOME`, `USER`, `LOGNAME`, `TMPDIR`, language,
   `XDG_*`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_CONFIG_PATH` (the server reads the config file the node reads for the worktrees directory), `PERSONA_HOME` (panes find the node socket in that directory), then user's login shell (`$SHELL -l -c 'exec herdr server'`; if launchd has no `SHELL`, read account login shell).
   PATH comes from that shell, which starts from the system directories with the tool directories after them: hub.json `machines[].extra_path` and the mise / asdf shims

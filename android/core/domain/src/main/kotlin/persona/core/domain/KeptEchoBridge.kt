@@ -36,7 +36,7 @@ class KeptEchoBridge(private val holdMillis: Long = DEFAULT_HOLD_MILLIS) {
         val kept = row.undelivered.orEmpty().associateBy { it.id.lowercase() }
         val landed = items.filter(MessageEcho::candidate).flatMap { listOfNotNull(MessageEcho.tag(it), it.id) }
             .mapTo(HashSet()) { it.lowercase() }
-        drawn.mapTo(landed) { it.clientMessageId.lowercase() }
+        drawn.flatMap { listOfNotNull(it.clientMessageId, it.opId) }.mapTo(landed) { it.lowercase() }
         for ((id, message) in onRow) {
             if (id !in kept && id !in landed && id !in carried && message.hasDeliveryReason && !message.gaveUp)
                 carried[id] = message to nowMillis

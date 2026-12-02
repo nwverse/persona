@@ -1,5 +1,16 @@
 # Lessons: hub / node and networking
 
+## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
+
+- systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
+  shared herdr's transient unit (or the node's unit) were all lost when one Agent's heavy build was killed, and their
+  half-finished tool calls then ended turns with only "No response requested.".
+- `systemd-run --scope` only wraps a new command, so it cannot hold a launcher that is a shell alias or function. A start
+  file moves its own shell instead: `busctl --user call … StartTransientUnit` with `PIDs au 1 "$$"`. The move lands when the
+  job runs, after the call returns: wait until `/proc/$$/cgroup` names the scope before starting the Agent.
+- `OOMPolicy=` exists for services from systemd 243 and for scopes from 253; an older manager refuses the whole request, so
+  pass it only after reading `systemctl --version`.
+
 ## A probe that kills its CLI leaves the CLI's files, and every scan pays for them (2026-12-01, #19447)
 
 A hub machine's node used 275% CPU. Read-only sampling with inotify from another process on the same kernel (directory
@@ -2516,6 +2527,10 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 ## A held pool connection hangs the test that fails (manager key rotation)
 
 `pgxpool.Pool.Close` waits until every acquired connection is released. A test that holds one (an advisory lock on a connection of its own, `KeyRotationLock`) and then fails with `t.Fatal` runs its deferred `Close` before anything releases the connection, and hangs until the 10-minute test timeout, with no output. Release a held connection in a `defer` registered after the pool's `Close` (deferred calls run last-in first-out), and wait for the backends of a closed pool to leave `pg_stat_activity` by polling, not with a fixed sleep. Also, the hub and manager migration sets share a table (`sent_messages`, created in both before the split): "does this database have the hub's tables" must test the hub set minus the manager set (`db.hubOnlyTables`), or every manager database looks like the hub's.
+
+## Read the migration receipt after waiting for the lock (#19841)
+
+A repeatable-read transaction can take its snapshot while waiting in `pg_advisory_xact_lock` and miss the previous installer's commit. Controlled migrations use explicit `READ COMMITTED` and read the ledger in a separate statement after acquiring the lock. The waiting installer then sees the committed receipt and returns it before running the transform.
 
 ## Notification choices must bind to complete, current options (#5113)
 

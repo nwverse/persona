@@ -45,6 +45,8 @@ final class AppModel {
     /// Hub groups whose `use_herdr_tab_name` setting is enabled (#13899). Only mutates when the set changes,
     /// so ordinary session pushes and heartbeats never redraw views that read it.
     private(set) var herdrTabNameGroups: Set<String> = []
+    /// Hub groups whose `hide_agent_introduced_unread` setting is enabled.
+    private(set) var hideAgentIntroducedUnreadGroups: Set<String> = []
     /// The group hub-level pages show (`selectHub`); the first group when it is not one of them.
     var hubGroup: String
     /// The hub-level group's hub (what Persona, Inbox and the hub's settings talk to); nil when not paired.
@@ -6261,12 +6263,26 @@ final class AppModel {
         }
     }
 
-    /// Recomputes `herdrTabNameGroups` from all links' acknowledged `use_herdr_tab_name` values.
+    /// Recomputes per-hub display preference sets from all links' acknowledged values.
     func syncHerdrTabNameGroups() {
-        let next = Set(links.lazy.filter { !$0.isDemo && $0.agentsDisplay.useHerdrTabName == true }.map(\.group))
-        if next != herdrTabNameGroups {
-            herdrTabNameGroups = next
+        let nextTab = Set(links.lazy.filter { !$0.isDemo && $0.agentsDisplay.useHerdrTabName == true }.map(\.group))
+        if nextTab != herdrTabNameGroups {
+            herdrTabNameGroups = nextTab
         }
+        let nextHide = Set(links.lazy.filter { !$0.isDemo && $0.agentsDisplay.hideAgentIntroducedUnread == true }.map(\.group))
+        if nextHide != hideAgentIntroducedUnreadGroups {
+            hideAgentIntroducedUnreadGroups = nextHide
+        }
+    }
+
+    /// Whether `group`'s hub has "Quiet Agent-introduced sessions" turned on.
+    func hidesAgentIntroducedUnread(for group: String) -> Bool {
+        hideAgentIntroducedUnreadGroups.contains(group)
+    }
+
+    /// Whether `session` should be hidden from Unread by default under its hub's display setting.
+    func hidesAgentIntroducedUnread(for session: Session) -> Bool {
+        !session.assistant && hideAgentIntroducedUnreadGroups.contains(session.group)
     }
 
     /// Whether `group`'s hub has "Use the herdr tab name as the session name" turned on (#13899).

@@ -1585,7 +1585,7 @@ export struct TodoWorkspacePage {
         }.width(this.phoneMeasure(24,30)).aspectRatio(1).padding(0).backgroundColor(Color.Transparent).accessibilityText(tr('clear'))
           .onClick(()=>this.workspace.setSearch('')).id('todos.search.clear')
       }.width('100%').height(this.phoneMeasure(40,52.7)).padding({left:12,right:12}).backgroundColor(Colors.control).borderRadius(Tokens.radiusCapsule)
-        .onClick(()=>this.getUIContext().getFocusController().requestFocus('todos.search'))
+        .onClick(() => { try { this.getUIContext().getFocusController().requestFocus('todos.search'); } catch (_) {} })
       if (this.hiddenWaitingCount) Row({space:8}) {
         SymbolGlyph($r('sys.symbol.exclamationmark_message')).fontSize(Tokens.interfaceFontVp(16,nativeEnvironment.fontScale))
           .fontColor([$r('app.color.todo_notice_mark')]).accessibilityLevel('no')

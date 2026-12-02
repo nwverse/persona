@@ -92,7 +92,7 @@ type PlanTask struct {
 	Effort             string `json:"effort,omitempty"`
 	Speed              string `json:"speed,omitempty"`
 	Tier               string `json:"tier,omitempty"`
-	// Pool names an execution pool (execution_pools.go) that resolves the target machine and execution spec.
+	// Pool names an execution pool (internal/modules/execution-pools) that resolves the target machine and execution spec.
 	Pool       string `json:"pool,omitempty"`
 	Permission string `json:"permission,omitempty"`
 	// Dispatch is the hub's record of the candidate the tier gave the task's latest start (tier_pick.go, #14700):
@@ -156,9 +156,14 @@ type PlanTask struct {
 	Reroute *PlanReroute `json:"reroute,omitempty"`
 	// DoneWhen: what done means, criteria the supervisor checks before it accepts the work. ExpectMinutes is an optional
 	// override of the hub-selected estimate; EstimateSource records which automatic estimate the brief owns (#11685).
-	DoneWhen         []string              `json:"done_when,omitempty"`
-	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
-	EstimateSource   string                `json:"estimate_source,omitempty"`
+	DoneWhen       []string `json:"done_when,omitempty"`
+	ExpectMinutes  int      `json:"expect_minutes,omitempty"`
+	EstimateSource string   `json:"estimate_source,omitempty"`
+	// Due: the to-do's deadline as task_plan's due gave it (todo_create's forms, kept as a day or an RFC 3339 moment),
+	// and once the task started the deadline its to-do has; DueSource says whose it is (plan_due.go): "explicit" from
+	// due, "kept" from the reused to-do, "auto" from the estimate. DueSource is the hub's, never the tool call's.
+	Due              string                `json:"due,omitempty"`
+	DueSource        string                `json:"due_source,omitempty"`
 	EstimateEvidence *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
 	// EstimateCalibration is set only by task_plan and stored with the task.
 	// Direct owner starts and older plans have no calibration provenance.

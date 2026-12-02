@@ -69,6 +69,27 @@ describe("whether a conversation offers voice", () => {
     expect(readInfo(null)).toEqual({ protocol: 1, features: [], setup: [] });
   });
 
+  it("ignores whitespace-only setup reasons in readInfo, evaluate, and unavailableNote", () => {
+    expect(readInfo({ protocol: 2, setup: "   " })).toEqual({ protocol: 2, features: [], setup: [] });
+    expect(readInfo({ protocol: 2, setup: ["  ", "  No key  "] })).toEqual({ protocol: 2, features: [], setup: ["No key"] });
+    expect(
+      evaluate({
+        session: session(),
+        extensions: [ext("voice", "running")],
+        info: { kind: "info", info: readInfo({ protocol: 2, setup: "   " }) },
+        browser: ok,
+      }),
+    ).toEqual({ kind: "available", extensionID: "voice" });
+    const waiting = evaluate({
+      session: session(),
+      extensions: [ext("voice", "needs_setup", { needs_setup: ["   "] })],
+      info: undefined,
+      browser: ok,
+    });
+    expect(waiting).toEqual({ kind: "needsSetup", extensionID: "voice", reasons: [] });
+    expect(unavailableNote({ kind: "needsSetup", extensionID: "voice", reasons: ["   "] }, null)?.message.trim()).not.toBe("");
+  });
+
   it("reads what the browser can do", () => {
     const fn = () => {};
     expect(browserVoice({ isSecureContext: true, navigator: { mediaDevices: { getUserMedia: fn } }, AudioWorkletNode: fn })).toEqual({ secure: true, audio: true });
@@ -93,6 +114,47 @@ describe("the hub's HTTPS address", () => {
     expect(httpsAddress({ endpoints: [{ url: "https://hub.example.com", kind: "name" }] }, { ...here, pathname: "/persona/s/m/s" }, "/persona")).toBe("https://hub.example.com/s/m/s?x=1");
     expect(httpsAddress({ public_url: "http://x", endpoints: "nope" }, here, "")).toBeNull();
     expect(httpsAddress({ public_url: "https://hub.example.com" }, { ...here, origin: "https://hub.example.com" }, "")).toBeNull();
+  });
+
+  it("strips base only on path-segment boundaries and normalizes trailing slashes", () => {
+    expect(
+      httpsAddress(
+        { endpoints: [{ url: "https://hub.example.com", kind: "name" }] },
+        { ...here, pathname: "/apple/s/m/s" },
+        "/app",
+      ),
+    ).toBe("https://hub.example.com/apple/s/m/s?x=1");
+    expect(
+      httpsAddress(
+        { endpoints: [{ url: "https://hub.example.com", kind: "name" }] },
+        { ...here, pathname: "/persona/s/m/s" },
+        "/persona/",
+      ),
+    ).toBe("https://hub.example.com/s/m/s?x=1");
+  });
+
+  it("returns null when already on an advertised https origin/subpath and ignores credentialed URLs", () => {
+    expect(
+      httpsAddress(
+        { public_url: "https://hub.example.com", endpoints: [{ url: "https://[2001:db8::1]:18662", kind: "ipv6" }] },
+        { ...here, origin: "https://hub.example.com" },
+        "",
+      ),
+    ).toBeNull();
+    expect(
+      httpsAddress(
+        { public_url: "https://hub.example.com/persona/", endpoints: [{ url: "https://[2001:db8::1]:18662", kind: "ipv6" }] },
+        { ...here, origin: "https://hub.example.com", pathname: "/persona/s/m/s" },
+        "/persona",
+      ),
+    ).toBeNull();
+    expect(
+      httpsAddress(
+        { public_url: "https://user:pw@hub.example.com", endpoints: [{ url: "  https://hub.example.com:18662  ", kind: "name" }] },
+        here,
+        "",
+      ),
+    ).toBe("https://hub.example.com:18662/s/m/s?x=1");
   });
 });
 

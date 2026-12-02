@@ -71,7 +71,13 @@
             ]
           }
         ],
-        "orientation": "auto_rotation_unspecified"
+        "orientation": "auto_rotation_unspecified",
+        "metadata": [
+          {
+            "name": "ohos.ability.shortcuts",
+            "resource": "$profile:shortcuts_config"
+          }
+        ]
       }
     ],
     "extensionAbilities": [
@@ -141,6 +147,12 @@
       },
       {
         "name": "ohos.permission.VIBRATE"
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      {
+        "name": "ohos.permission.DETECT_GESTURE"
       },
       {
         "name": "ohos.permission.CAMERA",
