@@ -100,7 +100,7 @@ function taskDecisionReviewAt(task: TaskDetailRow | undefined): string {
   if (!task) return "";
   const latest = task.supervision?.reviews?.at(-1);
   if (latest?.at) return latest.at;
-  return task.ask?.asked_at || "";
+  return task.decision_review?.review_at || task.ask?.asked_at || "";
 }
 
 function sameInstant(a: string, b: string): boolean {
@@ -220,14 +220,19 @@ function TaskImagesStrip({
   const [entries, setEntries] = useState<Record<string, { state: "loading" | "ready" | "failed"; url?: string }>>({});
   const [openId, setOpenId] = useState<string>();
   const urlsRef = useRef<Map<string, string>>(new Map());
+  const inFlightRef = useRef<Map<string, AbortController>>(new Map());
   const scope = `${owner}/${manager}/${taskId}`;
 
   const loadOne = useCallback(
-    (img: TodoImage, signal: AbortSignal) => {
+    (img: TodoImage) => {
+      inFlightRef.current.get(img.id)?.abort();
+      const ac = new AbortController();
+      inFlightRef.current.set(img.id, ac);
       setEntries((prev) => ({ ...prev, [img.id]: { state: "loading" } }));
-      void readTaskImageBlob(taskId, img.id, { manager, rawUrl: img.url, signal, owner })
+      void readTaskImageBlob(taskId, img.id, { manager, rawUrl: img.url, signal: ac.signal, owner })
         .then((blob) => {
-          if (signal.aborted || credentialOwner() !== owner) return;
+          if (inFlightRef.current.get(img.id) === ac) inFlightRef.current.delete(img.id);
+          if (ac.signal.aborted || credentialOwner() !== owner) return;
           const prevUrl = urlsRef.current.get(img.id);
           if (prevUrl) URL.revokeObjectURL(prevUrl);
           const url = URL.createObjectURL(blob);
@@ -235,26 +240,73 @@ function TaskImagesStrip({
           setEntries((prev) => ({ ...prev, [img.id]: { state: "ready", url } }));
         })
         .catch(() => {
-          if (signal.aborted || credentialOwner() !== owner) return;
+          if (inFlightRef.current.get(img.id) === ac) inFlightRef.current.delete(img.id);
+          if (ac.signal.aborted || credentialOwner() !== owner) return;
           setEntries((prev) => ({ ...prev, [img.id]: { state: "failed" } }));
         });
     },
     [taskId, manager, owner],
   );
 
+  // Revoke object URLs and abort in-flight downloads only on (owner, manager, taskId) change or unmount.
   useEffect(() => {
-    const ac = new AbortController();
-    const tokenSnapshot = getToken();
-    void tokenSnapshot;
     const urls = urlsRef.current;
-    for (const img of valid) {
-      if (!urls.has(img.id)) loadOne(img, ac.signal);
-    }
+    const inFlight = inFlightRef.current;
+    setEntries({});
+    setOpenId(undefined);
     return () => {
-      ac.abort();
+      inFlight.forEach((ac) => ac.abort());
+      inFlight.clear();
       urls.forEach((u) => URL.revokeObjectURL(u));
       urls.clear();
     };
+  }, [scope]);
+
+  // Incrementally sync attachments across detail reloads without revoking already-loaded blob URLs.
+  useEffect(() => {
+    const tokenSnapshot = getToken();
+    void tokenSnapshot;
+    const urls = urlsRef.current;
+    const inFlight = inFlightRef.current;
+    const validIds = new Set(valid.map((img) => img.id));
+    const removed: string[] = [];
+
+    for (const [id, ac] of inFlight) {
+      if (!validIds.has(id)) {
+        ac.abort();
+        inFlight.delete(id);
+        removed.push(id);
+      }
+    }
+    for (const [id, url] of urls) {
+      if (!validIds.has(id)) {
+        URL.revokeObjectURL(url);
+        urls.delete(id);
+        removed.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      const removedSet = new Set(removed);
+      setEntries((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (removedSet.has(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setOpenId((cur) => (cur && removedSet.has(cur) ? undefined : cur));
+    }
+
+    for (const img of valid) {
+      if (!urls.has(img.id) && !inFlight.has(img.id)) {
+        loadOne(img);
+      }
+    }
   }, [scope, valid, loadOne]);
 
   if (!valid.length) return null;
@@ -290,7 +342,7 @@ function TaskImagesStrip({
               key={img.id}
               tone="quiet"
               icon="retry"
-              onClick={() => loadOne(img, new AbortController().signal)}
+              onClick={() => loadOne(img)}
             >
               {t("tasks-core.image_retry", { name })}
             </Button>
@@ -399,6 +451,7 @@ export function TaskDetailView({
           if (!prev) return null;
           if (isTerminalTaskPhase(fetched.task.phase)) return null;
           if (fetchedReviewAt && !sameInstant(fetchedReviewAt, prev.reviewAt)) return null;
+          if (fetched.task.decision_review && !fetched.task.decision_review.dismissal_id) return null;
           return prev;
         });
         setCachedTaskDetail(fetched.task.manager || effectiveManager, taskId, fetched);
@@ -549,9 +602,22 @@ export function TaskDetailView({
 
   // Loop 3: Ask & Decision interactions
   const ask = task ? openAsk({ ask: task.ask ?? undefined }) : undefined;
-  const options = ask ? askOptions(ask) : [];
-  const takeKind = ask ? askTake(ask) : undefined;
-  const decisionAskId = ask?.asked_at ? `todo:decision@${ask.asked_at}` : undefined;
+  const currentReviewAt = taskDecisionReviewAt(task);
+  const serverDismissal =
+    task?.decision_review?.dismissal_id &&
+    (!currentReviewAt || sameInstant(task.decision_review.review_at, currentReviewAt))
+      ? { dismissalId: task.decision_review.dismissal_id, reviewAt: task.decision_review.review_at }
+      : null;
+  const localDismissal =
+    dismissReceipt && (!currentReviewAt || sameInstant(dismissReceipt.reviewAt, currentReviewAt))
+      ? dismissReceipt
+      : null;
+  const activeDismissal = serverDismissal ?? localDismissal;
+  const decisionIsDismissed = Boolean(activeDismissal && ask?.outcome === "decide");
+  const visibleAsk = decisionIsDismissed ? undefined : ask;
+  const options = visibleAsk ? askOptions(visibleAsk) : [];
+  const takeKind = visibleAsk ? askTake(visibleAsk) : undefined;
+  const decisionAskId = visibleAsk?.asked_at ? `todo:decision@${visibleAsk.asked_at}` : undefined;
 
   const answerAskOption = (option: string) => {
     if (!task || !ask || !canWrite) return;
@@ -616,7 +682,20 @@ export function TaskDetailView({
       const receipt = res.dismissal_id
         ? { dismissalId: res.dismissal_id, reviewAt: res.review_at || reviewAt }
         : null;
-      if (receipt) setDismissReceipt(receipt);
+      if (receipt) {
+        setDismissReceipt(receipt);
+        setDetail((cur) =>
+          cur && cur.task.id === dismissedTaskId
+            ? {
+                ...cur,
+                task: {
+                  ...cur.task,
+                  decision_review: { review_at: receipt.reviewAt, dismissal_id: receipt.dismissalId },
+                },
+              }
+            : cur,
+        );
+      }
       toast(
         t("tasks-core.ask_answered"),
         "ok",
@@ -626,8 +705,24 @@ export function TaskDetailView({
               run: async () => {
                 if (credentialOwner() !== dismissedOwner) return;
                 try {
-                  await undoDismissTaskDecision(dismissedTaskId, receipt.reviewAt, receipt.dismissalId, dismissedManager);
+                  const restored = await undoDismissTaskDecision(
+                    dismissedTaskId,
+                    receipt.reviewAt,
+                    receipt.dismissalId,
+                    dismissedManager,
+                  );
                   setDismissReceipt((cur) => (cur?.dismissalId === receipt.dismissalId ? null : cur));
+                  setDetail((cur) =>
+                    cur && cur.task.id === dismissedTaskId
+                      ? {
+                          ...cur,
+                          task: {
+                            ...cur.task,
+                            decision_review: { review_at: restored.review_at || receipt.reviewAt },
+                          },
+                        }
+                      : cur,
+                  );
                   onMutated?.();
                   reload();
                 } catch (err) {
@@ -645,11 +740,23 @@ export function TaskDetailView({
   };
 
   const handleUndoDismiss = () => {
-    if (!task || !dismissReceipt || !canWrite) return;
-    const receipt = dismissReceipt;
+    if (!task || !activeDismissal || !canWrite) return;
+    const receipt = activeDismissal;
+    const undoneTaskId = task.id;
     void runAction("undo-dismiss", async () => {
-      await undoDismissTaskDecision(task.id, receipt.reviewAt, receipt.dismissalId, targetManager);
+      const restored = await undoDismissTaskDecision(undoneTaskId, receipt.reviewAt, receipt.dismissalId, targetManager);
       setDismissReceipt((cur) => (cur?.dismissalId === receipt.dismissalId ? null : cur));
+      setDetail((cur) =>
+        cur && cur.task.id === undoneTaskId
+          ? {
+              ...cur,
+              task: {
+                ...cur.task,
+                decision_review: { review_at: restored.review_at || receipt.reviewAt },
+              },
+            }
+          : cur,
+      );
       onMutated?.();
       reload();
     });
@@ -1039,28 +1146,32 @@ export function TaskDetailView({
           )}
 
           {/* Loop 3 (part B): Needs-you Ask / Decision interaction card */}
-          {(ask || dismissReceipt) && (
-            <section className="tasks-core-card flex flex-col gap-3" data-emphasis="attention" data-testid="task-ask-card">
+          {(visibleAsk || activeDismissal) && (
+            <section
+              className="tasks-core-card flex flex-col gap-3"
+              data-emphasis={visibleAsk ? "attention" : undefined}
+              data-testid="task-ask-card"
+            >
               <div className="tasks-core-section-title mb-0">
-                <span className="flex items-center gap-1.5 text-attention">
+                <span className={cx("flex items-center gap-1.5", visibleAsk ? "text-attention" : "text-ink-2")}>
                   <Icon name="hand" size={14} />
-                  {t("tasks-core.section_ask")}
+                  {visibleAsk ? t("tasks-core.section_ask") : t("tasks-core.ask_dismissed_label")}
                 </span>
-                {dismissReceipt && canWrite && (
+                {activeDismissal && canWrite && (
                   <Button tone="quiet" size="sm" busy={busyAction === "undo-dismiss"} onClick={handleUndoDismiss}>
                     {t("tasks-core.ask_undo_dismiss")}
                   </Button>
                 )}
               </div>
 
-              {ask && (
+              {visibleAsk && (
                 <>
-                  <p className="text-[13.5px] font-medium text-ink [overflow-wrap:anywhere]">{ask.verdict}</p>
+                  <p className="text-[13.5px] font-medium text-ink [overflow-wrap:anywhere]">{visibleAsk.verdict}</p>
 
                   {options.length > 0 ? (
                     <div className="flex flex-wrap gap-2">
                       {options.map((opt) => {
-                        const isRec = Boolean(ask.recommend && opt.label === ask.recommend);
+                        const isRec = Boolean(visibleAsk.recommend && opt.label === visibleAsk.recommend);
                         return (
                           <Button
                             key={opt.label}
@@ -1090,7 +1201,7 @@ export function TaskDetailView({
                     </div>
                   ) : null}
 
-                  {ask.outcome === "decide" && canWrite && (
+                  {visibleAsk.outcome === "decide" && canWrite && (
                     <>
                       <div className="flex flex-wrap gap-1.5">
                         <Button tone="quiet" size="sm" busy={busyAction === "resp:decide_yourself"} onClick={() => answerAskResponse("decide_yourself")}>

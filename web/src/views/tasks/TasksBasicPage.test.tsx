@@ -492,10 +492,16 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelector('[data-testid="task-detail-deleted"]')).not.toBeNull();
   });
 
-  it("sends review_at on decision dismiss, keeps Undo reachable across reload, and sends review_at + dismissal_id on Undo", async () => {
+  it("hides dismissed decide asks using durable decision_review across reload and cold-open, and restores on Undo", async () => {
     const calls: { method: string; url: string; body: unknown }[] = [];
     let dismissed = false;
     const reviewAt = "2026-12-01T09:59:30Z";
+    const askPayload = {
+      verdict: "Approve the flat /tasks release scope?",
+      outcome: "decide",
+      asked_at: "2026-12-01T10:00:00Z",
+      options: [{ label: "Ship flat core" }, { label: "Hold for review" }],
+    };
 
     vi.stubGlobal(
       "fetch",
@@ -517,6 +523,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
           return json({ review_at: reviewAt });
         }
         if (url.endsWith("/tasks/todo_dismiss")) {
+          // Real manager keeps returning `ask` after dismiss; durable dismissal is signaled by `decision_review.dismissal_id`.
           return json(
             makeRichDetail({
               id: "todo_dismiss",
@@ -525,14 +532,10 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
                 state: "needs_user",
                 reviews: [{ at: reviewAt, verdict: "needs_user", note: "Pick rollout scope" }],
               },
-              ask: dismissed
-                ? null
-                : {
-                    verdict: "Approve the flat /tasks release scope?",
-                    outcome: "decide",
-                    asked_at: "2026-12-01T10:00:00Z",
-                    options: [{ label: "Ship flat core" }],
-                  },
+              ask: askPayload,
+              decision_review: dismissed
+                ? { review_at: reviewAt, dismissal_id: "dismiss_receipt_1" }
+                : { review_at: reviewAt },
             }),
           );
         }
@@ -546,7 +549,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     act(() => root.render(<TaskDetailView taskId="todo_dismiss" manager="team-mgr" />));
     await flush();
 
-    // Dismiss decision -> must send review_at from supervision review round (not asked_at key)
+    // Dismiss decision -> sends review_at from supervision review round (not asked_at key).
     const dismissBtn = [...host.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === t("tasks-core.ask_dismiss"),
     )!;
@@ -557,38 +560,110 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const dismissCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/tasks/todo_dismiss/decision-dismiss");
     expect(dismissCall?.body).toEqual({ review_at: reviewAt });
 
-    // Even after the post-dismiss detail reload (which clears ask), the inline Undo button remains reachable.
-    const undoBtn = [...host.querySelectorAll("button")].find(
+    // Even though the real manager keeps returning `ask`, the interactive decision options are hidden and Undo stays reachable.
+    expect(host.textContent).not.toContain("Approve the flat /tasks release scope?");
+    expect(host.textContent).not.toContain("Ship flat core");
+    expect(host.textContent).toContain(t("tasks-core.ask_dismissed_label"));
+    expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
+    ).toBeTruthy();
+
+    // Switch away to another task and cold-open back (no in-memory dismissReceipt): durable decision_review still hides ask and offers Undo.
+    act(() => root.render(<TaskDetailView taskId="todo_other" manager="team-mgr" />));
+    await flush();
+    expect(
+      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
+    ).toBeUndefined();
+
+    clearTaskCache();
+    act(() => root.render(<TaskDetailView taskId="todo_dismiss" manager="team-mgr" />));
+    await flush();
+    expect(host.textContent).not.toContain("Approve the flat /tasks release scope?");
+    const coldUndoBtn = [...host.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss"),
     )!;
-    expect(undoBtn).toBeTruthy();
+    expect(coldUndoBtn).toBeTruthy();
 
-    // Clicking Undo sends both review_at and dismissal_id and restores the ask.
-    act(() => undoBtn.click());
+    // Clicking Undo sends both review_at and dismissal_id and makes the decision ask interactive again.
+    act(() => coldUndoBtn.click());
     await flush();
 
     const undoCall = calls.find(
       (c) => c.method === "POST" && c.url === "/api/v1/tasks/todo_dismiss/decision-undo-dismiss",
     );
     expect(undoCall?.body).toEqual({ review_at: reviewAt, dismissal_id: "dismiss_receipt_1" });
+    expect(host.textContent).toContain("Approve the flat /tasks release scope?");
+    expect(host.textContent).toContain("Ship flat core");
     expect(
       [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
     ).toBeUndefined();
+  });
 
-    // Dismiss again, then switch to a different taskId -> receipt must reset on task change.
-    const dismissBtn2 = [...host.querySelectorAll("button")].find(
-      (b) => b.textContent?.trim() === t("tasks-core.ask_dismiss"),
-    )!;
-    act(() => dismissBtn2.click());
-    await flush();
-    expect(
-      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
-    ).toBeTruthy();
+  it("keeps task image blob URLs alive across detail reloads and revokes only on unmount", async () => {
+    let imageFetches = 0;
+    const revokeSpy = vi.fn();
+    URL.revokeObjectURL = revokeSpy;
 
-    act(() => root.render(<TaskDetailView taskId="todo_other" manager="team-mgr" />));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/images/img_1")) {
+          imageFetches++;
+          return Promise.resolve(new Response(new Blob(["png-bytes"], { type: "image/png" }), { status: 200 }));
+        }
+        if (url.endsWith("/timeline")) {
+          return json({ id: "todo_img_stable", manager: "team-mgr", events: [] });
+        }
+        if (url.endsWith("/quiet") && init?.method === "PUT") {
+          return json({
+            task: {
+              id: "todo_img_stable",
+              manager: "team-mgr",
+              title: "Image stability task",
+              notes: "",
+              created_at: "2026-12-01T08:00:00Z",
+              updated_at: "2026-12-01T10:35:00Z",
+              quiet: true,
+            },
+          });
+        }
+        return json(
+          makeRichDetail({
+            id: "todo_img_stable",
+            title: "Image stability task",
+            images: [
+              {
+                id: "img_1",
+                mime: "image/png",
+                width: 400,
+                height: 300,
+                url: "/api/v1/tasks/todo_img_stable/images/img_1?manager=team-mgr",
+                name: "mockup.png",
+              },
+            ],
+          }),
+        );
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_img_stable" manager="team-mgr" />));
     await flush();
-    expect(
-      [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.ask_undo_dismiss")),
-    ).toBeUndefined();
+
+    expect(imageFetches).toBe(1);
+    expect(revokeSpy).toHaveBeenCalledTimes(0);
+
+    // Triggering a mutation reloads detail with a new images array reference; existing blob URL must NOT be revoked or re-fetched.
+    const quietBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_quiet_on")))!;
+    act(() => quietBtn.click());
+    await flush();
+
+    expect(imageFetches).toBe(1);
+    expect(revokeSpy).toHaveBeenCalledTimes(0);
+
+    // Unmounting releases the object URL cleanly.
+    act(() => root.unmount());
+    expect(revokeSpy).toHaveBeenCalledTimes(1);
+    root = createRoot(host);
   });
 });

@@ -296,6 +296,7 @@ export interface TaskDetailRow extends TaskSummary {
   brief?: TaskBrief | null;
   supervision?: Supervision | null;
   ask?: TodoAsk | null;
+  decision_review?: TaskDecisionDismissalReply | null;
   delivery?: TodoDelivery | null;
   check?: TodoCheck | null;
   result_report?: TaskResultReport | null;
