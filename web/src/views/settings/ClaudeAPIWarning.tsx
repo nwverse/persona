@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { t } from "../../i18n";
 import { api } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 
@@ -13,7 +14,7 @@ export function useClaudeAPIWarning(input: object | null, manager?: string) {
    method: "POST", json: JSON.parse(key), signal: controller.signal,
    headers: manager ? { [MANAGER_HEADER]: manager } : undefined,
   }).then((r) => { if (!controller.signal.aborted) setResult({ key, warning: r.api_warning ?? "", ready: true }); })
-   .catch(() => { if (!controller.signal.aborted) setResult({ key, warning: "", ready: false }); });
+   .catch(() => { if (!controller.signal.aborted) setResult({ key, warning: t("settings-modelconfiguration.claude_api_preview_unavailable"), ready: true }); });
   return () => controller.abort();
  }, [key, manager]);
  return { ...(result.key === key ? result : { warning: "", ready: key === "null" }), loaded: result.ready };
