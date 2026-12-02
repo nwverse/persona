@@ -372,3 +372,144 @@ func TestRexEventChange(t *testing.T) {
 		}
 	}
 }
+
+func TestRexHostRememberSessionOfConcurrentRace(t *testing.T) {
+	f := &fakeRex{ls: `{"sessions":[]}`}
+	h := New(f.client())
+	ctx := context.Background()
+
+	done := make(chan struct{})
+	var writers sync.WaitGroup
+	for w := range 4 {
+		writers.Add(1)
+		go func(w int) {
+			defer writers.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+					h.remember("session:new", fmt.Sprintf("window:w-%d-%d", w, i%64), fmt.Sprintf("block:b-%d-%d", w, i%64))
+				}
+			}
+		}(w)
+	}
+
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for range 200 {
+				_, _ = h.sessionOf(ctx, "block:missing")
+			}
+		}()
+	}
+	readers.Wait()
+	close(done)
+	writers.Wait()
+}
+
+func TestRexHostRememberInvalidatesStaleViewAndPreservesMappingAcrossInflightLook(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("create invalidates cached view for Agent", func(t *testing.T) {
+		f := sampleRex()
+		h := New(f.client())
+		if _, err := h.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// After CreateSlot adds block:tab2, Rex reports it in session.view and block process.
+		f.mu.Lock()
+		f.views["session:s1"] = `{"revision":2,"session_id":"session:s1","label":"workspace-1","active_window_id":"window:tab2","windows":[
+			{"window_id":"window:w1","label":"Window 1","focused_block_id":"block:b1","layers":[
+				{"layer_id":"layer:l1","kind":"tiled","blocks":[
+					{"block_id":"block:b1","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
+				]}
+			]},
+			{"window_id":"window:tab2","label":"tests","focused_block_id":"block:tab2","layers":[
+				{"layer_id":"layer:l3","kind":"tiled","blocks":[
+					{"block_id":"block:tab2","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
+				]}
+			]}
+		]}`
+		f.procs["block:tab2"] = `{"foreground":{"pid":501,"name":"claude","argv0":"claude","cwd":"/tmp/demo"}}`
+		f.titles["block:tab2"] = `{"title":"tests"}`
+		f.mu.Unlock()
+
+		slot, err := h.CreateSlot(ctx, "session:s1", "/tmp/demo", "tests")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := h.Agent(ctx, slot.Pane)
+		if err != nil {
+			t.Fatalf("Agent right after CreateSlot failed: %v", err)
+		}
+		if a.PaneID != "rex:block:tab2" || a.Agent != "claude" {
+			t.Fatalf("Agent = %+v, want rex:block:tab2 claude", a)
+		}
+	})
+
+	t.Run("inflight look does not discard newer remembered mapping or cache stale view", func(t *testing.T) {
+		f := sampleRex()
+		inLook := make(chan struct{})
+		releaseLook := make(chan struct{})
+		var gateOnce sync.Once
+		client := rexcli.NewWith(func() string { return "rex" }, func(ctx context.Context, bin string, stdin []byte, args ...string) ([]byte, error) {
+			if slices.Contains(args, "session.view") {
+				gateOnce.Do(func() {
+					close(inLook)
+					<-releaseLook
+				})
+			}
+			return f.run(ctx, bin, stdin, args...)
+		})
+		h := New(client)
+
+		snapDone := make(chan error, 1)
+		go func() {
+			_, err := h.Snapshot(ctx)
+			snapDone <- err
+		}()
+		<-inLook
+
+		cr, err := h.CreateSpace(ctx, "/tmp/demo", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.ls = `{"sessions":[{"session_id":"session:s1","label":"workspace-1"},{"session_id":"session:new","label":"demo"}]}`
+		f.views["session:new"] = `{"revision":1,"session_id":"session:new","label":"demo","active_window_id":"window:new","windows":[
+			{"window_id":"window:new","label":"Window 1","focused_block_id":"block:new","layers":[
+				{"layer_id":"layer:new","kind":"tiled","blocks":[
+					{"block_id":"block:new","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}
+				]}
+			]}
+		]}`
+		f.procs["block:new"] = `{"foreground":{"pid":601,"name":"claude","argv0":"claude","cwd":"/tmp/demo"}}`
+		f.titles["block:new"] = `{"title":"demo"}`
+		f.mu.Unlock()
+
+		close(releaseLook)
+		if err := <-snapDone; err != nil {
+			t.Fatal(err)
+		}
+
+		lsBefore := len(f.calledMethod("ls"))
+		if err := h.Run(ctx, cr.Pane, "echo hi"); err != nil {
+			t.Fatalf("Run after inflight look: %v", err)
+		}
+		if got := len(f.calledMethod("ls")); got != lsBefore {
+			t.Fatalf("Run triggered %d extra ls call(s); remembered mapping was lost", got-lsBefore)
+		}
+
+		a, err := h.Agent(ctx, cr.Pane)
+		if err != nil {
+			t.Fatalf("Agent after inflight look failed: %v", err)
+		}
+		if a.PaneID != "rex:block:new" || a.Agent != "claude" {
+			t.Fatalf("Agent = %+v, want rex:block:new claude", a)
+		}
+	})
+}
