@@ -26,6 +26,25 @@ test("an external pairing link cannot hand a token to a different origin", () =>
   assert.equal(appPairingURL(hub, "https://hub.example/?token=jp_example"), undefined);
 });
 
+test("appPairingURL accepts trailing-slash pair links and rejects extra paths or raw control characters", () => {
+  assert.equal(
+    appPairingURL(hub, "persona://pair/?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_slash"),
+    "https://hub.example/persona/?token=jp_slash",
+  );
+  assert.equal(
+    appPairingURL(hub, "persona://pair/extra?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_extra"),
+    undefined,
+  );
+  assert.equal(
+    appPairingURL(hub, "persona://pair?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_ctrl\n"),
+    undefined,
+  );
+  assert.equal(
+    appPairingURL(hub, "persona://pair?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_ctrl\r"),
+    undefined,
+  );
+});
+
 test("the Windows overlay is a visible local asset", () => {
   assert.ok(NEEDS_YOU_OVERLAY.startsWith("data:image/svg+xml;base64,"));
   const svg = Buffer.from(NEEDS_YOU_OVERLAY.split(",")[1]!, "base64").toString("utf8");
