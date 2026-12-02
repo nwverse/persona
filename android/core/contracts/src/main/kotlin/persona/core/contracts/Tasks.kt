@@ -16,6 +16,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.generated.TodoDecisionOption
+import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoSummary
 import persona.core.contracts.generated.TodoWait
 
@@ -274,6 +275,10 @@ data class Todo(
     val after: List<String> = emptyList(),
     /** Unmet prerequisite piece ids for a strict piece (`prerequisite_blockers` on the wire); null when absent. */
     @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<String>? = null,
+    /** When the owner last restored this to-do from Inactive on the hub (`restored_at`); null on older hubs. */
+    @WireTime @SerialName("restored_at") val restoredAt: String? = null,
+    /** Until when the owner deferred this to-do into Someday (`someday_until`); null otherwise or on older hubs. */
+    @WireTime @SerialName("someday_until") val somedayUntil: String? = null,
     /** Server-computed view summary (`view` on GET /api/v1/todos); null from older hubs or without `todo_view`. */
     val view: TodoSummary? = null,
 ) {
@@ -568,9 +573,13 @@ data class TodosResponse(val todos: List<Todo> = emptyList())
  * Uses the generated serializer so the whole payload is never materialized into a `JsonObject` DOM;
  * each [Todo] element still decodes through [TodoSerializer].
  */
+/** Hub hello capability announcing every manager attaches server-authoritative `view` and `counts` to to-do reads. */
+const val TODO_VIEW_FEATURE = "todo_view"
+
 @Serializable
 data class TodosPageResponse(
     val todos: List<Todo> = emptyList(),
+    val counts: TodoCounts? = null,
     @SerialName("next_cursor") val nextCursor: String? = null,
     @SerialName("has_more") val hasMore: Boolean? = null,
 )

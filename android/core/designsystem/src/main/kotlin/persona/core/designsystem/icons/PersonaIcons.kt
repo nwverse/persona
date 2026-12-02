@@ -120,7 +120,7 @@ object PersonaIcons {
     val filter: PhIcon get() = PhIcons.FunnelSimple
     /** SF Symbol `line.3.horizontal.decrease.circle.fill`. */
     val filterActive: PhIcon get() = PhIcons.FunnelSimple
-    /** Stable structural list order (`sort: "structural"`). */
+    /** SF Symbol `list.bullet`. */
     val fixedOrder: PhIcon get() = PhIcons.List
     /** SF Symbol `folder`. */
     val folder: PhIcon get() = PhIcons.Folder
