@@ -4,57 +4,44 @@ import UIKit
 import PersonaWire
 
 /// How wide each column of a Markdown table is drawn. MarkdownUI lays a table out as a Grid, every column as wide as
-/// its widest cell; in a reply that ran a long Chinese column off the screen with nothing saying it scrolls. Columns
-/// keep their natural width when the table fits; otherwise the short ones (#, names) keep theirs and the long ones
-/// share what is left and wrap; only when even that does not fit does the table scroll, each column capped.
+/// its widest cell; in a reply that ran a long Chinese column off the screen with nothing saying it scrolls. A table that
+/// fits draws each column at least as wide as its longest piece that cannot wrap and at most as wide as its widest cell
+/// on one line, and the Grid shares the width it gets between them in the same layout, the way a stack shares it: the
+/// short columns (#, names) keep their width and the long ones share what is left and wrap. Only when even the narrowest
+/// columns do not fit does the table scroll, each column then fixed at its one-line width, capped.
+///
+/// Nothing here depends on the width a table had in an earlier layout (#21184): the columns are worked out from the
+/// table's words alone, and the width they share is the one the Grid is offered. When the columns waited for the width
+/// to come back from a first layout, the table inside its sideways scroll view kept the size it measured then: on a
+/// phone, a table drawn at the wrong widths ran off the right edge and was cut under a row.
 nonisolated struct TablePlan: Equatable {
-    /// The text width of each column.
-    var widths: [CGFloat]
+    /// The text width of each column, at least and at most (equal when the table scrolls).
+    var minimum: [CGFloat]
+    var maximum: [CGFloat]
     var scrolls: Bool
 
     /// A column's width when the table has to scroll anyway: long text wraps there.
     static let scrollCap: CGFloat = 220
+    /// A cell's horizontal padding, both sides, and the rule between two cells.
+    static let cellPadding: CGFloat = 16
+    static let border: CGFloat = 1
+
+    /// What a table of `columns` columns takes beside its words: the cells' padding and rules, and the outer ones.
+    static func chrome(columns: Int) -> CGFloat {
+        CGFloat(columns) * (cellPadding + border) + border * 3
+    }
 
     /// natural: each column's widest cell on one line; minimum: its longest piece that cannot wrap. available: the
-    /// width for the columns' text (the cells' padding and borders already taken off).
-    static func fit(natural: [CGFloat], minimum: [CGFloat], available: CGFloat) -> TablePlan {
+    /// width for the columns' text (the cells' padding and borders already taken off), nil when not known yet (the table
+    /// fits until it is).
+    static func fit(natural: [CGFloat], minimum: [CGFloat], available: CGFloat?) -> TablePlan {
         let n = natural.count
-        guard n > 0 else { return TablePlan(widths: [], scrolls: false) }
         let mins = (0..<n).map { min(minimum[$0], natural[$0]) }
-        if natural.reduce(0, +) <= available { return TablePlan(widths: natural, scrolls: false) }
-        if mins.reduce(0, +) > available {
-            return TablePlan(widths: (0..<n).map { max(mins[$0], min(natural[$0], scrollCap)) }, scrolls: true)
+        if let available, mins.reduce(0, +) > available {
+            let fixed = (0..<n).map { max(mins[$0], min(natural[$0], scrollCap)) }
+            return TablePlan(minimum: fixed, maximum: fixed, scrolls: true)
         }
-        // Water-filling: a column narrower than an even share of what is left keeps its natural width; the rest share
-        // the remainder in proportion to their natural widths, never under their minimum.
-        var widths = Array(repeating: CGFloat(0), count: n)
-        var open = Set(0..<n)
-        var room = available
-        var settled = true
-        while settled && !open.isEmpty {
-            settled = false
-            let share = room / CGFloat(open.count)
-            for c in open.sorted() where natural[c] <= share {
-                widths[c] = natural[c]
-                room -= natural[c]
-                open.remove(c)
-                settled = true
-            }
-        }
-        while !open.isEmpty {
-            let total = open.reduce(CGFloat(0)) { $0 + natural[$1] }
-            var pinned = false
-            for c in open.sorted() where room * natural[c] / total < mins[c] {
-                widths[c] = mins[c]
-                room -= mins[c]
-                open.remove(c)
-                pinned = true
-            }
-            if pinned { continue }
-            for c in open { widths[c] = (room * natural[c] / total).rounded(.down) }
-            open.removeAll()
-        }
-        return TablePlan(widths: widths, scrolls: false)
+        return TablePlan(minimum: mins, maximum: (0..<n).map { natural[$0] }, scrolls: false)
     }
 }
 
@@ -117,16 +104,17 @@ nonisolated enum MarkdownTableText {
         return []
     }
 
-    /// `**a**`, `` `b` ``, `[c](u)`, `<u>` → the words shown.
+    /// `**a**`, `` `b` ``, `[c](u)`, `<u>` → the words shown; `<br>` a line break, as MarkdownUI draws it.
     static func plain(_ s: String) -> String {
         var t = s.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
         t = t.replacingOccurrences(of: #"<(https?://[^>]*)>"#, with: "$1", options: .regularExpression)
         for m in ["**", "__", "`", "~~"] { t = t.replacingOccurrences(of: m, with: "") }
         return t
     }
 
     /// Natural and minimum widths per column at the cell font (`fontSize`, the header semibold, digits tabular as the
-    /// cells draw them), and the columns' alignments.
+    /// cells draw them), and the columns' alignments. A cell broken by `<br>` is as wide as its widest line.
     static func measure(_ markdown: String, fontSize: CGFloat) -> Measure {
         memo("\(fontSize)\n" + markdown) { _ in
             let rows = rows(markdown)
@@ -199,23 +187,27 @@ final class MarkdownTablePreparation {
 }
 
 extension EnvironmentValues {
-    /// The text width of each column of the table being drawn (`TablePlan`); empty until measured.
-    @Entry var tableColumnWidths: [CGFloat] = []
+    /// How wide each column of the table being drawn may be (`TablePlan`); nil outside a fitted table.
+    @Entry var tableColumns: TablePlan? = nil
     /// How each column of the table being drawn aligns its words (`MarkdownTableText.alignments`).
     @Entry var tableColumnAlignments: [TextAlignment] = []
 }
 
-/// The reply theme's table: fitted to the width it gets (`TablePlan`); when it still has to scroll, its right edge fades
-/// while there is more to see (accessibility id `table-more`).
+/// The reply theme's table, fitted to the width it gets (`TablePlan`). One that fits is drawn as it is, the Grid sharing
+/// the width between its columns in the same layout, as tall as its rows; one that cannot fit scrolls sideways, its
+/// columns fixed, and its right edge fades while there is more to see (accessibility id `table-more`).
 struct FittedTable: View {
     let config: BlockConfiguration
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = Theme.Level.body.size * 0.88 * Theme.Font.scale
-    @State private var available: CGFloat = 0
+    /// Whether it scrolls at the width it was last drawn at; nil before it has been drawn.
+    @State private var scrolls: Bool?
     @State private var atEnd = false
     @State private var preparation = MarkdownTablePreparation()
 
-    static let cellPadding: CGFloat = 16
-    static let border: CGFloat = 1
+    /// The width the last table was drawn at, for a new one's first layout: MarkdownUI makes a table anew whenever its
+    /// words change (a streamed reply's, every few characters), and a wide one would otherwise be drawn once as one that
+    /// fits before it scrolls.
+    private static var recentWidth: CGFloat?
 
     /// Its rules and rows' backgrounds (also the picture of it in a message being selected, `ReplyTable`).
     static func drawn(_ label: some View) -> some View {
@@ -229,54 +221,68 @@ struct FittedTable: View {
         let _ = PerfTrace.body("FittedTable")
         #endif
         let measure = preparation.measure(config.content, fontSize: fontSize)
-        let n = CGFloat(measure.natural.count)
-        let plan = available > 0
-            ? TablePlan.fit(natural: measure.natural, minimum: measure.minimum,
-                            available: available - n * (Self.cellPadding + Self.border) - Self.border * 3)
-            : nil
-        ScrollView(.horizontal, showsIndicators: false) {
-            Self.drawn(config.label)
-                .environment(\.tableColumnWidths, plan?.widths ?? [])
-                .environment(\.tableColumnAlignments, measure.alignments)
-                .liftTableSize() // its room in the text view over a lifted copy's words
+        let chrome = TablePlan.chrome(columns: measure.natural.count)
+        let scrollsAt = { (width: CGFloat) in
+            TablePlan.fit(natural: measure.natural, minimum: measure.minimum, available: width - chrome).scrolls
         }
-        // As tall as its rows, whatever height it is offered, as the theme's paragraphs are: a sideways scroll view takes
-        // less when offered less, and the table was cut under a row while the paragraph after it was drawn whole (#10012).
-        .fixedSize(horizontal: false, vertical: true)
-        .scrollDisabled(plan?.scrolls != true)
-        // What shows of it, not offset + container: on an iPad the chat's scroll views run on under the sidebar, inset
-        // by it, and the container leaves that out, so the fade stayed at the end (#5737).
-        .onScrollGeometryChange(for: Bool.self) { g in g.visibleRect.maxX >= g.contentSize.width - 4 } action: { _, end in
-            atEnd = end
-        }
-        .mask {
-            HStack(spacing: 0) {
-                Color.black
-                if plan?.scrolls == true && !atEnd {
-                    LinearGradient(colors: [.black, .black.opacity(0.15)], startPoint: .leading, endPoint: .trailing).scaledFrame(width: Theme.Size.wellL)
-                }
+        let plan = TablePlan.fit(natural: measure.natural, minimum: measure.minimum,
+                                 available: (scrolls ?? Self.recentWidth.map(scrollsAt) ?? false) ? 0 : nil)
+        let table = Self.drawn(config.label)
+            .environment(\.tableColumns, plan)
+            .environment(\.tableColumnAlignments, measure.alignments)
+            .liftTableSize() // its room in the text view over a lifted copy's words
+        Group {
+            if plan.scrolls {
+                // Its columns are fixed, so what the scroll view measured of it holds until its words change. As tall as its
+                // rows whatever height it is offered, as the theme's paragraphs are: a sideways scroll view takes less when
+                // offered less, and the table was cut under a row while the paragraph after it was drawn whole (#10012).
+                ScrollView(.horizontal, showsIndicators: false) { table }
+                    .fixedSize(horizontal: false, vertical: true)
+                    // What shows of it, not offset + container: on an iPad the chat's scroll views run on under the sidebar,
+                    // inset by it, and the container leaves that out, so the fade stayed at the end (#5737).
+                    .onScrollGeometryChange(for: Bool.self) { g in g.visibleRect.maxX >= g.contentSize.width - 4 } action: { _, end in
+                        atEnd = end
+                    }
+                    .mask {
+                        HStack(spacing: 0) {
+                            Color.black
+                            if !atEnd {
+                                LinearGradient(colors: [.black, .black.opacity(0.15)], startPoint: .leading, endPoint: .trailing).scaledFrame(width: Theme.Size.wellL)
+                            }
+                        }
+                    }
+                    .overlay(alignment: .trailing) {
+                        if !atEnd {
+                            Color.clear // the fade says it; this says it to VoiceOver (a chevron here sat on the last column's words)
+                                .scaledFrame(width: Theme.Size.wellL)
+                                .allowsHitTesting(false)
+                                .accessibilityElement()
+                                .accessibilityLabel("Table scrolls horizontally")
+                                .accessibilityIdentifier("table-more")
+                        }
+                    }
+            } else {
+                // No scroll view: one measures its content once and keeps that size while the width it shares changes,
+                // which cut a table that grew taller as its columns narrowed (#21184). As tall as its rows (#10012).
+                table
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .overlay(alignment: .trailing) {
-            if plan?.scrolls == true && !atEnd {
-                Color.clear // the fade says it; this says it to VoiceOver (a chevron here sat on the last column's words)
-                    .scaledFrame(width: Theme.Size.wellL)
-                    .allowsHitTesting(false)
-                    .accessibilityElement()
-                    .accessibilityLabel("Table scrolls horizontally")
-                    .accessibilityIdentifier("table-more")
-            }
+        // Both are as wide as they are offered: whether the narrowest columns fit, set only when that changes.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            Self.recentWidth = width
+            let now = scrollsAt(width)
+            if scrolls != now { scrolls = now }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
         .markdownMargin(top: 4, bottom: 12)
     }
-
 }
 
-/// A cell of `FittedTable`: as wide as its column's plan, wrapping inside it, its words aligned as the delimiter row
-/// says (`| --: |` trailing, `| :-: |` centered), digits tabular so the numbers in a column line up.
+/// A cell of `FittedTable`: within its column's bounds (`TablePlan`), wrapping inside them, its words aligned as the
+/// delimiter row says (`| --: |` trailing, `| :-: |` centered), digits tabular so the numbers in a column line up.
 struct FittedTableCell: View {
-    @Environment(\.tableColumnWidths) private var widths
+    @Environment(\.tableColumns) private var columns
     @Environment(\.tableColumnAlignments) private var alignments
     @Environment(\.replyTranslationEntry) private var translation
     let config: TableCellConfiguration
@@ -305,13 +311,15 @@ struct FittedTableCell: View {
         }
         let label = TranslatedCell(words: words, translation: translated ? translation : nil, content: config.content, alignment: horizontal)
         Group {
-            if config.column < widths.count {
-                label.frame(width: widths[config.column], alignment: place)
+            if let columns, config.column < columns.minimum.count {
+                // The Grid gives every cell of a column the same width between these: the column's whole width, so the
+                // cell aligns its words itself.
+                label.frame(minWidth: columns.minimum[config.column], maxWidth: columns.maximum[config.column], alignment: place)
             } else {
-                MaxWidthLayout(max: 280) { label } // before the table knows its width
+                MaxWidthLayout(max: 280) { label } // a table cell outside a fitted table
             }
         }
-        .padding(.horizontal, FittedTable.cellPadding / 2)
+        .padding(.horizontal, TablePlan.cellPadding / 2)
         .padding(.vertical, Theme.Space.sm)
     }
 }
