@@ -353,3 +353,166 @@ func TestGuestReplyFromAnotherSessionIsRefused(t *testing.T) {
 		t.Fatalf("the bound session's reply: %+v posts %v", res, *posts)
 	}
 }
+
+// Any replacement guest session (after a tool change, gone session, or 7-day expiry) must receive the full
+// first-turn rules and bot_group_reply instructions rather than the follow-up stub.
+func TestGuestReplacementSessionsReceiveFirstTurnRules(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, s *Service, now *time.Time) assistantwire.FeishuGuestTurn
+	}{
+		{
+			name: "tool_change",
+			setup: func(t *testing.T, s *Service, _ *time.Time) assistantwire.FeishuGuestTurn {
+				return guestTurn("bg_2", "oc_a", "om_1", "two", []string{"wiki_search", "docs_read"})
+			},
+		},
+		{
+			name: "gone_session",
+			setup: func(t *testing.T, s *Service, _ *time.Time) assistantwire.FeishuGuestTurn {
+				s.guests().gone = true
+				return guestTurn("bg_2", "oc_a", "om_1", "two", []string{"wiki_search"})
+			},
+		},
+		{
+			name: "expired_conversation",
+			setup: func(t *testing.T, s *Service, now *time.Time) assistantwire.FeishuGuestTurn {
+				*now = now.Add(guestConvKeepFor + time.Hour)
+				return guestTurn("bg_2", "oc_a", "om_1", "two", []string{"wiki_search"})
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := guestReady(t)
+			ctx := context.Background()
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			b := s.chat().t.guests()
+			b.mu.Lock()
+			b.now = func() time.Time { return now }
+			b.mu.Unlock()
+
+			if err := s.layer.Guest(ctx, guestTurn("bg_1", "oc_a", "om_1", "one", []string{"wiki_search"})); err != nil {
+				t.Fatal(err)
+			}
+			waitGuest(t, s)
+			s.chat().guestSetState("oc_a/om_1", guestStatePosted)
+
+			next := tc.setup(t, s, &now)
+			if err := s.layer.Guest(ctx, next); err != nil {
+				t.Fatal(err)
+			}
+			waitGuest(t, s)
+
+			starts := s.guests().starts
+			if len(starts) != 2 {
+				t.Fatalf("starts = %d, want 2: %+v", len(starts), starts)
+			}
+			if !strings.Contains(starts[1].text, "bot_group_reply") {
+				t.Fatalf("replacement session omitted first-turn rules:\n%s", starts[1].text)
+			}
+		})
+	}
+}
+
+// Binding a replacement session after guestConvKeepFor resets StartedAt so subsequent turns reuse the new session
+// instead of spawning a brand-new session on every message.
+func TestGuestExpiredConversationReusesReplacementSession(t *testing.T) {
+	s, _ := guestReady(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	b := s.chat().t.guests()
+	b.mu.Lock()
+	b.now = func() time.Time { return now }
+	b.mu.Unlock()
+
+	if err := s.layer.Guest(ctx, guestTurn("bg_1", "oc_a", "om_1", "one", nil)); err != nil {
+		t.Fatal(err)
+	}
+	waitGuest(t, s)
+	s.chat().guestSetState("oc_a/om_1", guestStatePosted)
+
+	now = now.Add(guestConvKeepFor + time.Hour)
+	if err := s.layer.Guest(ctx, guestTurn("bg_2", "oc_a", "om_1", "two", nil)); err != nil {
+		t.Fatal(err)
+	}
+	waitGuest(t, s)
+	s.chat().guestSetState("oc_a/om_1", guestStatePosted)
+
+	now = now.Add(time.Minute)
+	if err := s.layer.Guest(ctx, guestTurn("bg_3", "oc_a", "om_1", "three", nil)); err != nil {
+		t.Fatal(err)
+	}
+	waitGuest(t, s)
+
+	f := s.guests()
+	if len(f.starts) != 2 || len(f.sends) != 1 || f.sends[0].turn != "bg_3" {
+		t.Fatalf("starts %d sends %+v, want 2 starts and 1 send for bg_3", len(f.starts), f.sends)
+	}
+}
+
+// Taking over an expired accepted turn before GuestTick sweeps it detaches and retires the timed-out session:
+// the old session cannot post under the new turn even before StartGroupGuest finishes, and the new turn starts fresh.
+func TestGuestExpiredTurnTakeoverDetachesAndRetiresOldSession(t *testing.T) {
+	s, posts := guestReady(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	b := s.chat().t.guests()
+	b.mu.Lock()
+	b.now = func() time.Time { return now }
+	b.mu.Unlock()
+
+	if _, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_1"); err != nil {
+		t.Fatal(err)
+	}
+	s.chat().guestBind("oc_a/om_1", "m1", "sess_old", []string{"wiki_search"})
+
+	now = now.Add(guestTurnRunningFor + time.Minute)
+	busy, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_2")
+	if err != nil || busy {
+		t.Fatalf("guestBegin after timeout: busy=%v err=%v", busy, err)
+	}
+	r := guestRecord(t, s, "oc_a/om_1")
+	if r.Session != "" {
+		t.Fatalf("stale session remained bound after timeout takeover: %q", r.Session)
+	}
+	// Before the replacement session binds, a late reply from the timed-out session must be rejected,
+	// while an early reply from the newly started session must still be accepted under bg_2.
+	late, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "sess_old", botGroupReplyTool, json.RawMessage(`{"text":"late answer"}`))
+	if !own || !late.IsError || len(*posts) != 0 {
+		t.Fatalf("timed-out session posted under new turn: %+v posts %v", late, *posts)
+	}
+	fresh, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "sess_new", botGroupReplyTool, json.RawMessage(`{"text":"fresh answer"}`))
+	if !own || fresh.IsError || len(*posts) != 1 || (*posts)[0]["guest"] != "bg_2" {
+		t.Fatalf("fresh session reply failed: %+v posts %v", fresh, *posts)
+	}
+}
+
+// An unanswered turn swept by GuestTick also retires its old session so a late reply cannot sneak in while the next
+// turn's replacement session is still starting (r.Session == "").
+func TestGuestTickNoReplyRetiresOldSessionDuringNextStart(t *testing.T) {
+	s, posts := guestReady(t)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	b := s.chat().t.guests()
+	b.mu.Lock()
+	b.now = func() time.Time { return now }
+	b.mu.Unlock()
+
+	if _, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_1"); err != nil {
+		t.Fatal(err)
+	}
+	s.chat().guestBind("oc_a/om_1", "m1", "sess_old", nil)
+
+	now = now.Add(guestTurnRunningFor + time.Minute)
+	s.layer.GuestTick(ctx)
+
+	if busy, err := s.chat().guestBegin(ctx, "oc_a/om_1", "oc_a", "bg_2"); err != nil || busy {
+		t.Fatalf("guestBegin for bg_2: busy=%v err=%v", busy, err)
+	}
+	postsBefore := len(*posts)
+	late, own := s.layer.GuestToolCall(ctx, "oc_a/om_1", "sess_old", botGroupReplyTool, json.RawMessage(`{"text":"late answer"}`))
+	if !own || !late.IsError || len(*posts) != postsBefore {
+		t.Fatalf("retired session posted during replacement startup: %+v posts %v", late, *posts)
+	}
+}
