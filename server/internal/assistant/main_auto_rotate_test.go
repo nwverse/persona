@@ -155,7 +155,9 @@ func TestMainAutoRotateGates(t *testing.T) {
 		}},
 		{name: "folded approval before node update", turns: 100, setup: func(_ *testing.T, s *Service, row *proto.Session, _ time.Time) {
 			s.fleet.mu.Lock()
-			s.fleet.interactions["approval"] = &pending{ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side", FoldedUnder: row.SessionID, FoldedUnderMachineID: row.MachineID}}
+			s.fleet.interactions = map[string]*pending{
+				"approval": {ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side", FoldedUnder: row.SessionID, FoldedUnderMachineID: row.MachineID}},
+			}
 			s.fleet.mu.Unlock()
 		}},
 	} {
