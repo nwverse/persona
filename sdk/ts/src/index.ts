@@ -388,8 +388,17 @@ export function connect(prog: Program, write: Write) {
   let accepting = true;
   let shuttingDown: Promise<unknown[]> | undefined;
 
-  const own = <T>(record: Record<string, T> | undefined, key: unknown): T | undefined =>
-    record && typeof key === "string" && Object.hasOwn(record, key) ? record[key] : undefined;
+  const own = <T>(record: Record<string, T> | undefined, key: unknown): T | undefined => {
+    if (!record || typeof key !== "string") return undefined;
+    for (let cur: object | null = record; cur && cur !== Object.prototype; cur = Object.getPrototypeOf(cur)) {
+      const desc = Object.getOwnPropertyDescriptor(cur, key);
+      if (!desc) continue;
+      if (cur !== record && key === "constructor" && !desc.enumerable && typeof desc.value === "function"
+          && Object.getOwnPropertyDescriptor(desc.value, "prototype")?.value === cur) continue;
+      return record[key];
+    }
+    return undefined;
+  };
 
   async function request(method: string, params: any, rawFrame: string, signal?: AbortSignal): Promise<unknown> {
     if (method === "initialize") {
