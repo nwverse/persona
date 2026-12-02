@@ -597,6 +597,16 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if !taskAgentSettledIn(t, agents, c) { // as taskAgentsSettled read it: a done report's left-over shells do not hold it
 			return settleLater
 		}
+		if !c.Assistant && transientRateLimited(c) {
+			// Use the manager's current decision before the next fleet publish.
+			// An early task timer must not settle a retryable 429 as interrupted.
+			if e, ok := s.workEntry([2]string{c.MachineID, c.SessionID}); ok && sameTurn(c, e.TurnAt) {
+				c.Work = &e.Work
+			} else if c.ReadOnlyReason == "" && !c.HiddenByDirectory() && c.PendingInteractions == 0 &&
+				s.triageSwitches(ctx).transientOn() {
+				return settleLater
+			}
+		}
 		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.WakeAt != nil {
 			return settleLater // "Continue" goes by itself (agents_work.go): the receipt waits for how that ends
 		}
@@ -620,7 +630,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if proto.SilentTurnKind(kind) {
 			text = "" // the hub's own word on a turn with no output, from a look before (silent_turns.go): its items say it again
 		}
-		if text != "" && (cut.SessionID == "" || c.UpdatedAt.After(cut.UpdatedAt)) {
+		if (text != "" || transientRateLimited(c)) && (cut.SessionID == "" || c.UpdatedAt.After(cut.UpdatedAt)) {
 			cut = c
 			cut.TurnError, cut.TurnErrorKind = text, kind
 		}
@@ -734,6 +744,13 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		where := [2]string{cut.MachineID, cut.SessionID}
 		body := receiptBody{Title: t.Title, State: "interrupted", Summary: i18n.T(s.lang(cctx), "assistant-tasks.interrupted"), Machine: name,
 			Error: clip(strings.TrimSpace(cut.TurnError), 300)}
+		launcherRecovery := cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work)
+		if transientRateLimited(cut) {
+			body.Cause = causeRateLimited
+		}
+		if launcherRecovery {
+			body.Summary = rateLimitRecoveryText(s.lang(cctx))
+		}
 		s.appendInterrupted(cctx, t, SessionRef{MachineID: cut.MachineID, SessionID: cut.SessionID}, body, false)
 		if s.closedWhileRead(t.ID) {
 			return settleTaken
@@ -741,7 +758,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if read && silentTurn(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
 			return settleTaken
 		}
-		s.taskNotice(cctx, t, name, "interrupted", "", body.Error)
+		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
+			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery)
+		}
 		s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
 		return settleTaken
 	}
