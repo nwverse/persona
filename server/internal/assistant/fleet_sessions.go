@@ -142,9 +142,6 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.reconcileAgentSendReplyWaits(machine, list, now)
 	}
 	s.fleetKeep(machine, list, connected, unsure, before, reconnected)
-	for _, ref := range a2aIdleRefs {
-		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
-	}
 	cfg := s.settings(context.Background())
 	mainSession, mainMachine := cfg.Main, cfg.mainRouteMachine()
 	for _, sess := range list {
@@ -164,6 +161,9 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
 	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_presence.go, #6394)
+	for _, ref := range a2aIdleRefs {
+		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
+	}
 	s.sessionsChanged(machine)
 	s.searchWake() // the chat search index reads what changed (search_index.go)
 	s.historyWake()

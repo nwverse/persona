@@ -59,6 +59,7 @@
   "axis_runtime": "Engine",
   "axis_channel": "Channel",
   "axis_native": "Native sign-in",
+  "axis_direct_api": "{name} (Direct API)",
   "axis_runtime_other_channel": "The current channel doesn't serve this engine; choosing it switches channel",
   "axis_channel_not_runtime": "Not available for the current engine (serves {runtimes})",
   "axis_effort_not_model": "This model doesn't support this effort",

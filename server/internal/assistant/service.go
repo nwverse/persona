@@ -116,6 +116,7 @@ type Service struct {
 	machineHandoffWake chan struct{}
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
+	a2aWakes           a2aWakeBook
 	history            conversationHistoryBook
 	notifs             notificationBook
 	branches           branchBook

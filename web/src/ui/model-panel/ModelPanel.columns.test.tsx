@@ -363,13 +363,14 @@ describe("four independent dimensions (engine, channel, model, effort)", () => {
     const engines = option("runtime").map(name);
     expect(engines).toEqual(["Claude Code", "Codex", "Antigravity"]);
     for (const gateway of ["relaygate", "relaygate_api", "RelayGate Codex", "Antigravity (RelayGate)"]) expect(engines).not.toContain(gateway);
-    expect(option("channel").map(name)).toEqual(["原生登录", "RelayGate", "relaygate_api"]);
+    // the direct API launcher is its own channel and says so, never a second "relaygate"
+    expect(option("channel").map(name)).toEqual(["原生登录", "RelayGate", "RelayGate（直接 API）"]);
   });
 
   it("filters the others live and greys what doesn't fit with a reason, never hiding it", async () => {
     const onPick = await show();
     // Codex: relaygate_api serves only Claude Code, so it is greyed with why and can't be chosen
-    const api = option("channel").find((b) => name(b) === "relaygate_api")!;
+    const api = option("channel").find((b) => name(b) === "RelayGate（直接 API）")!;
     expect(api.getAttribute("aria-disabled")).toBe("true");
     expect(api.querySelector("[data-panel-axis-reason]")?.textContent).toContain("当前引擎不支持此渠道");
     act(() => api.click());
@@ -387,6 +388,60 @@ describe("four independent dimensions (engine, channel, model, effort)", () => {
     // engine Claude Code keeps the RelayGate channel (its route there), and relaygate_api becomes choosable
     act(() => option("runtime", "claude")[0].click());
     expect(rows().map((r) => r.dataset.panelRow)).toEqual(["model:relaygate\nopus"]);
-    expect(option("channel").find((b) => name(b) === "relaygate_api")!.hasAttribute("aria-disabled")).toBe(false);
+    expect(option("channel").find((b) => name(b) === "RelayGate（直接 API）")!.hasAttribute("aria-disabled")).toBe(false);
+  });
+});
+
+describe("the columns after a switch (live defects)", () => {
+  it("keeps the effort column filled with the new engine's default model when the one that runs isn't there", async () => {
+    await open();
+    expect(levels().length).toBeGreaterThan(0);
+    act(() => side("codex").click());
+    await flush();
+    // no hover, no pick: the effort column shows the new route's first model, not a blank column
+    expect(document.body.querySelector("[data-panel-levels]")!.textContent).toContain("GPT 5.5");
+    expect(levels().map((b) => b.dataset.panelLevel)).toEqual(["low", "medium", "high"]);
+    expect(levels().some((b) => b.disabled)).toBe(false);
+  });
+
+  it("never lets a greyed option's multi-line reason be squeezed: every column entry keeps its own height", async () => {
+    await open();
+    const entries = [...document.body.querySelectorAll<HTMLButtonElement>("[data-panel-axis-option], [data-panel-level]")];
+    expect(entries.length).toBeGreaterThan(0);
+    for (const b of entries) expect(b.classList.contains("shrink-0")).toBe(true);
+    for (const r of rows()) expect(r.classList.contains("shrink-0")).toBe(true);
+    // the engine column is wide enough for "Claude Code" with its check
+    expect(document.body.querySelector('[data-panel-axis="runtime"]')!.classList.contains("w-[160px]")).toBe(true);
+  });
+
+  it("lists one channel per gateway with launchers, hub routes, a direct API and Oh My Pi together", async () => {
+    const m = (id: string): PanelModel => ({ id, name: id, efforts: ["low", "high"] });
+    const providers: PanelProvider[] = [
+      { id: "claude", name: "Claude Code", engine: "claude", models: [m("opus")] },
+      { id: "codex", name: "Codex", engine: "codex", models: [m("gpt-5.5")] },
+      { id: "relaygate", name: "RelayGate", engine: "claude", models: [m("opus")] },
+      { id: "relaygate_api", name: "RelayGate", engine: "claude", models: [m("opus")] },
+      { id: "relaygate-codex", name: "RelayGate Codex", engine: "codex", models: [m("gpt-5.5")] },
+      { id: "execution:relaygate:claude", name: "RelayGate · Claude Code", engine: "claude", runtime: "claude", channel: "relaygate", models: [m("opus")] },
+      { id: "execution:relaygate:codex", name: "RelayGate · Codex", engine: "codex", runtime: "codex", channel: "relaygate", models: [m("gpt-5.5")] },
+      { id: "execution:relaygate:agy", name: "RelayGate · Antigravity", engine: "agy", runtime: "agy", channel: "relaygate", models: [m("gemini")] },
+      { id: "execution:relaygate:omp", name: "RelayGate · Oh My Pi", engine: "omp", runtime: "omp", channel: "relaygate", models: [m("opus")] },
+    ];
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={providers} state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }} scope="assistant" onPick={async () => true} />));
+    await flush();
+    const channels = [...document.body.querySelectorAll<HTMLButtonElement>('[data-panel-axis="channel"] [data-panel-axis-option]')].map(label);
+    expect(channels).toEqual(["原生登录", "RelayGate", "RelayGate（直接 API）"]);
+    // choosing the gateway on Claude Code opens the launcher, not the hub's route for it
+    const gateway = document.body.querySelector<HTMLButtonElement>('[data-panel-axis="channel"] [data-panel-axis-option="gw:relaygate"]')!;
+    act(() => gateway.click());
+    await flush();
+    expect(rows()[0]?.dataset.panelRow).toBe("model:relaygate\nopus");
+  });
+
+  it("says the effort in the default view's auto line, the model's default when the setup keeps none", async () => {
+    act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[codex]} state={{ current: { provider: "codex", model: "gpt-5.5" }, recommended: ["codex"] }} scope="assistant" onPick={async () => true} initialView="models" />));
+    await flush();
+    const auto = document.body.querySelector("[data-panel-auto-route]")!;
+    expect(auto.textContent).toContain("Codex · 原生登录 · GPT 5.5 · Medium");
   });
 });
