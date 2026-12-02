@@ -1839,7 +1839,11 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   Rows have two lines led by the Agent's mark (16 px, the launcher summaries too; the right side holds only effort and
   Fast) with hover-revealed Favorite and Customize; the model that runs has a static selected fill, no
   check. One row per model: a model listed once per thinking level (Antigravity) is one row named without the level,
-  its level at the right side and the levels on the effort control (#12315). A name has a tooltip only when cut
+  its level at the right side and the levels on the effort control (#12315). A provider's Default row (New Agent's, and
+  Claude Code's `default` entry in an Agent's and a Persona chat's panel on the web) reads **Follow launcher default**
+  (**Follow Agents setting** in New Agent, **Follow Model settings** in a Persona chat, where Model configuration names
+  the model it runs) with that model as its second line, which stays in the columns' one-line rows (#18970); Apple and
+  Android still list Claude Code's entry as "Default (recommended)". A name has a tooltip only when cut
   short. Four independent dimensions(four-dimension picker, `web/src/lib/route-axes.ts`): every picker opens on **model + effort**
   with the engine and channel matched for you and said in one line on top ("Auto: engine · channel · model · effort");
   **Engine & channel** unfolds them. At 768 px and wider that view is four columns (#12315,
