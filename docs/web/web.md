@@ -3704,8 +3704,15 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   image this browser can't read, or one too big even at low quality, is said in a line until dismissed. A photo made
   while another meeting begins still goes to its own meeting.
   The browser recognizes no text in a photo, unlike the phone (no `text`). Deleting stays on the phone.
-- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), and the
-  phone's meeting shown on the computer.
+- **Recorded elsewhere** (#21156; `meetings/Elsewhere.tsx`): while the page shows, it asks the hub every 30 seconds
+  which meetings some device records now (`GET /api/v1/recordings?now=1`: the hub decides, the recording module's
+  `recordings_now.go`) and lists each but this page's own recording above the quick start: a red dot, "Recording on
+  iPhone" (the device as a recording's detail names it), the meeting's name and how long it has run, and **Open** (its
+  knowledge page). **Start Meeting** asks first while one records ("Already recording on iPhone", **Start Anyway**), so
+  a meeting is not recorded twice by mistake. An older hub answers without `now`: nothing shows. Only on this page;
+  showing it on every page needs a hub event (a core change) and waits for the owner. Mock: `MOCK_RECORDING_NOW=<title>`.
+- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), and a
+  meeting recorded elsewhere shown on every page.
 
 ## On phones (#1996)
 
