@@ -173,16 +173,18 @@ struct ReplyBlockHeightTests {
         }
     }
 
-    /// One layout gets a table right (#21184): its columns share the width it is offered in that same layout, so it is as
-    /// tall then as once it has settled. The columns used to wait for the width to come back from a first layout, the
-    /// table drawn meanwhile at its one-line widths in a sideways scroll view that kept the size it measured then: on a
-    /// phone it ran off the right edge and was cut under a row, the heading after it drawn on its lower edge. A table
-    /// alone, so MarkdownUI's spacing between blocks (learned after a first layout too) is not in it.
+    /// One layout gets a table right (#21184): its columns share the width it is offered in that same layout, so a table
+    /// made anew where the last one was drawn (as MarkdownUI makes a streamed table every few characters) is as tall then
+    /// as once it has settled. The columns used to wait for the width to come back from a first layout, the table drawn
+    /// meanwhile at its one-line widths in a sideways scroll view that kept the size it measured then: on a phone it ran
+    /// off the right edge and was cut under a row, the heading after it drawn on its lower edge. A table alone, so
+    /// MarkdownUI's spacing between blocks (learned after a first layout too) is not in it.
     @Test func tableIsRightInItsFirstLayout() async throws {
         let rows = Self.table.components(separatedBy: "\n").filter { $0.hasPrefix("|") }.joined(separator: "\n")
         for text in [Self.fourColumns, rows] {
-            let first = firstLayoutHeight(text, width: Self.narrow)
             let settled = try await height(Shown(width: Self.narrow, text: text))
+            FittedTable.recentWidth = Self.narrow // the last table drawn, whatever other tests drew meanwhile
+            let first = firstLayoutHeight(text, width: Self.narrow)
             #expect(abs(first - settled) <= 1, "first layout \(first) pt, settled \(settled) pt")
         }
     }

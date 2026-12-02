@@ -1405,8 +1405,10 @@ Use an invalidation revision as the task key and handle the flag after completio
   MarkdownUI cmark-gfm autolinks stop only at whitespace, swallowing Chinese paragraphs after URLs (2026-10-30). Run all MarkdownUI text through
   `Links.markdown` (bare links become `<url>`): replies, plans, files, Lark messages, knowledge. `FilePaths` also stops at non-ASCII.
 - Reply tables must not grow by content (MarkdownUI Grid uses widest cells, sending long Chinese columns offscreen): `FittedTable` keeps each column
-  between its longest unbreakable piece and its one-line width and lets the Grid share the width it is offered, so short columns keep theirs and long
-  ones wrap; it scrolls horizontally only when even the narrowest columns do not fit, each column then fixed; right-edge fade hints at scrolling (`TablePlan`).
+  between a narrowest and its one-line width and lets the Grid share the width it is offered, so short columns keep theirs and long ones wrap. Where
+  there is room the narrowest keeps figures (`6,120 / 14,800`) and short lines whole and gives sentences five ems, so the sentences wrap and the
+  numbers do not (#21184: split at their spaces they read worse than the words); without it only the longest word stays whole, and only when even
+  that does not fit does it scroll horizontally, each column then fixed; right-edge fade hints at scrolling (`TablePlan`).
   - Never make a sideways `ScrollView`'s content depend on the scroll view's own width (#21184). The scroll view measures its content once per
     change of the content's inputs and keeps that size: content sized from state an `onGeometryChange` wrote, or by `containerRelativeFrame`, is
     measured at the previous width and settles only if another layout comes (a swiftc probe: the width went from 800 to 80 pt and the content kept

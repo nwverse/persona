@@ -5,10 +5,12 @@ import PersonaWire
 
 /// How wide each column of a Markdown table is drawn. MarkdownUI lays a table out as a Grid, every column as wide as
 /// its widest cell; in a reply that ran a long Chinese column off the screen with nothing saying it scrolls. A table that
-/// fits draws each column at least as wide as its longest piece that cannot wrap and at most as wide as its widest cell
-/// on one line, and the Grid shares the width it gets between them in the same layout, the way a stack shares it: the
-/// short columns (#, names) keep their width and the long ones share what is left and wrap. Only when even the narrowest
-/// columns do not fit does the table scroll, each column then fixed at its one-line width, capped.
+/// fits draws each column between a narrowest and its widest cell on one line, and the Grid shares the width it gets
+/// between them in the same layout, the way a stack shares it: the long columns share what is left and wrap. Where there
+/// is room, a column's narrowest keeps its figures (`6,120 / 14,800`) and short lines (`约 0.8 小时`) whole and leaves a
+/// column of sentences a few words' width, so the sentences wrap and the numbers do not; where there is not, only its
+/// longest word stays whole. Only when even that does not fit does the table scroll, each column then fixed at its
+/// one-line width, capped.
 ///
 /// Nothing here depends on the width a table had in an earlier layout (#21184): the columns are worked out from the
 /// table's words alone, and the width they share is the one the Grid is offered. When the columns waited for the width
@@ -31,17 +33,20 @@ nonisolated struct TablePlan: Equatable {
         CGFloat(columns) * (cellPadding + border) + border * 3
     }
 
-    /// natural: each column's widest cell on one line; minimum: its longest piece that cannot wrap. available: the
+    /// natural: each column's widest cell on one line; minimum: its longest piece that cannot wrap; whole: its widest
+    /// piece kept on one line where there is room (`MarkdownTableText.Measure.whole`; empty: the minimum). available: the
     /// width for the columns' text (the cells' padding and borders already taken off), nil when not known yet (the table
-    /// fits until it is).
-    static func fit(natural: [CGFloat], minimum: [CGFloat], available: CGFloat?) -> TablePlan {
+    /// fits until it is, its figures whole).
+    static func fit(natural: [CGFloat], minimum: [CGFloat], whole: [CGFloat] = [], available: CGFloat?) -> TablePlan {
         let n = natural.count
         let mins = (0..<n).map { min(minimum[$0], natural[$0]) }
-        if let available, mins.reduce(0, +) > available {
-            let fixed = (0..<n).map { max(mins[$0], min(natural[$0], scrollCap)) }
-            return TablePlan(minimum: fixed, maximum: fixed, scrolls: true)
-        }
-        return TablePlan(minimum: mins, maximum: (0..<n).map { natural[$0] }, scrolls: false)
+        let kept = (0..<n).map { min(max(whole.indices.contains($0) ? whole[$0] : 0, mins[$0]), natural[$0]) }
+        let widest = (0..<n).map { natural[$0] }
+        guard let available else { return TablePlan(minimum: kept, maximum: widest, scrolls: false) }
+        if kept.reduce(0, +) <= available { return TablePlan(minimum: kept, maximum: widest, scrolls: false) }
+        if mins.reduce(0, +) <= available { return TablePlan(minimum: mins, maximum: widest, scrolls: false) }
+        let fixed = (0..<n).map { max(mins[$0], min(natural[$0], scrollCap)) }
+        return TablePlan(minimum: fixed, maximum: fixed, scrolls: true)
     }
 }
 
@@ -50,9 +55,18 @@ nonisolated enum MarkdownTableText {
     struct Measure: Sendable {
         var natural: [CGFloat]
         var minimum: [CGFloat]
+        /// Each column's narrowest where there is room: its lines of figures (`6,120 / 14,800`, `0.5–1.5`, `40%`) and
+        /// lines no wider than `shortLine` ems (`约 0.8 小时`) whole, and a column of sentences at least `sentenceLine`
+        /// ems (or its widest cell), so it wraps into lines and not into single characters.
+        var whole: [CGFloat] = []
         /// Each column's alignment (`alignments`).
         var alignments: [TextAlignment] = []
     }
+
+    /// The widest line, in ems of the cell font, that is kept whole where there is room.
+    static let shortLine: CGFloat = 6
+    /// The narrowest a column of sentences is drawn where there is room, in ems: `第 3 部分 A-1042` wraps after `部分`.
+    static let sentenceLine: CGFloat = 5
 
     private static let memo = TextMemo<Measure>(limit: 200)
 
@@ -122,17 +136,34 @@ nonisolated enum MarkdownTableText {
             let body = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .regular)
             let head = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
             func width(_ s: String, _ f: UIFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: f]).width) + 2 }
-            var natural = Array(repeating: CGFloat(0), count: n), minimum = Array(repeating: CGFloat(0), count: n)
+            var natural = Array(repeating: CGFloat(0), count: n), minimum = natural, whole = natural
             for (r, row) in rows.enumerated() {
                 for (c, cell) in row.enumerated() where c < n {
                     let f = r == 0 ? head : body
                     natural[c] = max(natural[c], width(cell, f))
                     // What cannot wrap: a short header whole, else the longest ASCII word (CJK wraps between characters).
-                    let piece = r == 0 && cell.count <= 8 ? cell : longestWord(cell)
-                    minimum[c] = max(minimum[c], min(width(piece, f), 160))
+                    let header = r == 0 && cell.count <= 8
+                    let piece = min(width(header ? cell : longestWord(cell), f), 160)
+                    minimum[c] = max(minimum[c], piece)
+                    // What stays on one line where there is room: each of its lines that is figures or short.
+                    for line in cell.split(separator: "\n").map(String.init) {
+                        let w = width(line, f)
+                        let kept = header || figures(line) || w <= shortLine * fontSize + 2 ? min(w, 160) : piece
+                        whole[c] = max(whole[c], kept)
+                    }
+                    whole[c] = max(whole[c], piece)
                 }
             }
-            return Measure(natural: natural, minimum: minimum, alignments: alignments(markdown))
+            for c in 0..<n { whole[c] = max(whole[c], min(natural[c], sentenceLine * fontSize)) }
+            return Measure(natural: natural, minimum: minimum, whole: whole, alignments: alignments(markdown))
+        }
+    }
+
+    /// A line of figures: digits with the signs and units that go with them (`6,120 / 14,800`, `0.5–1.5`, `-3.2%`,
+    /// `18℃`, `$1,200`), no words.
+    static func figures(_ line: String) -> Bool {
+        line.contains(where: \.isNumber) && line.allSatisfy { ch in
+            ch.isNumber || ch.isWhitespace || (ch.isASCII && (ch.isPunctuation || ch.isSymbol)) || "–—×÷±℃℉°%¥€£‰".contains(ch)
         }
     }
 
@@ -199,15 +230,16 @@ extension EnvironmentValues {
 struct FittedTable: View {
     let config: BlockConfiguration
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = Theme.Level.body.size * 0.88 * Theme.Font.scale
-    /// Whether it scrolls at the width it was last drawn at; nil before it has been drawn.
-    @State private var scrolls: Bool?
+    /// The width it was last drawn at, which picks its columns' narrowest (`TablePlan`); nil before it has been drawn.
+    /// Wrong for a layout (a width that moved), the Grid still fits the columns to the width it is offered.
+    @State private var width: CGFloat?
     @State private var atEnd = false
     @State private var preparation = MarkdownTablePreparation()
 
     /// The width the last table was drawn at, for a new one's first layout: MarkdownUI makes a table anew whenever its
-    /// words change (a streamed reply's, every few characters), and a wide one would otherwise be drawn once as one that
-    /// fits before it scrolls.
-    private static var recentWidth: CGFloat?
+    /// words change (a streamed reply's, every few characters), and one would otherwise be drawn once with its figures
+    /// whole, or as one that fits, before the width it is drawn at said otherwise. Set by tests to draw where they measure.
+    static var recentWidth: CGFloat?
 
     /// Its rules and rows' backgrounds (also the picture of it in a message being selected, `ReplyTable`).
     static func drawn(_ label: some View) -> some View {
@@ -222,11 +254,8 @@ struct FittedTable: View {
         #endif
         let measure = preparation.measure(config.content, fontSize: fontSize)
         let chrome = TablePlan.chrome(columns: measure.natural.count)
-        let scrollsAt = { (width: CGFloat) in
-            TablePlan.fit(natural: measure.natural, minimum: measure.minimum, available: width - chrome).scrolls
-        }
-        let plan = TablePlan.fit(natural: measure.natural, minimum: measure.minimum,
-                                 available: (scrolls ?? Self.recentWidth.map(scrollsAt) ?? false) ? 0 : nil)
+        let plan = TablePlan.fit(natural: measure.natural, minimum: measure.minimum, whole: measure.whole,
+                                 available: (width ?? Self.recentWidth).map { $0 - chrome })
         let table = Self.drawn(config.label)
             .environment(\.tableColumns, plan)
             .environment(\.tableColumnAlignments, measure.alignments)
@@ -267,11 +296,10 @@ struct FittedTable: View {
                 OfferedWidth { table }
             }
         }
-        // Both are as wide as they are offered: whether the narrowest columns fit, set only when that changes.
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            Self.recentWidth = width
-            let now = scrollsAt(width)
-            if scrolls != now { scrolls = now }
+        // Both are as wide as they are offered, so the width it was drawn at never depends on it; set only when it moves.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { drawn in
+            Self.recentWidth = drawn
+            if width.map({ abs($0 - drawn) >= 0.5 }) ?? true { width = drawn }
         }
         .markdownMargin(top: 4, bottom: 12)
     }

@@ -31,6 +31,48 @@ struct TablePlanTests {
         #expect(p.scrolls && p.minimum == p.maximum && p.maximum.last == TablePlan.scrollCap && p.maximum.first == 60)
     }
 
+    /// Where there is room, a column of figures keeps them on one line and a short line stays whole: the sentences
+    /// (the first and last columns here) share what is left and wrap (#21184).
+    @Test func figuresStayWholeWhereThereIsRoom() {
+        let p = TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 300)
+        #expect(p == TablePlan(minimum: [50, 32, 105, 75], maximum: [170, 32, 105, 109], scrolls: false))
+    }
+
+    /// Without that room the figures wrap at their spaces before the table scrolls.
+    @Test func figuresWrapBeforeTheTableScrolls() {
+        let p = TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 240)
+        #expect(p == TablePlan(minimum: [50, 32, 50, 55], maximum: [170, 32, 105, 109], scrolls: false))
+        #expect(TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 180).scrolls)
+    }
+
+    /// What a line of figures is: digits with their signs and units, no words.
+    @Test func linesOfFigures() {
+        for line in ["6,120 / 14,800", "0.5–1.5", "18℃", "-3.2%", "$1,200", "12:30", "40% / 65%"] {
+            #expect(MarkdownTableText.figures(line), "\(line)")
+        }
+        for line in ["约 0.8 小时", "A-1042", "about 4 h", "-", "第 3 部分"] {
+            #expect(!MarkdownTableText.figures(line), "\(line)")
+        }
+    }
+
+    /// A cell of figures or a short line is kept whole; a sentence only by its longest word.
+    @Test func wholePiecesOfACell() {
+        func measure(_ cell: String) -> MarkdownTableText.Measure {
+            MarkdownTableText.measure("| t |\n| --- |\n| \(cell) |", fontSize: 15)
+        }
+        let figures = measure("6,120 / 14,800")
+        #expect(figures.whole == figures.natural && figures.minimum[0] < figures.natural[0])
+        let short = measure("约 0.8 小时")
+        #expect(short.whole == short.natural)
+        let sentence = measure("第 1 部分 C、第 3 部分 C，其余外包")
+        #expect(sentence.whole[0] < sentence.natural[0] && sentence.whole[0] > sentence.minimum[0])
+        #expect(sentence.whole[0] == MarkdownTableText.sentenceLine * 15, "a column of sentences keeps a few words' width")
+        let broken = measure("约 0.5–1.5 小时<br>（后半部分较慢）")
+        #expect(broken.whole[0] < broken.natural[0], "a line of words longer than a short line wraps")
+        let narrow = measure("第 3 部")
+        #expect(narrow.whole == narrow.natural, "never more than its widest cell")
+    }
+
     /// Before the width is known the table fits: it is drawn as the Grid shares whatever width it is offered.
     @Test func fitsBeforeTheWidthIsKnown() {
         let p = TablePlan.fit(natural: Array(repeating: 60, count: 6) + [500], minimum: Array(repeating: 50, count: 7), available: nil)
