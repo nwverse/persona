@@ -109,6 +109,19 @@ describe("finishing a kept meeting", () => {
     expect(await kept.meetings()).toEqual([]);
   });
 
+  it("keeps the sound's true end for a try after the complete upload failed", async () => {
+    for (const at of [0, 1, 2, 3, 4]) await kept.add("m1", second(at));
+    await kept.save(meeting({ seconds: 2 })); // the row was last written before the tab went
+    const upload = vi.fn(async (_id: string, _body: Record<string, unknown>) => {});
+    upload.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const d = { kept, uploadAudio: vi.fn(async () => ({})), upload, now: () => 0 };
+    expect(await finishKept(d, meeting({ seconds: 2 }))).toEqual({ kind: "waiting" });
+    expect(await kept.bounds("m1")).toBeNull(); // the sound went up
+    const [row] = await kept.meetings();
+    expect(await finishKept(d, row)).toEqual({ kind: "sent" });
+    expect(upload.mock.calls.at(-1)?.[1]).toMatchObject({ complete: true, duration: 5 });
+  });
+
   it("says too late and forgets it where the hub's final pass started", async () => {
     await kept.add("m1", second(0));
     await kept.save(meeting());

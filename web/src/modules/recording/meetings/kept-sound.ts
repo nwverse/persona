@@ -216,8 +216,10 @@ export async function finishKept(d: SendDeps, m: KeptMeeting): Promise<FinishOut
   try {
     const span = await d.kept.bounds(m.id);
     kept = span?.count ?? 0; // chunks of a second
-    await sendKept(d, m.id, undefined, true);
     const seconds = Math.max(m.seconds, span?.end ?? 0);
+    // the windows are forgotten as they go up: the row keeps the sound's true end for a try after a failed upload
+    if (seconds > m.seconds) await d.kept.save({ ...m, seconds });
+    await sendKept(d, m.id, undefined, true);
     await d.upload(m.id, uploadBody({ ...m, seconds }, d.now(), true, d.now()));
   } catch (e) {
     if (!finalRefusal(e)) return { kind: "waiting" };
