@@ -49,7 +49,7 @@ export function lineOf(page: WeeklyReviewPage, language: string): string {
   const script = page.script?.trim();
   if (script) return script;
   const spaced = !(language.startsWith("zh") || language.startsWith("ja"));
-  const end = (s: string) => (/[.!?。！？]$/.test(s) ? s : s + (spaced ? "." : "。"));
+  const end = (s: string) => (/[.!?。！？]$/.test(s) ? s : s + (spaced ? "." : "。")); // i18n-ignore: punctuation, as the iPhone's sentence()
   return [page.title, page.lead ?? ""].map((s) => s.trim()).filter(Boolean).map(end).join(spaced ? " " : "");
 }
 
