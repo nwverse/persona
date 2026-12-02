@@ -23,7 +23,20 @@ A2A for that manager.
 ```
 
 Sessions in scope can address other eligible sessions on those computers.
-Guest, pending, hidden, archived, and health sessions are excluded.
+Guest, pending, hidden, archived, and space (track) sessions are excluded.
+
+An assistant conversation in a space (a track other than the main chat, the
+health space included) takes part in one role only: the source of the tasks it
+starts itself. It can list the computers and Agent presets
+(`a2a_sessions` with `presets: true`; its `sessions` list is always empty),
+start its own Agent with `a2a_send` (`machine_id`, a project `cwd` and a
+`tier` or `launcher`; never a folder inside a space), follow, answer and cancel
+those tasks, and receive their replies. The Agent is folded under it and gets
+no more permission than the conversation has. A space conversation is never
+discovered, addressed or read by another session, and it cannot read or
+message other sessions. Everything it hands out goes through its space's
+outbound confirmation, and a space whose hand-offs are confirmed answers an
+Agent's question only with an explicit `a2a_send` and the `task_id`.
 Keep enrollment to computers whose sessions may exchange tasks. A container
 running a node enrolls by its machine ID. A runtime daemon enrolls through its
 node. To let it call A2A tools, set `"a2a": true` on that daemon's entry
