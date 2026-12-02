@@ -244,5 +244,10 @@
   "orchestration_policy_hint": "安全・承認ガードレールを維持したまま細かい手順を原則へ簡素化し、完了後に未着手タスクを提示します。高性能モデル向けです。",
   "orchestration_policy_guided": "ガイド付き（既定）",
   "orchestration_policy_model_led": "原則ベース",
-  "orchestration_policy_unconfirmed": "タスク編成スタイルの設定を確認できませんでした。再読み込みして再試行してください。"
+  "orchestration_policy_unconfirmed": "タスク編成スタイルの設定を確認できませんでした。再読み込みして再試行してください。",
+  "task_workspace_moved_title": "タスクワークスペース",
+  "task_workspace_moved_label": "ワークスペース命名・方向メモ・リポジトリ",
+  "task_workspace_moved_hint": "「設定 › タスクワークスペース」で管理されています。",
+  "task_workspace_enable_label": "タスクワークスペースで管理",
+  "task_workspace_enable_hint": "ラボでタスクワークスペースを有効にすると、命名・方向・リポジトリ・通知設定をまとめて管理できます。"
 }

@@ -117,7 +117,11 @@ func TestWorkspaceCatalogColdSlowNodeDoesNotExhaustThreeSecondBudget(t *testing.
 	w := httptest.NewRecorder()
 	started := time.Now()
 	s.ServeHTTP(w, r)
-	t.Logf("cold catalog with healthy and stalled nodes: %s", time.Since(started))
+	elapsed := time.Since(started)
+	t.Logf("cold catalog with healthy and stalled nodes: %s", elapsed)
+	if elapsed >= 1800*time.Millisecond {
+		t.Fatalf("stalled node exceeded its one-second discovery budget: %s", elapsed)
+	}
 	if ctx.Err() != nil || w.Code != 200 || !strings.Contains(w.Body.String(), "/work/weather") || !strings.Contains(w.Body.String(), "slow") || !strings.Contains(w.Body.String(), "deadline") {
 		t.Fatalf("slow node exhausted caller budget or lost healthy catalog/error: ctx=%v HTTP %d %s", ctx.Err(), w.Code, w.Body)
 	}

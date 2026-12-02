@@ -155,6 +155,8 @@ export interface BriefRow {
   nudged?: boolean;
   /** accept: when the round's "Please verify" ask was made (with or without a Lark card); the Accept button sends it back. */
   asked_at?: string;
+  /** The hub confirmed that this historical acceptance round has ended. */
+  handled?: boolean;
   /** accept: the verdict line, word for word as the Lark card says it (#1226), in the bot's language; a hub from before leaves it out. */
   verdict?: string;
   /** accept: a conclusion's verdict (left out for a deployed task); decide waits for the user's decision, and Accept takes `recommend`. */
@@ -922,14 +924,16 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
   }
 }
 
-export function draftManager(card: FeedItem, fallback?: string): string {
+export function feedItemManager(card: FeedItem): string | undefined {
   return draftOwners.get(currentCard(card))
     ?? draftOwners.get(card)
     ?? conversationManager(card.conversation)
     ?? Object.values(getState().sessions).flat().find((s) => s.session_id === card.conversation)?.manager
-    ?? routedConversationManager(card.conversation)
-    ?? fallback
-    ?? defaultManager();
+    ?? routedConversationManager(card.conversation);
+}
+
+export function draftManager(card: FeedItem, fallback?: string): string {
+  return feedItemManager(card) ?? fallback ?? defaultManager();
 }
 
 export function draftHeaders(card: FeedItem, fallback?: string): Record<string, string> {

@@ -333,6 +333,10 @@
       "value": "#73000000"
     },
     {
+      "name": "persona_viewer_control",
+      "value": "#CC24262A"
+    },
+    {
       "name": "persona_floating_shadow",
       "value": "#40000000"
     },
