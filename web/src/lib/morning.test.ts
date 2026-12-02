@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { t } from "../i18n";
 import type { BriefBody, FeedItem, TodayBody } from "./feed";
-import { agendaRows, briefConversations, dueOf, followRows, latestBrief, recapRows } from "./morning";
+import { chooseManager, resetManagerChoice } from "./manager-choice";
+import { resetRoster, setRoster } from "./managers";
+import { agendaRows, briefConversations, dueOf, followRows, latestBrief, personaChatRows, recapRows } from "./morning";
 import type { Task } from "./routines";
 import type { Todo, TodoStatus } from "./todos";
+import type { AssistantInfo, Session } from "./types";
 
 const now = new Date(2026, 11, 1, 8, 42); // Monday 1 December 2026, 08:42 local
 // days 1–9 are December, 20–30 the end of November (the day before "now" is 30 November)
@@ -139,5 +143,179 @@ describe("agendaRows", () => {
     ];
     expect(agendaRows(today, todos, tasks, now).map((r) => r.title)).toEqual(["Renew TLS", "Morning brief", "Weekly", "1:1", "Evening review"]);
     expect(agendaRows(today, todos, [task({ id: "b", title: "B", last_run: iso(1, 3), last_status: "failed" })], now).find((r) => r.kind === "routine")?.ran).toBe("failed");
+  });
+});
+
+describe("personaChatRows", () => {
+  const chat = (id: string, over: Partial<Session> = {}): Session => ({
+    machine_id: "hub",
+    session_id: id,
+    title: `Chat ${id}`,
+    cwd: "/home",
+    status: "idle",
+    state: "idle",
+    assistant: true,
+    origin: "user",
+    updated_at: iso(1, 8, 30),
+    ...over,
+  });
+
+  const assistantInfo = (conversations: Session[], over: Partial<AssistantInfo> = {}): AssistantInfo => ({
+    machine_id: "hub",
+    main: "main",
+    leaders: [],
+    conversations,
+    ...over,
+  });
+
+  afterEach(() => {
+    resetRoster();
+    resetManagerChoice();
+  });
+
+  it("includes working and unread chats, orders working ahead of unread, and sorts newest first within each group", () => {
+    const rows = personaChatRows({
+      assistant: assistantInfo([
+        chat("u-old", { state: "unread", title: "Old reply", last_text: "**Done** reviewing notes.", updated_at: iso(1, 8, 10) }),
+        chat("w-old", { state: "working", title: "Draft itinerary", state_since: iso(1, 8, 20), updated_at: iso(1, 8, 22), last_text: "Checking flights" }),
+        chat("u-new", { state: "unread", title: "Fresh reply", last_text: "Ready to send.", updated_at: iso(1, 8, 40) }),
+        chat("w-new", { state: "working", title: "Summarize doc", state_since: iso(1, 8, 35), updated_at: iso(1, 8, 36), work: { phase: "working", line: "Reading **chapter 3**" } }),
+        chat("idle", { state: "idle", title: "Already seen", updated_at: iso(1, 8, 41) }),
+      ]),
+    });
+
+    expect(rows.map((r) => [r.session.session_id, r.status, r.preview])).toEqual([
+      ["w-new", "working", "Reading chapter 3"],
+      ["w-old", "working", "Checking flights"],
+      ["u-new", "unread", "Ready to send."],
+      ["u-old", "unread", "Done reviewing notes."],
+    ]);
+  });
+
+  it("handles server view phases, backgroundWaiting, locallySeen, usage_limit, archived, deleted, space, and background supervisor", () => {
+    const rows = personaChatRows({
+      assistant: assistantInfo(
+        [
+          chat("bg-wait", {
+            state: "working",
+            view: { phase: "working", rank: 10, reason: { kind: "background", waiting: true } },
+            updated_at: iso(1, 8, 39),
+          }),
+          chat("view-unread", {
+            state: "idle",
+            view: { phase: "done", rank: 20, reason: { kind: "unseen" } },
+            last_text: "Server-computed unread reply",
+            updated_at: iso(1, 8, 38),
+          }),
+          chat("locally-seen", {
+            state: "idle",
+            locallySeen: true,
+            view: { phase: "done", rank: 20, reason: { kind: "unseen" } },
+            updated_at: iso(1, 8, 37),
+          }),
+          chat("usage-limited", {
+            state: "unread",
+            turn_error: "Usage limit reached",
+            turn_error_kind: "usage_limit",
+            updated_at: iso(1, 8, 36),
+          }),
+          chat("just-finished", {
+            state: "idle",
+            view: { phase: "done", rank: 30, reason: { kind: "just_finished" } },
+            updated_at: iso(1, 8, 35),
+          }),
+          chat("archived", { state: "unread", archived: true, updated_at: iso(1, 8, 34) }),
+          chat("deleted", { state: "working", deleted: true, updated_at: iso(1, 8, 33) }),
+          chat("health-space", { state: "unread", space: "health", updated_at: iso(1, 8, 32) }),
+          chat("bg-sup", { state: "working", origin: "task", updated_at: iso(1, 8, 31) }),
+          chat("routine-hidden", { state: "unread", origin: "task", updated_at: iso(1, 8, 30) }),
+          chat("routine-pinned", { state: "unread", origin: "task", title: "Daily brief", updated_at: iso(1, 8, 29) }),
+        ],
+        { background_supervisor: "bg-sup", leaders: ["routine-pinned"] },
+      ),
+    });
+
+    expect(rows.map((r) => [r.session.session_id, r.status, r.backgroundWaiting])).toEqual([
+      ["bg-wait", "working", true],
+      ["view-unread", "unread", false],
+      ["routine-pinned", "unread", false],
+    ]);
+  });
+
+  it("deduplicates listed and live rows, hides live-archived rows, and picks up newly pushed live working chats", () => {
+    const c1 = chat("c1", { state: "unread", title: "Listed chat", updated_at: iso(1, 8, 20) });
+    const c2 = chat("c2", { state: "unread", title: "Archived live", updated_at: iso(1, 8, 25) });
+    const rows = personaChatRows({
+      assistant: assistantInfo([c1, c1, c2]),
+      live: [
+        { ...c1 },
+        { ...c2, archived: true },
+        chat("c-live", { state: "working", title: "Started on phone", updated_at: iso(1, 8, 41) }),
+        // non-assistant coding Agent must never appear here
+        chat("agent-1", { assistant: false, state: "working", title: "Coding agent", updated_at: iso(1, 8, 42) }),
+      ],
+      manager: "assistant",
+    });
+
+    expect(rows.map((r) => r.session.session_id)).toEqual(["c-live", "c1"]);
+  });
+
+  it("titles and routes main chat to /persona, pinned directions with direction names, and ordinary chats to /persona/<id>", () => {
+    const rows = personaChatRows({
+      assistant: assistantInfo(
+        [
+          chat("main", { state: "working", title: "Ignored first message", updated_at: iso(1, 8, 40) }),
+          chat("dir-1", { state: "unread", title: "0501 | plan | Trip", updated_at: iso(1, 8, 35) }),
+          chat("chat-2", { state: "unread", title: "Book recommendations", updated_at: iso(1, 8, 30) }),
+        ],
+        { main: "main", leaders: ["dir-1"] },
+      ),
+      directionNames: new Map([["dir-1", "Summer Trip"]]),
+    });
+
+    expect(rows.map((r) => ({ id: r.session.session_id, isMain: r.isMain, title: r.title, to: r.to }))).toEqual([
+      { id: "main", isMain: true, title: t("sidebar.main_chat"), to: { name: "persona" } },
+      { id: "dir-1", isMain: false, title: "Summer Trip", to: { name: "persona", sid: "dir-1" } },
+      { id: "chat-2", isMain: false, title: "Book recommendations", to: { name: "persona", sid: "chat-2" } },
+    ]);
+  });
+
+  it("respects multi-assistant scope and omits mismatched assistant snapshots", () => {
+    setRoster({
+      default: "assistant",
+      managers: [
+        { id: "assistant", name: "Personal", online: true, builtin: true },
+        { id: "work", name: "Work", online: true },
+      ],
+    });
+    chooseManager("work");
+
+    // Stale assistant snapshot from previous manager yields no rows
+    expect(
+      personaChatRows({
+        assistant: assistantInfo([chat("a1", { state: "working", manager: "assistant" })], { manager: "assistant" }),
+        manager: "work",
+      }),
+    ).toEqual([]);
+
+    // Active work assistant includes its own chats with machine + manager routing and ignores other managers' live rows
+    const rows = personaChatRows({
+      assistant: assistantInfo(
+        [
+          chat("work-main", { machine_id: "hub-w", state: "working", updated_at: iso(1, 8, 40) }),
+          chat("work-1", { machine_id: "hub-w", state: "unread", title: "Q4 review", updated_at: iso(1, 8, 35) }),
+        ],
+        { machine_id: "hub-w", main: "work-main", manager: "work" },
+      ),
+      live: [
+        chat("other-live", { machine_id: "hub-w", manager: "assistant", state: "working", updated_at: iso(1, 8, 41) }),
+      ],
+      manager: "work",
+    });
+
+    expect(rows.map((r) => [r.session.session_id, r.to])).toEqual([
+      ["work-main", { name: "persona" }],
+      ["work-1", { name: "persona", sid: "work-1", mid: "hub-w", manager: "work" }],
+    ]);
   });
 });

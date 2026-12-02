@@ -10,24 +10,27 @@ import { isPending, machineErrorText } from "../lib/add-computer";
 import { api } from "../lib/api";
 import { classifyConnection } from "../lib/connection-failure";
 import { useScopedAgentSessions, useScopedInteractions, useScopedMachines, useScopedTodos } from "../lib/current-assistant";
+import { useCachedDirectionNames } from "../lib/direction-names";
 import { loadFeed, loadToday, useFeed, type TodayBody } from "../lib/feed";
 import { homeTasks } from "../lib/home-tasks";
 import { disconnectExpected } from "../lib/machine-connection-state";
-import { stampedHeaders, chosenManager } from "../lib/manager-choice";
-import { agendaRows, briefConversations, followRows, latestBrief, recapRows } from "../lib/morning";
+import { chosenManager, stampedHeaders, useShownManager } from "../lib/manager-choice";
+import { agendaRows, briefConversations, followRows, latestBrief, personaChatRows, recapRows } from "../lib/morning";
 import { href, onLinkClick } from "../lib/router";
 import type { Task } from "../lib/routines";
 import { useScrollMemory } from "../lib/scroll-memory";
 import { useStore, withTaskRows } from "../lib/store";
 import { userCards } from "../lib/supervisor-held";
 import { makeSessionLookup } from "../lib/todos";
-import type { Machine } from "../lib/types";
+import type { Machine, Session } from "../lib/types";
 import { cx, IconButton, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { OverviewArrangeButton } from "./extensions/ExtensionSlots";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
-import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
+import { FollowUps, PersonaChats, Today, Yesterday } from "./overview/MorningStory";
 import { Computers, Knowledge, PersonaRunning, Tokens } from "./overview/MorningSystem";
+
+const NO_CONVERSATIONS: Session[] = [];
 
 function greeting(now: Date) {
   const h = now.getHours();
@@ -58,7 +61,16 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const taskRows = useStore((s) => s.taskRows);
   const needs = userCards(useScopedInteractions()).length;
   const routines = useRoutines();
-  const main = useStore((s) => s.assistant?.main);
+  const assistant = useStore((s) => s.assistant);
+  const manager = useShownManager();
+  const assistantMachine = assistant?.machine_id;
+  const liveChats = useStore((s) => (assistantMachine ? s.sessions[assistantMachine] ?? NO_CONVERSATIONS : NO_CONVERSATIONS));
+  const directionNames = useCachedDirectionNames();
+  const personaChats = useMemo(
+    () => personaChatRows({ assistant, live: liveChats, manager, directionNames }),
+    [assistant, liveChats, manager, directionNames],
+  );
+  const main = assistant?.main;
 
   // the briefing routines' chats hold this morning's brief; the main chat holds today's card (made on the first ask)
   const briefChats = useMemo(() => briefConversations(routines ?? []), [routines]);
@@ -109,6 +121,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           <Headline greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} needs={needs} />
           <div className="grid gap-x-10 gap-y-10 lg:grid-cols-5">
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
+              <PersonaChats rows={personaChats} now={now} />
               <Yesterday rows={recap} fromBrief={Boolean(brief)} />
               <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} />
               <Today rows={agenda} now={now} />

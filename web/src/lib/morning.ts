@@ -2,10 +2,22 @@
 // go through, what to follow up, what today holds. All of it is what the hub already sends: the briefing routines' `brief`
 // (docs/protocol/protocol.md, `facts` routines), the main chat's Today card, the to-dos and the routines. What needs you
 // right now is the main chat's (its Needs you tray), so the page only points there.
+import { t } from "../i18n";
+import { isBackgroundSupervisor } from "./background-supervisor";
+import { autoOrigin } from "./conversation-origins";
+import { conversationPage, inboxConversationPage } from "./conversation-page";
+import { conversationTitle, sidebarConversations, unreadShown } from "./conversations";
+import { directionLabel } from "./direction-names";
 import type { BriefBody, FeedItem, TodayBody } from "./feed";
+import { activityOf, backgroundWaiting, sessionPreview } from "./format";
+import { sameManager } from "./manager-choice";
+import { plainMarkdown } from "./plain-markdown";
+import type { Route } from "./router";
 import type { Task } from "./routines";
 import type { WaitReason } from "./state-labels";
+import { byTime, timeMs } from "./times";
 import type { Todo, TodoStatus } from "./todos";
+import type { AssistantInfo, Session } from "./types";
 
 const DAY_MS = 86_400_000;
 
@@ -148,4 +160,95 @@ export function agendaRows(today: TodayBody | undefined, todos: readonly Todo[],
     if (next && sameDay(next, now) && next > now) rows.push({ key: `next:${task.id}`, kind: "routine", title: task.title, at: next, id: task.id });
   }
   return rows.sort((a, b) => (a.at?.getTime() ?? -1) - (b.at?.getTime() ?? -1));
+}
+
+export type PersonaChatStatus = "working" | "unread";
+
+/** An active (working) or finished-unread Persona conversation shown on Overview, independent of Agents lists and counts (#9713). */
+export type PersonaChatRow = {
+  session: Session;
+  status: PersonaChatStatus;
+  /** Working only because background commands wait (lib/format.ts backgroundWaiting). */
+  backgroundWaiting: boolean;
+  isMain: boolean;
+  title: string;
+  /** Plain-text progress or latest reply preview; empty when the session has none yet. */
+  preview: string;
+  /** Activity timestamp (ISO) for ordering and display. */
+  at?: string;
+  /** Target route: the main chat (`{ name: "persona" }`, `/`), else `/persona/<session_id>`. */
+  to: Route;
+};
+
+export interface PersonaChatsInput {
+  assistant: AssistantInfo | null;
+  live?: readonly Session[];
+  manager?: string;
+  directionNames?: ReadonlyMap<string, string>;
+}
+
+const PREVIEW_MAX = 160;
+const EMPTY_NAMES: ReadonlyMap<string, string> = new Map();
+
+function latestIso(a?: string, b?: string): string | undefined {
+  const ma = timeMs(a), mb = timeMs(b);
+  if (ma <= 0 && mb <= 0) return undefined;
+  return mb > ma ? b : a;
+}
+
+/** Working and unread Persona chats for the current assistant, ordered working first then unread, newest first within
+ *  each group. Reuses the sidebar's unarchived conversation merge (`sidebarConversations`), state rules (`activityOf`,
+ *  `unreadShown` — excluding usage-limited turns), and origin visibility (excluding the built-in background supervisor
+ *  and, unless `recent_task_chats` is on, unpinned scheduled routine chats). Leaves Agents lists and counts untouched. */
+export function personaChatRows({ assistant, live = [], manager, directionNames = EMPTY_NAMES }: PersonaChatsInput): PersonaChatRow[] {
+  if (!assistant) return [];
+  if (manager && assistant.manager && !sameManager(assistant.manager, manager)) return [];
+  const conversations = sidebarConversations(assistant.conversations ?? [], live, manager);
+  const leaders = new Set(assistant.leaders ?? []);
+  const withTasks = assistant.recent_task_chats === true;
+  const rows: PersonaChatRow[] = [];
+
+  for (const c of conversations) {
+    if (isBackgroundSupervisor(assistant, c.session_id)) continue;
+    const isMain = Boolean(assistant.main && c.session_id === assistant.main);
+    const isLeader = !isMain && leaders.has(c.session_id);
+    if (!isMain && !isLeader && !withTasks && autoOrigin(c, assistant.background_supervisor) === "task") continue;
+
+    const act = activityOf(c);
+    const status: PersonaChatStatus | undefined = act === "working" ? "working" : unreadShown(c) ? "unread" : undefined;
+    if (!status) continue;
+
+    const title = isMain
+      ? t("sidebar.main_chat")
+      : isLeader
+        ? directionLabel(directionNames, c.session_id, conversationTitle(c))
+        : conversationTitle(c);
+    const rawPreview = sessionPreview(c) || (status === "working" && c.work?.phase === "working" ? c.work.line : "");
+    const preview = plainMarkdown(rawPreview).slice(0, PREVIEW_MAX);
+    const at = status === "working" ? latestIso(c.updated_at, c.state_since) : (c.updated_at || c.state_since);
+    const owner = c.manager ?? assistant.manager;
+    const to: Route = isMain
+      ? { name: "persona" }
+      : c.origin === "inbox"
+        ? inboxConversationPage(c.session_id, c.machine_id, owner, assistant.machine_id)
+        : conversationPage(c.session_id, c.machine_id, owner);
+
+    rows.push({
+      session: c,
+      status,
+      backgroundWaiting: status === "working" && backgroundWaiting(c),
+      isMain,
+      title,
+      preview,
+      at,
+      to,
+    });
+  }
+
+  return rows.sort(
+    (a, b) =>
+      (a.status === "working" ? 0 : 1) - (b.status === "working" ? 0 : 1)
+      || byTime(b.at, a.at)
+      || a.session.session_id.localeCompare(b.session.session_id),
+  );
 }

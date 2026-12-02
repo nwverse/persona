@@ -51,5 +51,7 @@
   "kb_total_other": "共 {count} 条",
   "kb_indexed": "{time}整理过",
   "hub_started": "hub {ago}启动",
-  "hub_errors_other": "{hours} 小时内 {count} 个错误"
+  "hub_errors_other": "{hours} 小时内 {count} 个错误",
+  "persona_chats": "Persona 对话",
+  "persona_chats_all": "全部对话"
 }

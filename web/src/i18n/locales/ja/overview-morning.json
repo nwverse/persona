@@ -51,5 +51,7 @@
   "kb_total_other": "全 {count} 件",
   "kb_indexed": "{time}にインデックス更新",
   "hub_started": "ハブは{ago}に起動",
-  "hub_errors_other": "{hours} 時間で {count} 件のエラー"
+  "hub_errors_other": "{hours} 時間で {count} 件のエラー",
+  "persona_chats": "Persona のチャット",
+  "persona_chats_all": "すべてのチャット"
 }

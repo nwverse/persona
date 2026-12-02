@@ -28,6 +28,7 @@ import { Rolling } from "../ui/Rolling";
 import { BrandMark } from "../ui/BrandMark";
 import { OriginMark } from "../ui/ChannelMark";
 import { autoOrigin } from "../lib/conversation-origins";
+import { unreadShown } from "../lib/conversations";
 import { InfoTip } from "../ui/InfoTip";
 import { Icon, type IconName } from "../ui/icons";
 import { UltraMark } from "./chat/Ultracode";
@@ -343,12 +344,7 @@ function SecondLine({ line, draft }: { line: { lead?: string; text: string; tone
   );
 }
 
-/** Unread as the rows draw it: a turn a usage limit stopped is drawn seen (it goes on by itself once the limit resets).
- *  A folded Persona chats or Recent heading counts the chats it hides that are (#13425). Just finished is not counted
- *  there, as in the Agents list's folded tally (docs/protocol/agent-states.md "Just finished"). */
-export function unreadShown(s: Session): boolean {
-  return activityOf(s) === "unread" && !usageLimitLabel(s);
-}
+export { unreadShown };
 
 /** Reads a parent's folded rows while its row names an unread side session (useChildSessions): they are held for the
  *  row (useHeldSides), each seen by this page's own mark, so the line can name them and a side seen here clears the row

@@ -3,17 +3,75 @@
 // opens what it is about: the to-do, the routines.
 import { Fragment } from "react";
 import { formatDate, t } from "../../i18n";
-import type { AgendaRow, FollowRow, RecapRow } from "../../lib/morning";
+import { ago } from "../../lib/format";
+import type { AgendaRow, FollowRow, PersonaChatRow, RecapRow } from "../../lib/morning";
 import type { Todo } from "../../lib/todos";
 import { href, onLinkClick, type Route } from "../../lib/router";
+import { stateName } from "../../lib/state-labels";
+import { rememberSessionRow } from "../../lib/store";
 import { showOnlyTodos } from "../../lib/todo-only";
 import { todoLook } from "../../lib/todo-wait-reason";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { StatusMark } from "../../ui/StatusMark";
 import { clock, Quiet, Rule } from "./MorningParts";
 
 function Line({ to, className, children, before }: { to: Route; className?: string; children: React.ReactNode; /** Runs as the link is followed. */ before?: () => void }) {
   return <a href={href(to)} onClick={(e) => { before?.(); onLinkClick(e, to); }} className={cx("min-w-0 hover:underline", className)}>{children}</a>;
+}
+
+/** Running (working) and finished-unread Persona conversations: omitted when none exist so the calm morning layout stays
+ *  unchanged. Working chats sort ahead of unread ones; clicking opens the chat directly (the main chat `{ name: "persona" }`
+ *  at `/`, else `/persona/<session_id>`) and lets the chat view mark it seen through the existing seen-outbox path. */
+export function PersonaChats({ rows, now }: { rows: PersonaChatRow[]; now: Date }) {
+  if (rows.length === 0) return null;
+  const hasWorking = rows.some((r) => r.status === "working");
+  return (
+    <section data-overview-persona-chats>
+      <Rule
+        title={t("overview-morning.persona_chats")}
+        count={rows.length}
+        tone={hasWorking ? "text-orange" : "text-green"}
+        link={{ to: { name: "history" }, label: t("overview-morning.persona_chats_all") }}
+      />
+      {rows.map((r) => {
+        const time = ago(r.at, now.getTime(), "narrow");
+        const stateWord = r.status === "working"
+          ? stateName(r.backgroundWaiting ? "bg_waiting" : "working")
+          : stateName("unread");
+        const stateTone = r.status === "working" ? (r.backgroundWaiting ? "text-ink-2" : "text-orange") : "text-green";
+        return (
+          <a
+            key={r.session.session_id}
+            href={href(r.to)}
+            onClick={(e) => {
+              rememberSessionRow(r.session);
+              onLinkClick(e, r.to);
+            }}
+            data-persona-chat={r.session.session_id}
+            data-status={r.status}
+            className="flex items-center gap-3 border-t border-line py-2.5 transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11"
+          >
+            <span className="flex w-4 shrink-0 items-center justify-center">
+              <StatusMark state={r.status} waiting={r.backgroundWaiting} label={false} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-baseline gap-2">
+                <span className={cx("min-w-0 flex-1 truncate text-card-title text-ink", r.status === "unread" ? "font-semibold" : "font-medium")}>
+                  {r.title}
+                </span>
+                {time && <span className="shrink-0 font-mono text-label text-ink-3 tabular-nums whitespace-nowrap">{time}</span>}
+              </div>
+              <p className="mt-0.5 truncate text-tree-row text-ink-3">
+                <span className={cx("font-medium", stateTone)}>{stateWord}</span>
+                {r.preview && ` · ${r.preview}`}
+              </p>
+            </div>
+          </a>
+        );
+      })}
+    </section>
+  );
 }
 
 /** Since yesterday, newest first: a time, a tick or a cross on a thread, the title and why one failed. */

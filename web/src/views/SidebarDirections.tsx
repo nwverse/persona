@@ -6,9 +6,9 @@
 import { memo, useMemo } from "react";
 import { t } from "../i18n";
 import { availableConversation } from "../lib/conversation-deleted";
+import { sidebarConversations } from "../lib/conversations";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
 import { directionTaskNode } from "../lib/direction-agent-tree";
-import { sameManager } from "../lib/manager-choice";
 import { useAgentSessions } from "../lib/sessions";
 import type { Session } from "../lib/types";
 import { useFolded } from "../lib/use-folded";
@@ -18,46 +18,13 @@ import type { GoFn, RegFn } from "./SidebarParts";
 import { SubHeading } from "./SidebarRows";
 import { TreeTodoRows } from "./SidebarTree";
 
+export { sidebarConversations };
+
 export type SidebarDirectionEntry = {
   id: string;
   conversation?: Session;
   external?: ExternalDirection;
 };
-
-/**
- * Unarchived Persona conversations visible to the sidebar: combines the assistant snapshot with live
- * assistant rows on the same machine and manager while preserving object references from `listed` so
- * memoized sidebar rows do not re-render on unrelated pushes.
- */
-export function sidebarConversations(
-  listed: readonly Session[],
-  live: readonly Session[],
-  manager?: string,
-): Session[] {
-  const liveById = new Map<string, Session>();
-  for (const s of live) {
-    if (!s.assistant || s.space || !sameManager(s.manager, manager)) continue;
-    liveById.set(s.session_id, s);
-  }
-  const out: Session[] = [];
-  const seen = new Set<string>();
-  for (const c of listed) {
-    seen.add(c.session_id);
-    if (!availableConversation(c)) continue;
-    const pushed = liveById.get(c.session_id);
-    if (pushed) {
-      if (!availableConversation(pushed) || pushed.archived === true) continue;
-      out.push(c.archived ? { ...c, ...pushed, archived: false } : c);
-    } else if (!c.archived) {
-      out.push(c);
-    }
-  }
-  for (const s of liveById.values()) {
-    if (seen.has(s.session_id) || !availableConversation(s) || s.archived === true) continue;
-    out.push(s);
-  }
-  return out;
-}
 
 /**
  * Resolves every unarchived pinned direction in hub leader order without truncation: excludes the main

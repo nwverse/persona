@@ -61,5 +61,7 @@
   "kb_indexed": "indexed {time}",
   "hub_started": "Hub started {ago}",
   "hub_errors_one": "{count} error in {hours} h",
-  "hub_errors_other": "{count} errors in {hours} h"
+  "hub_errors_other": "{count} errors in {hours} h",
+  "persona_chats": "Persona chats",
+  "persona_chats_all": "All chats"
 }

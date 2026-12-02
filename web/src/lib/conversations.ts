@@ -1,8 +1,11 @@
 // "All chats" (docs/assistant/assistant.md "Managing its own conversations"): the assistant's conversations, the main one first, the rest newest first
 // by day; search on the title and the last message; the archived ones apart. Pure functions, tested without a DOM.
 import type { Session } from "./types";
+import { availableConversation } from "./conversation-deleted";
 import { byConversationOrder } from "./conversation-order";
+import { activityOf } from "./format";
 import { sameManager } from "./manager-choice";
+import { usageLimitLabel } from "./usage-limit";
 import { t } from "../i18n";
 
 /** A conversation as `GET /api/v1/assistant?archived=1` lists it. */
@@ -98,6 +101,49 @@ export function groupByDay<T extends Session>(list: T[], now: Date): { title: st
     const title = !at ? t("assistant-conversations.earlier") : at >= today ? t("assistant-conversations.today") : at >= yesterday ? t("assistant-conversations.yesterday") : at >= week ? t("assistant-conversations.last_7_days") : t("assistant-conversations.earlier");
     if (out.length && out[out.length - 1].title === title) out[out.length - 1].items.push(s);
     else out.push({ title, items: [s] });
+  }
+  return out;
+}
+
+/** Unread as the rows draw it: a turn a usage limit stopped is drawn seen (it goes on by itself once the limit resets).
+ *  A folded Persona chats or Recent heading counts the chats it hides that are (#13425), and Overview lists them alongside
+ *  working chats. Just finished is not counted there, as in the Agents list's folded tally (docs/protocol/agent-states.md "Just finished"). */
+export function unreadShown(s: Session): boolean {
+  return activityOf(s) === "unread" && !usageLimitLabel(s);
+}
+
+/**
+ * Unarchived Persona conversations visible to the sidebar and Overview: combines the assistant snapshot with live
+ * assistant rows on the same machine and manager while preserving object references from `listed` so
+ * memoized sidebar rows do not re-render on unrelated pushes.
+ */
+export function sidebarConversations(
+  listed: readonly Session[],
+  live: readonly Session[],
+  manager?: string,
+): Session[] {
+  const liveById = new Map<string, Session>();
+  for (const s of live) {
+    if (!s.assistant || s.space || !sameManager(s.manager, manager)) continue;
+    liveById.set(s.session_id, s);
+  }
+  const out: Session[] = [];
+  const seen = new Set<string>();
+  for (const c of listed) {
+    if (seen.has(c.session_id)) continue;
+    seen.add(c.session_id);
+    if (!availableConversation(c) || c.space || (c.manager && !sameManager(c.manager, manager))) continue;
+    const pushed = liveById.get(c.session_id);
+    if (pushed) {
+      if (!availableConversation(pushed) || pushed.archived === true) continue;
+      out.push(c.archived ? { ...c, ...pushed, archived: false } : c);
+    } else if (!c.archived) {
+      out.push(c);
+    }
+  }
+  for (const s of liveById.values()) {
+    if (seen.has(s.session_id) || !availableConversation(s) || s.archived === true) continue;
+    out.push(s);
   }
   return out;
 }
