@@ -105,7 +105,6 @@ func TestStoredChannelAliasFiltersProviderModelsByProtocol(t *testing.T) {
 func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 	s, f, _ := modelService(t)
 	ctx := context.Background()
-	f.devices = []Device{{ID: "workstation", Name: "Workstation", Online: true, Reachable: true, ClaudeVersion: "2.1.0"}}
 	ch := syntheticMultiProtocolChannel()
 	if err := s.store().PutSetting(ctx, execChannelsKey, []storedChannel{ch}); err != nil {
 		t.Fatalf("seed channel catalog: %v", err)
@@ -144,7 +143,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		}
 	})
 
-	claudeRes, err := s.askLauncherModels(ctx, "workstation", "relaygate", false)
+	claudeRes, err := s.askLauncherModels(ctx, "server", "relaygate", false)
 	if err != nil {
 		t.Fatalf("askLauncherModels(relaygate): %v", err)
 	}
@@ -168,7 +167,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		t.Errorf("default entry should be preserved")
 	}
 
-	codexRes, err := s.askLauncherModels(ctx, "workstation", "relaygate-codex", false)
+	codexRes, err := s.askLauncherModels(ctx, "server", "relaygate-codex", false)
 	if err != nil {
 		t.Fatalf("askLauncherModels(relaygate-codex): %v", err)
 	}
