@@ -689,7 +689,8 @@
       "properties": {
         "supported": {"type": "boolean"},
         "options": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/ConnectorOutboundOption"}},
-        "canonical_target": {"type": "string", "maxLength": 256, "description": "Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to re-probe peer connectors in a second prepare phase."}
+        "canonical_target": {"type": "string", "maxLength": 256, "description": "Optional canonical conversation target resolved from a connector-private target alias, allowing the hub to re-probe peer connectors in a second prepare phase."},
+        "reply_preview": {"type": "string", "maxLength": 240, "description": "Optional concise single-line preview of the replied-to message when reply_to was verified in this conversation."}
       },
       "required": ["supported"]
     },

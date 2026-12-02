@@ -207,8 +207,12 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		md = s.healthClaudeMD(ctx, machine)
 	case trackTemplateSpace:
 		// Like the health space's: its own baseline, without the instructions plugins give the main chat; their
-		// skills still go there.
-		md = s.spaceClaudeMD(ctx, machine, track)
+		// skills still go there. The owner's work guide goes there too: the shared persona-work skill, and the
+		// baseline that points to it once the node has put it in (work_guide_md below).
+		md = s.spaceClaudeMD(ctx, machine, track, false)
+		if s.settings(ctx).workGuideOn() {
+			onDemand = s.spaceClaudeMD(ctx, machine, track, true)
+		}
 	}
 	digests, files := skillDigests(plugins.Skills)
 	deny := s.trackDenyDirs(ctx)
@@ -238,7 +242,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		"connectors": conns.Connectors, "clis": conns.CLIs, "plugin_skills": plugins.Skills, "deny_dirs": deny}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
-	if onDemand != "" {
+	if onDemand != "" && tmpl == trackTemplateSpace {
+		params["work_guide_md"] = onDemand // a track's instructions carry no plugin instructions (above)
+	} else if onDemand != "" {
 		params["work_guide_md"] = onDemand + plugins.Instructions
 	}
 	if viewsGuide != "" {

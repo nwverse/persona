@@ -31,28 +31,28 @@ func workspaceTools(config modapi.WorkspaceConfigPort, prompts modapi.PromptPort
 			}
 			if in.ID != "" {
 				item, err := config.Direction(ctx, in.ID)
-				return toolConfigResult(directionResponse{config.Manager(), item}, err)
+				return toolWorkspaceResult(directionResponse{config.Manager(), item}, err)
 			}
 			list, err := config.Directions(ctx)
-			return toolConfigResult(directionsResponse{config.Manager(), list}, err)
+			return toolWorkspaceResult(directionsResponse{config.Manager(), list}, err)
 		}),
 		workspaceTool(prompts, "workspace_repositories", func(ctx context.Context, call modapi.ToolCall, tool string, in repositoryToolArgs) (modapi.ToolResult, error) {
 			if in.Add != nil {
 				return toolConfigText(config.ProposeRepository(ctx, call, tool, *in.Add))
 			}
-			return toolConfigResult(config.Repositories(ctx))
+			return toolWorkspaceResult(config.Repositories(ctx))
 		}),
 		workspaceTool(prompts, "workspace_profiles", func(ctx context.Context, call modapi.ToolCall, tool string, in profileToolArgs) (modapi.ToolResult, error) {
 			if in.Edit != nil {
 				return toolConfigText(config.ProposeProfile(ctx, call, tool, *in.Edit))
 			}
-			return toolConfigResult(config.Profile(ctx))
+			return toolWorkspaceResult(config.Profile(ctx))
 		}),
 		workspaceTool(prompts, "workspace_attention_prefs", func(ctx context.Context, call modapi.ToolCall, tool string, in attentionEdit) (modapi.ToolResult, error) {
 			if in.Minutes != nil {
 				return toolConfigText(config.ProposeAttentionPrefs(ctx, call, tool, *in.Minutes))
 			}
-			return toolConfigResult(config.AttentionPrefs(ctx))
+			return toolWorkspaceResult(config.AttentionPrefs(ctx))
 		}),
 	}
 }
@@ -64,7 +64,7 @@ func workspaceTool[A any](prompts modapi.PromptPort, name string, run func(conte
 	})
 }
 
-func toolConfigResult[T any](out T, err error) (modapi.ToolResult, error) {
+func toolWorkspaceResult[T any](out T, err error) (modapi.ToolResult, error) {
 	if err != nil {
 		return modapi.ToolResult{}, err
 	}

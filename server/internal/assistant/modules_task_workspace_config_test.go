@@ -29,7 +29,7 @@ func enableTaskWorkspaceConfig(t *testing.T, st Store) {
 	}
 }
 
-func TestTaskWorkspaceConfigScopes(t *testing.T) {
+func TestTaskWorkspaceRouteScopes(t *testing.T) {
 	st := &memStore{}
 	off := taskWorkspaceEnv(t, st)
 	enableTaskWorkspaceConfig(t, st)
@@ -41,7 +41,7 @@ func TestTaskWorkspaceConfigScopes(t *testing.T) {
 			continue
 		}
 		t.Run(pattern, func(t *testing.T) {
-			path := strings.ReplaceAll(path, "{id}", "example")
+			path := strings.NewReplacer("{id}", "example", "{task_id}", "example").Replace(path)
 			check := func(e *todoEnv, role, target, query string, want int) {
 				t.Helper()
 				r := httptest.NewRequest(method, path+query, strings.NewReader("{}"))

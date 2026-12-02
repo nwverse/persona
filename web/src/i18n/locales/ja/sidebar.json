@@ -204,5 +204,6 @@
   "undelivered_expired_other": "{count} 件のメッセージが届いていません。確認が必要です",
   "delete_group_title": "グループを削除しますか？",
   "nav_personal_todos": "個人ToDo",
-  "nav_personal_todos_hint": "個人のメモ、チェックリスト、リマインダー。"
+  "nav_personal_todos_hint": "個人のメモ、チェックリスト、リマインダー。",
+  "tag_groups_customize": "タググループを固定…"
 }

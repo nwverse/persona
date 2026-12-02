@@ -2659,22 +2659,26 @@ first. Selecting a question opens and highlights its context. Jump to bottom res
 implementation and checks are in [User-input rail](../web/web.md#user-input-rail-15813).
 
 When the opt-in Assistant Labs switch **Highlight important turns in chat timeline** (`timeline_highlights`, #18813,
-#18867) is enabled, the rail distinguishes five deterministic importance tiers using four redundant cues — existing
-semantic color tokens (`--orange`, `--red`, `--attention`, `--green`), bar width and thickness, a 5–6 px left geometric
-micro-shape (`◆` Needs your input, `▲` Error/Interrupted, `★` Starred, `◇` Confirmed, `■` Delivered), and a preview-card
-semantic pill row (plus full spoken labels). Ordinary user turns remain muted baseline marks (`6 × 1 px`, follow-ups
-`4 × 1 px`). The active reading turn keeps its semantic color and shape instead of overwriting them with `--ink`, adding
-a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain recognizable while reading. Visible non-user turns
-that hit an important category (for example supervision confirmation cards, failed scheduled tasks, or accepted reports)
-shorten by 3 px with a dashed bar and carry an origin label in the preview card; silently folded background rounds stay
-excluded. When a turn carries both P0/P1 and `starred`, a 3 px `--attention` dot sits at the bar's right end so stars
-are never hidden. Above 120 turns, the rail defaults to an important-preserving compressed overview that folds ordinary
-stretches into expandable micro-dots while guaranteeing 1:1 slots for all important, active, and recent turns (with top
-and bottom overflow jump badges when important turns exceed viewport capacity, and an inline toggle back to all ticks).
-Collapsed-by-default hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a
-rail-only category filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the
-chat `⋯` menu. Turning `timeline_highlights` off restores the exact baseline rail with zero impact on first-screen
-bundle size.
+#18867) is enabled, the rail distinguishes four importance categories using four redundant cues — existing semantic
+color tokens (`--orange`, `--attention`, `--accent`, `--green`), bar width and thickness, a 5–6 px left geometric
+micro-shape (`◆` Needs you, `★` Starred, `◇` Decision, `■` Conclusion), and a preview-card semantic pill row (plus full
+spoken labels). Process noise (`error`, `interrupted`, `delivered`, `changed_files`) is excluded: `needs_you` and
+`starred` are purely deterministic, while `decision` (direction setting, pivots, vetoes, corrections, plus substantive
+decision cards excluding tool permissions) and `conclusion` (substantive answers, root causes, final wrap-ups) are
+classified asynchronously in the background for Assistant chats (`timeline.importance`). Ordinary user turns remain
+muted baseline marks (`6 × 1 px`, follow-ups `4 × 1 px`). The active reading turn keeps its semantic color and shape
+instead of overwriting them with `--ink`, adding a `2 × 10 px` `--ink` left-edge pointer bar so important turns remain
+recognizable while reading. Visible non-user turns that carry an importance mark shorten by 3 px with a dashed bar and
+carry an origin label in the preview card; silently folded background rounds stay excluded. When a turn carries both
+`needs_you` and `starred`, a 3 px `--attention` dot sits at the bar's right end so stars are never hidden. Above 120
+turns, the rail defaults to an important-preserving compressed overview that folds ordinary stretches into expandable
+micro-dots while guaranteeing 1:1 slots for all important, active, and recent turns (with top and bottom overflow jump
+badges when important turns exceed viewport capacity, and an inline toggle back to all ticks). Collapsed-by-default
+hover/focus micro-controls provide previous/next important jump (`↑`/`↓`, `Shift+↑`/`Shift+↓`) and a rail-only category
+filter popover; touch and narrow viewports also expose an **Important turns** bottom drawer in the chat `⋯` menu (with
+a subtle non-blocking status line while recent turns of an older conversation are being backfilled). Turning
+`timeline_highlights` off restores the exact baseline rail with zero impact on first-screen bundle size and stops all
+background model calls immediately.
 
 ### 4.8 Pending requests
 

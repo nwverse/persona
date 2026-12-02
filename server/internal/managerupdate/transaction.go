@@ -153,8 +153,13 @@ func (c *Controller) Start(ctx context.Context, p Plan) error {
 	if e = atomicWrite(path, []byte(plist), 0600); e != nil {
 		return e
 	}
-	_, e = c.Command(ctx, "/bin/launchctl", "bootstrap", fmt.Sprintf("gui/%d", p.UID), path)
-	return e
+	if _, e = c.Command(ctx, "/bin/launchctl", "bootstrap", fmt.Sprintf("gui/%d", p.UID), path); e != nil {
+		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+			return errors.Join(e, rmErr)
+		}
+		return e
+	}
+	return nil
 }
 
 // Run is restartable by launchd. A pending journal always restores the old image;
@@ -188,7 +193,7 @@ func (c *Controller) Run(ctx context.Context, p Plan) (Receipt, error) {
 	if e != nil {
 		return r, e
 	}
-	if saved.Phase == "confirmed" || saved.Phase == "rollback" {
+	if saved.Phase == "confirmed" || saved.Phase == "rollback" || (saved.Phase == "checked" && saved.Error != "") {
 		return saved, nil
 	}
 	pending, e = activePending(p)
@@ -286,6 +291,7 @@ func replaceImage(from, to string) error {
 	return atomicWrite(to, b, st.Mode().Perm())
 }
 func (c *Controller) rollback(ctx context.Context, p Plan, cause error) (Receipt, error) {
+	ctx = context.WithoutCancel(ctx)
 	r := receipt(p, "rollback", cause)
 	if e := requireActive(p); e != nil {
 		return r, e

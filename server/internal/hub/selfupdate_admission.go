@@ -28,6 +28,13 @@ func (u *updater) admitUpdate() error {
 	if blocked {
 		attempt := &proto.HubUpgradeAttempt{Phase: proto.HubUpgradePhaseRecoveryBlocked, ID: proto.HubUpgradeAttemptID(status.AttemptID().String())}
 		candidate := proto.HubUpgradeCandidateID(status.CandidateID().String())
+		inFlight := err == nil && old != nil && old.Attempt != nil && old.Attempt.ID == attempt.ID &&
+			((u.running && (status.Phase() == installupgrade.Prepared() || status.Phase() == installupgrade.Quiesced())) ||
+				(old.Attempt.Phase == proto.HubUpgradePhaseConfirming && status.Phase() == installupgrade.Committed()))
+		if inFlight {
+			u.mu.Unlock()
+			return errUpdateBusy
+		}
 		changed = old == nil || old.Attempt == nil || old.Attempt.Phase != attempt.Phase || old.Attempt.ID != attempt.ID || old.CandidateID != candidate
 		if changed {
 			u.setUpgradeStatusLocked(candidate, nil, attempt)
@@ -60,10 +67,11 @@ func admitEdgeStart(dir, binary string, build int64) error {
 	switch status.Phase() {
 	case installupgrade.NoAttempt():
 		return nil
-	case installupgrade.Prepared():
+	case installupgrade.Prepared(), installupgrade.Quiesced(), installupgrade.RollingBack():
 		var p update.Pending
 		ok, err := update.Load(update.PendingPath(dir), &p)
-		if err == nil && ok && matchesAttempt(status, p) && p.RunPath() == binary && (build == 0 || p.ToBuild == build) {
+		if err == nil && ok && matchesAttempt(status, p) && p.RunPath() == binary && (build == 0 || p.ToBuild == build) &&
+			(status.Intent().Cutover().Empty() || build == 0 || p.ControlledReady && status.Phase() != installupgrade.RollingBack()) {
 			return nil
 		}
 	}
@@ -102,6 +110,9 @@ func (u *updater) confirmControlled(p update.Pending) (func() error, error) {
 func (u *updater) restorePrograms(p update.Pending) error {
 	err := installState(u.dir).RollbackPrograms(p.ControlledAttempt, func() error { return update.RestoreAll(p) })
 	if errors.Is(err, installupgrade.ErrInstallState) {
+		if p.ControlledReady {
+			u.clearControlledProgress()
+		}
 		_ = u.admitUpdate()
 	}
 	return err

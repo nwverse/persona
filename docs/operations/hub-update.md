@@ -1125,12 +1125,14 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 
 This journal is for operators and installers recovering a Hub or Manager before the database can be opened. The Hub and
 its built-in Manager use one journal under the Hub runtime home. A standalone Manager uses its own installation home.
-The installer records the switch after preserving the backup and previous programs.
+The installer preserves the previous programs and records the switch before stopping writers. In a database
+cutover, the candidate publishes the backup after the previous writers have stopped.
 
 | Record | Meaning for the installation entry point |
 | --- | --- |
 | No active attempt | Use the ordinary update flow. A resolved record serves as evidence of a previous attempt. |
-| `prepared` | The switch intent and recovery material are durable. Claim the rollback before restoring the previous programs. |
+| `prepared` | The switch intent and previous program paths are durable. Claim the rollback before restoring the previous programs. |
+| `quiesced` | The previous Hub finished its shutdown writes and closed its database. The candidate still needs to finish the backup before it can claim commit permission. |
 | `rolling_back` | The same attempt can resume its rollback. Commit permission is fenced out. |
 | `may_commit`, `committed`, `commit_unknown` | Block automatic rollback. The candidate may have changed the data generation. |
 | Unreadable or unknown attempt | Block startup of the previous programs. Preserve the attempt and inspect the local checklist. |
@@ -1244,11 +1246,41 @@ and must pass preflight before the switch. Applying a retained program backup ch
 against the live installation.
 
 A transition can declare `hub_from_generation` or `manager_from_generation`. When the active database matches,
-the Hub refuses a legacy shared database, an Edge without recovery support, a local Node sharing the Hub's
-program, a missing PostgreSQL dump tool, or unverified backup space or restore permissions. The existing
+the Hub refuses a legacy shared database, an Edge without controlled cutover support, a local Node sharing the Hub's
+program, missing PostgreSQL client tools, or unverified backup space or restore permissions. The existing
 [built-in manager database move](../server/server.md#the-default-managers-own-database) is the way to split the
-legacy database. A matching transition also needs the installer that stops writers and takes a verified backup.
-These checks alone confer no permission to run the migration.
+legacy database. The installer reads the active database identities and, for a moved built-in Manager, the
+corresponding `MovedIn` and `MovedOut` records. Only the databases at their declared predecessor generation are
+dumped. The PostgreSQL role needs permission to create and rename the selected databases on the primary, and
+the Hub machine needs `pg_dump`, `pg_restore`, and `psql`.
+
+### Stopped database backup and recovery
+
+For a controlled Hub or local built-in Manager update, the old Hub stops write admission and drains its writers.
+Its final event-log handoff and database close precede the writer acknowledgement. The candidate backs up after
+the old Hub's release. A built-in Manager running as a separate service drains on program replacement and waits
+at the same journal before opening its database. While clients reconnect, the Hub replays progress with only the
+opaque attempt ID, phase, and percentage.
+
+The private `controlled-upgrade/backups/` directory retains the three newest complete cutover backups. Each
+snapshot has one custom-format PostgreSQL archive per affected database, the local configuration and key files
+available at the cutover, restricted restore connection files, and a `manifest.json` with versions, database
+identities, generations, and SHA-256 checksums. The backup disk space check uses this directory. The journal
+points to the current snapshot and to the saved previous programs. A later update can replace those program
+preimages, so verify their version before recovery.
+
+Before `may_commit`, a failed attempt can restore the previous programs automatically. After `may_commit`, stop
+the Hub, its built-in Manager, and their supervisors and open the local recovery checklist. Verify the selected
+manifest and use its commands on the original PostgreSQL cluster. The first command renames the current database
+so it remains available for inspection. The `pg_restore` command then recreates the original database name from
+the archive. Restore the matching configuration, keys, and previous programs. Follow the manifest to verify the
+predecessor generations, preserve the journal and supervisor markers outside their live paths, and restart.
+
+Release contributors register a `MigrationUnit` in `HubMigrationRegistry`, declare its predecessor in
+`hub-preflight.json`, and set the build's supported generations in `db.CurrentCompatibility`. The
+[split-table drill](../../server/internal/hub/selfupdate_cutover_reference_test.go) shows the registration, the
+single-transaction transform and assertion, a backup failure and an uncertain outcome, and the actual restore
+and restart of the previous reference processes.
 
 ## 12. API (draft)
 
