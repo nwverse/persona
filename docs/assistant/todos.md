@@ -1935,6 +1935,43 @@ use the owner's confirmation card. Reads and retitle previews run as soon as req
 - **Code**: iOS `apple/Shared/TodoListFilter.swift` (`TodoListLogic`, pure, `TodoListLogic.list` the filtered sections and the line; `TodoListFilterTests`; the week from `TodoCalendar.userCalendar`), the button and the list in `apple/Persona/Views/Todos/TodosView.swift`, kept in `UserDefaults` (`todos.filter`, `todos.sort`); `TodosListTests` (UI, mock hub `MOCK_TODO_LIST=1`) taps "N related" and the filter.
 - **Code**: web `web/src/lib/todo-list-filter.ts` (pure: `matchesListFilter`, `listFilterCounts`, `sortTriageGroups`, `hiddenWaiting`; `todo-list-filter.test.ts`), the button, chip and line in `web/src/views/Todos.tsx` (`Todos.filter.test.tsx`), kept in `localStorage` (`persona.todos.filter`, `persona.todos.sort`). The filter also narrows the grouping by folder; the order applies to the status sections. The header's counts follow the filter, not a search.
 
+## Smart Categories
+
+Smart Categories (#21001) are an optional way to organize the legacy To-dos list across Personal and Tasks. Each manager
+keeps up to eight ordered categories in its Postgres settings, and each to-do has at most one assignment in
+`todo_category_assignments`. The assignment is separate from the authoritative to-do ledger. The `#19908` Task Kernel,
+personal checklist and workspace contracts keep their own storage and switches.
+
+In Web To-dos, open the grouping menu and choose **Manage categories**. The toolbar gains a category filter and **By
+category** grouping when categories exist. Starter categories fill the settings form for review. Automatic matching and
+the optional AI fallback both start off. Saving, pausing or reordering categories applies to new to-dos and later edits
+to their titles, projects, origins or repositories. A category can be paused for automatic matching while keeping its
+existing assignments and manual choices. Removing a category clears it from the list and preserves manual locks on its
+to-dos.
+
+Rules use a linked repository URL, a knowledge-base project slug, a source, a literal title phrase or a Go regular
+expression applied case-insensitively to the title. Repository rules take precedence over project rules, then source
+rules, then title rules. Category order breaks ties. A GitHub Inbox item matches either the GitHub or Inbox source rule.
+These checks use zero model calls. The opt-in fallback queues one bounded background classification per unmatched
+to-do. It sends only the title, candidate IDs, names and hints to the configured Inbox triage model, with the KB model
+available when triage is unconfigured. Inference and result persistence run separately from the foreground category
+lock. The store applies a result only while its input attempt and catalog revision are current. A full queue, an
+unavailable model or an unclear result leaves the to-do uncategorized. The classifier cannot start work or change a
+task's lifecycle.
+
+Legacy list and detail rows expose optional `category_id` and `category_source` (`auto_rule`, `auto_ai`, `manual`).
+Choosing a category or choosing Uncategorized manually locks that to-do. The detail offers a rule based on one linked
+repository, the project, or the title phrase, in that order. Saving the rule requires the same manual assignment and
+matching evidence to still be present. The same rule is moved into the selected category if it existed elsewhere.
+Category writes use the list revision and push so active clients can refresh without changing the board or count revisions.
+
+| Owner route | Contract |
+| --- | --- |
+| `GET /api/v1/todos/categories` | The selected manager's `revision`, `enabled`, optional `use_ai` and ordered `categories`. A new manager returns an empty list. |
+| `PUT /api/v1/todos/categories` | Replace the catalog using its current `revision`. Omit `id` for a new category. A stale revision returns `409`. |
+| `PUT /api/v1/todos/{id}/category` | Set `category_id` to a known ID or `""` for Uncategorized. Returns the manual assignment and a `rule` suggestion when available. |
+| `PUT /api/v1/todos/{id}/category/rule` | Save the supplied `category_id` and `rule` suggestion. Returns the updated catalog. A stale suggestion returns `409`. |
+
 ## Project
 
 #2581. A to-do can belong to one knowledge-base project (`todos.project`, its slug; `todo_project.go`), usually a long-term one standing for an area of the user's work. The knowledge base already keeps these areas with a summary and a timeline; the to-do only points at one.
@@ -2495,7 +2532,9 @@ These routes require full credentials for extension access, like machine worktre
 removal. The extension scopes for to-do metadata and naming plans do not grant physical worktree access.
 
 The assistant's `todo_workspace` tool exposes inspect, prepare, cancel and cleanup with the same
-contract. Preparation and cleanup never start an Agent or change task stage. Missing support returns
+contract. Cancel and cleanup require an explicit `operation_id`. If it is missing, the tool includes
+the current operation ID when available so the caller can name its intended target. Preparation and
+cleanup never start an Agent or change task stage. Missing support returns
 `unsupported`; it never falls back to engine creation. Errors carry code, stage, operation, repository,
 path and available actions; partial results remain in the operation record. Raw Git stderr and embedded
 credentials are not returned. Default refs are discovered from remote HEAD and fetched on the Node;
@@ -2563,6 +2602,12 @@ the launch use lock and start the session at the container root. Pass
 launch directly into an existing saved or prepared `container` workspace (a
 non-container `root` plan is rejected). The `new`, `existing` and `none` choices
 remain available. A capable Node prepares an isolated `new` workspace.
+
+Continuing or re-dispatching a to-do with `workspace: "new"` on a different computer requires
+a clean source checkout and confirmed release of every prior use. The Manager checks the original
+Node and reserves a separate workspace on the destination. The original checkout stays on disk and
+its operation remains available for inspection and explicit cleanup. The move is refused if the
+original Node cannot confirm the checkout's identity, cleanliness and lack of active owners.
 
 For an owner starting a to-do directly, including one created by hand, use
 `POST /api/v1/todos/{id}/backend-workspace/start`. Send `operation_id`,

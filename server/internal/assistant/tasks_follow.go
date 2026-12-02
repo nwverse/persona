@@ -94,8 +94,22 @@ func (s *Service) taskAgentsIn(ctx context.Context, t Todo, lists machineSession
 // agent registered on a machine the hub no longer knows cannot still be waiting, so it answers with an empty
 // list and reached true. Retrying it would spend the budget and wrongly keep a needs notice for a machine gone
 // for good.
+func (s *Service) reachBounds() (int, time.Duration, time.Duration) {
+	attempts, backoff, maxWait := s.tasks.reachAttempts, s.tasks.reachBackoff, s.tasks.reachMax
+	if attempts <= 0 {
+		attempts = agentReachAttempts
+	}
+	if backoff <= 0 {
+		backoff = agentReachBackoff
+	}
+	if maxWait <= 0 {
+		maxWait = agentReachMax
+	}
+	return attempts, backoff, maxWait
+}
+
 func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.Session, bool) {
-	backoff := agentReachBackoff
+	attempts, backoff, _ := s.reachBounds()
 	for attempt := 0; ; attempt++ {
 		list, err := s.sessions(ctx, machine)
 		if err == nil {
@@ -104,7 +118,7 @@ func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.
 		if errors.Is(err, ErrNoDevice) {
 			return nil, true // definite: the hub no longer knows this machine
 		}
-		if attempt+1 >= agentReachAttempts || ctx.Err() != nil {
+		if attempt+1 >= attempts || ctx.Err() != nil {
 			return nil, false
 		}
 		timer := time.NewTimer(backoff)
@@ -122,7 +136,8 @@ func (s *Service) sessionsReached(ctx context.Context, machine string) ([]proto.
 // within one agentReachMax deadline so retries across machines cannot stack; reached is false when one stayed
 // unreachable, so callers keep "still waits" rather than read an unreachable node as an answer (ErrNoDevice: none).
 func (s *Service) taskAgentsReached(ctx context.Context, t Todo) (agents []proto.Session, reached bool) {
-	ctx, cancel := context.WithTimeout(ctx, agentReachMax)
+	_, _, maxWait := s.reachBounds()
+	ctx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	reached = true
 	lists, asked := map[string][]proto.Session{}, map[string]bool{}
@@ -498,7 +513,15 @@ func (s *Service) taskTurnEnded(ctx context.Context, machine, sid string) {
 // taskTurnEndedOutcome preserves whether this particular settlement could not reach an agent. A later probe is not a
 // substitute: a transient failure may already have recovered by then, losing the reason to retain the recheck.
 func (s *Service) taskTurnEndedOutcome(ctx context.Context, machine, sid string) (turnSettle, bool) {
-	time.Sleep(s.settleDelay(ctx)) // a turn that ends to ask, or goes on at once, is not the end
+	if delay := s.settleDelay(ctx); delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return settleLater, false
+		case <-timer.C:
+		}
+	}
 	var unreachable bool
 	result := s.settleTurnReporting(ctx, machine, sid, "", &unreachable)
 	return result, unreachable
@@ -597,6 +620,16 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if !taskAgentSettledIn(t, agents, c) { // as taskAgentsSettled read it: a done report's left-over shells do not hold it
 			return settleLater
 		}
+		if !c.Assistant && transientRateLimited(c) {
+			// Use the manager's current decision before the next fleet publish.
+			// An early task timer must not settle a retryable 429 as interrupted.
+			if e, ok := s.workEntry([2]string{c.MachineID, c.SessionID}); ok && sameTurn(c, e.TurnAt) {
+				c.Work = &e.Work
+			} else if c.ReadOnlyReason == "" && !c.HiddenByDirectory() && c.PendingInteractions == 0 &&
+				s.triageSwitches(ctx).transientOn() {
+				return settleLater
+			}
+		}
 		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && w.WakeAt != nil {
 			return settleLater // "Continue" goes by itself (agents_work.go): the receipt waits for how that ends
 		}
@@ -620,7 +653,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if proto.SilentTurnKind(kind) {
 			text = "" // the hub's own word on a turn with no output, from a look before (silent_turns.go): its items say it again
 		}
-		if text != "" && (cut.SessionID == "" || c.UpdatedAt.After(cut.UpdatedAt)) {
+		if (text != "" || transientRateLimited(c)) && (cut.SessionID == "" || c.UpdatedAt.After(cut.UpdatedAt)) {
 			cut = c
 			cut.TurnError, cut.TurnErrorKind = text, kind
 		}
@@ -734,6 +767,13 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		where := [2]string{cut.MachineID, cut.SessionID}
 		body := receiptBody{Title: t.Title, State: "interrupted", Summary: i18n.T(s.lang(cctx), "assistant-tasks.interrupted"), Machine: name,
 			Error: clip(strings.TrimSpace(cut.TurnError), 300)}
+		launcherRecovery := cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work)
+		if transientRateLimited(cut) {
+			body.Cause = causeRateLimited
+		}
+		if launcherRecovery {
+			body.Summary = rateLimitRecoveryText(s.lang(cctx))
+		}
 		s.appendInterrupted(cctx, t, SessionRef{MachineID: cut.MachineID, SessionID: cut.SessionID}, body, false)
 		if s.closedWhileRead(t.ID) {
 			return settleTaken
@@ -741,7 +781,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if read && silentTurn(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
 			return settleTaken
 		}
-		s.taskNotice(cctx, t, name, "interrupted", "", body.Error)
+		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
+			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery)
+		}
 		s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
 		return settleTaken
 	}

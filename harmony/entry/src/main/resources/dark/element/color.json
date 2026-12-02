@@ -174,7 +174,7 @@
     },
     {
       "name": "phone_inbox_request_well",
-      "value": "#1C1C1F"
+      "value": "#2C2C2E"
     },
     {
       "name": "persona_subtle",
@@ -182,7 +182,7 @@
     },
     {
       "name": "persona_ai",
-      "value": "#B0A8FF"
+      "value": "#BEA3FF"
     },
     {
       "name": "persona_teal",
@@ -331,6 +331,10 @@
     {
       "name": "persona_subtle_scrim",
       "value": "#73000000"
+    },
+    {
+      "name": "persona_viewer_control",
+      "value": "#CC24262A"
     },
     {
       "name": "persona_floating_shadow",
