@@ -285,6 +285,19 @@ func (c managerCutover) confirmable() error {
 	return nil
 }
 
+func (c managerCutover) crossedCommitBoundary() bool {
+	status, err := c.state.Inspect()
+	if err != nil || status.AttemptID() != c.id {
+		return false
+	}
+	switch status.Phase() {
+	case upgrade.MayCommit(), upgrade.CommitUnknown(), upgrade.Committed():
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *managerCutover) resolve() error {
 	if !c.active() {
 		return nil
