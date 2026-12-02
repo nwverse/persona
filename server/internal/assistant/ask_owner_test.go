@@ -3,8 +3,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,6 +17,14 @@ func heldBySupervisor(s *Service, id string) bool {
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[id]
 	return p != nil && p.route != nil
+}
+
+// listStandalone puts an Agent on no task in mac's session list, as the node reports any Agent that raised a card.
+func listStandalone(e *routeEnv) {
+	list := append(slices.Clone(e.agents), proto.Session{SessionID: "standalone-agent", MachineID: "mac", Title: "Spike",
+		Cwd: "/code/spike", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()})
+	e.sessions("mac", list...)
+	e.f.setSessions("mac", list...)
 }
 
 func cardsToOwner(t *testing.T, s *Service, on bool) {
@@ -54,6 +64,7 @@ func TestAgentCardsToOwnerSkipTheSupervisor(t *testing.T) {
 func TestAgentCardsToOwnerSkipTheReviewerForAStandaloneAgent(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	cardsToOwner(t, e.s, true)
+	listStandalone(e)
 	for _, ix := range []proto.Interaction{askQuestion("ix_alone_q", "standalone-agent"), askPermission("ix_alone_p", "standalone-agent")} {
 		ix.ToolInput = json.RawMessage(`{"command":"git status"}`)
 		e.raise(ix)
@@ -124,5 +135,49 @@ func TestAgentCardsToOwnerSetting(t *testing.T) {
 	}
 	if got := e.s.view(ctx, false).AgentCardsToOwner; !got {
 		t.Fatal("GET /api/v1/assistant does not report the switch")
+	}
+}
+
+// With agents.delegate on, the switch also keeps an Agent's question from the assistant's delegate path: it is the
+// owner's at once, not delegating, and the delegate model is never asked (review of #20460).
+func TestAgentCardsToOwnerSuppressesQuestionDelegation(t *testing.T) {
+	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
+		return DelegateResult{}, nil
+	})
+	cardsToOwner(t, df.s, true)
+	ix := delegateQuestion("ix_owner_delegate")
+	df.ask(ix)
+	waitFor(t, "the question pushed to the owner", func() bool { return df.pushedFor(ix.ID) != nil })
+	if n := df.delegateCalls(); n != 0 {
+		t.Fatalf("the delegate model was asked %d times", n)
+	}
+	for _, shown := range df.shownAs(ix.ID) {
+		if shown.Delegating {
+			t.Fatal("the question was shown as delegating")
+		}
+	}
+}
+
+// Only a node's answer that the session is an ordinary Agent hands a card to the owner: an unknown session keeps the
+// existing route, and a scheduled or hub-opened assistant conversation keeps its reviewer from what the manager
+// persisted even when its node reports nothing useful (review of #20460).
+func TestAgentCardsToOwnerFailsTowardTheExistingRoute(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	cardsToOwner(t, e.s, true)
+	ctx := context.Background()
+	if !e.s.ownerKeepsAgentCard(ctx, askQuestion("ix_known", "worker-1")) {
+		t.Fatal("a listed ordinary Agent's card is not kept for the owner")
+	}
+	if e.s.ownerKeepsAgentCard(ctx, askQuestion("ix_ghost", "ghost-agent")) {
+		t.Fatal("a session the node does not know was treated as an ordinary Agent")
+	}
+	e.s.originSet(ctx, "mac", "worker-2", OriginTask, "task_scheduled", "")
+	if e.s.ownerKeepsAgentCard(ctx, askPermission("ix_sched", "worker-2")) {
+		t.Fatal("a scheduled assistant conversation's card lost its reviewer")
+	}
+	ghost := askPermission("ix_ghost_p", "ghost-agent")
+	e.raise(ghost)
+	if !heldBySupervisor(e.s, ghost.ID) {
+		t.Fatal("an unknown session's card did not keep the existing route")
 	}
 }

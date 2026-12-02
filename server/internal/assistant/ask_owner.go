@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,6 +16,9 @@ import (
 // background supervisor, a scheduled or hub-opened conversation: #18619, #18719), ask_user, confirm-outbound, extension
 // and manager-tool approvals keep their routes, because their reviewer is part of their safety boundary.
 
+// askOwnerLookup bounds ownerKeepsAgentCard's lookups, as the routes it precedes bound theirs.
+var askOwnerLookup = 3 * time.Second
+
 // agentCardsToOwner reports whether the switch is on.
 func (s *Service) agentCardsToOwner(ctx context.Context) bool {
 	v := s.settings(ctx).AgentCardsToOwner
@@ -24,6 +28,9 @@ func (s *Service) agentCardsToOwner(ctx context.Context) bool {
 // ownerKeepsAgentCard reports whether card ix skips every supervisor route because the switch is on and an ordinary
 // Agent raised it.
 func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction) bool {
+	// Every caller announces a card: the lookups below never hold it past their own bound (SUPER_RULES 5).
+	ctx, cancel := context.WithTimeout(ctx, askOwnerLookup)
+	defer cancel()
 	cfg := s.settings(ctx)
 	if cfg.AgentCardsToOwner == nil || !*cfg.AgentCardsToOwner || ix.SessionID == "" || ix.ToolName == "ask_user" {
 		return false
@@ -40,10 +47,21 @@ func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction)
 	if cfg.supervisorConversation(ix.SessionID) {
 		return false
 	}
-	if c, ok := s.session(ctx, ix.MachineID, ix.SessionID); ok && c.Assistant {
+	// A scheduled or hub-opened assistant conversation is known from what the manager persisted, so it keeps its
+	// reviewer while its node cannot be asked (#18619).
+	if s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) {
 		return false
 	}
-	return true
+	// Only a node's answer that the session is an ordinary Agent hands the card to the owner. A failed or missing
+	// answer keeps the existing route: an assistant conversation's card must never lose its reviewer by default.
+	var res struct {
+		Session proto.Session `json:"session"`
+		OK      bool          `json:"ok"`
+	}
+	if err := s.call(ctx, ix.MachineID, DeviceSessionGet, map[string]any{"session_id": ix.SessionID}, &res); err != nil || !res.OK {
+		return false
+	}
+	return !res.Session.Assistant
 }
 
 // releaseOwnerAgentCards hands the owner the Agents' cards a supervisor still holds once the switch is on, as when
