@@ -54,7 +54,7 @@ func TestManifestMatchesRegistration(t *testing.T) {
 func TestSettings(t *testing.T) {
 	def := settingsOf(nil)
 	all := assistantwire.WeeklyReviewSettingsSources{Todos: true, Assistant: true, Conversations: true, Agents: true, Chats: true, Knowledge: true}
-	if def.Enabled || def.Weekday != 5 || def.Time != "17:00" || def.Sources != all {
+	if def.Enabled || def.Weekday != 5 || def.Time != "17:00" || def.Sources != all || def.Call != assistantwire.WeeklyReviewCallModeRing {
 		t.Fatalf("defaults %+v", def)
 	}
 	ok := `{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"assistant":false,"conversations":false,"agents":true,"chats":false,"knowledge":false}}`
@@ -65,18 +65,31 @@ func TestSettings(t *testing.T) {
 	if got := settingsOf(stored); !got.Enabled || got.Weekday != 1 || got.Time != "09:30" || got.Sources.Assistant {
 		t.Fatalf("stored %s read %+v", stored, got)
 	}
-	if got := settingDescribe(stored); got != "on, Monday 09:30, sources todos+agents" {
+	if got := settingDescribe(stored); got != "on, Monday 09:30, sources todos+agents, meeting ring" {
 		t.Fatalf("describe %q", got)
 	}
 	// An older client sends the sources it knows: the others keep what is stored (or their default). A newer one's
 	// source this module does not know is ignored.
-	older, err := parseSettings(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":false,"assistant":true}}`), settingsOf(stored).Sources)
+	older, err := parseSettings(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":false,"assistant":true}}`), settingsOf(stored))
 	if err != nil || older.Sources.Todos || !older.Sources.Assistant || older.Sources.Conversations || !older.Sources.Agents {
 		t.Fatalf("older client %+v %v", older.Sources, err)
 	}
 	if newer, err := settingCheck(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","sources":{"todos":true,"mail":false}}`)); err != nil ||
 		settingsOf(newer).Sources != all {
 		t.Fatalf("newer client %s %v", newer, err)
+	}
+	// The meeting rings by default (#19127). It is kept only when it does not, so a module from before it, which
+	// refuses a field it does not know, still reads what is stored; a client that does not send it keeps what is.
+	if strictFields(stored, []string{"enabled", "weekday", "time", "sources"}) != nil {
+		t.Fatalf("ring kept as a field an older module refuses: %s", stored)
+	}
+	notify, err := settingCheck(json.RawMessage(`{"enabled":true,"weekday":1,"time":"09:30","call":"notify","sources":{"todos":true}}`))
+	if err != nil || settingsOf(notify).Call != assistantwire.WeeklyReviewCallModeNotify {
+		t.Fatalf("notify %s %v", notify, err)
+	}
+	if kept, err := parseSettings(json.RawMessage(`{"enabled":false,"weekday":1,"time":"09:30","sources":{"todos":true}}`), settingsOf(notify)); err != nil ||
+		kept.Call != assistantwire.WeeklyReviewCallModeNotify || kept.Enabled {
+		t.Fatalf("a client without call %+v %v", kept, err)
 	}
 	if v, err := settingCheck(json.RawMessage("null")); err != nil || v != nil {
 		t.Fatalf("null: %s %v", v, err)
@@ -91,6 +104,9 @@ func TestSettings(t *testing.T) {
 		"time 24:00":            `{"enabled":true,"weekday":1,"time":"24:00","sources":{"todos":true,"assistant":true}}`,
 		"time without a zero":   `{"enabled":true,"weekday":1,"time":"9:30","sources":{"todos":true,"assistant":true}}`,
 		"enabled as a string":   `{"enabled":"yes","weekday":1,"time":"09:30","sources":{"todos":true,"assistant":true}}`,
+		"an unknown call":       `{"enabled":true,"weekday":1,"time":"09:30","call":"video","sources":{"todos":true}}`,
+		"call not a string":     `{"enabled":true,"weekday":1,"time":"09:30","call":true,"sources":{"todos":true}}`,
+		"call null":             `{"enabled":true,"weekday":1,"time":"09:30","call":null,"sources":{"todos":true}}`,
 		"not an object":         `[1]`,
 	} {
 		if _, err := settingCheck(json.RawMessage(raw)); err == nil {
@@ -554,7 +570,7 @@ func TestRoutes(t *testing.T) {
 	}
 
 	if rec := do(s.settingsRoute, "GET", "/api/v1/weekly-review/settings", "", ""); rec.Code != 200 ||
-		strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":true,"knowledge":true}}` {
+		strings.TrimSpace(rec.Body.String()) != `{"enabled":false,"weekday":5,"time":"17:00","sources":{"todos":true,"assistant":true,"conversations":true,"agents":true,"chats":true,"knowledge":true},"call":"ring"}` {
 		t.Fatalf("settings %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", `{"enabled":true}`, "full"); rec.Code != http.StatusBadRequest || port.setting != nil {
@@ -569,7 +585,7 @@ func TestRoutes(t *testing.T) {
 	}
 	// An older client's two switches: the others keep their value.
 	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", body, "full"); rec.Code != 200 ||
-		strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"weekday":1,"time":"09:00","sources":{"todos":true,"assistant":false,"conversations":true,"agents":true,"chats":true,"knowledge":true}}` {
+		strings.TrimSpace(rec.Body.String()) != `{"enabled":true,"weekday":1,"time":"09:00","sources":{"todos":true,"assistant":false,"conversations":true,"agents":true,"chats":true,"knowledge":true},"call":"ring"}` {
 		t.Fatalf("put %d %s", rec.Code, rec.Body)
 	}
 	if got := settingsOf(port.setting); !got.Enabled || got.Sources.Assistant {
@@ -581,6 +597,15 @@ func TestRoutes(t *testing.T) {
 	}
 	if got := settingsOf(port.setting).Sources; got.Assistant || got.Chats || !got.Todos || !got.Knowledge {
 		t.Fatalf("stored after chats off %+v", got)
+	}
+	// Notifications only for the meeting (#19127); a client that does not know the switch keeps it.
+	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", `{"enabled":true,"weekday":1,"time":"09:00","call":"notify","sources":{}}`, "full"); rec.Code != 200 ||
+		!strings.Contains(rec.Body.String(), `"call":"notify"`) {
+		t.Fatalf("put notify %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(s.putSettingsRoute, "PUT", "/api/v1/weekly-review/settings", chatsOff, "full"); rec.Code != 200 ||
+		settingsOf(port.setting).Call != assistantwire.WeeklyReviewCallModeNotify {
+		t.Fatalf("an older client's put %d %s, stored %s", rec.Code, rec.Body, port.setting)
 	}
 
 	port.loadErr = errors.New("database down")
@@ -605,7 +630,7 @@ func TestEveryKeyIsTranslated(t *testing.T) {
 }
 
 func TestSettingsNullsWeekBoundsAndStoreWhitespace(t *testing.T) {
-	base := defaultSettings().Sources
+	base := defaultSettings()
 	for _, bad := range []string{
 		`{"enabled":null,"weekday":5,"time":"17:00","sources":{"todos":true}}`,
 		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":null}}`,

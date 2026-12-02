@@ -23,8 +23,11 @@ type service struct {
 	logf func(format string, args ...any)
 	now  func() time.Time
 	// mu serializes the changes to the records (a route's and the loop's), so the index never loses a line.
-	mu   sync.Mutex
-	wake chan struct{}
+	mu sync.Mutex
+	// callMu serializes the meeting's clock and Call me now (call.go), so one booked time never rings twice; a call
+	// can take a while to ring, so it is not mu.
+	callMu sync.Mutex
+	wake   chan struct{}
 	// digested is the last date the daily digest kept, digestRetryAt when it tries again after a failure; only the
 	// loop reads and writes them.
 	digested      string
@@ -222,7 +225,8 @@ func (s *service) announce(ctx context.Context, r assistantwire.WeeklyReview, l 
 	}
 	_, _, _, week := windowAt(end, loc)
 	title := i18n.T(l, "weekly-review.ready_push_title", i18n.Args{"week": week})
-	if err := s.port.Push(ctx, title, i18n.T(l, "weekly-review.ready_push_body"), "/reviews/"+string(r.ID)); err != nil {
+	if err := s.port.Push(ctx, modapi.WeeklyReviewPush{Title: title, Body: i18n.T(l, "weekly-review.ready_push_body"), Link: reviewLink(r.ID),
+		Key: "ready:" + string(r.ID)}); err != nil {
 		s.logf("push %s: %v", r.ID, err)
 		return
 	}
