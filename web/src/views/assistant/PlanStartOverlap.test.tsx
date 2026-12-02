@@ -417,6 +417,7 @@ describe("parent to-do with running subtasks", () => {
       interactions: [],
       plans: {},
       feed: [],
+      now: Date.parse("2026-12-03T12:00:00Z"),
     });
     const parentEntry = entries.running.find((item) => item.kind === "task" && item.todo.id === parent.id);
     expect(parentEntry && parentEntry.kind === "task" ? parentEntry.status : undefined).toBe("working");
