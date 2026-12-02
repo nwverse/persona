@@ -371,6 +371,16 @@ describe("plan start overlap notice", () => {
 });
 
 describe("parent to-do with running subtasks", () => {
+  // The fixtures are dated: on the real clock the parent, 48 hours without progress of its own, would be shelved
+  // (todoBucket) and leave In progress. These cases are about the roll-up, so they run at the fixtures' time.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-30T12:30:00Z"));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   const runningSession: Session = {
     machine_id: "box",
     session_id: "run-1",
