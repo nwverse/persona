@@ -635,9 +635,20 @@ func (s *Service) notifyInteraction(ix proto.Interaction, machine string, covere
 
 // notifyInteractionAt is notifyInteraction with a push level, related key, and optional escalation why_owner ("": derived).
 func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, covered bool, level, key, whyOwner string) {
+	s.notifyInteractionWithEscalation(ix, machine, covered, level != "" || key != "" || whyOwner != "", level, key, whyOwner)
+}
+
+// notifyInteractionWithEscalation pushes card ix and records that this pending occurrence was pushed so
+// follow-up reminders fire only for pushed cards and carry persisted escalation metadata when present.
+func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine string, covered, escalated bool, level, key, whyOwner string) {
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		p.pushed = true
+	}
+	s.fleet.mu.Unlock()
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSourceWithWhy(ix, level != "" || key != "" || whyOwner != "", whyOwner) // a level, key or whyOwner: ask_route rang it (card_layers.go)
+	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return
