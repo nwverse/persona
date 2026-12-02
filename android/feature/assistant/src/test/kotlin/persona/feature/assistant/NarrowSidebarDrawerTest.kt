@@ -469,4 +469,72 @@ class NarrowSidebarDrawerTest {
         assertTrue(SidebarFoldStore(context).chatsFolded)
         rule.onNodeWithText("周报整理").assertExists()
     }
+
+    @Test fun wideDrawerDoesNotDuplicateSettingsBadgeOrDotOnMoreAndSettingsRows() {
+        val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
+        val chat = Session(machineId = "hub", sessionId = "c1", title = "日常对话", status = "idle")
+        var fullWindowSearch by mutableStateOf(true)
+        var settingsCount by mutableStateOf(4)
+        var settingsDot by mutableStateOf(false)
+        var settingsBadge by mutableStateOf<String?>(null)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Brief, darkTheme = true, reduceMotion = true) {
+                Box(Modifier.width(340.dp).height(900.dp).background(PersonaTheme.palette.background)) {
+                    AssistantDrawer(
+                        query = "",
+                        onQuery = {},
+                        groups = ConversationGroups(main, emptyList(), listOf(chat), recent = listOf(chat)),
+                        active = main.key,
+                        hasMain = true,
+                        onEnd = null,
+                        onMain = {},
+                        onOpen = {},
+                        onInfo = {},
+                        onNew = {},
+                        onSettings = {},
+                        settingsCount = settingsCount,
+                        settingsDot = settingsDot,
+                        settingsBadge = settingsBadge,
+                        fullWindowSearch = fullWindowSearch,
+                    )
+                }
+            }
+        }
+        // Wide mode keeps the footer Settings gear badge, so collapsed More and expanded Settings must not duplicate "4".
+        rule.onAllNodesWithText("4").assertCountEquals(1)
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("sidebar-more-item-settings").assertExists()
+        rule.onAllNodesWithText("4").assertCountEquals(1)
+
+        // Wide mode with settingsDot or settingsBadge must not duplicate a dot on Settings or collapsed More.
+        rule.runOnIdle {
+            settingsCount = 0
+            settingsDot = true
+            settingsBadge = "New"
+        }
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("sidebar-page-dot-settings", useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("sidebar-more-dot", useUnmergedTree = true).assertCountEquals(0)
+
+        // Narrow drawer (no bottom Settings gear) still surfaces settingsDot and settingsCount on More / Settings.
+        rule.runOnIdle { fullWindowSearch = false }
+        rule.waitForIdle()
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("sidebar-page-dot-settings", useUnmergedTree = true).assertCountEquals(1)
+
+        rule.runOnIdle {
+            settingsDot = false
+            settingsBadge = null
+            settingsCount = 4
+        }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("4").assertCountEquals(1)
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("4").assertCountEquals(1)
+    }
 }
