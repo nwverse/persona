@@ -2590,6 +2590,7 @@ code. Its fields use the names of the module contract in #13430 section 4, in ca
 | `chat_card_kinds` | `cardRenderers` (pending-card kinds the core has no card for) | yes (#13846) |
 | `composer_actions`, `chat_accessories` | `chatSlots`: `composer.trailingAction`, `chat.tail`, `chat.bar`, `interaction.asked` | yes (#13846) |
 | `shell_places` (what stays live) | `shellSlots`: `shell.live` (what a module keeps going away from the page that started it) | yes (#20622) |
+| (a call's kind) | `callKinds`: the kinds of answered calls it takes on (a hub call's `kind`, e.g. `review`), its code's `calls` | yes (#19127) |
 
 `registerModule` refuses a descriptor that fills a field the shell does not serve yet (`wants`) rather than dropping it
 silently, and names what it refuses: a chat slot the shell does not have, a Settings category whose key is not the module's id or its id
@@ -2663,6 +2664,14 @@ session, who answers, whether it can send, the transcript and the cards on read,
 on the folded rail, and `top`, a strip over a narrow screen's page. A shell slot never loads a module: only code a page
 already loaded draws (`shellSlotFillers`), so a shell with nothing live draws nothing and fetches nothing; a part that
 throws is left out. The voice module's live strip is the one filler ("Voice chat", Lifecycle).
+
+**Call kinds** (#19127, `takeAnsweredCall` in `web/src/core/module-host.ts`): a call answered here (the incoming call card,
+"Incoming calls") goes to the enabled module whose `callKinds` names its `kind`, which loads its code then (nothing of it
+is fetched before) and hands it the call: its id and kind, its conversation and the hub's call as read
+(`AnsweredCall`); the module opens its own page for the call and answers true. None takes it, it declines, or its code
+cannot load: the call goes on as the shell's own (the conversation with a voice call). The core names no kind; a kind is
+one module's (a second is refused at registration). The weekly-review module takes `review` (its meeting walks the
+review), as the iPhone's core hands a review call to the module's `ReviewMeetingCall`.
 
 A module's Settings category is listed after its group's own (`views/settings/nav.ts` `navGroups`), opens by
 `?tab=<key>`, is found by the search box, and draws the module's page, loaded on its first render. A pending card whose
