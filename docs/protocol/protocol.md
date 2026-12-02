@@ -5352,6 +5352,7 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
 - **Scheduled prompt references.** The hub advertises `task_input` for the Web prompt editor. A leading file context carries `path`, `machine`, `cwd`, `launcher` and `runtime`. Skills retain their opaque `ref`. Nodes advertise `task_input` for content validation and file-reference delivery. The task picker requests `task_input=1` on the existing file-list endpoint so the node confines listings to the selected physical working directory. See [scheduled prompts](../assistant/assistant.md#files-and-skills-in-scheduled-prompts).
 - **Scheduled execution.** Node capability `task_execution` adds `assistant.directory` and strict `task_execution:true` on `assistant.send`. The manager refuses either on an older node before dispatch (`node_outdated`). During a scheduled run, that definite pre-delivery refusal waits up to `assistant.task_execution_wait_seconds` (default 600) for the capability, then records `task_execution_wait_timeout` wrapping definite non-delivery. Only attested inherited ordinary tasks may omit the capability earlier; actual omission is recorded as `compatibility_fallback: "legacy_task_execution"`. The node validates `cwd`, prevents resuming another directory/launcher, and permits same-model transient recovery only.
 - **Assistant supervision instructions.** `assistant_supervision_instructions` adds manager-owned `supervision_instructions` to `assistant.send`, `assistant.warm` and headless `session.send`, and to `assistant.model` / send-parameter resolution. A nonempty policy is refused with `node_outdated` before dispatch to an older or pre-handshake node; ordinary messages with an empty policy remain compatible. New nodes apply the exact policy as Claude system instructions or Codex developer instructions, include it in the execution fingerprint and honor explicit empty metadata as role removal. Update assistant nodes before rolling out the manager's slimmer shared instructions; the shared directory is never rewritten per role. Role scope, busy transitions and custom-runtime refusals are in `docs/assistant/assistant.md`, "Role-scoped supervision instructions (#8251)". The protocol version is unchanged.
+- **Assistant segment clearing.** A node that advertises `assistant_segment_clear_v1` supports the turn inspection and interruption RPCs in "Logical assistant conversation segments". The manager only uses this path with an announcing node.
 - **Agent start speed.** `session_start_speed` adds `speed` to `session.start` and `session.start.work` for a new terminal Codex or Claude Code Agent. Codex validates the selected model's advertised tier; Claude Code writes one merged per-start settings file. Faster speed on any resume, another launcher or a runtime is refused. A manager returns `node_outdated` for `fast` or `ultrafast` on a node without the capability, including pre-handshake nodes; omitted and `standard` keep the old behavior. See "Agent start speed".
 - **Per-start Claude model aliases.** `session_start_model_aliases` adds `model_aliases` to `session.start` and `session.start.work` for a new Claude Code terminal Agent. The object maps `sonnet_model`, `haiku_model`, `opus_model`, `fable_model` and `subagent_model` to validated concrete model IDs. The node merges them into a private per-start settings file; the shared launcher settings, the launcher's model and the assistant's model do not change. A nonempty object on a resume, another runtime or a node without the capability, including pre-handshake nodes, is refused with `node_outdated` before launch. Omission and an empty object keep the old behavior.
 - **Assistant start speed.** `assistant_service_tier` adds `service_tier` to a new conversation's `assistant.send`. The node consumes it only for a new Codex conversation, waits for `thread/settings/update` to acknowledge the advertised native tier before the first `turn/start`, and leaves effort independent. It rejects the field on an existing session or a non-Codex runtime. The one-shot request is not retained in process state, execution fingerprints, warm starts or recovery; later speed changes still use `session.speed`. A manager refuses a nonempty value with `node_outdated` on a node without the capability, including pre-handshake nodes. Omission and the protocol version are unchanged.
@@ -8057,6 +8058,26 @@ keeps its settings.
 routing of existing segments. Queued inputs retain their original `client_msg_id`; a sending/in-doubt input fences
 later input until reconciled. Definitive first-turn refusal restores the source at a higher epoch. The source is
 closed only after first-turn acceptance. Full/image requests and scoped subscriptions always use public identity.
+
+For a node with `assistant_segment_clear_v1`, `assistant.segment.turn {session_id}` reads the current physical session
+status. A verifiable running turn has `turn_id` and a node-clock RFC 3339 `expires_at`. The manager binds both values to
+its owner confirmation and calls `assistant.segment.interrupt {session_id, expected_turn_id, expires_at, segment_epoch?}`
+only after confirming the same session and checking its own pending interactions. The node checks freshness and
+local state again under the input and lifecycle locks. The locally owned Codex app-server receives the native turn ID;
+the call keeps the process and its terminals and does not invoke the user Stop path or cancel scheduled follow-ups.
+
+A settled interruption returns `{settled: true, status}`. Refusals carry the latest locally observed status and turn ID,
+when available. Codes include `segment_turn_changed`, `segment_confirmation_expired`, `segment_interaction_pending`,
+`segment_background_work`, `busy` and `segment_turn_unverified`. Engines without an exact supported turn
+operation refuse while running. A transport or settle failure after issuing the interruption reports
+`segment_interrupt_unconfirmed` with `delivered: "unknown"`. Refresh state before continuing. Retirement separately
+rechecks current work, queued input and interactions.
+
+`assistant.segment.prepare` reserves a new physical session with the target launcher, model, permission mode and
+manager role policy, without model input. `assistant.segment.receipt` identifies the allocation by operation ID. The
+node's existing state record carries the positive receipt across restarts. A reserved empty Claude session without a
+transcript can be opened under its original ID. A missing prepared Codex rollout refuses first input with
+`missing_generation` and leaves input unsent. The manager supplies current role policy again with the first input.
 
 Logical seq values remain signed-int32-safe integers. Each later segment starts at the previous segment's offset plus
 its frozen physical end. First-segment item IDs and history remain unchanged; later item IDs have a segment namespace.
