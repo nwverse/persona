@@ -991,6 +991,8 @@ existing overview list style.
 
 ### 3.4 Lists and rows
 
+**Deferred owner decisions (#21149).** Decisions marked `can_wait` remain immediately visible and counted in the existing owner-decision entry. The server uses Needs you placement while retaining the deferred urgency marker; delaying a briefing or notification never hides the decision. Reuse the current decision row and actions, without generating a second card or an additional push. A plain awaiting-reply row remains in Can wait.
+
 - **Android Agents seen rows** (#12584): reading a visible Unread or Just finished row keeps it in place as Seen for the
   current visit. Fresh work takes its usual position and only unread work contributes to the Unread count. By state offers
   **Clear Seen (N)** for its retained rows. Pull to refresh or change the list scope to start a new visit. Appearance →

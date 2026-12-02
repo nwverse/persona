@@ -9,7 +9,6 @@ export function homeNeedsYouDecisions(todos: readonly Todo[]): Todo[] {
     .filter((t) => {
       if (t.done_at || isCancelled(t) || decisionDismissed(t)) return false;
       const a = openAsk(t);
-      if (a?.for_briefing) return false;
       const ok = reviewState(t) === "needs_user" || a?.outcome === "decide" || a?.outcome === "cannot";
       const v = t.view;
       return v ? v.section === "needs_you" && v.reason !== "agent_asks" && (ok || v.reason === "owner_decides") : ok;

@@ -1,5 +1,9 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Deferred notification is separate from decision visibility (#21149)
+
+A persisted owner ask can be correct while the list and badge hide it. Test the final server projection and client selector together with the no-push assertions. Keep `for_briefing` as delivery policy, not a frontend visibility filter; keep deferred urgency without putting a real owner decision into an uncounted section. Use the same original ask so answering and dismissal do not leave duplicates.
+
 ## A socket blip must not drop a Claude pane the process still names (#20471)
 
 Orca's control socket can vanish while the claude process and its terminal keep running. A tolerant refresh that
