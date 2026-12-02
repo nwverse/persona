@@ -30,6 +30,11 @@ type SkillItem struct {
 	// "bin/x-linux-amd64"). The assistant's computer gets only its own platform's, at SkillProgramFile in the skill
 	// (#16265). At most SkillProgramsMost; not with source data.
 	Programs map[string]Command `json:"programs,omitempty"`
+	// Agents: the Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills
+	// (agent.skills.apply, docs/extensions/extensions.md "Skills for Agents on every computer", #16265); without it only
+	// the assistant does. Part of what the owner agrees to (Digest). Not with source data. It takes effect only for a
+	// package from the official market or one under `personad extension dev`.
+	Agents bool `json:"agents,omitempty"`
 }
 
 // SkillProgramsMost is the most programs one skill may carry.
@@ -225,6 +230,9 @@ func init() {
 		if err := checkSkillPrograms(s); err != nil {
 			return s.ID, fmt.Errorf("skill %s: %v", s.ID, err)
 		}
+		if s.Agents && s.FromData() {
+			return s.ID, fmt.Errorf("skill %s: agents: not for a skill from the data directory (source data)", s.ID)
+		}
 		return s.ID, nil
 	}}
 	Points["prompts"] = Point{Name: "prompts", Namespace: "prompts", Version: 1, Item: func(raw json.RawMessage) (string, error) {
@@ -365,6 +373,17 @@ func (m *Manifest) AssistantParts() []AssistantItem {
 	for _, p := range m.Prompts() {
 		if p.Kind == PromptInstructions && !p.FromData() {
 			out = append(out, AssistantItem{ID: "prompts/" + p.ID, Instructions: p.File})
+		}
+	}
+	return out
+}
+
+// AgentSkills are the manifest's skills contributions the Agents on every computer get too (SkillItem.Agents).
+func (m *Manifest) AgentSkills() []SkillItem {
+	var out []SkillItem
+	for _, s := range m.Skills() {
+		if s.Agents && !s.FromData() {
+			out = append(out, s)
 		}
 	}
 	return out

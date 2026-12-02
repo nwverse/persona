@@ -1189,13 +1189,19 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
     /// bin/<name> in the skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse
     /// the manifest.
     public var programs: [String: [String: String]]?
+    /// The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills
+    /// (docs "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the
+    /// owner agrees to. Takes effect only for a package from the official market or one under extension dev. Not with
+    /// source data. Hubs before it refuse the manifest.
+    public var agents: Bool?
 
-    public init(id: String = "", title: String? = nil, dir: String = "", source: String? = nil, programs: [String: [String: String]]? = nil) {
+    public init(id: String = "", title: String? = nil, dir: String = "", source: String? = nil, programs: [String: [String: String]]? = nil, agents: Bool? = nil) {
         self.id = id
         self.title = title
         self.dir = dir
         self.source = source
         self.programs = programs
+        self.agents = agents
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1204,6 +1210,7 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
         case dir
         case source
         case programs
+        case agents
     }
 
     public init(from decoder: Decoder) throws {
@@ -1213,6 +1220,7 @@ public nonisolated struct ExtensionSkillItem: Codable, Hashable, Sendable {
         self.dir = (try? c.decodeIfPresent(String.self, forKey: .dir)) ?? ""
         self.source = try? c.decodeIfPresent(String.self, forKey: .source)
         self.programs = try? c.decodeIfPresent([String: [String: String]].self, forKey: .programs)
+        self.agents = try? c.decodeIfPresent(Bool.self, forKey: .agents)
     }
 }
 

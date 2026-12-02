@@ -123,9 +123,10 @@ func checkProgramNames(s PluginSkill) error {
 
 // checkProgramFiles holds the files of a skill with programs to what the hub sent: every program at its ProgramFile
 // for goos and the files hashing to the skill's ProgramSkillDigest, so a skill whose bytes changed on the way is not
-// kept. A digest of another form (a SkillDigest) is refused: it cannot vouch for the bytes.
-func checkProgramFiles(s PluginSkill, goos string) error {
-	if len(s.Programs) == 0 || s.Files == nil {
+// kept. A digest of another form (a SkillDigest) is refused: it cannot vouch for the bytes. every holds a skill
+// without programs to the same (the Agents' skills, ApplyAgentSkills, are all checked).
+func checkProgramFiles(s PluginSkill, goos string, every bool) error {
+	if (len(s.Programs) == 0 && !every) || s.Files == nil {
 		return nil
 	}
 	if !strings.HasPrefix(s.Digest, programDigestPrefix) {
@@ -342,43 +343,55 @@ func stagePluginSkill(dir string, s PluginSkill, files map[string][]byte) error 
 // does not have (the hub sends them again). A skill with programs whose files do not check (checkProgramFiles) is
 // left as it is here and named in err, with need and the other skills applied all the same.
 func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
+	need, skipped, err := applyPlugins(dir, skills, false)
+	if err != nil {
+		return nil, err
+	}
+	return need, skipped
+}
+
+// applyPlugins is ApplyPlugins, with the skills whose files did not check in skipped and err only for a failure that
+// stopped it (before any change, when it refused the skills). checked holds every skill to its ProgramSkillDigest
+// (checkProgramFiles every), and keeps one listed without files only while the copy here still hashes to it
+// (copyHashesTo), so a copy changed on disk is asked for again.
+func applyPlugins(dir string, skills []PluginSkill, checked bool) (need []string, skipped, err error) {
 	// Validate every skill and file path before creating or mutating PluginDir so invalid input
 	// has zero side effects and cannot partially modify or destroy existing plugin skills.
 	seenNames := make(map[string]bool, len(skills))
 	validatedFiles := make([]map[string][]byte, len(skills))
 	skip := make([]bool, len(skills))
-	var skipped []error
+	var skippedErrs []error
 	for idx, s := range skills {
 		if !validPluginSkillName(s.Name) {
-			return nil, fmt.Errorf("plugin skill %q: not a name", s.Name)
+			return nil, nil, fmt.Errorf("plugin skill %q: not a name", s.Name)
 		}
 		if !validStampField(s.Plugin) || !validStampField(s.Digest) {
-			return nil, fmt.Errorf("plugin skill %q: invalid metadata", s.Name)
+			return nil, nil, fmt.Errorf("plugin skill %q: invalid metadata", s.Name)
 		}
 		key := foldPathKey(s.Name)
 		if seenNames[key] {
-			return nil, fmt.Errorf("plugin skill %q: duplicate name", s.Name)
+			return nil, nil, fmt.Errorf("plugin skill %q: duplicate name", s.Name)
 		}
 		seenNames[key] = true
 		if err := checkProgramNames(s); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if err := checkProgramFiles(s, runtime.GOOS); err != nil {
+		if err := checkProgramFiles(s, runtime.GOOS, checked); err != nil {
 			// Only this skill is left as it is here (the copy kept, nothing written); the others go on.
-			skipped = append(skipped, err)
+			skippedErrs = append(skippedErrs, err)
 			skip[idx] = true
 			continue
 		}
 		if s.Files != nil {
 			files, err := validatePluginSkillFiles(s)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			validatedFiles[idx] = files
 		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	keepNames := make(map[string]bool, len(skills))
 	keepInfos := make([]os.FileInfo, 0, len(skills))
@@ -392,7 +405,7 @@ func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 			continue
 		}
 		if s.Files == nil {
-			if stamp, ok := readPluginStamp(at); !ok || stamp != s.Plugin+" "+s.Digest {
+			if stamp, ok := readPluginStamp(at); !ok || stamp != s.Plugin+" "+s.Digest || (checked && !copyHashesTo(at, s.Digest)) {
 				need = append(need, s.Name)
 			}
 			if info, err := os.Lstat(at); err == nil {
@@ -401,7 +414,7 @@ func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 			continue
 		}
 		if err := stagePluginSkill(dir, s, validatedFiles[idx]); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if info, err := os.Lstat(at); err == nil {
 			keepInfos = append(keepInfos, info)
@@ -426,7 +439,7 @@ func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 			_ = os.RemoveAll(at)
 		}
 	}
-	return need, errors.Join(skipped...)
+	return need, errors.Join(skippedErrs...), nil
 }
 
 // pluginNames lists the plugin skills kept here.

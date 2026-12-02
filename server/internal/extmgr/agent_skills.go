@@ -1,0 +1,279 @@
+package extmgr
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+)
+
+// Skills for Agents on every computer (skills[].agents, docs/extensions/extensions.md "Skills for Agents on every
+// computer", #16265): an extension's skill marked agents goes to every computer whose node knows agent.skills.apply
+// (nodeproto.AgentSkills), and the node puts it in the plugin the Agents Persona starts load, beside the built-in
+// skills. Each computer gets the whole set: first every skill's digest, then the files of each skill it said it lacks,
+// one skill per call, so megabytes cross once per version and platform and no call carries more than one skill's files.
+// The set is sent when a computer connects, when the extensions are loaded, and after any change to them (an install,
+// an upgrade, a switch, a rollback, `extension dev`) or to the markets; a computer whose set did not change since the
+// last one it took is not called.
+//
+// Only a package from the official market (officialPackage) or one under `personad extension dev` may give the Agents
+// a skill; any other package's skill marked agents goes to the assistant's computer as before, and nowhere else. Every
+// skill's digest is its ProgramSkillDigest over the files as that computer's platform gets them (with only its own
+// builds of the skill's programs), and the node keeps nothing that does not hash to it.
+
+// agentSkillsWait is how long one computer's round may take: a skill of 8 MB over a slow link.
+const agentSkillsWait = 10 * time.Minute
+
+// agentSkill is one skill for the Agents as a computer of one platform gets it: what agent.skills.apply lists, and how to
+// read its files (they are read only when the computer needs them, and refused when they changed since).
+type agentSkill struct {
+	wire  nodeproto.AgentSkill
+	files func() map[string][]byte
+}
+
+// agentSkillsState is what the manager keeps of each computer's set: the set it took last (agentSkillsKey), and a lock
+// so one computer's rounds never cross. In memory only: after a restart every computer is sent its set when it
+// connects.
+type agentSkillsState struct {
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex
+	applied map[string]string
+	// held: the extensions could not all be read at start (attachExtensions). Their skills would be missing from the
+	// set, and every computer would drop them; nothing is sent until the manager starts again.
+	held bool
+}
+
+func (st *agentSkillsState) lock(machine string) *sync.Mutex {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.locks == nil {
+		st.locks = map[string]*sync.Mutex{}
+	}
+	if st.locks[machine] == nil {
+		st.locks[machine] = &sync.Mutex{}
+	}
+	return st.locks[machine]
+}
+
+func (st *agentSkillsState) took(machine string) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.applied[machine]
+}
+
+// remember records key as the set machine took; "" forgets it (the next round calls the computer whatever the set).
+func (st *agentSkillsState) remember(machine, key string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if key == "" {
+		delete(st.applied, machine)
+		return
+	}
+	if st.applied == nil {
+		st.applied = map[string]string{}
+	}
+	st.applied[machine] = key
+}
+
+func (st *agentSkillsState) isHeld() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.held
+}
+
+func (st *agentSkillsState) hold() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.held = true
+}
+
+// agentSkillsCapable: the computer's node said it answers agent.skills.apply. A node from before says nothing and is
+// never called; its Agents keep the built-in skills.
+func (m *Machine) agentSkillsCapable() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.AgentSkills)
+}
+
+// agentSkillsAllowed: p may give the Agents its skills: a package from the official market (officialPackage), or one
+// under `personad extension dev`. specOf is the markets' spec by id (marketSpec).
+func agentSkillsAllowed(p *extension.Extension, specOf func(id string) (string, bool)) bool {
+	return p.Record.Source == extension.SourceDev || officialPackage(p.Record, specOf)
+}
+
+// agentSkills are the skills the Agents on a computer of platform get ("" when the computer has not said: then no
+// skill with programs), in the registry's order: those marked agents of every plugin switched on and allowed
+// (agentSkillsAllowed), not switched off, from its package. A name another extension's skill took is left out, as an
+// extension's skills over 8 MB in all are (extensionSkillMost, counted with this platform's builds only); each such
+// case is logged once while it lasts.
+func (ps *extensions) agentSkills(platform string, specOf func(id string) (string, bool)) []agentSkill {
+	var out []agentSkill
+	if ps == nil || ps.reg == nil {
+		return out
+	}
+	spec := map[string]struct {
+		v  string
+		ok bool
+	}{}
+	cachedSpec := func(id string) (string, bool) { // the markets are read once per round
+		if s, ok := spec[id]; ok {
+			return s.v, s.ok
+		}
+		v, ok := specOf(id)
+		spec[id] = struct {
+			v  string
+			ok bool
+		}{v, ok}
+		return v, ok
+	}
+	taken := map[string]string{}
+	for _, p := range ps.reg.List() {
+		if !p.Record.Enabled || p.Problem != "" || p.Dir == "" || len(p.Manifest.AgentSkills()) == 0 {
+			continue
+		}
+		if !agentSkillsAllowed(p, cachedSpec) {
+			ps.dataLog("agents/"+p.Record.ID, fmt.Sprintf("plugin %s: skills for Agents not sent: only a package from the official market, or one under extension dev, gives Agents skills", p.Record.ID))
+			continue
+		}
+		ps.dataLogged.Delete("agents/" + p.Record.ID)
+		total := 0
+		for _, s := range p.Manifest.AgentSkills() {
+			name := filepath.Base(filepath.Join(p.Dir, filepath.FromSlash(s.Dir)))
+			key := "agents/" + p.Record.ID + "/" + s.Dir + "/" + platform
+			if !assistantskills.ValidPluginSkillName(name) {
+				ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent to Agents, %q cannot name a skill on a computer", p.Record.ID, s.Dir, name))
+				continue
+			}
+			if by, ok := taken[assistantskills.PluginSkillKey(name)]; ok {
+				ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent to Agents, %s has one with that name", p.Record.ID, name, by))
+				continue
+			}
+			b, ok, err := ps.programSkill(p, s, platform)
+			switch {
+			case !ok:
+				ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent to Agents, no build of its programs for %q", p.Record.ID, s.Dir, platform))
+				continue
+			case err != nil || total+b.size > extensionSkillMost:
+				ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent to Agents (%v, %d bytes for %s)", p.Record.ID, s.Dir, err, total+b.size, platform))
+				continue
+			}
+			ps.dataLogged.Delete(key)
+			total += b.size
+			taken[assistantskills.PluginSkillKey(name)] = p.Record.ID
+			out = append(out, agentSkill{
+				wire:  nodeproto.AgentSkill{Name: name, Extension: p.Record.ID, Digest: b.digest, Programs: slices.Sorted(maps.Keys(s.Programs))},
+				files: ps.programFilesLoader(p, s, platform, b.digest),
+			})
+		}
+	}
+	return out
+}
+
+// agentSkillsKey is what a computer's set is told apart by: each skill's name, extension, digest and programs.
+func agentSkillsKey(skills []agentSkill) string {
+	list := make([]nodeproto.AgentSkill, 0, len(skills))
+	for _, s := range skills {
+		list = append(list, s.wire)
+	}
+	b, _ := json.Marshal(list)
+	return string(b)
+}
+
+// agentSkillsList is the set as agent.skills.apply lists it, with the files of the skill named with (none for "").
+func agentSkillsList(skills []agentSkill, with string, files map[string][]byte) []nodeproto.AgentSkill {
+	list := make([]nodeproto.AgentSkill, 0, len(skills))
+	for _, s := range skills {
+		w := s.wire
+		if w.Name == with {
+			w.Files = files
+		}
+		list = append(list, w)
+	}
+	return list
+}
+
+// quietAgentSkillsError: err is one the computer gets over by itself, not worth a line: it went away (it is sent its set
+// when it connects again), it is a node from before the method, or it is restarting.
+func quietAgentSkillsError(err error) bool {
+	return errors.Is(err, errOffline) || strings.Contains(err.Error(), "unknown method "+nodeproto.MethodAgentSkillsApply) ||
+		strings.Contains(err.Error(), nodeproto.CodeRestarting)
+}
+
+// syncAgentSkills hands computer m the skills its Agents get, when its node knows how (agentSkillsCapable): every
+// skill's digest first, then the files of each it lacks. connected: m just connected, so it is called whatever it took
+// before. It records the set once m has every skill of it, so a later round with the same set does not call it.
+func (h *Manager) syncAgentSkills(ctx context.Context, m *Machine, connected bool) {
+	ps := h.extensions
+	if ps == nil || ps.reg == nil || ps.agentSkillsState.isHeld() || !m.isOnline() || !m.agentSkillsCapable() {
+		return
+	}
+	id := m.cfg.ID
+	l := ps.agentSkillsState.lock(id)
+	l.Lock()
+	defer l.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentSkillsWait)
+	defer cancel()
+	skills := ps.agentSkills(h.skillPlatform(id), h.marketSpec)
+	key := agentSkillsKey(skills)
+	if !connected && ps.agentSkillsState.took(id) == key {
+		return
+	}
+	ps.agentSkillsState.remember(id, "")
+	apply := func(list []nodeproto.AgentSkill) ([]string, bool) {
+		var out nodeproto.AgentSkillsApplied
+		if err := m.call(ctx, nodeproto.MethodAgentSkillsApply, nodeproto.AgentSkillsApply{Skills: list}, &out); err != nil {
+			if !quietAgentSkillsError(err) {
+				h.logf("[%s] skills for Agents: %v", id, err)
+			}
+			return nil, false
+		}
+		return out.Need, true
+	}
+	need, ok := apply(agentSkillsList(skills, "", nil))
+	if !ok {
+		return
+	}
+	complete := true
+	for _, name := range need {
+		i := slices.IndexFunc(skills, func(s agentSkill) bool { return s.wire.Name == name })
+		if i < 0 {
+			complete = false // not one of the set: the node answered for another
+			continue
+		}
+		files := skills[i].files()
+		if files == nil { // changed since it was listed (logged): the round the change starts sends it
+			complete = false
+			continue
+		}
+		still, ok := apply(agentSkillsList(skills, name, files))
+		if !ok {
+			return
+		}
+		if slices.Contains(still, name) {
+			h.logf("[%s] skills for Agents: %s was not kept", id, name)
+			complete = false
+		}
+	}
+	if complete {
+		ps.agentSkillsState.remember(id, key)
+	}
+}
+
+// syncAgentSkillsEverywhere hands every computer online its set (syncAgentSkills); those away get it when they connect.
+func (h *Manager) syncAgentSkillsEverywhere(ctx context.Context) {
+	for _, m := range h.machinesNow() {
+		if m.isOnline() {
+			go h.syncAgentSkills(ctx, m, false)
+		}
+	}
+}
