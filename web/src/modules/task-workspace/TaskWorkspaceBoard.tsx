@@ -522,7 +522,7 @@ export function TaskWorkspaceBoard({
                   testId="tw-switch-basic"
                   onClick={onSwitchToBasic}
                 >
-                  <span className="hidden @[400px]:inline">{t("task-workspace.view_basic")}</span>
+                  <span className="tw-basic-label">{t("task-workspace.view_basic")}</span>
                 </Button>
                 <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={handleRefresh} />
                 {canWrite && onNewTask && !unavailable && (

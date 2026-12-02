@@ -471,14 +471,14 @@ export function TaskWorkspaceOrchestration({
         {isTaskCause && edge.cause.id !== taskId ? (
           <button
             type="button"
-            className="tw-context-link max-w-[220px]"
+            className="tw-context-link tw-max-link-md"
             onClick={() => onOpenTask(edge.cause.id, trace?.manager || manager)}
           >
             <span className="text-ink-3">{traceCauseKindLabel(edge.cause.kind)}:</span>
             <span className="truncate">{label}</span>
           </button>
         ) : (
-          <span className="tw-chip max-w-[220px]">
+          <span className="tw-chip tw-max-link-md">
             <span className="text-ink-3">{traceCauseKindLabel(edge.cause.kind)}:</span>
             <span className="truncate">{label}</span>
           </span>
@@ -691,7 +691,7 @@ export function TaskWorkspaceOrchestration({
                     data-testid={`tw-split-created-${child.id}`}
                     onClick={() => onOpenTask(child.id, manager)}
                   >
-                    <span className="truncate max-w-[220px]">{child.title}</span>
+                    <span className="truncate tw-max-link-md">{child.title}</span>
                   </button>
                 ))}
               </div>
@@ -702,7 +702,7 @@ export function TaskWorkspaceOrchestration({
             {splitChildren.map((child, idx) => (
               <div
                 key={child.key}
-                className="flex flex-col gap-2 rounded-lg border border-line bg-inset/60 p-2.5"
+                className="tw-subcard flex flex-col gap-2"
                 data-testid={`tw-split-child-${idx}`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -754,7 +754,7 @@ export function TaskWorkspaceOrchestration({
                       checked={child.copyRepoLinks}
                       onChange={(e) => updateChild(idx, { copyRepoLinks: e.target.checked })}
                       data-testid={`tw-split-copy-links-${idx}`}
-                      className="accent-[var(--accent)]"
+                      className="tw-check"
                     />
                     <span>{t("task-workspace.split_copy_repo_links")}</span>
                   </label>
@@ -769,7 +769,7 @@ export function TaskWorkspaceOrchestration({
                             checked={child.afterIndices.includes(depIdx)}
                             onChange={() => toggleAfterIndex(idx, depIdx)}
                             data-testid={`tw-split-after-${idx}-${depIdx}`}
-                            className="accent-[var(--accent)]"
+                            className="tw-check"
                           />
                           <span>#{depIdx + 1}</span>
                         </label>
@@ -787,9 +787,9 @@ export function TaskWorkspaceOrchestration({
                           type="checkbox"
                           checked={child.moveBlockerIds.includes(gate.id)}
                           onChange={() => toggleMoveBlocker(idx, gate.id)}
-                          className="accent-[var(--accent)]"
+                          className="tw-check"
                         />
-                        <span className="truncate max-w-[160px]">{gate.target || gate.id}</span>
+                        <span className="truncate tw-max-link-xs">{gate.target || gate.id}</span>
                       </label>
                     ))}
                   </div>
@@ -843,7 +843,7 @@ export function TaskWorkspaceOrchestration({
                       className="tw-context-link"
                       onClick={() => onOpenTask(cid, manager)}
                     >
-                      <span className="truncate max-w-[200px]">{displayTaskTitle(cid)}</span>
+                      <span className="truncate tw-max-link-sm">{displayTaskTitle(cid)}</span>
                     </button>
                   ))}
                 </div>
@@ -896,7 +896,7 @@ export function TaskWorkspaceOrchestration({
                 checked={forceActiveAgent}
                 onChange={(e) => setForceActiveAgent(e.target.checked)}
                 data-testid="tw-merge-force"
-                className="accent-[var(--accent)]"
+                className="tw-check"
               />
               <span>{t("task-workspace.merge_force_active_agent")}</span>
             </label>

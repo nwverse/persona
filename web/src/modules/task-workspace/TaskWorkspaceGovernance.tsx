@@ -547,7 +547,7 @@ export function WorkspaceDecisionsPanel({
                                 title: displayTitle(item.task_id),
                               })}
                               data-testid={`tw-decision-check-${item.task_id}`}
-                              className="mt-1 shrink-0 accent-[var(--accent)]"
+                              className="mt-1 shrink-0 tw-check"
                             />
                           )}
                           <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -827,7 +827,7 @@ export function WorkspaceMaintenancePanel({
                     className="tw-context-link"
                     onClick={() => onSelectTask(item.id, manager)}
                   >
-                    <span className="truncate max-w-[200px]">{item.title || item.id}</span>
+                    <span className="truncate tw-max-link-sm">{item.title || item.id}</span>
                   </button>
                 ))}
               </div>
@@ -864,7 +864,7 @@ export function WorkspaceMaintenancePanel({
               className="tw-input"
             />
 
-            <div className="max-h-48 overflow-y-auto rounded-lg border border-line bg-inset/60 divide-y divide-line">
+            <div className="tw-picker-list divide-y divide-line">
               {filteredTasks.length === 0 ? (
                 <p className="px-3 py-4 text-center text-submeta text-ink-3">
                   {t("task-workspace.empty_filtered_title")}
@@ -882,7 +882,7 @@ export function WorkspaceMaintenancePanel({
                         checked={checked}
                         onChange={() => toggleTask(opt.id)}
                         data-testid={`tw-reorg-check-${opt.id}`}
-                        className="shrink-0 accent-[var(--accent)]"
+                        className="shrink-0 tw-check"
                       />
                       <span className="min-w-0 flex-1 truncate text-ink" title={opt.title}>
                         {opt.title}
@@ -975,7 +975,7 @@ export function WorkspaceMaintenancePanel({
                   checked={includeChildren}
                   onChange={(e) => setIncludeChildren(e.target.checked)}
                   data-testid="tw-reorg-include-children"
-                  className="accent-[var(--accent)]"
+                  className="tw-check"
                 />
                 <span>{t("task-workspace.reorganize_include_children")}</span>
               </label>
@@ -985,7 +985,7 @@ export function WorkspaceMaintenancePanel({
                   checked={transferSupervision}
                   onChange={(e) => setTransferSupervision(e.target.checked)}
                   data-testid="tw-reorg-transfer-supervision"
-                  className="accent-[var(--accent)]"
+                  className="tw-check"
                 />
                 <span>{t("task-workspace.reorganize_transfer_supervision")}</span>
               </label>
@@ -1205,7 +1205,7 @@ export function WorkspaceConflictsPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  className="tw-context-link max-w-[220px]"
+                  className="tw-context-link tw-max-link-md"
                   data-testid={`tw-conflict-task-${conflict.task_a}`}
                   onClick={() => onSelectTask(conflict.task_a, manager)}
                 >
@@ -1214,7 +1214,7 @@ export function WorkspaceConflictsPanel({
                 <Icon name="arrowLeftRight" size={12} className="shrink-0 text-ink-3" />
                 <button
                   type="button"
-                  className="tw-context-link max-w-[220px]"
+                  className="tw-context-link tw-max-link-md"
                   data-testid={`tw-conflict-task-${conflict.task_b}`}
                   onClick={() => onSelectTask(conflict.task_b, manager)}
                 >

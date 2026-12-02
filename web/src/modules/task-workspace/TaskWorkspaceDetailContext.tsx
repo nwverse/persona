@@ -308,7 +308,7 @@ export function TaskWorkspaceDetailContext({
                 <button
                   key={cid}
                   type="button"
-                  className="tw-context-link max-w-[260px]"
+                  className="tw-context-link tw-max-link-lg"
                   title={title}
                   onClick={() => onOpenTask(cid, manager)}
                 >

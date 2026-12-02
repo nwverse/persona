@@ -298,26 +298,21 @@
 
 .tw-cockpit-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 8px 14px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line);
   background: var(--page);
-  overflow-x: auto;
-  scrollbar-width: none;
   flex-shrink: 0;
-}
-
-.tw-cockpit-bar::-webkit-scrollbar {
-  display: none;
 }
 
 .tw-cockpit-tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
+  gap: 4px;
+  height: 27px;
+  padding: 0 8px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
@@ -492,12 +487,20 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
   background: transparent;
   border: none;
   padding: 0;
   color: var(--accent-ink);
   font-size: inherit;
   cursor: pointer;
+}
+
+.tw-inline-link.truncate {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tw-inline-link:hover {
@@ -646,4 +649,49 @@
 
 .tw-trace-node[data-root="true"] {
   border-color: var(--accent);
+}
+
+.tw-basic-label {
+  display: none;
+}
+
+@container (min-width: 400px) {
+  .tw-basic-label {
+    display: inline;
+  }
+}
+
+.tw-check {
+  accent-color: var(--accent);
+}
+
+.tw-picker-list {
+  max-height: 12rem;
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+}
+
+.tw-subcard {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  padding: 10px;
+}
+
+.tw-max-link-xs {
+  max-width: 160px;
+}
+
+.tw-max-link-sm {
+  max-width: 200px;
+}
+
+.tw-max-link-md {
+  max-width: 220px;
+}
+
+.tw-max-link-lg {
+  max-width: 260px;
 }
