@@ -30,6 +30,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, taskKernelTools...)
 	newTools = append(newTools, workspaceConfigTools...)
 	newTools = append(newTools, workspaceOrchestrationTools...)
+	newTools = append(newTools, workspaceGovernanceTools...)
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -81,6 +82,14 @@ var workspaceOrchestrationTools = []string{
 
 func TestMCPWorkspaceOrchestrationGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_orchestration.json", workspaceOrchestrationTools...)
+}
+
+var workspaceGovernanceTools = []string{
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace",
+}
+
+func TestMCPWorkspaceGovernanceGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_governance.json", workspaceGovernanceTools...)
 }
 
 func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {

@@ -91,7 +91,7 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>
           <TimelineHighlightsDrawer open={drawerOpen} onClose={onCloseDrawer} ticks={ticks} onJump={openQuestion}
-            onPreview={loadPreview} previewAt={previewAt} />
+            onPreview={loadPreview} previewAt={previewAt} pending={Boolean(inputIndex?.highlights_pending)} />
         </Suspense>
       )}
     </>

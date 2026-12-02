@@ -41,6 +41,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import kotlinx.coroutines.runBlocking
+import persona.core.contracts.api.AssistantSearchHit
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.LeaderCounts
@@ -334,5 +336,137 @@ class NarrowSidebarDrawerTest {
         rule.waitForIdle()
         rule.onNodeWithText("新对话").assertExists()
         rule.onNodeWithContentDescription("设置").assertExists()
+    }
+
+    @Test fun narrowSearchHittingOnlyMainShowsMainWithoutNoMatchEmptyState() {
+        val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
+        val hit = AssistantSearchHit(itemId = "m1", snippet = "前面的话青石巷后面还有一句", ranges = listOf(listOf(4, 7)))
+        var found by mutableStateOf<List<FoundChat>>(listOf(FoundChat(main, hit)))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = true, reduceMotion = true) {
+                Box(Modifier.width(340.dp).height(900.dp).background(PersonaTheme.palette.background)) {
+                    AssistantDrawer(
+                        query = "青石巷",
+                        onQuery = {},
+                        groups = ConversationGroups(main, emptyList(), emptyList()),
+                        active = null,
+                        hasMain = true,
+                        onEnd = null,
+                        onMain = {},
+                        onOpen = {},
+                        onInfo = {},
+                        onNew = {},
+                        onSettings = {},
+                        found = found,
+                    )
+                }
+            }
+        }
+        rule.onNodeWithText("主对话").assertExists()
+        rule.onAllNodesWithText("青石巷", substring = true).assertCountEquals(2)
+        rule.onAllNodesWithText("没有找到匹配的对话").assertCountEquals(0)
+
+        // When neither main nor any other chat matches, the empty state still shows.
+        rule.runOnIdle { found = emptyList() }
+        rule.waitForIdle()
+        rule.onNodeWithText("没有找到匹配的对话").assertExists()
+    }
+
+    @Test fun narrowSearchIconExitsArrangeModeAndShowsInlineSearch() {
+        val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
+        val chats = listOf(
+            Session(machineId = "hub", sessionId = "a", title = "甲", status = "idle"),
+            Session(machineId = "hub", sessionId = "b", title = "乙", status = "idle"),
+        )
+        val controller = ConversationArranger(prepare = { {} }, write = { it })
+        runBlocking { controller.start(listOf("a", "b")) }
+        var query by mutableStateOf("")
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Brief, darkTheme = true, reduceMotion = true) {
+                Box(Modifier.width(340.dp).height(900.dp).background(PersonaTheme.palette.background)) {
+                    AssistantDrawer(
+                        query = query,
+                        onQuery = { query = it },
+                        groups = ConversationGroups(main, emptyList(), chats, recent = chats),
+                        active = null,
+                        hasMain = true,
+                        onEnd = null,
+                        onMain = {},
+                        onOpen = {},
+                        onInfo = {},
+                        onNew = {},
+                        onSettings = {},
+                        arranger = controller,
+                    )
+                }
+            }
+        }
+        rule.onNodeWithTag("conversation-arrange-done").assertExists()
+        rule.onAllNodesWithTag("sidebar-inline-search").assertCountEquals(0)
+
+        // Tapping header search exits arrange mode and immediately shows the inline search field.
+        rule.onNodeWithTag("sidebar-header-search").performClick()
+        rule.waitForIdle()
+        assertFalse(controller.ui.value.arranging)
+        rule.onAllNodesWithTag("conversation-arrange-done").assertCountEquals(0)
+        rule.onNodeWithTag("sidebar-inline-search").assertExists()
+    }
+
+    @Test fun narrowChatsFoldAllowsManualCollapseOnActiveChatRespectsShadeAndIgnoresForceOpenToggle() {
+        val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
+        val chat = Session(machineId = "hub", sessionId = "c1", title = "周报整理", status = "done", state = "unread")
+        val groups = ConversationGroups(main, emptyList(), listOf(chat), recent = listOf(chat))
+        var active by mutableStateOf<SessionKey?>(chat.key)
+        var shadedPlace by mutableStateOf<String?>(null)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = true, reduceMotion = true) {
+                Box(Modifier.width(340.dp).height(900.dp).background(PersonaTheme.palette.background)) {
+                    AssistantDrawer(
+                        query = "",
+                        onQuery = {},
+                        groups = groups,
+                        active = active,
+                        hasMain = true,
+                        onEnd = null,
+                        onMain = {},
+                        onOpen = {},
+                        onInfo = {},
+                        onNew = {},
+                        onSettings = {},
+                        shadedPlace = shadedPlace,
+                    )
+                }
+            }
+        }
+        // Initially open while viewing the active non-main chat; manual tap MUST fold it and persist true.
+        rule.onNodeWithText("周报整理").assertExists()
+        rule.onNodeWithTag("sidebar-chats-heading").performClick()
+        rule.waitForIdle()
+        assertTrue(SidebarFoldStore(context).chatsFolded)
+        rule.onNodeWithText("周报整理").assertDoesNotExist()
+        rule.onNodeWithTag("sidebar-chats-folded-summary").assertExists()
+
+        // Switching to main then back to the non-main chat edge-triggers heldOpen without overwriting chatsFolded.
+        rule.runOnIdle { active = main.key }
+        rule.waitForIdle()
+        rule.onNodeWithText("周报整理").assertDoesNotExist()
+        rule.runOnIdle { active = chat.key }
+        rule.waitForIdle()
+        assertTrue(SidebarFoldStore(context).chatsFolded)
+        rule.onNodeWithText("周报整理").assertExists()
+
+        // Navigating to a place page (Inbox) with stale active sets shadeConversations=false -> stored fold applies.
+        rule.runOnIdle { shadedPlace = AssistantSidebarShade.Inbox }
+        rule.waitForIdle()
+        rule.onNodeWithText("周报整理").assertDoesNotExist()
+
+        // While inline search forces the section open, tapping the heading does not flip persisted chatsFolded.
+        rule.onNodeWithTag("sidebar-header-search").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("周报整理").assertExists()
+        rule.onNodeWithTag("sidebar-chats-heading").performClick()
+        rule.waitForIdle()
+        assertTrue(SidebarFoldStore(context).chatsFolded)
+        rule.onNodeWithText("周报整理").assertExists()
     }
 }

@@ -34,6 +34,9 @@ func (p *testTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
 func (p *testTodoPort) WorkspaceOrchestration() modapi.WorkspaceOrchestrationPort {
 	return nil
 }
+func (p *testTodoPort) WorkspaceGovernance() modapi.WorkspaceGovernancePort {
+	return nil
+}
 func (p *testTodoPort) WorkspaceBoard(_ context.Context, q modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	return p.board(q)
 }

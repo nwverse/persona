@@ -66,6 +66,11 @@ func (c *historyAnchorsCache) since() time.Time {
 	return c.Years[len(c.Years)-1].Since
 }
 
+// covers says whether the cache finished gathering anchors back to cut.
+func (c *historyAnchorsCache) covers(cut time.Time) bool {
+	return c.Done && len(c.Years) > 0 && !cut.Before(c.since())
+}
+
 // reach makes the years go back to cut: the years missing are added, and one that was cut short is gathered again
 // from the start (its anchors found twice count once).
 func (c *historyAnchorsCache) reach(now, cut time.Time, zone *time.Location) {
@@ -80,6 +85,7 @@ func (c *historyAnchorsCache) reach(now, cut time.Time, zone *time.Location) {
 			c.Done = false
 		case y.Since.Before(c.Years[i].Since):
 			c.Years[i].Since, c.Years[i].Cursor, c.Years[i].Done = y.Since, "", false
+			c.Years[i].Hits, c.Years[i].Partial = 0, false
 			c.Done = false
 		}
 	}
@@ -155,7 +161,7 @@ func (d *historyDriver) gatherAnchors(ctx context.Context) error {
 	sel, ret := Selection(e)
 	days, need := 0, false
 	if u := Need(sel, ret, d.source, PlanChat{Kind: Unlisted}); u.Read {
-		days, need = u.Days, !cache.Done
+		days, need = u.Days, !cache.covers(e.CutoffFor(u.Days))
 	}
 	for _, r := range p.reading(sel, ret) {
 		if r.need.Whole {

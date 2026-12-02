@@ -61,7 +61,7 @@
   "integrations_v2_saved": "已保存。更改将在下一次视图刷新或请求时立即生效。",
   "integrations_v2_unsupported": "请更新当前助手以使用此设置。",
   "timeline_highlights_title": "对话时间轴区分重要轮次",
-  "timeline_highlights_hint": "在对话左侧时间轴上用颜色、长短和小图形标出等你确认、出错或中断、已收藏、历史确认点和有交付的轮次，并提供快捷跳转与筛选。",
+  "timeline_highlights_hint": "在对话左侧时间轴上标出「在等你」「定了方向」「得出结论」和「已收藏」的轮次，并提供快捷跳转与筛选。会在后台使用轻量模型（沿用「信息筛选」模型）判断助手对话并产生少量模型费用；关闭后立刻停止调用且零费用。",
   "timeline_highlights_scope": "适用于当前助手（目前在网页版与桌面端展示）。",
   "timeline_highlights_activation": "立即生效，当前打开和新打开的对话都会应用。",
   "timeline_highlights_rollback": "随时关闭即可立即恢复统一的灰色时间轴，不会影响对话内容、收藏或历史记录。",
