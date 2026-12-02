@@ -525,3 +525,34 @@ test("a redaction or provenance failure cannot leave a previous successful verdi
   await assertSensitiveTextAbsent([file], [root, PAIR_INPUT]);
   succeed();
 });
+
+test("sanitize redacts fragment tokens, lowercase bearer, compound *_TOKEN assignments, and keeps valid UTF-16 on truncation", async t => {
+  const { root, succeed } = await temporary(t, "concurrent.json", "dir-target");
+  const frag = sanitize("https://hub.example/#token=frag-secret&fp=pin-secret", root);
+  assert.equal(frag.includes("frag-secret"), false);
+  assert.equal(frag.includes("pin-secret"), false);
+  assert.equal(sanitize("Authorization: bearer lower-secret", root), "Authorization: Bearer <redacted>");
+  assert.equal(sanitize("PERSONA_HUB_TOKEN=hub-secret", root), "PERSONA_HUB_TOKEN=<redacted>");
+
+  const markerLen = "\n<evidence truncated after sanitization>".length;
+  const cutAt = 128 * 1024 - markerLen;
+  // Place a 2-unit emoji ("😀") so its high surrogate sits directly before cutAt.
+  const straddling = `${"a".repeat(cutAt - 1)}😀${"b".repeat(64)}`;
+  const truncated = sanitize(straddling, root);
+  assert.equal(truncated.length <= 128 * 1024, true);
+  assert.equal(truncated.isWellFormed(), true);
+
+  const file = join(root, "concurrent.json");
+  await Promise.all(Array.from({ length: 8 }, (_, n) => atomicWriteJSON(file, { n })));
+  const finalValue = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(typeof finalValue.n, "number");
+
+  const dirTarget = join(root, "dir-target");
+  await writeFile(join(root, ".keep"), "");
+  await unlink(join(root, ".keep"));
+  await import("node:fs/promises").then(({ mkdir }) => mkdir(dirTarget));
+  await assert.rejects(atomicWriteJSON(dirTarget, { bad: true }));
+  const entries = await readdir(root);
+  assert.equal(entries.some(name => name.endsWith(".tmp")), false);
+  succeed();
+});

@@ -202,5 +202,7 @@
   "undelivered_waiting_other": "{count} 件のメッセージが未配信",
   "undelivered_expired_one": "{count} 件のメッセージが届いていません。確認が必要です",
   "undelivered_expired_other": "{count} 件のメッセージが届いていません。確認が必要です",
-  "delete_group_title": "グループを削除しますか？"
+  "delete_group_title": "グループを削除しますか？",
+  "nav_personal_todos": "個人ToDo",
+  "nav_personal_todos_hint": "個人のメモ、チェックリスト、リマインダー。"
 }

@@ -428,6 +428,89 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
+func TestScheduleSundayRolloverIntoMonday(t *testing.T) {
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	sundayEvening := json.RawMessage(`{"enabled":true,"weekday":7,"time":"20:00","sources":{"todos":true,"assistant":true}}`)
+	sundayLateNight := json.RawMessage(`{"enabled":true,"weekday":7,"time":"23:30","sources":{"todos":true,"assistant":true}}`)
+
+	for name, c := range map[string]struct {
+		setting json.RawMessage
+		now     time.Time
+		wantID  assistantwire.WeeklyReviewID
+		wantTo  string
+		begins  bool
+	}{
+		"before Sunday moment": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 6, 19, 59, 0, 0, loc),
+			wantID:  "2026-W49",
+			begins:  false,
+		},
+		"Monday within 12h late window": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 1, 0, 0, 0, loc),
+			wantID:  "2026-W49",
+			wantTo:  "2026-12-06T20:00:00+08:00",
+			begins:  true,
+		},
+		"Monday at 12h late cutoff": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 8, 0, 0, 0, loc),
+			wantID:  "2026-W49",
+			wantTo:  "2026-12-06T20:00:00+08:00",
+			begins:  true,
+		},
+		"Monday past 12h late window": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 8, 1, 0, 0, loc),
+			wantID:  "2026-W49",
+			begins:  false,
+		},
+		"ISO year rollover into Monday": {
+			setting: sundayLateNight,
+			now:     time.Date(2027, 1, 4, 0, 30, 0, 0, loc),
+			wantID:  "2026-W53",
+			wantTo:  "2027-01-03T23:30:00+08:00",
+			begins:  true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, port := serviceAt(t, c.now)
+			port.setting = c.setting
+			s.schedule(ctx)
+			r, found, _ := s.records().review(ctx, c.wantID)
+			if found != c.begins {
+				t.Fatalf("begun %v, want %v: %+v", found, c.begins, r)
+			}
+			if !c.begins {
+				return
+			}
+			if r.To != c.wantTo {
+				t.Fatalf("window ends %s, want %s", r.To, c.wantTo)
+			}
+			s.prepareWaiting(ctx)
+			s.schedule(ctx)
+			if r, _, _ := s.records().review(ctx, c.wantID); r.Version != 1 {
+				t.Fatalf("scheduled twice across Monday rollover: %+v", r)
+			}
+		})
+	}
+
+	// Already scheduled on Sunday: ticking again on Monday morning must not re-schedule.
+	now := time.Date(2026, 12, 6, 20, 0, 0, 0, loc)
+	s, port := serviceAt(t, now)
+	port.setting = sundayEvening
+	s.now = func() time.Time { return now }
+	s.schedule(ctx)
+	s.prepareWaiting(ctx)
+	now = time.Date(2026, 12, 7, 1, 0, 0, 0, loc)
+	s.schedule(ctx)
+	if r, found, _ := s.records().review(ctx, "2026-W49"); !found || r.Version != 1 {
+		t.Fatalf("after Monday tick: found=%v %+v", found, r)
+	}
+}
+
 func TestRoutes(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	now := time.Date(2026, 12, 4, 17, 0, 0, 0, loc)
@@ -518,5 +601,56 @@ func TestEveryKeyIsTranslated(t *testing.T) {
 		if title := i18n.T(l, "weekly-review.title", i18n.Args{"week": 49}); !strings.Contains(title, "49") {
 			t.Fatalf("%s title %q", l, title)
 		}
+	}
+}
+
+func TestSettingsNullsWeekBoundsAndStoreWhitespace(t *testing.T) {
+	base := defaultSettings().Sources
+	for _, bad := range []string{
+		`{"enabled":null,"weekday":5,"time":"17:00","sources":{"todos":true}}`,
+		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":null}}`,
+		`{"enabled":true,"weekday":5,"time":"17:00","sources":{"todos":true}}{"extra":1}`,
+	} {
+		if _, err := parseSettings(json.RawMessage(bad), base); err == nil {
+			t.Fatalf("parseSettings(%s) succeeded, want error", bad)
+		}
+	}
+
+	// idPattern accepts only ISO weeks 01..53, and nil *time.Location defaults to UTC without panicking.
+	for _, invalidID := range []string{"2026-W00", "2026-W54", "2026-W99"} {
+		if idPattern.MatchString(invalidID) {
+			t.Fatalf("idPattern matched out-of-range ISO week %q", invalidID)
+		}
+	}
+	for _, validID := range []string{"2026-W01", "2026-W49", "2026-W53"} {
+		if !idPattern.MatchString(validID) {
+			t.Fatalf("idPattern rejected valid ISO week %q", validID)
+		}
+	}
+	nowUTC := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
+	if _, _, id, wk := windowAt(nowUTC, nil); id != "2026-W49" || wk != 49 {
+		t.Fatalf("windowAt nil loc = (%s, %d), want (2026-W49, 49)", id, wk)
+	}
+	if due := dueIn(nowUTC, nil, 5, 17*60); !due.Equal(nowUTC) {
+		t.Fatalf("dueIn nil loc = %v, want %v", due, nowUTC)
+	}
+	if s := stamp(nowUTC, nil); s != "2026-12-04T17:00:00Z" {
+		t.Fatalf("stamp nil loc = %q, want 2026-12-04T17:00:00Z", s)
+	}
+
+	// Whitespace-padded "null" records from JSON/JSONB storage are treated as absent rather than zero-value found.
+	ctx := context.Background()
+	svc, port := serviceAt(t, nowUTC)
+	port.rows[reviewKey+"2026-W02"] = json.RawMessage(" null \n")
+	if got, found, err := svc.records().review(ctx, "2026-W02"); err != nil || found {
+		t.Fatalf("whitespace-padded null review = (%+v, %v, %v), want found=false, err=nil", got, found, err)
+	}
+	port.rows[indexKey] = json.RawMessage(" null \n")
+	if idx, err := svc.records().list(ctx); err != nil || len(idx.Reviews) != 0 {
+		t.Fatalf("whitespace-padded null index = (%+v, %v), want empty list", idx, err)
+	}
+	port.rows[scheduleKey] = json.RawMessage(" null \n")
+	if wk, err := svc.records().scheduled(ctx); err != nil || wk != "" {
+		t.Fatalf("whitespace-padded null schedule = (%q, %v), want empty", wk, err)
 	}
 }

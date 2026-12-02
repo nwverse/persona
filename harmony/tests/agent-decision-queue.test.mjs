@@ -261,3 +261,13 @@ test('permissions use the requesting agent and long question lists still use the
   assert.deepEqual(question.quickOptions(),[]);
   assert.deepEqual(question.request.fields[0].choices,labels);
 });
+
+
+test('InteractionDecisionForm tightens primary/secondary CTAs, uses vp glyphs, and scales prose lineHeights', () => {
+  const form = readFileSync(new URL('../entry/src/main/ets/components/InteractionDecisionForm.ets', import.meta.url), 'utf8');
+  assert.match(form, /Tokens\.typeSize\('buttonPrimary',\s*this\.headerEnvironment\.isCompactSlab\)/);
+  assert.match(form, /Tokens\.typeSize\('buttonSecondary',\s*this\.headerEnvironment\.isCompactSlab\)/);
+  assert.match(form, /maxLines:this\.headerEnvironment\.fontScale<=1\.05\?1:2/);
+  assert.match(form, /Tokens\.typeLineHeightVp\('bodyReading',\s*this\.headerEnvironment\.fontScale,\s*this\.headerEnvironment\.isCompactSlab\)/);
+  assert.doesNotMatch(form, /SymbolGlyph\([^)]*\)\.fontSize\(\d+\)/);
+});

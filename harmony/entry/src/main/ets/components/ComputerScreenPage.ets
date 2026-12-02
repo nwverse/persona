@@ -9,6 +9,7 @@ import { ComputerScreen, ComputerScreenFrame } from '../models/ComputerScreen';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct ComputerScreenPage {
@@ -17,6 +18,8 @@ export struct ComputerScreenPage {
   @Param active: boolean = true;
   @Event onClose: () => void = (): void => {};
 
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private paneWidth: number = 0;
   @Local screen: ComputerScreen = new ComputerScreen();
   @Local framePixels: image.PixelMap | undefined = undefined;
   @Local frameRatio: number = 1;
@@ -247,12 +250,38 @@ export struct ComputerScreenPage {
     }
   }
 
+  private isCompact(): boolean {
+    return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth);
+  }
+
+  @Builder private screenKeyButton(label: string, keyCode: number) {
+    Button(label)
+      .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact()))
+      .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+      .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .constraintSize({ minWidth: 44, minHeight: Tokens.touch })
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+      .onClick(() => this.sendKey(keyCode))
+  }
+
   @Builder credentialForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.accountDraft, placeholder: tr('computer_screen_account') })
-        .onChange((value: string) => this.accountDraft = value).height(Tokens.touch)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+        .onChange((value: string) => this.accountDraft = value)
+        .constraintSize({ minHeight: Tokens.touch })
       TextInput({ text: this.passwordDraft, placeholder: tr('computer_screen_password') })
-        .type(InputType.Password).showPasswordIcon(false).onChange((value: string) => this.passwordDraft = value).height(Tokens.touch)
+        .type(InputType.Password).showPasswordIcon(false)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+        .onChange((value: string) => this.passwordDraft = value)
+        .constraintSize({ minHeight: Tokens.touch })
       Row({ space: Tokens.gap }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_cancel_sign_in')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_cancel_sign_in', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_cancel_sign_in')).bindTips(tr('computer_screen_cancel_sign_in')).onClick(() => this.cancelCredentials())
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_sign_in')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_sign_in', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_sign_in')).bindTips(tr('computer_screen_sign_in')).enabled(!!this.accountDraft.trim() && !!this.passwordDraft)
@@ -263,33 +292,49 @@ export struct ComputerScreenPage {
 
   @Builder keyboardTools() {
     Column({ space: Tokens.gap }) {
-      Row({ space: Tokens.gap }) {
-        Button('Esc').layoutWeight(1).onClick(() => this.sendKey(0xff1b)).height(Tokens.touch)
-        Button('Tab').layoutWeight(1).onClick(() => this.sendKey(0xff09)).height(Tokens.touch)
-        Button('←').layoutWeight(1).onClick(() => this.sendKey(0xff51)).height(Tokens.touch)
-        Button('↑').layoutWeight(1).onClick(() => this.sendKey(0xff52)).height(Tokens.touch)
-        Button('↓').layoutWeight(1).onClick(() => this.sendKey(0xff54)).height(Tokens.touch)
-        Button('→').layoutWeight(1).onClick(() => this.sendKey(0xff53)).height(Tokens.touch)
-        Button('↵').layoutWeight(1).onClick(() => this.sendKey(0xff0d)).height(Tokens.touch)
-      }.width('100%').enabled(!this.textSending)
+      Scroll() {
+        Row({ space: Tokens.gap }) {
+          this.screenKeyButton('Esc', 0xff1b)
+          this.screenKeyButton('Tab', 0xff09)
+          this.screenKeyButton('←', 0xff51)
+          this.screenKeyButton('↑', 0xff52)
+          this.screenKeyButton('↓', 0xff54)
+          this.screenKeyButton('→', 0xff53)
+          this.screenKeyButton('↵', 0xff0d)
+        }.constraintSize({ minWidth: '100%' }).justifyContent(FlexAlign.SpaceBetween).enabled(!this.textSending)
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
       Row({ space: Tokens.gap }) {
         TextInput({ text: this.textDraft, placeholder: tr('computer_screen_type_text') })
-          .layoutWeight(1).onChange((value: string) => this.textDraft = value).height(Tokens.touch)
+          .layoutWeight(1)
+          .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact()) })
+          .onChange((value: string) => this.textDraft = value)
+          .constraintSize({ minHeight: Tokens.touch })
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_send_text')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_send_text', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_send_text')).bindTips(tr('computer_screen_send_text')).enabled(!!this.textDraft && this.textDraft.length <= 256 && !this.textSending)
           .onClick(() => this.submitText())
-      }.width('100%')
+      }.width('100%').alignItems(VerticalAlign.Center)
     }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.page }).width('100%')
   }
 
   build() {
     Column() {
       if (this.screen.phase === 'live') Row({ space: Tokens.gap }) {
-        if (!this.screen.controlAllowed()) Text(tr('computer_screen_read_only')).fontSize(Tokens.meta).fontColor($r('sys.color.font_secondary')).layoutWeight(1)
-        else Blank().layoutWeight(1)
+        if (!this.screen.controlAllowed()) {
+          Text(tr('computer_screen_read_only'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor($r('sys.color.font_secondary'))
+            .layoutWeight(1)
+        } else Blank().layoutWeight(1)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_refresh')).bindTips(tr('computer_screen_refresh')).onClick(() => this.screen.refresh())
         if (this.screen.controlAllowed()) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_release_control')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_release_control', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_release_control')).bindTips(tr('computer_screen_release_control')).onClick(() => this.screen.releaseControl())
         else Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_control')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_control', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('computer_screen_control')).bindTips(tr('computer_screen_control')).onClick(() => this.confirmControl())
-      }.padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.gap }).width('100%').alignItems(VerticalAlign.Center)
+      }.padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.gap }).width('100%').constraintSize({ minHeight: Tokens.touch }).alignItems(VerticalAlign.Center)
 
       if (this.screen.credentialsRequested) this.credentialForm()
 
@@ -299,7 +344,13 @@ export struct ComputerScreenPage {
         else if (this.screen.phase === 'live' || this.screen.phase === 'connecting' || this.screen.phase === 'checking')
           LoadingProgress().width(Tokens.touch).height(Tokens.touch).align(Alignment.Center)
         else if (!this.screen.credentialsRequested) Column({ space: Tokens.gap }) {
-          Text(tr(this.screen.messageKey)).fontSize(Tokens.body).fontColor($r('sys.color.font_secondary')).textAlign(TextAlign.Center)
+          Text(tr(this.screen.messageKey))
+            .fontSize(Tokens.typeSize('bodyUi', this.isCompact()))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.isCompact()))
+            .fontColor($r('sys.color.font_secondary'))
+            .textAlign(TextAlign.Center)
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('computer_screen_connect')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('computer_screen_connect', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('computer_screen_connect')).bindTips(tr('computer_screen_connect')).onClick(() => this.open())
         }.align(Alignment.Center).width('100%').padding(Tokens.page)
       }.layoutWeight(1).width('100%').backgroundColor($r('app.color.persona_canvas'))
@@ -307,5 +358,9 @@ export struct ComputerScreenPage {
 
       if (this.screen.isLive() && !this.screen.credentialsRequested && this.screen.controlAllowed()) this.keyboardTools()
     }.width('100%').height('100%').backgroundColor($r('app.color.persona_canvas'))
+      .onAreaChange((_old: Area, area: Area) => {
+        const w = Number(area.width);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+      })
   }
 }

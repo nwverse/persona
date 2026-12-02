@@ -253,6 +253,7 @@ func (s *Session) Video(helper io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
 		return nil, false
 	}
 	var stale []io.Closer
+	var staleRelays []*transport
 	if old := s.chans[s.video]; old != nil {
 		delete(s.chans, s.video)
 		if !old.finished {
@@ -263,6 +264,7 @@ func (s *Session) Video(helper io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
 			if t.relay && t.homeFor == s.video {
 				t.dead = true
 				delete(s.ts, t)
+				staleRelays = append(staleRelays, t)
 				if t.conn != nil {
 					stale = append(stale, t.conn)
 				}
@@ -278,6 +280,12 @@ func (s *Session) Video(helper io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
 	relay := s.addTransportLocked(true, id, false)
 	ch.active, ch.home = relay, relay
 	relay.ctl = append(relay.ctl, frame(TypeResumed, chanOffset(id, 0)))
+	if len(staleRelays) > 0 {
+		now := s.now()
+		for _, t := range staleRelays {
+			s.failoverLocked(t, now)
+		}
+	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
 	for _, c := range stale {
@@ -951,6 +959,25 @@ func (s *Session) lose(t *transport) {
 			flows = append(flows, c) // a UDP flow goes with the route it was opened on
 		}
 	}
+	s.failoverLocked(t, now)
+	if s.noRelaySince.IsZero() && !s.hasRelayLocked() {
+		s.noRelaySince = now
+	}
+	conn := t.conn
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	for _, c := range flows {
+		s.lose(c)
+	}
+	if t.tls != nil && s.direct != nil {
+		s.direct.dropFlows(func(f *udpFlow) bool { return f.parent == t }) // flows the phone never proved an address for
+	}
+}
+
+func (s *Session) failoverLocked(t *transport, now time.Time) {
 	for _, ch := range s.chans {
 		if ch.home == t {
 			ch.home = nil
@@ -971,21 +998,6 @@ func (s *Session) lose(t *transport) {
 		if unread {
 			ch.unread = ch.active
 		}
-	}
-	if s.noRelaySince.IsZero() && !s.hasRelayLocked() {
-		s.noRelaySince = now
-	}
-	conn := t.conn
-	s.cond.Broadcast()
-	s.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
-	for _, c := range flows {
-		s.lose(c)
-	}
-	if t.tls != nil && s.direct != nil {
-		s.direct.dropFlows(func(f *udpFlow) bool { return f.parent == t }) // flows the phone never proved an address for
 	}
 }
 

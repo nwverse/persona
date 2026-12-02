@@ -161,14 +161,23 @@ export function parseConnectInput(raw: string): ParsedConnectInput {
       const clean = new URL(parsedURL);
       clean.search = "";
       clean.hash = "";
-      const hub = parseHubAddress(clean.href);
-      const initial = new URL(hub.url);
+      const pinParams = new URLSearchParams({ url: clean.href });
+      const tls = parsedURL.searchParams.get("tls") ?? hashParams.get("tls");
+      const fp = parsedURL.searchParams.get("fp") ?? hashParams.get("fp");
+      if (tls) pinParams.set("tls", tls);
+      if (fp) pinParams.set("fp", fp);
+      const resolved = resolveHubAndPin(pinParams);
+      if (!resolved) {
+        throw new Error("Enter a valid HTTP or HTTPS Hub address.");
+      }
+      const initial = new URL(resolved.hub.url);
       initial.hash = `token=${encodeURIComponent(token)}`;
       return {
         kind: "hub",
-        hub,
+        hub: resolved.hub,
         initialURL: initial.href,
         autoSignIn: true,
+        ...(resolved.pin ? { pin: resolved.pin } : {}),
       };
     }
   }

@@ -53,8 +53,8 @@ func isGmailAccount(a *MailAccount) bool {
 	return strings.EqualFold(host, "imap.gmail.com") || strings.EqualFold(host, "imap.googlemail.com")
 }
 
-func (s *Service) moveAccount(accountID string, uid uint32, req MoveRequest) (*MailAccount, error) {
-	if accountID == "" || uid == 0 || req.UIDValidity == 0 || req.Mailbox == "" ||
+func (s *Service) moveAccountReq(accountID string, req MoveRequest) (*MailAccount, error) {
+	if accountID == "" || req.UIDValidity == 0 || req.Mailbox == "" ||
 		(req.To == "") == (req.ToMailbox == "") || strings.ContainsRune(req.Mailbox+req.ToMailbox, 0) {
 		return nil, invalidMove
 	}
@@ -67,6 +67,13 @@ func (s *Service) moveAccount(accountID string, uid uint32, req MoveRequest) (*M
 		return nil, sameMoveMailbox
 	}
 	return s.account(accountID)
+}
+
+func (s *Service) moveAccount(accountID string, uid uint32, req MoveRequest) (*MailAccount, error) {
+	if uid == 0 {
+		return nil, invalidMove
+	}
+	return s.moveAccountReq(accountID, req)
 }
 
 // Only INBOX is case-insensitive in IMAP. Preserve the exact name for every other mailbox.

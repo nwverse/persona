@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // What the edge tells a slot it starts, in its environment (cleared once read, so nothing the slot starts sees it).
@@ -45,11 +46,12 @@ type Slot struct {
 	released chan struct{}
 	failed   chan string // switch_failed reasons
 
-	mu       sync.Mutex
-	serving  bool
-	actOnce  sync.Once
-	relOnce  sync.Once
-	switchMu sync.Mutex
+	mu           sync.Mutex
+	serving      bool
+	actOnce      sync.Once
+	relOnce      sync.Once
+	edgeReleased atomic.Bool
+	switchMu     sync.Mutex
 }
 
 // FromEnv is the slot this process is, or nil when the edge did not start it.
@@ -85,6 +87,7 @@ func (s *Slot) dispatch(msgs <-chan Msg) {
 		case MsgActivate:
 			s.actOnce.Do(func() { close(s.activate) })
 		case MsgRelease:
+			s.edgeReleased.Store(true)
 			s.release()
 		case MsgSwitchFailed:
 			select {
@@ -155,10 +158,13 @@ func (s *Slot) Switch(ctx context.Context, binary, prev, kind string, expect int
 	case <-s.failed: // an old answer
 	default:
 	}
-	s.send(Msg{T: MsgSwitch, Binary: binary, Prev: prev, Kind: kind, Expect: expect})
+	if err := s.out.send(Msg{T: MsgSwitch, Binary: binary, Prev: prev, Kind: kind, Expect: expect}); err != nil {
+		s.release()
+		return fmt.Errorf("hubedge: send switch: %w", err)
+	}
 	select {
 	case <-s.released:
-		return nil
+		return s.switchReleaseErr()
 	case why := <-s.failed:
 		return fmt.Errorf("%s", why)
 	case <-ctx.Done():
@@ -166,11 +172,18 @@ func (s *Slot) Switch(ctx context.Context, binary, prev, kind string, expect int
 		// giving up on it (a caller undoing the update now would put the old binary back under the new slot).
 		select {
 		case <-s.released:
-			return nil
+			return s.switchReleaseErr()
 		default:
 			return ctx.Err()
 		}
 	}
+}
+
+func (s *Slot) switchReleaseErr() error {
+	if s.edgeReleased.Load() {
+		return nil
+	}
+	return errors.New("hubedge: edge connection closed before release")
 }
 
 // Listen is the slot's listener for the edge's port at addr (host:port as in hub.json).

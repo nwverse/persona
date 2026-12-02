@@ -1119,6 +1119,16 @@ export interface SenderOption {
   hint?: string;
 }
 
+/** Static display facts from the node's examination of the submitted command. */
+export interface GatedCommandSummary {
+  risk: "read" | "write" | "unknown";
+  script?: boolean;
+  references?: string[];
+  interpreters?: string[];
+  line_count: number;
+  local_files?: boolean;
+}
+
 export interface Interaction {
   id: string;
   can_queue_answer?: boolean;
@@ -1146,6 +1156,7 @@ export interface Interaction {
   /** The permission mode a plan-mode session goes on in once this plan is approved (#3784). */
   plan_then?: string;
   tool_input?: Record<string, unknown>;
+  gated_command?: GatedCommandSummary;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
   /** The outgoing text the server lets the user edit before Allow, only for an eligible outbound send/reply card. */
@@ -1338,6 +1349,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   background_supervisor?: string;
   /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
   todos_v2?: boolean;
+  /** Experimental Task Kernel Labs toggle (#19908); off by default and absent from older hubs. */
+  tasks_kernel?: boolean;
   /** Auto-clear unseen badges for autonomously completed to-dos under todos_v2 (#16098, #16111); defaults to "all_autonomous". */
   todos_v2_auto_seen?: TodosV2AutoSeen;
   /** Quiet window in hours before pending_review escalates to needs_you under todos_v2 (#16098, #16111); defaults to 24. */

@@ -41,7 +41,12 @@ export function linkArguments(command: LinkCommand): { args: string[]; stdin?: s
       const linkURI = extractLinkPairURI(value);
       return linkURI ? { args: ["pair", "-"], stdin: linkURI } : undefined;
     }
-    case "pair-passive": return !value || /^:\d{1,5}$/.test(value) ? { args: ["pair", "--listen", ...(value ? [value] : [])] } : undefined;
+    case "pair-passive": {
+      if (!value) return { args: ["pair", "--listen"] };
+      const portMatch = /^:([1-9]\d{0,4})$/.exec(value);
+      const port = portMatch ? Number(portMatch[1]) : 0;
+      return port >= 1 && port <= 65535 ? { args: ["pair", "--listen", value] } : undefined;
+    }
   }
 }
 

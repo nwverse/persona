@@ -26,6 +26,8 @@ func TestParseMessageThreadingHeaders(t *testing.T) {
 			"m.example", "", []string{"p0.example", "p1@example.com", "p2@example.com"}},
 		{"quoted local part", "In-Reply-To: <\"p 1\"@example.com> <\"p2\"@example.com>\r\nReferences: <p1@example.com> <\"p2\"@example.com>\r\n",
 			"", `"p2"@example.com`, []string{"p1@example.com", `"p2"@example.com`}},
+		{"quoted local part with space", "In-Reply-To: <\"p 1\"@example.com>\r\nReferences: <\"p 1\"@example.com> <p2@example.com>\r\n",
+			"", `"p 1"@example.com`, []string{`"p 1"@example.com`, "p2@example.com"}},
 		{"empty, unclosed and control groups", "References: <> < p1@example.com > <p2@example.com <p3@example.com> <p\x01@example.com> <p4\r\n",
 			"", "", []string{"p1@example.com", "p3@example.com"}},
 	} {

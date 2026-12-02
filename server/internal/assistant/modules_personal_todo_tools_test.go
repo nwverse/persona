@@ -51,13 +51,15 @@ func TestPersonalTodoToolsStayDeferred(t *testing.T) {
 		return standing
 	}
 	off := personalTodoEnv(t, st)
-	baseline := check(list(off), nil, true)
+	check(list(off), nil, true)
 	if _, err := off.s.runTool(t.Context(), "macbook", "owner", "personal_todo_list", nil); err == nil || !strings.Contains(err.Error(), "unknown tool") {
 		t.Fatalf("module-off tool call error = %v", err)
 	}
 	if !personalModuleCompiled() {
 		return
 	}
+	setPersonalModule(t, st, true, ModuleSwitch{})
+	baseline := check(list(personalTodoEnv(t, st)), nil, true)
 	setPersonalModule(t, st, true, ModuleSwitch{Enabled: []string{personalModuleID}})
 	if standing := check(list(personalTodoEnv(t, st)), names, true); !slices.Equal(standing, baseline) {
 		t.Fatalf("enabling Personal To-dos changed the standing tools: %v -> %v", baseline, standing)

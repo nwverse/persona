@@ -11,9 +11,10 @@ import (
 // are saved in every form ("+1 (555) 010-0", "555 0101"): they are matched on their last ten digits, or else on
 // their last seven when only one contact has those.
 type contacts struct {
-	byNumber map[string]string // last ten digits (or all, when fewer)
-	bySeven  map[string]string // last seven digits; "" when two contacts share them
-	byEmail  map[string]string
+	byNumber   map[string]string // last ten digits (or all, when fewer); "" when two contacts share them
+	bySeven    map[string]string // last seven digits; "" when two contacts share them
+	shortSeven map[string]bool   // last seven digits of a contact saved without a 10-digit area code
+	byEmail    map[string]string // lower-cased email; "" when two contacts share it
 }
 
 func (r *Reader) addressBooks() []string {
@@ -53,8 +54,10 @@ func (r *Reader) loadContacts(ctx context.Context) (*contacts, error) {
 			}
 		}
 		for _, row := range emails {
-			if name := row.name(); name != "" && str(row.Value) != "" {
-				c.byEmail[strings.ToLower(strings.TrimSpace(str(row.Value)))] = name
+			if name := row.name(); name != "" {
+				if email := strings.ToLower(strings.TrimSpace(str(row.Value))); email != "" {
+					putUnique(c.byEmail, email, name)
+				}
 			}
 		}
 	}
@@ -106,18 +109,28 @@ func lastN(s string, n int) string {
 	return s
 }
 
+func putUnique(m map[string]string, key, name string) {
+	if other, ok := m[key]; ok && other != name {
+		m[key] = ""
+	} else {
+		m[key] = name
+	}
+}
+
 func (c *contacts) addNumber(number, name string) {
 	d := digits(number)
-	if len(d) < 3 {
+	if len(d) < 3 || name == "" {
 		return
 	}
-	c.byNumber[lastN(d, 10)] = name
+	putUnique(c.byNumber, lastN(d, 10), name)
 	if len(d) >= 7 {
 		seven := lastN(d, 7)
-		if other, ok := c.bySeven[seven]; ok && other != name {
-			c.bySeven[seven] = ""
-		} else {
-			c.bySeven[seven] = name
+		putUnique(c.bySeven, seven, name)
+		if len(d) < 10 {
+			if c.shortSeven == nil {
+				c.shortSeven = map[string]bool{}
+			}
+			c.shortSeven[seven] = true
 		}
 	}
 }
@@ -138,7 +151,10 @@ func (c *contacts) name(handle string) string {
 		return n
 	}
 	if len(d) >= 7 {
-		return c.bySeven[lastN(d, 7)]
+		seven := lastN(d, 7)
+		if len(d) < 10 || c.shortSeven[seven] {
+			return c.bySeven[seven]
+		}
 	}
 	return ""
 }

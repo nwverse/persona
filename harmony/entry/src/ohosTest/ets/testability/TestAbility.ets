@@ -29,17 +29,19 @@ export default class TestAbility extends UIAbility {
       const dark = fixtureArgument('cardDark') === '1';
       appCtx.setColorMode(dark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
       const scaleArg = Number(fixtureArgument('cardFontScale') || '1');
-      if (scaleArg === 1.75 || scaleArg === 2 || scaleArg === 3.2) {
+      const allowedScales: number[] = [0.85, 1, 1.15, 1.3, 1.45, 1.75, 2, 3.2];
+      if (allowedScales.some((allowed: number): boolean => Math.abs(scaleArg - allowed) < 0.001)) {
         this.originalFontScale = this.context.config.fontSizeScale || 1;
         this.appliedPreviewScale = true;
         appCtx.setFontSizeScale(scaleArg);
       }
+      const previewDest = fixtureArgument('previewDest') || 'settings_xiaoyi';
       abilityDelegatorRegistry.getAbilityDelegator().startAbility({
         bundleName: testArguments.bundleName,
         moduleName: 'entry',
         abilityName: 'EntryAbility',
         action: 'ohos.want.action.viewData',
-        uri: 'persona://open?dest=settings_xiaoyi'
+        uri: 'persona://open?dest=' + encodeURIComponent(previewDest)
       }).catch(() => {});
       testArguments.parameters['-s timeout'] = '60000';
       Hypium.hypiumTest(abilityDelegatorRegistry.getAbilityDelegator(), testArguments, (): void => {

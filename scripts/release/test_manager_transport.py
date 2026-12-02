@@ -91,6 +91,36 @@ class TransportTests(unittest.TestCase):
             with self.subTest(cfg=cfg), self.assertRaises((ValueError, KeyError)):
                 promoter.validate_activation(cfg, now)
 
+    def test_validate_activation_rejects_missing_non_string_and_naive_window_as_value_error(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        base = {'freeze': False, 'activation_enabled': True, 'bootstrap_authorized': True}
+        naive_future = (now + dt.timedelta(minutes=5)).replace(tzinfo=None).isoformat()
+        for extra in ({}, {'bootstrap_window_until': None}, {'bootstrap_window_until': 12345},
+                      {'bootstrap_window_until': naive_future}, {'bootstrap_window_until': 'not-a-timestamp'}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                promoter.validate_activation(dict(base, **extra), now)
+
+    def test_cloudflare_transport_avoids_python311_file_digest_and_remote_requires_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            key, hosts, executable = root / 'key', root / 'known_hosts', root / 'cloudflared'
+            for path in (key, hosts):
+                path.write_text('fixture')
+            executable.write_bytes(b'#!/bin/sh\nexit 0\n')
+            executable.chmod(0o700)
+            cfg = dict(kind='cloudflare-ssh', host='ssh.example.invalid', port=22, user='fixture',
+                       identity_file=str(key), known_hosts_file=str(hosts), cloudflared_path=str(executable),
+                       cloudflared_sha256=hashlib.sha256(executable.read_bytes()).hexdigest())
+            with patch.object(promoter.hashlib, 'file_digest', create=True,
+                              side_effect=AssertionError('Python 3.11+ hashlib.file_digest used')):
+                command = promoter.transport_argv(cfg)
+            self.assertEqual(command[-1], 'ssh.example.invalid')
+        for raw in (b'[]', b'"string"', b'123'):
+            result = type('Result', (), {'returncode': 0, 'stdout': raw, 'stderr': b''})()
+            with self.subTest(raw=raw), patch.object(promoter.subprocess, 'run', return_value=result):
+                with self.assertRaises(ValueError):
+                    promoter.remote(['ssh', 'example.invalid'], ['true'])
+
     def test_remote_argument_is_shell_quoted_and_errors_propagate(self):
         result = type('Result', (), {'returncode': 0, 'stdout': b'{"phase":"checked"}', 'stderr': b''})()
         with patch.object(promoter.subprocess, 'run', return_value=result) as run:
@@ -368,6 +398,40 @@ class PublisherTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'frozen'):
             promoter.promote(dict(self.payload, target=dict(self.target, freeze=True)))
         promoter.transport_argv.assert_not_called()
+
+    def test_slow_apply_still_gets_full_60_second_reconnect_window(self):
+        healthy = ({'version': self.manifest['version']}, self.identity, 'c' * 64)
+        promoter.snapshot.side_effect = [healthy] * 4 + [
+            promoter.SnapshotPending('reconnecting'),
+            healthy,
+        ]
+        self.statuses = iter([
+            {'phase': 'starting'},
+            {'phase': 'applied', 'ready': {'pid': 42}},
+            {'phase': 'applied', 'ready': {'pid': 42}},
+            {'phase': 'confirmed'},
+        ])
+        # Applying takes 65s before becoming ready; the 60s reconnect window starts at ready (65..125).
+        promoter.time.monotonic.side_effect = [0, 5, 65, 65, 70, 72, 74]
+        receipt = promoter.promote(self.payload)
+        self.assertEqual(receipt['phase'], 'confirmed')
+        self.assertNotIn('rollback', self.commands)
+        self.assertEqual(self.commands.count('confirm'), 1)
+
+    def test_rollback_failure_without_exception_group_raises_runtime_error(self):
+        healthy = ({'version': self.manifest['version']}, self.identity, 'c' * 64)
+        promoter.snapshot.side_effect = [healthy] * 4 + [({'version': 'old'}, self.identity, 'c' * 64)]
+        original_remote = self.remote
+
+        def failing_rollback(argv, command, data=None, timeout=30):
+            if command[:2] != ['python3', '-c'] and command[3] == 'rollback':
+                raise RuntimeError('rollback transport lost')
+            return original_remote(argv, command, data, timeout)
+
+        promoter.remote.side_effect = failing_rollback
+        with patch('builtins.ExceptionGroup', None):
+            with self.assertRaisesRegex(RuntimeError, 'rollback'):
+                promoter.promote(self.payload)
 
 
 if __name__ == '__main__':
