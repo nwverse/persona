@@ -127,6 +127,30 @@ data class FeedItem(
         val line = AnsweredItem(field("question").orEmpty(), field("answer").orEmpty())
         return if (line.question.isEmpty() && line.answer.isEmpty()) emptyList() else listOf(line)
     }
+
+    /**
+     * `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
+     * reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact
+     * expandable capsule like `answered`, never as a right-aligned user bubble.
+     */
+    val relayedAnswer: Boolean get() = kind == "routed" && field("from") != "assistant" && field("relay") == "answer"
+
+    /**
+     * Concise single-line label for a relayed answer (`routed` with `relay == "answer"`): uses the server's structured
+     * `answer` field when present, and falls back in a language-agnostic way for historical records that only carry the
+     * third-person prompt `text` (whose first non-empty line ends with `:` or full-width U+FF1A followed by the chosen
+     * option or reply).
+     */
+    fun relayedAnswerSummary(): String? {
+        field("answer")?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+        val text = field("text") ?: return null
+        val lines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).take(2).toList()
+        if (lines.isEmpty()) return null
+        return if (lines.size >= 2 && (lines[0].endsWith(':') || lines[0].endsWith('\uFF1A'))) lines[1] else lines[0]
+    }
+
+    /** Full relayed prompt text shown when a relayed-answer capsule expands; null when absent or blank. */
+    fun relayedAnswerDetail(): String? = if (relayedAnswer) field("text")?.trim()?.takeIf(String::isNotEmpty) else null
 }
 
 /** One question of an answered card and what the user answered ([FeedItem.answeredItems]). */

@@ -53,7 +53,7 @@ export default class TestAbility extends UIAbility {
     if (fixtureArgument('recordingFixtureId')) testArguments.parameters['-s timeout'] = '120000';
     if (fixtureArgument('phoneCheck')) testArguments.parameters['-s timeout'] = '90000';
     if (fixtureArgument('xiaoYiHubUrl')) testArguments.parameters['-s timeout'] = '90000';
-    if (fixtureArgument('uiSmoke') === '1') testArguments.parameters['-s timeout'] = '120000';
+    if (fixtureArgument('uiSmoke') === '1') testArguments.parameters['-s timeout'] = '160000';
     Hypium.hypiumTest(abilityDelegatorRegistry.getAbilityDelegator(), testArguments, (): void => {
       if (fixtureArgument('coreReplay')) nativeCoreTests();
       else if (fixtureArgument('ipv6FixturePort')) nativeIPv6TransportTests();

@@ -91,6 +91,8 @@ data class ExtensionUiPlace(
     val manager: String? = null,
     /** A `nav_page`s sidebar group, its title in the requests language (#9071). */
     val group: ExtensionUIGroup? = null,
+    /** A `nav_page`'s named icon color (#10822), drawn only while Colored sidebar icons is enabled. */
+    @SerialName("icon_color") val iconColor: String? = null,
 )
 
 /**

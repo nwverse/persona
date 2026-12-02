@@ -2914,6 +2914,7 @@ extension APIClient {
         var useHerdrTabName: Bool? = nil
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
+        var hideAgentIntroducedUnread: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case showBotmux = "show_botmux"
@@ -2921,6 +2922,7 @@ extension APIClient {
             case useHerdrTabName = "use_herdr_tab_name"
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
+            case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
         }
     }
 
@@ -2929,17 +2931,16 @@ extension APIClient {
         try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("GET", "/api/v1/agents/display-settings"))
     }
 
+    private func putAgentsDisplay(_ body: [String: Bool]) async throws -> AgentsDisplaySettings {
+        try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("PUT", "/api/v1/agents/display-settings", body: body))
+    }
+
     /// Persists `use_herdr_tab_name` on the hub (`PUT /api/v1/agents/display-settings`), returning the acknowledged values.
     func setAgentsUseHerdrTabName(_ enabled: Bool) async throws -> AgentsDisplaySettings {
-        struct Body: Encodable {
-            var useHerdrTabName: Bool
-            enum CodingKeys: String, CodingKey { case useHerdrTabName = "use_herdr_tab_name" }
-        }
-        return try JSON.decoder.decode(
-            AgentsDisplaySettings.self,
-            from: await request("PUT", "/api/v1/agents/display-settings", body: Body(useHerdrTabName: enabled))
-        )
+        try await putAgentsDisplay(["use_herdr_tab_name": enabled])
     }
+
+    func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
 
     static let agentAutonameFeature = "agent_autoname"
 

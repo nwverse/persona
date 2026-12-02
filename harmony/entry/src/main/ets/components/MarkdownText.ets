@@ -1,4 +1,12 @@
-import { LengthMetrics, Theme } from '@kit.ArkUI';
+import {
+  LengthMetrics,
+  SelectionContainer,
+  SelectionContainerAttribute,
+  SelectionContainerController,
+  SelectionContainerEditMenuOptions,
+  SelectionContainerInstance,
+  Theme
+} from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { tr } from '../design/Strings';
 import { IconActions } from '../design/IconActions';
@@ -33,6 +41,8 @@ interface CodeBlockMetrics {
   readonly lineCount: number;
 }
 
+const NOOP_SELECTION_ACTION: (text: string) => void = (_text: string): void => {};
+
 @ComponentV2
 export struct MarkdownText {
   @Require @Param text: string;
@@ -51,8 +61,12 @@ export struct MarkdownText {
   @Param forceTheme: 'auto' | 'light' | 'dark' = 'auto';
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
+  @Event onQuoteSelection: (text: string) => void = NOOP_SELECTION_ACTION;
+  @Event onCreateTodoSelection: (text: string) => void = NOOP_SELECTION_ACTION;
+  @Event onReadAloudSelection: (text: string) => void = NOOP_SELECTION_ACTION;
   @Local entries: KeyedMarkdownBlock[] = [];
   private cache: IncrementalMarkdownCache = new IncrementalMarkdownCache();
+  private selectionController: SelectionContainerController = new SelectionContainerController();
   @Local private environment: NativeEnvironment = nativeEnvironment;
   @Local private containerWidth: number = 0;
   @Local private copiedCodeKey: string = '';
@@ -78,6 +92,7 @@ export struct MarkdownText {
   }
   aboutToDisappear(): void {
     this.disposed = true;
+    this.clearSelectionSafely();
     this.prevText = '';
     this.wrappedCodeKeys = [];
     this.copiedCodeKey = '';
@@ -93,6 +108,7 @@ export struct MarkdownText {
     const replaced = isMarkdownMessageReplacement(this.prevText, nextText);
     this.prevText = nextText;
     if (replaced) {
+      this.clearSelectionSafely();
       this.cache.reset();
       this.wrappedCodeKeys = [];
       this.copiedCodeKey = '';
@@ -380,7 +396,10 @@ export struct MarkdownText {
       .lineHeight(this.inlineLineHeight(size, readingBody, lineSpacingEm, nodes, promptBody))
       .lineSpacing(LengthMetrics.vp(this.inlineSpacing(size, lineSpacingEm, readingBody)), { onlyBetweenLines: true })
       .textAlign(alignment).wordBreak(breakAll ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD)
-      .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None).onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
+      .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+      .onTextSelectionChange((start: number, end: number) => {
+        if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+      })
       .width(this.fitContent ? undefined : '100%')
   }
 
@@ -542,8 +561,10 @@ export struct MarkdownText {
           .lineHeight(this.chatReply ? '21fp' : '20fp')
           .fontColor(this.effectiveInk())
           .wordBreak(WordBreak.BREAK_WORD)
-          .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None)
-          .onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
+          .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+          .onTextSelectionChange((start: number, end: number) => {
+            if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+          })
           .padding({ left: 14, right: 14, top: 12, bottom: 12 })
           .width('100%')
       } else {
@@ -553,8 +574,10 @@ export struct MarkdownText {
             .fontSize(this.chatReply ? 13.5 : Tokens.meta)
             .lineHeight(this.chatReply ? '21fp' : '20fp')
             .fontColor(this.effectiveInk())
-            .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None)
-            .onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start))
+            .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+            .onTextSelectionChange((start: number, end: number) => {
+              if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+            })
             .padding({ left: 14, right: 20, top: 12, bottom: 12 })
         }
           .scrollable(ScrollDirection.Horizontal)
@@ -593,7 +616,10 @@ export struct MarkdownText {
     } else if (block.kind === 'raw') {
       Text(block.text).fontSize(Tokens.body).fontColor(quoted ? this.effectiveSecondary() : this.effectiveInk()).wordBreak(WordBreak.BREAK_WORD)
         .fontStyle(quoted ? FontStyle.Italic : FontStyle.Normal)
-        .copyOption(this.nativeTextSelection ? CopyOptions.LocalDevice : CopyOptions.None).onTextSelectionChange((start: number, end: number) => this.onSelectionChange(end > start)).width('100%')
+        .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
+        .onTextSelectionChange((start: number, end: number) => {
+          if (!this.usesSelectionContainer()) this.onSelectionChange(end > start);
+        }).width('100%')
     } else if (block.kind === 'rule') {
       Divider().strokeWidth(0.5).color(this.effectiveDivider()).width('100%')
         .margin({ top: Tokens.gap, bottom: Tokens.gap })
@@ -697,7 +723,79 @@ export struct MarkdownText {
       .border(index > 0 ? { width: { left: Tokens.divider }, color: this.effectiveDivider() } : { width: 0 })
   }
 
-  build() {
+  private hasQuoteSelection(): boolean {
+    return typeof this.onQuoteSelection === 'function' && this.onQuoteSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasCreateTodoSelection(): boolean {
+    return typeof this.onCreateTodoSelection === 'function' && this.onCreateTodoSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasReadAloudSelection(): boolean {
+    return typeof this.onReadAloudSelection === 'function' && this.onReadAloudSelection !== NOOP_SELECTION_ACTION;
+  }
+
+  private hasCustomSelectionActions(): boolean {
+    return this.hasQuoteSelection() || this.hasCreateTodoSelection() || this.hasReadAloudSelection();
+  }
+
+  private usesSelectionContainer(): boolean {
+    return this.nativeTextSelection && this.chatReply && this.forceTheme === 'auto';
+  }
+
+  private clearSelectionSafely(): void {
+    try {
+      this.selectionController.clearTextSelection();
+    } catch (_) {}
+    this.onSelectionChange(false);
+  }
+
+  private selectionMenuOptions(): SelectionContainerEditMenuOptions {
+    return {
+      onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
+        const customItems: Array<TextMenuItem> = [];
+        if (this.hasQuoteSelection()) {
+          customItems.push({ content: tr('chat_lift_quote'), id: TextMenuItemId.of('persona.quote') });
+        }
+        if (this.hasCreateTodoSelection()) {
+          customItems.push({ content: tr('create_todo'), id: TextMenuItemId.of('persona.todo') });
+        }
+        if (this.hasReadAloudSelection()) {
+          customItems.push({ content: tr('read_aloud'), id: TextMenuItemId.of('persona.read_aloud') });
+        }
+        if (customItems.length === 0) return menuItems;
+        const next: Array<TextMenuItem> = menuItems.slice();
+        for (let i = 0; i < customItems.length; i++) {
+          const item = customItems[i];
+          if (!next.some((existing: TextMenuItem) => existing.id.equals(item.id))) {
+            next.push(item);
+          }
+        }
+        return next;
+      },
+      onMenuItemClick: (menuItem: TextMenuItem, value: string): boolean => {
+        const selected = (value || '').trim();
+        if (this.hasQuoteSelection() && menuItem.id.equals(TextMenuItemId.of('persona.quote'))) {
+          if (selected) this.onQuoteSelection(selected);
+          this.clearSelectionSafely();
+          return true;
+        }
+        if (this.hasCreateTodoSelection() && menuItem.id.equals(TextMenuItemId.of('persona.todo'))) {
+          if (selected) this.onCreateTodoSelection(selected);
+          this.clearSelectionSafely();
+          return true;
+        }
+        if (this.hasReadAloudSelection() && menuItem.id.equals(TextMenuItemId.of('persona.read_aloud'))) {
+          if (selected) this.onReadAloudSelection(selected);
+          this.clearSelectionSafely();
+          return true;
+        }
+        return false;
+      }
+    };
+  }
+
+  @Builder blocksColumn() {
     Column({ space: this.dockPlan ? 6 : Tokens.gap }) {
       Repeat(this.entries).each((repeatItem: RepeatItem<KeyedMarkdownBlock>) => {
         if (this.agentReply && repeatItem.item.block.kind === 'paragraph') {
@@ -723,5 +821,22 @@ export struct MarkdownText {
           this.containerWidth = w;
         }
       })
+  }
+
+  build() {
+    if (this.usesSelectionContainer()) {
+      SelectionContainer({ controller: this.selectionController }) {
+        this.blocksColumn()
+      }
+      .width(this.fitContent ? undefined : '100%')
+      .copyOption(CopyOptions.LocalDevice)
+      .enableHapticFeedback(true)
+      .onTextSelectionChange((selected: Array<string>) => {
+        this.onSelectionChange(selected.some((part: string) => part.length > 0));
+      })
+      .editMenuOptions(this.hasCustomSelectionActions() ? this.selectionMenuOptions() : undefined)
+    } else {
+      this.blocksColumn()
+    }
   }
 }

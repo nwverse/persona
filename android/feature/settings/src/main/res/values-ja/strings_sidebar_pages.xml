@@ -6,7 +6,6 @@
     <string name="settings_sidebar_pages_default_group">ページ</string>
     <string name="settings_sidebar_pages_reset">リセット</string>
     <string name="settings_sidebar_pages_reset_done">サイドバーを初期状態に戻しました</string>
-    <string name="settings_sidebar_pages_locked">常にサイドバーに表示</string>
     <string name="settings_sidebar_pages_in_list">サイドバーに表示</string>
     <string name="settings_sidebar_pages_in_more">「その他」に表示</string>
     <string name="settings_sidebar_pages_move_up">「%1$s」を上へ</string>
@@ -24,7 +23,7 @@
     <string name="settings_sidebar_pages_group_name">グループ名</string>
     <string name="settings_sidebar_pages_group_empty">まだページがありません。各ページのグループボタンから移動できます。</string>
     <string name="settings_sidebar_pages_save">保存</string>
-    <string name="settings_sidebar_pages_footer">矢印で並び替え、スイッチをオフにすると「その他」に入ります。関連するページをグループにまとめることもできます。拡張機能のページは既定で最大 %1$d つまでサイドバーに表示され、それ以降は「その他」に入ります。</string>
+    <string name="settings_sidebar_pages_footer">矢印で並び替え、スイッチでサイドバーと「その他」を切り替えたり、グループにまとめたりできます。日常ページは既定でサイドバーに表示され、その他のページは「その他」に入ります。グループ付きの拡張ページは最大 %1$d つまで既定で表示されます。</string>
     <string name="settings_sidebar_pages_synced_footer">この配置はすべてのデバイスに同期されます。</string>
     <string name="settings_sidebar_pages_local_only">この端末のみに保存されています。Hub を更新するとデバイス間で同期されます。</string>
     <string name="settings_sidebar_pages_readonly_title">読み取り専用の端末</string>

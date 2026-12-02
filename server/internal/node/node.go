@@ -392,10 +392,12 @@ type Node struct {
 	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
 	keptStarts map[string]keptStart
 	// finishedSince: when each finished Agent's terminal was first seen at rest, with its screen; agentTerms: the
-	// terminals opened for Agents on engines without marks of their own (finished_close.go); n.mu.
+	// terminals opened for Agents on engines without marks of their own (finished_close.go); herdrTabMarks: server-scoped
+	// fallback ownership for herdr tabs whose initial persona_tab metadata report failed (personatab.go); n.mu.
 	finishedSince map[string]finishedClock
-	agentTerms    map[string]string // pane -> the session it was opened for ("agent": not known yet)
-	agentRoots    map[string]bool   // first shells of Agent worktrees on engines without tokens (personatab.go)
+	agentTerms    map[string]string       // pane -> the session it was opened for ("agent": not known yet)
+	agentRoots    map[string]bool         // first shells of Agent worktrees on engines without tokens (personatab.go)
+	herdrTabMarks map[string]herdrTabMark // pane -> {serverID, id} when herdr ReportMetadata failed transiently
 
 	expectedTokensMu sync.Mutex
 	expectedTokens   map[string]map[string]string
@@ -695,6 +697,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	go n.runCodex(ctx)
 	var adopted []*assistantProc
 	if n.keeper != nil { // before the state loads: a conversation taken over has lost no background task
+		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
 		adopted = n.keeper.adopt(n)
 	}
 	n.startState(ctx, adopted)
@@ -1924,7 +1927,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		list := n.sessionList(ctx, true)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
-		busy := updateWouldCut(AssistantsBusy(), list, n.starts.listed(nil))
+		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
 		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
@@ -3607,6 +3610,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 	hv := n.herdrVersion(ctx)
 	canUpdate, updateReason := n.updater.Capability()
 	running, runningKnown := n.herdrRunning(ctx)
+	before, reattached := n.runnerCounts()
 	return proto.NodeInfo{
 		Protocol:           nodeproto.Version,
 		Program:            n.Program,
@@ -3639,6 +3643,9 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),
+		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
+		RunnersBefore:      before,
+		RunnersReattached:  reattached,
 	}
 }
 

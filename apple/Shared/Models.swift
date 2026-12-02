@@ -1301,6 +1301,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// conversation at the top of its tree (`root_session_id`). The Agents list folds it under that session, as the Codex
     /// App and Android do (`Session.isSubtask`, `CodexTasks`). Nil from older nodes.
     var isSubagent: Bool? = nil
+    /// Introduced by an agent (Codex, Antigravity, Claude, or Persona manager) rather than opened directly by the user.
+    var agentIntroduced: Bool? = nil
+    nonisolated var isAgentIntroduced: Bool { agentIntroduced == true || isSubagent == true }
     var parentSessionID: String? = nil
     /// The parent's computer when `parent_session_id` lives on another computer (cross-machine A2A / dispatch subagent).
     var parentMachineID: String? = nil
@@ -1845,7 +1848,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
-        case isSubagent = "is_subagent", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
+        case isSubagent = "is_subagent", agentIntroduced = "agent_introduced", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
         case askingParentSessionID = "asking_parent_session_id", foldedUnder = "folded_under", foldedUnderMachineID = "folded_under_machine_id", foldedAs = "folded_as"
         case a2aTaskID = "a2a_task_id", subagentOrigin = "subagent_origin"
         case children, startedAt = "started_at", foldedSide = "folded_side", parentAgentID = "parent_agent_id"
@@ -1893,6 +1896,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         sourceInstanceID = try c.decodeIfPresent(String.self, forKey: .sourceInstanceID)
         parentThreadID = try c.decodeIfPresent(String.self, forKey: .parentThreadID)
         isSubagent = try c.decodeIfPresent(Bool.self, forKey: .isSubagent)
+        agentIntroduced = try c.decodeIfPresent(Bool.self, forKey: .agentIntroduced)
         parentSessionID = try c.decodeIfPresent(String.self, forKey: .parentSessionID)
         parentMachineID = Self.lenientText(c, .parentMachineID)
         rootSessionID = try c.decodeIfPresent(String.self, forKey: .rootSessionID)

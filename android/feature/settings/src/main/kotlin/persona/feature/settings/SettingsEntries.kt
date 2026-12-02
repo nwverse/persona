@@ -33,7 +33,6 @@ data class SidebarOrganizerPage(
     val label: String,
     val icon: PhIcon,
     val group: SidebarPageGroup? = null,
-    val locked: Boolean = false,
 )
 
 data class SettingsServices(
@@ -112,6 +111,8 @@ data class SettingsServices(
     val sidebarNavigation: SidebarNavigationStore? = null,
     /** Sidebar pages available to arrange in Settings › Organize sidebar. */
     val sidebarOrganizerPages: List<SidebarOrganizerPage> = emptyList(),
+    /** Current assistant snapshot (`GET /api/v1/assistant`), exposing `integrations_v2`; null in demo or older call sites. */
+    val assistant: AssistantRepository? = null,
 )
 
 fun EntryProviderScope<NavKey>.settingsEntries(navigator: Navigator, services: SettingsServices? = null) {
