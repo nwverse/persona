@@ -7,6 +7,10 @@ metadata differs. Deduplicate that identity before rendering products; choose th
 terminal merge facts. Keep report query strings distinct. A failed image thumbnail keeps its file-preview action and
 one caption, following the existing document-card fallback, rather than exposing broken-image alternate text.
 
+A manager handler is not reachable through the hub until its pattern is in `assistantwire.Routes`. Register evidence
+refresh beside criterion review, keep its route-scope snapshot full-device-only, and test the real hub-to-manager
+relay as well as the manager handler. A component refresh test alone cannot catch a missing relay registration.
+
 ## Inbox handoff previews need their item identity across a reload (#20746)
 
 A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
