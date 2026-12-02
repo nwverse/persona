@@ -1368,6 +1368,26 @@ Status above input (`MainConversationActionsView.swift`): "Compacting context…
 show `done` / `failed` only if this page observed `running` transition or completion is recent (within 1 / 10 minutes), never ancient results on opening (`MainConversationActions.shown`, same as web).
 New-chat confirmation is a form sheet, "Carry the old chat's summary" on by default; success returns to empty main-chat page, and the first message starts it via the no-main-chat flow. Divider wording matches web / Android.
 
+### Idle auto-rotation (#20711)
+
+**Settings › Persona › Auto-rotate main chat** serves people who keep one main chat for a long time. It defaults to off.
+The manager checks every minute while running. A known main chat must be idle for at least the configured time and have
+reached either the input count or the age limit. Active turns, compaction, pending questions and approvals, and queued
+or undelivered input defer rotation. Age starts when the chat starts. If the runtime leaves out the creation time,
+the manager uses activity near the start of the transcript as a lower bound. The manager counts the user's inputs
+from the chat's navigation index and reuses that count for an unchanged idle transcript.
+
+The manager reads the existing summary and recent messages with the same handoff as **New main chat**. A concurrent
+write during that read takes precedence. The final archive, handoff and main pointer are saved together so a failed
+write keeps the current chat. The next message starts the new main chat, with the same task and remembered-grant
+handover as a manual replacement. The web keeps an **Open previous chat** link above the main chat and its empty
+composer after the rotation. Use the manual `/clear` action to start from scratch.
+
+`GET/PUT /api/v1/assistant` exposes `idle_auto_rotate` (boolean), `idle_auto_rotate_minutes` (1–10,080, default 240),
+`idle_auto_rotate_turns` (1–10,000, default 100), and `idle_auto_rotate_days` (1–365, default 7). The same keys with
+the `assistant.` prefix are available in `persona_settings`, with owner approval for writes. `main_rotated_from`
+is the optional, read-only machine and session reference of the automatically archived predecessor.
+
 ### Clear context (2026-11-12, #5095)
 
 "Clear context" (web: `/clear` in the main chat and its ⋯ menu) is Cindy's `/clear` for the main chat: the context is cleared in place and the next message starts with a fresh one.

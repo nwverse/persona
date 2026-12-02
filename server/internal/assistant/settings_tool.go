@@ -299,7 +299,7 @@ var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weekly
 
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
-	return []ownSetting{
+	settings := []ownSetting{
 		{Setting: Setting{Key: outboundPrivacyKey, Title: "Outbound privacy screening", Actions: getSet,
 			About: "how Persona checks content before using an existing external send authorization",
 			Value: `"rules_only", "model_only" or "rules_and_model" (default)`},
@@ -866,6 +866,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	return append(settings, s.idleAutoRotateSettings(getSet)...)
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
