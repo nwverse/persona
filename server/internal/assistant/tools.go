@@ -995,6 +995,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			if len(decision.candidate(am.ID).Hits) > 0 {
 				decision.ReasonKey = "launcher_missing"
+				decision.markFailed(am.ID, err.Error())
 				s.savePlacement(ctx, decision)
 			}
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1036,6 +1037,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// The admission gate refuses a too-busy computer before the user is asked to approve anything.
 		gated, _ := run["launcher"].(string)
 		if err := s.checkAgentStartInPool(ctx, am.ID, s.startLauncher(ctx, gated), a.Pool); err != nil {
+			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
@@ -1111,7 +1113,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision.Reason = note
 		if moved {
-			decision.Choice = alt.ID
+			decision.markPending(alt.ID)
 			a.Cwd = rehome(a.Cwd, am, alt)
 			params["cwd"], am = a.Cwd, alt
 			// The same launcher name may mean a different agent on the destination. Reuse its list before choosing permissions.
@@ -1260,6 +1262,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		final, _ := params["launcher"].(string)
 		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
 		if err != nil {
+			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			failBeforeStart(err.Error())
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1512,7 +1515,7 @@ var liveSendWait = 90 * time.Second
 func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task Todo, told, requestedName, nameFrom string, run *db.TodoRun) string {
 	confirmed := func(sess proto.Session, source string) string {
 		// The machine confirmed this identity even if linking its task fails.
-		decision.SessionID = sess.SessionID
+		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
 		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)

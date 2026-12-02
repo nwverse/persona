@@ -337,7 +337,7 @@ func appendDeferredPromptSection(prompt, section string) string {
 // up again after the start could find another, or none). A failed start counts against the launcher there.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
 	p := newPlacement(t.Machine, "enforce")
-	if prev := t.Placement; prev != nil && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
+	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 		// Start on the landing shown on the plan card or chosen by automatic placement, retaining its audit evidence.
 		if prev.ID != "" && (prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 			p.ID = prev.ID
@@ -345,12 +345,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				p.At = prev.At
 			}
 		}
-		p.Requested, p.ReasonKey, p.Reason = prev.Requested, prev.ReasonKey, prev.Reason
+		p.Requested, p.Target, p.ReasonKey, p.Reason = prev.Requested, firstNonEmpty(prev.Target, t.Machine), prev.ReasonKey, prev.Reason
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
 	ctx = context.WithValue(ctx, placementKey{}, p)
-	defer func() { s.finishPlanPlacement(ctx, p, t, sid, err) }()
+	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
 	t.deferredStart = nil
 	if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
