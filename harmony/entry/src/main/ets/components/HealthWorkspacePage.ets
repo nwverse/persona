@@ -696,7 +696,7 @@ export struct HealthWorkspacePage {
           active:this.model.connected && this.workspace.canStartConversation() && !this.pickerBusy,language:this.model.language,
           chooseLanguage:() => this.model.dictationLocaleForChat(),onListeningIn:(locale:string) => this.model.rememberDictationLocale(locale),
           allowed:(owner:string):boolean => this.draftActive(owner),
-          keyboard:() => this.getUIContext().getFocusController().requestFocus('health.composer'),
+          keyboard:() => { try { this.getUIContext().getFocusController().requestFocus('health.composer'); } catch (_) {} },
           insert:(text:string,owner:string):boolean => {
             if (!this.draftActive(owner) || !text) return false;
             const draft=this.workspace.draft,separator=/[a-zA-Z0-9]$/.test(draft) ? ' ' : '';

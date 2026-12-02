@@ -117,17 +117,23 @@ describe("Settings › search › Advanced automation rows", () => {
   });
 
   it("keeps the fold open once the search's anchor clears, then opens it again for a later search after a manual fold", async () => {
-    await pickResult(t("settings-assistantsettings.delivery_gate"));
-    expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
-    // the highlight clears after a moment (Settings.tsx: 1200 ms): a cleared search folds nothing
-    await act(async () => { await new Promise((done) => setTimeout(done, 1_300)); });
-    expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
-    await act(async () => disclosure()!.click());
-    expect(disclosure()?.getAttribute("aria-expanded")).toBe("false");
-    // searching the same row again reveals it once more
-    await pickResult(t("settings-assistantsettings.delivery_gate"));
-    expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
-    expect(row("delivery-gate")).not.toBeNull();
+    vi.useFakeTimers();
+    try {
+      await pickResult(t("settings-assistantsettings.delivery_gate"));
+      expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
+      // the highlight clears after a moment (Settings.tsx: 1200 ms): a cleared search folds nothing
+      await act(async () => { vi.advanceTimersByTime(1_300); });
+      expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
+      await act(async () => { disclosure()!.click(); });
+      expect(disclosure()?.getAttribute("aria-expanded")).toBe("false");
+      // searching the same row again reveals it once more
+      await pickResult(t("settings-assistantsettings.delivery_gate"));
+      expect(disclosure()?.getAttribute("aria-expanded")).toBe("true");
+      expect(row("delivery-gate")).not.toBeNull();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
   it("still opens a direct #delivery-gate link", async () => {

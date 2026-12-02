@@ -244,7 +244,7 @@ export struct SettingsDirectory {
     const ui=this.getUIContext();
     setTimeout(() => {
       if (!this.mounted || scope!==this.model.scope() || query!==this.query) return;
-      ui.getFocusController().requestFocus('settings.search');
+      try { ui.getFocusController().requestFocus('settings.search'); } catch (_) {}
       this.field.caretPosition(this.query.length);
     },0);
   }
@@ -347,7 +347,7 @@ export struct SettingsDirectory {
       }.accessibilityLevel('no')
     }.width(PhoneStyle.bar).height(PhoneStyle.bar).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(tr('clear')).onClick(()=>{
-        this.query=''; this.onQueryChange(''); this.getUIContext().getFocusController().requestFocus('settings.search'); this.field.caretPosition(0);
+        this.query=''; this.onQueryChange(''); try { this.getUIContext().getFocusController().requestFocus('settings.search'); } catch (_) {} this.field.caretPosition(0);
       }).id('settings.search.clear')
   }
   build() {

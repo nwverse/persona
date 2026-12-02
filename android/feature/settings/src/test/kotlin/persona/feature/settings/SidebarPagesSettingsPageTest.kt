@@ -1,8 +1,13 @@
 package persona.feature.settings
 
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
@@ -20,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -38,6 +44,7 @@ import persona.core.contracts.api.PairingService
 import persona.core.contracts.api.SessionsRepository
 import persona.core.contracts.api.SidebarNavigationState
 import persona.core.contracts.api.SidebarNavigationStore
+import persona.core.contracts.api.SidebarPageGroup
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.icons.PersonaIcons
@@ -71,10 +78,12 @@ class SidebarPagesSettingsPageTest {
         SidebarOrganizerPage("inbox", "Inbox", PersonaIcons.inbox),
         SidebarOrganizerPage("todos", "To-dos", PersonaIcons.todo),
         SidebarOrganizerPage("routines", "Scheduled tasks", PersonaIcons.schedule),
-        SidebarOrganizerPage("settings", "Settings", PersonaIcons.settings, locked = true),
+        SidebarOrganizerPage("p:ext/ungrouped", "Quick Notes", PersonaIcons.skills),
+        SidebarOrganizerPage("p:fin/budget", "Budget", PersonaIcons.skills, group = SidebarPageGroup("finance", "Finance")),
+        SidebarOrganizerPage("settings", "Settings", PersonaIcons.settings),
     )
 
-    @Test fun reorderToggleGroupCreateAndResetPersistThroughStore() {
+    @Test fun defaultSwitchesMatchWebAndSettingsCanToggleGroupAndReset() {
         val store = FakeStore()
         rule.setContent {
             PersonaTheme(reduceMotion = true) {
@@ -84,38 +93,94 @@ class SidebarPagesSettingsPageTest {
         rule.waitForIdle()
         assertEquals(1, store.refreshes)
 
-        // Settings switch is locked and disabled.
-        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-settings"))
-        rule.onNodeWithText("Always in the sidebar").assertExists()
-        rule.onNodeWithTag("sidebar-organizer-toggle-settings").assertIsNotEnabled()
-
-        // Toggle routines off -> moves under More.
+        // Fresh default parity with Web #19696: Inbox, To-dos, and grouped extension Budget start ON;
+        // Scheduled tasks, ungrouped Quick Notes, and Settings start OFF ("Under More").
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-inbox"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-inbox").assertIsOn()
+        rule.onNodeWithTag("sidebar-organizer-toggle-todos").assertIsOn()
         rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-routines"))
-        rule.onNodeWithTag("sidebar-organizer-toggle-routines").performClick()
+        rule.onNodeWithTag("sidebar-organizer-toggle-routines").assertIsOff()
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-p:ext/ungrouped"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-p:ext/ungrouped").assertIsOff()
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-p:fin/budget"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-p:fin/budget").assertIsOn()
+
+        // Settings is no longer locked: starts OFF ("Under More"), switch is enabled, and group picker is available.
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-settings"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-settings").assertIsEnabled().assertIsOff()
+        rule.onNodeWithTag("sidebar-organizer-group-settings").assertExists()
+
+        // Toggle Settings ON -> persisted in shown and reflected immediately.
+        rule.onNodeWithTag("sidebar-organizer-toggle-settings").performClick()
         rule.waitForIdle()
-        assertEquals(listOf("routines"), store.state.value.prefs.hidden)
-        rule.onNodeWithText("Under More").assertExists()
+        assertEquals(listOf("settings"), store.state.value.prefs.shown)
+        rule.onNodeWithTag("sidebar-organizer-toggle-settings").assertIsOn()
 
         // Move To-dos up -> swaps with Inbox.
         rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-todos"))
         rule.onNodeWithTag("sidebar-organizer-up-todos").performClick()
         rule.waitForIdle()
-        assertEquals(listOf("todos", "inbox", "routines", "settings"), store.state.value.prefs.order)
+        assertEquals(
+            listOf("todos", "inbox", "routines", "p:ext/ungrouped", "p:fin/budget", "settings"),
+            store.state.value.prefs.order,
+        )
 
-        // Create a custom group.
+        // Create a custom group and move Settings into it.
         rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-new-group"))
         rule.onNodeWithTag("sidebar-organizer-new-group").performClick()
         rule.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("sidebar-organizer-group-name-input")))
             .performTextReplacement("Work")
         rule.onNodeWithText("Save").performClick()
         rule.waitForIdle()
-        assertTrue(store.state.value.prefs.groups.any { it.id.startsWith("u:") && it.title == "Work" })
-        rule.onNodeWithText("Work").assertExists()
+        val workGroup = store.state.value.prefs.groups.first { it.id.startsWith("u:") && it.title == "Work" }
 
-        // Reset restores defaults.
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-settings"))
+        rule.onNodeWithTag("sidebar-organizer-group-settings").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasText("Work") and hasClickAction()).performClick()
+        rule.waitForIdle()
+        assertEquals(workGroup.id, store.state.value.prefs.assign["settings"])
+
+        // Reset restores defaults (Settings returns OFF / Under More).
         rule.onNodeWithTag("sidebar-organizer-reset").performClick()
         rule.waitForIdle()
         assertEquals(SidebarPrefs.Empty, store.state.value.prefs)
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-settings"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-settings").assertIsOff()
+    }
+
+    @Test fun legacyAssignAndMovingHiddenPageIntoGroupMatchWeb() {
+        val store = FakeStore(
+            SidebarNavigationState(
+                prefs = SidebarPrefs(
+                    hidden = listOf("routines"),
+                    groups = listOf(SidebarPageGroup("", null), SidebarPageGroup("u:daily", "Daily")),
+                    assign = mapOf("settings" to ""),
+                ),
+                syncStatus = NavigationSyncStatus.Synced,
+            ),
+        )
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                SidebarPagesSettingsPage(store = store, availablePages = samplePages(), onBack = {})
+            }
+        }
+        rule.waitForIdle()
+        // Legacy `assign: { settings: "" }` keeps Settings switched ON.
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-settings"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-settings").assertIsOn()
+
+        // Moving previously hidden Scheduled tasks into Daily clears hidden and turns it ON.
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-routines"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-routines").assertIsOff()
+        rule.onNodeWithTag("sidebar-organizer-group-routines").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasText("Daily") and hasClickAction()).performClick()
+        rule.waitForIdle()
+        assertFalse("routines" in store.state.value.prefs.hidden)
+        assertEquals("u:daily", store.state.value.prefs.assign["routines"])
+        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("sidebar-organizer-row-routines"))
+        rule.onNodeWithTag("sidebar-organizer-toggle-routines").assertIsOn()
     }
 
     @Test fun readOnlyDeviceShowsNoticeAndDisablesEdits() {

@@ -119,9 +119,19 @@ export interface TodoCreateOptions {
 /** What the hub last read of a PR on GitHub (pr_status.go). */
 export interface PRFacts { url: string; title?: string; head_oid?: string; state: "open" | "merged" | "closed"; draft: boolean; review: "required" | "approved" | "changes_requested" | "pending"; checks: "failure" | "pending" | "success" | "none"; conflicts: boolean; checked_at: string }
 
+export interface TaskResultReport {
+  id: string;
+  state: "waiting" | "sending" | "delivered" | "retryable" | "unconfirmed";
+  conversation?: string;
+  can_send?: boolean;
+  reason?: string;
+}
+
 export interface Todo {
   /** Server-classified goal review; null clears it after a formal scope change. Older hubs omit it. */
   goal_review?: TodoGoalReview | null;
+  /** The current Agent result's reporting status, supplied by the hub. */
+  result_report?: TaskResultReport;
   /** Hub projection on list and detail reads. Older hubs omit it. */
   wait?: TodoWait | null;
   /** The manager-selected wait with its exact target identity. */

@@ -813,9 +813,23 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", err
 		}
 	}
-	if onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime); guest != nil && (onRuntime != nil || runs) {
-		return "", errGuestAgent
-	} else if onRuntime != nil || runs {
+	if onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime); onRuntime != nil || runs {
+		isGuest := guest != nil || (id != "" && n.guestOf(id) != nil)
+		if isGuest {
+			targetRuntime := onRuntime
+			if targetRuntime == nil && id != "" {
+				var label string
+				var known bool
+				targetRuntime, label, known = n.runtimes.belongs(id)
+				if targetRuntime == nil && known {
+					return "", errRuntimeAway(cmp.Or(label, rl))
+				}
+			}
+			if !n.runtimeSupportsGuest(targetRuntime) {
+				return "", errGuestAgent
+			}
+			mode = proto.ModeDefault
+		}
 		var fileRuntime *runtimeConn
 		if refs, err := promptcontent.Files(text); err != nil || len(refs) > 0 {
 			var ok bool
@@ -824,7 +838,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				return "", fileRuntimeUnsupported(ctx)
 			}
 		}
-		if origin == originInbox {
+		if origin == originInbox && !isGuest {
 			targetRuntime := onRuntime
 			if targetRuntime == nil && id != "" {
 				var label string
@@ -853,7 +867,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if startTier != "" {
 			return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
 		}
-		if execution.ConfigDir != "" {
+		if execution.ConfigDir != "" && !isGuest {
 			return "", errors.New(assistantwire.ConfigDirClaudeOnly)
 		}
 		if !execution.Orchestrator.Empty() && (onRuntime == nil || onRuntime.agent() != agyAgent) {
@@ -1255,6 +1269,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if otherTools && !active && alive && !restartForRecovery {
 			active = !n.stopSettled(ctx, p) // once it settled: one that began to work meanwhile is not cut
 		}
+		// #20009: a done resident Claude can retain a stale non-empty task inventory when the
+		// empty background_tasks_changed that cleared its finished tasks was missed in a long-lived
+		// conversation. The categories branch above then keeps the process "active" via workingLocked
+		// and every later message is refused with assistant_categories_busy until the process is killed.
+		// Re-sync the authoritative inventory; an empty result makes the idle process replaceable so
+		// the restart below starts it with the new PERSONA_CATEGORIES. A still-listed task keeps the
+		// busy refusal (the #13246 work-protection guard).
+		if categoriesStale && active && !restartForRecovery && p.agent == "claude" && n.categoriesIdleRecycleAllowed(ctx, p) {
+			active = false
+			n.logf("assistant %s: idle resident with stale categories task inventory re-synced empty; recycling with updated categories (#20009)", short(id))
+		}
 		if active && p.alive() && !restartForRecovery { // a recovery's busy is its own hold on the failed turn
 			if originChanged {
 				// Unlike a model switch, an origin change cannot queue onto the old process: its built-in tools are the
@@ -1541,6 +1566,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			awaitList(n.notifySessionsSoon())
 			return id, nil
 		}
+		if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
+			return "", externalAdapterError(ctx, ctx.Err())
+		}
 		p.mu.Lock()
 		wasBusy := p.busy
 		p.busy = true
@@ -1561,9 +1589,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		var timeout *assistantControlTimeoutError
 		retryControl := errors.As(controlErr, &timeout)
 		werr := controlErr
-		if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
-			return "", externalAdapterError(ctx, ctx.Err())
-		}
 		if werr == nil {
 			sentAt := time.Now()
 			werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down

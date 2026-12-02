@@ -257,8 +257,12 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val slotBadge = slotsState?.tabBadge ?: persona.feature.settings.SlotBadge()
     val context = LocalContext.current
     val store = remember(session.identity) { ShellPositionStore(context, session.identity) }
+    val windowSize = LocalWindowInfo.current.containerSize
+    val windowWidth = with(LocalDensity.current) { windowSize.width.toDp() }
+    val windowHeight = with(LocalDensity.current) { windowSize.height.toDp() }
+    val regular = isRegularWindow(windowWidth.value, windowHeight.value)
     val appearance = LocalAppStyleStore.current
-    val merged = appearance?.sidebar?.collectAsState()?.value == SidebarLayout.Merged
+    val merged = SidebarLayout.effective(appearance?.sidebarChoice?.collectAsState()?.value, regular) == SidebarLayout.Merged
     val currentMerged = rememberUpdatedState(merged)
     val agentsListOwner = key(session.identity) { rememberViewModelStoreOwner() }
     // Automated captures start from each tab's root instead of whatever the previous capture left open;
@@ -412,8 +416,10 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val todos by (session.tasks?.todos ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsStateWithLifecycle()
     val todosSupported by (session.tasks?.todosSupported ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsStateWithLifecycle()
     // Every page shows the current assistant (docs/assistant/managers.md "Clients"): the counts beside them are its too.
+    val hubFeatures by session.features.collectAsStateWithLifecycle()
+    val managerRoster = persona.core.designsystem.LocalManagerRoster.current
     val currentAssistant = persona.core.designsystem.currentAssistant()
-    val counts = remember(currentAssistant, sessions, preferences.mutes) { ShellCounts(currentAssistant, sessions, preferences.mutes) }
+    val counts = shellCounts(currentAssistant, sessions, preferences.mutes, session.countsViews, hubFeatures, managerRoster, hubGroups.size <= 1)
     val uncompletedTodosCount = remember(todos, counts) { counts.todos(todos) }
     fun kind(key: SessionKey): ConversationKind? = when {
         key == assistant.mainSession || assistant.conversations.any { it.key == key } -> ConversationKind.Assistant
@@ -700,10 +706,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val agentRequests = shownPending - assistantRequests.toSet()
     // The Agents tab counts its waiting agents, one per session (ShellCounts.agentsWaiting), as iOS and the web do.
     val agentRows = counts.agentRows(agentRequests)
-    val agentNeeds = agentRows.size
+    val agentNeeds = counts.agentsBadgeCount(agentRows.size)
     // What waits at each assistant, for the switcher's badges and the dot on the sidebar's button: its agents waiting
-    // (each once), counted here, and its inbox's "Needs you" from the roster.
-    val managerRoster = persona.core.designsystem.LocalManagerRoster.current
+    // (each once), counted here (or from canonical counts_view), and its inbox's "Needs you" from the roster.
     val waiting = remember(managerRoster, aggregatePending, counts) { counts.waiting(managerRoster, aggregatePending) }
     val othersWaiting = currentAssistant.othersWaiting(waiting)
     // Only when what the count reads changed: the shell recomposes on every push, and the whole list is built to count
@@ -723,7 +728,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val inboxUnread = remember(shownRecords, inboxConversationList) {
         inboxUnreadCount(shownRecords, inboxConversationList)
     }
-    val badges = mapOf(AppTab.Agents to agentNeeds, AppTab.Persona to assistantRequests.size)
+    val badges = mapOf(AppTab.Agents to agentNeeds, AppTab.Persona to counts.personaCards(assistantRequests))
     // "Needs you now" on the Persona home: the agents waiting (not Persona's own, not muted), then the inbox's "Needs you".
     val needsMessages = remember(shownRecords) {
         shownRecords.map { persona.feature.assistant.NeedsYouMessage(it.item, lark = it.feedId != null, working = it.agentWorking) }
@@ -736,7 +741,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         persona.feature.assistant.needsYouBySession(agentRows, sessions, needsMessages)
     }
     // The modules on for this hub (Modules.kt): carried by the build, and offered by the hub when they need a feature.
-    val hubFeatures by session.features.collectAsStateWithLifecycle()
     val modules = remember(hubFeatures) { persona.android.Modules.carried.active(hubFeatures) }
     // The modules' items in the assistant's title menu, asked each time the Persona tab shows while connected.
     val moduleUi = { id: String -> persona.core.moduleapi.ModuleUiContext(navigator, session.modules[id],
@@ -789,17 +793,11 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val organizerPages = shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null)
         // The window decides the layout (WindowSizeClass and the fold posture), never the device model: split screen,
         // free-form windows, rotation and folding all just recompose this.
-        val windowSize = LocalWindowInfo.current.containerSize
         val adaptive = currentWindowAdaptiveInfo().let { real -> shell.posture.value?.let { pretendFold(real, it, windowSize) } ?: real }
         val expanded = adaptive.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
         val hinge = adaptive.windowPosture.hingeList.firstOrNull { !it.isVertical && it.isSeparating }
         val windowLayout = WindowLayout(expanded = expanded, tabletop = adaptive.windowPosture.isTabletop && hinge != null,
-            hingeTop = hinge?.bounds?.top ?: 0f, hingeBottom = hinge?.bounds?.bottom ?: 0f)
-        val windowWidth = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() }
-        val windowHeight = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
-        // A regular window (an open foldable, a tablet) is laid out as an open iPhone Duo or an iPad: the shared sidebar
-        // is a column beside the Assistant page, and Settings shows its list beside the page it opens (RegularWindow.kt).
-        val regular = isRegularWindow(windowWidth.value, windowHeight.value)
+            hingeTop = hinge?.bounds?.top ?: 0f, hingeBottom = hinge?.bounds?.bottom ?: 0f, regular = regular)
         // Zero size is not compact: the first frame can be unmeasured, and a place route then stays pending.
         SideEffect { window.noteSize(windowWidth.value, windowHeight.value) }
         // Once, from the restored visible stack. A saved flag would skip this after process death, because
@@ -1589,7 +1587,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
  * (debug launches only): "tabletop" is a horizontal half-open hinge, "book" a vertical one.
  */
 @Composable
-private fun ShellTopNavigationPages(
+internal fun ShellTopNavigationPages(
     starredState: persona.feature.chat.StarredMessagesState?,
     showLarkMessages: Boolean,
     merged: Boolean,
@@ -1620,7 +1618,8 @@ private fun ShellTopNavigationPages(
             badge = page.badge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
             dot = page.badge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true,
             groupId = page.group?.id?.takeIf(String::isNotBlank),
-            groupTitle = page.group?.title?.takeIf(String::isNotBlank))
+            groupTitle = page.group?.title?.takeIf(String::isNotBlank),
+            iconHue = persona.core.designsystem.JHue.of(page.iconColor))
     }
 }
 

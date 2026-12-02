@@ -18,7 +18,7 @@ import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { Tokens } from '../design/Tokens';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { workspaceGridColumns, workspaceGridGutter, workspaceHorizontalPadding } from '../core/WorkspaceGrid';
 import { isHubPageHidden } from '../core/HubModules';
@@ -1049,8 +1049,75 @@ export struct InboxWorkspacePage {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(entry, 'text', Wire.text(entry, 'kind')),
             secondaryText: [Wire.text(entry, 'detail'), Wire.text(entry, 'at')].filter((value: string) => !!value).join(' · ') || undefined }) })
         }, (entry: Record<string, Object>) => Wire.text(entry, 'id'))
-        if (Object.keys(this.handling()).length) ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_handling_' + Wire.text(this.handling(), 'state')),
-          secondaryText: [Wire.text(this.handling(), 'owner'), Wire.text(this.handling(), 'error')].filter((value: string) => !!value).join(' · ') || undefined }) })
+        if (Object.keys(this.handling()).length) {
+          Column({ space: Tokens.spaceS }) {
+            Row({ space: Tokens.spaceS }) {
+              Column({ space: Tokens.spaceXxs }) {
+                Text(tr('inbox_handling_' + Wire.text(this.handling(), 'state')))
+                  .fontSize(Tokens.typeSecondary)
+                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Wire.text(this.handling(), 'state') === 'failed' ? Colors.danger : Colors.ink)
+                if ([Wire.text(this.handling(), 'owner'), Wire.text(this.handling(), 'error')].filter((value: string) => !!value).join(' · ')) {
+                  Text([Wire.text(this.handling(), 'owner'), Wire.text(this.handling(), 'error')].filter((value: string) => !!value).join(' · '))
+                    .fontSize(Tokens.typeCaption)
+                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontColor(Colors.secondary)
+                }
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              if (this.workspace.canRetryHandling()) {
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Tokens.spaceXs }) {
+                    if (this.workspace.retryBusy) {
+                      LoadingProgress().width(14).height(14).color(Colors.link)
+                    } else {
+                      SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize('14vp').fontColor([Colors.link])
+                    }
+                    Text(tr('inbox_try_again'))
+                      .fontSize(Tokens.typeCaption)
+                      .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.link)
+                      .maxLines(1)
+                  }
+                }
+                .height(Tokens.controlBar)
+                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                .backgroundColor(Colors.selection)
+                .enabled(!this.workspace.retryBusy && this.workspace.canWrite())
+                .onClick(() => {
+                  Haptics.tap();
+                  void this.workspace.retryInboxItem();
+                })
+                .id('inbox.handling.retry')
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            if (this.workspace.retryNotice) {
+              Text(trError(this.workspace.retryNotice))
+                .fontSize(Tokens.typeCaption)
+                .fontColor(Colors.working)
+                .width('100%')
+                .id('inbox.handling.retry_notice')
+            }
+            if (this.workspace.retryError) {
+              Text(trError(this.workspace.retryError))
+                .fontSize(Tokens.typeCaption)
+                .fontColor(Colors.danger)
+                .width('100%')
+                .id('inbox.handling.retry_error')
+            }
+          }
+          .width('100%')
+          .padding(Tokens.spaceM)
+          .backgroundColor(Colors.surface)
+          .borderRadius(Tokens.radiusCard)
+        }
         if (Object.keys(this.suggestion()).length) {
           ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('inbox_suggestion_' + Wire.text(this.suggestion(), 'kind')),
             secondaryText: Wire.text(this.suggestion(), 'note') || undefined }) })
