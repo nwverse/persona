@@ -6,7 +6,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DetachedCall } from "../calls";
-import { liveClock, LiveCall } from "./LiveCall";
+import { liveClock } from "../live-clock";
+import { LiveCall } from "./LiveCall";
 
 const state = vi.hoisted(() => ({ detached: null as DetachedCall | null, muted: false }));
 const calls = vi.hoisted(() => ({ end: vi.fn(), dismiss: vi.fn() }));

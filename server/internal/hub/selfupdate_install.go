@@ -396,6 +396,9 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 		Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
 		HealthURL: u.healthURL(), Nodes: nodes, Development: r.Development, Backup: backup}
+	if !cutover.Empty() {
+		p.Online = u.controlledConfirmationMachines(p.Online)
+	}
 	prepared := r.Development != nil || !cutover.Empty()
 	if r.Development != nil {
 		if err := u.claimDevelopmentAdoption(); err != nil {

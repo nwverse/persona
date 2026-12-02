@@ -373,5 +373,195 @@ class SiteOnlyCorePreservationTests(unittest.TestCase):
         self.assertIn("core-SHA256SUMS", result.stderr)
 
 
+def full_publish_probe_helpers():
+    """Helper definitions placed between same_as_served() and # relay_ok: in publish.sh."""
+    text = PUBLISHER.read_text()
+    start = text.index("\n", text.index("same_as_served()")) + 1
+    end = text.index("# relay_ok:", start)
+    return text[start:end]
+
+
+def full_publish_manifest_probe_block():
+    """The dl/latest.json probe executed before release check-next in publish.sh."""
+    text = PUBLISHER.read_text()
+    start = text.index("# Releases only move forward:")
+    end = text.index("RETRY_SAME_BUILD=0", start)
+    return text[start:end]
+
+
+def full_publish_slot_probe_block():
+    """The dl/SLOT probe executed before writing build-publish/bin/SLOT in publish.sh."""
+    text = PUBLISHER.read_text()
+    start = text.index("# The slot not served now")
+    end = text.index("printf '%s\\n' \"$SLOT\"", start)
+    return text[start:end]
+
+
+class FullPublishServedStateProbeTests(unittest.TestCase):
+    """Full publish fails closed when probing served dl/latest.json or dl/SLOT."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="persona-publish-probes-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.out = self.root / "out"
+        self.tmpdir = self.root / "tmp"
+        self.out.mkdir()
+        self.tmpdir.mkdir()
+        self.responses = {}
+        self.requests = []
+        self.lock = threading.Lock()
+        self._start_server()
+
+    def _start_server(self):
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                with test.lock:
+                    test.requests.append(self.path)
+                    planned = test.responses.get(self.path)
+                    if isinstance(planned, list):
+                        status, body = planned.pop(0) if len(planned) > 1 else planned[0]
+                    elif planned is not None:
+                        status, body = planned
+                    else:
+                        status, body = 404, b"not found\n"
+                self.send_response(status)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.addCleanup(self._close_server)
+
+    def _close_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+    def _closed_url(self):
+        """Return a localhost URL whose TCP port is immediately closed (connection refused)."""
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    def run_manifest_probe(self, url=None):
+        script = "\n".join((
+            "set -euo pipefail",
+            full_publish_probe_helpers(),
+            full_publish_manifest_probe_block(),
+        ))
+        env = {
+            **os.environ,
+            "PERSONA_PUBLISH_URL": url or self.url,
+            "OUT": str(self.out),
+            "TMPDIR": str(self.tmpdir),
+        }
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+
+    def run_slot_probe(self, url=None, with_exit_trap=False):
+        lines = [
+            "set -euo pipefail",
+            full_publish_probe_helpers(),
+        ]
+        if with_exit_trap:
+            lines.append("trap 'echo caller-exit-trap-preserved' EXIT")
+        lines.append(full_publish_slot_probe_block())
+        lines.append('printf "SELECTED_SLOT=%s\\n" "$SLOT"')
+        env = {
+            **os.environ,
+            "PERSONA_PUBLISH_URL": url or self.url,
+            "OUT": str(self.out),
+            "TMPDIR": str(self.tmpdir),
+        }
+        return subprocess.run(["bash", "-c", "\n".join(lines)], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_served_manifest_probe_accepts_200_and_404(self):
+        manifest = b'{"build":202612010000,"commit":"abc123"}\n'
+        self.responses["/dl/latest.json"] = (200, manifest)
+        result = self.run_manifest_probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.out / "served.json").read_bytes(), manifest)
+
+        self.responses["/dl/latest.json"] = (404, b"not found\n")
+        result = self.run_manifest_probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.out / "served.json").read_bytes(), b"")
+
+    def test_served_manifest_probe_aborts_on_non_404_http_error(self):
+        self.responses["/dl/latest.json"] = (403, b"forbidden\n")
+        result = self.run_manifest_probe()
+        self.assertNotEqual(result.returncode, 0, "HTTP 403 must not masquerade as initial release")
+        self.assertIn("latest.json", result.stderr)
+        self.assertFalse((self.out / "served.json").exists())
+
+    def test_served_manifest_probe_aborts_on_empty_200_body(self):
+        self.responses["/dl/latest.json"] = (200, b"")
+        result = self.run_manifest_probe()
+        self.assertNotEqual(result.returncode, 0, "empty HTTP 200 latest.json must fail closed")
+        self.assertIn("latest.json", result.stderr)
+        self.assertFalse((self.out / "served.json").exists())
+
+    def test_served_manifest_probe_aborts_on_connection_error(self):
+        result = self.run_manifest_probe(url=self._closed_url())
+        self.assertNotEqual(result.returncode, 0, "transport failure must not skip release check-next")
+        self.assertIn("latest.json", result.stderr)
+        self.assertFalse((self.out / "served.json").exists())
+
+    def test_slot_probe_switches_between_a_and_b_and_initializes_a_on_404(self):
+        for served, expected in (
+            ((200, b"a\n"), "SELECTED_SLOT=b"),
+            ((200, b"b\n"), "SELECTED_SLOT=a"),
+            ((404, b"not found\n"), "SELECTED_SLOT=a"),
+        ):
+            with self.subTest(served=served):
+                self.responses["/dl/SLOT"] = served
+                result = self.run_slot_probe()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout.splitlines())
+                self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_slot_probe_aborts_on_non_404_http_error(self):
+        self.responses["/dl/SLOT"] = (403, b"forbidden\n")
+        result = self.run_slot_probe()
+        self.assertNotEqual(result.returncode, 0, "HTTP 403 on dl/SLOT must not default to live slot a")
+        self.assertIn("dl/SLOT", result.stderr)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_slot_probe_aborts_on_unexpected_slot_body(self):
+        for body in (b"", b"<html>maintenance</html>\n", b"c\n"):
+            with self.subTest(body=body):
+                self.responses["/dl/SLOT"] = (200, body)
+                result = self.run_slot_probe()
+                self.assertNotEqual(result.returncode, 0, f"unexpected dl/SLOT body {body!r} must abort")
+                self.assertIn("dl/SLOT", result.stderr)
+                self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_slot_probe_aborts_on_connection_error(self):
+        result = self.run_slot_probe(url=self._closed_url())
+        self.assertNotEqual(result.returncode, 0, "transport failure on dl/SLOT must not default to slot a")
+        self.assertIn("dl/SLOT", result.stderr)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_slot_probe_retries_transient_503_and_preserves_caller_exit_trap(self):
+        self.responses["/dl/SLOT"] = [(503, b"retry\n"), (200, b"a\n")]
+        result = self.run_slot_probe(with_exit_trap=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("SELECTED_SLOT=b", lines)
+        self.assertIn("caller-exit-trap-preserved", lines)
+        self.assertEqual(self.requests.count("/dl/SLOT"), 2)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

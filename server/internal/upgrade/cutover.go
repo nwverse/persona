@@ -25,6 +25,13 @@ type databaseChange struct {
 
 func (p CutoverPlan) Empty() bool { return len(p.changes) == 0 }
 
+// IncludesDatabase checks the identity observed by a stopped writer against the selected database.
+func (p CutoverPlan) IncludesDatabase(track db.MigrationTrack, identity string) bool {
+	return slices.ContainsFunc(p.changes, func(c databaseChange) bool {
+		return c.Part == track.String() && c.Identity == identity
+	})
+}
+
 func (p CutoverPlan) Parts() []string {
 	parts := make([]string, len(p.changes))
 	for i, c := range p.changes {

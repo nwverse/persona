@@ -622,3 +622,75 @@ test('failed initial prompt during session.start does not poison client_msg_id i
     async () => (await call('session.items', { session_id: retried.session.session_id })).items.at(-1)?.text === 'echo: initial prompt',
   )
 })
+
+test('failed overlapping scan clears rescanning instead of permanently poisoning later overlapping scans', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'hermes-rescan-'))
+  const storage = join(root, 'profile')
+  const cwd = join(root, 'workspace')
+  await Promise.all([mkdir(storage), mkdir(cwd)])
+  const node = await startFakeNode(t, { strict: true })
+
+  const origCall = HermesAcp.prototype.call
+  const scriptedLists = []
+  t.mock.method(HermesAcp.prototype, 'call', async function (method, params, timeout) {
+    if (method === 'session/list' && scriptedLists.length > 0) {
+      return scriptedLists.shift()(this, params, timeout)
+    }
+    return origCall.call(this, method, params, timeout)
+  })
+
+  const runtime = createHermesRuntime({
+    bin: fixture, socketPath: node.path,
+    env: { ...process.env, HERMES_HOME: storage, HERMES_TEST_STATE: storage },
+    retryMs: 20, scanMs: 60_000, idleMs: 60_000,
+  })
+  t.after(async () => {
+    await runtime.stop()
+    await rm(root, { recursive: true, force: true })
+  })
+  await runtime.start()
+  await until('runtime hello', () => node.hellos > 0 && node.peer)
+  await seedSession(storage, cwd)
+
+  // Deterministic barrier: session.unwatch runs synchronously on the same ordered socket after an earlier sessions.history entered scan().
+  const history = () => node.peer.call('sessions.history', { since: new Date(0).toISOString() })
+  const syncOrdered = () => node.peer.call('session.unwatch', { session_id: 'sync-barrier' })
+
+  // Case 1: Both an in-flight scan and its immediate follow-up fail, then Hermes recovers.
+  let holdFirstReached
+  const firstHeld = new Promise((resolve) => { holdFirstReached = resolve })
+  let rejectFirst
+  scriptedLists.push(
+    () => new Promise((_, reject) => {
+      rejectFirst = reject
+      holdFirstReached()
+    }),
+    () => Promise.reject(new Error('outage-2')),
+  )
+
+  const fail1 = history()
+  await firstHeld
+  const fail2 = history()
+  await syncOrdered()
+  rejectFirst(new Error('outage-1'))
+  await assert.rejects(fail1, /outage-1/)
+  await assert.rejects(fail2, /outage-2/)
+
+  // After recovery, a fresh overlapping pair of scans must both succeed (no stale outage-1 cached in rescanning).
+  let holdRecoverReached
+  const recoverHeld = new Promise((resolve) => { holdRecoverReached = resolve })
+  let releaseRecover
+  scriptedLists.push((acp, params, timeout) => new Promise((resolve, reject) => {
+    releaseRecover = () => origCall.call(acp, 'session/list', params, timeout).then(resolve, reject)
+    holdRecoverReached()
+  }))
+
+  const ok1 = history()
+  await recoverHeld
+  const ok2 = history()
+  await syncOrdered()
+  releaseRecover()
+  const [res1, res2] = await Promise.all([ok1, ok2])
+  assert.ok(res1.rows.some((r) => r.session_id === 'hermes-native-seeded'))
+  assert.ok(res2.rows.some((r) => r.session_id === 'hermes-native-seeded'))
+})

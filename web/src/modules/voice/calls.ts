@@ -11,6 +11,7 @@
 import { useSyncExternalStore } from "react";
 import { reportBoundary } from "../../lib/error-reports";
 import { closeContexts, openContexts, type VoiceContexts } from "./audio-contexts";
+import { showOutside } from "./outside";
 import type { VoiceConversation, VoiceDeps, VoiceSnapshot } from "./conversation";
 import { DEFAULT_OUTPUT_RATE, type VoiceLine } from "./wire";
 
@@ -48,7 +49,14 @@ let unwatch: (() => void) | null = null;
 
 function emit() {
   guardLeaving();
+  syncOutside();
   listeners.forEach((l) => l());
+}
+
+/** The tab title, the media controls and the picture-in-picture window follow the live call (outside.ts, #20700). */
+function syncOutside() {
+  const c = current && !current.over ? current : null;
+  showOutside(c && { call: c.call, label: c.label, since: c.since, end: () => voiceCalls.end() });
 }
 
 /** While a call is live, closing or reloading the tab asks first (the browser's own words); only then, since a page with
@@ -74,6 +82,7 @@ function setCurrent(next: Current | null) {
   if (next) {
     unwatch = next.call.subscribe(() => {
       deep.forEach((l) => l());
+      if (current?.call === next.call && !next.call.over) syncOutside();
       if (current?.call !== next.call || current.over === next.call.over) return;
       current = { ...current, over: next.call.over };
       // a call that ended by the user's own doing leaves nothing behind (the call's code is in: it made this call)

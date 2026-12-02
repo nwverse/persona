@@ -469,6 +469,7 @@ class AssistantDrawerShotsTest {
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)
         var fontScale by mutableFloatStateOf(1f)
+        var fullWindowSearch by mutableStateOf(false)
         rule.setContent {
             val density = LocalDensity.current
             val configuration = Configuration(LocalConfiguration.current).apply {
@@ -483,7 +484,7 @@ class AssistantDrawerShotsTest {
                         Box(Modifier.testTag("shot").width(400.dp).height(1400.dp).background(PersonaTheme.palette.background)) {
                             AssistantDrawer("", {}, groups, active = null, hasMain = false,
                                 onEnd = null, onMain = {}, onOpen = {}, onInfo = {}, onNew = {}, onSettings = {},
-                                onOpenAgent = {})
+                                onOpenAgent = {}, fullWindowSearch = fullWindowSearch)
                         }
                     }
                 }
@@ -509,13 +510,23 @@ class AssistantDrawerShotsTest {
             fontScale = scale
             androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
             rule.waitForIdle()
-            // Only the real conversation has a read state; outside rows show tree counts/running, never a fabricated Seen.
-            rule.onAllNodesWithText("已看").assertCountEquals(if (s == AppStyle.Glass) 0 else 1)
+            // Narrow non-merged drawer renders compact single-line rows across all three styles (no StatusLabel line).
+            rule.onAllNodesWithText("已看").assertCountEquals(0)
             val font = if (scale > 1f) "large" else "default"
             val name = "drawer-directions-outside-${s.name.lowercase()}-${if (d) "dark" else "light"}-$font"
             val bitmap = capture(name)
             if (scale == 1f) standard[s to d] = bitmap
             else assertFalse("large text must change $name", standard.getValue(s to d).sameAs(bitmap))
+        }
+        // Wide mode (fullWindowSearch = true) retains StatusLabel for the real conversation only, never outside rows.
+        fontScale = 1f
+        dark = false
+        fullWindowSearch = true
+        for (s in listOf(AppStyle.Brief, AppStyle.Board)) {
+            style = s
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            rule.waitForIdle()
+            rule.onAllNodesWithText("已看").assertCountEquals(1)
         }
     }
 

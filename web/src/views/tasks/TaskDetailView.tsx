@@ -10,6 +10,7 @@
 // 5. Linked agent navigation & external_run state
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { TaskDetailSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
@@ -1126,6 +1127,25 @@ export function TaskDetailView({
               )}
             </div>
           </section>
+
+          {/* Optional module detail context slot (zero-cost when no enabled module fills tasks.detail) */}
+          <TaskDetailSlot
+            taskId={task.id}
+            manager={task.manager || effectiveManager}
+            detail={detail}
+            canWrite={canWrite}
+            onOpenTask={(nextId, nextManager) =>
+              navigate({
+                name: "tasks",
+                id: nextId,
+                ...((nextManager || targetManager) ? { manager: nextManager || targetManager } : {}),
+              })
+            }
+            onMutated={() => {
+              onMutated?.();
+              reload();
+            }}
+          />
 
           {/* Loop 3 (part A): Start failure retry card */}
           {task.start_error && (

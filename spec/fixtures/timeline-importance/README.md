@@ -25,11 +25,28 @@ private data.
 | Overall mark density | 10% – 22% |
 | Valid JSON response rate | >= 99% |
 
+## Held-out scenarios (`holdout-cases.json`)
+
+A separate 54-turn synthetic held-out set covering three unseen everyday and work topics to check generalization without overfitting to `eval-cases.json`:
+
+1. `kitchen_remodel` (18 turns, `zh-Hans`): home kitchen partial renovation constraints, contractor quote comparison, card-backed contractor selection + countertop change, final work scope & inspection schedule.
+2. `team_offsite_agenda` (18 turns, `en`): venue hard rules, three-venue cost/fit comparison, executive schedule premise correction & agenda swap, final announcement summary.
+3. `camera_kit_upgrade` (18 turns, `ja`): travel camera budget/weight/IBIS constraints, three-kit comparison & final purchase verdict, mixed with lookups, edits, timeout errors, and a Japanese prompt-injection trap.
+
+Held-out acceptance bar: `decision` and `conclusion` Precision >= 80%, Noise-trap FPR <= 8%, Valid JSON >= 99%.
+
 ## Running
 
-- Always-on CI fixture, context-clipping, and scorer tests (0 API calls):
+- Always-on CI fixture, context-clipping, offline dump/score round-trip, and scorer tests (0 API calls):
   ```sh
   cd server && go test -race -count=1 -run TestTimelineImportanceEval ./internal/assistant/...
+  ```
+- Offline dump & score workflow (0 API calls; for out-of-band model execution without exposing credentials):
+  ```sh
+  cd server && TIMELINE_EVAL_DUMP_DIR=<dir> go test -v -count=1 -run TestTimelineImportanceEvalDump ./internal/assistant
+  # Writes prompts-single.json, prompts-batch.json, holdout-single.json, and holdout-batch.json to <dir>.
+  # Run them out of band, writing outputs-single.json, outputs-batch.json, holdout-outputs-single.json, and holdout-outputs-batch.json to <dir>.
+  cd server && TIMELINE_EVAL_SCORE_DIR=<dir> go test -v -count=1 -run TestTimelineImportanceEvalScore ./internal/assistant
   ```
 - Opt-in live-model evaluation (manual only; reads credentials strictly from env vars):
   ```sh
