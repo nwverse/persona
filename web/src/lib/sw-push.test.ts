@@ -42,6 +42,16 @@ describe("pushedNotification (#7459)", () => {
     }
   });
 
+  it("rings for an urgent call: under the call's tag, staying until handled, opening its conversation with the call", () => {
+    const n = pushedNotification({ v: 1, kind: "call", id: "call_7", title: "加急来电", body: "云账单扣费失控", link: "/persona/conv_1" }, scope);
+    expect(n.options.tag).toBe("call:call_7");
+    expect(n.options.requireInteraction).toBe(true);
+    expect(n.options.silent).toBe(false);
+    expect(n.options.data.url).toBe("https://hub.example/persona/conv_1?call=call_7");
+    expect(pushUrl(readPushMessage({ kind: "call", id: "call 8" }), scope)).toBe("https://hub.example/?call=call%208");
+    expect(pushedNotification({ kind: "done", machine_id: "m", session_id: "s" }, scope).options.requireInteraction).toBeUndefined();
+  });
+
   it("comes without a sound inside quiet hours", () => {
     expect(pushedNotification({ kind: "interaction", title: "t", quiet: true }, scope).options.silent).toBe(true);
   });

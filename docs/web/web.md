@@ -3617,6 +3617,32 @@ recognition when available. The microphone is hidden where dictation is unavaila
 - **Outside the tab** (#20700, `modules/voice/outside.ts`): while a call is live the tab title is led by "● On call 03:12" (`setTitleLead` in `lib/attention-signals.ts`, before the waiting count: `tabTitle`), so the tab strip and the window list show it. Where the browser has Document Picture-in-Picture (Chrome and Edge 116+), the bar's ⋯ offers **Picture in Picture**: a small always-on-top window with who, what the voice does and for how long, Mute and End (`chat/PipCall.tsx`, its own chunk, drawn into the window's own document with the page's styles, theme and text size copied in); the Media Session `enterpictureinpicture` action opens it too where the browser offers that when the tab is left, and it closes when the call ends. The Media Session gets who and "On call" with the `hangup` and `togglemicrophone` actions and the microphone's state, where the browser uses them; each action a browser does not know is skipped. Other browsers keep the title.
 - **Not on the web yet**: the model sheet in ⋯ (Settings › Model configuration › `plugin.<id>` sets it), haptics.
 
+## Incoming calls (#20818)
+
+An urgent call rings this page too when the owner lets the computers ring ([urgent-call.md](../assistant/urgent-call.md)
+"Who rings"; Settings › Notifications › **Urgent Calls** › **Ring Computers Too**, the manager's `ring_computers`,
+`views/settings/UrgentCallRingSettings.tsx`, shown only where the hub has it and the device may change it). The page
+declares `urgent_call_ring` (`CLIENT_FEATURES` in `lib/api.ts`: its `client_hello` and its Web Push subscription), so the
+hub counts it, and pushes a browser with no page open a `kind: "call"` notification.
+
+- **The card** (`views/assistant/IncomingCall.tsx`, its own chunk; `IncomingCallHost.tsx` in `App` is all the first screen
+  has): when the manager's `urgent_call` event says `ringing`, or a call notification's link opened the page
+  (`?call=<id>`, taken out of the address), the page reads the call (`GET /api/v1/assistant/calls/{id}`) and, while it
+  rings, shows at its top who calls and about what (**Urgent call**, or **Weekly review meeting** for a review call),
+  **Decline** and **Answer** (the green one). It rings (two short notes every 2.5 s, where the page may make sound: it
+  has had a gesture; at most 50 s) and posts a system notification when the page is not in front.
+- **First answer wins**: Answer and Decline report to the manager (`POST …/calls/{id}/state`); another device's answer
+  turns the card into **Answered on another device** for two seconds, any other end takes it away, and an answer that
+  came second (409) says the same. Answer opens the call's conversation, where its matter and its card are, and asks
+  for a voice call there (`lib/voice-request.ts`: the voice module's composer entry takes the request when the page shows
+  that conversation and can call; the request waits 20 s).
+- **With no page open** the service worker shows the push (`lib/sw-push.ts`): tag `call:<id>`, kept on screen until
+  handled where the browser does (`requireInteraction`), its click opening the call's conversation with `?call=<id>`.
+- **A missed call** (its row in the conversation, `UrgentCallLine.tsx`) has **Call Back**: the reminders stop (`seen`)
+  and a voice call starts in that conversation, inside the click.
+- The mock hub rings on demand: `MOCK_URGENT_RING=1` (`scripts/mock/urgent_ring_mock.py`) and
+  `GET /mock/urgent_ring?state=ringing|answered|declined|missed|cancelled[&kind=review]`.
+
 ## On phones (#1996)
 
 How narrow screens (below `lg`) and touch screens work; wide desktop screens stay as they were:
