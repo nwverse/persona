@@ -428,6 +428,89 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
+func TestScheduleSundayRolloverIntoMonday(t *testing.T) {
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	sundayEvening := json.RawMessage(`{"enabled":true,"weekday":7,"time":"20:00","sources":{"todos":true,"assistant":true}}`)
+	sundayLateNight := json.RawMessage(`{"enabled":true,"weekday":7,"time":"23:30","sources":{"todos":true,"assistant":true}}`)
+
+	for name, c := range map[string]struct {
+		setting json.RawMessage
+		now     time.Time
+		wantID  assistantwire.WeeklyReviewID
+		wantTo  string
+		begins  bool
+	}{
+		"before Sunday moment": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 6, 19, 59, 0, 0, loc),
+			wantID:  "2026-W49",
+			begins:  false,
+		},
+		"Monday within 12h late window": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 1, 0, 0, 0, loc),
+			wantID:  "2026-W49",
+			wantTo:  "2026-12-06T20:00:00+08:00",
+			begins:  true,
+		},
+		"Monday at 12h late cutoff": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 8, 0, 0, 0, loc),
+			wantID:  "2026-W49",
+			wantTo:  "2026-12-06T20:00:00+08:00",
+			begins:  true,
+		},
+		"Monday past 12h late window": {
+			setting: sundayEvening,
+			now:     time.Date(2026, 12, 7, 8, 1, 0, 0, loc),
+			wantID:  "2026-W49",
+			begins:  false,
+		},
+		"ISO year rollover into Monday": {
+			setting: sundayLateNight,
+			now:     time.Date(2027, 1, 4, 0, 30, 0, 0, loc),
+			wantID:  "2026-W53",
+			wantTo:  "2027-01-03T23:30:00+08:00",
+			begins:  true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, port := serviceAt(t, c.now)
+			port.setting = c.setting
+			s.schedule(ctx)
+			r, found, _ := s.records().review(ctx, c.wantID)
+			if found != c.begins {
+				t.Fatalf("begun %v, want %v: %+v", found, c.begins, r)
+			}
+			if !c.begins {
+				return
+			}
+			if r.To != c.wantTo {
+				t.Fatalf("window ends %s, want %s", r.To, c.wantTo)
+			}
+			s.prepareWaiting(ctx)
+			s.schedule(ctx)
+			if r, _, _ := s.records().review(ctx, c.wantID); r.Version != 1 {
+				t.Fatalf("scheduled twice across Monday rollover: %+v", r)
+			}
+		})
+	}
+
+	// Already scheduled on Sunday: ticking again on Monday morning must not re-schedule.
+	now := time.Date(2026, 12, 6, 20, 0, 0, 0, loc)
+	s, port := serviceAt(t, now)
+	port.setting = sundayEvening
+	s.now = func() time.Time { return now }
+	s.schedule(ctx)
+	s.prepareWaiting(ctx)
+	now = time.Date(2026, 12, 7, 1, 0, 0, 0, loc)
+	s.schedule(ctx)
+	if r, found, _ := s.records().review(ctx, "2026-W49"); !found || r.Version != 1 {
+		t.Fatalf("after Monday tick: found=%v %+v", found, r)
+	}
+}
+
 func TestRoutes(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	now := time.Date(2026, 12, 4, 17, 0, 0, 0, loc)
