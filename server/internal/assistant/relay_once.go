@@ -101,6 +101,10 @@ func relayWords(s string) string {
 func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 	text := strings.TrimSpace(relayDeliveryText(msg))
 	want := relayWords(text)
+	approvalResult := msg.Tool == askAnswerTool && strings.HasPrefix(msg.From, approvalResultFrom)
+	if approvalResult {
+		want = relayWords(msg.Text)
+	}
 	ctx, cancel := context.WithTimeout(withLiveHistoryRead(context.Background()), relayCheckWait)
 	defer cancel()
 	var res struct {
@@ -150,7 +154,15 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 				continue
 			}
 		}
-		if relayWords(it.Text) != want {
+		got := relayWords(it.Text)
+		if approvalResult {
+			if it.From != "" || prompts.UserAuthoredContext(it.Text) ||
+				it.ClientMsgID != "" && it.ClientMsgID != proto.SegmentOnceIDPrefix+relayMsgID(to, msg) {
+				continue
+			}
+			got = strings.TrimSpace(prompts.ApprovalResultBody(got))
+		}
+		if got != want {
 			continue
 		}
 		return true, nil

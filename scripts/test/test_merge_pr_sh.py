@@ -308,6 +308,43 @@ class MergePrTests(unittest.TestCase):
         self.assertIn("moved", result.stderr)
         self.assertEqual(self.merges(calls), [])
 
+    def release_gate(self, code):
+        """A stand-in for scripts/operations/release_merge_gate.py that records its arguments and answers `code`;
+        returns the file it records them in, one JSON list a call."""
+        record = self.home / "release-gate.log"
+        gate = self.repo / "scripts/operations/release_merge_gate.py"
+        gate.parent.mkdir(exist_ok=True)
+        # os.fsencode undoes the surrogate escapes a non-UTF-8 locale gives argv, so the title reads as it was sent
+        gate.write_text("import json, os, sys\n"
+                        "with open(%r, 'a', encoding='utf-8') as f:\n"
+                        "    f.write(json.dumps([os.fsencode(a).decode('utf-8') for a in sys.argv[1:]]) + '\\n')\n"
+                        "sys.exit(%d)\n" % (str(record), code))
+        return record
+
+    def test_a_release_pr_waits_for_the_release_gate(self):
+        """A release PR merges only when its gate has verified the exact merge result (#20658): the gate gets the PR,
+        the head and the title of the snapshot the merge uses, and its refusal stops the merge."""
+        record = self.release_gate(1)
+        head = self.open_pr()
+        result, calls = self.merge_pr(self.view(head, title="release: 1.4.0"))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual([json.loads(line) for line in record.read_text().splitlines()], [["7", head, "release: 1.4.0"]])
+        self.assertEqual(self.merges(calls), [])
+
+    def test_a_release_title_is_read_in_any_locale(self):
+        """The title is read as UTF-8 whatever the locale's encoding (#20658). A read that failed used to leave the title
+        empty and skip the gate: on Windows its inline /tmp path was never converted, and a non-ASCII title fails the
+        same way under a locale that is not UTF-8."""
+        record = self.release_gate(1)
+        head = self.open_pr()
+        title = "release: 1.4.0 \N{EM DASH} notes"
+        self.env.update({"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})
+        result, calls = self.merge_pr(self.view(head, title=title))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(record.exists(), "the release gate never ran: " + result.stderr)
+        self.assertEqual([json.loads(line) for line in record.read_text().splitlines()], [["7", head, title]])
+        self.assertEqual(self.merges(calls), [])
+
     def test_a_cross_repository_branch_is_not_deleted(self):
         result, calls = self.merge_pr(self.view(self.open_pr(), isCrossRepository=True))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

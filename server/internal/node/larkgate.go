@@ -93,9 +93,11 @@ type larkCheckOutcome struct {
 	reason     string
 	card       proto.LarkLetThrough
 	editedText string
+	editedFrom string
 	pending    bool
 	dismiss    bool
 	approvalID string
+	reasonCode string
 	userDenied bool
 	userNote   string
 }
@@ -127,7 +129,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	// Only bypass reads file-driven read loops and notes through path variables as what they are (#15860): every
 	// other mode keeps the usual reading and its cards.
 	analysisCommand := normalizeLarkCommandRelaxed(command, cwd, cfg.Gates, nil, bypass)
-	v := classifyLarkRelaxed(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkLoginPATH, bypass)
+	v := classifyLarkRelaxed(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), bypass)
 	if n.assistantLarkInvalid() && (len(v.calls) > 0 || len(v.unread) > 0 || v.unknown || v.cliWrite) {
 		return larkCheckOutcome{decision: "deny", reason: i18n.T(i18n.From(ctx), "node-larkgate.refresh_unavailable")}, nil
 	}
@@ -174,6 +176,9 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 		needsConfirmation := decision != "allow" || (confirmWrites && !larkCallRead(cfg.Gates, c))
 		if c.queryUnknown && needsConfirmation {
 			return larkCheckOutcome{decision: "deny", reason: "查询要在执行时才能确定，无法绑定这次确认；请把查询直接写在路径或 --url-query 参数里。"}, nil
+		}
+		if reason := larkInvalidClientIDReason(c); reason != "" {
+			return larkCheckOutcome{decision: "deny", reason: reason}, nil
 		}
 		classified = classified && canBypass(c)
 	}
@@ -298,8 +303,17 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	if out.decision == "allow" {
 		// When the owner changed editable_text, never mint an unedited grant for the original body: the edit path
 		// validates the replacement and mints only the single edited/rewrite grant, leaving zero TOCTOU window.
+		// When a detached retry already carries the exact edited text (matched EditedFingerprint, carrying editedFrom),
+		// pin the exact JSON body (including literal '$') and preserve EditedFrom without double-rewriting.
 		if ix.EditableText == "" || out.editedText == "" || out.editedText == ix.EditableText {
-			n.grantGateCalls(cfg, session, ask, out.card)
+			if ix.EditableText != "" && out.editedText != "" && out.editedText == ix.EditableText && out.editedFrom != "" &&
+				len(ask) == 1 && !ask[0].CLI && ask[0].Gate >= 0 && ask[0].Gate < len(cfg.Gates) && cfg.Gates[ask[0].Gate].Auth != nil {
+				if err := n.grantEdited(cfg, session, ask[0], out.card); err != nil {
+					return larkCheckOutcome{decision: "deny", reason: err.Error()}, nil
+				}
+			} else {
+				n.grantGateCalls(cfg, session, ask, out.card)
+			}
 		}
 		n.grantGateCalls(cfg, session, bypassed, proto.LarkLetThrough{Kind: proto.LarkThroughBypass})
 		n.grantGateCalls(cfg, session, covered, proto.LarkLetThrough{Kind: proto.LarkThroughAlways})
@@ -471,6 +485,9 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	if err != nil {
 		return larkCheckOutcome{}, err
 	}
+	if ix.ContinueApprovalID != "" && res.ApprovalID != string(ix.ContinueApprovalID) {
+		return larkCheckOutcome{decision: "deny", dismiss: true}, nil
+	}
 	if !ok || res.Allow == nil || !*res.Allow {
 		dismissed := res.Dismiss || res.Cancel || res.Allow == nil || !ok
 		msg := strings.TrimSpace(res.Message)
@@ -492,6 +509,7 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 			pending:    res.Pending,
 			dismiss:    dismissed,
 			approvalID: res.ApprovalID,
+			reasonCode: res.Reason,
 		}
 		if ok && res.UserDenied() && !res.Pending {
 			out.userDenied = true
@@ -514,14 +532,20 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 		card = proto.LarkLetThrough{Kind: proto.LarkThroughAlways}
 	}
 	editedText := ""
+	editedFrom := ""
 	if ix.EditableText != "" && res.EditedText != "" && !res.Remembered {
 		editedText = res.EditedText
+		if res.EditedFrom != "" && res.EditedFrom != res.EditedText {
+			editedFrom = res.EditedFrom
+			card.EditedFrom = editedFrom
+		}
 	}
 	return larkCheckOutcome{
 		decision:   "allow",
 		reason:     "用户在手机上同意了",
 		card:       card,
 		editedText: editedText,
+		editedFrom: editedFrom,
 		approvalID: res.ApprovalID,
 	}, nil
 }

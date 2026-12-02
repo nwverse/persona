@@ -281,12 +281,18 @@ def promote(payload):
         refresh = payload['target_source'] + '\nprint(json.dumps(refresh_plan(' + repr(target) + ', ' + repr(plan) + ')))\n'
         remote(argv, ['python3', '-c', refresh])
         remote(argv, [*command, 'start', '--plan', staged_target['plan']], timeout=45)
-        deadline = time.monotonic() + 240
+        started = time.monotonic()
+        deadline = started + 240
         reconnect_deadline = None
         while time.monotonic() < deadline:
             status = remote(argv, [*command, 'status', '--plan', staged_target['plan']])
             if status.get('phase') == 'rollback':
                 raise RuntimeError('Manager update rolled back: ' + status.get('error', ''))
+            if status.get('phase') == 'recovery_blocked':
+                raise RuntimeError('Manager update requires local recovery: ' + status.get('error', ''))
+            if status.get('controlled') is True:
+                # The guardian can spend two minutes draining, five starting, and ninety seconds confirming.
+                deadline = started + 540
             if status.get('phase') == 'applied' and status.get('ready'):
                 if reconnect_deadline is None:
                     reconnect_deadline = time.monotonic() + 60

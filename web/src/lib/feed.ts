@@ -12,7 +12,7 @@ import type { AssistantView, ViewAction } from "./extension-wire";
 import { isResumed } from "./reconnect";
 import type { TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
-import type { PlanStartView } from "./plan-start-wire";
+import type { PlanStartView, PlanTaskCoveredBy } from "./plan-start-wire";
 import { deleteTodo, type TaskResultReport, type Todo, type TodoAsk } from "./todos";
 import { getInbox, itemPath } from "./inbox";
 import { closePanel, getPanel } from "./panel";
@@ -88,6 +88,15 @@ export interface PlanTask {
   schedule_title?: string;
   /** Hub-owned candidate selection metadata for multi-candidate tiers; absent on older hubs. */
   dispatch?: PlanTaskDispatch;
+  /** Recorded coverage attribution when skipped or auto-reconciled because an existing to-do covers the work. */
+  covered_by?: PlanTaskCoveredBy;
+  /** Whether this task was skipped or automatically covered on start/reconciliation. */
+  skipped?: boolean;
+}
+
+export interface PlanStartOptions {
+  skipIndices?: number[];
+  allowOverlapIndices?: number[];
 }
 
 export interface TaskPlan {
@@ -98,6 +107,7 @@ export interface TaskPlan {
   conversation: string;
   tasks: PlanTask[];
   state: "open" | "started" | "dismissed";
+  resolution?: "covered";
   created_at?: string;
   /** On an open plan: the rule the hub suggests once the owner started this kind of task three times (#4929,
    *  lib/rule-suggestion.ts). Filled in where the plan is read, never stored with it; absent from an older hub. */
@@ -684,22 +694,41 @@ export function conversationHeaders(conversation: string): Record<string, string
 
 /** Starts an open plan. `scheduleGrant` (#8045): the owner lets the scheduled task whose run planned it start this kind
  *  of task by itself from now on; sent only when ticked, so a hub before it never sees the key. */
-export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false) {
+export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false, options?: PlanStartOptions): Promise<TaskPlan | undefined> {
   if (st.busy[plan.id]) return;
   set({ busy: { ...st.busy, [plan.id]: true } });
   try {
-    const json = { tasks: edits, remember, ...(scheduleGrant ? { schedule_grant: true } : {}) };
+    const skipIndices = options?.skipIndices?.length ? options.skipIndices : undefined;
+    const allowOverlapIndices = options?.allowOverlapIndices?.length ? options.allowOverlapIndices : undefined;
+    const json = {
+      tasks: edits,
+      remember,
+      ...(scheduleGrant ? { schedule_grant: true } : {}),
+      ...(skipIndices ? { skip_indices: skipIndices } : {}),
+      ...(allowOverlapIndices ? { allow_overlap_indices: allowOverlapIndices } : {}),
+    };
     const path = `/task-plans/${enc(plan.id)}`;
     const headers = conversationHeaders(plan.conversation);
-    const res = await api<{ plan: TaskPlan }>(`${path}/start`, { method: "POST", json, headers }).catch(async (err) => {
+    const res = await api<{ plan: TaskPlan; auto_covered?: boolean }>(`${path}/start`, { method: "POST", json, headers }).catch(async (err) => {
+      if (err instanceof ApiError && err.code === "plan_overlap") {
+        const bodyPlan = err.body.plan;
+        if (bodyPlan && typeof bodyPlan === "object" && typeof (bodyPlan as TaskPlan).id === "string" && Array.isArray((bodyPlan as TaskPlan).tasks)) {
+          const updated = bodyPlan as TaskPlan;
+          planRevisions.set(updated.id, ++feedRevision);
+          set({ plans: { ...st.plans, [updated.id]: { ...updated, manager: plan.manager } } });
+        }
+        throw err;
+      }
       // An older hub can refuse a delayed tap, or the response can be lost after admission.
       const current = await api<{ plan: TaskPlan }>(path, { headers }).catch(() => undefined);
-      if (current?.plan?.state !== "started") throw err;
-      return current;
+      const settled = current?.plan?.state === "started" || (current?.plan?.state === "dismissed" && current?.plan?.resolution === "covered");
+      if (!settled) throw err;
+      return current!;
     });
     planRevisions.set(res.plan.id, ++feedRevision);
     set({ plans: { ...st.plans, [res.plan.id]: { ...res.plan, manager: plan.manager } } });
     void refreshTodos();
+    return res.plan;
   } finally {
     set({ busy: { ...st.busy, [plan.id]: false } });
   }

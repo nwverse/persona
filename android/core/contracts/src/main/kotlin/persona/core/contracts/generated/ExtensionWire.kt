@@ -707,6 +707,13 @@ data class ExtensionSkillItem(
      * skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
      */
     val programs: Map<String, Map<String, String>>? = null,
+    /**
+     * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+     * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+     * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+     * data. Hubs before it refuse the manifest.
+     */
+    val agents: Boolean? = null,
 )
 
 /**
@@ -1322,6 +1329,29 @@ data class ExtensionAgentFilterItem(
 )
 
 /**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+@Serializable
+data class ExtensionConnectorWritePolicy(
+    /**
+     * The exact action name, the connector's id and _ first.
+     */
+    val action: String = "",
+    /**
+     * What it does can be undone afterwards.
+     */
+    val reversible: Boolean? = null,
+    /**
+     * The top-level string argument naming the resource it writes to.
+     */
+    @SerialName("resource_arg") val resourceArg: String? = null,
+    /**
+     * Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
+     */
+    val ledger: String? = null,
+)
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 @Serializable
@@ -1333,6 +1363,16 @@ data class ExtensionConnectorItem(
     @SerialName("agent_tools") val agentTools: List<String>? = null,
     val unlisted: List<String>? = null,
     @SerialName("confirm_always") val confirmAlways: List<String>? = null,
+    /**
+     * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+     * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+     * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+     * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+     * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a
+     * conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still
+     * win, and an action whose name sends, pays, deletes or touches credentials is refused.
+     */
+    @SerialName("write_policies") val writePolicies: List<ExtensionConnectorWritePolicy>? = null,
     @SerialName("poll_seconds") val pollSeconds: Int? = null,
     val kinds: List<String>? = null,
     @SerialName("kind_descriptions") val kindDescriptions: Map<String, String>? = null,
@@ -2621,8 +2661,9 @@ data class ExtensionTextLookupSavedResult(
 
 /**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 @Serializable
 data class ExtensionSecretPurpose(
@@ -2642,13 +2683,63 @@ data class ExtensionSecretsDescribeParams(
 )
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 @Serializable
 data class ExtensionSecretsDescribeResult(
     val title: String = "",
     val detail: String? = null,
+    /**
+     * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+     * item without any.
+     */
+    val websites: List<String>? = null,
+    val kind: ExtensionSecretFieldKind? = null,
 )
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else). A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionSecretFieldKindSerializer::class)
+sealed interface ExtensionSecretFieldKind {
+    val raw: String
+
+    data object Concealed : ExtensionSecretFieldKind { override val raw: String = "concealed" }
+    data object Otp : ExtensionSecretFieldKind { override val raw: String = "otp" }
+    data object Text : ExtensionSecretFieldKind { override val raw: String = "text" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionSecretFieldKind
+
+    companion object {
+        val ALL: List<ExtensionSecretFieldKind> = listOf(ExtensionSecretFieldKind.Concealed, ExtensionSecretFieldKind.Otp, ExtensionSecretFieldKind.Text)
+
+        fun of(raw: String): ExtensionSecretFieldKind = when (raw) {
+            "concealed" -> ExtensionSecretFieldKind.Concealed
+            "otp" -> ExtensionSecretFieldKind.Otp
+            "text" -> ExtensionSecretFieldKind.Text
+            else -> ExtensionSecretFieldKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionSecretFieldKindSerializer : KSerializer<ExtensionSecretFieldKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionSecretFieldKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionSecretFieldKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionSecretFieldKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionSecretFieldKind) {
+        encoder.encodeString(value.raw)
+    }
+}
 
 /**
  * secrets.resolve's parameters: the reference and what it is resolved for. Only the manager calls it.

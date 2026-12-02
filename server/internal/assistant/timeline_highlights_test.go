@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestTimelineHighlightsSettingsLifecycle(t *testing.T) {
@@ -91,6 +95,54 @@ type highlightRichStore struct {
 	interactions []db.InteractionRecord
 	feed         []db.FeedRow
 	plans        []db.TaskPlanRow
+
+	judgeMu   sync.Mutex
+	judgments map[string]db.TimelineTurnJudgment // key: machine\x00session\x00history\x00item
+}
+
+func judgeStoreKey(m wireids.MachineID, s wireids.SessionID, h string, id proto.UserInputItemID) string {
+	return string(m) + "\x00" + string(s) + "\x00" + h + "\x00" + string(id)
+}
+
+func (m *highlightRichStore) TimelineTurnJudgments(_ context.Context, machine wireids.MachineID, session wireids.SessionID, history string) (map[proto.UserInputItemID]db.TimelineTurnJudgment, error) {
+	m.judgeMu.Lock()
+	defer m.judgeMu.Unlock()
+	out := map[proto.UserInputItemID]db.TimelineTurnJudgment{}
+	for _, r := range m.judgments {
+		if r.MachineID == machine && r.SessionID == session && r.History == history {
+			copyRow := r
+			copyRow.Marks = slices.Clone(r.Marks)
+			out[r.ItemID] = copyRow
+		}
+	}
+	return out, nil
+}
+
+func (m *highlightRichStore) UpsertTimelineTurnJudgments(_ context.Context, rows []db.TimelineTurnJudgment) error {
+	m.judgeMu.Lock()
+	defer m.judgeMu.Unlock()
+	if m.judgments == nil {
+		m.judgments = map[string]db.TimelineTurnJudgment{}
+	}
+	for _, r := range rows {
+		copyRow := r
+		copyRow.Marks = slices.Clone(r.Marks)
+		m.judgments[judgeStoreKey(r.MachineID, r.SessionID, r.History, r.ItemID)] = copyRow
+	}
+	return nil
+}
+
+func (m *highlightRichStore) PruneTimelineTurnJudgments(_ context.Context, cutoff time.Time) (int64, error) {
+	m.judgeMu.Lock()
+	defer m.judgeMu.Unlock()
+	var n int64
+	for k, r := range m.judgments {
+		if r.JudgedAt.Before(cutoff) {
+			delete(m.judgments, k)
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (m *highlightRichStore) Interactions(_ context.Context, machine, session string, _ int) ([]db.InteractionRecord, error) {
@@ -189,8 +241,17 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Historical interactions: resolved on turn 2; remembered + withdrawn on turn 3.
+	// Historical interactions:
+	// - Resolved IxQuestion on turn 2 -> decision.
+	// - Resolved IxPermission on turn 1 (even non-remembered!) -> must NOT mark decision.
+	// - Remembered IxPermission + withdrawn IxQuestion on turn 3 -> must NOT mark decision.
+	allowPerm := true
 	rich.interactions = []db.InteractionRecord{
+		{
+			Interaction: proto.Interaction{ID: "ix_hist_perm_allow", MachineID: "server", SessionID: "main-chat", Kind: proto.IxPermission, CreatedAt: t0.Add(30 * time.Second)},
+			Status:      "resolved",
+			Resolution:  &proto.Resolution{Allow: &allowPerm},
+		},
 		{
 			Interaction: proto.Interaction{ID: "ix_hist_ok", MachineID: "server", SessionID: "main-chat", Kind: proto.IxQuestion, CreatedAt: t0.Add(10*time.Minute + 30*time.Second)},
 			Status:      "resolved",
@@ -208,9 +269,25 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 		},
 	}
 
-	// Assistant feed report on turn 2.
+	// Assistant feed report on turn 2 must NOT produce delivered after redesign.
 	rich.feed = []db.FeedRow{
 		{ID: "fd1", Conversation: "main-chat", At: t0.Add(11*time.Minute + 10*time.Second), Kind: "report"},
+	}
+
+	// Cached background model conclusion on turn 2.
+	if err := rich.UpsertTimelineTurnJudgments(ctx, []db.TimelineTurnJudgment{{
+		MachineID:     "server",
+		SessionID:     "main-chat",
+		History:       "h1",
+		ItemID:        "u2#0",
+		Seq:           3,
+		ContentHash:   "hash-u2",
+		PromptVersion: timelineImportancePromptVer,
+		Marks:         []string{proto.MarkConclusion},
+		Reason:        "Final release notes summary delivered.",
+		JudgedAt:      t0.Add(12 * time.Minute),
+	}}); err != nil {
+		t.Fatal(err)
 	}
 
 	// Open TaskPlan on turn 3.
@@ -272,7 +349,7 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 	}
 	wantHi := []proto.UserInputPosition{
 		{ID: "u1#0", Seq: 1, Marks: []string{proto.MarkStarred}},
-		{ID: "u2#0", Seq: 3, Marks: []string{proto.MarkDecision, proto.MarkDelivered}},
+		{ID: "u2#0", Seq: 3, Marks: []string{proto.MarkDecision, proto.MarkConclusion}},
 		{ID: "u3#0", Seq: 5, Marks: []string{proto.MarkNeedsYou}},
 		{ID: "sup#0", Seq: 7, Marks: []string{proto.MarkNeedsYou}, Origin: proto.OriginSupervision},
 	}
@@ -282,15 +359,22 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 		t.Fatalf("highlights index mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
 	}
 
-	// C. Older-node compatibility: bypass DB (stale revision) and simulate an older node that ignores highlights
-	// and returns bare {id, seq}. Manager overlay still attaches starred, needs_you, decision, and delivered!
+	// C. Older-node compatibility & rolling-upgrade sanitization:
+	// Simulate an un-upgraded Phase 1 node returning legacy error/interrupted/delivered/changed_files
+	// plus an error-only scheduled_task non-user turn. Manager must strip all legacy noise marks,
+	// clear changed_files, drop the now-unmarked non-user turn, and still overlay current marks.
 	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 101})
 	oldNodeSeenParams := map[string]any{}
 	oldNodeDevs := &timelineOldNodeDevices{
 		reply: proto.UserInputIndex{
 			History: "h1",
-			Total:   3,
-			Inputs:  []proto.UserInputPosition{{ID: "u1#0", Seq: 1}, {ID: "u2#0", Seq: 3}, {ID: "u3#0", Seq: 5}},
+			Total:   4,
+			Inputs: []proto.UserInputPosition{
+				{ID: "u1#0", Seq: 1, Marks: []string{proto.MarkError, proto.MarkDelivered}, ChangedFiles: 3},
+				{ID: "u2#0", Seq: 3, Marks: []string{proto.MarkInterrupted}},
+				{ID: "u3#0", Seq: 5},
+				{ID: "sched_old#0", Seq: 9, Marks: []string{proto.MarkError}, Origin: proto.OriginScheduledTask},
+			},
 		},
 		onCall: func(raw json.RawMessage) {
 			_ = json.Unmarshal(raw, &oldNodeSeenParams)
@@ -325,13 +409,13 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 	}
 	wantOld := []proto.UserInputPosition{
 		{ID: "u1#0", Seq: 1, Marks: []string{proto.MarkStarred}},
-		{ID: "u2#0", Seq: 3, Marks: []string{proto.MarkNeedsYou, proto.MarkDecision, proto.MarkDelivered}},
+		{ID: "u2#0", Seq: 3, Marks: []string{proto.MarkNeedsYou, proto.MarkDecision, proto.MarkConclusion}},
 		{ID: "u3#0", Seq: 5, Marks: []string{proto.MarkNeedsYou}},
 	}
-	if !reflect.DeepEqual(oldIdx.Inputs, wantOld) {
+	if oldIdx.Total != 3 || !reflect.DeepEqual(oldIdx.Inputs, wantOld) {
 		gotJSON, _ := json.Marshal(oldIdx.Inputs)
 		wantJSON, _ := json.Marshal(wantOld)
-		t.Fatalf("old-node overlaid index mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+		t.Fatalf("old-node overlaid index mismatch (total=%d):\ngot:  %s\nwant: %s", oldIdx.Total, gotJSON, wantJSON)
 	}
 }
 
@@ -352,4 +436,153 @@ func (d *timelineOldNodeDevices) Request(_ context.Context, method string, param
 		return json.RawMessage(raw), true, err
 	}
 	return nil, false, nil
+}
+
+func TestTimelineHighlightsColdNonPersistedNodeStarSeqAndFixtures(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Verify all shared cross-client star-seq fixtures against overlayTimelineHighlights
+	// simulating an older cold node with zero durable rows in Postgres conversation_items.
+	fixturePath := filepath.Join("..", "..", "..", "spec", "fixtures", "timeline-highlights", "star-seq-cases.json")
+	rawFixture, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", fixturePath, err)
+	}
+	var doc struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Inputs []proto.UserInputPosition `json:"inputs"`
+				Stars  []saved.Star              `json:"stars"`
+			} `json:"input"`
+			Expected struct {
+				Inputs []proto.UserInputPosition `json:"inputs"`
+			} `json:"expected"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(rawFixture, &doc); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if len(doc.Cases) < 3 {
+		t.Fatalf("expected at least 3 star-seq fixture cases, got %d", len(doc.Cases))
+	}
+
+	for _, tc := range doc.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			if len(tc.Input.Stars) == 0 {
+				t.Fatal("fixture case has no stars")
+			}
+			machine := tc.Input.Stars[0].Machine
+			session := tc.Input.Stars[0].Session
+
+			rich := &highlightRichStore{memHistoryStore: newMemHistoryStore()}
+			f := newFakeHub().withMachine()
+			s := newServiceOn(t, f, rich)
+			if err := rich.PutSetting(ctx, saved.StarredKey, map[string]any{
+				"revision": 1,
+				"stars":    tc.Input.Stars,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			oldNode := &timelineOldNodeDevices{
+				reply: proto.UserInputIndex{
+					History: "cold-h1",
+					Total:   len(tc.Input.Inputs),
+					Inputs:  tc.Input.Inputs,
+				},
+			}
+			b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: oldNode})
+			b.helloOnce.Do(func() { close(b.helloed) })
+			b.svc = s
+
+			req, _ := json.Marshal(devicewire.NodeCall{
+				MachineID: machine,
+				Method:    DeviceSessionItems,
+				Params:    json.RawMessage(`{"session_id":"` + session + `","user_inputs":true,"meta_only":true,"highlights":true}`),
+			})
+			out, err := b.request(ctx, devicewire.MethodReadCall, req)
+			if err != nil {
+				t.Fatalf("bus request failed: %v", err)
+			}
+			var got proto.UserInputIndex
+			rawOut, _ := json.Marshal(out)
+			if err := json.Unmarshal(rawOut, &got); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(got.Inputs, tc.Expected.Inputs, proto.UserInputPosition.Equal) {
+				gotJSON, _ := json.Marshal(got.Inputs)
+				wantJSON, _ := json.Marshal(tc.Expected.Inputs)
+				t.Fatalf("cold star-seq overlay mismatch:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+			}
+		})
+	}
+
+	// 2. Durable guardrails:
+	// - A positional star with mismatched source_fingerprint MUST NOT fall back to star.Seq.
+	// - A non-positional star absent from a fully persisted turn (rewound) MUST NOT falsely mark that turn.
+	t.Run("durable_fingerprint_and_rewound_guardrails", func(t *testing.T) {
+		rich := &highlightRichStore{memHistoryStore: newMemHistoryStore()}
+		f := newFakeHub().withMachine()
+		f.setSessions("server", proto.Session{SessionID: "durable-chat", Assistant: true, Rev: 10})
+		s := newServiceOn(t, f, rich)
+		t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+		items := []proto.Item{
+			{ID: "u1#0", Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "First turn"},
+			{ID: "line2#0", Seq: 2, TS: t0.Add(time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Rewritten line", SourceFingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			{ID: "u2#0", Seq: 3, TS: t0.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, Text: "Second turn"},
+			{ID: "a2#0", Seq: 4, TS: t0.Add(3 * time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Second reply"},
+		}
+		if err := rich.PutConversationPage(ctx, db.ConversationPage{
+			MachineID: "server", SessionID: "durable-chat", History: "h-durable", Revision: 10,
+			FromSeq: 0, ThroughSeq: 4, Tail: true, Items: items,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rich.PutSetting(ctx, saved.StarredKey, map[string]any{
+			"revision": 1,
+			"stars": []saved.Star{
+				{
+					ID: "sm_mismatch_with_seq",
+					StarInput: saved.StarInput{
+						StarSource: saved.StarSource{
+							Machine: "server", Session: "durable-chat", Item: "line2#0",
+							Conversation: "assistant", SourceFingerprint: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+						},
+						Role: "assistant", Text: "Old line", Seq: 2,
+					},
+				},
+				{
+					ID: "sm_rewound_with_seq",
+					StarInput: saved.StarInput{
+						StarSource: saved.StarSource{
+							Machine: "server", Session: "durable-chat", Item: "a1_rewound#0",
+							Conversation: "assistant",
+						},
+						Role: "assistant", Text: "Rewound reply", Seq: 2,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		rawIn, _ := json.Marshal(proto.UserInputIndex{
+			History: "h-durable",
+			Total:   2,
+			Inputs:  []proto.UserInputPosition{{ID: "u1#0", Seq: 1}, {ID: "u2#0", Seq: 3}},
+		})
+		rawOut := s.overlayTimelineHighlights(ctx, "server", "durable-chat", rawIn)
+		var got proto.UserInputIndex
+		if err := json.Unmarshal(rawOut, &got); err != nil {
+			t.Fatal(err)
+		}
+		want := []proto.UserInputPosition{{ID: "u1#0", Seq: 1}, {ID: "u2#0", Seq: 3}}
+		if !slices.EqualFunc(got.Inputs, want, proto.UserInputPosition.Equal) {
+			gotJSON, _ := json.Marshal(got.Inputs)
+			t.Fatalf("durable guardrails failed; expected no starred marks, got %s", gotJSON)
+		}
+	})
 }

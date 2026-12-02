@@ -566,6 +566,22 @@ If the node is offline, too old, fails to acknowledge the reset, or the conversa
 
 Assistant-owned cards that can prepare their operation also offer **Have a question** on Web and Feishu. The question leaves the same card pending and returns a non-final Clarifying tool result; only a later fresh owner Allow can execute it once. Owner routing, stale rechecks, the 24-hour answer-time budget, terminal delivery, restart behavior, and the `fleet.ask_prepared` compatibility protocol are specified in [Approval clarification](approval-clarification.md).
 
+## Setting cards
+
+A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the
+change itself (before → after) the card's text says which setting it is (title and key), why the assistant asks and the
+owner's own words that asked for it, and whether it can be undone (`assistant/settings_card_context.go`). The tool takes
+`reason` and `user_quote` as optional inputs; without them the card says no reason was given, and a sensitive setting's
+card never shows them (they could carry what it redacts). Everything is in the card's `summary`, the text every client
+already shows, so an app that predates it needs no update. A setting classed irreversible (`proto.SettingDecisionClass`)
+says it cannot be fully undone; any other says it can be set back.
+
+Which settings change without a card stays as it was: only the reversible allowlist behind
+`assistant.auto_approve_reversible_settings`. Settings that grant authority (`assistant.rulebooks`, whose writers then
+write rules without a card, standing authorizations), credentials, outward identity and the irreversible ones keep their
+card; the context lines make it one informed tap rather than a question back. The hub's own settings (`app.tool
+persona_settings`) ignore the two inputs and keep their own cards.
+
 ## Password card (#1137)
 
 When the main chat needs a password only the user knows (typically a computer's sudo password), the Agent never asks for it in the chat. The assistant-only tool `secret_run` (`server/internal/assistant/secret_run.go`, description in `prompts/mcp/assistant/secret_run.md`) proposes the exact commands; the user reads them in the Persona app (iPhone, Mac, Vision Pro, Android or the web), types the password into the card and taps Run. The target computer's node runs exactly those commands, giving the password to the one that runs `sudo -S`. The Agent gets exit codes and output that never held the password, never the password.
@@ -1608,6 +1624,16 @@ Correctness requires correlating every input / completion id in core node messag
 
 App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` preserves it (old Apps); old `PUT /api/v1/assistant/routines` always preserves all.
 
+### Nothing to report (#20495)
+
+A task often says when it is worth telling the user ("tell me only if CI fails", "only new mail"). Most of its runs find nothing, yet each one was pushed (`push: ""`) or, with `push: "asked"`, still left its conversation unread and read "Ran" in the history like a run that reported. The run is the one that knows the condition was not met, so it says so with the deferred tool `schedule_run_quiet {summary}` (`assistant/schedule_quiet.go`, `prompts/mcp/schedule/schedule_run_quiet.md`), then ends its turn with one short line. The run's message (`task_run`, `QuietOK`) tells it when: the task's instructions report only on a condition and this run checked that it does not hold; for an `asked` task it replaces "just say a short line".
+
+- **Where**: only inside a scheduled run's own round (`scheduledRoundOf`: the hub's live round in that conversation, and a latest turn that began with that task's scheduled prompt with nothing else come into it, as `task_plan`'s schedule grant checks). Refused in the main conversation (or one that may be), for a briefing (`facts`, `report`) and a dashboard routine. The call is noted in memory by conversation.
+- **When the turn ends**: it is quiet when the conversation finished normally on an agent that reports its failures (`assistantwire.QuietTaskFinish`: no error, cut-off or blocked work), waits for nothing from the user (no card, Needs you or awaited reply), and its last turn (`quietRunItems`) is that round with a successful `schedule_run_quiet` and no `notify_user`, `ask_user` or `inbox_post`. The session must not change during the read. Then the finished push (`notifyFinishedNow`) and every channel mirror (`quietTaskTurn`: Lark, thread delivery, extension channels) leave it out, whatever the task's `push`.
+- **History**: the run's watcher records it `status: "ok"` with `quiet: true` and the `summary` (`ScheduleRun`), plus the conversation's revision and time at that turn (`quiet_rev`, `quiet_at`). The web's run history says "Nothing to report · <summary>"; older clients and the iOS and Android apps still show "Ran". The notifications log leaves quiet runs out. Streaks and missed-run checks count it as an ordinary successful run.
+- **Unread**: while the conversation is still at that turn (`rowAt`: same revision, else the same time), its row reads Idle rather than Unread (`applyQuietRunUnread`); Needs you, a card, an awaited reply or an error on the row keep it as it is, and any later turn reads as ever. The marks are rebuilt from the history when the schedule loads, so a restart keeps them.
+- **Never hidden**: an error, a usage limit, a cut-off, a stuck or blocked turn, a waiting card, a user message absorbed into the turn, a runtime that does not report its failures, or anything the hub cannot read or verify is pushed and unread as before. `inbox: "every"` still adds its row: the owner asked for one after every run.
+
 ### Put it in the Inbox when done (#6430)
 
 Push says whether a run reaches the phone; `inbox` says whether it leaves a row in the Inbox, so a result is not missed behind a quiet unread dot. The two are independent. On the edit page (web `TaskEditor.tsx`, iPhone `AssistantTaskEditor`; shown when the hub has `task_inbox`) the setting is **When done, put it in the Inbox**: **Don't** (`""`, the default; a task from before keeps behaving as it did), **Only if worth a look** (`worthy`: the run puts a row there itself with `inbox_post` when it finds something worth the user's time, tier Needs you) and **Every time** (`every`: after each run that answered, the manager adds a row, tier FYI, titled by the task, saying what the run answered; `assistantTurnSettled` → `inboxPostEvery`). A run's start message says which one applies (`task_run`). `schedule_routine` / `schedule_followup` take `inbox` (`off` / `worthy` / `every`, left out keeps it) and their descriptions say to set it only when the user asked. `inbox_post` itself (`assistant/inbox_post.go`, `prompts/mcp/inbox/inbox_post.md`) is for the user's own request too ("tell me if there is anything worth a look"): its description allows it only on the user's explicit request or a task's setting, and `reason` (required) names which, shown on the row. A Just me meeting turn and a health conversation refuse it, like `notify_user`. The rows and their source: `docs/assistant/inbox.md` ("Assistant rows").
@@ -2442,6 +2468,41 @@ conversation as a message kept without waking it (`keepRelayLater`, setting `ass
 of the six kinds, and kind 0 by source. It is never pushed to the owner and the briefing does not carry it. The ledger
 only records; which cards are pushed is decided where they are made. Its report is internal-only: it is kept for
 the main conversation but left out of the queue shown above the composer.
+
+### Tool risk classes (#19851)
+
+Every tool has a typed risk class, a closed set in the shared kernel `server/internal/toolrisk`, from least to most
+risky: `read_only`, `local_write` (changes something of the owner's inside Persona or on their own devices),
+`unknown`, `outward` (acts as the owner outside Persona: sends, replies, comments or posts in their name), `money`,
+`irreversible` (deletes or destroys what cannot be brought back) and `identity_only` (only the owner in person: secrets,
+forms, Persona's own settings and permissions, standing authorizations). `unknown` ranks above the two classes that need
+no owner decision and below every class that names one; `Class.Riskier` keeps the higher of two.
+
+Its adapter `server/internal/toolrisk/toolriskadapt` holds the rest:
+
+- **Built-in MCP tools**: one class per tool in `builtin.go`, the riskiest of what the tool does. Its ratchet
+  (`TestEveryBuiltinToolHasAClass`) fails on a tool of the prompts registry (`prompts.ToolNames`) without a class and on
+  a listed name that is no tool.
+- **Phone tools**: one class per name in `phone.go`. `TestEveryPhoneToolHasAClass` reads the names the iOS and Android
+  apps declare, file by file; CI's server lane watches those directories (`scripts/ci/paths.py`). A name the table does
+  not know is `unknown`.
+- **Connector and extension tools**: `ConnectorTool` and `ExtensionTool` derive the class from facts Persona already
+  has: whether the tool is a write behind the hub's gate, the write verb its name carries (`connector.WriteVerb`,
+  classed by `proto.ConnectorVerbDecisionClass`) and the connector's `sends_as_user`. An extension MCP server's allow and
+  deny lists say what runs without asking, not what a tool does, so they change nothing. No manifest field declares a
+  class yet. `Declared` is the rule for when one does: a declaration only raises the derived class, never lowers it.
+- **Wire names and decision classes**: `FromWire` decodes any name it does not know, the empty one included, to
+  `unknown`, never to a safer class. `DecisionClass` maps a class to the owner decision class above: none for
+  `read_only`, `local_write` and `unknown`, then `outward`, `money`, `irreversible` and `in_person`. A table test pins the
+  whole mapping.
+
+A class is the tool's worst case, not the decision for a call. A later policy decides each call from the class, the
+call's own typed facts (recipient, account, amount, target site) and the owner's explicit rules: an owner rule such as
+"mail to these contacts goes without a card" may let a single call of an `outward` or `irreversible` tool through. The
+floor that never auto-confirms by class alone limits extensions and unattested callers, not the owner's own rules. Such a
+policy must treat `unknown` as needing a card unless an owner rule names the call. Nothing reads the class yet: approval
+routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
+of #19440.
 
 ## Supervision by model (#5086)
 

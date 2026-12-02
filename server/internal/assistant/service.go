@@ -127,6 +127,8 @@ type Service struct {
 	herdrSessions HerdrSessions
 	// orcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go); nil: none.
 	orcaChats OrcaChats
+	// replyTranslations are the replies being translated block by block, and those just done (inbox_translate_stream.go).
+	replyTranslations replyTranslations
 	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,
@@ -429,23 +431,26 @@ type Service struct {
 	tpush              todosPush                    // todos.go: the {"type":"todos"} waiting for the rest of its write
 	directions         directionBook                // directions.go: the leaders' records and what the extensions were told of them
 
-	lreports                 leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
-	outbound                 outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
-	dtree                    directionTreeBook // direction_tree.go: the direction tree the apps were last told of
-	tview                    todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
-	trevision                todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
-	offers                   routeBook         // route.go: the directions offered for New chats
-	fleetUp                  atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
-	kb                       kbState           // kb.go
-	inbox                    inboxBook         // inbox_book.go
-	board                    boardBook         // workspace_board.go: the workspace board
-	viewEvents               viewNotifications // views.go: only coalesced notifications; contents are stored first
-	conversationTopicEvents  conversationTopicNotifications
-	conversationTopicWorkers conversationTopicWorkerBook
-	conversationTopicJSON    conversationTopicJSONModel // nil: the configured knowledge model; tests may supply one
-	pages                    pagesRuntime               // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
-	viewMemo                 viewMemo                   // views.go: encoded cards for the feed snapshot, checked against the database
-	inlineFull               inlineFullBook             // views_inline.go: truncated replies whose full text was already scanned
+	lreports                  leaderReportBook  // leader_reports.go: what the leaders' tasks were reported as
+	outbound                  outboundOnce      // outbound_once.go: one card per hand-off the owner is asked about, none again once allowed
+	dtree                     directionTreeBook // direction_tree.go: the direction tree the apps were last told of
+	tview                     todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
+	trevision                 todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	offers                    routeBook         // route.go: the directions offered for New chats
+	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
+	kb                        kbState           // kb.go
+	inbox                     inboxBook         // inbox_book.go
+	board                     boardBook         // workspace_board.go: the workspace board
+	viewEvents                viewNotifications // views.go: only coalesced notifications; contents are stored first
+	conversationTopicEvents   conversationTopicNotifications
+	conversationTopicWorkers  conversationTopicWorkerBook
+	conversationTopicJSON     conversationTopicJSONModel // nil: the configured knowledge model; tests may supply one
+	timelineImportanceEvents  timelineHighlightsNotifications
+	timelineImportanceWorkers timelineImportanceWorkerBook
+	timelineImportanceChat    timelineImportanceChatModel // nil: purposeModel("timeline.importance"); tests may supply one
+	pages                     pagesRuntime                // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
+	viewMemo                  viewMemo                    // views.go: encoded cards for the feed snapshot, checked against the database
+	inlineFull                inlineFullBook              // views_inline.go: truncated replies whose full text was already scanned
 
 	devs                 Devices // the computers (devices.go); nil: no fleet
 	mcpWaitMu            sync.Mutex
@@ -458,6 +463,7 @@ type Service struct {
 	conversationSwitches conversationSwitchBook    // Assistant conversation batch switches (conversations_switch.go)
 	fleet                fleetBook                 // what comes from the nodes (fleet.go)
 	convAttention        conversationAttentionBook // the main conversation's silent-round unread cache
+	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
@@ -1451,6 +1457,8 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.infoTagTurnSettled, r.MachineID, r.SessionID)
+		// Judge whether the settled assistant turn set direction or reached a conclusion (timeline_importance.go).
+		s.afterSettle(context.WithoutCancel(ctx), s.timelineImportanceTurnSettled, r.MachineID, r.SessionID)
 		// A usage limit moves a conversation the owner relies on to a backup launcher (limit_fallback.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.limitFallbackTurnSettled, r.MachineID, r.SessionID)
 		// Main conversation idle automatic compaction (main_auto_compact.go).

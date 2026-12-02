@@ -325,4 +325,6 @@
     <string name="assistant_sidebar_more_pages">その他</string>
     <string name="assistant_sidebar_more_expand">その他のページを表示</string>
     <string name="assistant_sidebar_more_collapse">その他のページを閉じる</string>
+    <string name="assistant_recent_about">最近について</string>
+    <string name="assistant_recent_help">最近使った順に表示します。メインチャット、固定したチャット、アーカイブ済みのチャット、スケジュール済みタスクやバックグラウンド作業のチャットは含みません。</string>
 </resources>

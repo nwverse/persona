@@ -89,6 +89,9 @@ func decodeWebP(raw []byte) (*Animation, error) {
 			if err != nil {
 				return nil, err
 			}
+			if err := checkWebPBitstreamBounds(sub, fw, fh); err != nil {
+				return nil, err
+			}
 			frames = append(frames, webpFrameChunk{
 				x: fx, y: fy, w: fw, h: fh,
 				delayMS:  dur,
@@ -104,6 +107,11 @@ func decodeWebP(raw []byte) (*Animation, error) {
 	}
 
 	if !hasVP8X || !animated {
+		if hasVP8X {
+			if err := checkWebPBitstreamBounds(raw[12:], canvasW, canvasH); err != nil {
+				return nil, err
+			}
+		}
 		cfg, err := webp.DecodeConfig(bytes.NewReader(raw))
 		if err != nil {
 			return nil, ErrNotImage
@@ -230,6 +238,58 @@ func wrapWebPFrame(fw, fh int, hasAlpha bool, bitData []byte) []byte {
 
 func readLE24(b []byte) int {
 	return int(b[0]) | int(b[1])<<8 | int(b[2])<<16
+}
+
+// checkWebPBitstreamBounds decodes only the embedded VP8/VP8L header (without VP8X) so
+// oversized or mismatched bitstreams are rejected before webp.Decode allocates pixel buffers.
+func checkWebPBitstreamBounds(chunks []byte, wantW, wantH int) error {
+	var imgChunk []byte
+	pos := 0
+	for pos+8 <= len(chunks) {
+		tag := string(chunks[pos : pos+4])
+		size := int(binary.LittleEndian.Uint32(chunks[pos+4 : pos+8]))
+		dataEnd := pos + 8 + size
+		if size < 0 || dataEnd > len(chunks) {
+			return ErrNotImage
+		}
+		chunkEnd := dataEnd + (size & 1)
+		if chunkEnd > len(chunks) {
+			chunkEnd = len(chunks)
+		}
+		if tag == "VP8 " || tag == "VP8L" {
+			if imgChunk != nil {
+				return ErrNotImage
+			}
+			imgChunk = chunks[pos:dataEnd]
+		}
+		pos = chunkEnd
+	}
+	if imgChunk == nil {
+		return ErrNotImage
+	}
+	var single bytes.Buffer
+	paddedLen := len(imgChunk) + (len(imgChunk) & 1)
+	single.Grow(12 + paddedLen)
+	single.WriteString("RIFF")
+	var sz [4]byte
+	binary.LittleEndian.PutUint32(sz[:], uint32(4+paddedLen))
+	single.Write(sz[:])
+	single.WriteString("WEBP")
+	single.Write(imgChunk)
+	if len(imgChunk)&1 == 1 {
+		single.WriteByte(0)
+	}
+	cfg, err := webp.DecodeConfig(bytes.NewReader(single.Bytes()))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return ErrNotImage
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > MaxCanvasPixels {
+		return ErrTooManyPixels
+	}
+	if cfg.Width != wantW || cfg.Height != wantH {
+		return ErrNotImage
+	}
+	return nil
 }
 
 func putLE24(b []byte, v int) {

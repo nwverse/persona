@@ -692,7 +692,7 @@ func TestMeetingAttendanceDefaultSettingsTool(t *testing.T) {
 	card := i18n.T(i18n.Default, "assistant-settings_tool.change_meeting_attendance_default", i18n.Args{"before": role("off"), "after": role("participant")})
 	go func() {
 		q, ok := awaitCard(s)
-		if !ok || q.Summary != card {
+		if !ok || cardChange(q.Summary) != card {
 			t.Errorf("card %+v, want %q", q, card)
 			return
 		}

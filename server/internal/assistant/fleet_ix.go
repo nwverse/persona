@@ -557,6 +557,14 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	}
 	ix.Detachable = ix.Detachable && ix.Kind == proto.IxPermission && ix.SessionID != "" && inAssistant &&
 		len(ix.ToolInput) > 0 && ix.ExecutionCwd != ""
+	if ix.ContinueApprovalID != "" {
+		if ix.Detachable && ix.ID != "" && ix.ID != string(ix.ContinueApprovalID) {
+			if r, found, err := s.consumeDetachedGrant(ctx, ix); found || err != nil {
+				return r, err
+			}
+		}
+		return proto.Resolution{Dismiss: true}, nil
+	}
 	if ix.Kind == proto.IxPermission {
 		ix.NoHandBack = s.permissionNoHandBack(ix, inAssistant)
 	}
@@ -2966,6 +2974,9 @@ func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 	}
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
+	if s.wasEscalated(ctx, ix) {
+		return false
+	}
 	ladder, todo, home, ok := s.askLadder(ctx, ix)
 	if !ok {
 		return s.handNonOwnerCard(ix)

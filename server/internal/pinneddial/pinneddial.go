@@ -38,13 +38,31 @@ func validPort(port string) bool {
 	return err == nil && n >= 1 && n <= 65535
 }
 
-func validNumericTarget(target string) bool {
+func validZone(zone string) bool {
+	for i := range len(zone) {
+		b := zone[i]
+		if b <= 0x20 || b >= 0x7f || b == '%' || b == '/' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func validNumericTarget(target string, allowZone bool) bool {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil || !validPort(port) {
 		return false
 	}
 	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.IsValid()
+	if err != nil || !addr.IsValid() {
+		return false
+	}
+	if z := addr.Zone(); z != "" {
+		if !allowZone || !validZone(z) {
+			return false
+		}
+	}
+	return true
 }
 
 // ContextDial is a dial function that is also a proxy.Dialer and proxy.ContextDialer (for a SOCKS5 proxy).
@@ -71,7 +89,7 @@ func Pinned(parent context.Context, network, port string, ips []net.IPAddr, dial
 	}
 	validIPs := make([]net.IPAddr, 0, len(ips))
 	for _, ip := range ips {
-		if len(ip.IP) > 0 && ip.String() != "" {
+		if len(ip.IP) > 0 && ip.String() != "" && validZone(ip.Zone) {
 			validIPs = append(validIPs, ip)
 		}
 	}
@@ -140,7 +158,7 @@ func Pinned(parent context.Context, network, port string, ips []net.IPAddr, dial
 // policy, and the proxy receives its checked numeric address, never a host name it could resolve differently. HTTP and
 // HTTPS proxies get a CONNECT (3 s to answer), SOCKS5 ones a SOCKS connect.
 func ThroughProxy(ctx context.Context, upstream *url.URL, network, target string, dial ContextDial) (net.Conn, error) {
-	if !validNumericTarget(target) {
+	if !validNumericTarget(target, upstream == nil) {
 		return nil, errors.New("invalid target address")
 	}
 	if upstream == nil {

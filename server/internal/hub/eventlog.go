@@ -165,17 +165,15 @@ func (l *eventLog) since(stream string, after int64) (missed []loggedEvent, ok b
 }
 
 // saveEventLog hands the log to the next hub process (a stopping hub, beginStop).
-func (h *Hub) saveEventLog(ctx context.Context) {
+func (h *Hub) saveEventLog(ctx context.Context) error {
 	if h.store == nil {
-		return
+		return nil
 	}
 	h.mu.Lock()
 	l := h.events
 	saved := savedEventLog{Stream: l.stream, Seq: l.seq, Events: append([]loggedEvent(nil), l.events...), SavedAt: time.Now()}
 	h.mu.Unlock()
-	if err := h.store.PutSetting(ctx, eventLogKey, saved); err != nil {
-		h.logf("event log: hand over: %v", err)
-	}
+	return h.store.PutSetting(ctx, eventLogKey, saved)
 }
 
 // loadEventLog continues the stream the last hub handed over, if it did so lately; otherwise a new stream starts.

@@ -326,8 +326,10 @@ func (n *Node) isAssistantSessionIn(id string, pass *codexListPass) bool {
 	if a.PaneID != "" {
 		return false
 	}
-	if st, ok := n.state.get(id); ok && (identity.IsAssistantDir(st.Cwd) || n.roomState(st)) {
-		return true
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && ((st.RuntimeAssistant && st.Pane == "") || identity.IsAssistantDir(st.Cwd) || n.roomState(st)) {
+			return true
+		}
 	}
 	if p := n.transcriptPathIn(id, pass); p != "" && (compat.IsAssistantTranscript(filepath.Base(filepath.Dir(p))) ||
 		isAssistantProject(filepath.Base(filepath.Dir(p)), pass.assistantProject(n))) {

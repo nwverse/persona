@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -664,4 +665,77 @@ func TestMeshPairingCode(t *testing.T) {
 	if code, _ := b.do(t, "GET", "/api/v1/machines", peerTok, ""); code != 403 {
 		t.Fatalf("a peer credential on the API: %d", code)
 	}
+}
+
+func TestJoinPeerRollbackOnPersistOrSealFailure(t *testing.T) {
+	t.Run("SavePeer failure revokes issued credential and keeps mesh group", func(t *testing.T) {
+		a := startTestHub(t, hubA, "Home", nil, nil)
+		b := startTestHub(t, hubB, "Office", nil, nil)
+		ctx := context.Background()
+
+		beforeGroup := a.h.group()
+		a.store.mu.Lock()
+		a.store.savePeerErr = errors.New("save peer failed")
+		a.store.mu.Unlock()
+
+		code, err := b.h.newPeerCode(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.h.joinPeer(ctx, code.Code); err == nil {
+			t.Fatal("joinPeer succeeded despite SavePeer failure")
+		}
+
+		toks, _ := a.store.DeviceTokens(ctx)
+		a.store.mu.Lock()
+		for _, tk := range toks {
+			if tk.Kind == "peer" && !a.store.revoked[tk.ID] {
+				a.store.mu.Unlock()
+				t.Fatalf("failed SavePeer left a live peer credential: %+v", tk)
+			}
+		}
+		a.store.mu.Unlock()
+		if got := a.h.group(); got.Center != beforeGroup.Center || got.Term != beforeGroup.Term {
+			t.Fatalf("mesh group changed despite SavePeer failure: got=%+v want=%+v", got, beforeGroup)
+		}
+		a.h.mesh.mu.Lock()
+		_, hasPeer := a.h.mesh.peers[hubB]
+		a.h.mesh.mu.Unlock()
+		if hasPeer {
+			t.Fatal("failed SavePeer left peer in memory")
+		}
+	})
+
+	t.Run("sealKey failure revokes issued credential and keeps mesh group", func(t *testing.T) {
+		a := startTestHub(t, hubA, "Home", nil, nil)
+		b := startTestHub(t, hubB, "Office", nil, nil)
+		ctx := context.Background()
+
+		beforeGroup := a.h.group()
+		// Make secret.key unreadable as a regular file so sealKey fails deterministically.
+		if err := os.Mkdir(filepath.Join(a.h.cfg.dir, "secret.key"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		code, err := b.h.newPeerCode(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.h.joinPeer(ctx, code.Code); err == nil {
+			t.Fatal("joinPeer succeeded despite sealKey failure")
+		}
+
+		toks, _ := a.store.DeviceTokens(ctx)
+		a.store.mu.Lock()
+		for _, tk := range toks {
+			if tk.Kind == "peer" && !a.store.revoked[tk.ID] {
+				a.store.mu.Unlock()
+				t.Fatalf("failed sealKey left a live peer credential: %+v", tk)
+			}
+		}
+		a.store.mu.Unlock()
+		if got := a.h.group(); got.Center != beforeGroup.Center || got.Term != beforeGroup.Term {
+			t.Fatalf("mesh group changed despite sealKey failure: got=%+v want=%+v", got, beforeGroup)
+		}
+	})
 }

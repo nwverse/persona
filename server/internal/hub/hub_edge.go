@@ -170,20 +170,23 @@ func RunSlot(ctx context.Context, b update.Build) error {
 		slot.Failed(err.Error())
 		return err
 	}
-	updating, err := newUpdater(&Hub{build: b, version: b.Version, logger: logger, slot: slot}).boot()
+	boot := newUpdater(&Hub{build: b, version: b.Version, logger: logger, slot: slot})
+	updating, err := boot.boot()
 	if err != nil {
 		return fail(fmt.Errorf("update recovery: %w", err))
 	}
-	cfg, err := LoadConfig()
+	cfg, err := boot.loadStartupConfig()
 	if err != nil {
 		return fail(err)
 	}
 	if slot.Standby {
-		cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		err := db.RequireMigrationCompatibility(cctx, cfg.DatabaseURL, db.CurrentCompatibility(db.HubMigrationTrack()))
-		cancel()
-		if err != nil {
-			return fail(fmt.Errorf("database: %w", err))
+		if boot.controlledBoot == nil {
+			cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			err := db.RequireMigrationCompatibility(cctx, cfg.DatabaseURL, db.CurrentCompatibility(db.HubMigrationTrack()))
+			cancel()
+			if err != nil {
+				return fail(fmt.Errorf("database: %w", err))
+			}
 		}
 		if err := slot.StandbyReady(ctx); err != nil {
 			if errors.Is(err, hubedge.ErrReleased) {
@@ -202,7 +205,7 @@ func RunSlot(ctx context.Context, b update.Build) error {
 		case <-ctx.Done():
 		}
 	}()
-	if err := runConfigured(ctx, b, cfg, updating, slot); err != nil {
+	if err := runConfigured(ctx, b, cfg, updating, slot, boot.controlledBoot); err != nil {
 		return fail(err)
 	}
 	return nil

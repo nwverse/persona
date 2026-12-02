@@ -131,3 +131,54 @@ func TestShareSourceKeyGroupsIPv6Prefix(t *testing.T) {
 		t.Fatal("IPv4 source key changed")
 	}
 }
+
+func TestShareOriginNormalizesUppercaseDefaultPort(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "https://Share.Example.Test:443", want: "https://share.example.test"},
+		{raw: "http://Share.Example.Test:80", want: "http://share.example.test"},
+		{raw: "https://[2001:DB8::1]:443", want: "https://[2001:db8::1]"},
+	}
+	for _, tc := range cases {
+		if got := canonicalShareOrigin(tc.raw); got != tc.want {
+			t.Fatalf("canonicalShareOrigin(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Same-origin isolation must still reject PublicURL and PublicOrigin that differ only by host casing and default port.
+	for _, pair := range [][2]string{
+		{"https://Hub.Example.Test:443", "https://hub.example.test"},
+		{"https://hub.example.test", "https://Hub.Example.Test:443"},
+		{"http://Hub.Example.Test:80", "http://hub.example.test"},
+	} {
+		cfg := &Config{
+			PublicURL: pair[0],
+			Sharing:   &SharingConfig{PublicOrigin: pair[1]},
+		}
+		h := &Hub{cfg: cfg}
+		if got := h.sharingOrigin(); got != "" {
+			t.Fatalf("sharingOrigin() for PublicURL=%q PublicOrigin=%q = %q, want empty (same origin)", pair[0], pair[1], got)
+		}
+	}
+
+	// A lowercase Host header sent by browsers must match a configured mixed-case default-port PublicOrigin
+	// instead of falling through to the authenticated app handler.
+	cfg := &Config{
+		PublicURL: "https://app.example.test",
+		Sharing:   &SharingConfig{PublicOrigin: "https://Share.Example.Test:443"},
+	}
+	cfg.dir = t.TempDir()
+	h := &Hub{cfg: cfg}
+	called := 0
+	handler := h.sharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://share.example.test/admin", nil))
+	if w.Code != http.StatusNotFound || called != 0 {
+		t.Fatalf("share origin request fell through to app handler: status=%d called=%d, want 404/0", w.Code, called)
+	}
+}

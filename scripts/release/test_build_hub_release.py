@@ -351,6 +351,71 @@ class ManagerPackageScopeTests(unittest.TestCase):
             self.assertEqual([p.name for p in webdist.iterdir()], ['README.md'])
             self.assertTrue(kept.exists())
 
+    def test_python_suite_discovery_skips_non_unittest_cli_scripts(self):
+        with tempfile.TemporaryDirectory() as repo_dir:
+            root = Path(repo_dir)
+            webdist = root / 'server/internal/hub/webdist'
+            webdist.mkdir(parents=True)
+            (webdist / 'README.md').write_text('fixture')
+            (root / 'server/build-tags.txt').write_text('public\n')
+            (root / 'scripts/test').mkdir(parents=True)
+            (root / 'scripts/test/test_real_suite.py').write_text(
+                'import unittest\nclass Sample(unittest.TestCase):\n    pass\n', encoding='utf-8')
+            (root / 'scripts/test/test_cli_verifier.py').write_text(
+                '#!/usr/bin/env python3\nimport argparse\n', encoding='utf-8')
+            (root / 'scripts/node_modules').mkdir(parents=True)
+            (root / 'scripts/node_modules/test_ignored.py').write_text(
+                'import unittest\n', encoding='utf-8')
+
+            calls = []
+            with patch('sys.argv', ['builder', '--out', str(root / 'out'),
+                                    '--build', '202611070001', '--update-url', 'https://example.invalid/dl']), \
+                    patch.dict('sys.modules', self._fake_test_modules()), \
+                    patch.object(builder, '__file__', str(root / 'scripts/release/build_hub_release.py')), \
+                    patch.object(builder.shutil, 'copytree'), \
+                    patch.object(builder.subprocess, 'check_output',
+                                 side_effect=lambda args, **kw: (
+                                     json.dumps({'GOCACHE': '/c', 'GOMODCACHE': '/m', 'GOPATH': '/g', 'GOFLAGS': ''}).encode()
+                                     if args[:2] == ['go', 'env']
+                                     else ('example/server/internal/kb\n' if args[:2] == ['go', 'list']
+                                           else ('a' * 40 if args[1] == 'rev-parse' else b''))
+                                 )), \
+                    patch.object(builder, 'run', side_effect=lambda args, cwd, env=None: calls.append(args)), \
+                    patch.object(builder, 'run_together', lambda *a, **kw: None), \
+                    patch.object(builder, 'package_release', return_value={
+                        'version': 'master-' + 'a' * 12 + '-202611070001',
+                        'build': 202611070001, 'commit': 'a' * 40, 'files': {'linux-amd64': {}},
+                    }):
+                builder.main()
+
+            unittest_stems = [args[-1] for args in calls if '-m' in args and 'unittest' in args]
+            self.assertEqual(unittest_stems, ['test_real_suite'])
+
+    def test_write_json_fsyncs_replaces_atomically_and_cleans_temp_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            target = out / 'latest.json'
+            target.write_text('{"build": 1}\n', encoding='utf-8')
+
+            with patch.object(builder.os, 'replace', side_effect=OSError('simulated replace failure')):
+                with self.assertRaises(OSError):
+                    builder.write_json(target, {'build': 2})
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'build': 1})
+            self.assertEqual([p.name for p in out.iterdir()], ['latest.json'])
+
+            fsync_calls = []
+            real_fsync = builder.os.fsync
+
+            def record_fsync(fd):
+                fsync_calls.append(fd)
+                return real_fsync(fd)
+
+            with patch.object(builder.os, 'fsync', side_effect=record_fsync):
+                builder.write_json(target, {'build': 2})
+            self.assertEqual(len(fsync_calls), 1)
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'build': 2})
+            self.assertEqual([p.name for p in out.iterdir()], ['latest.json'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -361,12 +361,15 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 	helperRows := map[string]int{}
 	for i, l := range list {
 		helperRows[l.Name] = i
+		list[i].ShellKind = proto.LauncherShellFunction // the helper names the rc file's claude wrapper functions
 	}
 	claudeAliases, settings := parseAliasLaunchers(aliases)
 	for _, l := range claudeAliases {
 		if i, listed := helperRows[l.Name]; listed {
 			list[i].ConfigDir = l.ConfigDir
+			list[i].ShellKind = proto.LauncherShellAlias // the shell runs the alias even when the helper names it
 		} else {
+			l.ShellKind = proto.LauncherShellAlias
 			list = append(list, l)
 		}
 	}
@@ -389,6 +392,7 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 			delete(scripts, l.Name)
 			continue
 		}
+		l.Path = scriptShown(scripts[l.Name], userHome())
 		list = append(list, l)
 	}
 	maps.Copy(settings, pathSettings)

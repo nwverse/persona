@@ -24,8 +24,9 @@ type meshStore struct {
 	ixs        map[string]*db.InteractionRecord
 	seen       map[[2]string]time.Time
 	nodeSess   map[string]map[string]db.NodeSession
-	peers      map[string]db.Peer
-	codes      map[string]time.Time // hash -> expiry
+	peers       map[string]db.Peer
+	savePeerErr error
+	codes       map[string]time.Time // hash -> expiry
 	usedCodes  map[string]bool
 	group      *meshGroup
 	connectors map[string]db.ConnectorCredential
@@ -370,6 +371,9 @@ func (s *meshStore) Peers(context.Context) ([]db.Peer, error) {
 func (s *meshStore) SavePeer(_ context.Context, p db.Peer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.savePeerErr != nil {
+		return s.savePeerErr
+	}
 	s.peers[p.HubID] = p
 	return nil
 }
