@@ -104,6 +104,29 @@ func TestRoutineTierFollowsTheProfileInUse(t *testing.T) {
 	}
 }
 
+// A new task takes a tier on POST as an edit does on PUT.
+func TestRoutineTierOnCreate(t *testing.T) {
+	s, _ := routineTierFixture(t)
+	post := func(tier string) (int, string) {
+		raw, _ := json.Marshal(map[string]any{"title": "Report", "prompt": "Give the report", "repeat": "interval", "every_minutes": 30, "enabled": true, "tier": tier})
+		r := request(s, http.MethodPost, "/api/v1/assistant/tasks", string(raw))
+		return r.Code, r.Body.String()
+	}
+	if code, body := post("kimi"); code != http.StatusBadRequest || !strings.Contains(body, "core") {
+		t.Fatalf("unknown tier: %d %s", code, body)
+	}
+	code, body := post("core")
+	var out struct {
+		Task Task `json:"task"`
+	}
+	if code != http.StatusOK || json.Unmarshal([]byte(body), &out) != nil || out.Task.Tier != "core" || out.Task.Execution == nil || out.Task.Execution.Launcher != "alpha" {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	if stored, _ := taskByID(s, out.Task.ID); stored.Tier != "core" {
+		t.Fatalf("stored: %+v", stored)
+	}
+}
+
 // A tier the profile does not have is refused when it is saved, and fails the run when a switch took it away, both
 // naming the tiers the profile has; nothing is started on another model in its place.
 func TestRoutineTierNotInProfile(t *testing.T) {
