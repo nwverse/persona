@@ -2584,3 +2584,15 @@ it("offers immediate AGY quota checks in subscription settings even without read
   const withoutAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[]} now={NOW} onClose={() => {}} />);
   expect(withoutAGY).not.toContain("data-quota-recheck");
 });
+
+
+it.each(["antigravity", "agy"])("keeps immediate quota checking visible for a connected %s account", (provider) => {
+  const connected: UsageAccount = { id: "native-quota", provider, name: "Native subscription", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW).toISOString() };
+  const markup = renderToStaticMarkup(<UsagePanel accounts={[connected]} unconnected={[]} now={NOW} onClose={() => {}} />);
+  expect(markup).toContain("data-quota-recheck");
+});
+
+it.each(["antigravity", "agy"])("offers quota checking for the unconnected %s runtime alias", (agent) => {
+  const markup = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[{ id: "native-launcher", title: "Native subscription", agent }]} now={NOW} onClose={() => {}} />);
+  expect(markup).toContain("data-quota-recheck");
+});
