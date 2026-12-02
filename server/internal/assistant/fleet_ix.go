@@ -81,6 +81,8 @@ type pending struct {
 	// once tell rings them. A hook claiming its card again in the same manager resumes this pending, and keeps it.
 	// Persona Link's summary notifies by it (fleet_attention.go).
 	told bool
+	// handedToOwner blocks assistant answers that were in flight during an explicit standalone handoff.
+	handedToOwner bool
 	// route: on its way up to the user through its task's supervisors (ask_route.go); nil once it is the user's.
 	route *askRoute
 	// seenTTL and deadlineChanged govern owner-only timed cards whose short countdown starts only
@@ -340,6 +342,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// Display-copy and exact-proposal identity are manager-owned. A runtime
 	// cannot redirect its waiter, forge an owner-action proposal or waive expiry.
 	ix.MirrorOf, ix.MirrorMain = "", false
+	ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 	ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
 	ix.OwnerProposal, ix.NoExpiry = false, false
 	ix.OwnerApprovalPhrases = nil
@@ -1407,6 +1410,10 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	}
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
+	if p != nil && p.handedToOwner && r.AnsweredBy == proto.AnsweredByAssistant {
+		s.fleet.mu.Unlock()
+		return errCardHandedToOwner
+	}
 	if p != nil && p.prepared != nil {
 		ix := p.ix
 		s.fleet.mu.Unlock()
@@ -2677,6 +2684,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		return
 	}
 	var back, retry []proto.Interaction
+	handed := map[string]bool{}
 	for _, ix := range snapshot {
 		s.restoreInteractionPolicy(ctx, &ix)
 		var entry approvalJournalEntry
@@ -2711,12 +2719,18 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		}
 		if rec != nil && rec.Status == "pending" && sameDurableApprovalOccurrence(ix, rec.Interaction) {
 			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+			if rec.Interaction.Delegate != nil && rec.Interaction.PushLevel != "" {
+				// Only an explicit standalone handoff persists these fields together.
+				p.handedToOwner = true
+				p.ix.Delegating, p.ix.Delegate, p.ix.PushLevel = false, rec.Interaction.Delegate, rec.Interaction.PushLevel
+			}
 			if !s.prepareRestoredDetached(p, rec.Interaction, entry) {
 				s.fleet.mu.Unlock()
 				releaseAdmission()
 				continue
 			}
 			m[ix.ID] = p
+			handed[ix.ID] = p.handedToOwner
 			if p.prepared == nil {
 				s.orphanLocked(p)
 			}
@@ -2727,6 +2741,12 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 	}
 	var unrouted []proto.Interaction
 	for _, ix := range back {
+		if handed[ix.ID] {
+			if publish {
+				s.show(ix)
+			}
+			continue
+		}
 		if s.restoreRoute(ctx, ix) {
 			continue
 		}
@@ -2752,6 +2772,8 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		})
 	}
 }
+
+var errCardHandedToOwner = errors.New("this interaction was handed to the user")
 
 // restoreRoute puts card ix, restored after a restart, back on its way to the supervisor of the task it belongs to:
 // the route lived on the pending card only, and the apps got the card back without it. The ladder is derived now, as
