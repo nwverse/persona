@@ -154,9 +154,15 @@ func TestMainAutoRotateGates(t *testing.T) {
 			s.questions.mu.Unlock()
 		}},
 		{name: "folded approval before node update", turns: 100, setup: func(_ *testing.T, s *Service, row *proto.Session, _ time.Time) {
+			// Pending cards take their folded target from the last complete inventory, not the raw card.
+			s.fleet.foldMu.Lock()
+			s.fleet.folds = map[string]sessionFold{
+				"side-machine": {under: map[string]string{"side": row.SessionID}, underMachine: map[string]string{"side": row.MachineID}},
+			}
+			s.fleet.foldMu.Unlock()
 			s.fleet.mu.Lock()
 			s.fleet.interactions = map[string]*pending{
-				"approval": {ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side", FoldedUnder: row.SessionID, FoldedUnderMachineID: row.MachineID}},
+				"approval": {ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side"}},
 			}
 			s.fleet.mu.Unlock()
 		}},
