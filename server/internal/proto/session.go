@@ -624,6 +624,17 @@ const (
 	// (node/starthost.go). Nothing ran. A task start the hub sent there by default starts again in the computer's
 	// default host (assistant/tasks_placement.go, #13447); one that named the host is refused.
 	CodeAgyCompanionOffline = "agy_companion_offline"
+	// CodeAgyPoolFull: the Antigravity shared worker pool reached its resident cap and could not admit a new
+	// directory worker within the admission budget (#21106). Nothing ran.
+	CodeAgyPoolFull = "agy_pool_full"
+	// CodeAgyUpgrading: the Antigravity companion is upgrading or draining to restart (#21106). Nothing ran.
+	CodeAgyUpgrading = "agy_upgrading"
+	// CodeAgyColdStartTimeout: the Antigravity cold-start courtesy gate timed out before starting a worker (#21106).
+	// Nothing ran.
+	CodeAgyColdStartTimeout = "agy_cold_start_timeout"
+	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
+	// Nothing ran.
+	CodeAgyIncompatible = "agy_incompatible"
 )
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.

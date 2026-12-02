@@ -188,6 +188,3 @@ export const TREE_PANE_MAX = 420;
 export const TREE_PANE_VIEWER_MIN = 200;
 export const FILES_TREE_WIDTH_KEY = "persona.filesTreeWidth";
 export const CHANGES_TREE_WIDTH_KEY = "persona.changesTreeWidth";
-export const REVIEW_TREE_WIDTH_KEY = "persona.review.treeWidth";
-export const REVIEW_TREE_OPEN_KEY = "persona.review.treeOpen";
-export const REVIEW_SINGLE_FILE_KEY = "persona.review.singleFile";

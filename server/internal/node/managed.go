@@ -505,18 +505,20 @@ type launcherEnvResponse struct {
 	// the node's PERSONA_MODEL_SOURCE_HOSTS, which a pane's shell need not carry (adoptSourceHosts). An older node
 	// does not send it: the process's own, as before.
 	ModelSourceHosts string `json:"model_source_hosts"`
+	// DisableOneMillionSuffix keeps bare gateway model IDs unmarked when resolving [1m] tier aliases at launch.
+	DisableOneMillionSuffix bool `json:"disable_one_million_suffix"`
 }
 
 func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
 	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
-	args = gatewayModelArgs(args, resp.Env, warn)
-	launcherArgs := gatewayModelArgs(resp.Args, resp.Env, warn)
+	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)
+	launcherArgs := gatewayModelArgsFor(resp.Args, resp.Env, resp.DisableOneMillionSuffix, warn)
 	argv := launchArgv("claude", args, launcherArgs, "", "", nil, "")
-	argv, env, err := managedClaudeLaunchOverride(argv, resp.Env, resp.Model, resp.ModelDefaults, nodeDir)
+	argv, env, err := managedClaudeLaunchOverrideFor(argv, resp.Env, resp.Model, resp.ModelDefaults, resp.DisableOneMillionSuffix, nodeDir)
 	if err != nil {
 		return nil, err
 	}
-	model := sessionModel(argv[1:], nil, env)
+	model := sessionModelFor(argv[1:], nil, env, resp.DisableOneMillionSuffix)
 	resp.Clear = withProviderToolSearch(resp.Clear, env)
 	resp.Env, resp.Clear = sessionOutput(env, resp.Clear, resp.MaxOutput, model)
 	effort := launchEffort(resp.Effort, resp.NoEffort, model)
@@ -645,17 +647,15 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	return osproc.Exec(exe, argv, env)
 }
 
-// LaunchWithSecrets is `personad launch --ticket <ticket> -- <command> [args…]`: plain claude (or what argv names)
-// with a hand-off's values in its environment (secretenv.go), the rest of the environment as the shell gave it.
-func LaunchWithSecrets(ctx context.Context, ticket string, argv []string) error {
-	if len(argv) == 0 || argv[0] != "claude" { // the only command the node starts this way (withSecretTicket)
-		return errors.New("personad launch --ticket: only -- claude …")
-	}
-	exe, err := exec.LookPath(argv[0])
+// LaunchWithSecrets is `personad launch --ticket <ticket> [--shell] -- <command> [args…]` (withSecretTicket): the
+// command with a hand-off's values in its environment (secretenv.go), the rest of the environment as the shell gave it.
+// The command is plain claude, a launcher script by its absolute path, or with shell a function or alias of the login
+// shell, which personad starts the way the launchers are listed (loginShellProgram, shellFlag) to run it
+// (secretLaunchArgv). The values are fetched only once the command is known to be one of these.
+func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []string) error {
+	exe, argv, err := secretLaunchArgv(shell, argv, loginShellProgram)
 	if err != nil {
-		if exe, err = agentExecutable(argv[0]); err != nil {
-			return fmt.Errorf("personad launch: %w", err)
-		}
+		return err
 	}
 	secrets, err := fetchSecretEnv(ctx, ticket)
 	if err != nil {
@@ -664,6 +664,44 @@ func LaunchWithSecrets(ctx context.Context, ticket string, argv []string) error 
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
 	env = withOpGuardEnv(env, filepath.Dir(nodeclient.SocketPath()))
 	return osproc.Exec(exe, argv, env)
+}
+
+// secretLaunchArgv is what LaunchWithSecrets execs for argv: plain claude where the PATH (or the node) finds it; a
+// launcher script by its absolute path, an executable regular file (a link to one counts); with shell, the login shell
+// running `<name> "$@"` with the arguments after it, name a shell word, so neither it nor the arguments are parsed
+// again (#20563).
+func secretLaunchArgv(shell bool, argv []string, loginShellProgram func() string) (string, []string, error) {
+	if len(argv) == 0 {
+		return "", nil, errors.New("personad launch --ticket: -- needs a command")
+	}
+	name := argv[0]
+	switch {
+	case shell:
+		if !shellcmd.NameRe.MatchString(name) {
+			return "", nil, errors.New("personad launch --ticket --shell: not a shell function or alias name")
+		}
+		sh := loginShellProgram()
+		exe, err := exec.LookPath(sh)
+		if err != nil {
+			return "", nil, fmt.Errorf("personad launch: the login shell %s: %w", sh, err)
+		}
+		return exe, append([]string{sh, shellFlag(sh), name + ` "$@"`, name}, argv[1:]...), nil
+	case name == "claude":
+		exe, err := exec.LookPath(name)
+		if err != nil {
+			if exe, err = agentExecutable(name); err != nil {
+				return "", nil, fmt.Errorf("personad launch: %w", err)
+			}
+		}
+		return exe, argv, nil
+	case filepath.IsAbs(name):
+		st, err := os.Stat(name)
+		if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+			return "", nil, errors.New("personad launch --ticket: " + name + " is not an executable file")
+		}
+		return name, argv, nil
+	}
+	return "", nil, errors.New("personad launch --ticket: only -- claude, a launcher script's path, or --shell -- <function or alias>")
 }
 
 // crossManagedProfileEnv reports whether CLAUDE_CONFIG_DIR points to another launcher's private Persona profile
@@ -694,6 +732,10 @@ func withProviderToolSearch(clear, env []string) []string {
 // Anthropic's API) replaced by the model env gives that tier, or left out with its value when env gives none, which
 // warn says (#10365): Claude Code would send the alias to the gateway as the model's name.
 func gatewayModelArgs(args, env []string, warn func(string)) []string {
+	return gatewayModelArgsFor(args, env, false, warn)
+}
+
+func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(string)) []string {
 	if anthropicEndpoint(envValue(env, "ANTHROPIC_BASE_URL")) {
 		return args
 	}
@@ -716,7 +758,7 @@ func gatewayModelArgs(args, env []string, warn func(string)) []string {
 		}
 		r := m
 		if isTierAlias(m) {
-			r = resolveTier(planTier(m), func(k string) string { return envValue(env, k) })
+			r = resolveTierFor(planTier(m), func(k string) string { return envValue(env, k) }, disableSuffix)
 		}
 		switch {
 		case isTierAlias(r):
@@ -952,6 +994,9 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	if l.AgentType() == "claude" {
 		out["config_fingerprint"] = managedClaudeFingerprint(l)
 		out["model_defaults"] = managedClaudeModelDefaults(l, env)
+		if l.DisableOneMillionSuffix {
+			out["disable_one_million_suffix"] = true
+		}
 	}
 	if effort := launcherDefaultEffort(l); effort != "" {
 		out["effort"] = effort

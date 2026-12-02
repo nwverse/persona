@@ -1,5 +1,25 @@
 # Lessons: hub / node and networking
 
+## The usage poller shares the extension manager's startup (2026-12-02, #19908)
+
+The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
+`Started` channel, which publishes the registry once initialization is complete. The Hub child restart test exercises
+the startup and shutdown concurrently under the race detector.
+
+## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
+
+- A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
+  that flushes is buffered, so the app sees nothing until it returns. The WebSocket is no way round it either: a manager's
+  `ws.broadcast` goes to every app and into the hub's replay log (2000 events, 15 minutes), a new type needs the hub's
+  `managerMessageTypes`, and a client whose queue (512) fills is disconnected. A reply's translation streams by polling
+  the same route instead: start, then `{id, after}` held by the manager until there is more. Keep the hold under the hub's
+  slow-request log line (2 s): a longer one writes a log line per poll.
+- A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
+  the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
+  `io.ReadAll(r.Body)` first.
+- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
+  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
 - systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
@@ -1295,6 +1315,13 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - A test that asserts the cleanup on disk first has to wait for the work in flight. A refused sync can still create a file and remove it a moment later, and a glob can catch it in between. Running a sync first does the waiting, because syncs share a lock per machine.
 - Keep a test that reaches the check that decides. An early check of the same condition outside the lock (here, before building the package) refused every stale snapshot first. With the locked check deleted, the test still passed 1,000 of 1,000. Without the early check, deleting the locked one fails the test 1,000 of 1,000. An optimisation for a rare race is not worth hiding the check that matters.
 
+## Batch answers bind to the question the owner saw (#19908)
+
+Copy both the ask ID and the time it was asked into each answer. A replacement question can offer the same options.
+Use the single-task answer path for each item so the round is checked under the existing action lock and against the
+durable ask. Exercise the gap between a persisted replacement and its publication to the Manager as well as callbacks
+with stale inputs.
+
 ## Shared bot identities across managers (2026-11-06, #5826)
 
 - Compare each manager's extension report before merging away ownership. Ignore repeated identities within one manager, empty identities, and managers removed from the roster. Offline reports describe the last known configuration, not confirmed live connections.
@@ -2528,9 +2555,25 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 
 `pgxpool.Pool.Close` waits until every acquired connection is released. A test that holds one (an advisory lock on a connection of its own, `KeyRotationLock`) and then fails with `t.Fatal` runs its deferred `Close` before anything releases the connection, and hangs until the 10-minute test timeout, with no output. Release a held connection in a `defer` registered after the pool's `Close` (deferred calls run last-in first-out), and wait for the backends of a closed pool to leave `pg_stat_activity` by polling, not with a fixed sleep. Also, the hub and manager migration sets share a table (`sent_messages`, created in both before the split): "does this database have the hub's tables" must test the hub set minus the manager set (`db.hubOnlyTables`), or every manager database looks like the hub's.
 
+## Take the cutover snapshot after the last shutdown write (#19841)
+
+- Stopping HTTP and manager admission does not stop the Hub's final event-log handoff. Use a writer acknowledgement
+  after the final writes and the pool close. Require it again in the candidate, since the Edge can time out and kill
+  the previous slot. The disposable PostgreSQL drill restores the event log and a Manager row written on shutdown.
+- A standalone Manager cannot follow a package until the Hub confirms it. Waiting for that Manager's machines
+  before clearing the Hub's pending marker can deadlock the switch. The Hub's controlled confirmation retains
+  its built-in dependencies. Each standalone Manager supervises its own stopped database and confirms afterward.
+
 ## Read the migration receipt after waiting for the lock (#19841)
 
 A repeatable-read transaction can take its snapshot while waiting in `pg_advisory_xact_lock` and miss the previous installer's commit. Controlled migrations use explicit `READ COMMITTED` and read the ledger in a separate statement after acquiring the lock. The waiting installer then sees the committed receipt and returns it before running the transform.
+
+## Reserve controlled rollback before restoring a program (#19841)
+
+A watchdog can read a pre-commit attempt just as the candidate is about to commit. The two paths take the same
+install journal lock and persist either the rollback claim or `may_commit` before acting. A subsequent process
+can resume the winning transition by attempt ID. Keep the local recovery checklist beside the journal so the
+operator still has the backup and program locations if the journal cannot be read.
 
 ## Notification choices must bind to complete, current options (#5113)
 
@@ -3433,3 +3476,11 @@ serialize before checking reachability. The wake receipt and its settlement comm
   would have moved from `can_wait, done, …` to `needs_you, can_wait, …`, changing manager answers and the ETags hashed
   from them. Semantic fixture comparisons (decode, then `reflect.DeepEqual`) do not notice; keep the old order with a
   `MarshalJSON` (`assistantwire/todo_counts_sections.go`) and pin the exact bytes in a test.
+
+## Claim rollback before touching any previous program (#19841)
+
+An Edge can outlive many Hub updates and a Watchdog runs code from the previous program. Both need the install
+journal's verdict before restoring any bytes, even if the new program failed before health or exited without a
+message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
+material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
+rollback path.

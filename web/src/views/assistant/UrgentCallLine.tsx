@@ -2,9 +2,11 @@
 // answered · 2 min 5 s"), opening to why Persona called, what came of it and what was said. Loaded with the first call.
 import { useState } from "react";
 import { t } from "../../i18n";
+import { api } from "../../lib/api";
+import { requestVoiceCall } from "../../lib/voice-request";
 import type { FeedItem } from "../../lib/feed";
 import { duration } from "../../lib/format";
-import { Collapse, cx } from "../../ui/atoms";
+import { Button, Collapse, cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import type { UrgentCall } from "./urgent-calls";
 
@@ -30,7 +32,10 @@ export function UrgentCallLine({ item }: { item: FeedItem }) {
   const c = item.body as unknown as UrgentCall;
   const why = c.rule?.text || (c.why === "owner_asked" ? t("assistant-urgentcall.you_asked") : "");
   const what = c.happening || c.body || "";
-  return (
+  // a missed urgent call is called back here, in its conversation (#20818): the reminders stop (seen) and a voice call
+  // starts on this page (lib/voice-request.ts, inside this click)
+  const callBack = c.state === "missed" && c.why !== "review" && c.machine_id ? c.machine_id : "";
+  const row = (
     <div className={cx("flex max-w-full flex-col self-start bg-field text-label text-ink-2", open ? "w-full rounded-card" : "rounded-full")}>
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex min-w-0 items-center gap-1.5 px-3 py-1.5 text-left enabled:cursor-pointer">
         <Icon name="hangUp" size={12} className="shrink-0" />
@@ -61,6 +66,25 @@ export function UrgentCallLine({ item }: { item: FeedItem }) {
           )}
         </div>
       </Collapse>
+    </div>
+  );
+  if (!callBack || open) return row;
+  return (
+    <div className="flex max-w-full items-center gap-1.5 self-start">
+      {row}
+      <Button
+        tone="secondary"
+        size="sm"
+        icon="call"
+        testId="urgent-call-back"
+        onClick={() => {
+          void api(`/assistant/calls/${encodeURIComponent(c.id)}/state`, { method: "POST", json: { state: "seen" } }).catch(() => {});
+          requestVoiceCall(callBack, item.conversation);
+        }}
+        className="shrink-0 text-green"
+      >
+        {t("assistant-urgentcall.call_back")}
+      </Button>
     </div>
   );
 }

@@ -1617,6 +1617,31 @@ test('question resolution rechecks journal-delayed scope, request, capability an
  }
 });
 
+test('a local workspace name survives saving without changing the paired Hub name or another profile', async () => {
+  const model = new ClientModel();
+  const first = new HubProfile('one', 'Original'), second = new HubProfile('two', 'Original');
+  model.profiles = [first, second]; model.profile = second;
+  await model.renameWorkspace(first, 'Lab');
+  const saved = JSON.parse(await model.local.get('profiles'));
+  assert.equal(saved.active, 'two');
+  assert.equal(saved.profiles[0].label, 'Lab');
+  assert.equal(saved.profiles[0].name, 'Original');
+  assert.equal(model.workspaceName(first), 'Lab');
+  assert.equal(model.workspaceName(second), 'Original');
+  await model.renameWorkspace(first, '');
+  assert.equal(model.workspaceName(first), 'Original');
+  await assert.rejects(model.renameWorkspace(new HubProfile('one'), 'Stale'));
+});
+
+test('a rejected credential asks to pair again and stops reconnecting until the Hub is selected again', () => {
+  const {model} = fixture();
+  model.foreground = true; model.connected = false;
+  model.reportError(new HttpFailure(401));
+  assert.equal(model.workspaceStatus(model.profile), 'workspace_pair_again');
+  model.scheduleReconnect();
+  assert.equal(model.reconnectTimer, -1);
+});
+
 test('assistant selection rechecks the source scope and installed, visible roster at the time of the tap', async () => {
   const { model } = fixture();
   const calls = [];
@@ -1769,4 +1794,56 @@ test('InboxWorkspace.retryInboxItem separates 409 inbox_retry_stale notice from 
   assert.equal(await workspace.retryInboxItem(), false);
   assert.equal(workspace.retryNotice, '');
   assert.equal(workspace.retryError, 'Blocked by reply policy');
+});
+
+test('opening an unseen session marks it seen optimistically via WS seen frame with HTTP fallback (#12583)', async () => {
+  const { model } = fixture();
+  const wsFrames = [];
+  const httpCalls = [];
+  let wsSendResult = true;
+  model.repository.transport = {
+    send(payload) { wsFrames.push(JSON.parse(payload)); return wsSendResult; },
+    hello() { return true; },
+  };
+  model.repository.call = async (path, method = 'GET', body = {}) => {
+    httpCalls.push({ path, method, body });
+    return { ok: true };
+  };
+  model.loadChat = async () => {};
+
+  const unread = ResourceRow.from({
+    machine_id: 'm1',
+    session_id: 's-ws',
+    manager: 'personal',
+    title: 'WS Seen',
+    state: 'unread',
+    status: 'done',
+    updated_at: '2026-12-01T00:00:00Z',
+  }, 'session');
+  unread.group = model.profile.id;
+  model.sessions = [unread];
+  await model.select(unread);
+  assert.equal(model.sessions[0].state, 'idle', 'optimistic local update clears unread immediately');
+  assert.equal(unread.state, 'unread', 'caller row remains immutable');
+  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws' }]);
+  assert.equal(httpCalls.length, 0, 'WS send avoids immediate duplicate HTTP POST');
+
+  // When WS send returns false, falls back immediately to POST /api/v1/sessions/{machine}/{session}/seen.
+  wsSendResult = false;
+  const jf = ResourceRow.from({
+    machine_id: 'm1',
+    session_id: 's-http',
+    manager: 'personal',
+    title: 'HTTP Fallback Seen',
+    state: 'idle',
+    status: 'done',
+    work: { phase: 'done', just_finished: true },
+    updated_at: '2026-12-01T00:00:00Z',
+  }, 'session');
+  jf.group = model.profile.id;
+  model.sessions = [jf];
+  await model.select(jf);
+  assert.equal(model.sessions[0].data().work.just_finished, false, 'optimistic update clears just_finished');
+  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: {} }]);
+  model.clearPendingSeen();
 });

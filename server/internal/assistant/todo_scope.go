@@ -401,9 +401,13 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 
 // writeTodoScopeRefusal writes an extension's refusal for a non-shown to-do verdict and reports whether it wrote one.
 func writeTodoScopeRefusal(w http.ResponseWriter, v todoVerdict, decided bool, storeErr error) bool {
+	return writeTaskSubjectRefusal(w, v, decided, storeErr, "todo_not_found", i18n.Err("assistant-todos.not_found"))
+}
+
+func writeTaskSubjectRefusal(w http.ResponseWriter, v todoVerdict, decided bool, storeErr error, missingCode string, missing error) bool {
 	switch {
 	case !decided || v == todoHidden:
-		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
+		apierr.WriteCode(w, http.StatusNotFound, missingCode, missing)
 		return true
 	case v == todoShown:
 		return false
@@ -411,10 +415,14 @@ func writeTodoScopeRefusal(w http.ResponseWriter, v todoVerdict, decided bool, s
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return true
 	default:
-		w.Header().Set("Retry-After", strconv.Itoa(todoUntoldRetrySeconds))
-		apierr.WriteCode(w, http.StatusServiceUnavailable, "todo_not_told_yet", i18n.Err("assistant-todos.not_told_yet"))
+		writeTodoUntold(w)
 		return true
 	}
+}
+
+func writeTodoUntold(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", strconv.Itoa(todoUntoldRetrySeconds))
+	apierr.WriteCode(w, http.StatusServiceUnavailable, "todo_not_told_yet", i18n.Err("assistant-todos.not_told_yet"))
 }
 
 func sessionsReadMap(sessions []proto.Session) map[[2]string]proto.Session {
@@ -431,13 +439,18 @@ func sessionsReadMap(sessions []proto.Session) map[[2]string]proto.Session {
 // extensionTodoAllowed judges to-do id (including copied, if already copied for a response) for an extension caller,
 // writing the refusal (404 todo_not_found, 503 todo_not_told_yet, or 503 store error) when it is not todoShown.
 func (s *Service) extensionTodoAllowed(ctx context.Context, w http.ResponseWriter, id string, copied *Todo, read map[[2]string]proto.Session) bool {
+	v, decided, storeErr := s.extensionTodoVerdict(ctx, id, copied, read)
+	return !writeTodoScopeRefusal(w, v, decided, storeErr)
+}
+
+func (s *Service) extensionTodoVerdict(ctx context.Context, id string, copied *Todo, read map[[2]string]proto.Session) (todoVerdict, bool, error) {
 	var copies map[string]Todo
 	if copied != nil {
 		copies = map[string]Todo{id: *copied}
 	}
 	verdicts, storeErr := s.todoVerdictsWithCopies(ctx, []string{id}, nil, copies, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
 	v, decided := verdicts[id]
-	return !writeTodoScopeRefusal(w, v, decided, storeErr)
+	return v, decided, storeErr
 }
 
 // todoScoped is route fn of one to-do (/api/v1/todos/{id}…) as an extension's token reaches it: a to-do it is not
@@ -446,6 +459,12 @@ func (s *Service) extensionTodoAllowed(ctx context.Context, w http.ResponseWrite
 // answers 503 todo_not_told_yet with Retry-After, and 503 when the store cannot tell, never 404, so an extension that
 // mirrors the to-dos keeps its copy (#12216). s.handle puts every such route behind it, so a route added later is too.
 func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
+	return s.todoScopedWith(fn, func(w http.ResponseWriter, r *http.Request, id string, kept bool) bool {
+		return !kept || s.extensionTodoAllowed(r.Context(), w, id, nil, nil)
+	})
+}
+
+func (s *Service) todoScopedWith(fn http.HandlerFunc, allowed func(http.ResponseWriter, *http.Request, string, bool) bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(RoleHeader) == roleExtension {
 			ctx, id := r.Context(), r.PathValue("id")
@@ -456,7 +475,7 @@ func (s *Service) todoScoped(fn http.HandlerFunc) http.HandlerFunc {
 			s.todos.mu.RLock()
 			_, kept := s.todos.todos[id]
 			s.todos.mu.RUnlock()
-			if kept && !s.extensionTodoAllowed(ctx, w, id, nil, nil) {
+			if !allowed(w, r, id, kept) {
 				return
 			}
 		}

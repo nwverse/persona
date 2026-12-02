@@ -65,6 +65,23 @@
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
 | Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
 
+### Single-session existence probes
+
+`session_exists_v1` is additive and does not raise the node protocol floor. A node announcing it answers
+`sessions.exists {session_id}` from its latest complete visible inventory, without synchronously rebuilding that
+inventory. The answer uses the same primary-ID and alias matching as `sessions.list`. An inventory that has not been
+built or is more than five seconds old returns an error rather than claiming absence.
+
+| Pair or state | Behavior |
+| --- | --- |
+| New manager and capable node | The archived-worker and vanished-segment live checks use `sessions.exists` with an eight-second single-probe cap; the caller's earlier deadline or cancellation still wins. A valid `exists:false` confirms absence; `exists:true` keeps the worker live. |
+| New manager and older node | No capability means the manager uses the original full `sessions.list` probe. An explicit `unknown method`, `unknown_method` or `method_not_found` despite an announcement uses the same fallback within the original probe budget. |
+| Older manager and new node | The older manager never calls the additive method and keeps its original full-list behavior. |
+| Stale inventory, other RPC error, timeout, cancellation, offline/reconnect grace, or malformed answer | The manager remains fail-closed and does not declare the session missing. It does not retry through another method, except for the explicit unsupported-method cases above. |
+
+The hub's display cache alone never proves absence. The owner-result transaction's final recheck remains in-memory
+with no RPC or database read, and existing turn-closure and result-delivery proofs are unchanged.
+
 ### Sessions started by Persona
 
 A manager sends the boolean `persona_started_sessions_only` in `node.configure` only to nodes that announce the
@@ -206,6 +223,9 @@ are in [protocol.md](protocol.md) ("MCP tools (`personad mcp`)").
 
 The read-only `task.workspace.capabilities` probe adds optional `empty_repositories` and `local_git` fields.
 The base `task_workspace_v1` capability and the node protocol floor stay the same.
+For cross-computer replacement the Manager requests `check_idle: true` on `task.workspace.inspect`
+and requires `idle_checked: true` in the reply. An older source Node ignores the optional request
+field, so it cannot authorize replacement until it is updated. Ordinary inspection is compatible.
 
 | Pair or state | Behavior |
 | --- | --- |
@@ -441,6 +461,19 @@ language. The node's own words are unchanged: what was Chinese is the catalog's 
 | Older hub, new node | The node's words reach the client as before. Errors that had no code (a tab, pane or terminal the engine would not open, close or split; a tab name; Run Agent Here's checks; `unsupported`) now carry one, so an older hub answers them 409 with the node's words instead of 502 with its generic summary. |
 | Older clients | Fields are additive. iOS's rename alert, which looks for an English `unsupported` or `is not running` in the message, shows the hub's sentence after "Couldn't rename:" instead; the web's worktree dialog also reads the code (`unsupported`, reason `engine_unsupported`). |
 
+### Reply translation block by block (#20453)
+
+`POST /api/v1/translate/message` keeps its body and answer; `stream`, `id`, `after` and `cancel` are new optional
+fields of the same route (docs/protocol/protocol.md, the `stream` row). The hub forwards the route as before: nothing
+changes in it, and polling needs no new route, capability or event.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | `stream: true` answers the layout and an id; the client polls for the events. |
+| New client, older manager | The older manager ignores `stream` and answers `{text}` as before; the client shows that as one translation of the whole reply (no blocks, so bilingual display shows it under the whole reply). |
+| Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
+| Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
@@ -579,6 +612,17 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New hub and older `outbound_send` extension (without `canonical_target` / reply fields) | Older extensions ignore optional `reply_to`, `reply_in_thread`, and `source_account` fields and omit `canonical_target`; the hub skips phase-2 re-probing and preserves single-phase prepare behavior. Cross-channel `canonical_target` resolution and thread-reply enforcement take effect once the extension is upgraded. |
 | New extension declaring `outbound_send` (with `canonical_target`) and older hub | Hubs built since `#1680` drop an unknown extension capability once with a log while keeping other capabilities running; older hubs that already support `outbound_send` ignore the optional `canonical_target` field and keep single-phase prepare behavior. Extensions depending on `outbound_send` should pin `engines.persona` to a build that includes it. |
 | New hub and older manager | An older manager does not invoke `inbox.outbound_prepare` / `inbox.outbound_send` and continues using its existing single-connector outbound send path. |
+
+## Follow-ups that wait for a reply (`wake_on`)
+
+`schedule_followup`'s optional `wake_on`, the task's stored `wake_on` and the `inbox.thread_page` app call are additive
+([assistant.md](../assistant/assistant.md) "Waiting for a reply").
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and an extension manager without `inbox.thread_page` | It answers an unknown method: `schedule_followup` refuses `wake_on` and says to schedule without it. A follow-up already waiting keeps its time and runs at it. |
+| Older manager reading a task list a newer one saved | The unknown `wake_on` is ignored and dropped when that manager saves the list: the follow-up runs at its time, without waiting for a reply. |
+| Older clients | They ignore `wake_on` on a task, and their edits keep it: no app route sets or clears it. |
 
 ## Apple 端交接
 

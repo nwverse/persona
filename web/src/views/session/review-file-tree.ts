@@ -3,6 +3,10 @@
 import { buildTree, statusMark, type FileStatus, type TreeEntry, type TreeNode } from "../../lib/code-view";
 import type { GitReviewFile } from "../../lib/session-review";
 
+export const REVIEW_TREE_WIDTH_KEY = "persona.review.treeWidth";
+export const REVIEW_TREE_OPEN_KEY = "persona.review.treeOpen";
+export const REVIEW_SINGLE_FILE_KEY = "persona.review.singleFile";
+
 export type ReviewTreeFile = Pick<GitReviewFile, "path" | "old_path" | "status" | "added" | "deleted" | "binary" | "generated">;
 
 /** The file as the shared code tree draws it. */

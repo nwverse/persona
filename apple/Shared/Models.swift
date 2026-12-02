@@ -43,6 +43,8 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var engineHosts: [String]? = nil
     /// The host for a start without an explicit workspace host when the machine has a host set.
     var engineDefault: String? = nil
+    /// Its own desktop over VNC (#18142); nil unless it is a Linux computer and the hub's screen-share module is on.
+    var desktop: MachineDesktop? = nil
     /// Operating it through Cua Driver; nil while the hub's plugin cua is off or it is not a Mac.
     var computer: MachineComputer? = nil
     /// Its ego lite for the assistant; nil while the hub's plugin ego is off or it is not a Mac.
@@ -73,7 +75,7 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var manager: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, icon, online, error, hostname, os, arch, home, system, engine, engines, computer, browser, iphone, clipboard, route, trust, manager
+        case id, name, kind, icon, online, error, hostname, os, arch, home, system, engine, engines, desktop, computer, browser, iphone, clipboard, route, trust, manager
         case engineHosts = "engine_hosts", engineDefault = "engine_default"
         case errorCode = "error_code"
         case sshHost = "ssh_host", herdrVersion = "herdr_version", claudeVersion = "claude_version", lastSeen = "last_seen"
@@ -150,6 +152,7 @@ extension Machine {
         engines = try c.decodeIfPresent([DetectedEngine].self, forKey: .engines) ?? []
         engineHosts = try? c.decodeIfPresent([String].self, forKey: .engineHosts)
         engineDefault = try? c.decodeIfPresent(String.self, forKey: .engineDefault)
+        desktop = try? c.decodeIfPresent(MachineDesktop.self, forKey: .desktop)
         computer = try? c.decodeIfPresent(MachineComputer.self, forKey: .computer)
         browser = try? c.decodeIfPresent(MachineBrowser.self, forKey: .browser)
         iphone = try? c.decodeIfPresent(MachineIPhone.self, forKey: .iphone)
@@ -451,6 +454,55 @@ nonisolated struct PhoneScreenWindow: Decodable, Hashable, Sendable, Identifiabl
 
 /// A Mac the assistant may operate through Cua Driver (the hub's plugin cua, docs/extensions/computer-use.md). `enabled`: the user
 /// turned it on for this machine; the rest is what its node found when last asked, and only for an enabled one.
+/// A Linux computer's own desktop over VNC (#18142, the hub's proto.Desktop): what its node read of the RFB handshake on
+/// its loopback, before any sign-in. `vnc` says a server greeted; whether a sign-in or the first frame works is only
+/// known once the live screen connects.
+nonisolated struct MachineDesktop: Codable, Hashable, Sendable {
+    var vnc = false
+    /// The loopback port it greeted on (configurable on the computer; 5900 by default and from a hub that sends none).
+    var port: Int? = nil
+    /// Its greeting ("RFB 003.008").
+    var version: String? = nil
+    /// The RFB security types it offered (1 None, 2 VNC Authentication, 19 VeNCrypt, 30 Apple Remote Desktop…).
+    var securityTypes: [Int] = []
+
+    enum CodingKeys: String, CodingKey {
+        case vnc, port, version
+        case securityTypes = "security_types"
+    }
+
+    init(vnc: Bool = false, port: Int? = nil, version: String? = nil, securityTypes: [Int] = []) {
+        self.vnc = vnc
+        self.port = port
+        self.version = version
+        self.securityTypes = securityTypes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vnc = (try? c.decodeIfPresent(Bool.self, forKey: .vnc)) ?? false
+        port = try? c.decodeIfPresent(Int.self, forKey: .port)
+        version = try? c.decodeIfPresent(String.self, forKey: .version)
+        securityTypes = (try? c.decodeIfPresent([Int].self, forKey: .securityTypes)) ?? []
+    }
+
+    /// The port the live screen's relay opens (…/ports/{port}/connect): the reported one when it is a port, else 5900.
+    var vncPort: Int {
+        guard let port, (1...65535).contains(port) else { return Self.defaultPort }
+        return port
+    }
+
+    static let defaultPort = 5900
+
+    /// The RFB security types the live screen's client signs in with (the screen-share module's RFBAuth.preferred;
+    /// RFBAuthTests keeps the two the same): None, VNC Authentication, VeNCrypt's Plain, Apple Remote Desktop.
+    static let signInTypes: Set<Int> = [1, 2, 19, 30]
+
+    /// The app can sign in to it: it offered one of signInTypes, or offered none the node read (a refusal, or a server
+    /// the handshake did not get that far with), which the live screen then explains itself.
+    var signsIn: Bool { securityTypes.isEmpty || securityTypes.contains(where: Self.signInTypes.contains) }
+}
+
 nonisolated struct MachineComputer: Codable, Hashable, Sendable {
     var enabled = false
     var installed = false

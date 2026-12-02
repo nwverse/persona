@@ -39,9 +39,9 @@ var startWrappers = map[string]string{
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
 // one of supervisionCalls (or follow a spawned conversation: the relay's Spawned).
 var supervisedStarts = map[string]string{
-	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithRelease): the planner when it
+	// task_plan: every task's ledger is made as its plan starts, before its agent (startPlanWithReleaseOptions): the planner when it
 	// supervises (the main conversation, a leader), a task leader's agent for its workers, else the conversation that planned it.
-	"runPlanTaskStart":    "startPlanWithRelease",
+	"runPlanTaskStart":    "startPlanWithReleaseOptions",
 	"toolConversationNew": "toolConversationNew", // conversation_new: followed until it reports back (spawned.go, #4669)
 	"runTool":             "prepareAgentTask",    // agent_start: pre-create its task and main supervision (#5732)
 	"dispatchStart":       "superviseDispatched", // dispatch_start: adopted as the main conversation's task (#3442)
@@ -67,7 +67,7 @@ var startOptOuts = map[string]string{
 	"sendHandoff":               "the inbox's hand-off into the main conversation: the main conversation is the supervisor",
 	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
-	"runTask":                   "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
+	"runTaskTracked":            "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
 	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
@@ -76,6 +76,7 @@ var startOptOuts = map[string]string{
 	"StartHandoffGuest":         "a proxy reply's one-tool guest: the lark module's handoff book follows it and ends it on post, decline or expiry (modules/lark/handoff.go)",
 	"StartGroupGuest":           "a group teammate's isolated guest: the lark module's guest book follows it, ends an unanswered turn and starts the next question in a fresh session (modules/lark/guest.go)",
 	"startBackground":           "the background supervisor's own conversation: it is the supervisor of the tasks no leader supervises (supervise_background.go)",
+	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (modules_weekly_review_call.go)",
 }
 
 // supervisionCalls make or keep a ledger.

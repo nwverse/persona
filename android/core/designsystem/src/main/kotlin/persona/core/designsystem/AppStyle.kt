@@ -79,6 +79,17 @@ enum class AgentIconBackdrop(val key: String) {
     }
 }
 
+/** Settings › Appearance › Sidebar icons (#10822): neutral monochrome ink (default) or per-page named color. */
+enum class SidebarIconMode(val key: String) {
+    Monochrome("monochrome"),
+    Colored("colored");
+
+    companion object {
+        val Default = Monochrome
+        fun fromKey(key: String?): SidebarIconMode = entries.firstOrNull { it.key == key } ?: Default
+    }
+}
+
 /** Device-wide appearance choices; not tied to a hub, so they survive re-pairing. */
 class AppStyleStore(context: Context) {
     private val app = context.applicationContext
@@ -153,6 +164,24 @@ class AppStyleStore(context: Context) {
         preferences.edit().remove(KEY_SIDEBAR).apply()
         currentSidebarChoice.value = null
         currentSidebar.value = SidebarLayout.Separate
+    }
+
+    /** Settings › Appearance › Sidebar icons (#10822): Monochrome (default, stores no key) or Colored. */
+    private val currentSidebarIconMode = MutableStateFlow(readSidebarIconMode())
+    val sidebarIconMode: StateFlow<SidebarIconMode> = currentSidebarIconMode.asStateFlow()
+
+    fun setSidebarIconMode(mode: SidebarIconMode) {
+        preferences.edit().apply {
+            if (mode == SidebarIconMode.Colored) putString(KEY_SIDEBAR_ICON_MODE, mode.key)
+            else remove(KEY_SIDEBAR_ICON_MODE)
+        }.apply()
+        currentSidebarIconMode.value = mode
+    }
+
+    private fun readSidebarIconMode(): SidebarIconMode = try {
+        SidebarIconMode.fromKey(preferences.getString(KEY_SIDEBAR_ICON_MODE, null))
+    } catch (_: ClassCastException) {
+        SidebarIconMode.Default
     }
 
     private val currentTheme = MutableStateFlow(preferences.getString(KEY_THEME, null))
@@ -278,6 +307,7 @@ class AppStyleStore(context: Context) {
         const val KEY_RETURN_KEY_SENDS = "return_key_sends"
         const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
         const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
+        const val KEY_SIDEBAR_ICON_MODE = "sidebar_icons"
     }
 }
 

@@ -17,6 +17,7 @@ import { ago } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
+import { resetClearedFinishedCache } from "../../lib/finished-cleared";
 import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
 import { AssistantActionBar, DOCK_CAPSULE, FeedLineView } from "./Tasks";
 import { TaskDock } from "./TaskRows";
@@ -103,6 +104,71 @@ const opened = () => location.pathname + location.search;
 const trays = () => host.querySelector("[data-assistant-actionbar]")!.textContent;
 
 describe("Assistant Needs you / In progress trays", () => {
+  it("shows the same held result and send outcome on the task card and In Progress row", async () => {
+    const report = { id: "report-1", state: "waiting", can_send: true } as const;
+    await act(async () => {
+      todo = { ...todo, result_report: report };
+      putTodo(todo);
+      entry("running").click();
+    });
+    const actions = () => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((button) => button.textContent === t("assistant-tasks.send_result_now"));
+    await expect.poll(() => actions().length).toBe(2);
+    expect(host.querySelector('[data-task-result-surface="card"]')?.textContent).toContain(t("assistant-tasks.result_waiting"));
+    expect(trays()).toContain(t("assistant-tasks.result_waiting"));
+
+    let complete: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => { complete = resolve; });
+    const hubFetch = vi.mocked(fetch).getMockImplementation()!;
+    const send = vi.mocked(fetch).mockImplementation((url, init) => {
+      if (String(url).endsWith("/send-result")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ result_id: report.id });
+        writes.push(String(url));
+        return pending;
+      }
+      return hubFetch(url, init);
+    });
+    act(() => { actions()[0].click(); });
+    expect(writes.filter((path) => path.endsWith("/send-result"))).toHaveLength(1);
+    expect(host.querySelector('[data-task-result-surface="card"]')?.textContent).toContain(t("assistant-tasks.result_sending"));
+    expect(trays()).toContain(t("assistant-tasks.result_sending"));
+    expect(actions()).toHaveLength(0);
+
+    const acknowledged = { ...report, state: "sending", can_send: false } as const;
+    await act(async () => {
+      todo = { ...todo, result_report: acknowledged };
+      complete(new Response(JSON.stringify(acknowledged), { status: 202 }));
+      await refreshTodos();
+    });
+    expect(trays()).toContain(t("assistant-tasks.result_sending"));
+    expect(actions()).toHaveLength(0);
+
+    await act(async () => {
+      todo = { ...todo, result_report: { ...report, state: "delivered", can_send: false } };
+      await refreshTodos();
+    });
+    expect(host.querySelector('[data-task-result-surface="card"]')?.textContent).toContain(t("assistant-tasks.result_delivered"));
+    expect(trays()).toContain(t("assistant-tasks.result_delivered"));
+    expect(actions()).toHaveLength(0);
+    send.mockImplementation(hubFetch);
+  });
+
+  it("shows a retry only while the hub offers one for the current result", async () => {
+    await act(async () => { entry("running").click(); });
+    const card = () => host.querySelector('[data-task-result-surface="card"]');
+    const hasButton = (parent: Element | null, caption: string) =>
+      [...parent?.querySelectorAll("button") ?? []].some((button) => button.textContent === caption);
+    expect(card()).toBeNull();
+    const retry = { id: "report-1", state: "retryable", can_send: true } as const;
+    await act(async () => { putTodo({ ...todo, result_report: retry }); });
+    expect(card()?.textContent).toContain(t("assistant-tasks.result_retryable"));
+    expect(trays()).toContain(t("assistant-tasks.result_retryable"));
+    expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(true);
+    await act(async () => { putTodo({ ...todo, result_report: { id: retry.id, state: "unconfirmed" } }); });
+    expect(card()?.textContent).toContain(t("assistant-tasks.result_unconfirmed"));
+    expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(false);
+  });
+
   it.each([false, true])("puts a quiet verification with Pass in its current supervisor's Needs you (main=%s)", async (main) => {
     const title = "Check the new layout";
     const verification: Todo = {
@@ -510,14 +576,19 @@ describe("Assistant Needs you / In progress trays", () => {
     }
   });
 
-  it("says Not started on the owner's own to-do in the main conversation's In progress (#7552)", async () => {
+  it("keeps an untouched personal to-do out of the In progress count and under Not started", async () => {
     mainChat = conversation;
     moreTodos = [{ id: "owner-todo", title: "Book the dentist", created_at: at, updated_at: at, agents: [] }];
     await act(async () => {
       await refresh();
       await refreshTodos();
     });
+    expect(entry("running").textContent).toBe(`${label.running}1`);
     act(() => entry("running").click());
+    expect(trayRow("Book the dentist")).toBeUndefined();
+    const disclosure = host.querySelector<HTMLButtonElement>("[data-running-not-started] button")!;
+    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
+    act(() => disclosure.click());
     const row = trayRow("Book the dentist")!;
     expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
     expect(row.querySelector(".status-mark")!.getAttribute("data-state")).not.toBe("working");
@@ -776,6 +847,47 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(rows().map((row) => row.dataset.taskSlot)).toEqual(["task:f-new", "task:f-seen"]);
     expect(rows().map((row) => row.querySelector("[data-task-status]")!.getAttribute("data-task-status"))).toEqual(["done", "done"]);
     expect(entry("finished").textContent).toBe(`${label.finished}2`);
+  });
+
+  it("takes a Finished row off the list with its ×, without touching the to-do, and Undo brings it back (#20873)", async () => {
+    const done = (id: string, title: string, doneAt: string): Todo => ({ id, title, origin: conversation, created_at: "2026-11-09T07:00:00Z", updated_at: doneAt, done_at: doneAt, agents: [] });
+    moreTodos = [done("f-a", "Fix the export button", "2026-11-10T08:10:00Z"), done("f-b", "Rename the settings tab", "2026-11-10T08:30:00Z")];
+    await act(async () => refreshTodos());
+    const toastsHost = document.createElement("div");
+    document.body.append(toastsHost);
+    const toastsRoot = createRoot(toastsHost);
+    act(() => toastsRoot.render(<Toasts />));
+    try {
+      act(() => entry("finished").click());
+      const rows = () => [...host.querySelectorAll<HTMLButtonElement>("[data-tray-finished] [data-task-slot]")].map((row) => row.dataset.taskSlot);
+      await vi.waitFor(() => expect(rows()).toEqual(["task:f-b", "task:f-a"]));
+      const remove = host.querySelector<HTMLButtonElement>('[data-tray-finished] [data-finished-remove="f-b"]')!;
+      expect(remove.tagName).toBe("BUTTON");
+      expect(remove.getAttribute("aria-label")).toBe(t("assistant-finishedtaskrows.remove", { title: "Rename the settings tab" }));
+      // revealed on hover or keyboard focus, always where there is no hover
+      expect(remove.className).toContain("group-hover/finished:opacity-100");
+      expect(remove.className).toContain("focus-visible:opacity-100");
+      expect(remove.className).toContain("[@media(hover:none)]:opacity-100");
+      remove.focus();
+      act(() => remove.click());
+      expect(rows()).toEqual(["task:f-a"]);
+      expect(entry("finished").textContent).toBe(`${label.finished}1`);
+      // nothing is written to the hub: the to-do keeps its state, Agents and records
+      expect(writes).toEqual([]);
+      expect(getState().todos.find((x) => x.id === "f-b")?.done_at).toBe("2026-11-10T08:30:00Z");
+      expect(document.body.textContent).toContain(t("assistant-finishedtaskrows.removed", { title: "Rename the settings tab" }));
+      const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("assistant-finishedtaskrows.undo"));
+      expect(undo).toBeDefined();
+      act(() => undo!.click());
+      expect(rows()).toEqual(["task:f-b", "task:f-a"]);
+      expect(entry("finished").textContent).toBe(`${label.finished}2`);
+      expect(writes).toEqual([]);
+    } finally {
+      act(() => toastsRoot.unmount());
+      toastsHost.remove();
+      localStorage.clear();
+      resetClearedFinishedCache();
+    }
   });
 
   it("shows the final Codex reply instead of startup progress, ignores legacy startup progress while active, and keeps newer real progress ahead of stale replies", async () => {

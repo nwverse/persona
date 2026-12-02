@@ -101,6 +101,7 @@ class PendingContinuationDraft {
 export class ClientModel {
   readonly ssh: SshTunnel = new SshTunnel();
   private static pairingEpochs: Map<string, number> = new Map();
+  pairingRevision(profileId: string = this.profile.id): number { return ClientModel.pairingEpochs.get(profileId) || 0; }
   private static forgetHooks: Set<(hubId: string, context: common.Context) => Promise<void>> = new Set();
   static registerForgetHook(hook: (hubId: string, context: common.Context) => Promise<void>): void {
     ClientModel.forgetHooks.add(hook);
@@ -120,7 +121,6 @@ export class ClientModel {
       try { hook(pendingCount, workingCount, this.context); } catch (_) {}
     }
   }
-  pairingRevision(): number { return ClientModel.pairingEpochs.get(this.profile.id) || 0; }
   private retirePairing(id: string): void { ClientModel.pairingEpochs.set(id, (ClientModel.pairingEpochs.get(id) || 0) + 1); }
   retireHubConnections(id: string): void {
     const root = this.directoryParent || this;
@@ -221,6 +221,8 @@ export class ClientModel {
   @Trace connected: boolean = false;
   @Trace demo: boolean = false;
   @Trace profiles: HubProfile[] = [];
+  @Trace private pairingRequired: boolean = false;
+  @Trace private workspaceNames: Map<string, string> = new Map();
   @Trace profile: HubProfile = new HubProfile();
   @Trace managers: ResourceRow[] = [];
   @Trace rosterDefaultId: string = '';
@@ -427,7 +429,38 @@ export class ClientModel {
     return Array.from(this.views.values()).find((view: ClientModel) => !view.retired && view.profile.id === group && view.profile.manager === row.manager);
   }
   directoryOwners(): ClientModel[] { const owners: ClientModel[] = [this]; for (const owner of this.views.values()) if (!owner.retired && !this.forgettingProfiles.has(owner.profile.id)) owners.push(owner); return owners; }
-  groupName(row: ResourceRow): string { return this.profiles.find((profile: HubProfile) => profile.id === (row.group || this.profile.id))?.name || this.profile.name; }
+  workspaceName(profile: HubProfile): string {
+    return this.workspaceNames.get(profile.id) || profile.name || tr('hub');
+  }
+  workspaceStatus(profile: HubProfile): string {
+    if (profile.id === this.profile.id) {
+      if (this.pairingRequired) return 'workspace_pair_again';
+      return this.connected ? 'online' : this.error ? 'offline' : 'workspace_disconnected';
+    }
+    const views = Array.from(this.views.values()).filter((view: ClientModel) => !view.retired && view.profile.id === profile.id);
+    if (views.some((view: ClientModel) => view.connected)) return 'online';
+    if (views.some((view: ClientModel) => view.pairingRequired)) return 'workspace_pair_again';
+    return views.some((view: ClientModel) => !!view.error) ? 'offline' : 'workspace_disconnected';
+  }
+  groupName(row: ResourceRow): string {
+    const profile = this.profiles.find((p: HubProfile) => p.id === (row.group || this.profile.id)) || this.profile;
+    return (this.directoryParent || this).workspaceName(profile);
+  }
+  async renameWorkspace(profile: HubProfile, name: string): Promise<void> {
+    if (!this.profiles.includes(profile) || this.forgettingProfiles.has(profile.id)) throw new Error('request_updated');
+    const previous = this.workspaceNames.get(profile.id);
+    const alias = name.trim();
+    if (alias && alias !== profile.name) this.workspaceNames.set(profile.id, alias);
+    else this.workspaceNames.delete(profile.id);
+    try { await this.saveProfiles(); }
+    catch (error) {
+      if (this.profiles.includes(profile) && this.workspaceName(profile) === (alias || profile.name)) {
+        if (previous) this.workspaceNames.set(profile.id, previous);
+        else this.workspaceNames.delete(profile.id);
+      }
+      throw error as Error;
+    }
+  }
   async refreshDirectory(): Promise<void> {
     if (this.detached || this.demo) { this.publishDirectory(); return; }
     const generation = this.generation, scope = this.scope(), owner = JSON.stringify([generation, scope]);
@@ -545,7 +578,7 @@ export class ClientModel {
   private stopReconnect(): void { if (this.reconnectTimer !== -1) clearTimeout(this.reconnectTimer); this.reconnectTimer = -1; }
   private scheduleReconnect(): void {
     if (this.error === 'cloudflare_access_required' || this.error === 'cloudflare_access_rejected') return;
-    if (!this.foreground || this.demo || !this.profile.id || this.cleanupProfiles.has(this.profile.id) || this.reconnectTimer !== -1 || this.pairingProfiles.size > 0) return;
+    if (!this.foreground || this.demo || this.pairingRequired || !this.profile.id || this.cleanupProfiles.has(this.profile.id) || this.reconnectTimer !== -1 || this.pairingProfiles.size > 0) return;
     const generation = this.generation, scope = this.scope(), delay = Math.min(30000, 1000 * Math.pow(2, Math.min(5, this.reconnectAttempt++)));
     this.reconnectTimer = setTimeout(() => { this.reconnectTimer = -1;
       if (this.foreground && this.owns(generation, scope) && !this.connected) this.selectProfile(this.profile, true).catch((error: Error) => this.failure(error));
@@ -669,6 +702,8 @@ export class ClientModel {
     this.profiles = Wire.rows(saved, 'profiles').map((item: Record<string, Object>) => {
       const profile = new HubProfile(Wire.text(item, 'id'), Wire.text(item, 'name'), Wire.text(item, 'baseUrl'));
       profile.addresses = Wire.strings(item, 'addresses'); profile.hubId = Wire.text(item, 'hubId'); profile.pin = Wire.text(item, 'pin'); profile.manager = Wire.text(item, 'manager');
+      const label = Wire.text(item, 'label');
+      if (label) this.workspaceNames.set(profile.id, label);
       return profile;
     });
     this.ready = true;
@@ -700,13 +735,17 @@ export class ClientModel {
         this.stopReconnect(); this.error = error.resultUnknown ? 'result_unknown' : error.code; return;
       }
       if (error.status === 401 || error.status === 403) this.stopReconnect();
+      if (error.status === 401) this.pairingRequired = true;
       this.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.status === 401 ? 'welcome' :
         error.status === 403 ? 'permission_denied' : error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else this.error = ['offline', 'pending_action'].includes(error.message) ? error.message : 'failed';
   }
   private async saveProfiles(): Promise<void> {
     if (this.detached) return;
-    await this.local.put('profiles', JSON.stringify({ profiles: this.profiles, active: this.profile.id }));
+    const profiles = this.profiles.map((p: HubProfile) => Wire.payload(
+      ['id', 'name', 'baseUrl', 'addresses', 'hubId', 'pin', 'manager', 'label'],
+      [p.id, p.name, p.baseUrl, p.addresses, p.hubId, p.pin, p.manager, this.workspaceNames.get(p.id) || '']));
+    await this.local.put('profiles', JSON.stringify({ profiles: profiles, active: this.profile.id }));
   }
   private async applyAppearance(change: DevicePreferenceChange): Promise<boolean> {
     let saved = false;
@@ -821,7 +860,8 @@ export class ClientModel {
       this.pendingNotification = undefined; this.notificationEpoch++;
     }
     this.local.allowHub(profile.id); ChatAttachments.allowHub(profile.hubId || profile.id);
-    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
+    this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
+    this.pairingRequired = false;
     if (!keep) { this.pendingContinuationDraft = undefined; }
     const saved = this.persistDraft(); const flushed = this.flushBackgroundCallbacks(); this.closeTranscript(); this.releaseTerminal(); this.repository?.close(); this.repository = undefined;
     const generation = ++this.generation; this.selectionGeneration++; const selection = this.selected;
@@ -861,7 +901,7 @@ export class ClientModel {
     let access: HubAccess | undefined;
     const token = await this.vault?.get(profile.id, (value: HubAccess | undefined): void => { access = value; });
     if (!this.owns(generation, scope)) return;
-    if (!token) { this.error = 'welcome'; return; }
+    if (!token) { this.error = 'workspace_pair_again'; this.pairingRequired = true; return; }
     if (profile.manager) await this.restoreSnapshot(generation, scope);
     let proxy: SshProxyLease | undefined;
     try {
@@ -993,7 +1033,7 @@ export class ClientModel {
     try {
     if (this.profile.id === id) {
       this.ssh.stop();
-      this.stopReconnect(); this.cancelDraftTimer(); this.closeTranscript(); this.releaseTerminal();
+      this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); this.closeTranscript(); this.releaseTerminal();
       this.repository?.close(); this.repository = undefined; this.generation++; this.selectionGeneration++;
       this.profile = new HubProfile(); this.connected = false; this.selected = new ResourceRow();
       this.sendAttempts.clear(); this.feedbackChanged();
@@ -1027,8 +1067,8 @@ export class ClientModel {
         try { await clearWidgetSnapshot(this.context); } catch (_) {}
       }
     }
-    try { await this.credentialChange(id, async (): Promise<void> => { await this.vault?.remove(id); }); } catch (_) { cleanupFailed = true; }
-    this.profiles = this.profiles.filter((item: HubProfile) => item.id !== id); this.publishDirectory();
+    try { await this.credentialChange(id, async (): Promise<void> => { await this.vault?.remove(id, true); }); } catch (_) { cleanupFailed = true; }
+    this.profiles = this.profiles.filter((item: HubProfile) => item.id !== id); this.workspaceNames.delete(id); this.publishDirectory();
     try { await this.saveProfiles(); } catch (_) { cleanupFailed = true; }
     if (cleanupFailed) { this.error = 'cleanup_incomplete'; throw new Error('cleanup_incomplete'); }
     this.cleanupProfiles.delete(id);
@@ -1491,6 +1531,111 @@ export class ClientModel {
       if (this.scope() === scope && this.target() === target) this.error = 'cache_unavailable';
     }
   }
+  private pendingSeenTimers: Map<string, number> = new Map();
+  private clearPendingSeen(key?: string): void {
+    if (key !== undefined) {
+      const timer = this.pendingSeenTimers.get(key);
+      if (timer !== undefined) { clearTimeout(timer); this.pendingSeenTimers.delete(key); }
+      return;
+    }
+    this.pendingSeenTimers.forEach((timer: number) => clearTimeout(timer));
+    this.pendingSeenTimers.clear();
+  }
+  private sessionNeedsSeen(row: ResourceRow): boolean {
+    if (row.kind !== 'session') return false;
+    if (row.state === 'unread') return true;
+    const data = row.data();
+    if (row.state === 'idle' && Wire.bool(Wire.object(data, 'work'), 'just_finished')) return true;
+    const view = Wire.object(data, 'view');
+    const reason = Wire.object(view, 'reason');
+    const kind = Wire.text(reason, 'kind');
+    if (kind === 'unseen' || kind === 'just_finished') return true;
+    return kind === 'asks' && Wire.bool(reason, 'unseen');
+  }
+  private cloneSeenRow(item: ResourceRow): ResourceRow {
+    const next = NavigationContext.rowFrom(JSON.stringify(item));
+    const data = next.data();
+    data['state'] = 'idle';
+    const work = Wire.object(data, 'work');
+    if (Wire.bool(work, 'just_finished')) { work['just_finished'] = false; data['work'] = work; }
+    const view = Wire.object(data, 'view');
+    if (Wire.text(view, 'phase') === 'done') {
+      const reason = Wire.object(view, 'reason');
+      const kind = Wire.text(reason, 'kind');
+      if (kind === 'unseen' || kind === 'just_finished') {
+        data['view'] = Wire.payload(['phase', 'reason', 'rank'], ['idle', Wire.payload(['kind'], ['seen']), 40]);
+      } else if (kind === 'asks' && Wire.bool(reason, 'unseen')) {
+        reason['unseen'] = false;
+        view['reason'] = reason;
+        data['view'] = view;
+      }
+    }
+    next.raw = JSON.stringify(data);
+    next.state = 'idle';
+    return next;
+  }
+  private applyOptimisticSeen(row: ResourceRow): void {
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const session = row.session || Wire.text(row.data(), 'session_id') || row.id;
+    const matches = (item: ResourceRow): boolean => item.kind === 'session' &&
+      (item.machine || Wire.text(item.data(), 'machine_id')) === machine &&
+      (item.session || Wire.text(item.data(), 'session_id') || item.id) === session;
+    let changed = false;
+    this.sessions = this.sessions.map((item: ResourceRow): ResourceRow => {
+      if (!matches(item)) return item;
+      changed = true;
+      return this.cloneSeenRow(item);
+    });
+    if (matches(this.selected)) { this.selected = this.cloneSeenRow(this.selected); }
+    if (changed) this.publishDirectory();
+  }
+  /** Marks a session seen when opened: optimistic local update, WS `seen` frame first, HTTP `/seen` fallback (#12583). */
+  markSessionSeenOnOpen(row: ResourceRow): void {
+    if (!this.sessionNeedsSeen(row)) return;
+    const data = row.data();
+    const machine = row.machine || Wire.text(data, 'machine_id');
+    const session = row.session || Wire.text(data, 'session_id') || row.id;
+    if (!machine || !session) return;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, demo = this.demo, demoRepo = this.demoRepository;
+    this.applyOptimisticSeen(row);
+    const seenKey = scope + ':' + machine + '/' + session;
+    this.clearPendingSeen(seenKey);
+    const path = '/api/v1/sessions/' + encodeURIComponent(machine) + '/' + encodeURIComponent(session) + '/seen';
+    const sendHttp = (): void => {
+      if (!this.owns(generation, scope)) return;
+      if (demo && demoRepo) {
+        demoRepo.call(path, 'POST', Wire.payload([], [])).catch(() => {});
+        return;
+      }
+      if (!this.connected || !repo) return;
+      repo.call(path, 'POST', Wire.payload([], [])).catch(() => {});
+    };
+    let wsSent = false;
+    if (!demo && this.connected && repo) {
+      try {
+        wsSent = repo.transport.send(JSON.stringify(
+          Wire.payload(['type', 'machine_id', 'session_id'], ['seen', machine, session])
+        ));
+      } catch (_) { wsSent = false; }
+    }
+    if (!wsSent) {
+      sendHttp();
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingSeenTimers.delete(seenKey);
+      const current = this.sessions.find((item: ResourceRow) =>
+        (item.machine || Wire.text(item.data(), 'machine_id')) === machine &&
+        (item.session || Wire.text(item.data(), 'session_id') || item.id) === session);
+      if (current && !this.sessionNeedsSeen(current) && this.connected && this.owns(generation, scope)) {
+        // Optimistic update already cleared local state; confirm over HTTP once if hub hasn't pushed a seen_at yet.
+        if (!Wire.text(current.data(), 'seen_at')) sendHttp();
+      } else {
+        sendHttp();
+      }
+    }, 4000) as number;
+    this.pendingSeenTimers.set(seenKey, timer);
+  }
   async select(row: ResourceRow): Promise<void> {
     if (row.group && row.group !== this.profile.id || row.manager && row.manager !== this.profile.manager) throw new Error('request_updated');
     const generation = this.generation, scope = this.scope(), selection = ++this.selectionGeneration;
@@ -1526,6 +1671,7 @@ export class ClientModel {
       this.persistDraft().catch(() => {});
     }
     this.chatVisible = this.isChat();
+    if (this.chatVisible && row.kind === 'session') this.markSessionSeenOnOpen(row);
     this.feedbackChanged();
     if (this.chatVisible) await this.loadChat(row);
     // Dedicated resource workspaces own their reads and endpoint-specific loading/error state.
@@ -2567,7 +2713,7 @@ export class ClientModel {
     this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch(() => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
     this.publishedImageLimits = {};
     this.namingAgentKeys = [];
-    this.demo = true; this.connected = true; this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
+    this.demo = true; this.pairingRequired = false; this.connected = true; this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
     this.features = []; this.rememberedHubModules = null; this.sidebarConfig = '';
     this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;

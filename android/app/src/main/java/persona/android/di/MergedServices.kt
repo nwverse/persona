@@ -76,6 +76,21 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
             entries.map { (previous, thread) -> key(previous) to session(thread) }.toMap()
         }
     }) { maps -> maps.fold(emptyMap()) { acc, one -> acc + one } }
+    override val optimisticUndelivered = stacks.merged(emptyMap<SessionKey, List<HeldAgentMessage>>(), { s ->
+        s.mapped(s.repositories.sessions.optimisticUndelivered) { entries ->
+            entries.map { (session, list) -> key(session) to list }.toMap()
+        }
+    }) { maps -> maps.fold(emptyMap()) { acc, one -> acc + one } }
+    override fun optimisticUndeliveredVersion(machineId: String?): Long =
+        if (machineId != null) stacks.of(machineId)?.repositories?.sessions?.optimisticUndeliveredVersion() ?: 0L
+        else stacks.stacks.value.singleOrNull()?.repositories?.sessions?.optimisticUndeliveredVersion() ?: 0L
+    override suspend fun reconcileUndelivered(rows: List<Session>, upToVersion: Long) {
+        rows.groupBy { stacks.of(it.machineId) }.forEach { (stack, owned) ->
+            if (stack == null) return@forEach
+            val rawRows = if (stack.names.plain) owned else owned.map { it.copy(machineId = GroupKeys.raw(it.machineId)) }
+            stack.repositories.sessions.reconcileUndelivered(rawRows, upToVersion)
+        }
+    }
     override val listStatus = stacks.merged(SessionListStatus(), { stack ->
         combine(stack.repositories.sessions.listStatus, listNamespaces, stack.connection.serverFeatures) { status, namespaces, features ->
             if (namespaces?.contains(stack.names.namespace) == false) SessionListStatus(loaded = true)

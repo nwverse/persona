@@ -1,5 +1,11 @@
 # Lessons: web UI and interactions
 
+## Inbox handoff previews need their item identity across a reload (#20746)
+
+A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
+Match the wrapper's item and the full submitted payload, one preview per queue occurrence. Preserve the item ID
+when saving the preview, so a page reload while the handoff is queued still shows a single entry.
+
 ## Importing the store must not read storage (2026-12-01, #19641)
 
 `lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
@@ -48,6 +54,12 @@ Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDG
 Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
 gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
 
+A fix inside a module an idle page bundles fails every build once the tier has no room left (#20587): #20410's Unicode
+case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when the tier had under 120 B of room, and
+`vite build` failed on `main` from then on. Code an idle page needs only once it is open (the palette's file matcher and
+the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
+`lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
+
 ## Split a click-only overlay without moving its owner state
 
 A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
@@ -86,6 +98,10 @@ the dated rows already in memory.
 Use `board.counts.needs_you` for the Web attention total. The section's visible count includes surfaced rows that
 do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
 board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
+
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
 
 ## Keep to-do projections from one list response (#18344)
 
@@ -691,6 +707,8 @@ A completed or accepted task can still retain its last blocked progress report. 
 The old Agent work line was called folded, but still previewed five tool/thinking steps and left every intermediate text visible. The assistant-only default-open change then exposed the full trace. Removing just that default does not implement a single replace-in-place text segment: grouping, stream-to-item handoff, preview rendering and manual history loading must agree. Keep a stable text-slot identity, put every tool kind and older text inside the same summary, and do not use text length or Markdown shape to exempt intermediate narration. Retain all plan updates for manual inspection even when the composer selects only the latest plan.
 
 External jump/search reveals use the expansion-memory API, not the summary button. When run overrides are separate from remembered history state, bridge those reveals into the live override and collapse both at completion. Mark untouched resumed runs too: otherwise an earlier historical expansion can return automatically at completion. A fold's virtual block ID can differ from its first real nonzero block; test the real segment parser and stabilize both the transcript row and summary identity, while leaving wire IDs unchanged. Preserve existing input-backed segment identities.
+
+When narration placement depends on expansion (#20988), the turn layout needs the same keyed expansion state as the summary header. Subscribe to both manual toggles and external reveals. Keep the reveal notification separate because it tells long timelines to draw every step immediately for a jump.
 
 A background wake can reopen an exchange before its recap. Find the live exchange from the latest source item rather than the last drawn block; keep continuation calls in the normal summary, not a second drawer. Test actual browser replacement, manual expansion, folded history, recap wakes and reload. A lazy collapse can retain its children during its closing animation; checking raw `textContent` then is not a visibility assertion. Use the latest-text slot and folded header state, or browser-visible locators.
 
@@ -1712,6 +1730,12 @@ even through memoized rows. Carry it as a prop only on live transcript lines (in
 background round). Compare message-action renders for starting and ending separately against different history
 lengths, and retain the single-timer tests for Agent and Persona chats.
 
+## Direct links and local selection both drive the split pane (#19908)
+
+The address identifies the to-do to cold-read. In the wide To-dos workspace, a row or prerequisite click can select
+another item immediately. Keep the local selection for those clicks, and synchronize it to a changed link before
+paint. The existing row, prerequisite and subtask tests exercise this alongside the direct-link tests.
+
 ## Same-address history replacements need a route snapshot change (#12055)
 
 `history.replaceState` can change a drill-down's origin while leaving its URL unchanged. Calling the router's listeners is
@@ -1778,6 +1802,14 @@ A stream and its end marker can both arrive before the new prompt's transcript e
 its pending bubble, never in the previous persisted answer's slot, and retain it until the echo takes ownership.
 Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
 misses this ordering and can pass while the deployed page still replaces the previous translation.
+
+## Async chat creation checks the conversation, not the URL (#19455)
+
+A query, fragment or session-to-tab normalization can change the address while the same chat stays open.
+After creating a continuation, compare the source conversation identity before navigating; preserve a deliberate
+move elsewhere and offer an explicit Open new chat action so the created conversation stays reachable.
+Assistant chats also render on `/tracks/<slug>/<sid>`: include that route in the identity check and test both
+an unchanged track address and navigation away while creation is pending.
 
 ## A comment's selection can start outside its reply wrapper (#19560)
 

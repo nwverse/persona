@@ -55,6 +55,8 @@ class SettingsNavigationTest {
             SettingsPage.SidebarPages to "sidebar-pages",
             SettingsPage.General to "general",
             SettingsPage.Advanced to "advanced",
+            SettingsPage.Integrations to "integrations",
+            SettingsPage.Labs to "labs",
         )
         assertEquals(SettingsPage.entries.toSet(), pages.keys)
         assertEquals(pages.size, pages.values.toSet().size)
@@ -76,7 +78,7 @@ class SettingsNavigationTest {
 
     /** What a switch of assistant closes: the first group's pages and what they open, never this device's or the hub's. */
     @Test fun aSwitchClosesOnlyTheCurrentAssistantsPages() {
-        val assistants = listOf(SettingsPage.Providers, SettingsPage.ModelConfig, SettingsPage.Triage, SettingsPage.Connectors,
+        val assistants = listOf(SettingsPage.Providers, SettingsPage.ModelConfig, SettingsPage.Triage, SettingsPage.Integrations, SettingsPage.Connectors,
             SettingsPage.Mail, SettingsPage.Feishu, SettingsPage.FeishuBot, SettingsPage.Sent, SettingsPage.Extensions,
             SettingsPage.Channels, SettingsPage.ClaudeCode, SettingsPage.Codex, SettingsPage.Agy, SettingsPage.AgentSettings, SettingsPage.KnowledgeSelection,
             SettingsPage.StandingAuthorizations)
@@ -105,9 +107,9 @@ class SettingsNavigationTest {
         assertTrue(closeAssistantSettings(tab))
         assertEquals(listOf<NavKey>(AssistantRoute, ChatRoute("server", "s1")), tab)
         // This device's and the hub's pages stay, and so does a stack's root.
-        val device = mutableListOf<NavKey>(SettingsRoute, SettingsPageRoute(SettingsPage.Storage), SettingsPageRoute(SettingsPage.Persona))
+        val device = mutableListOf<NavKey>(SettingsRoute, SettingsPageRoute(SettingsPage.Storage), SettingsPageRoute(SettingsPage.Persona), SettingsPageRoute(SettingsPage.Labs))
         assertFalse(closeAssistantSettings(device))
-        assertEquals(3, device.size)
+        assertEquals(4, device.size)
         val root = mutableListOf<NavKey>(SettingsPageRoute(SettingsPage.Providers))
         assertFalse(closeAssistantSettings(root))
         assertEquals(1, root.size)

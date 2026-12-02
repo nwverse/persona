@@ -7,6 +7,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class VerifiedSessionLists(
     val machines: List<Machine>? = null,
@@ -29,6 +30,12 @@ class HubSessionsRepository(
     override val adoptedSessions = mutableAdoptedSessions.asStateFlow()
     private val mutableStartedThreads = MutableStateFlow(emptyMap<SessionKey, Session>())
     override val startedThreads = mutableStartedThreads.asStateFlow()
+    private data class OptimisticUndelivered(val message: HeldAgentMessage, val version: Long)
+    private val optimisticCounter = AtomicLong(0L)
+    private val optimistic = mutableMapOf<SessionKey, List<OptimisticUndelivered>>()
+    private val mutableOptimisticUndelivered = MutableStateFlow<Map<SessionKey, List<HeldAgentMessage>>>(emptyMap())
+    override val optimisticUndelivered = mutableOptimisticUndelivered.asStateFlow()
+    override fun optimisticUndeliveredVersion(machineId: String?): Long = optimisticCounter.get()
     private val mutableListStatus = MutableStateFlow(SessionListStatus())
     override val listStatus = mutableListStatus.asStateFlow()
     internal val verifiedLists = MutableStateFlow(VerifiedSessionLists())
@@ -154,6 +161,7 @@ class HubSessionsRepository(
                             val remaining = mutableSessions.value.filterNot { it.machineId == event.machineId }
                             val incoming = if (mode == Mode.Legacy) event.sessions else event.sessions.take(WINDOW_SIZE)
                             val machineRows = incoming.map { it.copy(machineId = event.machineId) }
+                            if (machineRows.none { it.waiting != null }) clearOptimisticForMachine(event.machineId)
                             for (row in machineRows) if (!row.undelivered.isNullOrEmpty()) reconcileHeldRow(row)
                             mutableSessions.value = (remaining + machineRows)
                                 .let { if (mode == Mode.Legacy) it else it.take(WINDOW_SIZE) }
@@ -167,6 +175,7 @@ class HubSessionsRepository(
                         is SessionRowEvent -> {
                             val row = event.session
                             if (row.waiting != null && row.undelivered == null) return@withLock
+                            clearOptimisticForRow(row)
                             reconcileHeldRow(row)
                             updateHeld(row.key) { row.undelivered.orEmpty() }
                         }
@@ -434,16 +443,20 @@ class HubSessionsRepository(
         var cursor: String? = null
         var latestSpaceOrder: List<SpaceOrderRef>? = null
         while (true) {
+            val optimisticBefore = optimisticCounter.get()
             val page = transport.sessionPage(filter, cursor = cursor, since = since)
             if (page.spaceOrder != null) latestSpaceOrder = page.spaceOrder
             currentCoroutineContext().ensureActive()
             lock.withLock {
                 check(epoch == generation) { "Session filter changed" }
-                val changes = page.sessions.associateBy { it.key }
+                val rawChanges = page.sessions.associateBy { it.key }
                 val removals = page.remove.mapNotNull { encoded ->
                     runCatching { JsonCodec.decodeFromString<List<String>>(encoded) }.getOrNull()
                         ?.takeIf { it.size == 2 }?.let { SessionKey(it[0], it[1]) }
                 }.toSet()
+                removals.forEach(::clearOptimisticForKey)
+                rawChanges.values.forEach { clearOptimisticForRow(it, optimisticBefore) }
+                val changes = rawChanges.mapValues { (_, row) -> applyOptimistic(row) }
                 val loaded = mutableSessions.value.mapTo(mutableSetOf()) { it.key }
                 val kept = mutableSessions.value.mapNotNull { row ->
                     if (row.key in removals) null else changes[row.key]?.also { changed ->
@@ -498,6 +511,7 @@ class HubSessionsRepository(
      */
     private suspend fun completeBaseline(epoch: Long) {
         val before = lock.withLock { revision }
+        val optimisticBefore = optimisticCounter.get()
         val (machines, baseline) = try {
             coroutineScope {
                 val machines = async { transport.machines() }
@@ -515,9 +529,10 @@ class HubSessionsRepository(
             resetPages()
             baselineRevision = baselineAt
             checkpoint = baselineAt
+            clearOptimisticUpTo(optimisticBefore, rows)
             keepSpaceOrder(order)
             if (machinesChanged <= before) mutableMachines.value = machines
-            mutableSessions.value = rows.map { session ->
+            mutableSessions.value = applyOptimistic(rows).map { session ->
                 revisionChanges[session.key]?.takeIf { it > (session.rev ?: Long.MIN_VALUE) }?.let { session.copy(rev = it) } ?: session
             }
             revisionChanges.clear()
@@ -578,6 +593,7 @@ class HubSessionsRepository(
     /** Compatibility path: retain legacy refresh/WS merge semantics, only after explicit Unsupported. */
     private suspend fun legacyRefresh(epoch: Long) {
         val before = lock.withLock { revision }
+        val optimisticBefore = optimisticCounter.get()
         val (machines, sessions) = coroutineScope {
             val machines = async { transport.machines() }
             val sessions = async { transport.sessions() }
@@ -587,7 +603,8 @@ class HubSessionsRepository(
             if (epoch != generation) return
             if (machinesChanged <= before) mutableMachines.value = machines
             val changed = sessionChanges.filterValues { it > before }.keys
-            mutableSessions.value = (sessions.filterNot { it.machineId in changed } +
+            clearOptimisticUpTo(optimisticBefore, sessions, excludeMachines = changed)
+            mutableSessions.value = (applyOptimistic(sessions.filterNot { it.machineId in changed }) +
                 mutableSessions.value.filter { it.machineId in changed }).map { session ->
                 revisionChanges[session.key]?.takeIf { it > (session.rev ?: Long.MIN_VALUE) }?.let { session.copy(rev = it) } ?: session
             }
@@ -622,10 +639,71 @@ class HubSessionsRepository(
         }
     }
 
+    private fun publishOptimistic() {
+        mutableOptimisticUndelivered.value = optimistic.mapValues { (_, list) -> list.map { it.message } }
+    }
+
+    private fun applyOptimistic(row: Session): Session {
+        if (row.waiting != null) return row
+        val pending = optimistic[row.key] ?: return row
+        return row.copy(undelivered = mergeUndeliveredMessages(row.undelivered, pending.map { it.message }))
+    }
+
+    private fun applyOptimistic(rows: List<Session>): List<Session> =
+        if (optimistic.isEmpty()) rows else rows.map(::applyOptimistic)
+
+    private fun clearOptimisticForRow(row: Session, upToVersion: Long? = null): Boolean {
+        if (row.waiting != null) return false
+        val existing = optimistic[row.key] ?: return false
+        val authoritativeIds = row.undelivered.orEmpty().mapTo(HashSet()) { it.id.lowercase() }
+        val remaining = existing.filterNot { entry ->
+            (upToVersion == null || entry.version <= upToVersion) || entry.message.id.lowercase() in authoritativeIds
+        }
+        if (remaining.size == existing.size) return false
+        if (remaining.isEmpty()) optimistic.remove(row.key) else optimistic[row.key] = remaining
+        publishOptimistic()
+        return true
+    }
+
+    private fun clearOptimisticForKey(key: SessionKey) {
+        if (optimistic.remove(key) != null) publishOptimistic()
+    }
+
+    private fun clearOptimisticForMachine(machineId: String) {
+        val keys = optimistic.keys.filter { it.machineId == machineId }
+        if (keys.isEmpty()) return
+        keys.forEach { optimistic.remove(it) }
+        publishOptimistic()
+    }
+
+    private fun clearOptimisticUpTo(upToVersion: Long, rows: List<Session>, excludeMachines: Set<String> = emptySet()) {
+        if (optimistic.isEmpty()) return
+        val byKey = rows.filter { it.waiting == null }.associateBy { it.key }
+        var changed = false
+        for (key in optimistic.keys.toList()) {
+            if (key.machineId in excludeMachines) continue
+            val existing = optimistic[key] ?: continue
+            val authoritativeIds = byKey[key]?.undelivered.orEmpty().mapTo(HashSet()) { it.id.lowercase() }
+            val remaining = existing.filterNot { entry ->
+                entry.version <= upToVersion || entry.message.id.lowercase() in authoritativeIds
+            }
+            if (remaining.size != existing.size) {
+                changed = true
+                if (remaining.isEmpty()) optimistic.remove(key) else optimistic[key] = remaining
+            }
+        }
+        if (changed) publishOptimistic()
+    }
+
     /** Patch only the held queue of an existing row, leaving filtered-list membership to the list protocol. */
-    private fun updateHeld(key: SessionKey, transform: (List<HeldAgentMessage>) -> List<HeldAgentMessage>) {
+    private fun updateHeld(
+        key: SessionKey,
+        completeOnly: Boolean = false,
+        transform: (List<HeldAgentMessage>) -> List<HeldAgentMessage>,
+    ) {
         fun patch(rows: List<Session>) = rows.map { row ->
-            if (row.key != key) row else row.copy(undelivered = transform(row.undelivered.orEmpty()).ifEmpty { null })
+            if (row.key != key || (completeOnly && row.waiting != null)) row
+            else row.copy(undelivered = transform(row.undelivered.orEmpty()).ifEmpty { null })
         }
         sessionChanges[key.machineId] = ++revision
         mutableSessions.value = patch(mutableSessions.value)
@@ -637,10 +715,49 @@ class HubSessionsRepository(
     }
 
     suspend fun showHeld(key: SessionKey, message: HeldAgentMessage) {
+        if (message.id.isBlank()) return
         restored.await()
         lock.withLock {
-            updateHeld(key) { list -> if (list.any { it.id == message.id }) list else list + message }
-            persistLater()
+            val existing = optimistic[key].orEmpty()
+            val alreadyOptimistic = existing.any { it.message.id.equals(message.id, ignoreCase = true) }
+            val needsCompletePatch = mutableSessions.value.any {
+                it.key == key && it.waiting == null &&
+                    it.undelivered.orEmpty().none { u -> u.id.equals(message.id, ignoreCase = true) }
+            } || mutableAdoptedSessions.value.any {
+                it.key == key && it.waiting == null &&
+                    it.undelivered.orEmpty().none { u -> u.id.equals(message.id, ignoreCase = true) }
+            }
+            if (alreadyOptimistic && !needsCompletePatch) return@withLock
+            if (!alreadyOptimistic) {
+                val version = optimisticCounter.incrementAndGet()
+                optimistic[key] = existing + OptimisticUndelivered(message, version)
+                publishOptimistic()
+            }
+            if (needsCompletePatch) {
+                updateHeld(key, completeOnly = true) { list -> mergeUndeliveredMessages(list, listOf(message)).orEmpty() }
+                persistLater()
+            }
+        }
+    }
+
+    override suspend fun reconcileUndelivered(rows: List<Session>, upToVersion: Long) {
+        if (rows.isEmpty()) return
+        restored.await()
+        lock.withLock {
+            var changed = false
+            for (row in rows) {
+                if (row.waiting != null) continue
+                val existing = optimistic[row.key] ?: continue
+                val authoritativeIds = row.undelivered.orEmpty().mapTo(HashSet()) { it.id.lowercase() }
+                val remaining = existing.filterNot { entry ->
+                    entry.version <= upToVersion || entry.message.id.lowercase() in authoritativeIds
+                }
+                if (remaining.size != existing.size) {
+                    changed = true
+                    if (remaining.isEmpty()) optimistic.remove(row.key) else optimistic[row.key] = remaining
+                }
+            }
+            if (changed) publishOptimistic()
         }
     }
 
@@ -653,7 +770,14 @@ class HubSessionsRepository(
         }
         restored.await()
         lock.withLock {
-            updateHeld(key) { it.filterNot { m -> m.id == id } }
+            optimistic[key]?.let { existing ->
+                val remaining = existing.filterNot { it.message.id.equals(id, ignoreCase = true) }
+                if (remaining.size != existing.size) {
+                    if (remaining.isEmpty()) optimistic.remove(key) else optimistic[key] = remaining
+                    publishOptimistic()
+                }
+            }
+            updateHeld(key) { it.filterNot { m -> m.id.equals(id, ignoreCase = true) } }
             persistLater()
         }
     }

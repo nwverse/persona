@@ -54,7 +54,9 @@ func (e *edge) supervise() error {
 		case <-exited:
 			e.setActive(nil)
 			e.hold()
-			e.clearConfirm()
+			if p.exitCode == RespawnCode {
+				e.clearConfirm()
+			}
 			if e.ctx.Err() != nil {
 				return nil
 			}
@@ -69,25 +71,46 @@ func (e *edge) supervise() error {
 				e.failures++
 			}
 			if e.failures >= maxFailedStarts {
+				if e.confirmBy != nil && e.o.RestoreUpdate != nil {
+					if err := e.unconfirmed(); err != nil {
+						return err
+					}
+					if e.current() != nil || e.retry != nil {
+						continue
+					}
+				}
 				return fmt.Errorf("hub edge: the hub exited %d times in a row", e.failures)
 			}
 			e.startAgain(p.binary)
 		case <-e.retry:
+			binary := e.retryBinary
 			e.retry = nil
+			e.retryBinary = ""
 			if e.ctx.Err() != nil {
 				return nil
 			}
-			np, err := e.startActive(e.retryBinary)
+			np, err := e.startActive(binary)
 			if err != nil {
+				if errors.Is(err, errUpdateRecovery) {
+					return err
+				}
 				if e.ctx.Err() != nil {
 					return nil
 				}
 				e.failures++
 				e.logf("hub edge: the hub did not start: %v", err)
 				if e.failures >= maxFailedStarts {
+					if e.confirmBy != nil && e.o.RestoreUpdate != nil {
+						if uerr := e.unconfirmed(); uerr != nil {
+							return uerr
+						}
+						if e.current() != nil || e.retry != nil {
+							continue
+						}
+					}
 					return fmt.Errorf("hub edge: the hub did not start %d times in a row: %w", e.failures, err)
 				}
-				e.startAgain(e.retryBinary)
+				e.startAgain(binary)
 				continue
 			}
 			e.setActive(np)
@@ -125,7 +148,11 @@ func backoff(failures int) time.Duration {
 func (e *edge) fromActive(p *proc, m Msg) error {
 	switch m.T {
 	case MsgSwitch:
-		if err := validBinary(m.Binary); err != nil {
+		err := validBinary(m.Binary)
+		if err == nil && m.Prev != "" {
+			err = validBinary(m.Prev)
+		}
+		if err != nil {
 			p.send(Msg{T: MsgSwitchFailed, Reason: err.Error()})
 			return nil
 		}
@@ -159,6 +186,11 @@ func (e *edge) clearConfirm() {
 // binary that ran before (r's Prev, else the old slot's).
 func (e *edge) switchTo(r switchReq) error {
 	m, old := r.m, e.current()
+	if e.o.AdmitSwitch != nil {
+		if err := e.o.AdmitSwitch(m); err != nil {
+			return err
+		}
+	}
 	progress := r.progress
 	if progress == nil {
 		progress = func(string) {}
@@ -201,7 +233,11 @@ func (e *edge) switchTo(r switchReq) error {
 		return e.ctx.Err()
 	}
 	green.send(Msg{T: MsgActivate})
-	if err := e.await(green, MsgReady, e.o.ActivateWait); err != nil {
+	activateWait := e.o.ActivateWait
+	if m.Controlled {
+		activateWait = max(activateWait, ControlledActivateWait)
+	}
+	if err := e.await(green, MsgReady, activateWait); err != nil {
 		e.kill(green)
 		if e.ctx.Err() != nil {
 			return e.ctx.Err()
@@ -227,6 +263,9 @@ func (e *edge) switchTo(r switchReq) error {
 		progress("going back")
 		np, berr := e.startActive(back)
 		if berr != nil {
+			if errors.Is(berr, errUpdateRecovery) {
+				return berr
+			}
 			if e.ctx.Err() != nil {
 				return e.ctx.Err()
 			}
@@ -273,7 +312,30 @@ func (e *edge) unconfirmed() error {
 		return nil // confirmed, rolled back, or shutting down meanwhile
 	}
 	e.logf("hub edge: the update to build %d was not confirmed within %s: going back", build, e.o.ConfirmWait)
+	e.retry = nil
+	e.retryBinary = ""
+	e.failures = 0
+	if e.current() == nil {
+		np, berr := e.startActive(binary)
+		if berr != nil {
+			if errors.Is(berr, errUpdateRecovery) {
+				return berr
+			}
+			if e.ctx.Err() != nil {
+				return nil
+			}
+			e.logf("hub edge: going back: %v", berr)
+			e.failures++
+			e.startAgain(binary)
+			return nil
+		}
+		e.setActive(np)
+		return nil
+	}
 	if err := e.switchTo(switchReq{m: Msg{T: MsgSwitch, Binary: binary, Kind: KindRollback}}); err != nil {
+		if errors.Is(err, errUpdateRecovery) {
+			return err
+		}
 		e.logf("hub edge: going back: %v", err)
 	}
 	return nil

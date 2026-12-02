@@ -90,6 +90,7 @@
   "scope_spaces": "管理你的空间和 SPACE.md，并列出空间里的对话（标题和最新消息）",
   "scope_assistant_read": "读你和 Persona 的对话（你的消息和它的回复）",
   "scope_assistant_entries_read": "读取保存的事实、偏好、规矩和决定（包括个人信息）",
+  "scope_assistant_entries_write": "在你设置的托管规矩集中新增、替换和撤回规矩（不触及其他记忆）",
   "event_assistant_entries_changed": "条目被标为不对（需要读取条目权限）",
   "scope_assistant_memory_read": "读 Persona 记住的关于你的内容（只读，不含健康空间）",
   "scope_todos_read": "看待办",
@@ -157,5 +158,8 @@
   "assistant_data_detail": "它的程序写的文字可以进助手的说明和技能、Agent 的项目背景，或收件箱的分拣和起草，各有大小上限。每一项都能在它的详情里单独关掉",
   "web_shells_title": "提供自定义 Web 与桌面端界面",
   "web_shells_more_title": "提供新增的自定义 Web 与桌面端界面",
-  "web_shells_detail": "提供 {names} 作为可选的 Web / 桌面端界面外壳。安装后不会自动切换；手动启用后其前端脚本会在你的 hub 同源下运行，随时可通过 ?shell=builtin 切回内置界面"
+  "web_shells_detail": "提供 {names} 作为可选的 Web / 桌面端界面外壳。安装后不会自动切换；手动启用后其前端脚本会在你的 hub 同源下运行，随时可通过 ?shell=builtin 切回内置界面",
+  "skills_agents_title": "把技能交给你所有电脑上的 Agent",
+  "skills_agents_more_title": "把更多技能交给你所有电脑上的 Agent",
+  "skills_agents_detail": "Persona 在你每台电脑上启动的 Agent 也会拿到 {names}，和 Persona 自带的技能放在一起。只有官方市场的扩展包会这样做"
 }

@@ -231,6 +231,8 @@ type Node struct {
 	spare               *assistantProc                    // warm process waiting for the next new conversation
 	akeys               map[string]*assistantProc         // the key a Codex conversation's MCP server reports until its thread exists
 	lastList            string                            // serialized last sessions.changed payload
+	sessionProbeList    []proto.Session                   // latest complete visible list, for sessions.exists
+	sessionProbeAt      time.Time                         // when sessionProbeList finished building
 	sent                sentList                          // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
@@ -238,6 +240,7 @@ type Node struct {
 	goneDirs            map[string]time.Time              // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
 	bgScans             map[string]*bgScan                // transcript path -> incremental background-task scan
 	panePIDs            map[string]panePID                // pane -> its claude pid (machines without herdr's claude integration)
+	processSessions     map[string]string                 // pane -> session its claude process last named (panes_bind.go)
 	codexPanePIDs       map[string]codexPanePID           // pane -> its running codex pid (codex_terminal_modes.go)
 	paneSeen            map[string]time.Time              // claude pane without a host session id -> first seen (zero: there when node started)
 	modes               map[string]sessionModes           // session id -> mode / effort set from the app (modes.go)
@@ -392,10 +395,12 @@ type Node struct {
 	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
 	keptStarts map[string]keptStart
 	// finishedSince: when each finished Agent's terminal was first seen at rest, with its screen; agentTerms: the
-	// terminals opened for Agents on engines without marks of their own (finished_close.go); n.mu.
+	// terminals opened for Agents on engines without marks of their own (finished_close.go); herdrTabMarks: server-scoped
+	// fallback ownership for herdr tabs whose initial persona_tab metadata report failed (personatab.go); n.mu.
 	finishedSince map[string]finishedClock
-	agentTerms    map[string]string // pane -> the session it was opened for ("agent": not known yet)
-	agentRoots    map[string]bool   // first shells of Agent worktrees on engines without tokens (personatab.go)
+	agentTerms    map[string]string       // pane -> the session it was opened for ("agent": not known yet)
+	agentRoots    map[string]bool         // first shells of Agent worktrees on engines without tokens (personatab.go)
+	herdrTabMarks map[string]herdrTabMark // pane -> {serverID, id} when herdr ReportMetadata failed transiently
 
 	expectedTokensMu sync.Mutex
 	expectedTokens   map[string]map[string]string
@@ -857,6 +862,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
+	n.restoreBackendOrcaStarts(res.Sessions)
 	n.state.merge(res.Sessions)
 	n.state.rememberOlderStarts(res.OlderStarts)
 	forgetOfflineScan()
@@ -903,7 +909,7 @@ func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
-		if method == "assistant.send" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
+		if method == "assistant.send" || method == "assistant.segment.prepare" || method == "assistant.warm" || method == assistantwire.DeviceChannelStart {
 			if err := n.reload.enterHeadless(); err != nil {
 				return nil, err
 			}
@@ -925,6 +931,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
+		case "assistant.segment.turn", "assistant.segment.interrupt":
+			return n.assistantSegmentTurn(ctx, method, params)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
@@ -1686,7 +1694,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.setExtraPath(*c.ExtraPath)
 		}
 		if c.HubFeatures != nil { // the modules the hub's manager switched off (modules.go); a partial update says nothing of them
-			setHubModules(*c.HubFeatures)
+			n.applyHubModules(*c.HubFeatures) // Tern/Rex hosts follow the engines-extra switch at once (engine.go)
 		}
 		if c.HubFeatures != nil || c.MachineID != "" {
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
@@ -1924,9 +1932,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		list := n.sessionList(ctx, true)
+		visible := n.visibleSessions(list)
+		n.rememberSessionProbeList(visible)
 		// update_busy: node.update.commit would refuse now; the manager waits on it before sending a build (node_update_idle).
 		busy := updateWouldCut(AssistantsBlockRestart(), list, n.starts.listed(nil))
-		return map[string]any{"sessions": n.visibleSessions(list), "update_busy": busy}, nil
+		return map[string]any{"sessions": visible, "update_busy": busy}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -2155,7 +2165,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			tab = *p.TabName
 		}
 		rp := runtimeStartParams{Cwd: p.Cwd, Prompt: taskFallback(taskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
-			Effort: p.Effort, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
+			Effort: p.Effort, PlanThen: p.PlanThen, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
 			// Platform instructions configure a task; they are not a desktop conversation's first message.
@@ -2308,6 +2318,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			if n.knowsConversation(p.NewSessionID) {
 				return map[string]any{"session_id": p.NewSessionID, "existed": true}, nil
+			}
+			if existing := n.findGuestRoomSession(p.NewSessionID); existing != "" {
+				return map[string]any{"session_id": existing, "existed": true, "guest_runtime": true}, nil
 			}
 			sctx = withNewID(sctx, p.NewSessionID)
 		}

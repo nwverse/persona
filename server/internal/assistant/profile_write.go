@@ -194,12 +194,20 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_minutes"))
 		return
 	}
+	if err := validateIdleAutoRotate(in.Settings); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
 	if m := in.SupervisionBatchMinutes; m != nil && (*m < 0 || *m > maxSupervisionBatchMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
 	}
 	if n := in.IdleAutoCompactTokens; n != nil && (*n < minIdleAutoCompactTokens || *n > maxIdleAutoCompactTokens) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_tokens"))
+		return
+	}
+	if n := in.MainAutoCompactTokens; n != nil && !validMainAutoCompactTokens(*n) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_main_auto_compact_tokens"))
 		return
 	}
 	if m := in.AgyIdleAutoCompactMinutes; m != nil && !assistantwire.AgyIdleMinutesValid(*m) {
@@ -349,7 +357,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	errTimelineHighlightsChanged := errors.New("timeline_highlights setting changed")
 	var labsSeenChanged bool
 	var beforeTodoSettings Settings
-	saved, err := s.updateSettings(ctx, func(v *Settings) error {
+	var save func(context.Context, Store, Settings) error
+	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
+		save = saveSettingsWithAttentionDigest
+	}
+	saved, err := s.updateSettingsSave(ctx, func(v *Settings) error {
 		beforeTodoSettings = *v
 		var err error
 		if labsSeenChanged, err = applyLabsSeen(v, labsSeen); err != nil {
@@ -384,8 +396,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.Main == "-" {
 			v.Main, v.MainMachineID = "", ""
+			v.MainRotatedFrom = nil
 		} else if in.Main != "" && in.Main != before.Main {
 			v.Main, v.MainMachineID = in.Main, mainMachine
+			v.MainRotatedFrom = nil
 		} else if v.Main == before.Main && v.MainMachineID == "" {
 			v.MainMachineID = mainMachine
 		}
@@ -430,6 +444,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.IdleAutoCompactTokens != nil {
 			v.IdleAutoCompactTokens = in.IdleAutoCompactTokens
 		}
+		if in.MainAutoCompactTokens != nil {
+			if *in.MainAutoCompactTokens == 0 {
+				v.MainAutoCompactTokens = nil
+			} else {
+				n := *in.MainAutoCompactTokens
+				v.MainAutoCompactTokens = &n
+			}
+		}
+		applyIdleAutoRotate(v, in.Settings)
 		if in.AgyIdleAutoCompact != nil {
 			v.AgyIdleAutoCompact = in.AgyIdleAutoCompact
 		}
@@ -514,7 +537,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.TodosV2QuietHours = todosV2QuietHours
 		}
 		if in.TodosV2DigestWindowMinutes != nil {
-			v.TodosV2DigestWindowMinutes = in.TodosV2DigestWindowMinutes
+			v.setAttentionDigest(*in.TodosV2DigestWindowMinutes, false)
 		}
 		if in.IntegrationsV2 != nil {
 			v.IntegrationsV2 = in.IntegrationsV2
@@ -600,6 +623,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals
 		}
+		if in.AgentCardsToOwner != nil {
+			v.AgentCardsToOwner = in.AgentCardsToOwner
+		}
 		if in.AgentAutoNaming != nil {
 			v.AgentAutoNaming = in.AgentAutoNaming
 		}
@@ -663,7 +689,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	})
+	}, save)
 	if err != nil {
 		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errIntegrationsV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
 			apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
@@ -679,7 +705,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if labsSeenChanged {
 		s.publishLabsSeen(ctx, saved.LabsSeen)
 	}
-	if guideChanged {
+	if guideChanged || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
 		s.mcpChanges.notify()
 	}
 	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)

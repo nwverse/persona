@@ -395,4 +395,15 @@ struct PlanOverlapAndSubtaskRollupTests {
         #expect(!TodoDetailView.handToAgentProminent(canRetry: false, hasActiveSubtasks: true))
         #expect(!TodoDetailView.handToAgentProminent(canRetry: true, hasActiveSubtasks: false))
     }
+
+    @Test func stoppedTaskMakesDoneTheOnlyPrimaryAction() {
+        for state in [TaskState.followup, .unread] {
+            #expect(TodoDetailView.completionProminent(open: true, state: state, canRetry: false, hasActiveSubtasks: false))
+            #expect(!TodoDetailView.handToAgentProminent(canRetry: false, hasActiveSubtasks: false, completionProminent: true))
+        }
+        #expect(!TodoDetailView.completionProminent(open: false, state: .followup, canRetry: false, hasActiveSubtasks: false))
+        #expect(!TodoDetailView.completionProminent(open: true, state: .working, canRetry: false, hasActiveSubtasks: false))
+        #expect(!TodoDetailView.completionProminent(open: true, state: .followup, canRetry: true, hasActiveSubtasks: false))
+        #expect(!TodoDetailView.completionProminent(open: true, state: .followup, canRetry: false, hasActiveSubtasks: true))
+    }
 }

@@ -52,7 +52,7 @@ vi.mock("../../lib/session-review", async (importOriginal) => {
 vi.mock("../../lib/use-fs-live", () => ({ useFsLive: () => {} }));
 
 import { t } from "../../i18n";
-import { REVIEW_SINGLE_FILE_KEY, REVIEW_TREE_OPEN_KEY } from "../../lib/layout";
+import { REVIEW_SINGLE_FILE_KEY, REVIEW_TREE_OPEN_KEY } from "./review-file-tree";
 import { ReviewPanel } from "./ReviewPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

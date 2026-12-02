@@ -60,6 +60,8 @@ type Config struct {
 	// RemoteImages is manager.json's remote_images, read here for the avatars route's fetches (avatars.go) as the
 	// assistant reads it for /remote-image: its doh.
 	RemoteImages RemoteImagesConfig `json:"remote_images,omitempty"`
+	// MapTiles is the base map's tile source under extensions' maps (map_tiles.go): AMap's when absent.
+	MapTiles mapTilesConfig `json:"map_tiles,omitzero"`
 
 	dir      string
 	warnings []string // said once when the manager starts (loadConfig)

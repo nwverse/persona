@@ -1,4 +1,14 @@
 {
+  "idle_auto_rotate": "Auto-rotate main chat",
+  "idle_auto_rotate_hint": "When the main chat is idle and has reached its turn or age limit, Persona archives it and carries the available summary and recent messages into a new main chat.",
+  "idle_auto_rotate_clear": "Use /clear when you want to start from scratch.",
+  "idle_auto_rotate_minutes": "Minimum idle time (minutes)",
+  "idle_auto_rotate_minutes_hint": "Time since the chat’s last activity.",
+  "idle_auto_rotate_turns": "Turn limit",
+  "idle_auto_rotate_turns_hint": "Each message you send counts as one turn.",
+  "idle_auto_rotate_days": "Chat age limit (days)",
+  "idle_auto_rotate_days_hint": "Time since the chat started.",
+  "idle_auto_rotate_unconfirmed": "Persona could not confirm this change. Reload settings and try again.",
   "auto_naming": "Fix unhelpful session names",
   "auto_naming_hint": "By default, fixes only clearly unusable names, once per session. Uses your information sorting model. Names you set yourself are never replaced.",
   "auto_naming_max": "Maximum name changes",
@@ -138,6 +148,8 @@
   "task_lessons_footer": "Off by default. Each accepted task that needed corrections costs one background model call. The lessons are on each project's page in Knowledge, where you can edit or delete them.",
   "close_ended_terminals": "Close an Agent's terminal when it ends",
   "close_ended_terminals_hint": "When an Agent Persona started is done, cancelled or quits, only its terminal-backed tab closes. Other tabs, busy Agents and terminals you opened yourself stay open; the conversation is kept and can be resumed",
+  "agent_cards_to_owner": "Agents' cards come straight to me",
+  "agent_cards_to_owner_hint": "Questions, approvals and choices from your Agents reach you right away, instead of going to the Persona chat that follows their task first. Off by default. Cards that need you personally always come to you.",
   "inbox_signals": "Tell supervisors about new messages",
   "inbox_signals_hint": "When the Inbox's AI twin links a new message from someone else to a task Persona follows up, the conversation supervising that task hears of it in its next supervision message. Needs the AI twin. Uses extra model calls",
   "inbox_todo_forward": "Auto-forward PR/Issue events to bound to-do Agent",
@@ -234,5 +246,10 @@
   "orchestration_policy_hint": "Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models.",
   "orchestration_policy_guided": "Guided (default)",
   "orchestration_policy_model_led": "Model-led",
-  "orchestration_policy_unconfirmed": "The assistant did not confirm the task orchestration policy. Reload before trying again."
+  "orchestration_policy_unconfirmed": "The assistant did not confirm the task orchestration policy. Reload before trying again.",
+  "task_workspace_moved_title": "Task Workspace",
+  "task_workspace_moved_label": "Workspace naming, directions & repositories",
+  "task_workspace_moved_hint": "Managed in Settings › Task Workspace.",
+  "task_workspace_enable_label": "Manage in Task Workspace",
+  "task_workspace_enable_hint": "Turn on Task Workspace in Labs to manage naming, directions, repositories, and attention preferences together."
 }

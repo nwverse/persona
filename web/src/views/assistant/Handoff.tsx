@@ -5,7 +5,7 @@
 // only card in the chat (#8237): a turn the model service cut off shows on it too, in place, with why.
 import { createContext, lazy, Suspense } from "react";
 import { openAgent, openTask } from "../../lib/handoff";
-import { startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { startFailureCardLine } from "../../lib/start-failure";
 import { interruption, TODO_STATUS_INFO, type Todo, type TodoAgent } from "../../lib/todos";
 import { ago, stateOf } from "../../lib/format";
@@ -22,6 +22,10 @@ import { t } from "../../i18n";
 // off the cold first screen (src/startup-preload.ts FIRST_SCREEN_BUDGET).
 const LazyHandoffGroup = lazy(() => import("./HandoffGroup").then((m) => ({ default: m.HandoffGroup })));
 const LazyHandoffFeedRunImpl = lazy(() => import("./HandoffGroup").then((m) => ({ default: m.HandoffFeedRun })));
+const LazyInboxForwardGroup = lazy(() => import("./InboxForwardGroup").then((m) => ({ default: m.InboxForwardGroup })));
+const LazyInboxForwardLine = lazy(() => import("./InboxForwardGroup").then((m) => ({ default: m.InboxForwardLine })));
+// The action and its strings load only for a task that has a report.
+const LazyTaskResultStatus = lazy(() => import("./TaskResultStatus").then((m) => ({ default: m.TaskResultStatus })));
 
 /** How the Agent came to the task (a `task` feed item's `wake`): started for it (New), running already when the task
  *  took it over (Already active), or closed and resumed by the hand-off's message (Resumed). A plan can start a new Agent (Started)
@@ -144,6 +148,7 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
   const todoItem = useStore((s) => (todo ? s.todos.find((x) => x.id === todo) : undefined));
+  const result = todoItem?.result_report;
   const closed = Boolean(todoItem?.done_at);
   const linkedAgent = agent ? todoItem?.agents?.find((a) => a.machine_id === agent.mid && a.session_id === agent.sid) : undefined;
   useNow(60_000, Boolean(agent)); // "last active" moves on by the minute
@@ -226,7 +231,7 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
             </span>
           )}
         </span>
-        <span className="flex min-w-0 items-center gap-1.5">{meta}</span>
+        {!result && <span className="flex min-w-0 items-center gap-1.5">{meta}</span>}
         {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
       </span>
       {interactive && (
@@ -240,16 +245,27 @@ export function HandoffCard({ handoff }: { handoff: Handoff }) {
   const look = "flex w-full min-w-0 items-center gap-3 rounded-card bg-surface p-3 text-left shadow-card sm:gap-3.5 sm:p-4";
   const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
-  return (
+  const card = (
     <button
       type="button"
       {...data}
       title={agent ? `${title} · ${shortSessionId(agent.sid)}` : title}
       onClick={open}
-      className={cx(look, "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
+      className={cx(look, result && "shadow-none", "group card-interactive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-canvas")}
     >
       {body}
     </button>
+  );
+  if (!result || !todoItem) return card;
+  return (
+    <div data-task-result-surface="card" className="min-w-0 rounded-card bg-surface shadow-card">
+      {card}
+      <div className="px-3 pb-3 pl-14 sm:pl-16">
+        <Suspense fallback={result.reason && <span className="text-label text-ink-2">{result.reason}</span>}>
+          <LazyTaskResultStatus todo={todoItem} />
+        </Suspense>
+      </div>
+    </div>
   );
 }
 
@@ -293,12 +309,23 @@ export function planTaskTodo(plan: TaskPlan, i: number, todos: Todo[]): string |
   return bare.length === 1 && made.length === 1 ? made[0]!.id : undefined;
 }
 
-export type GroupedDisplayLine = DisplayLine | { kind: "handoff_run"; id: string; items: FeedItem[] };
+export type GroupedDisplayLine =
+  | DisplayLine
+  | { kind: "handoff_run"; id: string; items: FeedItem[] }
+  | { kind: "inbox_forward_run"; id: string; items: FeedItem[] };
 
 const isHandoffFeedKind = (item: FeedItem) => item.kind === "plan" || item.kind === "task";
 
-/** Coalesces 2+ consecutive `plan` / `task` feed lines (with no intervening messages, day lines, or other feed items)
- *  into a single hand-off run so back-to-back single-task dispatches collapse cleanly when 3+ cards accumulate. */
+/** Whether a feed item is an inbox auto-forward audit notice (`recordTodoForwardAudit`, `todo_forward_status`). */
+export function isInboxAutoForward(item: FeedItem): boolean {
+  if (!sentByPersona(item)) return false;
+  if (field(item, "todo_forward_status")) return true;
+  const text = field(item, "text") ?? "";
+  return text.startsWith("Inbox auto-forward (");
+}
+
+/** Coalesces 2+ consecutive `plan` / `task` feed lines into a hand-off run, and 2+ consecutive inbox auto-forward
+ *  audit notices into a single collapsible summary run (with no intervening messages, day lines, or other feed items). */
 export function groupAssistantLines(lines: readonly DisplayLine[]): GroupedDisplayLine[] {
   const out: GroupedDisplayLine[] = [];
   let i = 0;
@@ -321,6 +348,23 @@ export function groupAssistantLines(lines: readonly DisplayLine[]): GroupedDispl
         continue;
       }
     }
+    if (cur.kind === "feed" && isInboxAutoForward(cur.item)) {
+      let j = i + 1;
+      while (j < lines.length) {
+        const next = lines[j]!;
+        if (next.kind === "feed" && isInboxAutoForward(next.item)) j++;
+        else break;
+      }
+      if (j - i >= 2) {
+        out.push({
+          kind: "inbox_forward_run",
+          id: cur.id,
+          items: lines.slice(i, j).map((d) => (d as Extract<DisplayLine, { kind: "feed" }>).item),
+        });
+        i = j;
+        continue;
+      }
+    }
     out.push(cur);
     i++;
   }
@@ -331,6 +375,22 @@ export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedIte
   return (
     <Suspense fallback={null}>
       <LazyHandoffFeedRunImpl items={items} renderOther={renderOther} />
+    </Suspense>
+  );
+}
+
+export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
+  return (
+    <Suspense fallback={null}>
+      <LazyInboxForwardGroup items={items} groupKey={items[0]?.id} />
+    </Suspense>
+  );
+}
+
+export function InboxForwardFeedLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
+  return (
+    <Suspense fallback={null}>
+      <LazyInboxForwardLine item={item} title={title} onOpenTask={onOpenTask} />
     </Suspense>
   );
 }

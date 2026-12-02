@@ -75,7 +75,8 @@ private fun SettingsContent(
     val pageState = rememberSaveable(initialPage) { mutableStateOf(settingsPageFromInitialPage(initialPage)?.toInitialPage() ?: initialPage) }
     var page by pageState
     val searchQueryState = rememberSaveable { mutableStateOf("") }
-    var parents by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    val parentsState = rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var parents by parentsState
     val purposeManagerState = rememberSaveable(initialPage) { mutableStateOf<String?>(null) }
     var purposeManager by purposeManagerState
     val purposeState = rememberSaveable(initialPage) { mutableStateOf<String?>(null) }
@@ -208,11 +209,11 @@ private fun SettingsContent(
     // so the tab badge and the Extensions page stay current. Cards load only on the Extensions page when a tap can open them.
     val slots = services.extensionSlots.takeUnless { services.demo }
     val slotsState = slots?.state?.collectAsState()?.value ?: ExtensionSlotsState()
-    val slotCards = if (page == "plugins" && onNavigate != null) {
+    val slotCards = if ((page == "plugins" || page == "integrations") && onNavigate != null) {
         rememberExtensionCards(slots, onOpen = { onNavigate(it) }, onSettings = { id -> onNavigate(ExtensionRoute(id, manager = owner)) })
     } else emptyList()
     LaunchedEffect(slots, page, connection) {
-        if (slots != null && (page == "settings" || page == "plugins") && connection == ConnectionState.Online) slots.load()
+        if (slots != null && (page == "settings" || page == "plugins" || page == "integrations") && connection == ConnectionState.Online) slots.load()
     }
     // The hub's Lark module (#15995): read here once, and handed to the list, the channel's page and the bot's page.
     val larkBot = rememberLarkBotEntry()
@@ -361,7 +362,8 @@ private fun SettingsContent(
         inboxSources = inboxSources, channelsAvailable = channelsAvailable, channelListState = channelListState,
         knowledgeSelection = knowledgeSelection, knowledgeSelectionAvailable = knowledgeSelectionAvailable,
         translationValue = translationValue, hubUpdateStatusState = hubUpdateStatusState,
-        slotsState = slotsState, slotCards = slotCards, detailKey = detailKey,
+        slots = slots, slotsState = slotsState, slotCards = slotCards, phoneOn = phoneOn, onPhoneData = onPhoneData,
+        parentsState = parentsState, detailKey = detailKey,
         back = back, openPage = ::open, openDiagnosticsExport = {
             if (onBack == null) {
                 parents = parents + page
@@ -447,8 +449,12 @@ private fun SettingsPageContent(
     knowledgeSelectionAvailable: Boolean,
     translationValue: String?,
     hubUpdateStatusState: MutableState<HubUpdateStatus?>,
+    slots: ExtensionSlots?,
     slotsState: ExtensionSlotsState,
     slotCards: List<ExtensionCardSlot>,
+    phoneOn: Int,
+    onPhoneData: (() -> Unit)?,
+    parentsState: MutableState<List<String>>,
     detailKey: androidx.navigation3.runtime.NavKey?,
     back: () -> Unit,
     openPage: (SettingsPage) -> Unit,
@@ -461,6 +467,7 @@ private fun SettingsPageContent(
     onExitDemo: (() -> Unit)?,
 ): String {
     var page by pageState
+    var parents by parentsState
     var searchQuery by searchQueryState
     var purposeManager by purposeManagerState
     var purpose by purposeState
@@ -494,6 +501,49 @@ private fun SettingsPageContent(
     // The first group's pages while the current assistant is offline (several assistants): what it has can't be read or
     // changed now, so they say so, as its inbox and to-dos do, rather than look empty or failed (docs/assistant/managers.md).
     if (assistant.offline != null && isAssistantSettingsPage(page)) AssistantOfflinePage(page, assistant, back) else when (page) {
+        "integrations" -> IntegrationsPage(
+            services = services,
+            mine = mine,
+            assistant = assistant,
+            owner = owner,
+            channelService = channelService,
+            mailAccess = mailAccess,
+            channelsAvailable = channelsAvailable,
+            extensionsAvailable = extensionsAvailable,
+            inboxSources = inboxSources,
+            phonePermissionsOn = phoneOn,
+            connection = connection,
+            slots = slots,
+            slotsState = slotsState,
+            slotCards = slotCards,
+            detailKey = detailKey,
+            onBack = back,
+            onOpenDestination = { dest ->
+                when (dest) {
+                    is IntegrationDestination.Channel -> onNavigate?.invoke(persona.core.navigation.ChannelRoute(dest.channelId)) ?: run {
+                        channel = dest.channelId
+                        open(SettingsPage.Channels)
+                    }
+                    is IntegrationDestination.MarketExtension ->
+                        onNavigate?.invoke(persona.core.navigation.ExtensionCatalogRoute(dest.marketId, dest.extensionId, manager = dest.manager))
+                    is IntegrationDestination.Extension -> onNavigate?.invoke(ExtensionRoute(dest.extensionId, manager = dest.manager)) ?: run {
+                        extension = dest.extensionId
+                        extensionManager = dest.manager
+                        open(SettingsPage.Extensions)
+                    }
+                    is IntegrationDestination.Connector -> onNavigate?.invoke(persona.core.navigation.ConnectorRoute(dest.connectorId, dest.manager)) ?: run {
+                        parents = parents + page
+                        connectorManager = dest.manager
+                        page = "connector/${dest.connectorId}"
+                    }
+                    is IntegrationDestination.Page ->
+                        if (dest.page == SettingsPage.PhoneData && onNavigate == null && onPhoneData != null) onPhoneData()
+                        else open(dest.page)
+                }
+            },
+            onNavigate = onNavigate,
+            onOpenPage = ::open,
+        )
         "connectors" -> JListPage(title = stringResource(R.string.settings_section_connectors), onBack = back, content = connectorItems)
         "pair" -> PairingScreen(services.pairing, services.sessions, onReady = back,
             onDiagnostics = { pairingDiagnostics = true }, diagnostics = services.diagnostics, onBack = back,
@@ -639,6 +689,7 @@ private fun SettingsPageContent(
         "diag" -> DiagnosticsScreen(services, onBack = back, onPairing = { open(SettingsPage.Pairing) }, footer = deviceFeedback)
         "general" -> GeneralSettingsPage(services, translationValue, updateValue, detailKey, ::open, back, deviceFeedback)
         "advanced" -> AdvancedSettingsPage(services, detailKey, ::open, back, deviceFeedback)
+        "labs" -> LabsPage(services, assistant, connection, onBack = back, footer = deviceFeedback)
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             item { deviceFeedback() }
@@ -998,6 +1049,7 @@ private fun AssistantOfflinePage(page: String, assistant: persona.core.contracts
         SettingsPage.ModelConfig -> R.string.settings_home_models
         SettingsPage.AgentSettings -> R.string.settings_home_agents
         SettingsPage.Triage -> R.string.settings_triage_title
+        SettingsPage.Integrations -> R.string.settings_home_integrations
         SettingsPage.Extensions -> R.string.settings_section_extensions
         SettingsPage.Channels -> R.string.settings_src_channels_title
         SettingsPage.ClaudeCode -> R.string.settings_row_claude

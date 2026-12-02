@@ -59,7 +59,7 @@ export function ReviewFileTree({ files, activePath, query, onQueryChange, viewed
             role="treeitem"
             aria-expanded={open}
             onClick={() => toggleFolder(node.path)}
-            className="flex h-7 w-full items-center gap-1.5 pr-2.5 text-left text-[12.5px] whitespace-nowrap text-ink-2 transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11"
+            className="flex h-7 w-full items-center gap-1.5 pr-2.5 text-left text-tree-row whitespace-nowrap text-ink-2 transition-colors hover:bg-hover [@media(pointer:coarse)]:min-h-11"
             style={{ paddingLeft }}
           >
             <Icon name="chevronRight" size={11} stroke={2.2} className={cx("shrink-0 text-ink-3 transition-transform duration-150", open && "rotate-90")} />
@@ -80,7 +80,7 @@ export function ReviewFileTree({ files, activePath, query, onQueryChange, viewed
         <div
           key={`file:${node.path}`}
           className={cx(
-            "flex h-7 items-center gap-1 pr-2.5 text-[12.5px] whitespace-nowrap transition-colors [@media(pointer:coarse)]:min-h-11",
+            "flex h-7 items-center gap-1 pr-2.5 text-tree-row whitespace-nowrap transition-colors [@media(pointer:coarse)]:min-h-11",
             isActive && "bg-accent-tint",
           )}
           style={{ paddingLeft: paddingLeft + 17 }}
@@ -94,12 +94,12 @@ export function ReviewFileTree({ files, activePath, query, onQueryChange, viewed
           >
             <Icon name="read" size={13} className="shrink-0 text-ink-3" />
             <span className={cx("min-w-0 flex-1 truncate", (entry.status === "deleted" || isViewed) && "text-ink-3", entry.status === "deleted" && "line-through")}>{node.name}</span>
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums">
+            <span className="shrink-0 font-mono text-submeta tabular-nums">
               <span className="text-green">+{entry.additions ?? 0}</span>
               <span className="ml-1 text-red">−{entry.deletions ?? 0}</span>
             </span>
             {mark && (
-              <span className={cx("w-3 shrink-0 text-center font-mono text-[10.5px] font-semibold", STATUS_CLASS[mark.tone])} aria-label={entry.status}>
+              <span className={cx("w-3 shrink-0 text-center font-mono text-submeta font-semibold", STATUS_CLASS[mark.tone])} aria-label={entry.status}>
                 {mark.letter}
               </span>
             )}
@@ -139,7 +139,7 @@ export function ReviewFileTree({ files, activePath, query, onQueryChange, viewed
             placeholder={t("review.filter_files")}
             aria-label={t("review.filter_files")}
             spellCheck={false}
-            className="h-7 w-full rounded-control bg-field pr-7 pl-7 text-[12px] text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+            className="h-7 w-full rounded-control bg-field pr-7 pl-7 text-label text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)]"
           />
           {query && (
             <button
@@ -156,7 +156,7 @@ export function ReviewFileTree({ files, activePath, query, onQueryChange, viewed
       </div>
       <div role="tree" aria-label={t("review.files_label")} className="scrollbar-thin min-h-0 flex-1 overflow-auto py-1.5">
         {rows}
-        {!rows.length && <p className="px-3 py-3 text-center text-[12px] text-ink-3">{t("review.no_match")}</p>}
+        {!rows.length && <p className="px-3 py-3 text-center text-label text-ink-3">{t("review.no_match")}</p>}
       </div>
     </div>
   );

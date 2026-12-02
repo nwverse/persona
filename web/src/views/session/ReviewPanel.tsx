@@ -12,7 +12,6 @@ import type { UIAction, UIActionResult, UIItem, UIView } from "../../lib/extensi
 import type { FileContent, GitCommit } from "../../lib/files";
 import { splitLines } from "../../lib/files";
 import { shortPath } from "../../lib/format";
-import { REVIEW_SINGLE_FILE_KEY, REVIEW_TREE_OPEN_KEY, REVIEW_TREE_WIDTH_KEY } from "../../lib/layout";
 import { whenComposer } from "../../lib/links";
 import { openPanel, type ReviewSpot } from "../../lib/panel";
 import { relativeTo } from "../../lib/comments";
@@ -34,7 +33,13 @@ import { PanelHeader } from "../../ui/PanelHeader";
 import { Empty, Segmented } from "./files/parts";
 import { fileURL } from "./files/FileView";
 import { ReviewFileTree } from "./ReviewFileTree";
-import { filterReviewFiles, reviewFileKeyStep } from "./review-file-tree";
+import {
+  filterReviewFiles,
+  REVIEW_SINGLE_FILE_KEY,
+  REVIEW_TREE_OPEN_KEY,
+  REVIEW_TREE_WIDTH_KEY,
+  reviewFileKeyStep,
+} from "./review-file-tree";
 import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
 import { useMedia } from "../../ui/media-query";
 
@@ -612,7 +617,8 @@ function ReviewWorkspace({
       )}
       <div ref={contentRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
         <div className={cx("@container flex flex-col gap-3 px-3 pt-3 pb-4 transition-opacity", loading && "opacity-60")} data-review-files="">
-          <div className="flex flex-wrap items-center gap-2">
+          <ReviewToolbar view={view} onHelp={onHelp} />
+          <div className="flex flex-wrap items-center gap-2 text-tree-row">
             <button
               type="button"
               role="switch"
@@ -629,15 +635,12 @@ function ReviewWorkspace({
                 <button type="button" aria-label={t("review.previous_file")} onClick={() => onStepFile(-1)} disabled={activeIndex <= 0} className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover disabled:text-ink-3">
                   <Icon name="chevronLeft" size={14} />
                 </button>
-                <span className="min-w-[4.5ch] text-center text-[12.5px] text-ink-2 tabular-nums">{Math.max(0, activeIndex + 1)} / {treeProps.files.length}</span>
+                <span className="min-w-[4.5ch] text-center text-tree-row text-ink-2 tabular-nums">{Math.max(0, activeIndex + 1)} / {treeProps.files.length}</span>
                 <button type="button" aria-label={t("review.next_file")} onClick={() => onStepFile(1)} disabled={activeIndex < 0 || activeIndex >= treeProps.files.length - 1} className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover disabled:text-ink-3">
                   <Icon name="chevronRight" size={14} />
                 </button>
               </div>
             )}
-            <div className="min-w-0 flex-1">
-              <ReviewToolbar view={view} onHelp={onHelp} />
-            </div>
           </div>
           {readOnly && <p className="rounded-control bg-field px-3 py-2 text-[12px] text-ink-3">{t("review.read_only")}</p>}
           {truncated && <p className="rounded-control bg-orange-tint px-3 py-2 text-[12px] text-orange">{t("review.truncated", { count: truncatedCount })}</p>}

@@ -178,14 +178,87 @@ test('keepSeenUnread keptSeenCount counts only kept seen rows and clearFilterKep
   assert.equal(workspace.keptSeenCount, 0);
   assert.deepEqual(workspace.visibleRows().map((r) => r.id), ['u1', 'u2']);
 
-  // Mark u1 seen while viewing unread: u1 stays visible and keptSeenCount becomes 1
+  // Mark u1 seen while viewing unread: u1 stays in place inside state/done (ahead of older u2) and keptSeenCount becomes 1
   client.sessions = [sessionRow('u1', 'idle', '2026-11-26T05:00:00Z'), u2];
   workspace.update(client);
   assert.equal(workspace.keptSeenCount, 1);
-  assert.deepEqual(workspace.visibleRows().map((r) => [r.id, r.state]), [['u2', 'unread'], ['u1', 'idle']]);
+  assert.equal(workspace.heldSeenCount, 1);
+  assert.deepEqual(workspace.groups.map((g) => g.id), ['state/done']);
+  assert.deepEqual(workspace.groups[0].heldSeenIds, ['work|m1|u1']);
+  assert.deepEqual(workspace.visibleRows().map((r) => [r.id, r.state]), [['u1', 'idle'], ['u2', 'unread']]);
 
-  // Clear seen removes u1 and drops keptSeenCount back to 0 while keeping u2
+  // Clear seen removes u1 and drops keptSeenCount/heldSeenCount back to 0 while keeping u2
   workspace.clearFilterKept();
   assert.equal(workspace.keptSeenCount, 0);
+  assert.equal(workspace.heldSeenCount, 0);
   assert.deepEqual(workspace.visibleRows().map((r) => r.id), ['u2']);
+});
+
+test('opening an Unread or Just finished row holds it in place across freeze rebuilds until pull-to-refresh or Clear seen (#12583)', async () => {
+  const u1 = sessionRow('u1', 'unread', '2026-11-26T05:00:00Z');
+  const u2 = sessionRow('u2', 'unread', '2026-11-26T04:59:00Z');
+  const seenBefore = sessionRow('old', 'idle', '2026-11-26T05:05:00Z');
+  const { client } = makeFixture([u1, u2, seenBefore]);
+  const workspace = createAgentWorkspace();
+  await workspace.open(client);
+
+  assert.deepEqual(workspace.groups.map((g) => g.id), ['state/done', 'state/idle']);
+  assert.deepEqual(workspace.visibleRows().map((r) => r.id), ['u1', 'u2']);
+
+  // Tap u1 to open its chat: selectRow holds it in seenThisVisit, entering detail freezes, optimistic seen marks it idle.
+  workspace.selectRow(u1);
+  workspace.setReadingDetail(true);
+  client.sessions = [sessionRow('u1', 'idle', '2026-11-26T05:00:00Z'), u2, seenBefore];
+  workspace.update(client, true);
+  assert.deepEqual(workspace.visibleRows().map((r) => [r.id, r.state]), [['u1', 'idle'], ['u2', 'unread']]);
+  assert.equal(workspace.heldSeenCount, 1);
+  assert.equal(workspace.clearSeenCount(), 1);
+
+  // Returning from chat keeps u1 in place in state/done (drawn as Seen, excluded from unreadShownRows) until refresh.
+  workspace.setReadingDetail(false);
+  assert.deepEqual(workspace.groups.map((g) => g.id), ['state/done', 'state/idle']);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => [r.id, r.state]), [['u1', 'idle'], ['u2', 'unread']]);
+  assert.deepEqual(workspace.groups[0].heldSeenIds, ['work|m1|u1']);
+  assert.deepEqual(workspace.unreadShownRows.map((r) => r.id), ['u2']);
+
+  // Pull-to-refresh releases visit-held rows so u1 folds into state/idle.
+  await workspace.refresh(client);
+  assert.equal(workspace.heldSeenCount, 0);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => r.id), ['u2']);
+  assert.deepEqual(workspace.groups[0].heldSeenIds, []);
+
+  // Opening a Just finished row holds it as just_finished (rank 22, behind unread rank 20), not Unread.
+  const jf = ResourceRow.from({
+    session_id: 'jf1', machine_id: 'm1', manager: 'work', title: 'Just finished',
+    cwd: '/repo', repo_root: '/repo', pane_id: 'herdr:pane-jf1', worktree: '/repo', branch: 'main',
+    status: 'done', state: 'idle', work: { phase: 'done', just_finished: true }, updated_at: '2026-11-26T05:10:00Z'
+  }, 'session');
+  client.sessions = [jf, u2];
+  workspace.update(client);
+  workspace.selectRow(jf);
+  client.sessions = [sessionRow('jf1', 'idle', '2026-11-26T05:10:00Z'), u2];
+  workspace.update(client);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => r.id), ['u2', 'jf1'], 'opened Just finished stays behind Unread (rank 22 > 20)');
+  assert.deepEqual(workspace.groups[0].heldSeenIds, ['work|m1|jf1']);
+
+  // A view-derived Unread row (phase: done, reason: unseen) whose legacy state is idle is still recognized and held on open.
+  const viewUnread = ResourceRow.from({
+    session_id: 'vu1', machine_id: 'm1', manager: 'work', title: 'View Unread',
+    cwd: '/repo', repo_root: '/repo', pane_id: 'herdr:pane-vu1', worktree: '/repo', branch: 'main',
+    status: 'done', state: 'idle', view: { phase: 'done', reason: { kind: 'unseen' }, rank: 20 },
+    updated_at: '2026-11-26T05:15:00Z'
+  }, 'session');
+  client.sessions = [viewUnread, u2];
+  workspace.update(client);
+  workspace.selectRow(viewUnread);
+  const viewSeen = ResourceRow.from({
+    session_id: 'vu1', machine_id: 'm1', manager: 'work', title: 'View Unread',
+    cwd: '/repo', repo_root: '/repo', pane_id: 'herdr:pane-vu1', worktree: '/repo', branch: 'main',
+    status: 'idle', state: 'idle', view: { phase: 'idle', reason: { kind: 'seen' }, rank: 40 },
+    updated_at: '2026-11-26T05:15:00Z'
+  }, 'session');
+  client.sessions = [viewSeen, u2];
+  workspace.update(client);
+  assert.deepEqual(workspace.groups[0].rows.map((r) => r.id), ['vu1', 'u2']);
+  assert.ok(workspace.groups[0].heldSeenIds.includes('work|m1|vu1'));
 });

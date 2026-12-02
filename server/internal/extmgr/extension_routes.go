@@ -78,13 +78,24 @@ type ExtensionSecretView struct {
 	Reference *SecretReferenceView `json:"reference,omitempty"`
 }
 
+func (ps *extensions) detailSnapshot(ctx context.Context, id string) (ExtensionDetail, bool) {
+	p := ps.reg.Snapshot(id)
+	if p == nil {
+		return ExtensionDetail{}, false
+	}
+	return ps.detail(ctx, p), true
+}
+
 // switched is the detail a switch answers, with what did not follow it (switchExtension).
-func (ps *extensions) switched(ctx context.Context, id string, warnings []string) ExtensionDetail {
-	d := ps.detail(ctx, ps.reg.Snapshot(id))
+func (ps *extensions) switched(ctx context.Context, id string, warnings []string) (ExtensionDetail, bool) {
+	d, ok := ps.detailSnapshot(ctx, id)
+	if !ok {
+		return ExtensionDetail{}, false
+	}
 	if len(warnings) > 0 {
 		d.Warnings = append(slices.Clone(d.Warnings), warnings...)
 	}
-	return d
+	return d, true
 }
 
 func entryNetworkForm(form *extension.Schema, m *extension.Manifest) *extension.Schema {
@@ -309,7 +320,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			}
 			var p *extension.Extension
 			if ps() != nil {
-				p = ps().reg.Get(r.PathValue("id"))
+				p = ps().reg.Snapshot(r.PathValue("id"))
 			}
 			if p == nil {
 				writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
@@ -370,14 +381,24 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		if !ok {
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().switched(r.Context(), p.Record.ID, warnings)))
+		d, ok := ps().switched(r.Context(), p.Record.ID, warnings)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/restart", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		if err := ps().restart(r.Context(), p, actor(r)); err != nil {
 			writeExtensionResponseError(w, r, http.StatusConflict, "disabled", err)
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Snapshot(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	api.HandleFunc("PUT /api/v1/extensions/{id}/-/config", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		var in struct {
@@ -508,7 +529,12 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, code, err)
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Get(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	// An Always rule of a hand-off of the provider's values (secret_handoff_rules.go): removed, the next hand-off asks.
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/handoff-rules/{rule}", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
@@ -522,14 +548,24 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		h.logf("plugin %s: hand-off rule %s removed by %s", p.Record.ID, r.PathValue("rule"), actor(r)) // a rule's id: hex
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Get(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/secrets/{name}", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		if err := ps().reg.DeleteSecret(r.Context(), p.Record.ID, r.PathValue("name"), actor(r)); err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "invalid_secret", err)
 			return
 		}
-		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Get(p.Record.ID))))
+		d, ok := ps().detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
 
 	api.HandleFunc("POST /api/v1/extensions/-/preview", owner(func(w http.ResponseWriter, r *http.Request) {
@@ -683,7 +719,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 // listCtx is list with the request's context (for what needs the database).
 func (ps *extensions) listCtx(ctx context.Context) []ExtensionView {
 	out := []ExtensionView{}
-	for _, p := range ps.reg.List() {
+	for _, p := range ps.reg.Snapshots() {
 		out = append(out, ps.view(ctx, p))
 	}
 	return out
