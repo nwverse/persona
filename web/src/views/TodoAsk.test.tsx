@@ -324,7 +324,7 @@ describe("a to-do's page", () => {
     })]);
     expect(host.querySelector('[data-section="parked"]')?.textContent).toContain("上线新登录页");
     expect(host.querySelector('[data-section="done"]')?.textContent ?? "").not.toContain("上线新登录页");
-    expect(host.querySelector("header")?.textContent).toContain("已搁置 1");
+    expect(host.querySelector("header")?.textContent).toContain("等待外部 1");
     expect(host.querySelector("header")?.textContent).toContain("暂无进展 0");
   });
 
