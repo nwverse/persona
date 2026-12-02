@@ -229,6 +229,7 @@ health.archive.read  GET /api/v1/assistant/health/archive/status
 leaders.read         GET /api/v1/assistant/leaders
 machines.read        GET /api/v1/assistant/machine-resources
 -                    GET /api/v1/assistant/memory
+-                    GET /api/v1/assistant/modules
 -                    GET /api/v1/assistant/north-star
 -                    GET /api/v1/assistant/notifications
 -                    GET /api/v1/assistant/organization/snapshot
@@ -1030,6 +1031,7 @@ assistant.dispatch_policy PUT /api/v1/assistant/dispatch-policy
 -                    PUT /api/v1/assistant/health/items
 -                    PUT /api/v1/assistant/history
 -                    PUT /api/v1/assistant/memory/{name}
+-                    PUT /api/v1/assistant/modules
 tasks.schedule       PUT /api/v1/assistant/placement/machine-verdicts
 -                    PUT /api/v1/assistant/places/{id}
 -                    PUT /api/v1/assistant/repositories/{id}
