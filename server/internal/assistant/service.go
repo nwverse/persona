@@ -463,6 +463,7 @@ type Service struct {
 	conversationSwitches conversationSwitchBook    // Assistant conversation batch switches (conversations_switch.go)
 	fleet                fleetBook                 // what comes from the nodes (fleet.go)
 	convAttention        conversationAttentionBook // the main conversation's silent-round unread cache
+	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).

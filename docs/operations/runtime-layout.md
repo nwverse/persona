@@ -137,7 +137,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated per-launcher variants of Assistant shims. |
 | `launcher-settings/` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Merged launcher settings are regenerated on launch by the Node. |
 | `model-settings.key` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
-| `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node. |
+| `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node: versioned plugin directories built from the built-in skills and the extension skills for Agents kept in `agent-plugin/extension-skills` (a round's files wait in `agent-plugin/extension-skills.incoming` until it finishes), which the manager sends again when the computer connects. |
 | `agent-rules.md` | [Node Agent dispatch](../../server/internal/node/agent_dispatch_guard.go) | No | No | Optional instructions for Agent dispatch are configured on the Node. |
 | `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
 | `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |

@@ -408,7 +408,8 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 	s.notifs.mu.Unlock()
 
 	// Merge recent scheduled runs that have no dedicated notification record yet (e.g., historical runs or
-	// runs mirrored directly to a channel), skipping owner/condition skips, ended markers, and dashboard routines.
+	// runs mirrored directly to a channel), skipping owner/condition skips, ended markers, runs that ended as nothing to
+	// report (schedule_quiet.go) and dashboard routines.
 	var runEntries []assistantwire.NotificationRecord
 	if sc, err := s.lockedSchedule(ctx); err == nil {
 		pageTasks := make(map[string]bool)
@@ -419,7 +420,7 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := len(sc.runs) - 1; i >= 0; i-- {
 			run := sc.runs[i]
-			if run.ID == "" || run.OwnerSkipped || run.ConditionSkipped || run.Ended || pageTasks[run.RefID] {
+			if run.ID == "" || run.OwnerSkipped || run.ConditionSkipped || run.Ended || run.Quiet || pageTasks[run.RefID] {
 				continue
 			}
 			if run.SessionID == "" && run.Status != runFailed {

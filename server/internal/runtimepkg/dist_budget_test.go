@@ -157,9 +157,10 @@ import (
 // Claiming Antigravity detached grants, applying the selected post-plan mode and validating elicitation URLs add 371 B (355,443 B -> 355,814 B).
 // Runtime `session.live` push support in runtime-sdk and pure-local Antigravity streaming TPS estimation, tool-phase pause, and transcript step-end calibration (`antigravity/lib/live-tps.js`) add 1,992 B (354,605 B -> 356,597 B).
 // The merged changes measure 358,285 B (3,680 B over the 354,605 B shared baseline).
+// Main measured 359,493 B. Reserving a private Assistant ACP launch directory adds 719 B (360,212 B total).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 358_285
+	const budget = 360_212
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

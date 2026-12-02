@@ -7,6 +7,7 @@ import type { TaskDetailSlotProps } from "../../core/module-host";
 import { getCachedTaskDetail, getCachedTaskList } from "../../features/tasks";
 import { t } from "../../i18n";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
+import { safeWebURL } from "../../lib/format";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import { Icon } from "../../ui/icons";
 import {
@@ -181,11 +182,12 @@ export function TaskWorkspaceDetailContext({
         {context && context.repositories.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5" data-testid="tw-detail-repos">
             <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_repositories")}</span>
-            {context.repositories.map((repo) =>
-              repo.url ? (
+            {context.repositories.map((repo) => {
+              const safeUrl = safeWebURL(repo.url);
+              return safeUrl ? (
                 <a
                   key={repo.id}
-                  href={repo.url}
+                  href={safeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="tw-context-link"
@@ -200,19 +202,20 @@ export function TaskWorkspaceDetailContext({
                   <span className="truncate">{repo.label}</span>
                   {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
                 </span>
-              ),
-            )}
+              );
+            })}
           </div>
         )}
 
         {deliveryLinks.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5" data-testid="tw-detail-delivery">
             <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_delivery_branch")}</span>
-            {deliveryLinks.map((lk) =>
-              lk.url ? (
+            {deliveryLinks.map((lk) => {
+              const safeUrl = safeWebURL(lk.url);
+              return safeUrl ? (
                 <a
                   key={lk.id}
-                  href={lk.url}
+                  href={safeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="tw-context-link"
@@ -226,8 +229,8 @@ export function TaskWorkspaceDetailContext({
                   <span className="truncate">{lk.label?.trim() || lk.external_ref}</span>
                   {lk.delivery_state && <span className="text-ink-3">· {lk.delivery_state}</span>}
                 </span>
-              ),
-            )}
+              );
+            })}
           </div>
         )}
 

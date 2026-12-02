@@ -21,17 +21,20 @@ export interface QuotaLauncher {
 /**
  * Launcher sources whose quota the core endpoint cannot infer a gateway+key for: runtime/bridge launchers (Orca's
  * orca-* synthesized by the Orca bridge), the built-in default Claude, external adapters and the desktop-app
- * launchers. The manager answers these 200 `{unsupported:true}` anyway; the rail skips the request entirely and uses
- * the local subscription-window fallback (localSubscriptionQuota) for plain claude/codex accounts. A launcher that
- * advertises a base_url is always queried: it has a gateway the node can read.
+ * launchers. The rail skips these requests and uses the local subscription-window fallback (localSubscriptionQuota).
+ * A known plain `claude` entry without one of those sources is still queried: its machine snapshot or shell wrapper
+ * may provide cached quota, and the manager answers 200 `{unsupported:true}` when no gateway exists. Before the
+ * launcher list is available, plain `claude` is the common built-in default, so the speculative poll is skipped.
+ * A launcher that advertises a base_url is always queried: it has a gateway the node can read.
  */
 const GATEWAYLESS_QUOTA_SOURCES = new Set(["orca", "builtin", "external", "claude_desktop", "codex_app"]);
 
-/** True when the panel should not poll GET /launchers/{name}/quota for this provider: no gateway can be inferred. */
+/** True when the panel should not poll GET /launchers/{name}/quota for this provider's known gatewayless state. */
 export function quotaFetchSkipped(name: string, launcher?: QuotaLauncher | null): boolean {
   if (launcher?.base_url) return false;
-  if (name === "claude") return true; // the built-in/default Claude launcher (also when its list entry is not loaded yet)
-  return !!launcher?.source && GATEWAYLESS_QUOTA_SOURCES.has(launcher.source);
+  if (launcher?.source && GATEWAYLESS_QUOTA_SOURCES.has(launcher.source)) return true;
+  if (name === "claude" && !launcher) return true;
+  return false;
 }
 
 /** Provider name for matching a local subscription account ("codex" | "claude"), matching unconnectedUsageProviders. */
