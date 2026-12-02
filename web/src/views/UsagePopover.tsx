@@ -1206,7 +1206,7 @@ export function UsagePanel({
         subtitle={hasAnyWindows ? tr("usage.card_sort_subtitle") : (!accounts.length && unconnected.length > 0 ? tr("usage.unconnected_title") : undefined)}
         actions={
           <div className="flex shrink-0 items-center gap-1.5">
-            {(accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity") || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity")) && <QuotaRecheckButton onCheck={async () => { await queryAGYQuota(); await refreshNow(); }} />}
+            {(accounts.some((a) => canonicalUsageProvider(a.provider) === "antigravity") || unconnected.some((p) => canonicalUsageProvider(p.agent ?? "") === "antigravity" || canonicalUsageProvider(p.id) === "antigravity")) && <QuotaRecheckButton onCheck={queryAGYQuota} />}
             {accounts.length > 0 && refreshable && (
               <span data-usage-refresh className="shrink-0">
                 <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />

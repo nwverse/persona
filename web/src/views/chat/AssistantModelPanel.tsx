@@ -7,7 +7,6 @@ import { t } from "../../i18n";
 import { agentName, providerAgent, sessionAgent } from "../../lib/agent-kind";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import { queryAGYQuota } from "../../lib/manual-quota";
-import { refreshUsageWindows } from "../../lib/usage-refresh";
 import { assistantModelHost, assistantPickKey, assistantSetup, ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher, type AssistantChat, type AssistantSetup } from "../../lib/assistant-models";
 import { assistantPanel, assistantPickOf } from "../../lib/assistant-panel";
 import { pickExecutionRoute, pickEffort, pickLauncher, pickModel, pickServiceTier } from "../../lib/assistant-chat";
@@ -661,7 +660,6 @@ function AssistantModelPanelView({
       const manager = chosenManager();
       await queryAGYQuota(mid, provider, manager ?? undefined);
       if (chosenManager() !== manager) throw new DOMException("Superseded", "AbortError");
-      await refreshUsageWindows(() => {});
       await readModels(mid, provider, { purpose: "assistant", again: true, host: assistantModelHost(chat.session, provider) });
     },
     onForget,
