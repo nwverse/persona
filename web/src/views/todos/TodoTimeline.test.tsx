@@ -237,6 +237,58 @@ describe("TodoTimeline", () => {
     expect(section()?.textContent).not.toContain("todo-timeline.entry_closed");
   });
 
+  // The hub shape for a fixed owner reply to a needs-user review (server timeline ownerResponse): an answer entry
+  // carrying only the question and an owner_response line, with no text or choice.
+  const fixedReply = (id: string, response: string, question: string): TodoTimelineEntry => ({
+    id,
+    type: "answer",
+    at: `2026-12-01T09:0${id.slice(-1)}:00Z`,
+    actor: { kind: "owner" },
+    question,
+    line: { key: "owner_response", args: { response } },
+  });
+
+  it("renders all three fixed owner replies from the real answer+owner_response wire shape", async () => {
+    apiMock.mockResolvedValueOnce({
+      rounds: [round("owner", "owner", [
+        fixedReply("1", "decide_yourself", "Should I book the morning train?"),
+        fixedReply("2", "not_what_i_asked", "Which venue did you mean?"),
+        fixedReply("3", "explain_first", "What will this change?"),
+      ])],
+    });
+    await draw();
+
+    const text = section()?.textContent ?? "";
+    expect(text).toContain(t("todo-timeline.response_decide"));
+    expect(text).toContain(t("todo-timeline.response_not_asked"));
+    expect(text).toContain(t("todo-timeline.response_explain"));
+    expect(text).not.toContain(t("todo-timeline.entry_answer"));
+    // The question the fixed reply answered stays visible as the entry's detail line.
+    expect(text).toContain("Should I book the morning train?");
+    expect(rows().map((row) => row.dataset.entryType)).toEqual(["answer", "answer", "answer"]);
+  });
+
+  it("falls back to the generic answer copy for an owner_response line whose response is unknown", async () => {
+    apiMock.mockResolvedValueOnce({
+      rounds: [round("owner", "owner", [fixedReply("1", "a_future_reply", "Old question?")])],
+    });
+    await draw();
+    expect(section()?.textContent).toContain(t("todo-timeline.entry_answer"));
+  });
+
+  it("keeps the ordinary answer rendering for answer entries that carry text or a choice", async () => {
+    const withText = entry("1", "answer", "Book the morning train");
+    const withChoice: TodoTimelineEntry = { ...entry("2", "answer"), choice: "The larger one" };
+    const bare = entry("3", "answer");
+    apiMock.mockResolvedValueOnce({ rounds: [round("answers", "owner", [withText, withChoice, bare])] });
+    await draw();
+
+    const text = section()?.textContent ?? "";
+    expect(text).toContain("Book the morning train");
+    expect(text).toContain("The larger one");
+    expect(text).toContain(t("todo-timeline.entry_answer"));
+  });
+
   it("keeps en, zh-Hans and ja complete and out of the startup namespace list", async () => {
     const [en, zh, ja, startup] = await Promise.all([
       import("../../i18n/locales/en/todo-timeline.json"),

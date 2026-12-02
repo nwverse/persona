@@ -12,6 +12,16 @@ const KNOWN_TYPES: readonly TodoTimelineEntry["type"][] = [
 ];
 
 function entryText(entry: TodoTimelineEntry): string {
+  // A fixed owner reply to a needs-user review (server timeline ownerResponse) is an answer entry with only the
+  // question and an owner_response line, no text or choice: handle the line before the generic answer fallback or
+  // its localized copy never renders.
+  if (entry.line?.key === "owner_response") {
+    const response = entry.line.args?.response;
+    if (response === "decide_yourself") return t("todo-timeline.response_decide");
+    if (response === "not_what_i_asked") return t("todo-timeline.response_not_asked");
+    if (response === "explain_first") return t("todo-timeline.response_explain");
+    return entry.choice || entry.text || t("todo-timeline.entry_answer");
+  }
   if (entry.type === "answer") return entry.choice || entry.text || t("todo-timeline.entry_answer");
   if (entry.text) return entry.text;
   const args = entry.line?.args ?? {};
@@ -42,11 +52,6 @@ function entryText(entry: TodoTimelineEntry): string {
       if (args.kind === "done") return t("todo-timeline.report_done");
       return t("todo-timeline.entry_report");
     case "answered_by_persona": return args.answer || t("todo-timeline.answered_by_persona");
-    case "owner_response":
-      if (args.response === "decide_yourself") return t("todo-timeline.response_decide");
-      if (args.response === "not_what_i_asked") return t("todo-timeline.response_not_asked");
-      if (args.response === "explain_first") return t("todo-timeline.response_explain");
-      return t("todo-timeline.entry_answer");
   }
   if (entry.choice) return entry.choice;
   return t(`todo-timeline.entry_${entry.type}`);

@@ -1036,7 +1036,11 @@ export function TodoDetail({
         </Suspense>
       )}
       <LatestReport todo={todo} />
-      <TodoTimeline todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} />
+      {/* Local boundary so the timeline's on-demand chunk never suspends the route-level page fallback while the
+          detail is already open. */}
+      <Suspense fallback={null}>
+        <TodoTimeline todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} />
+      </Suspense>
 
       {/* Code task stages from the hub. Its PR link is not drawn again here: the repository links below are the one
           place a task's issues and PRs are shown (legacy ones included). */}
