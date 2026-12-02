@@ -1,16 +1,21 @@
 // The Meetings page (/meetings, docs/web/web.md "Meetings"): the iPhone's Meetings page on the web. A quick start (the
 // meeting's name, where its sound comes from, who transcribes) with Start Meeting at its foot, the meeting being
 // recorded while one is, and the meetings so far. A web recording transcribes on the hub only (the owner's decision):
-// the page says so before the first one, and says why when the hub can't.
+// the page says so before the first one, and says why when the hub can't. Above it, a meeting this browser did not finish
+// (a tab closed, the hub out of reach at the end) is being finished, or how that went (recorder.ts finishKeptMeetings).
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
 import { api } from "../../../lib/api";
 import type { KBEntry, KBList } from "../../../lib/kb";
 import { navigate } from "../../../lib/router";
-import { Button, cx, Dialog, Menu, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
+import { Button, cx, Dialog, Menu, Spinner, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { DictationWave } from "../../../views/chat/DictationWave";
-import { bookmark, clearRecording, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording, type MeetingSource, type Recording } from "./recorder";
+import { durationLabel } from "../recording-view";
+import {
+  bookmark, clearRecording, dismissFinishing, finishingMeetings, finishKeptMeetings, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording,
+  type Finishing, type MeetingSource, type Recording,
+} from "./recorder";
 import { liveClock, sourceSupport } from "./meeting-parts";
 
 const SOURCE_KEY = "persona.meetings.source";
@@ -30,6 +35,7 @@ function storedSource(): MeetingSource {
 
 export function MeetingsPage() {
   const rec = useRecording();
+  useEffect(() => void finishKeptMeetings(), []);
   const live = rec && (rec.phase === "starting" || rec.phase === "recording" || rec.phase === "paused");
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -38,10 +44,41 @@ export function MeetingsPage() {
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-xl flex-col gap-4 px-4 py-5">
+          <FinishingNotices />
           {live ? <LiveMeeting rec={rec} /> : rec && rec.phase !== "failed" ? <EndedMeeting rec={rec} /> : <QuickStart failed={rec?.phase === "failed" ? rec.error : null} />}
           <MeetingList />
         </div>
       </div>
+    </div>
+  );
+}
+
+/** The meetings this browser is finishing, or finished: sending, waiting for the hub, sent, or too late (said once). */
+function FinishingNotices() {
+  const list = useSyncExternalStore(subscribeRecording, finishingMeetings, finishingMeetings);
+  if (!list.length) return null;
+  return (
+    <section data-testid="meeting-finishing" className="flex flex-col gap-2">
+      {list.map((f) => (
+        <FinishingRow key={f.id} f={f} />
+      ))}
+    </section>
+  );
+}
+
+function FinishingRow({ f }: { f: Finishing }) {
+  const words = t(`recording.meet_kept_${f.state}`, { name: f.title || t("recording.meet_meeting_now"), duration: durationLabel(f.seconds) });
+  return (
+    <div data-state={f.state} role={f.state === "too_late" ? "alert" : "status"} className="flex items-center gap-2.5 rounded-card bg-surface px-3 py-2.5 text-meta text-ink shadow-card">
+      <span className={cx("flex size-5 shrink-0 items-center justify-center", f.state === "sent" ? "text-green" : f.state === "too_late" ? "text-orange" : "text-ink-3")}>
+        {f.state === "sending" ? <Spinner size={14} /> : <Icon name={f.state === "sent" ? "check" : f.state === "too_late" ? "warning" : "cloud"} size={15} stroke={2} />}
+      </span>
+      <span className="min-w-0 flex-1">{words}</span>
+      {(f.state === "sent" || f.state === "too_late") && (
+        <button type="button" onClick={() => dismissFinishing(f.id)} aria-label={t("recording.meet_kept_dismiss")} title={t("recording.meet_kept_dismiss")} className="flex size-7 shrink-0 items-center justify-center rounded-full text-ink-3 hover:bg-hover">
+          <Icon name="x" size={13} stroke={2.2} />
+        </button>
+      )}
     </div>
   );
 }
