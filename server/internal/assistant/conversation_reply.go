@@ -193,7 +193,7 @@ func conversationReplyUnquoted(line string) string {
 
 func (s *Service) conversationReplyReminder(machine, sid, language string) string {
 	e, ok := s.workEntry([2]string{machine, sid})
-	if !ok || e.Work.By != conversationReplyBy {
+	if !ok || e.Work.By != conversationReplyBy || e.InteractionID == "" || e.Work.Deferred {
 		return ""
 	}
 	return prompts.RenderConversationReplyReminder(language)

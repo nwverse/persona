@@ -76,6 +76,9 @@ func TestConversationReplyFallbackLifecycle(t *testing.T) {
 	if len(s.workCards()) != 0 {
 		t.Fatal("user reply did not withdraw fallback")
 	}
+	if got := s.conversationReplyReminder("box", "lead", "en"); got != "" {
+		t.Fatalf("answered fallback still prompts for a card: %s", got)
+	}
 	s.conversationReplySettled(ctx, "box", "lead")
 	if len(s.workCards()) != 0 {
 		t.Fatal("old transcript resurrected a replied question")
@@ -114,6 +117,9 @@ func TestConversationReplyReplacementAndRestart(t *testing.T) {
 	}
 	if len(s.workCards()) != 0 {
 		t.Fatal("replacement ask_user did not remove fallback")
+	}
+	if got := s.conversationReplyReminder("box", "lead", "en"); got != "" {
+		t.Fatalf("replaced fallback still prompts for a card: %s", got)
 	}
 	if len(s.pendingQuestions()) != 1 {
 		t.Fatal("replacement card missing")
@@ -246,5 +252,39 @@ func TestConversationReplyRelayPreservesButNativeUserClears(t *testing.T) {
 	}
 	if e := entryOf(t, s, ref.SessionID); e.InteractionID != "" || !e.Work.Deferred {
 		t.Fatalf("native withdrawal was not recorded: %+v", e)
+	}
+}
+
+func TestConversationReplyReminderRequiresActiveFallbackAfterRestart(t *testing.T) {
+	for _, withdrawn := range []string{"answered", "missing interaction", "deferred"} {
+		t.Run(withdrawn, func(t *testing.T) {
+			_, f := conversationReplyRig(t)
+			st := &workMemStore{}
+			s := newServiceOn(t, f, st)
+			ctx := context.Background()
+			s.conversationReplySettled(ctx, "box", "lead")
+			if s.conversationReplyReminder("box", "lead", "en") == "" {
+				t.Fatal("active fallback has no reminder")
+			}
+			switch withdrawn {
+			case "answered":
+				s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "lead"})
+			default:
+				e := entryOf(t, s, "lead")
+				if withdrawn == "missing interaction" {
+					e.InteractionID = ""
+				} else {
+					e.Work.Deferred = true
+				}
+				s.putWork(ctx, e)
+			}
+			restarted := newServiceOn(t, f, st)
+			if !restarted.loadWork(ctx) {
+				t.Fatal("work did not reload")
+			}
+			if got := restarted.conversationReplyReminder("box", "lead", "en"); got != "" {
+				t.Fatalf("withdrawn fallback reminder survived restart: %s", got)
+			}
+		})
 	}
 }
