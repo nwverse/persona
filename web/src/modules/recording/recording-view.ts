@@ -180,7 +180,7 @@ export function recordingView(kind: string, meta?: Record<string, unknown> | nul
   at.sort((x, y) => x.sec - y.sec); // stable: a bookmark after the segment that starts with it
   const lines = at.map((x) => x.line);
   const secs = Number(meta?.duration);
-  const device = str(meta?.device) === "watch" ? t("recording.device_watch") : t("recording.device_phone");
+  const device = str(meta?.device) === "watch" ? t("recording.device_watch") : str(meta?.device) === "computer" ? t("recording.meet_device_computer") : t("recording.device_phone");
   const role = str(meta?.attendance);
   const attending = meta?.attending_session as { machine_id?: unknown; session_id?: unknown } | null | undefined;
   const machineId = nonBlank(attending?.machine_id), sessionId = nonBlank(attending?.session_id);

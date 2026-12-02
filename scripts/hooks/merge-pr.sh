@@ -65,13 +65,9 @@ trap 'rm -rf "$tmp"' EXIT
 # One snapshot, so every field comes from the same moment. The squash message is passed to the merge instead of being
 # left to GitHub, which would take the title and body as they are when it merges, edits after the scan included.
 gh pr view "$pr" --json headRefOid,headRefName,isCrossRepository,baseRefName,title,body,labels > "$tmp/pr.json"
-# A release PR is not mergeable on privacy checks alone: all its platform jobs must have verified the proposed
-# merge result. Ordinary PRs retain the existing exact-head/privacy path.
-if [[ "$(python3 -c 'import json; print(json.load(open("'"$tmp"'/pr.json"))["title"])')" == release:* ]]; then
-  python3 "$root/scripts/operations/release_merge_gate.py" "$pr" \
-    "$(python3 -c 'import json; print(json.load(open("'"$tmp"'/pr.json"))["headRefOid"])')" \
-    "$(python3 -c 'import json; print(json.load(open("'"$tmp"'/pr.json"))["title"])')"
-fi
+# Every read of the snapshot goes through this one step, with the directory as an argument: Git Bash converts an MSYS
+# path in a program's arguments, never inside a `python3 -c` string, and the file is read as UTF-8 whatever the locale.
+# A failed read stops the merge here; an empty title would have skipped the release gate below (#20658).
 python3 - "$tmp" "$pr" <<'PY'
 import json, re, sys
 tmp, pr = sys.argv[1:]
@@ -83,14 +79,20 @@ if not (all(isinstance(r, str) and re.fullmatch(r"\S+", r) for r in (head, branc
 subject = "%s (#%s)" % (title, pr)
 same_repo = "" if v["isCrossRepository"] else "yes"
 files = {"fields": "".join(line + "\n" for line in (head, branch, same_repo, base)), "subject": subject, "body": body,
-         "message": subject + "\n\n" + body}  # what the squash commit records
+         "message": subject + "\n\n" + body, "title": title}  # what the squash commit records; the release check
 for name, text in files.items():
     with open(tmp + "/" + name, "w", encoding="utf-8", newline="") as out:
         out.write(text)
 PY
 { IFS= read -r head; IFS= read -r branch; IFS= read -r same_repo; IFS= read -r base; } < "$tmp/fields"
 subject="$(<"$tmp/subject")"
+title="$(<"$tmp/title")"
 [ -z "$expect_head" ] || [ "$head" = "$expect_head" ] || { echo "merge-pr: the PR head differs from the reviewed head" >&2; exit 1; }
+# A release PR is not mergeable on privacy checks alone: all its platform jobs must have verified the proposed
+# merge result. Ordinary PRs retain the existing exact-head/privacy path.
+if [[ "$title" == release:* ]]; then
+  python3 "$root/scripts/operations/release_merge_gate.py" "$pr" "$head" "$title"
+fi
 # The fetched sha, not origin/<base>: that ref only moves when the clone's fetch refspec maps it. Each fetch lands in
 # its own per-PR ref, never FETCH_HEAD, which belongs to the whole checkout: another fetch in it (the watcher preparing
 # a worktree in the same clone, #16759) would replace the value between these two lines.

@@ -592,7 +592,7 @@ func (s *Tools) historyStatusText(ctx context.Context, l i18n.Lang, e *kb.Engine
 		}
 		st := statuses[src.Name]
 		d := &historyDriver{data: data, indexed: func() bool { return historyIndexed(e) }}
-		why, p := d.historyBlock(src, nil, sel, ret)
+		why, p := d.historyBlock(src, nil, e, sel, ret)
 		state := st.State
 		switch why {
 		case "needs_search_index", "no_plan", "not_approved", "plan_unreadable", "selection_unavailable":

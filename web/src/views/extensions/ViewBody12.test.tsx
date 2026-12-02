@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-// UI version 12 (`map` component) tests: offline vector projection, route tabs, camera controls &
-// persistence, marker inspection/actions, compact preview -> Full screen focus management, and
-// design token compliance (no raw hex literals).
+// UI version 12 (`map` component) tests: Web Mercator projection, the hub's base map tiles (#20774) and the grid
+// without them, route tabs, camera controls & persistence, marker inspection/actions, compact preview -> Full screen
+// focus management, and design token compliance (no raw hex literals).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act } from "react";
@@ -11,6 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { readView, type UIAction, type UIItem } from "../../lib/extension-ui";
+import { ApiError } from "../../lib/api";
+import { toGCJ02 } from "../../lib/gcj02";
+import { answerMapTilesForTests } from "../../lib/map-tiles";
 import { forgetMapStores, formatMapDistance, formatMapDuration, MapCanvas } from "./ViewBody12";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -109,6 +112,7 @@ const mount = async (item: UIItem, opts: { compact?: boolean; onPress?: (a: UIAc
 describe("UI 12: vector map canvas", () => {
   beforeEach(() => {
     forgetMapStores();
+    answerMapTilesForTests(async () => ({})); // no base map unless a test names one
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -284,6 +288,70 @@ describe("UI 12: vector map canvas", () => {
     // Direct mount of geometryless map shows accessible fallback instead of throwing.
     await mount({ type: "map", alt: "Map fallback summary" } as UIItem);
     expect(host.querySelector("[data-map-fallback]")?.textContent).toContain("Map fallback summary");
+  });
+
+  it("draws the hub's base map under the routes, with its attribution and without the grid (#20774)", async () => {
+    answerMapTilesForTests(async () => ({
+      tiles: "/api/v1/map-tiles/{z}/{x}/{y}?v=test", coords: "wgs84", attribution: "© Example Tiles", min_zoom: 3, max_zoom: 18,
+    }));
+    await mount(drawItem());
+    await act(async () => {});
+    const images = [...host.querySelectorAll("[data-map-tiles] image")];
+    expect(images.length).toBeGreaterThan(0);
+    for (const image of images) expect(image.getAttribute("href")).toMatch(/\/api\/v1\/map-tiles\/\d+\/\d+\/\d+\?v=test&token=/);
+    expect(host.querySelector("[data-map-attribution]")?.textContent).toBe("© Example Tiles");
+    expect(host.querySelectorAll("[data-map-svg] line")).toHaveLength(0);
+    const layer = host.querySelector("[data-map-tiles]")!;
+    expect(layer.compareDocumentPosition(host.querySelector("[data-map-svg]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps its grid without a base map: tiles off, or an older hub's 404", async () => {
+    for (const answer of [async () => ({}), async () => Promise.reject(new ApiError(404, "not found", {}))]) {
+      answerMapTilesForTests(answer);
+      await mount(drawItem(), { owner: String(answer) });
+      await act(async () => {});
+      expect(host.querySelector("[data-map-tiles]")).toBeNull();
+      expect(host.querySelector("[data-map-attribution]")).toBeNull();
+      expect(host.querySelectorAll("[data-map-svg] line").length).toBeGreaterThan(0);
+    }
+  });
+
+  it("draws the points shifted as AMap's on GCJ-02 tiles, and reads out WGS-84", async () => {
+    const readout = () => {
+      const m = /([\d.]+)°N · ([\d.]+)°E/.exec(host.querySelector("[data-map-scale]")!.textContent ?? "")!;
+      return { lat: Number(m[1]), lon: Number(m[2]) };
+    };
+    await mount(drawItem(), { owner: "plain" });
+    await act(async () => {});
+    const plain = readout();
+
+    answerMapTilesForTests(async () => ({
+      tiles: "/api/v1/map-tiles/{z}/{x}/{y}?v=amap", coords: "gcj02", attribution: "© AMap", min_zoom: 3, max_zoom: 18,
+    }));
+    await mount(drawItem(), { owner: "amap" });
+    await act(async () => {});
+    // The origin's pin sits in its tile where AMap draws the shifted point, not where the WGS-84 one would be.
+    const pin = host.querySelector<HTMLElement>('[data-map-marker="origin"]')!;
+    const px = parseFloat(pin.style.left);
+    const py = parseFloat(pin.style.top);
+    const tile = [...host.querySelectorAll("[data-map-tiles] image")].map((image) => ({
+      href: image.getAttribute("href")!, x: Number(image.getAttribute("x")), y: Number(image.getAttribute("y")),
+      w: Number(image.getAttribute("width")), h: Number(image.getAttribute("height")),
+    })).find((t) => px >= t.x && px < t.x + t.w && py >= t.y && py < t.y + t.h)!;
+    const [, z, tx, ty] = /map-tiles\/(\d+)\/(\d+)\/(\d+)/.exec(tile.href)!.map(Number);
+    const inTile = (p: { lat: number; lon: number }) => {
+      const n = 2 ** z;
+      const merc = Math.log(Math.tan(Math.PI / 4 + (p.lat * Math.PI) / 360));
+      return { x: tile.x + (((p.lon + 180) / 360) * n - tx) * tile.w, y: tile.y + (((1 - merc / Math.PI) / 2) * n - ty) * tile.h };
+    };
+    const origin = { lat: 39.9087, lon: 116.3975 };
+    const shifted = inTile(toGCJ02(origin));
+    expect(Math.abs(px - shifted.x)).toBeLessThan(1.5);
+    expect(Math.abs(py - shifted.y)).toBeLessThan(1.5);
+    expect(Math.abs(px - inTile(origin).x)).toBeGreaterThan(5);
+    // The readout is the view's centre in WGS-84 again: where the plain map's is, not AMap's shift (~0.006° east).
+    expect(Math.abs(readout().lat - plain.lat)).toBeLessThanOrEqual(0.002);
+    expect(Math.abs(readout().lon - plain.lon)).toBeLessThanOrEqual(0.002);
   });
 
   it("uses design-system color tokens with zero raw hex literals", () => {

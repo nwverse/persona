@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/managerupdate"
@@ -16,7 +17,7 @@ import (
 )
 
 // Only the independent assistant uses this loop. The Hub restarts its own child.
-func followDevelopment(ctx context.Context, dir, hostDataDir string, build update.Build, d *devices.Devices, idle Idle, logf func(string, ...any)) *managerupdate.DevelopmentImage {
+func followDevelopment(ctx context.Context, dir, hostDataDir string, build update.Build, d *devices.Devices, idle Idle, logf func(string, ...any), active *db.DB) *managerupdate.DevelopmentImage {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || build.Channel == update.Docker {
 		return nil
 	}
@@ -24,9 +25,19 @@ func followDevelopment(ctx context.Context, dir, hostDataDir string, build updat
 	defer tick.Stop()
 	var lastError string
 	var ready bool
-	for {
+	// Report readiness immediately. Give a restarted worker one polling interval before it
+	// re-offers a package whose preflight may have failed while the worker was stopped.
+	for checkPackages := false; ; checkPackages = true {
 		t, _ := d.ManagerBuild()
-		if t != nil && (t.Version != build.Version || t.Commit != build.Commit || t.Build != build.Number) {
+		if t != nil && t.Version == build.Version && t.Commit == build.Commit && t.Build == build.Number {
+			if !ready && d.CheckDevelopmentTarget(ctx, t) == nil {
+				if err := managerupdate.DevelopmentReady(dir, build, *t); err != nil {
+					logf("development manager readiness: %v", err)
+				} else {
+					ready = true
+				}
+			}
+		} else if t != nil && checkPackages {
 			// The service's own watcher handles an installed replacement. A
 			// manager with its own executable can also follow a co-located
 			// node that just received this exact build on Redeploy.
@@ -34,23 +45,22 @@ func followDevelopment(ctx context.Context, dir, hostDataDir string, build updat
 			exe = strings.TrimSuffix(exe, " (deleted)")
 			eligible := func(automatic bool) bool {
 				if managerProgramAt(ctx, exe, *t, "personad", "persona-manager") {
-					return false
+					return active != nil && d.ManagerPackagePreferred(build.Version)
 				}
 				return automatic || nodeInstalledAt(ctx, hostDataDir, *t)
 			}
 			image, err := prepareDevelopmentManager(ctx, dir, *t, d, idle, eligible)
+			if image != nil && image.FromGeneration != 0 && active != nil {
+				read, cancel := context.WithTimeout(ctx, 10*time.Second)
+				image.ActiveDatabase, err = active.Identity(read)
+				cancel()
+			}
 			if err != nil && err.Error() != lastError {
 				lastError = err.Error()
 				logf("development manager update: %v", err)
 			}
-			if image != nil {
+			if image != nil && err == nil {
 				return image
-			}
-		} else if t != nil && !ready && d.CheckDevelopmentTarget(ctx, t) == nil {
-			if err := managerupdate.DevelopmentReady(dir, build, *t); err != nil {
-				logf("development manager readiness: %v", err)
-			} else {
-				ready = true
 			}
 		}
 		select {
@@ -88,7 +98,7 @@ func prepareDevelopmentManager(ctx context.Context, dir string, t devicewire.Dev
 	if !canStop() {
 		return nil, nil
 	}
-	program, err := d.ManagerDevelopmentPackage(ctx, t)
+	program, declaration, err := d.ManagerDevelopmentPackage(ctx, t)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +110,10 @@ func prepareDevelopmentManager(ctx context.Context, dir string, t devicewire.Dev
 		return nil, nil
 	}
 	if err := d.CheckDevelopmentTarget(ctx, &t); err != nil {
+		return nil, err
+	}
+	image.FromGeneration, err = managerupdate.ManagerCutoverGeneration(declaration)
+	if err != nil {
 		return nil, err
 	}
 	return image, nil

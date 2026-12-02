@@ -206,7 +206,7 @@ func (s *Service) ruleEvidence() ruleEvidenceStore {
 // ruleStartable: Start on a plan with t in it is an answer about t's kind: a task of its own that changes files. A
 // read-only task never waits for Start, and a task leader's worker is started by its leader.
 func ruleStartable(t PlanTask) bool {
-	return !t.Readonly && t.Parent == "" && t.Machine != "" && t.Cwd != ""
+	return !t.Readonly && !t.Skipped && t.Parent == "" && t.Machine != "" && t.Cwd != ""
 }
 
 // rulePlanRuns counts, per kind (trustKey), the plans (oldest first) the owner started in a row up to the latest; a

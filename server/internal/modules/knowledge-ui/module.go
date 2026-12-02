@@ -1,8 +1,9 @@
 // Package knowledgeui is the knowledge pages' module (docs/architecture/core-and-modules.md "Knowledge UI", #14407):
 // the pipelines of the knowledge pages that are not the core's memory. The import of the connectors' older chat
-// history (kbhistory, the kb_history_* tools and its driver, docs/assistant/knowledge.md) and the marks of the lines
-// a knowledge base day shows that the owner sent from Persona (kbsent). The memory itself, its files and search and
-// the kb_* tools that read and write it, stays in the core.
+// history (kbhistory, the kb_history_* tools and its driver, docs/assistant/knowledge.md), and the checkpoint of it an
+// installed provider reads. The memory itself, its files and search and the kb_* tools that read and write it, stays
+// in the core, and so do the marks of the lines a knowledge base day shows that the owner sent from Persona
+// (internal/assistant/kbsent, #16266).
 //
 // The core reaches it through internal/knowledgeuihost, filled by internal/modules/all; it reaches the core through
 // its Host (layer.go) and the knowledge base (internal/kb, which it imports into: a declared core-service dependency,

@@ -46,10 +46,26 @@ type devicePending struct {
 	expires             time.Time
 }
 
+func cloneDeviceLogin(d deviceLogin) deviceLogin {
+	out := deviceLogin{Token: d.Token}
+	if d.Account != nil {
+		cp := *d.Account
+		out.Account = &cp
+	}
+	if d.InboxMessages != nil {
+		out.InboxMessages = make(map[string]inboxMessageRecord, len(d.InboxMessages))
+		for k, v := range d.InboxMessages {
+			out.InboxMessages[k] = v
+		}
+	}
+	return out
+}
+
 // UseSecrets gives the connector the hub's store for its sign-in (the device flow's token).
 func (c *Connector) UseSecrets(s connectorwire.Secrets) {
 	c.mu.Lock()
 	c.secrets = s
+	c.devGen++
 	c.mu.Unlock()
 }
 
@@ -57,7 +73,8 @@ func (c *Connector) UseSecrets(s connectorwire.Secrets) {
 // extension's held its id (#2830), which may have signed in, out or again meanwhile under the same id.
 func (c *Connector) Reload() {
 	c.mu.Lock()
-	c.dev, c.devLoaded = deviceLogin{}, false
+	c.dev, c.devLoaded, c.devUnreadable = deviceLogin{}, false, false
+	c.devGen++
 	// The account kept there too (restore): whoever held the id may have saved over it, and the check below
 	// writes it back when it is gone.
 	c.acct.restored, c.acct.kept = false, accountRecord{}
@@ -68,21 +85,31 @@ func (c *Connector) Reload() {
 // deviceState is what the secrets keep, read once (again after Reload).
 func (c *Connector) deviceState(ctx context.Context) deviceLogin {
 	c.mu.Lock()
-	s, loaded, d := c.secrets, c.devLoaded, c.dev
-	c.mu.Unlock()
+	s, loaded, gen := c.secrets, c.devLoaded, c.devGen
 	if loaded || s == nil {
-		return d
-	}
-	raw, err := s.Load(ctx)
-	if err != nil {
-		c.mu.Lock()
-		c.devUnreadable = true
+		d := cloneDeviceLogin(c.dev)
 		c.mu.Unlock()
 		return d
 	}
-	_ = json.Unmarshal(raw, &d)
+	c.mu.Unlock()
+	raw, err := s.Load(ctx)
+	if err != nil {
+		c.mu.Lock()
+		if c.devGen == gen && !c.devLoaded {
+			c.devUnreadable = true
+		}
+		d := cloneDeviceLogin(c.dev)
+		c.mu.Unlock()
+		return d
+	}
+	var loadedDev deviceLogin
+	_ = json.Unmarshal(raw, &loadedDev)
 	c.mu.Lock()
-	c.dev, c.devLoaded, c.devUnreadable = d, true, false
+	if c.devGen == gen && !c.devLoaded {
+		c.dev, c.devLoaded, c.devUnreadable = loadedDev, true, false
+		c.devGen++
+	}
+	d := cloneDeviceLogin(c.dev)
 	c.mu.Unlock()
 	return d
 }
@@ -93,27 +120,85 @@ func (c *Connector) saveDevice(ctx context.Context, change func(*deviceLogin)) e
 	c.saving.Lock()
 	defer c.saving.Unlock()
 	var s connectorwire.Secrets
+	var next deviceLogin
+	var gen uint64
 	for try := 0; ; try++ {
-		c.deviceState(ctx) // what is kept already, so that the save does not drop it
 		c.mu.Lock()
-		// A store that cannot be read has nothing this save could drop: a new sign-in writes over it, the way out
-		// of a secret that no longer opens.
-		if s = c.secrets; s == nil || c.devLoaded || c.devUnreadable {
+		s = c.secrets
+		if s == nil {
+			c.mu.Unlock()
+			return errors.New("no secrets store")
+		}
+		if c.devLoaded || c.devUnreadable {
+			next = cloneDeviceLogin(c.dev)
+			gen = c.devGen
 			break
 		}
-		c.mu.Unlock() // Reload forgot it meanwhile: read again, or the save would drop what is kept there
-		if try == 8 {
-			return errors.New("the GitHub sign-in store keeps changing")
+		loadGen := c.devGen
+		c.mu.Unlock()
+
+		raw, err := s.Load(ctx)
+		var loadedDev deviceLogin
+		if err == nil {
+			_ = json.Unmarshal(raw, &loadedDev)
 		}
+		c.mu.Lock()
+		if c.secrets != s {
+			c.mu.Unlock()
+			if try == 8 {
+				return errors.New("the GitHub sign-in store keeps changing")
+			}
+			continue
+		}
+		if c.devLoaded || c.devUnreadable {
+			next = cloneDeviceLogin(c.dev)
+			gen = c.devGen
+			break
+		}
+		if c.devGen == loadGen {
+			if err != nil {
+				c.devUnreadable = true
+			} else {
+				c.dev, c.devLoaded, c.devUnreadable = loadedDev, true, false
+				c.devGen++
+			}
+			next = cloneDeviceLogin(c.dev)
+			gen = c.devGen
+			break
+		}
+		// Reload ran while s.Load was in flight; retry a couple of times so a single hand-back reads the updated
+		// store, then proceed with the freshly loaded snapshot under sustained Reload churn without falsely marking
+		// c.devLoaded = true before s.Save completes.
+		if try < 2 {
+			c.mu.Unlock()
+			continue
+		}
+		if err == nil {
+			next = loadedDev
+		}
+		gen = c.devGen
+		break
 	}
-	change(&c.dev)
-	c.devLoaded = true
-	raw, _ := json.Marshal(c.dev)
+	change(&next)
+	raw, _ := json.Marshal(next)
 	c.mu.Unlock()
-	if s == nil {
-		return errors.New("no secrets store")
+	if err := s.Save(ctx, raw); err != nil {
+		return err
 	}
-	return s.Save(ctx, raw)
+	c.mu.Lock()
+	switch {
+	case c.devGen == gen:
+		c.dev, c.devLoaded, c.devUnreadable = next, true, false
+		c.devGen++
+	case c.devLoaded && c.secrets == s:
+		// forgetDevice cleared the token in memory while s.Save was in flight (and will serialize its own save next):
+		// preserve its cleared token while keeping the other fields persisted by this save.
+		next.Token = c.dev.Token
+		c.dev = next
+		c.devGen++
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 func (p devicePending) prompt(err string) connectorwire.Prompt {
@@ -157,10 +242,11 @@ func (c *Connector) startDevice(ctx context.Context) (connectorwire.Prompt, erro
 	}
 	p := devicePending{code: r.DeviceCode, userCode: r.UserCode, uri: r.VerificationURI, interval: max(r.Interval, 5),
 		expires: time.Now().Add(time.Duration(r.ExpiresIn) * time.Second)}
+	prompt := p.prompt("")
 	c.mu.Lock()
 	c.pending = &p
 	c.mu.Unlock()
-	return p.prompt(""), nil
+	return prompt, nil
 }
 
 // pollDevice asks GitHub once whether the user has entered the code; the same step while not yet.
@@ -187,12 +273,16 @@ func (c *Connector) pollDevice(ctx context.Context) (connectorwire.Prompt, error
 	switch {
 	case r.AccessToken != "":
 	case r.Error == "authorization_pending":
-		return p.prompt(""), nil
+		c.mu.Lock()
+		prompt := p.prompt("")
+		c.mu.Unlock()
+		return prompt, nil
 	case r.Error == "slow_down":
 		c.mu.Lock()
 		p.interval = max(r.Interval, p.interval+5)
+		prompt := p.prompt("")
 		c.mu.Unlock()
-		return p.prompt(""), nil
+		return prompt, nil
 	case r.Error == "expired_token":
 		return c.restartDevice(ctx, "验证码过期了，换了一个新的")
 	case r.Error == "access_denied":
@@ -234,8 +324,9 @@ func (c *Connector) Logout(ctx context.Context) error {
 }
 
 func (c *Connector) forgetDevice(ctx context.Context) error {
-	had := c.deviceState(ctx).Token != ""
+	c.deviceState(ctx)
 	c.mu.Lock()
+	had := c.dev.Token != ""
 	if c.source == SourceDevice {
 		c.newCredential("")
 	}
@@ -243,6 +334,7 @@ func (c *Connector) forgetDevice(ctx context.Context) error {
 	// With the token in memory, in one step: a read between the two would take the kept one for a new sign-in and
 	// put it back (tokenNow).
 	c.dev.Token = ""
+	c.devGen++
 	c.mu.Unlock()
 	if !had {
 		return nil

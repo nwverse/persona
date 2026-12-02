@@ -48,6 +48,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			raw, _ := json.Marshal(map[string]any{"warnings": schedulerWarnings})
 			result += "\n" + string(raw)
 		}
+		if returnErr != nil && scope == nil {
+			s.noteRoundOverlap(ctx, machine, sessionID, returnErr)
+		}
 	}()
 	wait, err := agentWaitDuration(args)
 	if err != nil {
@@ -142,7 +145,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.StartPermission = ""
 		t.RetryFromAgent, t.RetryFromAllowAll = "", false // a new plan cannot import another retry's provenance
 		t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
-		t.TodoID, t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", "", nil, nil
+		t.TodoID, t.StartOpID, t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", "", "", nil, nil
+		t.CoveredBy, t.Skipped = nil, false
 		t.HandoffID, t.HandoffOperationID, t.handoffLauncherSwitch = "", "", false
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred = nil, "", false
 		t.OwnerStarted = false // the hub's: only the owner's Start on the card sets it (startPlan)
@@ -643,6 +647,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if !automatic {
 		showPlan(ctx, p)
 		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))})
+		s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
 		var b strings.Builder
 		fmt.Fprintf(&b, "Plan %s needs the user's Start on its card; nothing has started through this call.\n", p.ID)
 		for _, t := range p.Tasks {
@@ -924,14 +929,51 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 }
 
 func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err error) {
+	var multi *planOverlapConflictsError
+	if errors.As(err, &multi) && len(multi.conflicts) > 0 {
+		first := multi.conflicts[0]
+		title := strings.TrimSpace(first.todoTitle)
+		var msg error
+		if len(multi.conflicts) > 1 {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_multi", i18n.Args{"count": len(multi.conflicts)})
+		} else if title != "" {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected", i18n.Args{"title": title})
+		} else {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected_untitled")
+		}
+		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
+		body["retryable"] = false
+		if first.todo != "" {
+			id := string(first.todo)
+			body["todo_id"] = id
+			if first.todoURL != "" {
+				body["todo_url"] = first.todoURL
+			} else if u := todoLink(s.webBase(r.Context()), id); u != "" {
+				body["todo_url"] = u
+			} else if path := deeplink.Todo(id); path != "" {
+				body["todo_url"] = path
+			}
+		}
+		if title != "" {
+			body["todo_title"] = title
+		}
+		if conflicts := s.planConflictsToOverlaps(r.Context(), multi.conflicts); len(conflicts) > 0 {
+			body["conflicts"] = conflicts
+		}
+		if multi.plan != nil {
+			body["plan"] = multi.plan
+		}
+		apierr.WriteBody(w, http.StatusConflict, body)
+		return
+	}
 	var overlap dispatchOverlap
 	if errors.As(err, &overlap) {
 		title := strings.TrimSpace(overlap.todoTitle)
 		var msg error
 		if title != "" {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap", i18n.Args{"title": title})
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected", i18n.Args{"title": title})
 		} else {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_untitled")
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected_untitled")
 		}
 		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
 		body["retryable"] = false

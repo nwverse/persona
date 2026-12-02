@@ -328,6 +328,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
 		return
 	}
+	// A scheduled run that ended as nothing to report (schedule_run_quiet, #20495), whatever its task's push.
+	if _, quiet := s.quietRunTurn(context.Background(), machine, sess); quiet {
+		return
+	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was
 	// asked in, so a push and a Lark card would say it a second time, as for a turn asked through the bot
 	// (channelAnsweredPush). An error, a cut-off, a stuck turn or a usage limit is pushed as ever. The to-do's own topic
@@ -531,7 +535,7 @@ func doneAlertState(sess proto.Session) (failed, blocked bool) {
 	turnErr := strings.TrimSpace(sess.TurnError)
 	turnKind := strings.TrimSpace(sess.TurnErrorKind)
 	switch {
-	case turnErr != "" && turnKind == proto.TurnErrorStopped:
+	case turnErr != "" && (turnKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)):
 		return false, false
 	case turnErr != "":
 		return true, false
@@ -588,8 +592,8 @@ func doneAlertIn(l i18n.Lang, sess proto.Session, redact bool) (head, text strin
 	if e := strings.TrimSpace(sess.TurnError); e != "" && sess.TurnErrorKind == proto.TurnErrorUsageLimit {
 		// Not "the model service failed": the subscription's limit, which the user goes on from after it resets.
 		head, text = "⚠️ "+title, i18n.T(l, "push.usage_limit", i18n.Args{"error": e})
-	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorStopped {
-		head, text = title, e // the owner's own Stop (silent_turns.go): not news of a failure, nor of a finished turn
+	} else if e != "" && (sess.TurnErrorKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)) {
+		head, text = title, e // the owner's own Stop (silent_turns.go) or a clean local worker exit (#21106): not a model failure
 	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorNoOutput {
 		head, text = "⚠️ "+title, e // the hub's sentence for it, in l: it says the turn had no output (silent_turns.go)
 	} else if e != "" {
@@ -631,9 +635,20 @@ func (s *Service) notifyInteraction(ix proto.Interaction, machine string, covere
 
 // notifyInteractionAt is notifyInteraction with a push level, related key, and optional escalation why_owner ("": derived).
 func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, covered bool, level, key, whyOwner string) {
+	s.notifyInteractionWithEscalation(ix, machine, covered, level != "" || key != "" || whyOwner != "", level, key, whyOwner)
+}
+
+// notifyInteractionWithEscalation pushes card ix and records that this pending occurrence was pushed so
+// follow-up reminders fire only for pushed cards and carry persisted escalation metadata when present.
+func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine string, covered, escalated bool, level, key, whyOwner string) {
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		p.pushed = true
+	}
+	s.fleet.mu.Unlock()
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSourceWithWhy(ix, level != "" || key != "" || whyOwner != "", whyOwner) // a level, key or whyOwner: ask_route rang it (card_layers.go)
+	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return

@@ -40,7 +40,7 @@ func (c *Controller) Acknowledge(ctx context.Context, p Plan, action string) err
 	if e != nil {
 		return e
 	}
-	if (r.Phase == "confirmed" && action == "confirm") || (r.Phase == "rollback" && action == "rollback") {
+	if ((r.Phase == "confirmed" || r.Phase == "confirming") && action == "confirm") || (r.Phase == "rollback" && action == "rollback") {
 		return nil
 	}
 	if r.Phase != "applied" {

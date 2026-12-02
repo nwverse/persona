@@ -282,6 +282,11 @@ class ServerTestEnvironmentTests(unittest.TestCase):
             (agy_fixtures / "autonomous-wake.jsonl").write_text('{"fixture":true}\n')
             agy_capture = root / "agy-fixtures-sync.json"
             remote_agy = remote / ".cache/persona-test-checkout/integrations/antigravity/test/fixtures"
+            # toolriskadapt's phone tool test reads the Android app's declarations from this directory.
+            phonetools = "android/platform/phonetools/src/main/kotlin/persona/platform/phonetools"
+            (checkout / phonetools).mkdir(parents=True)
+            (checkout / phonetools / "PhoneToolCatalog.kt").write_text('tool("phone_fixture")\n')
+            remote_phonetools = remote / ".cache/persona-test-checkout" / phonetools
             shutil.copy2(ROOT / "scripts/test/test-server.sh", checkout / "scripts/test/test-server.sh")
             shutil.copy2(ROOT / "scripts/test/server_test_env.py", checkout / "scripts/test/server_test_env.py")
             # test-server.sh stages the internal/node partition runner beside server_test_env.py (#5594).
@@ -467,6 +472,8 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                                      ["-a", "--delete", "integrations/antigravity/test/fixtures/",
                                       "fake-hub:.cache/persona-test-checkout/integrations/antigravity/test/fixtures/"])
                     self.assertFalse((remote_agy / "stale.jsonl").exists())
+                    self.assertEqual((remote_phonetools / "PhoneToolCatalog.kt").read_text(),
+                                     (checkout / phonetools / "PhoneToolCatalog.kt").read_text())
                     for record in records:
                         child = record["env"]
                         # the pinned Bun lives in the hub user's ~/.local/bin, which a non-interactive shell may lack (#1947)

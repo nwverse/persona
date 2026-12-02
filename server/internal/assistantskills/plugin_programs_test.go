@@ -98,10 +98,10 @@ func TestPluginSkillPrograms(t *testing.T) {
 func TestPluginSkillProgramFile(t *testing.T) {
 	files := map[string][]byte{"SKILL.md": []byte("x"), "bin/docs.exe": []byte("MZ")}
 	s := PluginSkill{Name: "docs", Plugin: "docs", Digest: ProgramSkillDigest(files), Files: files, Programs: []string{"docs"}}
-	if err := checkProgramFiles(s, "windows"); err != nil {
+	if err := checkProgramFiles(s, "windows", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkProgramFiles(s, "linux"); err == nil {
+	if err := checkProgramFiles(s, "linux", false); err == nil {
 		t.Fatal("linux looks for bin/docs")
 	}
 }

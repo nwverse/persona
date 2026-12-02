@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,8 +21,9 @@ type candidateRequest struct {
 }
 
 type candidateResponse struct {
-	Format int                     `json:"format"`
-	Checks []proto.HubUpgradeCheck `json:"checks"`
+	Format                int                     `json:"format"`
+	Checks                []proto.HubUpgradeCheck `json:"checks"`
+	CheckedDatabaseWrites bool                    `json:"checked_database_writes,omitempty"`
 }
 
 // RunHubPreflight invokes a publisher-verified candidate with only the selected facts on stdin. Bound time and
@@ -49,6 +51,9 @@ func RunHubPreflight(ctx context.Context, binary string, policy HubPolicy, snaps
 	if err := decodePreflight(out.buffer.Bytes(), &response); err != nil || response.Format != preflightFormat || response.Checks == nil {
 		return nil, errors.New("candidate Hub preflight returned an invalid response")
 	}
+	if snapshot.data.DatabaseGenerations != nil && !response.CheckedDatabaseWrites {
+		return nil, errors.New("candidate Hub preflight did not check database writes")
+	}
 	for _, check := range response.Checks {
 		if !check.Category.Valid() || !check.Severity.Valid() || !check.Code.Valid() || !check.NextStep.Valid() {
 			return nil, errors.New("candidate Hub preflight returned an unknown finding")
@@ -73,6 +78,11 @@ func (b *candidateOutput) Write(p []byte) (int, error) {
 
 // ServeHubPreflight is the candidate's read-only command. It opens neither configuration nor PostgreSQL.
 func ServeHubPreflight(ctx context.Context, in io.Reader, out io.Writer, binaryBuild int64) error {
+	return ServeHubPreflightWithRegistry(ctx, in, out, binaryBuild, HubMigrationRegistry())
+}
+
+// ServeHubPreflightWithRegistry runs the read-only contract for the units wired into this candidate.
+func ServeHubPreflightWithRegistry(ctx context.Context, in io.Reader, out io.Writer, binaryBuild int64, registry Registry) error {
 	payload, err := io.ReadAll(io.LimitReader(in, preflightLimit+1))
 	if err != nil {
 		return err
@@ -89,6 +99,9 @@ func ServeHubPreflight(ctx context.Context, in io.Reader, out io.Writer, binaryB
 	if err != nil {
 		return err
 	}
+	if err := policy.checkMigrations(registry); err != nil {
+		return err
+	}
 	if len(request.Snapshot.References) != len(policy.rules.Retired) || len(request.Snapshot.Config) != len(policy.rules.Config) {
 		return errors.New("candidate Hub preflight snapshot does not match its declaration")
 	}
@@ -97,8 +110,15 @@ func ServeHubPreflight(ctx context.Context, in io.Reader, out io.Writer, binaryB
 	if err != nil {
 		return err
 	}
+	generations := request.Snapshot.DatabaseGenerations
+	checks = append(checks, generations.checkWrites(func(track db.MigrationTrack, generation int64) bool {
+		p := db.CurrentCompatibility(track)
+		return p.Read.Min <= generation && generation <= p.Read.Max && p.Write.Min <= generation && generation <= p.Write.Max
+	})...)
 	if checks == nil {
 		checks = []proto.HubUpgradeCheck{}
 	}
-	return json.NewEncoder(out).Encode(candidateResponse{preflightFormat, checks})
+	return json.NewEncoder(out).Encode(candidateResponse{
+		Format: preflightFormat, Checks: checks, CheckedDatabaseWrites: generations != nil,
+	})
 }

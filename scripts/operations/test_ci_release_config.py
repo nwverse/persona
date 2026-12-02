@@ -113,7 +113,7 @@ class CIReleaseConfigTests(unittest.TestCase):
     def test_invalid_github_repository_rejected_across_all_platforms(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for bad_repo in ("../evil", "nwverse/..", "./persona", "nwverse/persona?x=1", "nwverse/persona extra", "onlyname"):
+            for bad_repo in ("../evil", "example/..", "./persona", "nwverse/persona?x=1", "nwverse/persona extra", "onlyname"):
                 with self.subTest(bad_repo=bad_repo):
                     android_env = {
                         "GITHUB_REPOSITORY": bad_repo,

@@ -399,9 +399,9 @@ export const Composer = memo(function Composer({
     setPlusOpen(false);
     setImagePreview(null);
     setPastedBlocks([]);
-    // not on a touch screen alone: there the focus brings the keyboard up over the conversation just opened. Nor when
-    // the person already went to another field or a dialog by then.
-    if (!autoFocus || !hasFinePointer()) return;
+    // not on a touch screen alone or in headset spatial mode: there autoFocus ambushes the user with a floating virtual
+    // keyboard over the conversation just opened. Nor when the person already went to another field or a dialog by then.
+    if (!autoFocus || !hasFinePointer() || document.documentElement.classList.contains("is-spatial")) return;
     const timer = setTimeout(() => {
       const el = input.current;
       if (el && !focusTaken(document.activeElement, el.element)) el.focus({ preventScroll: true });
@@ -1166,6 +1166,27 @@ export const Composer = memo(function Composer({
               // the IME's own Escape (cancelling a candidate) must not reach ChatView's interrupt on the window
               if (e.key === "Escape") e.stopPropagation();
               return;
+            }
+            // Backspace in an empty box takes its last comment off (the owner, 2026-12-02), as a tag field drops its
+            // last tag. A held key's repeats stop at the typed text, so clearing words never eats a comment, and Undo
+            // puts the comment back where it was
+            if (e.key === "Backspace" && !e.repeat && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !editor && !draft) {
+              const list = getQuotes(draftKey).list;
+              const comments = list.filter((q) => q.comment);
+              const last = comments.at(-1);
+              if (last?.id) {
+                e.preventDefault();
+                const at = list.indexOf(last);
+                removeQuote(draftKey, last.id);
+                toast(t("chat-composer.comment_removed", { n: comments.length }), "ok", {
+                  label: t("chat-composer.undo"),
+                  run: () => {
+                    const now = getQuotes(draftKey).list;
+                    if (!now.some((q) => q.id === last.id)) setQuotes(draftKey, [...now.slice(0, at), last, ...now.slice(at)]);
+                  },
+                });
+                return;
+              }
             }
             const send = !editor && enterSends(e, hasFinePointer());
             // Mod+Enter sends rather than choosing a slash/@ row; Mod+Alt/Shift falls through to the window unchanged.

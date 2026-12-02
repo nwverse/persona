@@ -256,6 +256,7 @@ func (s *Service) retitleTodo(ctx context.Context, id, from, to string) (Todo, b
 	t, doneKeys, ok := s.setTodoRow(id, row, still)
 	s.todos.writing.Unlock()
 	if ok {
+		s.categoryAfterTodoWrite(ctx, id)
 		s.todoRowSet(ctx, doneKeys)
 	}
 	return t, ok, nil
@@ -266,6 +267,11 @@ type TodoRetitle struct {
 	ID       string `json:"id"`
 	OldTitle string `json:"old_title"`
 	NewTitle string `json:"new_title"`
+}
+
+type todoRetitleResponse struct {
+	DryRun bool          `json:"dry_run"`
+	Todos  []TodoRetitle `json:"todos"`
 }
 
 // retitleable: a todo's title is still the one a task gave it before #2775, its prompt's first line cut: longer
@@ -284,57 +290,65 @@ func (s *Service) todoRetitleRoute() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		dry := r.URL.Query().Get("dry_run")
+		out, err := s.retitleTodos(r.Context(), dry != "" && dry != "0" && dry != "false")
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errTodosUnavailable) {
+				status = http.StatusServiceUnavailable
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		dry := r.URL.Query().Get("dry_run")
-		dryRun := dry != "" && dry != "0" && dry != "false"
-		ctx := r.Context()
-		max := todoTitleMax(s.hello(ctx).Locale)
+		apierr.WriteJSON(w, out)
+	})
+}
 
-		var todo []Todo
-		s.todos.mu.RLock()
-		for _, t := range s.todos.todos {
-			if t.Origin != "" && retitleable(t.Title, t.Notes, max) {
-				todo = append(todo, copyTodoLocked(t))
+func (s *Service) retitleTodos(ctx context.Context, dryRun bool) (todoRetitleResponse, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return todoRetitleResponse{}, errTodosUnavailable
+	}
+	max := todoTitleMax(s.hello(ctx).Locale)
+	var todo []Todo
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t.Origin != "" && retitleable(t.Title, t.Notes, max) {
+			todo = append(todo, copyTodoLocked(t))
+		}
+	}
+	s.todos.mu.RUnlock()
+	sort.Slice(todo, func(i, j int) bool { return todo[i].CreatedAt.After(todo[j].CreatedAt) })
+
+	// The model, a few at a time, with the cleaned title as a fallback.
+	names := make([]string, len(todo))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, t := range todo {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if names[i] = s.todoTitleFromModel(ctx, t.Notes); names[i] == "" {
+				names[i] = cleanTodoTitle(t.Notes, max)
 			}
-		}
-		s.todos.mu.RUnlock()
-		sort.Slice(todo, func(i, j int) bool { return todo[i].CreatedAt.After(todo[j].CreatedAt) })
+		})
+	}
+	wg.Wait()
 
-		// The model, a few at a time; the cleaned title when it has none.
-		names := make([]string, len(todo))
-		sem := make(chan struct{}, 4)
-		var wg sync.WaitGroup
-		for i, t := range todo {
-			wg.Go(func() {
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				if names[i] = s.todoTitleFromModel(ctx, t.Notes); names[i] == "" {
-					names[i] = cleanTodoTitle(t.Notes, max)
-				}
-			})
+	out := todoRetitleResponse{DryRun: dryRun, Todos: make([]TodoRetitle, 0, len(todo))}
+	for i, t := range todo {
+		if names[i] == "" || names[i] == t.Title {
+			continue
 		}
-		wg.Wait()
-
-		out := make([]TodoRetitle, 0, len(todo))
-		for i, t := range todo {
-			if names[i] == "" || names[i] == t.Title {
+		if !dryRun {
+			_, ok, err := s.retitleTodo(ctx, t.ID, t.Title, names[i])
+			if err != nil {
+				return todoRetitleResponse{}, err
+			}
+			if !ok { // renamed or deleted meanwhile
 				continue
 			}
-			if !dryRun {
-				_, ok, err := s.retitleTodo(ctx, t.ID, t.Title, names[i])
-				if err != nil {
-					apierr.Write(w, http.StatusInternalServerError, err)
-					return
-				}
-				if !ok { // renamed or deleted meanwhile
-					continue
-				}
-			}
-			out = append(out, TodoRetitle{ID: t.ID, OldTitle: t.Title, NewTitle: names[i]})
 		}
-		apierr.WriteJSON(w, map[string]any{"dry_run": dryRun, "todos": out})
-	})
+		out.Todos = append(out.Todos, TodoRetitle{ID: t.ID, OldTitle: t.Title, NewTitle: names[i]})
+	}
+	return out, nil
 }

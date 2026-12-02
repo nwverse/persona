@@ -25,6 +25,7 @@
   "bad_effort": "不认识的思考强度 {effort}",
   "missed": "Persona 停机，错过了时间",
   "busy_skipped": "上一轮还在运行，这次跳过",
+  "previous_round_task_running": "上一轮的任务「{title}」还在进行，这次跳过",
   "busy_wait": "上一轮还在运行，等它跑完再试",
   "run_failed": "定时任务失败：{name}",
   "run_failed_changed": "错误变了：此前连续失败 {previous} 次，目前连续失败 {total} 次。",
@@ -63,6 +64,7 @@
   "run_if_skipped": "运行前检查要求跳过本次运行。",
   "run_if_failed": "运行前检查失败：{error}",
   "retry_unknown": "定时任务自动重试时 Persona 重启了，无法确认是否已发送，因此没有再次发送。",
+  "dispatch_unknown": "启动这次定时任务时 Persona 重启了，无法确认是否已发送，因此没有再次发送。",
   "todo_no_evidence": "未观察到 Agent 新答复、验收项状态变化或显式进展上报。",
   "todo_stalled_other": "{name}：定时检查没看到进展（连续第 {count} 次）。{reason}",
   "todo_decide": "{reason}换做法，还是继续等？",
@@ -85,5 +87,6 @@
   "unknown_space": "这个空间不能用于定时任务。请换一个空间，或者不选空间。",
   "bad_topic_policy": "请选择每次运行是开新对话，还是接着同一个对话。",
   "space_owner_only": "只有你本人能在 App 里把任务移进或移出空间。",
-  "bad_delivery": "投递锚点必须指定 channel 为 \"feishu\" 及有效的 chat_id 和 thread_id。"
+  "bad_delivery": "投递锚点必须指定 channel 为 \"feishu\" 及有效的 chat_id 和 thread_id。",
+  "tier_with_model": "定时任务要么跟随层级，要么用自己的启动器 / 模型 / 思考强度：指定层级时这三项留空，或者不指定层级。"
 }
