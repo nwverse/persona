@@ -251,6 +251,7 @@ type fakeTodos struct {
 	followups []modapi.BriefPRFollowup
 }
 
+func (f *fakeTodos) InventoryLoaded() bool                                        { return true }
 func (f *fakeTodos) Personal() modapi.PersonalTodoPort                            { return nil }
 func (f *fakeTodos) OpenProgressTodos(context.Context) []modapi.BriefTodoProgress { return f.open }
 func (f *fakeTodos) TodoTitle(id string) (string, bool)                           { v, ok := f.titles[id]; return v, ok }

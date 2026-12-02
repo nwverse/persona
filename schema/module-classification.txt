@@ -46,6 +46,7 @@ module alarms
 module briefing
 module weekly-review
 module personal-todos
+module task-workspace
 
 # Module roots: each directory below them is the module of that name.
 go server/internal/modules/*/... *
@@ -114,6 +115,9 @@ go server/internal/assistant/supervisionrole core
 go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
+go server/internal/assistant/task/events/eventsadapt core
+go server/internal/assistant/task/projection core
+go server/internal/assistant/task/routes core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/projection core

@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // API is the version of this contract the host serves. A module whose Info.API differs is not loaded: a change that
@@ -133,6 +135,13 @@ type Host interface {
 	WeeklyReview() WeeklyReviewPort
 }
 
+// FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
+// allowed for in-process callers, as on the legacy to-do routes.
+func FullDeviceRequest(r *http.Request) bool {
+	role := r.Header.Get(assistantwire.RoleHeader)
+	return role == "" || role == "full"
+}
+
 // BackgroundJob is a module-owned loop. Run inherits Service.Run's cancellation; an off module never starts it.
 type BackgroundJob struct {
 	Name string
@@ -197,8 +206,11 @@ func ClientModules() []string {
 // "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
-	return []string{"execution-pools", "personal-todos"}
+	return []string{"execution-pools", "personal-todos", "task-workspace"}
 }
+
+// TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.
+func TasksExperimentModules() []string { return []string{"personal-todos", "task-workspace"} }
 
 // ExtensionModule is a module an approved installed extension may supply (docs/architecture/core-and-modules.md
 // "Modules from extensions"): the extension of the same id, installed from the official market and signed by an

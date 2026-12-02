@@ -3,7 +3,6 @@ package modapi
 import (
 	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -14,16 +13,6 @@ const (
 	PersonalTodosPath = assistantwire.PersonalTodosPath
 	TodoRemindersJob  = "todo-reminders"
 )
-
-// TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.
-func TasksExperimentModules() []string { return []string{"personal-todos"} }
-
-// FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
-// allowed for in-process callers, as on the legacy to-do routes.
-func FullDeviceRequest(r *http.Request) bool {
-	role := r.Header.Get(assistantwire.RoleHeader)
-	return role == "" || role == "full"
-}
 
 // PersonalTodoPort lets the personal checklist use the canonical to-do ledger and its reminder and import workers.
 type PersonalTodoPort interface {

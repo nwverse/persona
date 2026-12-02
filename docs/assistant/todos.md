@@ -268,6 +268,42 @@ Link/release semantics:
 - If an Agent previously involved in this to-do is manually linked back, clear `released_at`/`dismissed_at`, and refresh `linked_at` and snapshot information.
 - When the user removes an Agent from a to-do, set that row's `released_at`/`dismissed_at` (soft removal, excluded from API results).
 
+## Core Task read API
+
+The Core Task reads serve people following individual tasks. They use the same
+Manager ledger as the existing to-do reads. Enable `tasks_kernel` on the target
+Manager to use the API. The Hub advertises `tasks_contracts_v1` for each Manager
+with the experiment enabled and the routes available. Its common feature
+requires support from every Manager participating in the merged read.
+The Manager handshake advertises route support separately from wire decoding support.
+
+| Read | Response |
+| --- | --- |
+| `GET /api/v1/tasks` | Flat `tasks` summaries with `counts` and an optional `next_cursor`. Pages have 50 rows by default. Set `limit` to 1–200 and pass `next_cursor` as `cursor` on the next read. Order is `updated_at` descending, then Manager and task ID ascending. |
+| `GET /api/v1/tasks/revision` | Lightweight `{"revision": tag}` validator for the visible device list. |
+| `GET /api/v1/tasks/{id}` | The task and its brief, acceptance criteria, retained conversation rounds and decisions. Full credentials also see stored links, gates and handoff history. |
+| `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
+| `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
+
+Counts describe all visible matches before pagination. `open` counts each
+nonterminal task, including deferred tasks. `closed` counts each done or
+cancelled task. `needs_you` counts open tasks in Needs you, excluding quiet
+tasks and decisions that can wait.
+
+Use `X-Persona-Manager` or `?manager=` to choose one Manager. A detail, timeline
+or image read without a selector uses the default Manager. Unqualified device
+list and revision reads aggregate the participating Managers. If any
+participant lacks the contract, the Hub returns `409 tasks_contracts_unavailable`.
+A failed participant prevents the Hub from issuing a cursor for an incomplete
+page. A missing or hidden task returns `404 task_not_found`.
+
+The list's `ETag` identifies one page. `X-Persona-Tasks-Revision`, when present,
+identifies the full snapshot and can be reused in `If-None-Match` on the revision
+route. The Hub includes the participant identities in the merged revision. An
+extension granted `todos.read` can list and read visible tasks and timeline
+events on its own Manager. Its list uses a scoped `ETag`. The revision and image
+routes require device credentials.
+
 ## API overview
 
 `/api/v1/todos…` are assistant APIs, forwarded unchanged by hub (`503 assistant_offline` when assistant is disconnected); the last two rows are hub's own APIs, asking assistant for the `todo_id` part.
@@ -1690,6 +1726,23 @@ The `todos` row keeps the content, completion and schedule. Deleting it removes 
 
 Both APIs use one reminder loop with the existing `reminded_at` claim. When the module is off, the manager still runs
 the loop, and older clients can still view and edit their to-dos and import Reminders.
+
+## Task Workspace module
+
+Task Workspace serves people coordinating multiple Agent tasks. It starts off. During the Tasks Kernel experiment
+(#19908), a manager loads it on restart when `tasks_kernel` is on and the standard `modules.enabled` list includes
+`task-workspace`. The manager announces `module.task-workspace` while loaded.
+
+The Hub forwards these full-device routes to the selected manager, or to the default manager when none is selected.
+A connected manager with the module off returns 404 for every route under `/api/v1/modules/task-workspace`.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
+| `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
+
+The manager migration adds `tw_attention_prefs` for a future workspace digest window. The table starts empty.
+The existing Assistant settings continue to govern notifications, and legacy to-do clients keep using the same ledger.
 
 ## Calendar
 
