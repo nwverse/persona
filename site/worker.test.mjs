@@ -330,10 +330,22 @@ test("the catalog is fetched once while fresh, and a stale copy outlives GitHub"
   fail = true;
   const s = await catalog();
   assert.equal(s.status, 200);
+  assert.equal(s.headers.get("x-content-type-options"), "nosniff");
   const d = await s.json();
   assert.equal(d.stale, true);
   assert.deepEqual(d.extensions.map((e) => e.id), ["github"]);
   assert.equal(calls.length, 2);
+
+  // Past KEEP_SECONDS (30 days), or with a malformed cached entry, upstream failure answers 503 instead of serving stale data.
+  store.set(key, Response.json({ ...old, fetched_at: new Date(Date.now() - 31 * 24 * 3600_000).toISOString() }));
+  const expired = await catalog();
+  assert.equal(expired.status, 503);
+  assert.equal(expired.headers.get("cache-control"), "no-store");
+
+  store.set(key, Response.json({ fetched_at: new Date().toISOString() }));
+  assert.equal((await catalog()).status, 503);
+  const iconRes = await worker.fetch(new Request("https://site.example/extensions/icons/github?v=1"), { ASSETS: assets }, { waitUntil() {} });
+  assert.equal(iconRes.status, 404);
 });
 
 test("a failed catalog cache read still tries the official upstream", async () => {
