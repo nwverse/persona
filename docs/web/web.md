@@ -3693,8 +3693,19 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   Meetings page says what happens in a line each: sending, waiting for the hub, sent, or too late (the hub's final pass
   started, 30 minutes after a complete upload that left gaps or 12 hours after an uncompleted meeting's last upload, or
   the recording is gone: the copy is dropped, and how much could not be added is said). Where the browser keeps no IndexedDB the sound lives in memory only, as before.
-- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), photos from
-  the shared screen, and the phone's meeting shown on the computer.
+- **Photos** (#21096; #3862 phase 3, on a hub that lists `meeting_photos`; `meetings/meeting-photos.ts`, `meetings/LivePhotos.tsx`):
+  while a tab or the screen is shared, the action row's **Screenshot** takes the shared picture as it shows now (one
+  frame of the share the meeting already has: `ImageCapture`, else a video element; no second permission); otherwise
+  **Add Image** picks files, and a pasted image is added either way. Each becomes a JPEG of at most 1600 pixels on its
+  long side and 1 MiB (on white, so a transparent image keeps its look; lower quality until it fits), as the phone's,
+  and goes up with `POST /api/v1/recordings/{id}/photos` at the recording's second. The strip under the captions shows
+  it at once from this computer's copy, a spinner while it goes up, and a retry where it didn't (the same `id`: the hub
+  keeps none twice); it stays on the ended meeting, so an upload that fails after **End** can still be sent again. An
+  image this browser can't read, or one too big even at low quality, is said in a line until dismissed. A photo made
+  while another meeting begins still goes to its own meeting.
+  The browser recognizes no text in a photo, unlike the phone (no `text`). Deleting stays on the phone.
+- Not yet: continuing the same meeting after a closed tab, Persona in the meeting (its role, Ask, Just me), and the
+  phone's meeting shown on the computer.
 
 ## On phones (#1996)
 
