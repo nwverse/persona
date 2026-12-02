@@ -3750,12 +3750,13 @@ With Colored:
 | Messages | `chat` | green | 3.25 / 3.34 | 6.87 / 5.76 |
 | Workflow board | `layers` | yellow | 3.25 / 3.34 | 10.89 / 9.14 |
 | To-dos | `todo` | blue | 3.23 / 3.32 | 5.84 / 4.90 |
+| Personal To-dos | `checklist` | teal | 3.65 / 3.75 | 7.15 / 6.00 |
 | Scheduled tasks | `clock` | purple | 4.25 / 4.37 | 6.53 / 5.48 |
 | Knowledge | `book` | indigo | 4.79 / 4.92 | 5.80 / 4.87 |
 | Machines | `machine` | teal | 3.65 / 3.75 | 7.15 / 6.00 |
 | Settings | `gear` | gray | 3.54 / 3.63 | 6.27 / 5.26 |
 
-Each page has a color of its own. Red (3.55 / 3.65 light, 5.09 / 4.27 dark) is left to extensions: on a built-in page
+Each built-in core page has a color of its own (all ten non-red named colors are allocated; optional module Personal To-dos pairs `checklist` with `teal` so it stays distinct from adjacent To-dos's `blue` and every other daily page without adding a new color token). Red (3.55 / 3.65 light, 5.09 / 4.27 dark) is left to extensions: on a built-in page
 it would read as an error. An icon is a graphic, so the floor is 3:1; `web/src/ui/theme-contrast.test.ts` checks all
 eleven named colors on both backgrounds in light and dark, since an extension may name any of them, and the closest is
 light orange at 3.01:1. Why a new pattern: one ink let only the open page stand out; Colored keeps that and adds a

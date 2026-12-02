@@ -176,6 +176,9 @@ type Settings struct {
 	// TodosV2DigestWindowMinutes is an optional burst-coalescing window in minutes under todos_v2=true (#16433):
 	// 0 (default, disabled), 30, 60, or 120.
 	TodosV2DigestWindowMinutes *int `json:"todos_v2_digest_window_minutes,omitempty"`
+	// attentionDigest is the effective digest override from the Manager database. Its legacy JSON field remains
+	// readable until the owner saves a workspace digest.
+	attentionDigest *int
 	// IntegrationsV2 enables unified Integrations & Extensions (#14802). An unset preference defaults to on.
 	// An explicit false opts out.
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
@@ -391,7 +394,13 @@ func (s *Service) savedSettings(ctx context.Context) (Settings, bool) {
 	b.mu.Unlock()
 	var v Settings
 	if st != nil {
-		if _, err := st.Setting(ctx, settingsKey, &v); err != nil {
+		var err error
+		if attention, ok := st.(attentionPreferenceStore); ok {
+			v.attentionDigest, err = attention.SettingsWithAttentionDigest(ctx, settingsKey, &v)
+		} else {
+			_, err = st.Setting(ctx, settingsKey, &v)
+		}
+		if err != nil {
 			s.logf("assistant: settings: %v", err)
 			return Settings{}, false
 		}
@@ -597,6 +606,9 @@ func (v Settings) todosV2QuietHours() string {
 }
 
 func (v Settings) todosV2DigestWindowMinutes() int {
+	if v.attentionDigest != nil {
+		return *v.attentionDigest
+	}
 	if v.TodosV2DigestWindowMinutes != nil && slices.Contains(todosV2DigestWindowOptions, *v.TodosV2DigestWindowMinutes) {
 		return *v.TodosV2DigestWindowMinutes
 	}

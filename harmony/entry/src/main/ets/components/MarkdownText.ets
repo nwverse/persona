@@ -41,7 +41,67 @@ interface CodeBlockMetrics {
   readonly lineCount: number;
 }
 
+interface TableFitPlan {
+  readonly widths: number[];
+  readonly overflows: boolean;
+}
+
 const NOOP_SELECTION_ACTION: (text: string) => void = (_text: string): void => {};
+
+function inlinePlainText(nodes: MarkdownInline[]): string {
+  let out = '';
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.children && node.children.length > 0) out += inlinePlainText(node.children);
+    else out += node.text;
+  }
+  return out;
+}
+
+function isCjkCodePoint(cp: number): boolean {
+  return (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x20000 && cp <= 0x323af) ||
+    (cp >= 0xff01 && cp <= 0xff60);
+}
+
+function estimateTextWidthVp(text: string, fontSize: number, bold: boolean): number {
+  if (!text) return 0;
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 32;
+    if (isCjkCodePoint(cp)) width += fontSize * 1.02;
+    else if (cp === 32 || cp === 9) width += fontSize * 0.34;
+    else if ('!.,:;\'"()[]{}|/\\-_`'.includes(ch)) width += fontSize * 0.42;
+    else if ((cp >= 65 && cp <= 90) || (cp >= 48 && cp <= 57)) width += fontSize * 0.64;
+    else width += fontSize * 0.54;
+  }
+  return width * (bold ? 1.05 : 1.0);
+}
+
+function longestUnbrokenTokenWidthVp(text: string, fontSize: number, bold: boolean): number {
+  if (!text) return 0;
+  let maxToken = 0;
+  const parts = text.split(/\s+/);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    let run = '';
+    for (const ch of part) {
+      const cp = ch.codePointAt(0) ?? 32;
+      if (isCjkCodePoint(cp)) {
+        if (run) {
+          maxToken = Math.max(maxToken, estimateTextWidthVp(run, fontSize, bold));
+          run = '';
+        }
+        maxToken = Math.max(maxToken, fontSize * 1.02 * (bold ? 1.05 : 1.0));
+      } else {
+        run += ch;
+      }
+    }
+    if (run) maxToken = Math.max(maxToken, estimateTextWidthVp(run, fontSize, bold));
+  }
+  return maxToken;
+}
 
 @ComponentV2
 export struct MarkdownText {
@@ -52,6 +112,7 @@ export struct MarkdownText {
   @Param fixedType: boolean = false;
   @Param agentPrompt: boolean = false;
   @Param chatReply: boolean = false;
+  @Param compactHeadings: boolean = false;
   @Param agentReply: boolean = false;
   @Param agentFontScale: number = 1;
   @Param recapReading: boolean = false;
@@ -302,16 +363,120 @@ export struct MarkdownText {
   }
 
   private headingSize(level: number): number {
-    if (this.chatReply) {
-      if (level === 1) return Tokens.title;
-      return level <= 3 ? Tokens.body : 15;
+    const compact = this.environment.isCompactSlab;
+    if (this.fixedType && !this.agentReply && !this.agentPrompt) {
+      if (level <= 1) return 19;
+      if (level === 2) return 17;
+      if (level === 3) return 16;
+      return 15;
     }
-    if (level <= 1) return Tokens.markdownHeading1;
-    if (level === 2) return Tokens.markdownHeading2;
-    if (level === 3) return Tokens.markdownHeading3;
-    if (level === 4) return Tokens.markdownHeading4;
-    if (level === 5) return Tokens.markdownHeading5;
-    return Tokens.body;
+    if (this.chatReply || this.compactHeadings) {
+      if (level <= 1) return compact ? 20 : 22;
+      if (level === 2) return compact ? 17.5 : 19;
+      if (level === 3) return compact ? 16 : 17;
+      return compact ? 15 : 15.5;
+    }
+    if (level <= 1) return Tokens.typeSize('largeTitle', compact);
+    if (level === 2) return Tokens.typeSize('display', compact);
+    if (level === 3) return Tokens.typeSize('pageTitle', compact);
+    if (level === 4) return Tokens.typeSize('cardTitle', compact);
+    if (level === 5) return Tokens.typeSize('bodyUi', compact);
+    return Tokens.typeSize('secondary', compact);
+  }
+
+  private scaledLineHeightVp(base: number, ratio: number, minScale: number, maxScale: number): string {
+    const raw = this.environment.fontScale;
+    const scale = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    const clamped = Math.max(minScale, Math.min(maxScale, scale));
+    return String(Math.round(base * clamped * ratio * 10) / 10) + 'vp';
+  }
+
+  private inlineCodeFontSize(): number | string {
+    if (this.fixedType && !this.agentReply && !this.agentPrompt) return '13.5vp';
+    const base = this.environment.isCompactSlab ? 14 : 14.5;
+    if (this.recapReading) return this.readingFont(base);
+    const raw = this.environment.fontScale;
+    const scale = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    const clamped = Math.max(Tokens.typeMinScale('inlineCode'), Math.min(Tokens.typeMaxScale('inlineCode'), scale));
+    return String(Math.round(base * clamped * 10) / 10) + 'vp';
+  }
+
+  private textRoleFontSize(size: number, readingBody: boolean, promptBody: boolean, headingLevel: number, isTableCell: boolean): number | string {
+    if (promptBody) return String(this.promptBodyVp) + 'vp';
+    if (readingBody && (this.scaleAgentProse || (this.fixedType && this.agentReply))) return String(this.agentBodyVp) + 'vp';
+    if (this.recapReading) return this.readingFont(size);
+    if (this.fixedType) {
+      if (headingLevel > 0) return String(this.headingSize(headingLevel)) + 'vp';
+      if (isTableCell) return '13.5vp';
+      return Tokens.cappedFontVp('secondary', 1, false);
+    }
+    if (headingLevel > 0) return this.headingSize(headingLevel);
+    if (isTableCell) return this.environment.isCompactSlab ? 14 : 14.5;
+    return Tokens.typeSize('bodyReading', this.environment.isCompactSlab);
+  }
+
+  private textRoleMinScale(headingLevel: number, isTableCell: boolean): number {
+    if (this.recapReading || this.fixedType) return 1;
+    if (headingLevel > 0) {
+      if (this.chatReply || this.compactHeadings) {
+        if (headingLevel <= 1) return Tokens.typeMinScale('pageTitle');
+        if (headingLevel === 2) return 0.88;
+        if (headingLevel === 3) return Tokens.typeMinScale('cardTitle');
+        return 0.90;
+      }
+      return Tokens.typeMinScaleFor(this.headingSize(headingLevel));
+    }
+    if (isTableCell) return Tokens.typeMinScale('secondary');
+    return Tokens.typeMinScale('bodyReading');
+  }
+
+  private textRoleMaxScale(headingLevel: number, isTableCell: boolean): number {
+    if (this.recapReading || this.fixedType) return 1;
+    if (headingLevel > 0) {
+      if (this.chatReply || this.compactHeadings) {
+        if (headingLevel <= 1) return Tokens.typeMaxScale('pageTitle');
+        if (headingLevel === 2) return 1.30;
+        if (headingLevel === 3) return Tokens.typeMaxScale('cardTitle');
+        return 1.35;
+      }
+      if (headingLevel <= 1) return Tokens.typeMaxScale('largeTitle');
+      if (headingLevel === 2) return Tokens.typeMaxScale('display');
+      if (headingLevel === 3) return Tokens.typeMaxScale('pageTitle');
+      return Tokens.typeMaxScale('cardTitle');
+    }
+    if (isTableCell) return Tokens.typeMaxScale('secondary');
+    return Tokens.typeMaxScale('bodyReading');
+  }
+
+  private textRoleLineHeight(size: number, readingBody: boolean, spacingEm: number, nodes: MarkdownInline[], promptBody: boolean,
+    headingLevel: number, isTableCell: boolean): string | undefined {
+    if (promptBody || this.recapReading || (readingBody && (this.scaleAgentProse || (this.fixedType && (this.agentReply || this.agentPrompt))))) {
+      if (readingBody && this.fixedType && !this.scaleAgentProse && !promptBody && !this.recapReading) {
+        return String(Math.round(this.agentBodyVp * 1.45 * 10) / 10) + 'vp';
+      }
+      return this.inlineLineHeight(size, readingBody, spacingEm, nodes, promptBody);
+    }
+    const compact = this.environment.isCompactSlab;
+    const scale = this.environment.fontScale;
+    if (this.fixedType) {
+      if (headingLevel > 0) return String(Math.round(this.headingSize(headingLevel) * 1.28 * 10) / 10) + 'vp';
+      if (isTableCell) return '19vp';
+      return Tokens.typeLineHeightVp('secondary', 1, false);
+    }
+    if (headingLevel > 0) {
+      if (this.chatReply || this.compactHeadings) {
+        if (headingLevel <= 1) return Tokens.typeLineHeightVp('pageTitle', scale, compact);
+        if (headingLevel === 2) return this.scaledLineHeightVp(compact ? 17.5 : 19, 1.28, 0.88, 1.30);
+        if (headingLevel === 3) return Tokens.typeLineHeightVp('cardTitle', scale, compact);
+        return this.scaledLineHeightVp(compact ? 15 : 15.5, 1.35, 0.90, 1.35);
+      }
+      const hSize = this.headingSize(headingLevel);
+      return this.scaledLineHeightVp(hSize, 1.24, Tokens.typeMinScaleFor(hSize), this.textRoleMaxScale(headingLevel, false));
+    }
+    if (isTableCell) {
+      return this.scaledLineHeightVp(compact ? 14 : 14.5, 1.38, Tokens.typeMinScale('secondary'), Tokens.typeMaxScale('secondary'));
+    }
+    return this.chatReply ? Tokens.typeLineHeightVp('bodyReading', scale, compact) : undefined;
   }
 
   private isCodeWrapped(key: string): boolean {
@@ -357,24 +522,116 @@ export struct MarkdownText {
     return Math.max(1, table.rows.reduce((max: number, row: MarkdownTableRow) => Math.max(max, row.cells.length), 0));
   }
 
-  private tableCellWidth(table: MarkdownBlock): number {
-    if (this.fitContent) return Tokens.markdownTableCell;
+  private tableEffectiveCellFontVp(): number {
+    const base = this.fixedType ? 13.5 : (this.environment.isCompactSlab ? 14 : 14.5);
+    if (this.fixedType) return base;
+    const raw = this.environment.fontScale;
+    const scale = Number.isFinite(raw) && raw > 0 ? raw : 1;
+    return base * Math.max(Tokens.typeMinScale('secondary'), Math.min(Tokens.typeMaxScale('secondary'), scale));
+  }
+
+  private tableFit(table: MarkdownBlock): TableFitPlan {
     const cols = this.tableColumnCount(table);
-    if (cols <= 3) {
-      if (this.containerWidth > 0) {
-        return Math.max(88, Math.floor((this.containerWidth - 2) / cols));
+    const fontVp = this.tableEffectiveCellFontVp();
+    const minWidths: number[] = [];
+    const idealWidths: number[] = [];
+    for (let c = 0; c < cols; c++) {
+      let minW = 56;
+      let idealW = 68;
+      for (let r = 0; r < table.rows.length; r++) {
+        const row = table.rows[r];
+        if (c >= row.cells.length) continue;
+        const txt = inlinePlainText(row.cells[c]);
+        const nat = estimateTextWidthVp(txt, fontVp, row.header) + Tokens.spaceM * 2;
+        const tok = longestUnbrokenTokenWidthVp(txt, fontVp, row.header) + Tokens.spaceM * 2;
+        idealW = Math.max(idealW, Math.min(260, Math.ceil(nat)));
+        minW = Math.max(minW, Math.min(132, Math.ceil(tok)));
       }
-      return cols === 3 ? 104 : Tokens.markdownTableCell;
+      minWidths.push(minW);
+      idealWidths.push(Math.max(minW, idealW));
     }
-    return Tokens.markdownTableCell;
+
+    if (this.fitContent) {
+      return {
+        widths: idealWidths.map((w: number) => Math.min(Tokens.markdownTableCell, Math.max(64, w))),
+        overflows: cols >= 4
+      };
+    }
+
+    const avail = this.containerWidth > 0 ? Math.max(120, Math.floor(this.containerWidth - 2)) : (cols <= 2 ? 320 : 340);
+    let totalMin = 0;
+    let totalIdeal = 0;
+    for (let c = 0; c < cols; c++) {
+      totalMin += minWidths[c];
+      totalIdeal += idealWidths[c];
+    }
+
+    if (totalMin > avail) {
+      return {
+        widths: idealWidths.map((w: number, c: number) => Math.max(minWidths[c], Math.min(w, 210))),
+        overflows: true
+      };
+    }
+
+    const floatWidths: number[] = [];
+    if (totalIdeal <= avail) {
+      const extra = avail - totalIdeal;
+      const denom = Math.max(1, totalIdeal);
+      for (let c = 0; c < cols; c++) {
+        floatWidths.push(idealWidths[c] + extra * (idealWidths[c] / denom));
+      }
+    } else {
+      for (let c = 0; c < cols; c++) floatWidths.push(minWidths[c]);
+      let remaining = avail - totalMin;
+      for (let iter = 0; iter < cols && remaining > 0.1; iter++) {
+        let deficitSum = 0;
+        for (let c = 0; c < cols; c++) {
+          if (floatWidths[c] < idealWidths[c]) deficitSum += idealWidths[c] - floatWidths[c];
+        }
+        if (deficitSum <= 0.1) break;
+        const ratio = Math.min(1, remaining / deficitSum);
+        let used = 0;
+        for (let c = 0; c < cols; c++) {
+          if (floatWidths[c] < idealWidths[c]) {
+            const delta = (idealWidths[c] - floatWidths[c]) * ratio;
+            floatWidths[c] += delta;
+            used += delta;
+          }
+        }
+        remaining -= used;
+      }
+    }
+
+    const widths: number[] = [];
+    let sum = 0;
+    let widestIdx = 0;
+    for (let c = 0; c < cols; c++) {
+      const rounded = Math.max(minWidths[c], Math.floor(floatWidths[c]));
+      widths.push(rounded);
+      sum += rounded;
+      if (floatWidths[c] > floatWidths[widestIdx]) widestIdx = c;
+    }
+    if (sum < avail && cols > 0) {
+      widths[widestIdx] += avail - sum;
+    }
+    return { widths, overflows: false };
+  }
+
+  private tableCellWidth(table: MarkdownBlock, column: number = 0): number {
+    if (this.fitContent) return Tokens.markdownTableCell;
+    const fit = this.tableFit(table);
+    return fit.widths[column] ?? Tokens.markdownTableCell;
   }
 
   private tableOverflows(table: MarkdownBlock): boolean {
     if (this.fitContent) return this.tableColumnCount(table) >= 4;
-    const cols = this.tableColumnCount(table);
-    if (cols >= 4) return true;
-    if (this.containerWidth <= 0) return false;
-    return cols * this.tableCellWidth(table) > this.containerWidth - 2;
+    if (this.containerWidth <= 0) return this.tableColumnCount(table) >= 4;
+    return this.tableFit(table).overflows;
+  }
+
+  private cellNeedsBreakAll(cell: MarkdownInline[], colWidth: number, bold: boolean): boolean {
+    const contentWidth = Math.max(24, colWidth - Tokens.spaceM * 2);
+    return longestUnbrokenTokenWidthVp(inlinePlainText(cell), this.tableEffectiveCellFontVp(), bold) > contentWidth;
   }
 
   private showStreamCaret(): boolean {
@@ -383,17 +640,18 @@ export struct MarkdownText {
     return !last || (last.kind !== 'code' && last.kind !== 'table');
   }
 
-  @Builder inlineText(nodes: MarkdownInline[], lineSpacingEm: number, size: number = Tokens.body, weight: FontWeight = FontWeight.Normal,
+  @Builder inlineText(nodes: MarkdownInline[], lineSpacingEm: number, size: number = Tokens.body, weight: FontWeight | number = FontWeight.Normal,
     alignment: TextAlign = TextAlign.Start, breakAll: boolean = false, quiet: boolean = false, readingBody: boolean = false,
-    promptBody: boolean = false, italicDefault: boolean = false) {
+    promptBody: boolean = false, italicDefault: boolean = false, headingLevel: number = 0, isTableCell: boolean = false) {
     Text() {
       ForEach(nodes, (node: MarkdownInline) => this.inlineNode(node, weight, italicDefault, '', quiet, readingBody),
         (node: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(node))
     }
-      .fontSize(promptBody ? String(this.promptBodyVp) + 'vp' :
-        readingBody && (this.scaleAgentProse || this.fixedType) ? String(this.agentBodyVp) + 'vp' : this.readingFont(size))
+      .fontSize(this.textRoleFontSize(size, readingBody, promptBody, headingLevel, isTableCell))
+      .minFontScale(this.textRoleMinScale(headingLevel, isTableCell))
+      .maxFontScale(this.textRoleMaxScale(headingLevel, isTableCell))
       .fontColor(quiet ? this.effectiveSecondary() : this.effectiveInk()).fontWeight(weight)
-      .lineHeight(this.inlineLineHeight(size, readingBody, lineSpacingEm, nodes, promptBody))
+      .lineHeight(this.textRoleLineHeight(size, readingBody, lineSpacingEm, nodes, promptBody, headingLevel, isTableCell))
       .lineSpacing(LengthMetrics.vp(this.inlineSpacing(size, lineSpacingEm, readingBody)), { onlyBetweenLines: true })
       .textAlign(alignment).wordBreak(breakAll ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD)
       .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
@@ -403,20 +661,20 @@ export struct MarkdownText {
       .width(this.fitContent ? undefined : '100%')
   }
 
-  @Builder inlineNode(node: MarkdownInline, weight: FontWeight, italic: boolean, url: string, quiet: boolean, readingBody: boolean) {
+  @Builder inlineNode(node: MarkdownInline, weight: FontWeight | number, italic: boolean, url: string, quiet: boolean, readingBody: boolean) {
     if (node.kind === 'bold' || node.kind === 'italic' || node.kind === 'link') {
       ForEach(node.children, (child: MarkdownInline) => this.inlineNode(child,
-        node.kind === 'bold' ? (this.chatReply ? FontWeight.Medium : FontWeight.Bold) : weight,
+        node.kind === 'bold' ? (this.chatReply || this.compactHeadings ? 600 : FontWeight.Bold) : weight,
         italic || node.kind === 'italic', node.kind === 'link' ? node.url : url, quiet, readingBody),
         (child: MarkdownInline, index: number) => String(index) + ':' + inlineNodeContentKey(child))
     } else if (url) {
       Span(node.text).fontFamily(node.kind === 'code' ? 'monospace' : undefined)
-        .fontSize(node.kind === 'code' ? this.readingFont(this.chatReply ? 16 : Tokens.meta) : undefined)
+        .fontSize(node.kind === 'code' ? this.inlineCodeFontSize() : undefined)
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal).fontColor(this.emphasize)
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
         .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
     } else if (node.kind === 'code') {
-      Span(node.text).fontFamily('monospace').fontSize(this.readingFont(this.chatReply ? 15.5 : Tokens.typeCode))
+      Span(node.text).fontFamily('monospace').fontSize(this.inlineCodeFontSize())
         .fontWeight(weight).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(this.effectiveInlineCodeInk())
         .textBackgroundStyle({
@@ -458,8 +716,9 @@ export struct MarkdownText {
       Row({ space: 8 }) {
         Text(formatCodeLanguageBadge(block.language))
           .fontFamily('monospace')
-          .fontSize(11)
-          .maxFontScale(Tokens.interfaceScaleFor(11))
+          .fontSize(this.fixedType ? Tokens.cappedFontVp('badge', 1, false) : Tokens.typeSize('badge', this.environment.isCompactSlab))
+          .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('badge'))
+          .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('badge'))
           .fontWeight(FontWeight.Bold)
           .letterSpacing(0.6)
           .fontColor(this.effectiveLink())
@@ -472,8 +731,10 @@ export struct MarkdownText {
         if (metrics.lineCount > 0) {
           Text(formatCodeLineCount(metrics.lineCount))
             .fontFamily('monospace')
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(this.fixedType ? Tokens.cappedFontVp('label', 1, false) : Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('label'))
+            .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(this.effectiveSecondary())
             .maxLines(1)
         }
@@ -484,8 +745,9 @@ export struct MarkdownText {
               .fontSize('12vp')
               .fontColor([this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveSecondary()])
             Text(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(this.fixedType ? Tokens.cappedFontVp('label', 1, false) : Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('label'))
+              .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('label'))
               .fontWeight(FontWeight.Medium)
               .fontColor(this.isCodeWrapped(blockKey) ? this.effectiveLink() : this.effectiveSecondary())
               .maxLines(1)
@@ -513,8 +775,9 @@ export struct MarkdownText {
               .fontColor([this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary()])
               .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE, ReplaceEffectType.CROSS_FADE), !this.environment.reduceMotion && this.copiedCodeKey === blockKey ? 1 : 0)
             Text(this.copiedCodeKey === blockKey ? tr('copied') : tr('copy'))
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(this.fixedType ? Tokens.cappedFontVp('label', 1, false) : Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('label'))
+              .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('label'))
               .fontWeight(FontWeight.Medium)
               .fontColor(this.copiedCodeKey === blockKey ? this.effectivePositive() : this.effectiveSecondary())
               .maxLines(1)
@@ -557,8 +820,10 @@ export struct MarkdownText {
       if (this.isCodeWrapped(blockKey)) {
         Text(metrics.trimmed)
           .fontFamily('monospace')
-          .fontSize(this.chatReply ? 13.5 : Tokens.meta)
-          .lineHeight(this.chatReply ? '21fp' : '20fp')
+          .fontSize(this.fixedType ? '12.5vp' : Tokens.typeSize('codeBlock', this.environment.isCompactSlab))
+          .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('codeBlock'))
+          .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('codeBlock'))
+          .lineHeight(this.fixedType ? '18vp' : Tokens.typeLineHeightVp('codeBlock', this.environment.fontScale, this.environment.isCompactSlab))
           .fontColor(this.effectiveInk())
           .wordBreak(WordBreak.BREAK_WORD)
           .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
@@ -571,8 +836,10 @@ export struct MarkdownText {
         Scroll() {
           Text(metrics.trimmed)
             .fontFamily('monospace')
-            .fontSize(this.chatReply ? 13.5 : Tokens.meta)
-            .lineHeight(this.chatReply ? '21fp' : '20fp')
+            .fontSize(this.fixedType ? '12.5vp' : Tokens.typeSize('codeBlock', this.environment.isCompactSlab))
+            .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('codeBlock'))
+            .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('codeBlock'))
+            .lineHeight(this.fixedType ? '18vp' : Tokens.typeLineHeightVp('codeBlock', this.environment.fontScale, this.environment.isCompactSlab))
             .fontColor(this.effectiveInk())
             .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
             .onTextSelectionChange((start: number, end: number) => {
@@ -607,14 +874,19 @@ export struct MarkdownText {
     } else if (block.kind === 'heading') {
       Column() {
         this.inlineText(block.inlines, 0.26, this.headingSize(block.level),
-          this.chatReply && block.level > 1 ? FontWeight.Medium : FontWeight.Bold,
-          TextAlign.Start, false, quoted || this.chatReply && block.level >= 4, false, false, quoted)
+          (this.chatReply || this.compactHeadings) ? (block.level <= 2 ? FontWeight.Bold : 600) : FontWeight.Bold,
+          TextAlign.Start, false, quoted || ((this.chatReply || this.compactHeadings) && block.level >= 4), false, false, quoted, block.level)
       }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
-        .padding({ top: this.chatReply && !first ? (block.level === 1 ? 8 : 4) : 0 })
+        .padding({ top: (this.chatReply || this.compactHeadings) && !first ? (block.level === 1 ? 8 : 4) : 0 })
     } else if (block.kind === 'code') {
       this.codeBlockCard(block, blockKey || 'code')
     } else if (block.kind === 'raw') {
-      Text(block.text).fontSize(Tokens.body).fontColor(quoted ? this.effectiveSecondary() : this.effectiveInk()).wordBreak(WordBreak.BREAK_WORD)
+      Text(block.text)
+        .fontSize(this.fixedType ? Tokens.cappedFontVp('secondary', 1, false) : Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(this.fixedType ? 1 : Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(this.fixedType ? 1 : Tokens.typeMaxScale('bodyReading'))
+        .lineHeight(this.fixedType ? Tokens.typeLineHeightVp('secondary', 1, false) : Tokens.typeLineHeightVp('bodyReading', this.environment.fontScale, this.environment.isCompactSlab))
+        .fontColor(quoted ? this.effectiveSecondary() : this.effectiveInk()).wordBreak(WordBreak.BREAK_WORD)
         .fontStyle(quoted ? FontStyle.Italic : FontStyle.Normal)
         .copyOption(this.nativeTextSelection && !this.usesSelectionContainer() ? CopyOptions.LocalDevice : CopyOptions.None)
         .onTextSelectionChange((start: number, end: number) => {
@@ -685,7 +957,12 @@ export struct MarkdownText {
 
   @Builder listItem(item: MarkdownBlock, itemKey: string = '', quoted: boolean = false) {
     Row({ space: this.dockPlan ? 10 : Tokens.inset }) {
-      Text(item.marker).fontSize(this.dockPlan ? this.readingFont(Tokens.body) : Tokens.body).fontColor(this.effectiveSecondary())
+      Text(item.marker)
+        .fontSize(this.dockPlan ? this.readingFont(Tokens.body) : this.fixedType ? Tokens.cappedFontVp('secondary', 1, false) : Tokens.typeSize('bodyReading', this.environment.isCompactSlab))
+        .minFontScale(this.dockPlan || this.fixedType ? 1 : Tokens.typeMinScale('bodyReading'))
+        .maxFontScale(this.dockPlan || this.fixedType ? 1 : Tokens.typeMaxScale('bodyReading'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(this.effectiveSecondary())
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, index: number) => this.blockView(child, index === 0, itemKey + '.i' + String(index), quoted),
           (child: MarkdownBlock, index: number) => 'item.' + String(index) + '.' + markdownBlockContentKey(child))
@@ -715,9 +992,12 @@ export struct MarkdownText {
 
   @Builder tableCell(cell: MarkdownInline[], table: MarkdownBlock, index: number, header: boolean) {
     Column() {
-      this.inlineText(cell, 0.22, this.chatReply ? 14.5 : Tokens.meta, header ? FontWeight.Bold : FontWeight.Normal, this.tableTextAlign(table, index), true)
+      this.inlineText(cell, 0.22, this.chatReply ? 14.5 : Tokens.meta, header ? 600 : FontWeight.Normal,
+        this.tableTextAlign(table, index),
+        this.cellNeedsBreakAll(cell, this.tableCellWidth(table, index), header),
+        false, false, false, false, 0, true)
     }
-      .width(this.tableCellWidth(table))
+      .width(this.tableCellWidth(table, index))
       .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 9, bottom: 9 })
       .alignItems(HorizontalAlign.Start)
       .border(index > 0 ? { width: { left: Tokens.divider }, color: this.effectiveDivider() } : { width: 0 })

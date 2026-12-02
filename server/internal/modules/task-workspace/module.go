@@ -14,7 +14,7 @@ import (
 //go:embed module.json
 var manifest []byte
 
-// Module contributes the Task Workspace board and its capability and readiness probes.
+// Module contributes the Task Workspace board, configuration, and capability and readiness probes.
 type Module struct{}
 
 func (Module) Info() modapi.Info {
@@ -50,6 +50,31 @@ func (m Module) Register(h modapi.Host) error {
 	for _, r := range routes {
 		if err := h.AddHubRoute(r.pattern, ownerRoute(r.handle)); err != nil {
 			return err
+		}
+	}
+	var config modapi.WorkspaceConfigPort
+	if todos != nil {
+		config = todos.WorkspaceConfig()
+	}
+	for _, route := range configRoutes(config) {
+		pattern := route.method + " " + modapi.TaskWorkspacePath + route.path
+		if err := h.AddHubRoute(pattern, ownerRoute(func(w http.ResponseWriter, r *http.Request) {
+			if config == nil {
+				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+				return
+			}
+			if config.CheckTarget(w, r) {
+				route.handle(w, r)
+			}
+		})); err != nil {
+			return err
+		}
+	}
+	if config != nil {
+		for _, tool := range workspaceTools(config, h.Prompts()) {
+			if err := h.AddMCPTool(tool); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

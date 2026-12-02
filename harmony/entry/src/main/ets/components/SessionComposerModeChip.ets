@@ -6,6 +6,7 @@ import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Haptics } from '../platform/Haptics';
 import { SpeedOption } from '../core/ModelSpeed';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct SessionComposerModeChip {
@@ -100,8 +101,10 @@ export struct SessionComposerModeChip {
   @Builder customModel() {
     Column({space:12}) {
       TextInput({text:this.typed,placeholder:tr('model_id')}).maxLength(257).id('chat.mode.other.input')
-        .fontSize(17).onChange((value:string) => this.typed=value)
-      Button(tr('apply')).enabled(!this.modes.saving && validComposerModelID(this.typed)).id('chat.mode.other.apply')
+        .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({minHeight:Tokens.controlBar})
+        .onChange((value:string) => this.typed=value)
+      Button(tr('apply')).fontSize(Tokens.typeSize('buttonPrimary', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary')).constraintSize({minHeight:Tokens.controlBar})
+        .enabled(!this.modes.saving && validComposerModelID(this.typed)).id('chat.mode.other.apply')
         .onClick(() => this.change('custom_model',this.typed))
     }.padding(16).width('100%')
   }
@@ -109,13 +112,13 @@ export struct SessionComposerModeChip {
     Row() {
       if (this.eligible()) Button({type:ButtonType.Normal}) {
         Row({space:4}) {
-          if (this.modes.modelName(this.model)) Text(this.modes.modelName(this.model)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+          if (this.modes.modelName(this.model)) Text(this.modes.modelName(this.model)).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
-          if (this.modes.currentEffort(this.model)) Text(this.level(this.modes.currentEffort(this.model))).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+          if (this.modes.currentEffort(this.model)) Text(this.level(this.modes.currentEffort(this.model))).fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary).maxLines(1)
           if (this.modes.pendingEffort(this.model)) SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.secondary])
         }.constraintSize({maxWidth:'100%'}).justifyContent(FlexAlign.End)
-      }.height(40).constraintSize({maxWidth:'100%'}).padding({left:3,right:3}).backgroundColor(Color.Transparent)
+      }.constraintSize({minHeight:40,maxWidth:'100%'}).padding({left:3,right:3}).backgroundColor(Color.Transparent)
         .accessibilityText(this.description()).id('chat.composer.mode').onClick(() => this.begin())
         .bindMenu(this.opened,this.menu,{placement:Placement.TopRight,onDisappear:() => this.close()})
     }.width('100%').alignItems(VerticalAlign.Center).justifyContent(FlexAlign.End)
