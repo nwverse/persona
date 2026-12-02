@@ -553,3 +553,45 @@ test("forOlder clones rewritten push actions without mutating shared views and t
   expect(olderAction.result.view.sections[1].items[0].action.id.startsWith("ext.push.")).toBe(true);
   expect(sharedRowAction.id).toBe("open-row");
 });
+
+test("Hub.call clears pending entries when serialization or write throws synchronously", async () => {
+  let failWrite = false;
+  const conn = connect({ id: "example", version: "1.0.0" }, () => {
+    if (failWrite) throw new Error("pipe closed");
+  });
+  await expect(conn.hub.call("bad.bigint", { n: 1n })).rejects.toThrow();
+  expect((conn.hub as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+
+  failWrite = true;
+  await expect(conn.hub.call("bad.write", { ok: true })).rejects.toThrow("pipe closed");
+  expect((conn.hub as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0);
+  conn.close();
+});
+
+test("image() clamps non-finite maxAge to 0 and routine_facts.collect resolves prototype-backed providers", async () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  expect(image("", png, Number.NaN).max_age).toBe(0);
+  expect(image("", png, Number.POSITIVE_INFINITY).max_age).toBe(0);
+  expect(image("", png, Number.NEGATIVE_INFINITY).max_age).toBe(0);
+
+  const proto = {
+    library: ({ date, language }: { date: string; language: string }) => ({
+      facts: [date],
+      sections: [{ title: language, body: "One item." }],
+    }),
+  };
+  const { call } = harness({
+    id: "example",
+    version: "1.0.0",
+    routineFacts: Object.create(proto),
+  });
+  await call("initialize", initParams);
+  const ok = await call("routine_facts.collect", { contribution: "library", date: "2026-12-01", language: "en" });
+  expect(ok.error).toBeUndefined();
+  expect(ok.result).toEqual({ facts: ["2026-12-01"], sections: [{ title: "en", body: "One item." }] });
+  for (const bad of ["toString", "constructor", undefined, 123]) {
+    const res = await call("routine_facts.collect", { contribution: bad, date: "2026-12-01", language: "en" });
+    expect(res.error.code).toBe("no_contribution");
+    expect(res.error.message).not.toContain("undefined");
+  }
+});

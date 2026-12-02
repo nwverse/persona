@@ -199,19 +199,19 @@ func (s *Service) urgentGate(ctx context.Context, st urgentStore, machine, self 
 		return rule, skipCap, nil
 	}
 	for _, c := range calls {
-		if c.Why != urgentWhyTest && c.State != callFailed && now.Sub(c.CreatedAt) < urgentSpacing {
+		if urgentCounted(c) && now.Sub(c.CreatedAt) < urgentSpacing {
 			return rule, skipSpacing, nil
 		}
 	}
 	return rule, "", nil
 }
 
-// countedMatters is how many of calls count toward the day's cap: every matter that rang once, a test call and one
-// that could not ring aside. A matter's retry is the same row, so it is never counted again.
+// countedMatters is how many of calls count toward the day's cap: every matter that rang once, a test call, a review
+// meeting's call and one that could not ring aside. A matter's retry is the same row, so it is never counted again.
 func countedMatters(calls []db.UrgentCall) int {
 	n := 0
 	for _, c := range calls {
-		if c.Why != urgentWhyTest && c.State != callFailed {
+		if urgentCounted(c) {
 			n++
 		}
 	}
@@ -326,10 +326,14 @@ func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallR
 	if !ok {
 		return assistantwire.CallRingResult{Reason: assistantwire.CallNoPhone}
 	}
-	res, err := r.CallRing(ctx, assistantwire.CallRing{
+	ring := assistantwire.CallRing{
 		ID: assistantwire.UrgentCallID(c.ID), Title: c.Title,
 		ConversationID: wireids.ConversationID(c.Conversation), Attempt: c.Attempt, TTL: urgentRingTTL,
-	})
+	}
+	if c.Why == urgentWhyReview {
+		ring.Kind = assistantwire.UrgentCallKindReview
+	}
+	res, err := r.CallRing(ctx, ring)
 	if err != nil {
 		s.logf("assistant: urgent call %s: ring: %v", c.ID, err)
 		return assistantwire.CallRingResult{Reason: assistantwire.CallRefused}

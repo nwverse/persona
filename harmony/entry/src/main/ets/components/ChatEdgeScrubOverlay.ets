@@ -143,7 +143,8 @@ export struct ChatEdgeScrubOverlay {
 
             if (this.pickedIndex >= 0 && this.pickedIndex < this.marks.length) {
               Text(this.marks[this.pickedIndex].preview)
-                .fontSize(Tokens.interfaceFontVp(13, this.env.fontScale))
+                .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
                 .fontWeight(FontWeight.Medium)
                 .fontColor(Colors.ink)
                 .maxLines(2)

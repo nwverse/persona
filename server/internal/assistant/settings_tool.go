@@ -2141,7 +2141,7 @@ func (s *Service) setTodosV2DigestWindowMinutes(ctx context.Context, v json.RawM
 			return fmt.Sprintf("Change %s: %d → %d", todosV2DigestWindowMinutesSettingKey, before, next)
 		},
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.TodosV2DigestWindowMinutes = &next; return nil }); err != nil {
+			if _, err := s.updateAttentionDigest(ctx, next, false, nil); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)

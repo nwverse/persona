@@ -6,7 +6,7 @@ import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Tokens } from '../design/Tokens';
 import { tr, trError } from '../design/Strings';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { AdminSnapshot, AdminWorkspace } from '../models/AdminWorkspace';
 import { AllChatGroup, allAssistantChatGroups, allChatDetail, assistantChatSource, assistantChatSourceKey,
   assistantChatState, sidebarConversationTitle, SidebarTaskHistory } from '../models/AssistantRecentChats';
@@ -27,7 +27,11 @@ export struct PhoneAllChats {
   @Local rows: BoundRow<ResourceRow>[] = [];
   @Local options: AdminWorkspace = new AdminWorkspace();
   @Local clock: number = Date.now();
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private paneWidth: number = 0;
   private timer: number = -1;
+
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
   private owner: ClientModel | undefined = undefined;
   private scope: string = '';
   private generation: number = -1;
@@ -99,7 +103,7 @@ export struct PhoneAllChats {
   }
   @Builder heading() {
     Stack({alignContent:Alignment.Center}) {
-      Text(tr('flow_all_chats')).fontSize(Tokens.body).maxFontScale(Tokens.navigationTextMaxScale)
+      Text(tr('flow_all_chats')).fontSize(Tokens.typeSize('navTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.typeMaxScale('navTitle'))
         .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(1)
       Row() {
         Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('18vp').fontColor([Colors.ink]) }
@@ -114,18 +118,18 @@ export struct PhoneAllChats {
           .responseRegion({x:-2,y:-2,width:44,height:44}).accessibilityText(tr('phone_all_chats_display_options'))
           .bindMenu(this.displayMenu(this.options.capture('/api/v1/assistant'))).id('phone_search.display_options')
       }.width('100%').padding({left:Tokens.page,right:Tokens.page})
-    }.width('100%').height(54).margin({top:16})
+    }.width('100%').constraintSize({minHeight:54}).margin({top:16})
   }
   @Builder filters() {
-    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(6)}}) {
+    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(6)}}) {
       ForEach(this.groups,(g: AllChatGroup) => {
         Button({type:ButtonType.Capsule}) {
           Row({space:4}) {
             SymbolGlyph(assistantSourceSymbol(g.id)).fontSize(Tokens.interfaceFontVp(13,nativeEnvironment.fontScale)).fontColor([this.filter === g.id ? Colors.link : Colors.secondary])
-            Text(this.filterName(g.id) + ' ' + String(g.rows.length)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+            Text(this.filterName(g.id) + ' ' + String(g.rows.length)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
               .fontWeight(FontWeight.Medium).fontColor(this.filter === g.id ? Colors.link : Colors.secondary).maxLines(1)
           }
-        }.height(Math.max(20,Math.round(16*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(13)))+4)).padding({left:8,right:8,top:1,bottom:1}).backgroundColor(this.filter === g.id ? Colors.selection : Colors.control)
+        }.constraintSize({minHeight:Math.max(20,Math.round(16*Math.min(nativeEnvironment.fontScale,Tokens.typeMaxScale('caption')))+4)}).padding({left:8,right:8,top:1,bottom:1}).backgroundColor(this.filter === g.id ? Colors.selection : Colors.control)
           .accessibilityText(tr('phone_all_chats_filter_count').replace('{name}',this.filterName(g.id)).replace('{count}',String(g.rows.length)))
           .accessibilitySelected(this.filter === g.id).onClick(() => this.choose(g.id)).id('all_chats.filter.'+g.id)
       },(g: AllChatGroup) => g.id+':'+String(g.rows.length))
@@ -136,7 +140,7 @@ export struct PhoneAllChats {
       Column({space:3}) {
         AssistantChatTitle({title:sidebarConversationTitle(binding.value,tr),source:this.source(binding.value),
           identity:'all_chats.mark.'+(binding.value.session || binding.value.id)}).width('100%')
-        if (this.detail(binding.value)) Text(this.detail(binding.value)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13))
+        if (this.detail(binding.value)) Text(this.detail(binding.value)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
           .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       AssistantChatStateMark({state:assistantChatState(binding.value),identity:'all_chats.mark.'+(binding.value.session || binding.value.id)})
@@ -188,7 +192,7 @@ export struct PhoneAllChats {
     Button({type:ButtonType.Normal}) {
       Column({space:4}) {
         SymbolGlyph($r('sys.symbol.archivebox')).fontSize('20vp').fontColor([Colors.onAction])
-        Text(tr('archive')).fontSize(Tokens.caption).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.onAction)
+        Text(tr('archive')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.onAction)
       }
     }.width(78).height('100%').padding(0).backgroundColor(Colors.action).accessibilityText(tr('archive'))
       .onClick(() => { this.actions.archive(target).catch(() => {}); }).id('all_chats.swipe.archive')
@@ -209,9 +213,9 @@ export struct PhoneAllChats {
   }
   @Builder notice() {
     Row({space:8}) {
-      Text(this.actions.notice==='from_hub' ? this.actions.detail : tr(this.actions.notice).replace('{name}',this.actions.detail)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      Text(this.actions.notice==='from_hub' ? this.actions.detail : tr(this.actions.notice).replace('{name}',this.actions.detail)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(this.actions.failure ? Colors.danger : Colors.ink).flexShrink(1).id('all_chats.feedback')
-      if (this.actions.undo) Button(tr('phone_chat_undo')).height(38).fontColor(Colors.link).backgroundColor(Color.Transparent)
+      if (this.actions.undo) Button(tr('phone_chat_undo')).constraintSize({minHeight:38}).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).fontColor(Colors.link).backgroundColor(Color.Transparent)
         .onClick(() => { this.actions.undoMove().catch(() => {}); }).id('all_chats.action.undo')
     }.padding({left:16,right:16,top:9,bottom:9}).margin({left:16,right:16,bottom:16})
       .backgroundColor(Colors.surface).border({width:Tokens.divider,color:Colors.divider,radius:18}).borderRadius(18)
@@ -222,7 +226,7 @@ export struct PhoneAllChats {
       this.heading()
       List({scroller:this.list}) {
         if (this.hasOptions() && this.options.error) ListItem() {
-          Text(trError(this.options.error)).fontSize(Tokens.meta).fontColor(Colors.danger).width('100%')
+          Text(trError(this.options.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).width('100%')
             .padding({left:Tokens.page,right:Tokens.page}).id('phone_search.options_error')
         }
         ListItem() { this.filters() }
@@ -231,13 +235,18 @@ export struct PhoneAllChats {
         },(binding:BoundRow<ResourceRow>) => binding.key)
         if (!this.rows.length) ListItem() {
           Column({space:Tokens.gap}) {
-            Text(tr('phone_all_chats_empty')).fontSize(Tokens.body).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-            Text(tr('phone_all_chats_empty_detail')).fontSize(Tokens.meta).fontColor(Colors.secondary).textAlign(TextAlign.Center)
+            Text(tr('phone_all_chats_empty')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+            Text(tr('phone_all_chats_empty_detail')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).textAlign(TextAlign.Center)
           }.width('100%').padding(Tokens.section)
         }
       }.width('100%').layoutWeight(1)
     }.width('100%').height('100%').backgroundColor(Colors.canvas)
       if (this.actions.notice) this.notice()
-    }.width('100%').height('100%').id('shell.all_chats')
+    }.width('100%').height('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        const w = Number(area.width);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+      })
+      .id('shell.all_chats')
   }
 }

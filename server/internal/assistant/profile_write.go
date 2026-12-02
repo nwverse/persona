@@ -349,7 +349,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	errTimelineHighlightsChanged := errors.New("timeline_highlights setting changed")
 	var labsSeenChanged bool
 	var beforeTodoSettings Settings
-	saved, err := s.updateSettings(ctx, func(v *Settings) error {
+	var save func(context.Context, Store, Settings) error
+	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
+		save = saveSettingsWithAttentionDigest
+	}
+	saved, err := s.updateSettingsSave(ctx, func(v *Settings) error {
 		beforeTodoSettings = *v
 		var err error
 		if labsSeenChanged, err = applyLabsSeen(v, labsSeen); err != nil {
@@ -514,7 +518,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.TodosV2QuietHours = todosV2QuietHours
 		}
 		if in.TodosV2DigestWindowMinutes != nil {
-			v.TodosV2DigestWindowMinutes = in.TodosV2DigestWindowMinutes
+			v.setAttentionDigest(*in.TodosV2DigestWindowMinutes, false)
 		}
 		if in.IntegrationsV2 != nil {
 			v.IntegrationsV2 = in.IntegrationsV2
@@ -663,7 +667,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return nil
-	})
+	}, save)
 	if err != nil {
 		if errors.Is(err, errGuideChanged) || errors.Is(err, errTodosV2Changed) || errors.Is(err, errIntegrationsV2Changed) || errors.Is(err, errAgentsHighlightsChanged) || errors.Is(err, errTimelineHighlightsChanged) {
 			apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)

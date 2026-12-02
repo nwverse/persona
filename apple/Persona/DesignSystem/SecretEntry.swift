@@ -1,18 +1,6 @@
 import SwiftUI
 import UIKit
 
-extension View {
-    /// A hidden field for a credential the app hands to something else (a token, an API key, a plugin's secret), not
-    /// the user's password for this app: typed as is (no capitalization, no autocorrect), and marked a one-time code
-    /// so AutoFill does not fill a saved password into it. On iOS that alone does not keep the system from offering to
-    /// save it ("Save Password?"): use `SecretField` there (#1512).
-    func secretEntry() -> some View {
-        textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .textContentType(.oneTimeCode)
-    }
-}
-
 /// A hidden field for a token, an API key, a plugin's secret: never offered to the system's password manager.
 ///
 /// iOS offers to save what a hidden field still holds when its page goes away (back, a sheet closing, another tab)

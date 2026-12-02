@@ -211,6 +211,32 @@ test("/dl/*.gz answers 304 when the client has it", async () => {
   assert.equal(r.status, 412);
 });
 
+test("/dl/*.gz HEAD evaluates conditional request headers without reading the object", async () => {
+  const DL = bucket({ "a/x.gz": "0123456789" });
+  const env = { ASSETS: dlAssets("a"), DL };
+  const head = (headers) => worker.fetch(new Request("https://site.example/dl/x.gz", { method: "HEAD", headers }), env);
+  for (const [headers, want] of [
+    [{ "if-none-match": '"a/x.gz"' }, 304],
+    [{ "if-none-match": 'W/"a/x.gz"' }, 304],
+    [{ "if-none-match": "*" }, 304],
+    [{ "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 304],
+    [{ "if-none-match": '"other"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 200],
+    [{ "if-match": '"wrong"', "if-none-match": '"a/x.gz"' }, 412],
+    [{ "if-match": 'W/"a/x.gz"' }, 412],
+    [{ "if-match": '"a/x.gz"', "if-modified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 304],
+    [{ "if-unmodified-since": "Mon, 30 Nov 2026 00:00:00 GMT" }, 412],
+    [{ "if-unmodified-since": "Tue, 01 Dec 2026 12:00:00 GMT" }, 200],
+    [{ "if-modified-since": "not-a-date" }, 200],
+  ]) {
+    const r = await head(headers);
+    assert.equal(r.status, want, JSON.stringify(headers));
+    assert.equal(await r.text(), "");
+    assert.equal(r.headers.get("etag"), '"a/x.gz"');
+    if (want === 200) assert.equal(r.headers.get("content-length"), "10", JSON.stringify(headers));
+  }
+  assert.ok(DL.calls.every((c) => c[0] === "head"), "HEAD never reads object bodies");
+});
+
 test("/relay/* returns 503 on invalid RELAY_ORIGIN and 502 on upstream fetch failure", async () => {
   for (const origin of ["not a url", "javascript:alert(1)"]) {
     const r = await worker.fetch(new Request("https://site.example/relay/v1/health"), {

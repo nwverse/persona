@@ -20,6 +20,13 @@ describe("voice frames from the extension", () => {
     expect(subHz).toMatchObject({ type: "ready", ready: { inputRate: 16000, outputRate: 24000, target: undefined } });
   });
 
+  it("falls back to default rates when ready rates are below the 20 ms frame floor", () => {
+    const low = parseFrame(JSON.stringify({ type: "ready", input_rate: 24, output_rate: 10 }));
+    expect(low).toMatchObject({ type: "ready", ready: { inputRate: 16000, outputRate: 24000 } });
+    const floor = parseFrame(JSON.stringify({ type: "ready", input_rate: 49, output_rate: 50 }));
+    expect(floor).toMatchObject({ type: "ready", ready: { inputRate: 16000, outputRate: 50 } });
+  });
+
   it("reads transcripts, an empty before as none", () => {
     expect(parseFrame('{"type":"transcript","id":"u3","role":"user","text":"第一个","final":false,"before":"a3"}')).toEqual({ type: "transcript", transcript: { id: "u3", role: "user", text: "第一个", final: false, before: "a3" } });
     expect(parseFrame('{"type":"transcript","id":"a1","role":"assistant","text":"hi","final":true,"before":""}')).toMatchObject({ transcript: { before: undefined, final: true } });

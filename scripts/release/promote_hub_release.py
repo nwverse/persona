@@ -19,9 +19,21 @@ from node_artifacts import activate_nodes, managed_nodes, node_manifest, prepare
 from node_package_mirror import prepare_downloads, activate_downloads
 
 
+def _sha256_stream(stream):
+    """Chunked SHA-256 of an open binary stream.
+
+    ``hashlib.file_digest`` is only available on Python 3.11+, while this
+    publisher runs over SSH on Hub hosts that may still be on 3.9/3.10 (#20478).
+    """
+    hasher = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def digest(path):
     with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        return _sha256_stream(stream)
 
 
 def validate_next(previous, candidate):
@@ -128,7 +140,7 @@ def promote(payload):
         if source.stat().st_size != artifact['size'] or digest(source) != artifact['sha256']:
             raise ValueError('Compressed artifact checksum mismatch')
         with gzip.open(source, 'rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != artifact['binary_sha256']:
+            if _sha256_stream(stream) != artifact['binary_sha256']:
                 raise ValueError('Binary checksum mismatch')
         destination = releases / name
         if destination.exists() and digest(destination) != artifact['sha256']:

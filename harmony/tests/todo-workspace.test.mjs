@@ -1248,7 +1248,7 @@ test('a related disclosure in the phone lead toggles its own group and leaves th
   const block = (start,end) => page.slice(page.indexOf(start), page.indexOf(end,page.indexOf(start)));
   const layout = block('@Builder phoneRowWords(', '@Builder todoRow(');
   assert.match(layout, /if \(binding\.value\.members\.length>1\) Button/);
-  assert.match(layout, /height\(this\.phoneMeasure\(44,57\.7\)\)/);
+  assert.match(layout, /(?:minHeight:|height\()this\.phoneMeasure\(44,57\.7\)/);
   assert.match(layout, /onClick\(\(\) => this\.toggleGroup\(binding\.value\.key\)\)/);
   const methods = block('private toggleGroup(', 'private completionShown(') + block('private openLeadAt(', '@Builder phoneStatusWords(');
   const Harness = new Function('return ' + stripTypeScriptTypes('class TodoList {'+methods+'}'))();
@@ -1281,7 +1281,7 @@ test('the phone related count uses proportional numerals wherever its translatio
   const page=readFileSync(new URL('../entry/src/main/ets/components/TodoWorkspacePage.ets',import.meta.url),'utf8');
   const label=page.slice(page.indexOf('@Builder phoneRelatedLabel('),page.indexOf('@Builder phoneRowWords('));
   assert.match(label,/Span\(parts\[0\]\)[\s\S]*Span\(String\(count\)\)\.fontFamily\('Noto Sans'\)[\s\S]*Span\(parts\.slice\(1\)\.join\('\{count\}'\)\)/);
-  assert.match(label,/fontFeature\('pnum 1'\)/);assert.doesNotMatch(label,/\.(?:width|maxWidth)\(/);
+  assert.match(label,/fontFeature\((?:['"]pnum 1['"]|Tokens\.proportionalNumerals)\)/);assert.doesNotMatch(label,/\.(?:width|maxWidth)\(/);
   for (const dir of ['base','en_US','ja_JP']) {
     const resource=new URL('../entry/src/main/resources/'+dir+'/element/phone_todo_list.json',import.meta.url);
     const data=JSON.parse(readFileSync(resource,'utf8')).string;
