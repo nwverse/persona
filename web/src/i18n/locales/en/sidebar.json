@@ -213,5 +213,6 @@
   "undelivered_expired_other": "{count} messages not delivered: needs you",
   "delete_group_title": "Delete group?",
   "nav_personal_todos": "Personal To-dos",
-  "nav_personal_todos_hint": "Personal notes, checklists, and reminders."
+  "nav_personal_todos_hint": "Personal notes, checklists, and reminders.",
+  "tag_groups_customize": "Pin tag groups…"
 }

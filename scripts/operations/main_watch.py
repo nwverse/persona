@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from main_watch_verify import diagnostic, failures, verify
 from pr_watch_common import (SHA, WatchError, atomic_json, bounded, checked,
-                             gh_json, repository, run, verification_env)
+                             gh_json, repository, run, temporary_verification_env)
 from pr_watch_repair import (privacy_scanner_environment, repair_command,
                              repair_repository_copy, repair_worker_argv)
 
@@ -398,7 +398,8 @@ class MainWatch:
             raise
 
     def verify(self, worktree):
-        return verify(str(worktree), self.config["verify"], verification_env())
+        with temporary_verification_env() as env:
+            return verify(str(worktree), self.config["verify"], env)
 
     def repair_verifier(self, head):
         """Pin the trusted verification scripts outside any worker checkout."""
