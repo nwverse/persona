@@ -590,9 +590,10 @@ func TestRateLimitRetryCodeOnlyBackfill(t *testing.T) {
 	f.setSessions("box", c)
 
 	s.workTick(ctx, time.Now())
-	if e := entryOf(t, s, "s1"); e.WakeAt == nil {
-		t.Fatalf("missed code-only rate limit did not get a retry: %+v", e)
-	}
+	waitFor(t, "a retry for the missed code-only rate limit", func() bool {
+		e, ok := s.workEntry([2]string{"box", "s1"})
+		return ok && e.WakeAt != nil
+	})
 }
 
 func TestRateLimitRetryNotifiesWhileAnotherWorkerRuns(t *testing.T) {
