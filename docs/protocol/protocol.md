@@ -359,6 +359,7 @@ The authenticated WS `hello.features` always lists server capabilities; trusted 
   - Terminal: `terminal_stream` (WebSocket `terminal_subscribe`, see "Terminal stream"), `terminal_control` (`terminal_subscribe` with `control`, `terminal_input`), `terminal_scroll`, `terminal_click` and `terminal_mouse` (the wheel, a tap and the mouse on a terminal the App drives, [terminal.md](../integrations/terminal.md) sections 16, 15 and 25), `terminal_fit` (`terminal_subscribe` with `control` and `fit`: a terminal no host streams, Orca's, takes the App's size while it drives it, `terminal_control` `fitted`, [terminal.md](../integrations/terminal.md) section 32), `terminal_panes` (`GET/POST /machines/{mid}/panes` and terminal stream ids of the form `pane:<pane id>`, [terminal.md](../integrations/terminal.md) section 19), `herdr_client` (the web client's full herdr interface: `herdr_open` etc., see "Full herdr interface" below), `herdr_focus` (focus sync for the full interface: `herdr_focus` etc., see "Focus sync" below).
   - Files, Git and previews, each a route under `/api/v1/machines/{mid}/` in the REST table: `file_upload` (`files`, see "Sending files"), `upload_dir` (`files?dest=dir`), `file_inbox` (`files?dest=inbox`, see "Sending files"), `upload_attachment` (`files?dest=attachment`: a chat attachment kept for good, see "Sending files"), `file_transfer` (`/api/v1/files/transfer`, see "Sending files between computers") and `file_edit` (`files/{rename,move,trash,restore}`), both in "Changing files", `file_info` (`stat?detail=1` and the listing's link fields, see "File details and links"), `file_mkdir`, `file_write`, `file_zip`, `file_copy` and `file_chmod` (`files/{mkdir,write,zip,copy,chmod}`, in "Changing files"), `pane_cwd` (`panes` takes `cwd`: a new terminal in a folder, [terminal.md](../integrations/terminal.md) "Standalone terminal"), `pane_new_space` (`panes` takes `new_space`: a terminal on a computer with no workspace yet, 409 `node_outdated` from a node without the capability, same section), `file_download` (`file/download`), `file_stream` (`file?stream=1`, `file/download?inline=1`, see "File preview"), `file_thumb` (`file/thumb`), `file_convert` (`file/convert`: LibreOffice to PDF on the computer), `git_blob` (`git/blob`), `git_review` (`git/review`), `git_write` (the Git panel's writes `git/stage`, `git/commit`, `git/push`, `git/switch`, `git/stash` and the branch's pull request `git/pr`), `preview` (dev server previews: `preview/servers`, `preview/start`, `preview/connect`, [preview.md](../web/preview.md)).
   - Computers: `machine_trust` (a machine's `trust` / `error_code` and `POST /machines/{id}/confirm`, `…/reject`, see "Computer trust" below), `machines_add` (a signed-in device adds a computer and gets the computer's pairing code via `add` on `POST /api/v1/auth/pair-codes`, see "Computer pairing codes" under "Temporary pairing" below).
+  - `machines_ssh` advertises testing from the hub and adding through its existing SSH transport. See "SSH computer setup".
   - Avatars: `look_uploads` (`POST /api/v1/looks/uploads` and `DELETE /api/v1/looks/uploads/{id}` in the REST table, #2404; the apps offer making an avatar from an image only when the hub lists it), `look_uploads_states` (per-state pictures, animated GIF / APNG / animated WebP, theme color and `PATCH /api/v1/looks/uploads/{id}` in the REST table, #15449; without it clients keep the single-image upload flow).
   - Counts: `counts_view` (the hub relays each manager's counts view as `counts` messages, and roster entries say `counts_view: true` for a connected manager that tells one; listed always, whatever the managers are, so a redeploy never switches a client's rule; "Counts view" below, [counts.md](counts.md)).
   - Overview: `usage_day` (`GET /api/v1/usage/day`: one day's tokens, every machine's and each machine's and each model's part, in one request) and `kb_stats` (`GET /api/v1/kb/stats`: the knowledge base's entries by kind, the size of its data directory and its search index's state), both in the REST table. A client shows what they feed only when the hub lists them; a manager older than its hub answers either with 404. The hub process's start time and error count need no flag: `process` on `GET /api/v1/hub/update` is absent from an older hub.
@@ -559,6 +560,32 @@ From the new-user onboarding plan (#287) 4.2, 5.3. Request bodies:
   iOS / Mac already register both categories (`apple/Persona/App/PairReceiptActions.swift`): the buttons require unlocking and don't open the App, and the result comes as a local notification ("Pairing revoked", "Computer confirmed", or the reason on failure).
   The action goes to the hub that sent the push, found by the push's `hub_id` (or by the key set that decrypted it). Tapping the notification itself: `computer_joining` opens **Confirm Computer**, `pair_receipt` opens **Settings › Devices**.
   The watch does not register these categories; Android and web are not done yet.
+
+#### SSH computer setup
+
+Web offers **Machines → Add Computer → Advanced → Connect over SSH** when the hub advertises `machines_ssh`.
+These requests require an explicit bearer header from a signed-in, full-access device (or the master token over
+loopback), JSON, and a same-origin browser request.
+
+| Request | JSON body | Success |
+| --- | --- | --- |
+| `POST /api/v1/machines/ssh/test` | `{"ssh_host":"linux-dev"}` | `200 {"ok":true}` |
+| `POST /api/v1/machines/ssh` | `{"ssh_host":"linux-dev","name":"Build computer","id":"build"}` | `200 {"machine":"build"}` |
+
+`ssh_host` is a literal alias on the hub of at most 253 characters. Start it with an ASCII letter, digit, or underscore.
+Use only ASCII letters, digits, dots, underscores and hyphens. Put the SSH user, port and address in the
+hub's SSH configuration. `name` and `id` are optional. The hub derives a missing ID from the alias and uses the alias
+as the display name if it fits the 40-character limit. A duplicate ID is refused with `409 exists`.
+
+Both routes ask the hub's built-in manager to run a bounded, non-interactive SSH test. Add tests again and only
+registers the computer after success. Neither a standalone test nor a failed add probe alters a computer list or its
+configuration. The registered `kind: "ssh"` computer belongs to the built-in assistant and connects immediately.
+Its `online` state comes from the existing machine list and WebSocket updates after the node connects.
+
+Errors include `400 invalid_ssh_host`, `invalid_id` and `invalid_name`, `502 ssh_host_key`, `ssh_authentication`,
+`ssh_resolve`, `ssh_refused`, `ssh_unreachable` and `ssh_failed`, `503 ssh_unavailable` (the built-in manager is
+away or too old) and `ssh_missing` (SSH client missing), and `504 ssh_timeout`. The `error` gives a localized reason.
+Hub Admin offers the same setup through its session and CSRF boundary ([admin.md](../operations/admin.md) "API").
 
 <a id="候选地址"></a>
 
@@ -6203,6 +6230,7 @@ Since 2026-11-04 computers are connected by the manager that carries them (curre
   - Event `devices.link_rtt {id, rtt_ms}`: the round trip the hub measured from heartbeats on a Persona Link link (`id` is from `devices.accept`); the manager uses it when comparing paths.
   - Call `devices.accept {id, kind, machine_id, token_id?, stream_id?, source?}` → `{}`: the hub holds a connection for the manager (`kind`: `link` a Persona Link link, `link_stream` a stream it opened, `node` a node stream the center requested through this member); the manager dials `GET /api/v1/bus/relay?id=<id>` to take it over, and the hub waits 10 seconds.
   - Calls `devices.reconnect {machine_id}`, `devices.update_nodes {}` (after the hub self-updates, redeploy nodes not on this version), `devices.pair_connector {link, machine_id, address?, proxy?}` → `{address, version}` (pairing a kind service from the admin UI).
+  - Call `devices.ssh_probe {ssh_host}` → `{outcome}` on the built-in manager if it advertises `devices.ssh_probe`. The manager runs a cancellable SSH test and returns a stable outcome (`ok` on success). Raw SSH diagnostics stay in the manager process.
   - Calls `devices.machines.put {entry}` → `{}`, `devices.machines.remove {machine_id}` → `{removed}`, `devices.machines.get {machine_id}` → `{entry}`: the hub's edits of a manager's own list of computers (its `manager.json` `machines`), and an entry as the manager has it (its secrets too: a move hands it to the new manager). Only for a manager the hub handed `machines_own` in `devices` (one that named the capability `machines.own`): the first such hand-over's `machines` is taken over as its own, and from then on its own list is the list, which later hand-overs don't change. A manager not handed `machines_own`, or whose list was not taken over as its own, refuses them `not_own_list`; `get` of a machine it does not have, `no_device` ([managers.md](../assistant/managers.md) ("Each manager's computers")).
   - Calls `devices.engine.get {machine_id}` → `{machine_id, choice?}`, `devices.engine.put {machine_id, choice: {hosts, default}}` → `{}`: a computer's engine choice as the manager keeps it in its own settings (`choice` absent: never chosen). A move reads it from the manager the computer leaves and puts it in the one it goes to before handing the computer over (#3611).
   - Call `devices.usage_gateway_accounts {}` → `{sources, accounts}`: the account list of account-pool gateways among the quota sources, as last read by the manager (it doesn't query the gateway; no keys or addresses; #4576, `docs/server/usage-windows.md` ("The gateway's account list")).
