@@ -57,6 +57,12 @@ func (p *remotePlan) stop() {
 
 type codexPlanDecisionKey struct{}
 
+type codexPlanDecision struct {
+	owner     *codexRemote
+	plan      *remotePlan
+	afterMode string
+}
+
 type remoteThread struct {
 	id, publicID, title, cwd, path, status, turn, parent, partial string
 	// ended is the last turn turn/completed ended: a snapshot read before it (join, activeTurn, the metadata read)
@@ -1248,12 +1254,16 @@ func (n *Node) attachCodex(ctx context.Context, id string) error {
 }
 
 func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Image) error {
+	decision, planDecision := ctx.Value(codexPlanDecisionKey{}).(codexPlanDecision)
 	selected, err := n.sessionSelectedSkills(ctx, id, text)
 	if err != nil {
 		return err
 	}
 	c, t, err := n.codexOwnerCtx(ctx, id)
-	if errors.Is(err, errCodexNoOwner) {
+	if planDecision && (err != nil || decision.owner != c || !t.joined) {
+		return errCodexPlanSuperseded
+	}
+	if !planDecision && errors.Is(err, errCodexNoOwner) {
 		if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
 			return n.sendCodexDesktop(ctx, src, text, images)
 		}
@@ -1292,6 +1302,9 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	}
 	previous := c
 	c, t, err = n.codexOwnerCtx(ctx, id)
+	if planDecision && (err != nil || decision.owner != c) {
+		return errCodexPlanSuperseded
+	}
 	if err != nil {
 		return codexOwnerRefusal(err, "仅查看")
 	}
@@ -1300,9 +1313,11 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 	}
 	params := map[string]any{"threadId": t.id, "input": input}
 	method := "turn/start"
-	approvedPlan, planDecision := ctx.Value(codexPlanDecisionKey{}).(bool)
 	if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
-		if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a || planDecision {
+		if planDecision {
+			return errCodexPlanSuperseded
+		}
+		if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
 			return a2aBusy()
 		}
 		clientID, _ := ctx.Value(sendTraceKey{}).(string)
@@ -1350,25 +1365,47 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 			params["effort"] = pEffort
 		}
 	}
-	if model := firstNonEmpty(pModel, t.model); approvedPlan && model != "" {
-		settings := map[string]string{"model": model}
-		if effort := firstNonEmpty(pEffort, t.effort); effort != "" {
-			settings["reasoning_effort"] = effort
-		}
-		params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
-	}
 	var reply struct {
 		Turn struct {
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
+	if planDecision {
+		current, err := c.verifyPlan(ctx, t, decision.plan)
+		if err != nil {
+			return err
+		}
+		if decision.afterMode != "" {
+			model := firstNonEmpty(pModel, current.Model, t.model)
+			effort := firstNonEmpty(pEffort, current.Effort, t.effort)
+			if model == "" {
+				path := firstNonEmpty(current.Path, t.path)
+				if st, err := os.Stat(path); err == nil {
+					meta := n.metaNow(path, st)
+					model, effort = meta.model, firstNonEmpty(effort, meta.effort)
+				}
+				if model == "" {
+					return errors.New("Codex did not report the plan's model")
+				}
+			}
+			settings := map[string]string{"model": model}
+			if effort != "" {
+				settings["reasoning_effort"] = effort
+			}
+			params["collaborationMode"] = map[string]any{"mode": "default", "settings": settings}
+			if decision.afterMode != "default" {
+				approval, _ := codexPolicy(decision.afterMode)
+				params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(decision.afterMode, "")
+			}
+		}
+	}
 	if method == "turn/start" {
 		c.mu.Lock()
 		cur := c.threads[t.id]
 		if planDecision {
-			if cur.turn != "" || cur.startingPersonaTurn || ctx.Err() != nil {
+			if !c.planCurrent(cur, decision.plan) || ctx.Err() != nil {
 				c.mu.Unlock()
-				return a2aBusy()
+				return errCodexPlanSuperseded
 			}
 			cur.plan = nil // this decision's own turn should not cancel its in-flight reply
 		}
@@ -1377,6 +1414,9 @@ func (n *Node) sendCodex(ctx context.Context, id, text string, images []proto.Im
 		c.mu.Unlock()
 	}
 	err = c.wire.call(ctx, method, params, &reply)
+	if err == nil && planDecision && reply.Turn.ID == "" {
+		err = errors.New("Codex returned no turn ID for the plan continuation")
+	}
 	var re *codexError
 	if errors.As(err, &re) && (pModel != "" || pEffort != "") {
 		// Codex refused a turn that carried the choice: drop it, so it does not fail every message after this one.
@@ -1525,10 +1565,11 @@ func (c *codexRemote) message(m codexMessage) {
 		return
 	}
 	var ev struct {
-		ThreadID  string          `json:"threadId"`
-		TurnID    string          `json:"turnId"`
-		Delta     string          `json:"delta"`
-		RequestID json.RawMessage `json:"requestId"`
+		ThreadID  string           `json:"threadId"`
+		TurnID    string           `json:"turnId"`
+		Delta     string           `json:"delta"`
+		RequestID json.RawMessage  `json:"requestId"`
+		Thread    remoteThreadData `json:"thread"`
 		Turn      struct {
 			ID     string          `json:"id"`
 			Status string          `json:"status"`
@@ -1564,6 +1605,20 @@ func (c *codexRemote) message(m codexMessage) {
 		return
 	}
 	c.mu.Lock()
+	if m.Method == "thread/started" {
+		started := ev.Thread
+		if started.ID != "" && started.Cwd != "" && !started.Ephemeral && started.ParentThreadID == "" {
+			for id, current := range c.threads {
+				if id != started.ID && current.plan != nil && current.cwd != "" && sameDir(current.cwd, started.Cwd) {
+					current.plan.stop()
+					current.plan = nil
+					c.threads[id] = current
+				}
+			}
+		}
+		c.mu.Unlock()
+		return
+	}
 	t, ok := c.threads[ev.ThreadID]
 	if !ok {
 		c.mu.Unlock()
@@ -1572,7 +1627,7 @@ func (c *codexRemote) message(m codexMessage) {
 	delta := ""
 	emit := false
 	refresh := false
-	if m.Method == "turn/started" || m.Method == "thread/closed" || ev.Item.Type == "userMessage" {
+	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || ev.Item.Type == "userMessage" {
 		t.plan.stop()
 		t.plan = nil
 	}

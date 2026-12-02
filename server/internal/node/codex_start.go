@@ -296,7 +296,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if codexStartHasSettings(argv, cwd, execution) {
+	} else if shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -318,7 +318,6 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	filePrompt := prompt
 	keep := false
 	if prepared != nil {
-		dedicatedInstructions = execution.TaskInstructions != ""
 		noAltScreen := slices.Contains(argv, "--no-alt-screen")
 		defer func() {
 			if !keep {
@@ -463,7 +462,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		st.TaskInstructionChannel = "codex"
 	}
 	if mode == "plan" {
-		st.AppMode = mode
+		st.AppMode, st.PlanThen = mode, proto.PlanAfterMode(execution.PlanThen)
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
 		st.EngineHistory = legs

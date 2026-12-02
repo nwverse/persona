@@ -3,12 +3,15 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
+	"net"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,17 +23,14 @@ type codexRemoteRequest struct {
 	CallID            string                     `json:"callId"`
 	Command           json.RawMessage            `json:"command"`
 	FileChanges       map[string]json.RawMessage `json:"fileChanges"`
-	ExecAmendment     []string                   `json:"proposedExecpolicyAmendment"`
-	NetworkAmendments []struct {
-		Action string `json:"action"`
-		Host   string `json:"host"`
-	} `json:"proposedNetworkPolicyAmendments"`
-	RequestedSchema json.RawMessage `json:"requestedSchema"`
-	Title           string          `json:"title"`
-	Description     string          `json:"description"`
-	URL             string          `json:"url"`
-	ElicitationID   string          `json:"elicitationId"`
-	Questions       []struct {
+	ExecAmendment     json.RawMessage            `json:"proposedExecpolicyAmendment"`
+	NetworkAmendments json.RawMessage            `json:"proposedNetworkPolicyAmendments"`
+	RequestedSchema   json.RawMessage            `json:"requestedSchema"`
+	Title             string                     `json:"title"`
+	Description       string                     `json:"description"`
+	URL               string                     `json:"url"`
+	ElicitationID     string                     `json:"elicitationId"`
+	Questions         []struct {
 		proto.Question
 		ID          string `json:"id"`
 		IsOther     bool   `json:"isOther"`
@@ -39,7 +39,78 @@ type codexRemoteRequest struct {
 	} `json:"questions"`
 }
 
-func (r codexRemoteRequest) approval(res proto.Resolution, legacy bool) any {
+type codexNetworkAmendment struct {
+	Action string `json:"action"`
+	Host   string `json:"host"`
+}
+
+type codexApprovalAmendments struct {
+	exec        []string
+	allow, deny codexNetworkAmendment
+}
+
+func codexPolicyHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for label := range strings.SplitSeq(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") ||
+			strings.ContainsFunc(label, func(r rune) bool {
+				return r != '-' && !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+			}) {
+			return false
+		}
+	}
+	return len(host) <= 254
+}
+
+func (r codexRemoteRequest) approvalAmendments(ix *proto.Interaction, home string) codexApprovalAmendments {
+	var a codexApprovalAmendments
+	var network []json.RawMessage
+	if json.Unmarshal(r.NetworkAmendments, &network) == nil {
+		for _, raw := range network {
+			var rule codexNetworkAmendment
+			if json.Unmarshal(raw, &rule) != nil || !codexPolicyHost(rule.Host) {
+				continue
+			}
+			switch {
+			case rule.Action == "allow" && a.allow.Host == "":
+				a.allow = rule
+			case rule.Action == "deny" && a.deny.Host == "":
+				a.deny = rule
+			}
+		}
+	}
+	var details []string
+	if a.allow.Host != "" {
+		ix.AlwaysLabel = "持久允许访问主机（跨会话）：" + a.allow.Host
+		details = append(details, ix.AlwaysLabel)
+	} else {
+		var prefix []string
+		if json.Unmarshal(r.ExecAmendment, &prefix) == nil && len(prefix) != 0 &&
+			!slices.ContainsFunc(prefix, func(arg string) bool {
+				return strings.TrimSpace(arg) == "" || strings.ContainsFunc(arg, unicode.IsControl)
+			}) {
+			a.exec = prefix
+			quoted := make([]string, len(prefix))
+			for i, arg := range prefix {
+				quoted[i] = shellQuote(arg)
+			}
+			ix.AlwaysLabel = "持久允许命令前缀（跨会话）：" + strings.Join(quoted, " ")
+			details = append(details, ix.AlwaysLabel)
+		}
+	}
+	if a.deny.Host != "" {
+		details = append(details, "持久拒绝访问主机（跨会话）："+a.deny.Host)
+	}
+	if len(details) > 0 {
+		details = append(details, fmt.Sprintf("规则保存在此 Codex 实例的 CODEX_HOME（%q），适用于未来会话。", home))
+		ix.Reason = strings.TrimSpace(ix.Reason + "\n" + strings.Join(details, "\n"))
+	}
+	return a
+}
+
+func (a codexApprovalAmendments) approval(res proto.Resolution, legacy bool) any {
 	accept, always, cancel := "accept", "acceptForSession", "cancel"
 	execKey, execField, networkKey := "acceptWithExecpolicyAmendment", "execpolicy_amendment", "applyNetworkPolicyAmendment"
 	var decline any = "decline"
@@ -55,17 +126,15 @@ func (r codexRemoteRequest) approval(res proto.Resolution, legacy bool) any {
 		return nil
 	}
 	if res.Always {
-		action := "deny"
+		network := a.deny
 		if *res.Allow {
-			action = "allow"
+			network = a.allow
 		}
-		for _, amendment := range r.NetworkAmendments {
-			if amendment.Action == action && amendment.Host != "" {
-				return map[string]any{networkKey: map[string]any{"network_policy_amendment": amendment}}
-			}
+		if network.Host != "" {
+			return map[string]any{networkKey: map[string]any{"network_policy_amendment": network}}
 		}
-		if *res.Allow && len(r.ExecAmendment) > 0 {
-			return map[string]any{execKey: map[string][]string{execField: r.ExecAmendment}}
+		if *res.Allow && len(a.exec) > 0 {
+			return map[string]any{execKey: map[string][]string{execField: a.exec}}
 		}
 		accept = always
 	}
@@ -107,6 +176,7 @@ func (c *codexRemote) request(m codexMessage) {
 	case "item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "applyPatchApproval":
 		ix.Kind = proto.IxPermission
 		legacy := m.Method == "execCommandApproval" || m.Method == "applyPatchApproval"
+		var amendments codexApprovalAmendments
 		if m.Method == "item/commandExecution/requestApproval" || m.Method == "execCommandApproval" {
 			var command string
 			if json.Unmarshal(r.Command, &command) != nil && len(r.Command) > 0 {
@@ -120,9 +190,7 @@ func (c *codexRemote) request(m codexMessage) {
 				command = strings.Join(argv, " ")
 			}
 			ix.ToolName, ix.AlwaysLabel, ix.Summary = "Bash", "本会话不再问这个命令", unwrapShell(command)
-			if len(r.ExecAmendment) > 0 || len(r.NetworkAmendments) > 0 {
-				ix.AlwaysLabel = i18n.T(i18n.Default, "hub-computer.lcu_always")
-			}
+			amendments = r.approvalAmendments(&ix, c.spec.Home)
 			ix.ToolInput, _ = json.Marshal(map[string]any{"command": ix.Summary})
 		} else {
 			paths = append(paths, slices.Sorted(maps.Keys(r.FileChanges))...)
@@ -132,10 +200,9 @@ func (c *codexRemote) request(m codexMessage) {
 			ix.ToolName, ix.AlwaysLabel = "Edit", "本会话不再问这些文件"
 			ix.Summary = firstNonEmpty(strings.Join(paths, "\n"), "修改文件")
 			ix.ToolInput, _ = json.Marshal(map[string]any{"file_path": firstNonEmpty(paths...)})
-			r.ExecAmendment, r.NetworkAmendments = nil, nil
 		}
 		response = func(res proto.Resolution) (any, bool) {
-			decision := r.approval(res, legacy)
+			decision := amendments.approval(res, legacy)
 			return map[string]any{"decision": decision}, decision != nil
 		}
 	case "item/permissions/requestApproval":
@@ -160,24 +227,27 @@ func (c *codexRemote) request(m codexMessage) {
 			return map[string]any{"permissions": p, "scope": scope}, true
 		}
 	case "item/tool/requestUserInput":
-		ix.Kind, ix.ToolName, ix.CanCancel = proto.IxQuestion, "request_user_input", true
-		for _, q := range r.Questions {
-			if q.IsSecret || len(q.Options) == 0 {
-				ix.Fields = append(ix.Fields, proto.Field{Key: q.ID, Label: q.Question.Question, Secret: q.IsSecret, Optional: q.IsOther})
-			}
-			// Preserve the chat clients' text prompt for required, non-secret answers.
-			if !q.IsSecret && (len(q.Options) > 0 || !q.IsOther) {
-				q.Question.MultiSelect = q.MultiSelect || q.Question.MultiSelect
-				ix.Questions = append(ix.Questions, q.Question)
-			}
+		if !r.userInputCard(&ix) {
+			return
 		}
 		response = func(res proto.Resolution) (any, bool) {
 			answers := map[string]any{}
-			if res.Cancel {
+			if res.Cancel || res.Action == "cancel" || res.Action == "decline" ||
+				(ix.Kind == proto.IxPermission && res.Allow != nil && !*res.Allow) {
 				return map[string]any{"answers": answers}, true
 			}
+			if ix.Kind == proto.IxElicitation && res.Action != "accept" {
+				return nil, false
+			}
 			for _, q := range r.Questions {
-				a := firstNonEmpty(res.Values[q.ID], res.Answers[q.ID], res.Answers[q.Question.Question])
+				a := res.Values[q.ID]
+				if !q.IsSecret {
+					if ix.Kind == proto.IxElicitation {
+						a, _ = res.Content[q.ID].(string)
+					} else if ix.Kind == proto.IxQuestion {
+						a = firstNonEmpty(a, res.Answers[q.ID], res.Answers[q.Question.Question])
+					}
+				}
 				values := []string{a}
 				switch {
 				case len(r.Questions) == 1 && len(q.Options) > 0 && !q.IsSecret && len(res.Options) > 0:
@@ -195,7 +265,7 @@ func (c *codexRemote) request(m codexMessage) {
 				}
 				answers[q.ID] = map[string]any{"answers": values}
 			}
-			return map[string]any{"answers": answers}, len(answers) > 0 || (len(r.Questions) > 0 && res.Allow != nil && *res.Allow)
+			return map[string]any{"answers": answers}, len(answers) > 0 || res.Action == "accept" || (res.Allow != nil && *res.Allow)
 		}
 	case "mcpServer/elicitation/request":
 		if r.Meta.Kind == "mcp_tool_call" {
@@ -203,7 +273,12 @@ func (c *codexRemote) request(m codexMessage) {
 			ix.ToolInput, _ = json.Marshal(r.Meta.ToolParams)
 		} else {
 			switch r.Mode {
-			case "form", "openai/form", "openaiForm", "url", "openai/userVerification":
+			case "form", "openai/form", "openaiForm":
+				if !codexElicitationObject(r.RequestedSchema) {
+					return
+				}
+				r.Mode = "form"
+			case "url":
 			default:
 				return
 			}
@@ -285,12 +360,80 @@ func (c *codexRemote) request(m codexMessage) {
 		c.wire.reply(m.ID, result)
 		// Legacy denials carry their own feedback.
 		if m.Method != "execCommandApproval" && m.Method != "applyPatchApproval" && !res.Cancel && res.Action != "cancel" &&
+			m.Method != "item/tool/requestUserInput" &&
 			ix.Kind == proto.IxPermission && res.Allow != nil && !*res.Allow && strings.TrimSpace(res.Message) != "" {
 			sctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
 			defer stop()
 			c.sendDecision(sctx, t.publicID, prompts.RenderRefused(strings.TrimSpace(res.Message)))
 		}
 	}()
+}
+
+func (r codexRemoteRequest) userInputCard(ix *proto.Interaction) bool {
+	ix.ToolName, ix.CanCancel = "request_user_input", true
+	hasSecret, hasChoices, hasOptionalText := false, false, false
+	ids := make(map[string]bool, len(r.Questions))
+	for _, q := range r.Questions {
+		if strings.TrimSpace(q.ID) == "" || ids[q.ID] || strings.TrimSpace(q.Question.Question) == "" {
+			return false
+		}
+		ids[q.ID] = true
+		hasSecret = hasSecret || q.IsSecret
+		hasChoices = hasChoices || (!q.IsSecret && len(q.Options) > 0)
+		hasOptionalText = hasOptionalText || (len(q.Options) == 0 && q.IsOther)
+	}
+	switch {
+	case len(ids) == 0 || hasChoices && (hasSecret || hasOptionalText):
+		// No card combines secure fields or skippable text with native question choices.
+		return false
+	case hasSecret:
+		ix.Kind, ix.CanCancel = proto.IxPermission, false
+		for _, q := range r.Questions {
+			ix.Fields = append(ix.Fields, proto.Field{Key: q.ID, Label: q.Question.Question, Secret: q.IsSecret, Optional: q.IsOther})
+		}
+	case !hasChoices:
+		properties := make(map[string]any, len(r.Questions))
+		var required []string
+		for _, q := range r.Questions {
+			field := map[string]any{"type": "string", "title": q.Question.Question}
+			if !q.IsOther {
+				field["minLength"] = 1
+				required = append(required, q.ID)
+			}
+			properties[q.ID] = field
+		}
+		schema := map[string]any{"type": "object", "properties": properties}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		raw, _ := json.Marshal(schema)
+		ix.Kind, ix.Elicitation = proto.IxElicitation, &proto.Elicitation{Mode: "form", RequestedSchema: raw}
+	default:
+		ix.Kind = proto.IxQuestion
+		for _, q := range r.Questions {
+			q.Question.MultiSelect = q.MultiSelect || q.Question.MultiSelect
+			ix.Questions = append(ix.Questions, q.Question)
+		}
+		return !proto.HasDuplicateQuestionText(ix.Questions)
+	}
+	return true
+}
+
+func codexElicitationObject(raw json.RawMessage) bool {
+	var schema struct {
+		Type       string                    `json:"type"`
+		Properties map[string]map[string]any `json:"properties"`
+		Required   []string                  `json:"required"`
+	}
+	if json.Unmarshal(raw, &schema) != nil || schema.Type != "object" || len(schema.Properties) == 0 {
+		return false
+	}
+	for _, property := range schema.Properties {
+		if property == nil {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(schema.Required, func(key string) bool { return schema.Properties[key] == nil })
 }
 
 // The Codex observer forwards permission and elicitation cancellations as runtime decisions.
@@ -305,7 +448,11 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction) (prot
 	defer cancel()
 	err := n.peer.Call(ctx, "interaction.create", map[string]any{"interaction": ix, "origin": n.assistantOrigin(ix.SessionID)}, &res)
 	if err != nil {
-		_ = n.peer.Notify("interaction.cancel", map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
+		method := "interaction.cancel"
+		if ix.Kind == proto.IxPlan && errors.Is(ctx.Err(), context.Canceled) {
+			method = "interaction.dismiss"
+		}
+		_ = n.peer.Notify(method, map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
 	}
 	validCancel := ix.Kind != proto.IxQuestion || (ix.CanCancel && res.IsQuestionCancel())
 	return res, err == nil && ctx.Err() == nil && !res.Dismiss && !res.Remembered && res.AnsweredBy == "" && !res.Late && (!res.Cancel || validCancel)
@@ -313,37 +460,129 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction) (prot
 
 // confirmPlan waits off the app-server read loop.
 func (c *codexRemote) confirmPlan(ctx context.Context, t remoteThread, plan *remotePlan) {
-	defer plan.cancel()
+	defer func() {
+		plan.cancel()
+		c.mu.Lock()
+		if current := c.threads[t.id]; current.plan == plan {
+			current.plan = nil
+			c.threads[t.id] = current
+		}
+		c.mu.Unlock()
+	}()
 	if ctx.Err() != nil || c.n.sessionBlocked(t.publicID, t.cwd) {
 		return
 	}
 	now := time.Now().UTC()
+	afterMode := firstNonEmpty(proto.PlanAfterMode(c.n.planThen(t.publicID)), "default")
 	ix := proto.Interaction{ID: codexInteractionID(t.publicID, "plan", plan.item, "", ""), SessionID: t.publicID,
 		Cwd: t.cwd, SessionTitle: t.title, Kind: proto.IxPlan, Agent: "codex", ToolUseID: plan.item,
-		Plan: plan.text, PlanThen: c.n.planThen(t.publicID), CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout)}
+		Plan: plan.text, PlanThen: afterMode, CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout)}
 	res, ok := c.askRemote(ctx, ix)
 	if !ok || res.Cancel || res.Approve == nil {
 		return
 	}
-	owner, current, err := c.n.codexOwner(t.publicID)
-	if err != nil || owner != c || current.plan != plan || current.turn != "" {
-		return
-	}
 	ctx, done := context.WithTimeout(ctx, 20*time.Second)
 	defer done()
+	err := c.continuePlan(ctx, t, plan, res, afterMode)
+	if err == nil || errors.Is(err, errCodexPlanSuperseded) || errors.Is(err, context.Canceled) {
+		return
+	}
+	c.n.logf("codex %s: continue plan: %v", t.publicID, err)
+	c.mu.Lock()
+	current, loaded := c.threads[t.id]
+	if loaded && current.ended == plan.turn && current.turn == "" && !current.startingPersonaTurn &&
+		(current.plan == plan || current.plan == nil) {
+		current.failure = err.Error()
+		current.failureKind = ""
+		current.revision++
+		c.threads[t.id] = current
+	}
+	c.mu.Unlock()
+	c.n.notifyCodex()
+}
+
+func (c *codexRemote) continuePlan(ctx context.Context, t remoteThread, plan *remotePlan, res proto.Resolution, afterMode string) error {
 	var next struct{ Prompt string }
+	decision := codexPlanDecision{owner: c, plan: plan}
 	if *res.Approve {
+		decision.afterMode = afterMode
+		if _, err := c.verifyPlan(ctx, t, plan); err != nil {
+			return fmt.Errorf("verify approved plan: %w", err)
+		}
 		params := map[string]string{"threadId": t.id, "markdown": plan.text}
-		if err := c.wire.call(ctx, "thread/prepareApprovedPlan", params, &next); err != nil {
-			c.n.logf("codex %s: prepare approved plan: %v", t.publicID, err)
-			return
+		err := c.wire.call(ctx, "thread/prepareApprovedPlan", params, &next)
+		switch {
+		case codexMethodMissing(err):
+			next.Prompt = "Implement the plan."
+		case err != nil:
+			return fmt.Errorf("prepare approved plan: %w", err)
+		case strings.TrimSpace(next.Prompt) == "":
+			return errors.New("Codex returned no prompt for the approved plan")
 		}
 	} else if feedback := strings.TrimSpace(res.Feedback); feedback != "" {
 		next.Prompt = prompts.RenderRefused(feedback)
 	}
 	if next.Prompt != "" {
-		c.sendDecision(context.WithValue(ctx, codexPlanDecisionKey{}, *res.Approve), t.publicID, next.Prompt)
+		return c.n.sendCodex(context.WithValue(ctx, codexPlanDecisionKey{}, decision), t.publicID, next.Prompt, nil)
 	}
+	return nil
+}
+
+var errCodexPlanSuperseded = errors.New("Codex plan is no longer pending")
+
+// The caller holds c.mu.
+func (c *codexRemote) planCurrent(t remoteThread, plan *remotePlan) bool {
+	return c.ready && t.joined && !t.provisional && t.plan == plan && t.ended == plan.turn &&
+		t.turn == "" && !t.startingPersonaTurn && (t.status == proto.StatusDone || t.status == proto.StatusIdle)
+}
+
+func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remotePlan) (remoteThreadData, error) {
+	owner, _, err := c.n.codexOwner(t.publicID)
+	if err != nil || owner != c {
+		return remoteThreadData{}, errCodexPlanSuperseded
+	}
+	c.mu.Lock()
+	current := c.planCurrent(c.threads[t.id], plan)
+	c.mu.Unlock()
+	if !current || ctx.Err() != nil {
+		return remoteThreadData{}, errCodexPlanSuperseded
+	}
+	var reply struct{ Thread remoteThreadData }
+	params := map[string]any{"threadId": t.id, "includeTurns": true}
+	err = c.wire.call(ctx, "thread/read", params, &reply)
+	if codexMethodMissing(err) {
+		// Paginated history may require reading turns through its own endpoint.
+		params["includeTurns"] = false
+		err = c.wire.call(ctx, "thread/read", params, &reply)
+	}
+	if err != nil {
+		return remoteThreadData{}, err
+	}
+	d := reply.Thread
+	if d.ID != t.id || d.Status.Type != "idle" {
+		return remoteThreadData{}, errCodexPlanSuperseded
+	}
+	var latestID, latestStatus string
+	if len(d.Turns) != 0 {
+		latest := d.Turns[len(d.Turns)-1]
+		latestID, latestStatus = latest.ID, latest.Status
+	} else if d.HistoryMode == "paginated" {
+		var page struct{ Data []codexRewindTurn }
+		params := map[string]any{"threadId": t.id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1}
+		if err := c.wire.call(ctx, "thread/turns/list", params, &page); err != nil {
+			return remoteThreadData{}, err
+		}
+		if len(page.Data) != 0 {
+			latestID, latestStatus = page.Data[0].ID, page.Data[0].Status
+		}
+	}
+	c.mu.Lock()
+	current = c.planCurrent(c.threads[t.id], plan)
+	c.mu.Unlock()
+	if !current || ctx.Err() != nil || latestID != plan.turn || latestStatus != "completed" {
+		return remoteThreadData{}, errCodexPlanSuperseded
+	}
+	return d, nil
 }
 
 func (c *codexRemote) sendDecision(ctx context.Context, id, text string) {

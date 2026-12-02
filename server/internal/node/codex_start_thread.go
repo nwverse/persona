@@ -92,17 +92,14 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 	if e.ServiceTier != "" {
 		params["serviceTier"] = e.ServiceTier
 	}
-	if e.TaskInstructions != "" {
-		params["developerInstructions"] = e.TaskInstructions
-	}
 	return params, endpoint
 }
 
-func codexStartHasSettings(argv []string, cwd string, e modelExecution) bool {
-	if e.Model != "" && e.Model != "default" || e.Effort != "" || e.TaskInstructions != "" {
+func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, dedicatedInstructions bool) bool {
+	if runs.Model != "" && runs.Model != "default" || runs.Effort != "" || dedicatedInstructions {
 		return true
 	}
-	params, _ := codexStartParams(argv, cwd, e)
+	params, _ := codexStartParams(argv, cwd, runs)
 	for _, key := range []string{"model", "sandbox", "approvalPolicy", "developerInstructions"} {
 		if _, ok := params[key]; ok {
 			return true
@@ -420,6 +417,9 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	thread.serviceTier = tier
 	thread.created = time.Now()
 	thread.revision++
+	if thread.files == nil {
+		thread.files = map[string][]string{}
+	}
 	c.threads[t.raw] = thread
 	c.mu.Unlock()
 	keep = true

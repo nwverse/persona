@@ -75,9 +75,39 @@ func TestCodexRemoteApprovalAmendmentsAndCancel(t *testing.T) {
 			if ix.Kind != proto.IxPermission || ix.ToolName != "Bash" || ix.ToolUseID != "command" || !reflect.DeepEqual(result["decision"], tc.want) {
 				t.Fatalf("approval: interaction=%+v reply=%v", ix, result)
 			}
+			wantLabel := "持久允许命令前缀（跨会话）：go test"
+			if strings.HasPrefix(tc.name, "network") {
+				wantLabel = "持久允许访问主机（跨会话）：example.com"
+				if !strings.Contains(ix.Reason, "持久拒绝访问主机（跨会话）：example.com") {
+					t.Fatalf("network denial scope missing: %q", ix.Reason)
+				}
+			}
+			if ix.AlwaysLabel != wantLabel || !strings.Contains(ix.Reason, wantLabel) ||
+				!strings.Contains(ix.Reason, "CODEX_HOME") || !strings.Contains(ix.Reason, c.spec.Home) {
+				t.Fatalf("persistent scope missing: label=%q reason=%q", ix.AlwaysLabel, ix.Reason)
+			}
 			c.request(m)
 			if len(hub.interactions()) != 1 || f.replyCount() != 1 || f.count("turn/start") != 0 {
 				t.Fatal("approval was answered twice or cancellation sent feedback as a turn")
+			}
+		})
+	}
+}
+
+func TestCodexRemoteMalformedAmendmentStaysSessionScoped(t *testing.T) {
+	yes := true
+	for _, prefix := range []any{[]string{}, []string{"", "test"}, "go test", []any{"go", 42}} {
+		t.Run(string(mustJSON(prefix)), func(t *testing.T) {
+			_, hub, f, c, _ := codexRemoteAskFixture(t)
+			params := map[string]any{"threadId": remoteRaw, "command": "go test", "reason": "Run the checks.",
+				"proposedExecpolicyAmendment": prefix, "proposedNetworkPolicyAmendments": []any{
+					map[string]any{"action": "allow", "host": "https://example.com/path"},
+					map[string]any{"action": "allow", "host": ""},
+					map[string]any{"action": "other", "host": "example.com"},
+				}}
+			ix, reply := codexRemoteAskAnswer(t, hub, f, c, codexRemoteAskMessage("item/commandExecution/requestApproval", params), proto.Resolution{Allow: &yes, Always: true})
+			if reply["decision"] != "acceptForSession" || ix.AlwaysLabel != "本会话不再问这个命令" || ix.Reason != "Run the checks." {
+				t.Fatalf("session approval: label=%q reason=%q reply=%v", ix.AlwaysLabel, ix.Reason, reply)
 			}
 		})
 	}
@@ -118,7 +148,7 @@ func TestCodexRemoteLegacyApprovals(t *testing.T) {
 }
 
 func TestCodexRemoteMCPElicitation(t *testing.T) {
-	for _, mode := range []string{"form", "openai/form", "openaiForm", "url", "openai/userVerification"} {
+	for _, mode := range []string{"form", "openai/form", "openaiForm", "url"} {
 		for _, action := range []string{"accept", "decline", "cancel"} {
 			t.Run(mode+"/"+action, func(t *testing.T) {
 				_, hub, f, c, _ := codexRemoteAskFixture(t)
@@ -132,7 +162,11 @@ func TestCodexRemoteMCPElicitation(t *testing.T) {
 				}
 				e := ix.Elicitation
 				var gotSchema map[string]any
-				if json.Unmarshal(e.RequestedSchema, &gotSchema) != nil || !reflect.DeepEqual(gotSchema, schema) || e.Mode != mode || e.Message != "Confirm access." || e.URL != params["url"] || e.ID != "verify-1" {
+				wantMode := "form"
+				if mode == "url" {
+					wantMode = "url"
+				}
+				if json.Unmarshal(e.RequestedSchema, &gotSchema) != nil || !reflect.DeepEqual(gotSchema, schema) || e.Mode != wantMode || e.Message != "Confirm access." || e.URL != params["url"] || e.ID != "verify-1" {
 					t.Fatalf("elicitation metadata changed: %+v", e)
 				}
 				var wantContent any
@@ -147,11 +181,32 @@ func TestCodexRemoteMCPElicitation(t *testing.T) {
 	}
 }
 
+func TestCodexRemoteUnsupportedMCPElicitation(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"}}}`)
+	for _, tc := range []struct{ mode, schema string }{
+		{"openai/userVerification", string(schema)}, {"unknown", string(schema)}, {"form", "{}"}, {"openai/form", "null"},
+		{"openaiForm", `{"type":"array","properties":{"name":{"type":"string"}}}`},
+		{"form", `{"type":"object","properties":{"name":null}}`},
+		{"form", `{"type":"object","properties":{}}`},
+	} {
+		_, hub, f, c, _ := codexRemoteAskFixture(t)
+		m := codexRemoteAskMessage("mcpServer/elicitation/request", map[string]any{"threadId": remoteRaw, "mode": tc.mode, "requestedSchema": json.RawMessage(tc.schema)})
+		c.request(m)
+		c.mu.Lock()
+		asks := len(c.asks)
+		c.mu.Unlock()
+		if asks != 0 || len(hub.interactions()) != 0 || f.replyCount() != 0 {
+			t.Fatalf("unsupported elicitation %q %s published a card or replied", tc.mode, tc.schema)
+		}
+	}
+}
+
 func TestCodexRemoteRequestUserInputFields(t *testing.T) {
 	yes := true
 	choices := []any{map[string]any{"label": "A"}, map[string]any{"label": "B"}, map[string]any{"label": "A, B"}}
 	for _, tc := range []struct {
 		name      string
+		kind      string
 		questions []any
 		res       proto.Resolution
 		answers   map[string]any
@@ -161,18 +216,23 @@ func TestCodexRemoteRequestUserInputFields(t *testing.T) {
 		{name: "multi-select options", questions: []any{map[string]any{"id": "choices", "question": "Choose items", "multiSelect": true, "options": choices}}, res: proto.Resolution{Options: []string{"A", "B"}}, answers: map[string]any{"choices": map[string]any{"answers": []any{"A", "B"}}}, multi: true},
 		{name: "multi-select values", questions: []any{map[string]any{"id": "choices", "question": "Choose items", "multiSelect": true, "options": choices}}, res: proto.Resolution{Values: map[string]string{"choices": "B, A\nB"}}, answers: map[string]any{"choices": map[string]any{"answers": []any{"B", "A", "B"}}}, multi: true},
 		{name: "comma in option label", questions: []any{map[string]any{"id": "choices", "question": "Choose items", "multiSelect": true, "options": choices}}, res: proto.Resolution{Answers: map[string]string{"Choose items": "A, B"}}, answers: map[string]any{"choices": map[string]any{"answers": []any{"A, B"}}}, multi: true},
-		{name: "optional omitted", questions: []any{map[string]any{"id": "note", "question": "Optional note", "isOther": true}}, res: proto.Resolution{Allow: &yes}, answers: map[string]any{}, fields: []proto.Field{{Key: "note", Label: "Optional note", Optional: true}}},
-		{name: "required and optional text", questions: []any{map[string]any{"id": "name", "question": "Name"}, map[string]any{"id": "note", "question": "Optional note", "isOther": true}}, res: proto.Resolution{Values: map[string]string{"name": "Sample"}}, answers: map[string]any{"name": map[string]any{"answers": []any{"Sample"}}}, fields: []proto.Field{{Key: "name", Label: "Name"}, {Key: "note", Label: "Optional note", Optional: true}}},
-		{name: "secret", questions: []any{map[string]any{"id": "password", "question": "Password", "isSecret": true, "options": choices}}, res: proto.Resolution{Values: map[string]string{"password": "synthetic-password"}}, answers: map[string]any{"password": map[string]any{"answers": []any{"synthetic-password"}}}, fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}}},
-		{name: "optional secret", questions: []any{map[string]any{"id": "password", "question": "Password", "isSecret": true, "isOther": true}}, res: proto.Resolution{Allow: &yes}, answers: map[string]any{}, fields: []proto.Field{{Key: "password", Label: "Password", Secret: true, Optional: true}}},
-		{name: "cancel", questions: []any{map[string]any{"id": "name", "question": "Name"}}, res: proto.Resolution{Cancel: true}, answers: map[string]any{}, fields: []proto.Field{{Key: "name", Label: "Name"}}},
+		{name: "optional omitted", kind: proto.IxElicitation, questions: []any{map[string]any{"id": "note", "question": "Optional note", "isOther": true}}, res: proto.Resolution{Action: "accept"}, answers: map[string]any{}},
+		{name: "required and optional text", kind: proto.IxElicitation, questions: []any{map[string]any{"id": "name", "question": "Name"}, map[string]any{"id": "note", "question": "Optional note", "isOther": true}}, res: proto.Resolution{Action: "accept", Content: map[string]any{"name": "Sample"}}, answers: map[string]any{"name": map[string]any{"answers": []any{"Sample"}}}},
+		{name: "secret", kind: proto.IxPermission, questions: []any{map[string]any{"id": "password", "question": "Password", "isSecret": true, "options": choices}}, res: proto.Resolution{Allow: &yes, Values: map[string]string{"password": "synthetic-password"}}, answers: map[string]any{"password": map[string]any{"answers": []any{"synthetic-password"}}}, fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}}},
+		{name: "optional secret ignores ordinary answers", kind: proto.IxPermission, questions: []any{map[string]any{"id": "password", "question": "Password", "isSecret": true, "isOther": true}}, res: proto.Resolution{Allow: &yes, Answers: map[string]string{"password": "ignored", "Password": "also ignored"}}, answers: map[string]any{}, fields: []proto.Field{{Key: "password", Label: "Password", Secret: true, Optional: true}}},
+		{name: "cancel", kind: proto.IxElicitation, questions: []any{map[string]any{"id": "name", "question": "Name"}}, res: proto.Resolution{Action: "cancel"}, answers: map[string]any{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, hub, f, c, _ := codexRemoteAskFixture(t)
 			params := map[string]any{"threadId": remoteRaw, "questions": tc.questions}
 			ix, result := codexRemoteAskAnswer(t, hub, f, c, codexRemoteAskMessage("item/tool/requestUserInput", params), tc.res)
-			if ix.Kind != proto.IxQuestion || !ix.CanCancel || !reflect.DeepEqual(ix.Fields, tc.fields) || !reflect.DeepEqual(result["answers"], tc.answers) {
+			kind := firstNonEmpty(tc.kind, proto.IxQuestion)
+			if ix.Kind != kind || ix.CanCancel != (kind != proto.IxPermission) || !reflect.DeepEqual(ix.Fields, tc.fields) || !reflect.DeepEqual(result["answers"], tc.answers) {
 				t.Fatalf("question: interaction=%+v reply=%v", ix, result)
+			}
+			if kind == proto.IxElicitation && (ix.Elicitation == nil || ix.Elicitation.Mode != "form" ||
+				!codexElicitationObject(ix.Elicitation.RequestedSchema)) {
+				t.Fatalf("missing text form: %+v", ix.Elicitation)
 			}
 			if tc.multi && (len(ix.Questions) != 1 || !ix.Questions[0].MultiSelect) {
 				t.Fatalf("multi-select not preserved: %+v", ix)
@@ -181,6 +241,20 @@ func TestCodexRemoteRequestUserInputFields(t *testing.T) {
 				t.Fatal("secret answer exposed as an ordinary question")
 			}
 		})
+	}
+}
+
+func TestCodexRemoteMixedSecretAndChoicesStayInTerminal(t *testing.T) {
+	_, hub, f, c, _ := codexRemoteAskFixture(t)
+	c.request(codexRemoteAskMessage("item/tool/requestUserInput", map[string]any{"threadId": remoteRaw, "questions": []any{
+		map[string]any{"id": "code", "question": "Code", "isSecret": true},
+		map[string]any{"id": "choice", "question": "Choose one", "options": []any{map[string]any{"label": "A"}}},
+	}}))
+	c.mu.Lock()
+	asks := len(c.asks)
+	c.mu.Unlock()
+	if asks != 0 || len(hub.interactions()) != 0 || f.replyCount() != 0 {
+		t.Fatal("a mixed request published a card or replied")
 	}
 }
 
@@ -226,6 +300,14 @@ func codexRemotePendingPlan(t *testing.T, c *codexRemote, hub *fakeHub) {
 	waitFor(t, "plan confirmation card", func() bool { return len(hub.interactions()) == 1 })
 }
 
+func codexRemotePlanRead(status, latest string) map[string]any {
+	turns := []map[string]string{{"id": "planning", "status": "completed"}}
+	if latest != "planning" {
+		turns = append(turns, map[string]string{"id": latest, "status": "completed"})
+	}
+	return map[string]any{"thread": map[string]any{"id": remoteRaw, "status": map[string]string{"type": status}, "turns": turns}}
+}
+
 func TestCodexRemotePlanConfirmation(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
@@ -244,7 +326,10 @@ func TestCodexRemotePlanConfirmation(t *testing.T) {
 			hub.answer = func(proto.Interaction) proto.Resolution { return <-answers }
 			hub.mu.Unlock()
 			f.mu.Lock()
-			f.response = func(method string, _ map[string]any) (any, bool) {
+			f.response = func(method string, p map[string]any) (any, bool) {
+				if method == "thread/read" && p["includeTurns"] == true {
+					return codexRemotePlanRead("idle", "planning"), true
+				}
 				if method == "thread/prepareApprovedPlan" {
 					return map[string]any{"prompt": "Execute the approved plan."}, true
 				}
@@ -287,7 +372,7 @@ func TestCodexRemotePlanConfirmation(t *testing.T) {
 }
 
 func TestCodexRemotePlanDismissedOnComputerActivity(t *testing.T) {
-	for _, method := range []string{"turn/started", "item/started", "thread/closed"} {
+	for _, method := range []string{"turn/started", "item/started", "thread/closed", "thread/archived", "thread/started"} {
 		t.Run(method, func(t *testing.T) {
 			n, hub, f, c, id := codexRemoteAskFixture(t)
 			answers := make(chan proto.Resolution, 1)
@@ -301,6 +386,15 @@ func TestCodexRemotePlanDismissedOnComputerActivity(t *testing.T) {
 				params["turn"] = map[string]any{"id": "computer-turn"}
 			} else if method == "item/started" {
 				params["item"] = map[string]any{"type": "userMessage", "id": "computer-input"}
+			} else if method == "thread/started" {
+				codexRemoteAskEvent(c, method, map[string]any{"thread": map[string]any{"id": remoteOther, "cwd": t.TempDir()}})
+				c.mu.Lock()
+				current := c.threads[remoteRaw]
+				c.mu.Unlock()
+				if current.plan == nil {
+					t.Fatal("a fresh thread in another folder dismissed the plan")
+				}
+				params["thread"] = map[string]any{"id": remoteOther, "cwd": current.cwd}
 			}
 			codexRemoteAskEvent(c, method, params)
 			waitFor(t, "plan card withdrawn", func() bool { return !n.activeAsks.active(id) })
@@ -314,6 +408,147 @@ func TestCodexRemotePlanDismissedOnComputerActivity(t *testing.T) {
 			answers <- proto.Resolution{Approve: &yes}
 			if f.count("thread/prepareApprovedPlan") != 0 || f.count("turn/start") != 0 || f.count("turn/steer") != 0 {
 				t.Fatal("late approval continued a plan already decided on the computer")
+			}
+		})
+	}
+}
+
+func TestCodexRemotePlanRechecksDaemonBeforeContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, latest string
+		wantPrepare          int
+		freshThread          bool
+	}{
+		{"unloaded", "notLoaded", "planning", 0, false},
+		{"active", "active", "planning", 0, false},
+		{"newer completed turn", "idle", "newer", 0, false},
+		{"newer turn after prepare", "idle", "newer", 1, false},
+		{"fresh thread during verification", "idle", "planning", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, hub, f, c, _ := codexRemoteAskFixture(t)
+			yes := true
+			hub.mu.Lock()
+			hub.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Approve: &yes} }
+			hub.mu.Unlock()
+			read := make(chan struct{}, 2)
+			f.mu.Lock()
+			f.response = func(method string, p map[string]any) (any, bool) {
+				switch {
+				case method == "thread/read" && p["includeTurns"] == true:
+					read <- struct{}{}
+					if tc.freshThread {
+						cwd := threadOf(c, remoteRaw).cwd
+						codexRemoteAskEvent(c, "thread/started", map[string]any{"thread": map[string]string{"id": remoteOther, "cwd": cwd}})
+					}
+					if tc.wantPrepare == 1 && f.count("thread/prepareApprovedPlan") == 0 {
+						return codexRemotePlanRead("idle", "planning"), true
+					}
+					return codexRemotePlanRead(tc.status, tc.latest), true
+				case method == "thread/prepareApprovedPlan":
+					return map[string]any{"prompt": "Implement the plan."}, true
+				}
+				return nil, false
+			}
+			f.mu.Unlock()
+			codexRemotePendingPlan(t, c, hub)
+			waitFor(t, "plan history checked", func() bool { return len(read) == 1+tc.wantPrepare })
+			waitFor(t, "plan decision finished", func() bool { return threadOf(c, remoteRaw).plan == nil })
+			if f.count("thread/prepareApprovedPlan") != tc.wantPrepare || f.count("turn/start") != 0 || f.count("turn/steer") != 0 {
+				t.Fatal("stale plan executed")
+			}
+		})
+	}
+}
+
+func TestCodexRemotePlanFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, recorded, mode, approval, sandbox string
+		prepareError, turnError                 int
+		paginated                               bool
+	}{
+		{name: "older daemon", mode: "default", prepareError: -32601},
+		{name: "invalid recorded mode", recorded: "plan", mode: "default", prepareError: -32601},
+		{name: "recorded edits", recorded: "acceptEdits", mode: "acceptEdits", approval: "untrusted", sandbox: "workspaceWrite", prepareError: -32601},
+		{name: "recorded bypass", recorded: proto.ModeBypass, mode: proto.ModeBypass, approval: "never", sandbox: "dangerFullAccess"},
+		{name: "paginated history", mode: "default", paginated: true},
+		{name: "explicit prepare rejection", mode: "default", prepareError: -32602},
+		{name: "fallback rejected", mode: "default", prepareError: -32601, turnError: -32602},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, hub, f, c, id := codexRemoteAskFixture(t)
+			n.state.put(id, sessionState{PlanThen: tc.recorded})
+			yes := true
+			hub.mu.Lock()
+			hub.answer = func(proto.Interaction) proto.Resolution {
+				// The recorded mode on the card wins over a conflicting client answer.
+				return proto.Resolution{Approve: &yes, Mode: "auto"}
+			}
+			hub.mu.Unlock()
+			f.mu.Lock()
+			f.response = func(method string, p map[string]any) (any, bool) {
+				switch {
+				case method == "thread/read" && p["includeTurns"] == true:
+					if tc.paginated {
+						return map[string]any{"thread": map[string]any{"id": remoteRaw, "historyMode": "paginated", "status": map[string]string{"type": "idle"}}}, true
+					}
+					return codexRemotePlanRead("idle", "planning"), true
+				case method == "thread/turns/list":
+					return map[string]any{"data": []map[string]string{{"id": "planning", "status": "completed"}}}, true
+				case method == "thread/prepareApprovedPlan":
+					if tc.prepareError != 0 {
+						return &codexError{Code: tc.prepareError, Message: "prepare rejected"}, true
+					}
+					return map[string]any{"prompt": "Execute the approved plan."}, true
+				case method == "turn/start" && tc.turnError != 0:
+					return &codexError{Code: tc.turnError, Message: "continuation rejected"}, true
+				}
+				return nil, false
+			}
+			f.mu.Unlock()
+			codexRemotePendingPlan(t, c, hub)
+			if got := hub.interactions()[0].PlanThen; got != tc.mode {
+				t.Fatalf("plan following mode = %q, want %q", got, tc.mode)
+			}
+			wantError := ""
+			switch {
+			case tc.turnError != 0:
+				wantError = "continuation rejected"
+			case tc.prepareError == -32602:
+				wantError = "prepare rejected"
+			}
+			waitFor(t, "plan decision outcome", func() bool {
+				current := threadOf(c, remoteRaw)
+				if wantError != "" {
+					return strings.Contains(current.failure, wantError)
+				}
+				return current.turn == "turn-1" && !current.startingPersonaTurn
+			})
+			turns := f.sent("turn/start")
+			if tc.prepareError == -32602 {
+				if len(turns) != 0 {
+					t.Fatalf("prepare rejection started a turn: %v", turns)
+				}
+				return
+			}
+			if len(turns) != 1 || f.count("turn/steer") != 0 {
+				t.Fatalf("plan continuation turns: %v", turns)
+			}
+			turn := turns[0]
+			wantText := "Execute the approved plan."
+			if tc.prepareError == -32601 {
+				wantText = "Implement the plan."
+			}
+			text := turn["input"].([]any)[0].(map[string]any)["text"]
+			mode := turn["collaborationMode"].(map[string]any)
+			approval, _ := turn["approvalPolicy"].(string)
+			sandbox, _ := turn["sandboxPolicy"].(map[string]any)
+			if turn["threadId"] != remoteRaw || text != wantText || mode["mode"] != "default" || approval != tc.approval ||
+				tc.sandbox != "" && sandbox["type"] != tc.sandbox || tc.sandbox == "" && sandbox != nil {
+				t.Fatalf("plan continuation settings: %v", turn)
+			}
+			if tc.paginated && f.count("thread/turns/list") != 2 {
+				t.Fatal("paginated history was not checked before preparing and continuing the plan")
 			}
 		})
 	}

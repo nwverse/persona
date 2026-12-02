@@ -104,17 +104,24 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 		{name: "sandbox", key: "sandbox", value: "read-only", flags: []string{"-s", "read-only"}},
 		{name: "approval policy", key: "approvalPolicy", value: "never", flags: []string{"-a", "never"}},
 		{name: "bypass", key: "sandbox", value: "danger-full-access", flags: []string{"--yolo"}},
-		{name: "execution instructions", key: "developerInstructions", value: "Keep scope.", execution: modelExecution{TaskInstructions: "Keep scope."}},
+		{name: "shared model with prompt fallback", key: "model", value: "example", execution: modelExecution{Model: "example", TaskInstructions: "Keep scope."}},
 		{name: "matching instructions", key: "developerInstructions", value: "Keep the task's scope.\nUse one closeout.", flags: []string{"-c", codexTaskConfig("Keep the task's scope.\nUse one closeout.")}, execution: modelExecution{TaskInstructions: "Keep the task's scope.\nUse one closeout."}},
 		{name: "JSON instructions", key: "developerInstructions", value: "Keep scope.\nUse one closeout.", flags: []string{"-c", `developer_instructions="Keep scope.\nUse one closeout."`}},
 		{name: "literal instructions", key: "developerInstructions", value: "Keep scope.", flags: []string{"-c", "developer_instructions='Keep scope.'"}},
-		{name: "execution overrides instructions", key: "developerInstructions", value: "Explicit policy.", flags: []string{"-c", `developer_instructions="Launcher policy."`}, execution: modelExecution{TaskInstructions: "Explicit policy."}},
+		{name: "launcher instructions with prompt fallback", key: "developerInstructions", value: "Launcher policy.", flags: []string{"-c", `developer_instructions="Launcher policy."`}, execution: modelExecution{TaskInstructions: "Keep scope."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
 			e := tc.execution
 			e.CodexEffortFallback = proto.CodexFallbackNotify
-			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, "", "w1", "", "")
+			prompt := ""
+			if tc.name == "shared model with prompt fallback" {
+				if err := os.WriteFile(n.codexConfigPath(), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				prompt = taskFallback("Review the change.", e.TaskInstructions)
+			}
+			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, prompt, "w1", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,19 +129,84 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 			if len(starts) != 1 || starts[0][tc.key] != tc.value || starts[0]["cwd"] != cwd {
 				t.Fatalf("thread/start parameters: %v", starts)
 			}
-			if _, ok := starts[0]["config"]; ok || rf.count("thread/settings/update") != 0 || rf.count("turn/start") != 0 {
-				t.Fatal("empty effort or first turn was sent")
+			if _, ok := starts[0]["config"]; ok || rf.count("thread/settings/update") != 0 {
+				t.Fatal("empty effort was sent")
+			}
+			turns := rf.sent("turn/start")
+			if prompt == "" && len(turns) != 0 {
+				t.Fatalf("unexpected first turn: %v", turns)
+			}
+			if prompt != "" && (len(turns) != 1 || turns[0]["input"].([]any)[0].(map[string]any)["text"] != prompt) {
+				t.Fatalf("prompt fallback was not sent intact: %v", turns)
 			}
 			if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
 				t.Fatalf("shared start: session=%+v argv=%q", s, ran)
 			}
-			if e.TaskInstructions != "" {
-				st, _ := n.state.get(s.SessionID)
-				if st.TaskInstructionChannel != "codex" {
-					t.Fatalf("lost native instruction channel: %+v", st)
-				}
+			if tc.key != "developerInstructions" && starts[0]["developerInstructions"] != nil {
+				t.Fatalf("prompt fallback became a developer instruction: %v", starts)
+			}
+			st, _ := n.state.get(s.SessionID)
+			wantChannel := ""
+			if tc.name == "matching instructions" {
+				wantChannel = "codex"
+			}
+			if st.TaskInstructionChannel != wantChannel {
+				t.Fatalf("task instruction channel = %q, want %q", st.TaskInstructionChannel, wantChannel)
 			}
 		})
+	}
+}
+
+func TestCodexStartThreadInheritsConfiguredSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, effort, instructions string
+	}{
+		{name: "inherited effort", effort: "low"},
+		{name: "prompt fallback", instructions: "Keep scope."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _, cwd, rf, _ := codexStartSettingsFixture(t)
+			config := []byte("model_reasoning_effort = 'low'\ndeveloper_instructions = 'Configured policy.'\n")
+			if err := os.WriteFile(n.codexConfigPath(), config, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e := modelExecution{Effort: tc.effort, TaskInstructions: tc.instructions, CodexEffortFallback: proto.CodexFallbackNotify}
+			if _, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, e, "", "w1", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			if rf.count("thread/start") != 0 || !slices.Equal(ran, []string{"codex"}) {
+				t.Fatalf("configured start: thread/start=%v argv=%q", rf.sent("thread/start"), ran)
+			}
+		})
+	}
+}
+
+func TestCodexStartThreadTracksImmediateFileChange(t *testing.T) {
+	n, _, cwd, rf, _ := codexStartSettingsFixture(t)
+	rf.mu.Lock()
+	rf.response = func(method string, _ map[string]any) (any, bool) {
+		return map[string]any{"thread": map[string]any{"id": remoteOther}}, method == "thread/start"
+	}
+	rf.mu.Unlock()
+	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{})
+	if err != nil || prepared == nil || prepared.raw != remoteOther {
+		t.Fatalf("prepare new thread: %+v, %v", prepared, err)
+	}
+	t.Cleanup(prepared.discard)
+	path := filepath.Join(cwd, "example.go")
+	notice, err := json.Marshal(map[string]any{"threadId": remoteOther, "item": map[string]any{
+		"type": "fileChange", "id": "edit", "changes": []map[string]string{{"path": path}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := prepared.server
+	c.message(codexMessage{Method: "item/started", Params: notice})
+	c.mu.Lock()
+	paths := c.threads[remoteOther].files["edit"]
+	c.mu.Unlock()
+	if !slices.Equal(paths, []string{path}) {
+		t.Fatalf("file change paths = %q, want %q", paths, path)
 	}
 }
 
