@@ -197,7 +197,7 @@ func ClientModules() []string {
 // "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
-	return []string{"execution-pools"}
+	return []string{"execution-pools", "personal-todos"}
 }
 
 // ExtensionModule is a module an approved installed extension may supply (docs/architecture/core-and-modules.md

@@ -222,6 +222,8 @@ func fromBriefSetup(b *modapi.BriefSetup) *setupBlock {
 
 type briefTodoPort struct{ s *Service }
 
+func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
+
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}

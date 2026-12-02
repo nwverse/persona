@@ -48,8 +48,9 @@ type TaskPort interface {
 	SetupTold(setup *BriefSetup, at time.Time)
 }
 
-// TodoPort reads open progress to-dos, to-do titles and stale post-closure PR follow-ups from the core.
+// TodoPort is the module boundary of the shared to-do ledger.
 type TodoPort interface {
+	Personal() PersonalTodoPort
 	OpenProgressTodos(ctx context.Context) []BriefTodoProgress
 	TodoTitle(id string) (string, bool)
 	StalePRFollowups(ctx context.Context, at time.Time, lang string) []BriefPRFollowup

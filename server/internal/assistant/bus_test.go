@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -49,6 +50,12 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 	if !s.modules.Loaded("weekly-review") { // the weekly review's routes are its module's (internal/modules/weekly-review)
 		want = slices.DeleteFunc(want, func(r string) bool {
 			return strings.Contains(r, " /api/v1/weekly-review")
+		})
+	}
+	if !s.modules.Loaded("personal-todos") {
+		want = slices.DeleteFunc(want, func(r string) bool {
+			_, path, _ := strings.Cut(r, " ")
+			return strings.HasPrefix(path, modapi.PersonalTodosPath+"/")
 		})
 	}
 	slices.Sort(got)

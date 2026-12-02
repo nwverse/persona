@@ -602,8 +602,18 @@ func (s *Service) quietTask(ctx context.Context, origin string) bool {
 // apps; db.ErrTodoNotFound when it is not there. The DELETE route and the code that must take back a todo it just
 // made (a topic that turned out to be taken, the lark module's thread_open.go) both go through it.
 func (s *Service) removeTodo(ctx context.Context, id string) error {
+	return s.removeTodoChecked(ctx, id, nil)
+}
+
+func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
 	s.todos.writing.Lock()
 	if current, ok := s.todoNow(id); ok {
+		if check != nil {
+			if err := check(current); err != nil {
+				s.todos.writing.Unlock()
+				return err
+			}
+		}
 		err := s.receivedFindingsCloseError(current, nil)
 		if err == nil {
 			err = s.investigationParentDeleteError(current)
