@@ -91,7 +91,7 @@ type Pending struct {
 	Target      string                `json:"target"` // the binary the hub runs
 	Prev        string                `json:"prev"`   // the one to go back to
 	Started     time.Time             `json:"started"`
-	Online      []string              `json:"online"` // the machines connected before the restart: they must come back
+	Online      []string              `json:"online"` // previously connected Nodes; only ordinary updates wait for them
 	Starts      int                   `json:"starts"` // how many times the new version started (crash loops)
 	Auto        bool                  `json:"auto"`
 	PID         int                   `json:"pid"`        // the hub's process

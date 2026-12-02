@@ -568,36 +568,56 @@ func (u *updater) recordRolledBack(ctx context.Context) {
 	u.h.logf("update: %s went back to %s: %s", rb.ToVersion, u.h.version, rb.Reason)
 }
 
-// confirm decides whether the update this process is the result of worked: the database answers and every machine
-// connected before the restart is back within confirmIn. Then the nodes follow; otherwise back to the old binary.
+// confirm checks that the database answers. Ordinary updates also wait for the previously connected Nodes.
+// A controlled cutover starts confirmation once the local Hub listens and waits for its own Manager to be ready.
 func (u *updater) confirm(ctx context.Context, p update.Pending) {
 	u.set("confirming", "", "")
+	controlled := p.ControlledAttempt != ""
 	deadline := time.Now().Add(u.confirmIn)
-	missing := p.Online
-	for {
-		missing = u.offline(p.Online)
+	for ctx.Err() == nil {
+		var missing []string
+		var ready bool
+		if controlled {
+			ready = u.h.builtinManagerReady(p.ToVersion)
+		} else {
+			missing = u.offline(p.Online)
+			ready = len(missing) == 0
+		}
 		dbOK := u.h.store == nil
 		if !dbOK {
 			var x updateSettings
 			_, err := u.h.store.Setting(ctx, updateSettingsKey, &x)
 			dbOK = err == nil
 		}
-		if dbOK && len(missing) == 0 {
+		if dbOK && ready {
 			break
 		}
-		if !time.Now().Before(deadline) {
-			l := u.h.userLang()
-			why := su(l, "reason_no_database")
-			if dbOK {
-				why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			if controlled {
+				u.h.logf("update: still waiting to confirm committed build %d (database ready: %t, built-in manager ready: %t)", p.ToBuild, dbOK, ready)
+				deadline = time.Time{}
+			} else {
+				l := u.h.userLang()
+				why := su(l, "reason_no_database")
+				if dbOK {
+					why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
+				}
+				u.rollback(p, why)
+				return
 			}
-			u.rollback(p, why)
-			return
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(2 * time.Second):
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if controlled {
+		if missing := u.offline(p.Online); len(missing) > 0 {
+			u.h.logf("update: %d previously connected Nodes still offline during controlled confirmation", len(missing))
 		}
 	}
 	resolve, err := u.confirmControlled(p)
