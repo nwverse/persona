@@ -441,6 +441,19 @@ language. The node's own words are unchanged: what was Chinese is the catalog's 
 | Older hub, new node | The node's words reach the client as before. Errors that had no code (a tab, pane or terminal the engine would not open, close or split; a tab name; Run Agent Here's checks; `unsupported`) now carry one, so an older hub answers them 409 with the node's words instead of 502 with its generic summary. |
 | Older clients | Fields are additive. iOS's rename alert, which looks for an English `unsupported` or `is not running` in the message, shows the hub's sentence after "Couldn't rename:" instead; the web's worktree dialog also reads the code (`unsupported`, reason `engine_unsupported`). |
 
+### Reply translation block by block (#20453)
+
+`POST /api/v1/translate/message` keeps its body and answer; `stream`, `id`, `after` and `cancel` are new optional
+fields of the same route (docs/protocol/protocol.md, the `stream` row). The hub forwards the route as before: nothing
+changes in it, and polling needs no new route, capability or event.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | `stream: true` answers the layout and an id; the client polls for the events. |
+| New client, older manager | The older manager ignores `stream` and answers `{text}` as before; the client shows that as one translation of the whole reply (no blocks, so bilingual display shows it under the whole reply). |
+| Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
+| Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
