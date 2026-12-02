@@ -5,12 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path"
 	"slices"
 	"strings"
-	"unicode"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,7 +17,8 @@ type coldHighlightStructure struct {
 	events []highlightEvent
 }
 
-// highlightEvent captures only the compact structural metadata needed to classify a turn without retaining bodies.
+// highlightEvent captures only the compact structural metadata needed to classify deterministic
+// turn highlights (needs_you, starred, substantive decision cards) without retaining message bodies.
 type highlightEvent struct {
 	id        string
 	seq       int
@@ -31,7 +29,6 @@ type highlightEvent struct {
 	isError   bool
 	queued    bool
 	wake      bool
-	narration bool
 
 	isUserBlock     bool
 	userPresent     bool
@@ -42,13 +39,6 @@ type highlightEvent struct {
 
 	isSupervisionSource    bool
 	isSupervisionUserLevel bool
-	errorMark              bool
-	interruptedMark        bool
-	hasDelivery            bool
-	foldEditPaths          []string
-	toolEditPaths          []string
-	isApplyPatch           bool
-	isSendUserFile         bool
 	isDecisionTool         bool
 	isDecisionUnanswered   bool
 	supervisionTool        string
@@ -56,40 +46,17 @@ type highlightEvent struct {
 	taskReviewUserCheck    bool
 	taskReviewBackground   bool
 	supervisionFinishVis   string
-	isReportDoneWithPR     bool
-	hasVisibleReply        bool
-	isInterruptNotice      bool
 }
 
-var (
-	highlightEditTools = map[string]bool{
-		"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true,
-	}
-	highlightDecisionTools = map[string]bool{
-		"AskUserQuestion": true,
-		"ExitPlanMode":    true,
-		"ask_user":        true,
-		"task_plan":       true,
-	}
-	highlightSendFileTools = map[string]bool{
-		"SendUserFile":   true,
-		"send_user_file": true,
-	}
-	replyDeliveryExts = map[string]bool{
-		// Video
-		"mp4": true, "m4v": true, "mov": true, "webm": true, "mkv": true,
-		// Audio
-		"mp3": true, "m4a": true, "aac": true, "wav": true, "flac": true, "ogg": true, "opus": true,
-		// Image
-		"png": true, "jpg": true, "jpeg": true, "gif": true, "webp": true, "heic": true, "svg": true,
-		// Documents
-		"pdf": true, "docx": true, "doc": true, "pptx": true, "ppt": true,
-		"xlsx": true, "xls": true, "rtf": true, "csv": true, "ipynb": true,
-		"html": true, "zip": true, "key": true, "pages": true, "numbers": true,
-	}
-)
+var highlightDecisionTools = map[string]bool{
+	"AskUserQuestion": true,
+	"ExitPlanMode":    true,
+	"ask_user":        true,
+	"task_plan":       true,
+}
 
-// UserInputPositionsWithHighlights classifies turns from full items with deterministic marks and non-user origins.
+// UserInputPositionsWithHighlights classifies turns from full items with deterministic marks
+// (needs_you, starred, substantive decision cards) and non-user origins.
 // pendingToolUseIDs and starredItemIDs are supplied per request so caches remain stateless.
 func UserInputPositionsWithHighlights(items []proto.Item, metaOnly bool, pendingToolUseIDs, starredItemIDs []string) []proto.UserInputPosition {
 	events := make([]highlightEvent, 0, len(items))
@@ -318,7 +285,6 @@ func extractHighlightEvent(it proto.Item) highlightEvent {
 		isError:         it.IsError,
 		queued:          it.Queued,
 		wake:            it.Wake,
-		narration:       it.Narration,
 		supervisionUser: it.SupervisionUser || (it.Fold != nil && it.Fold.SupervisionUser),
 	}
 
@@ -359,71 +325,11 @@ func extractHighlightEvent(it proto.Item) highlightEvent {
 		}
 	}
 
-	// Task notice failures / interrupts (on injected user/system messages).
-	if in != nil && in.Kind == "task_notice" {
-		switch in.State {
-		case "failed":
-			ev.errorMark = true
-		case "interrupted":
-			ev.interruptedMark = true
-		}
-	}
-
-	// Turn-level errors and interrupts (never tool_result.is_error or fold.errors).
 	switch it.Kind {
-	case proto.KindNotice:
-		switch {
-		case isInterruptNoticeText(it.Text) && it.Task == nil:
-			ev.interruptedMark = true
-			ev.isInterruptNotice = true
-		case it.ModelRefusal != nil:
-			ev.errorMark = true
-		case it.Task != nil:
-			switch it.Task.Status {
-			case "failed":
-				ev.errorMark = true
-			case "interrupted":
-				ev.interruptedMark = true
-			}
-		case it.IsError || (strings.HasPrefix(it.Text, APIErrorPrefix) && !strings.HasSuffix(it.Text, APIRetrying)):
-			ev.errorMark = true
-		}
-	case proto.KindText:
-		if it.Role == "assistant" && !it.Narration {
-			if it.IsError || assistantwire.CutOff(it.Text) {
-				ev.errorMark = true
-			}
-			if !it.CodexHeartbeatQuiet && strings.TrimSpace(it.Text) != "" && (it.FullSize > 0 || !ReplyPlaceholder(it.Text)) {
-				ev.hasVisibleReply = true
-			}
-			if hasReplyDeliveryPath(it.Text) {
-				ev.hasDelivery = true
-			}
-		}
-	case proto.KindImage:
-		if it.Role == "assistant" {
-			ev.hasDelivery = true
-		}
-	case proto.KindVisualization:
-		ev.hasDelivery = true
-	case proto.KindFold:
-		if it.Fold != nil {
-			for _, ch := range it.Fold.Changes {
-				if p := strings.TrimSpace(ch.Path); p != "" {
-					ev.foldEditPaths = append(ev.foldEditPaths, path.Clean(p))
-				}
-			}
-			if len(it.Fold.Images) > 0 || len(it.Fold.ToolViews) > 0 {
-				ev.hasDelivery = true
-			}
-		}
 	case proto.KindToolUse:
 		extractToolUseHighlight(&ev, it)
 	case proto.KindToolResult:
 		extractToolResultHighlight(&ev, it)
-	}
-	if len(it.ToolViews) > 0 {
-		ev.hasDelivery = true
 	}
 	return ev
 }
@@ -435,20 +341,6 @@ func extractToolUseHighlight(ev *highlightEvent, it proto.Item) {
 	if highlightDecisionTools[canon] || (isPersonaMCPTool(canon) && highlightDecisionTools[base]) {
 		ev.isDecisionTool = true
 	}
-	if highlightSendFileTools[canon] || (isPersonaMCPTool(canon) && highlightSendFileTools[base]) {
-		ev.isSendUserFile = true
-	}
-	if highlightEditTools[it.ToolName] {
-		var in map[string]any
-		if json.Unmarshal(it.ToolInput, &in) == nil {
-			if file := editPath(in); file != "" {
-				ev.toolEditPaths = []string{file}
-			}
-		}
-	} else if it.ToolName == "apply_patch" {
-		ev.isApplyPatch = true
-		ev.toolEditPaths = applyPatchPaths(it.ToolInput)
-	}
 	if ev.supervisionTool == "task_review" {
 		var input struct {
 			Verdict   string `json:"verdict"`
@@ -457,15 +349,6 @@ func extractToolUseHighlight(ev *highlightEvent, it proto.Item) {
 		if json.Unmarshal(it.ToolInput, &input) == nil {
 			ev.taskReviewVerdict = input.Verdict
 			ev.taskReviewUserCheck = input.UserCheck
-		}
-	}
-	if base == "report_to_supervisor" && (canon == "report_to_supervisor" || isPersonaMCPTool(canon)) {
-		var input struct {
-			Kind       string `json:"kind"`
-			DeliveryPR string `json:"delivery_pr"`
-		}
-		if json.Unmarshal(it.ToolInput, &input) == nil && input.Kind == "done" && strings.TrimSpace(input.DeliveryPR) != "" {
-			ev.isReportDoneWithPR = true
 		}
 	}
 }
@@ -562,98 +445,6 @@ func turnOriginOf(it proto.Item, source *proto.MessageSource, in *proto.Injected
 	return proto.OriginSystem
 }
 
-func isInterruptNoticeText(text string) bool {
-	// i18n-ignore: canonical transcript interrupt markers across hub locales
-	return text == InterruptedNotice || text == "Interrupted" || text == "中断しました"
-}
-
-func applyPatchPaths(raw json.RawMessage) []string {
-	var in map[string]any
-	var patchText string
-	if json.Unmarshal(raw, &in) == nil {
-		if file := editPath(in); file != "" {
-			return []string{file}
-		}
-		for _, k := range []string{"patch", "input", "diff", "content"} {
-			if s, ok := in[k].(string); ok && s != "" {
-				patchText = s
-				break
-			}
-		}
-	} else {
-		_ = json.Unmarshal(raw, &patchText)
-	}
-	if patchText == "" {
-		return nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	for line := range strings.SplitSeq(patchText, "\n") {
-		line = strings.TrimSpace(line)
-		var file string
-		for _, prefix := range []string{"*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"} {
-			if rest, ok := strings.CutPrefix(line, prefix); ok {
-				file = strings.TrimSpace(rest)
-				break
-			}
-		}
-		if file != "" {
-			cleaned := path.Clean(file)
-			if !seen[cleaned] {
-				seen[cleaned] = true
-				out = append(out, cleaned)
-			}
-		}
-	}
-	return out
-}
-
-// hasReplyDeliveryPath mirrors web/src/lib/turns.ts replyPaths: detects explicit absolute (/… or ~/…)
-// media or document paths mentioned in an assistant answer, ignoring URLs and code files.
-func hasReplyDeliveryPath(text string) bool {
-	if !strings.Contains(text, "/") || !strings.Contains(text, ".") {
-		return false
-	}
-	runes := []rune(text)
-	for i := 0; i < len(runes); i++ {
-		if runes[i] != '/' && runes[i] != '~' {
-			continue
-		}
-		if runes[i] == '~' && (i+1 >= len(runes) || runes[i+1] != '/') {
-			continue
-		}
-		if runes[i] == '/' && i+1 < len(runes) && runes[i+1] == '/' {
-			continue
-		}
-		if i > 0 && !isReplyPathStartBoundary(runes[i-1]) {
-			continue
-		}
-		end := i
-		for end < len(runes) && !isReplyPathStopRune(runes[end]) {
-			end++
-		}
-		token := strings.TrimRight(string(runes[i:end]), ".,:;!?")
-		if dot := strings.LastIndexByte(token, '.'); dot > 0 && dot < len(token)-1 {
-			ext := strings.ToLower(token[dot+1:])
-			if replyDeliveryExts[ext] {
-				return true
-			}
-		}
-		i = end
-	}
-	return false
-}
-
-func isReplyPathStartBoundary(r rune) bool {
-	// i18n-ignore: match CJK/ASCII punctuation boundaries around reply paths (mirrors web/src/lib/turns.ts replyPaths)
-	return unicode.IsSpace(r) || strings.ContainsRune("`'\"(（「:：", r)
-}
-
-func isReplyPathStopRune(r rune) bool {
-	// i18n-ignore: match CJK/ASCII path stop delimiters (mirrors web/src/lib/turns.ts replyPaths)
-	return unicode.IsSpace(r) || strings.ContainsRune("`'\"()（）<>「」，。；！？", r)
-}
-
 type highlightGroup struct {
 	position      proto.UserInputPosition
 	start         int
@@ -729,7 +520,7 @@ func classifyHighlightEvents(events []highlightEvent, pendingToolUseIDs, starred
 				origin = proto.OriginSystem
 			}
 		}
-		marks, changedFiles, include := evaluateTurnHighlights(turn, origin, pendingSet, starredSet)
+		marks, include := evaluateTurnHighlights(turn, origin, pendingSet, starredSet)
 		if genuine || include {
 			pos := g.position
 			if len(marks) > 0 {
@@ -737,9 +528,6 @@ func classifyHighlightEvents(events []highlightEvent, pendingToolUseIDs, starred
 			}
 			if nonUser {
 				pos.Origin = origin
-			}
-			if changedFiles > 0 {
-				pos.ChangedFiles = changedFiles
 			}
 			out = append(out, pos)
 		}
@@ -749,7 +537,7 @@ func classifyHighlightEvents(events []highlightEvent, pendingToolUseIDs, starred
 	return out
 }
 
-func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, starredSet map[string]bool) (marks []string, changedFiles int, includeNonUser bool) {
+func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, starredSet map[string]bool) (marks []string, includeNonUser bool) {
 	uses := make(map[string]highlightEvent)
 	results := make(map[string]highlightEvent)
 	for _, ev := range turn {
@@ -760,18 +548,12 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		}
 	}
 
-	edited := map[string]bool{}
 	var (
-		hasNeedsYou        bool
-		hasError           bool
-		hasInterrupted     bool
-		hasStarred         bool
-		hasDecision        bool
-		hasDelivered       bool
-		promoted           bool
-		silentFinish       bool
-		hasInterruptNotice bool
-		hasVisibleReply    bool
+		hasNeedsYou  bool
+		hasStarred   bool
+		hasDecision  bool
+		promoted     bool
+		silentFinish bool
 	)
 
 	for _, ev := range turn {
@@ -781,26 +563,8 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		if ev.kind == proto.KindToolUse && ev.toolUseID != "" && pendingSet[ev.toolUseID] {
 			hasNeedsYou = true
 		}
-		if ev.errorMark {
-			hasError = true
-		}
-		if ev.interruptedMark {
-			hasInterrupted = true
-		}
-		if ev.isInterruptNotice {
-			hasInterruptNotice = true
-		}
 		if ev.supervisionUser || ev.isSupervisionUserLevel {
 			promoted = true
-		}
-		if ev.hasVisibleReply {
-			hasVisibleReply = true
-		}
-		if ev.hasDelivery {
-			hasDelivered = true
-		}
-		for _, p := range ev.foldEditPaths {
-			edited[p] = true
 		}
 	}
 
@@ -812,24 +576,9 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		if use.isDecisionTool && !res.isDecisionUnanswered {
 			hasDecision = true
 		}
-		if use.isSendUserFile {
-			hasDelivered = true
-		}
-		if len(use.toolEditPaths) > 0 {
-			for _, p := range use.toolEditPaths {
-				edited[p] = true
-			}
-			hasDelivered = true
-		} else if use.isApplyPatch {
-			hasDelivered = true
-		}
-		if use.isReportDoneWithPR {
-			hasDelivered = true
-		}
 		switch use.supervisionTool {
 		case "notify_user":
 			promoted = true
-			hasDelivered = true
 		case "ask_user":
 			promoted = true
 			if !res.isDecisionUnanswered {
@@ -844,33 +593,16 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 			}
 		case "task_review":
 			internalAccepted := use.taskReviewVerdict == "accepted" && !use.taskReviewUserCheck && res.taskReviewBackground
-			if !internalAccepted {
-				switch use.taskReviewVerdict {
-				case "accepted":
-					promoted = true
-					hasDelivered = true
-				case "needs_user":
-					promoted = true
-					hasDecision = true
-				}
+			if !internalAccepted && use.taskReviewVerdict == "needs_user" {
+				promoted = true
+				hasDecision = true
 			}
 		}
-	}
-
-	if len(edited) > 0 {
-		hasDelivered = true
-		changedFiles = len(edited)
 	}
 
 	var raw []string
 	if hasNeedsYou {
 		raw = append(raw, proto.MarkNeedsYou)
-	}
-	if hasError {
-		raw = append(raw, proto.MarkError)
-	}
-	if hasInterrupted {
-		raw = append(raw, proto.MarkInterrupted)
 	}
 	if hasStarred {
 		raw = append(raw, proto.MarkStarred)
@@ -878,32 +610,26 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 	if hasDecision {
 		raw = append(raw, proto.MarkDecision)
 	}
-	if hasDelivered {
-		raw = append(raw, proto.MarkDelivered)
-	}
 	marks = proto.MergeHighlightMarks(nil, raw...)
 
 	if origin == "" {
-		return marks, changedFiles, true
+		return marks, true
 	}
-	// Non-user turn visibility gate (Open Question 1 = Option A):
-	// Exclude silently folded supervision rounds and routine background rounds that produce no visible highlight.
-	completedSilent := len(turn) > 0 && turn[0].isSupervisionSource && !promoted && !hasInterruptNotice && silentFinish
+	// Non-user turn visibility gate: exclude silently folded supervision rounds and turns with no highlight marks.
+	completedSilent := len(turn) > 0 && turn[0].isSupervisionSource && !promoted && silentFinish
 	if completedSilent || len(marks) == 0 {
-		return nil, 0, false
+		return nil, false
 	}
 	if origin == proto.OriginSupervision {
-		includeNonUser = promoted || hasNeedsYou || hasError || hasInterrupted || hasStarred
+		includeNonUser = promoted || hasNeedsYou || hasStarred
 		if !includeNonUser {
-			return nil, 0, false
+			return nil, false
 		}
-		return marks, changedFiles, true
+		return marks, true
 	}
-	// Scheduled tasks, conversation relays, extensions, and system turns:
-	// Include when waiting on the user, errored/interrupted, starred, had a decision, or delivered visibly.
-	includeNonUser = hasNeedsYou || hasError || hasInterrupted || hasStarred || hasDecision || (hasDelivered && (promoted || hasVisibleReply))
+	includeNonUser = hasNeedsYou || hasStarred || hasDecision
 	if !includeNonUser {
-		return nil, 0, false
+		return nil, false
 	}
-	return marks, changedFiles, true
+	return marks, true
 }

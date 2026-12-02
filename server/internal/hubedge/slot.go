@@ -152,13 +152,22 @@ func (s *Slot) StandbyReady(ctx context.Context) error {
 // Switch asks the edge to replace this slot by binary. It returns nil once the edge releases this slot (the new one
 // is taking over: this process stops), or why the new one did not come up (this slot stays active).
 func (s *Slot) Switch(ctx context.Context, binary, prev, kind string, expect int64) error {
+	return s.switchRequest(ctx, Msg{T: MsgSwitch, Binary: binary, Prev: prev, Kind: kind, Expect: expect})
+}
+
+// SwitchControlled holds the Edge's route through the candidate's stopped backup and migration.
+func (s *Slot) SwitchControlled(ctx context.Context, binary string, expect int64) error {
+	return s.switchRequest(ctx, Msg{T: MsgSwitch, Binary: binary, Kind: KindUpdate, Expect: expect, Controlled: true})
+}
+
+func (s *Slot) switchRequest(ctx context.Context, m Msg) error {
 	s.switchMu.Lock()
 	defer s.switchMu.Unlock()
 	select {
 	case <-s.failed: // an old answer
 	default:
 	}
-	if err := s.out.send(Msg{T: MsgSwitch, Binary: binary, Prev: prev, Kind: kind, Expect: expect}); err != nil {
+	if err := s.out.send(m); err != nil {
 		s.release()
 		return fmt.Errorf("hubedge: send switch: %w", err)
 	}

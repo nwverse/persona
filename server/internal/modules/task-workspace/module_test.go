@@ -31,6 +31,9 @@ func (p *testTodoPort) InventoryLoaded() bool { return p.loaded }
 func (p *testTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
 	return nil // Probe and role tests never enter the configuration handlers.
 }
+func (p *testTodoPort) WorkspaceOrchestration() modapi.WorkspaceOrchestrationPort {
+	return nil
+}
 func (p *testTodoPort) WorkspaceBoard(_ context.Context, q modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	return p.board(q)
 }
@@ -111,7 +114,7 @@ func TestTaskWorkspaceProbes(t *testing.T) {
 	}
 	for _, pattern := range m.Info().HubRoutes {
 		method, path, _ := strings.Cut(pattern, " ")
-		path = strings.ReplaceAll(path, "{id}", "example")
+		path = strings.NewReplacer("{id}", "example", "{task_id}", "example").Replace(path)
 		for _, role := range []string{"answer", "extension"} {
 			r := httptest.NewRequest(method, path, nil)
 			r.Header.Set("X-Persona-Role", role)

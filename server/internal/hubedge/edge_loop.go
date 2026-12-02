@@ -213,7 +213,11 @@ func (e *edge) switchTo(r switchReq) error {
 		return e.ctx.Err()
 	}
 	green.send(Msg{T: MsgActivate})
-	if err := e.await(green, MsgReady, e.o.ActivateWait); err != nil {
+	activateWait := e.o.ActivateWait
+	if m.Controlled {
+		activateWait = max(activateWait, ControlledActivateWait)
+	}
+	if err := e.await(green, MsgReady, activateWait); err != nil {
 		e.kill(green)
 		if e.ctx.Err() != nil {
 			return e.ctx.Err()

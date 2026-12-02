@@ -893,23 +893,37 @@ func (c *Client) JSON(ctx context.Context, system, user string, out any) error {
 // JSONMax is JSON with room for a longer answer (summaries). A reply cut off at maxTokens before its object closed is
 // asked for once more with twice the room; cut off again, the error says so (ErrTruncated) instead of blaming the JSON.
 func (c *Client) JSONMax(ctx context.Context, system, user string, maxTokens int, out any) error {
-	system = prompts.RenderJSONOnly(system)
+	return c.JSONRequest(ctx, Request{
+		System:    system,
+		Messages:  []Message{{Role: RoleUser, Content: user}},
+		MaxTokens: maxTokens,
+	}, out)
+}
+
+// JSONRequest asks for a JSON object using req and decodes the first one in the reply into out.
+// Request options such as DisableThinking and BoundOutput are preserved across the single doubled-budget retry when a
+// reply stops at MaxTokens before closing its object; cut off again, the error wraps ErrTruncated.
+func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
+	req.System = prompts.RenderJSONOnly(req.System)
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = 1024
+	}
 	for attempt := 0; ; attempt++ {
-		text, truncated, err := c.complete(ctx, system, user, maxTokens)
+		r, err := c.Chat(ctx, req)
 		if err != nil {
 			return err
 		}
-		obj, err := FirstObject(text)
+		obj, err := FirstObject(r.Text)
 		if err == nil {
 			return unmarshalReply([]byte(obj), out)
 		}
-		if !truncated {
+		if !r.Truncated {
 			return err
 		}
 		if attempt > 0 {
-			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, maxTokens)
+			return fmt.Errorf("%w (max_tokens %d)", ErrTruncated, req.MaxTokens)
 		}
-		maxTokens *= 2
+		req.MaxTokens *= 2
 	}
 }
 

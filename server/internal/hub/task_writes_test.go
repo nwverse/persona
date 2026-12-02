@@ -222,6 +222,14 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	if err := json.Unmarshal([]byte(first), &core); err != nil || core.Task.ID == "" {
 		t.Fatalf("Core create: %s (%v)", first, err)
 	}
+	for _, pattern := range assistantwire.Routes {
+		method, path, _ := strings.Cut(pattern, " ")
+		if !strings.HasPrefix(path, assistantwire.TaskWorkspacePath+"/") {
+			continue
+		}
+		path = strings.NewReplacer("{id}", core.Task.ID.String(), "{task_id}", core.Task.ID.String()).Replace(path)
+		taskHTTP(t, mux, method, path, h.cfg.Token, assistantwire.AssistantID, "", "{}", http.StatusNotFound)
+	}
 	legacyPath := "/todos/" + core.Task.ID.String()
 	do(http.MethodPatch, legacyPath, "", `{"notes":"An edit from the offline queue"}`, http.StatusOK)
 	if again := do(http.MethodPost, "/tasks", coreOp, coreBody, http.StatusOK); again != first {

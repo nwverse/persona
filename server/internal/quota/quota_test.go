@@ -300,3 +300,57 @@ func TestTargetPreservesEscapedSegmentsAndDoGuardsExpandedBodyAndJSONLeaks(t *te
 		t.Fatalf("body read error leaked secret or missed placeholder: %v", err)
 	}
 }
+
+func TestDoEscapesKeyForPercentEncodedPathPlaceholder(t *testing.T) {
+	var gotRawPath, gotPath string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawPath, gotPath = r.URL.EscapedPath(), r.URL.Path
+		_, _ = io.WriteString(w, r.URL.EscapedPath())
+	}))
+	defer gw.Close()
+
+	base := gw.URL + "/tenants/team%2Falpha/v1"
+	for _, tc := range []struct {
+		name        string
+		rawURL      string
+		key         string
+		wantRawPath string
+		wantPath    string
+	}{
+		{
+			name:        "encodeURIComponent relative placeholder with slash key",
+			rawURL:      "/keys/%24%7Blauncher_key%7D/usage",
+			key:         "sk-a/b c?d",
+			wantRawPath: "/tenants/team%2Falpha/keys/sk-a%2Fb%20c%3Fd/usage",
+			wantPath:    "/tenants/team/alpha/keys/sk-a/b c?d/usage",
+		},
+		{
+			name:        "lowercase hex placeholder with traversal key",
+			rawURL:      "/keys/$%7blauncher_key%7d/usage",
+			key:         "../admin",
+			wantRawPath: "/tenants/team%2Falpha/keys/..%2Fadmin/usage",
+			wantPath:    "/tenants/team/alpha/keys/../admin/usage",
+		},
+		{
+			name:        "encodeURIComponent absolute placeholder with slash key",
+			rawURL:      gw.URL + "/tenants/team%2Falpha/keys/%24%7Blauncher_key%7D/usage",
+			key:         "sk-a/b",
+			wantRawPath: "/tenants/team%2Falpha/keys/sk-a%2Fb/usage",
+			wantPath:    "/tenants/team/alpha/keys/sk-a/b/usage",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRawPath, gotPath = "", ""
+			resp, err := Do(context.Background(), nil, base, tc.key, Request{URL: tc.rawURL})
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			if gotRawPath != tc.wantRawPath || gotPath != tc.wantPath {
+				t.Fatalf("gateway got raw=%q path=%q, want raw=%q path=%q", gotRawPath, gotPath, tc.wantRawPath, tc.wantPath)
+			}
+			if strings.Contains(resp.Body, tc.key) || strings.Contains(resp.Body, url.PathEscape(tc.key)) || !strings.Contains(resp.Body, KeyPlaceholder) {
+				t.Fatalf("response leaked key or missed placeholder: %+v", resp)
+			}
+		})
+	}
+}

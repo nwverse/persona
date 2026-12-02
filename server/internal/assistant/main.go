@@ -462,7 +462,12 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
 		LauncherReferences: func(ctx context.Context) []extmgr.LauncherReference { return svc.launcherReferences(ctx) },
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
-		Ask:                func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) { return svc.AskCard(ctx, ix) },
+		// A browser fill's readiness and hand-off card (secret_fill.go).
+		SecretFillReady: func(ctx context.Context, machine string) error { return svc.SecretFillReady(ctx, machine) },
+		ApproveSecretFill: func(ctx context.Context, convMachine, session, machine, site string, items []string, card proto.SecretHandoffInput) (string, string, error) {
+			return svc.ApproveSecretFill(ctx, convMachine, session, machine, site, items, card)
+		},
+		Ask: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) { return svc.AskCard(ctx, ix) },
 		AskPrepared: func(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
 			return svc.AskPreparedCard(ctx, ix, op)
 		},

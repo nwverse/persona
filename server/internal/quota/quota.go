@@ -182,12 +182,8 @@ func Do(ctx context.Context, client *http.Client, base, key string, r Request) (
 	if err != nil {
 		return Response{}, err
 	}
-	if strings.Contains(target.Path, KeyPlaceholder) {
-		// The path carries the key as one escaped segment: a key with "/" or "?" must not add segments or a query.
-		placeholder := (&url.URL{Path: KeyPlaceholder}).EscapedPath()
-		target.RawPath = strings.ReplaceAll(target.EscapedPath(), placeholder, url.PathEscape(key))
-		target.Path = strings.ReplaceAll(target.Path, KeyPlaceholder, key)
-	}
+	// The path carries the key as one escaped segment: a key with "/" or "?" must not add segments or a query.
+	replacePathKey(target, key)
 	q := target.Query()
 	for k, vs := range q {
 		for i := range vs {
@@ -248,6 +244,28 @@ func Do(ctx context.Context, client *http.Client, base, key string, r Request) (
 	}
 	out.Body = takeKey(string(data), key)
 	return out, nil
+}
+
+// replacePathKey substitutes KeyPlaceholder in each path segment of u with key escaped as part of that segment,
+// preserving existing escaped segments (such as %2F) and handling any percent-encoding of the placeholder itself.
+func replacePathKey(u *url.URL, key string) {
+	if !strings.Contains(u.Path, KeyPlaceholder) {
+		return
+	}
+	segs := strings.Split(u.EscapedPath(), "/")
+	for i, seg := range segs {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || !strings.Contains(decoded, KeyPlaceholder) {
+			continue
+		}
+		segs[i] = url.PathEscape(strings.ReplaceAll(decoded, KeyPlaceholder, key))
+	}
+	escaped := strings.Join(segs, "/")
+	u.Path = strings.ReplaceAll(u.Path, KeyPlaceholder, key)
+	u.RawPath = ""
+	if escaped != (&url.URL{Path: u.Path}).EscapedPath() {
+		u.RawPath = escaped
+	}
 }
 
 // takeKey replaces key in s with KeyPlaceholder, as written, URL-escaped, or JSON-escaped: a key in the query of a

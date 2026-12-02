@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -154,6 +155,9 @@ type updater struct {
 	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
 	upgradeFor          *update.Published       // the selection the checks belong to
 	upgradeProblem      string                  // localized key for a declared check that could not run
+	controlledBoot      *update.Pending         // set by boot before loading config or opening the database
+	cutoverShutdown     atomic.Pointer[update.Pending]
+	requestCutoverStop  context.CancelFunc
 
 	// refreshing is held by the one request reading latest.json for an install script (freshRelease); refreshTried
 	// is when one last did. releaseRead is when release was read: a read that worked (lastCheck is when the hub last
@@ -305,7 +309,7 @@ func (u *updater) boot() (bool, error) {
 	}
 	phase := status.Phase()
 	switch phase {
-	case installupgrade.NoAttempt(), installupgrade.Prepared(), installupgrade.RollingBack():
+	case installupgrade.NoAttempt(), installupgrade.Prepared(), installupgrade.Quiesced(), installupgrade.RollingBack():
 	default:
 		return false, installupgrade.ErrInstallState
 	}
@@ -314,6 +318,26 @@ func (u *updater) boot() (bool, error) {
 	}
 	var p update.Pending
 	ok, err := update.Load(update.PendingPath(u.dir), &p)
+	if !status.Intent().Cutover().Empty() {
+		if err != nil || !ok || !matchesAttempt(status, p) || !status.Intent().IsCutoverBuild(p.ToBuild) {
+			return false, installupgrade.ErrInstallState
+		}
+		if u.h.build.Number == p.FromBuild {
+			return false, u.finishPreCutoverRollback(p)
+		}
+		if u.h.build.Number != p.ToBuild {
+			return false, installupgrade.ErrInstallState
+		}
+		if phase == installupgrade.RollingBack() || !p.ControlledReady {
+			return true, u.rollback(p, su(u.h.userLang(), "reason_went_back"))
+		}
+		u.controlledBoot = &p
+	} else if phase == installupgrade.NoAttempt() && p.RecoveryReady && !p.ControlledReady && p.ControlledAttempt != "" && p.FromBuild == u.h.build.Number && err == nil {
+		// The installer reserved pending.json but stopped before publishing the intent. No program was replaced.
+		_ = os.Remove(update.PendingPath(u.dir))
+		update.ClearDevelopmentAdoption(u.dir, p)
+		return false, nil
+	}
 	if phase != installupgrade.NoAttempt() || p.ControlledAttempt != "" {
 		if err != nil || !ok || !matchesAttempt(status, p) || p.ToBuild != u.h.build.Number {
 			return false, installupgrade.ErrInstallState
@@ -544,6 +568,10 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 		// The watchdog claimed the marker at its deadline and is putting the old version back (update.Watch):
 		// recording this update as done would contradict the rollback the old version records.
 		u.h.logf("update: %s -> %s: cannot claim confirmation: %v", p.FromVersion, p.ToVersion, err)
+		if resolve != nil {
+			u.clearControlledProgress()
+			_ = u.admitUpdate()
+		}
 		return
 	}
 	if resolve != nil {
@@ -552,6 +580,7 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 			u.h.logf("update: finish controlled confirmation: %v", err)
 			return
 		}
+		u.clearControlledProgress()
 	}
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()

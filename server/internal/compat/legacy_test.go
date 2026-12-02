@@ -81,6 +81,25 @@ func TestProjectionIsScopedAndPreservesOpaqueValues(t *testing.T) {
 		t.Fatal("opt-in peer lost canonical bytes")
 	}
 }
+
+// A message with a "type" and the canonical boolean key but nothing to rename is left as it is without being decoded:
+// the hub asks that of every session row and list it pushes to an older app. A look's id is still renamed whatever the
+// spacing around its type.
+func TestProjectionSkipsMessagesWithNothingToRename(t *testing.T) {
+	row := []byte(`{"type":"sessions","machine_id":"box","sessions":[{"session_id":"s000","started_by_persona":true,"last_text":"plain"}]}`)
+	if Projects(row) {
+		t.Fatal("a row with nothing to rename projects")
+	}
+	if allocs := testing.AllocsPerRun(10, func() { Projects(row) }); allocs != 0 {
+		t.Fatalf("a row with nothing to rename was decoded: %v allocations", allocs)
+	}
+	look := []byte(`{"type": "look", "id": "persona-visor"}`)
+	var out map[string]string
+	if err := json.Unmarshal(ProjectJSON(look, false), &out); err != nil || out["id"] != "jarvis" {
+		t.Fatalf("a spaced look was not renamed: %v %v", out, err)
+	}
+}
+
 func TestMCPNamespacesShareOnlyTheBuiltinHandler(t *testing.T) {
 	env := map[string]string{"PERSONA_SESSION_ID": "same", "JARVIS_SESSION_ID": "stale", "PERSONA_GUEST": "", "JARVIS_GUEST": "1"}
 	shared := map[string]any{"command": "fixture", "env": env}

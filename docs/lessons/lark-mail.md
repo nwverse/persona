@@ -208,6 +208,11 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 
 - The Lark gateway's 201 receipt for a file send may contain only `fileKey/name/size`; `messageId` is optional, so don't report a sent file as failed because of it and invite a resend. In image JSON, the slashes in base64 may also all be escaped; the HTTP body limit must cover this legal encoding, while the actual image size is still limited to 7.5 MiB after decoding.
 - Unsent attachments are user data: put the private copies made after picking in Application Support, excluded from backup; not in tmp/uploads or tmp/lark-drafts, which clearing the cache deletes.
+- A card press takes its card off the chat's records before it resolves, so that the interaction's ended update does not
+  close it a second time. Every outcome that leaves the interaction unanswered must then put the card back or close it
+  itself, in both the branch that answers within the callback and the late one (#12499). The late branch did this since
+  #4123, but the fast one answered "already handled" with only a toast. The ended update then found no card to close,
+  and the old buttons stayed live. A test of one branch says nothing about the other.
 
 ## Progress-card actions need current ownership (#12702)
 
