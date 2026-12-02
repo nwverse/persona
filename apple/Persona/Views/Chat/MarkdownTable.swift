@@ -7,7 +7,7 @@ import PersonaWire
 /// its widest cell; in a reply that ran a long Chinese column off the screen with nothing saying it scrolls. A table that
 /// fits draws each column between a narrowest and its widest cell on one line, and the Grid shares the width it gets
 /// between them in the same layout, the way a stack shares it: the long columns share what is left and wrap. Where there
-/// is room, a column's narrowest keeps its figures (`6,120 / 14,800`) and short lines (`约 0.8 小时`) whole and leaves a
+/// is room, a column's narrowest keeps its figures (`6,120 / 14,800`) and short lines (`about 0.8 h`) whole and leaves a
 /// column of sentences a few words' width, so the sentences wrap and the numbers do not; where there is not, only its
 /// longest word stays whole. Only when even that does not fit does the table scroll, each column then fixed at its
 /// one-line width, capped.
@@ -56,7 +56,7 @@ nonisolated enum MarkdownTableText {
         var natural: [CGFloat]
         var minimum: [CGFloat]
         /// Each column's narrowest where there is room: its lines of figures (`6,120 / 14,800`, `0.5–1.5`, `40%`) and
-        /// lines no wider than `shortLine` ems (`约 0.8 小时`) whole, and a column of sentences at least `sentenceLine`
+        /// lines no wider than `shortLine` ems (`about 0.8 h`) whole, and a column of sentences at least `sentenceLine`
         /// ems (or its widest cell), so it wraps into lines and not into single characters.
         var whole: [CGFloat] = []
         /// Each column's alignment (`alignments`).
@@ -65,7 +65,8 @@ nonisolated enum MarkdownTableText {
 
     /// The widest line, in ems of the cell font, that is kept whole where there is room.
     static let shortLine: CGFloat = 6
-    /// The narrowest a column of sentences is drawn where there is room, in ems: `第 3 部分 A-1042` wraps after `部分`.
+    /// The narrowest a column of sentences is drawn where there is room, in ems: a label wraps between its words, not after
+    /// its first character.
     static let sentenceLine: CGFloat = 5
 
     private static let memo = TextMemo<Measure>(limit: 200)
