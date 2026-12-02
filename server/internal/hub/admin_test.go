@@ -857,7 +857,10 @@ func TestAdminMachinesWriteHubJSON(t *testing.T) {
 		file.Machines[1]["kind"] != "link" {
 		t.Fatalf("hub.json: %s", b)
 	}
-	_, out, _ = c.do("GET", "/api/v1/admin/machines", "")
+	code, out, _ = c.do("GET", "/api/v1/admin/machines", "")
+	if code != http.StatusOK || out["ssh_setup"] != true {
+		t.Fatalf("machines list did not advertise SSH setup: %d %v", code, out)
+	}
 	reasons := out["restart"].(map[string]any)["reasons"].([]any)
 	if len(reasons) != 3 {
 		t.Fatalf("reasons %v", reasons)
