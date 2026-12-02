@@ -381,3 +381,6 @@ Apple builds, where a cold build costs the most:
 - Keep verified owner chat provenance separate from an Agent's paraphrase (#21239). A relayed task decision needs
   its owner-message reference and actual words through both send and record paths; cancellation must recheck the
   current task, authorized recorder, latest decision and source freshness before abandoning received findings.
+
+- Routed questions without offered options need one text answer in both structured normalization and final validation
+  (#21202). Preserve punctuation and line breaks; do not apply comma-separated option parsing to free text.
