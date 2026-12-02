@@ -1860,6 +1860,11 @@ controls these routes independently of the legacy To-dos v2 switch.
 | `GET /write-conflicts` | Project overlapping write scopes from the current saved plan assignments for open tasks. Supply `task_id` to see only pairs involving that task. A parallel override can allow a static overlap. Shared changed files still call for serial work. |
 | `GET /mergetrain` | Read the queue and positions of open delivery PRs from saved observations. The historical `auto_merge` policy label identifies an approved PR. Reading the queue only reports those facts. |
 
+`workspace_hierarchy_get`, `workspace_hierarchy_set`, `workspace_split`, `workspace_merge`,
+`workspace_write_conflicts`, and `workspace_merge_train` use these same commands and projections. Assistant
+sessions with tool discovery defer all six by default. In `workspace_hierarchy_set`, an empty `part_of` detaches
+the task. Both legacy split and merge tools remain available under the To-dos v2 switch.
+
 ## Calendar
 
 #2029. The to-dos page switches between the list and a calendar (List | Calendar at its top, kept per device; the calendar's Day | Week | Month too). The calendar shows the to-dos that have a due date, from the same list the page already has: `GET /api/v1/todos` keeps returning them all by default, so switching needs no request and works offline from the cache. The Web alone opts into `closed_limit`. Show Done uses the history the Web list has already loaded, including any older rows fetched from Done or Cancelled.

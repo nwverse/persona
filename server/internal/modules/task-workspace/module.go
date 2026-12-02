@@ -64,11 +64,16 @@ func (m Module) Register(h modapi.Host) error {
 	if err := addWorkspaceRoutes(h, orchestration, orchestrationRoutes(orchestration)); err != nil {
 		return err
 	}
+	var tools []modapi.MCPTool
 	if config != nil {
-		for _, tool := range workspaceTools(config, h.Prompts()) {
-			if err := h.AddMCPTool(tool); err != nil {
-				return err
-			}
+		tools = workspaceTools(config, h.Prompts())
+	}
+	if orchestration != nil {
+		tools = append(tools, orchestrationTools(orchestration, h.Prompts())...)
+	}
+	for _, tool := range tools {
+		if err := h.AddMCPTool(tool); err != nil {
+			return err
 		}
 	}
 	return nil

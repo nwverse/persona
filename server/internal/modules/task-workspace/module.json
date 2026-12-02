@@ -40,6 +40,12 @@
     "workspace_directions",
     "workspace_repositories",
     "workspace_profiles",
-    "workspace_attention_prefs"
+    "workspace_attention_prefs",
+    "workspace_hierarchy_get",
+    "workspace_hierarchy_set",
+    "workspace_split",
+    "workspace_merge",
+    "workspace_write_conflicts",
+    "workspace_merge_train"
   ]
 }
