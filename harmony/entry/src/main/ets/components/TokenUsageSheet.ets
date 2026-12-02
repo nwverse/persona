@@ -72,8 +72,11 @@ export struct TokenUsageSheet {
   @Local private pickedHourId: string = '';
   @Local private pickedProjectBarId: string = '';
   @Local private launcherNames: Record<string, string> = {};
+  @Local private paneWidth: number = 0;
   private loadSerial: number = 0;
   private detailSerial: number = 0;
+
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
   aboutToAppear(): void {
     this.loadAll().catch(() => undefined);
@@ -234,17 +237,19 @@ export struct TokenUsageSheet {
   @Builder summaryStat(label: string, value: string, highlight: boolean = false) {
     Column({ space: Tokens.spaceXxs }) {
       Text(label)
-        .fontSize(Tokens.typeLabel)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+        .fontSize(Tokens.typeSize('label', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
         .fontColor(Colors.secondary)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Text(value)
-        .fontSize(Tokens.typeHeading)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeHeading))
+        .fontSize(Tokens.typeSize('metricCompact', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('metricCompact'))
+        .maxFontScale(Tokens.typeMaxScale('metricCompact'))
         .fontWeight(FontWeight.Bold)
         .fontColor(highlight ? Colors.positive : Colors.ink)
-        .fontFeature('tnum 1')
+        .fontFeature(Tokens.tabularNumerals)
         .maxLines(1)
     }
     .layoutWeight(1)
@@ -256,16 +261,19 @@ export struct TokenUsageSheet {
       Row({ space: Tokens.spaceS }) {
         Column({ space: Tokens.spaceXxs }) {
           Text(this.pickedDate ? this.pickedDate : tr('token_usage_total_12w'))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontColor(Colors.secondary)
             .maxLines(1)
           Text(TokenFormat.count(this.summaryTokens().total))
-            .fontSize(Tokens.typeDisplay)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeDisplay))
+            .fontSize(Tokens.typeSize('metricHero', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('metricHero'))
+            .maxFontScale(Tokens.typeMaxScale('metricHero'))
             .fontWeight(FontWeight.Bold)
             .fontColor(Colors.ink)
-            .fontFeature('tnum 1')
+            .fontFeature(Tokens.tabularNumerals)
             .maxLines(1)
         }
         .layoutWeight(1)
@@ -292,29 +300,34 @@ export struct TokenUsageSheet {
       if (!this.pickedDate && this.daysData && this.daysData.days.length > 0) {
         Row({ space: Tokens.spaceS }) {
           Text(tr('token_usage_range_today') + ' ' + TokenFormat.count(sumLastDaysTokens(this.daysData.days, 1).total))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .fontFeature('tnum 1')
-          Text('·').fontSize(Tokens.typeLabel).fontColor(Colors.tertiary)
+            .fontFeature(Tokens.tabularNumerals)
+          Text('·').fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.tertiary)
           Text(tr('token_usage_range_7d') + ' ' + TokenFormat.count(sumLastDaysTokens(this.daysData.days, 7).total))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .fontFeature('tnum 1')
+            .fontFeature(Tokens.tabularNumerals)
         }
         .width('100%')
       } else if (this.pickedDate) {
         Row({ space: Tokens.spaceS }) {
           Text(tr('token_usage_cache_write') + ' ' + TokenFormat.count(this.summaryTokens().cacheWrite))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .fontFeature('tnum 1')
+            .fontFeature(Tokens.tabularNumerals)
             .layoutWeight(1)
           Button(tr('clear'), { type: ButtonType.Normal })
             .buttonStyle(ButtonStyleMode.TEXTUAL)
-            .fontSize(Tokens.typeLabel)
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.link)
             .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
@@ -330,9 +343,9 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.surface)
-    .borderRadius(Tokens.radiusCard)
-    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+    .backgroundColor(Colors.sheetCard)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
     .id('token.usage.summary')
   }
@@ -349,8 +362,9 @@ export struct TokenUsageSheet {
           Row({ space: Tokens.spaceXxs }) {
             ForEach(this.heatmap.months, (m: HeatmapMonthLabel) => {
               Text(m.label)
-                .fontSize(Tokens.typeLabel)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
                 .fontColor(Colors.secondary)
                 .layoutWeight(1)
                 .maxLines(1)
@@ -364,21 +378,21 @@ export struct TokenUsageSheet {
             Column({ space: 3 }) {
               ForEach(col, (cell: HeatmapCell, rowIdx: number) => {
                 if (cell.level < 0 || !cell.date) {
-                  Blank().width('100%').height(12)
+                  Blank().width('100%').aspectRatio(1)
                 } else {
                   Button({ type: ButtonType.Normal }) {
                     Row().width('100%').height('100%')
                   }
                   .width('100%')
-                  .height(12)
+                  .aspectRatio(1)
                   .padding(0)
                   .backgroundColor(this.heatCellColor(cell.level))
                   .opacity(this.heatCellOpacity(cell.level))
-                  .borderRadius(Tokens.radiusBadge / 2)
+                  .borderRadius(4)
                   .border({
                     width: this.pickedDate === cell.date ? 2 : cell.isToday ? 1 : 0,
                     color: this.pickedDate === cell.date || cell.isToday ? Colors.ink : Color.Transparent,
-                    radius: Tokens.radiusBadge / 2
+                    radius: 4
                   })
                   .accessibilityText(cell.date + ' · ' + TokenFormat.count(cell.tokens.total))
                   .onClick(() => {
@@ -398,8 +412,9 @@ export struct TokenUsageSheet {
         Row({ space: Tokens.spaceXs }) {
           Blank().layoutWeight(1)
           Text(tr('token_usage_less'))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
           ForEach([0, 1, 2, 3, 4], (level: number) => {
             Rect()
@@ -410,8 +425,9 @@ export struct TokenUsageSheet {
               .opacity(this.heatCellOpacity(level))
           }, (level: number) => String(level))
           Text(tr('token_usage_more'))
-            .fontSize(Tokens.typeLabel)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+            .fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
         }
         .width('100%')
@@ -419,9 +435,9 @@ export struct TokenUsageSheet {
       }
       .width('100%')
       .padding(Tokens.spaceM)
-      .backgroundColor(Colors.surface)
-      .borderRadius(Tokens.radiusCard)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+      .backgroundColor(Colors.sheetCard)
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       .shadow(PhoneStyle.cardElevation(this.env.dark))
     }
     .width('100%')
@@ -433,17 +449,19 @@ export struct TokenUsageSheet {
       ForEach(['today', '3d', '7d'], (key: UsageProjectRangeKey) => {
         Button({ type: ButtonType.Normal }) {
           Text(this.rangeLabel(key))
-            .fontSize(Tokens.typeCaption)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
             .fontWeight(this.projectRange === key ? FontWeight.Bold : FontWeight.Medium)
             .fontColor(this.projectRange === key ? Colors.ink : Colors.secondary)
             .maxLines(1)
         }
         .layoutWeight(1)
-        .height(32)
+        .constraintSize({ minHeight: 32 })
         .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
         .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-        .backgroundColor(this.projectRange === key ? Colors.surface : Color.Transparent)
+        .backgroundColor(this.projectRange === key ? Colors.sheetCard : Color.Transparent)
         .borderRadius(Tokens.radiusControl - 1)
         .shadow(this.projectRange === key ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
         .accessibilitySelected(this.projectRange === key)
@@ -486,8 +504,9 @@ export struct TokenUsageSheet {
 
           if (rankProjectsForRange(this.projectsData, this.projectRange).length === 0) {
             Text(tr('token_usage_no_projects'))
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .padding({ top: Tokens.spaceS, bottom: Tokens.spaceS })
               .width('100%')
@@ -499,18 +518,20 @@ export struct TokenUsageSheet {
                   Column({ space: Tokens.spaceXs }) {
                     Row({ space: Tokens.spaceS }) {
                       Text(this.projectDisplayName(item.project))
-                        .fontSize(Tokens.typeSecondary)
-                        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Colors.ink)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .layoutWeight(1)
                       Text(TokenFormat.count(item.project.tokens.total) + ' · ' + formatSharePercent(item.sharePercent))
-                        .fontSize(Tokens.typeCaption)
-                        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                        .fontSize(Tokens.typeSize('caption', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('caption'))
+                        .maxFontScale(Tokens.typeMaxScale('caption'))
                         .fontColor(Colors.secondary)
-                        .fontFeature('tnum 1')
+                        .fontFeature(Tokens.tabularNumerals)
                         .maxLines(1)
                       SymbolGlyph(Symbols.expand)
                         .fontSize('12vp')
@@ -538,9 +559,9 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.surface)
-        .borderRadius(Tokens.radiusCard)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+        .backgroundColor(Colors.sheetCard)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       }
       .width('100%')
@@ -557,17 +578,19 @@ export struct TokenUsageSheet {
             Column({ space: Tokens.spaceXs }) {
               Row({ space: Tokens.spaceS }) {
                 Text(entry.part.name || entry.part.key || fallbackName)
-                  .fontSize(Tokens.typeSecondary)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.ink)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .layoutWeight(1)
                 Text(TokenFormat.count(entry.part.tokens.total) + ' · ' + formatSharePercent(entry.sharePercent))
-                  .fontSize(Tokens.typeCaption)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.secondary)
-                  .fontFeature('tnum 1')
+                  .fontFeature(Tokens.tabularNumerals)
                   .maxLines(1)
               }
               .width('100%')
@@ -578,9 +601,9 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.surface)
-        .borderRadius(Tokens.radiusCard)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+        .backgroundColor(Colors.sheetCard)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       }
       .width('100%')
@@ -600,7 +623,9 @@ export struct TokenUsageSheet {
             .padding(Tokens.spaceXl)
         } else if (this.detailError && !this.projectDetail) {
           Text(tr(this.detailError))
-            .fontSize(Tokens.typeSecondary)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
             .padding(Tokens.spaceL)
             .width('100%')
@@ -692,29 +717,35 @@ export struct TokenUsageSheet {
 
           Row() {
             Text(summary.bars[0].shortLabel)
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
               .fontColor(Colors.secondary)
             Blank().layoutWeight(1)
             if (summary.bars.length > 2) {
               Text(summary.bars[Math.floor(summary.bars.length / 2)].shortLabel)
-                .fontSize(Tokens.typeLabel)
-                .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
                 .fontColor(Colors.secondary)
               Blank().layoutWeight(1)
             }
             Text(summary.bars[summary.bars.length - 1].shortLabel)
-              .fontSize(Tokens.typeLabel)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+              .fontSize(Tokens.typeSize('label', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
               .fontColor(Colors.secondary)
           }
           .width('100%')
         }
         .width('100%')
         .padding(Tokens.spaceM)
-        .backgroundColor(Colors.surface)
-        .borderRadius(Tokens.radiusCard)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+        .backgroundColor(Colors.sheetCard)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       }
       .width('100%')
@@ -761,15 +792,17 @@ export struct TokenUsageSheet {
                   .fontColor([Colors.link])
                 Column({ space: Tokens.spaceXxs }) {
                   Text(entry.place.place)
-                    .fontSize(Tokens.typeSecondary)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
                     .fontColor(Colors.ink)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                   Text((entry.place.machineName || tr('token_usage_removed_computer')) +
                     (entry.place.worktree ? ' · ' + tr('token_usage_worktree') : ''))
-                    .fontSize(Tokens.typeLabel)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel))
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontColor(Colors.secondary)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -778,10 +811,11 @@ export struct TokenUsageSheet {
                 .alignItems(HorizontalAlign.Start)
 
                 Text(TokenFormat.count(entry.place.tokens.total) + ' · ' + formatSharePercent(entry.sharePercent))
-                  .fontSize(Tokens.typeCaption)
-                  .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.secondary)
-                  .fontFeature('tnum 1')
+                  .fontFeature(Tokens.tabularNumerals)
                   .maxLines(1)
               }
               .width('100%')
@@ -794,9 +828,9 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.surface)
-        .borderRadius(Tokens.radiusCard)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+        .backgroundColor(Colors.sheetCard)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
       }
       .width('100%')
@@ -846,11 +880,12 @@ export struct TokenUsageSheet {
     Column({ space: Tokens.spaceM }) {
       Row({ space: Tokens.spaceS }) {
         Text(TokenFormat.count(b.total.total))
-          .fontSize(Tokens.typeDisplay)
-          .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeDisplay))
+          .fontSize(Tokens.typeSize('metricHero', this.isCompact))
+          .minFontScale(Tokens.typeMinScale('metricHero'))
+          .maxFontScale(Tokens.typeMaxScale('metricHero'))
           .fontWeight(FontWeight.Bold)
           .fontColor(Colors.ink)
-          .fontFeature('tnum 1')
+          .fontFeature(Tokens.tabularNumerals)
           .layoutWeight(1)
         PersonaStatusPill({
           tone: b.cacheHit >= 0.75 ? 'unread' : 'neutral',
@@ -869,9 +904,9 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.surface)
-    .borderRadius(Tokens.radiusCard)
-    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
+    .backgroundColor(Colors.sheetCard)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
   }
 
@@ -911,8 +946,9 @@ export struct TokenUsageSheet {
               .fontSize('32vp')
               .fontColor([Colors.secondary])
             Text(tr('token_usage_unsupported'))
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .textAlign(TextAlign.Center)
           }
@@ -925,11 +961,16 @@ export struct TokenUsageSheet {
         } else if (this.loadError && !this.daysData) {
           Column({ space: Tokens.spaceM }) {
             Text(tr(this.loadError))
-              .fontSize(Tokens.typeSecondary)
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .textAlign(TextAlign.Center)
             Button(tr('retry'), { type: ButtonType.Capsule })
               .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
               .backgroundColor(Colors.action)
               .fontColor(Colors.onAction)
@@ -965,6 +1006,10 @@ export struct TokenUsageSheet {
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .onAreaChange((_old: Area, area: Area) => {
+      const w = Number(area.width);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+    })
     .id('token.usage.sheet')
   }
 }

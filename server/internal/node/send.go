@@ -21,24 +21,47 @@ func a2aBusy() error {
 	return refusal("a2a_session_busy", "A2A delivery is waiting for a live, idle session", nil)
 }
 
-func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
+func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh bool) error {
 	for _, sess := range n.sessionList(ctx, refresh) {
 		if sess.SessionID != id || sess.Archived || sess.Starting || len(sess.Queued) != 0 {
 			continue
 		}
 		if sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone {
-			return true
+			return nil
+		}
+		if !wake || sess.Status != proto.StatusOffline {
+			return a2aBusy()
 		}
 		caps := sess.Capabilities
-		return wake && sess.Status == proto.StatusOffline && sess.SourceKind == proto.SourceRuntime && caps != nil &&
-			caps.Send && caps.A2AWakeOnSend && (caps.StopCause == "" || caps.StopCause == proto.StopIdle || caps.StopCause == proto.StopRestart)
+		if n.isAssistantSession(id) {
+			if caps != nil && !caps.Send {
+				return a2aBusy()
+			}
+			cause := n.stopCause(id)
+			if caps != nil && caps.StopCause != "" {
+				cause = caps.StopCause
+			}
+			if cause != "" && cause != proto.StopIdle && cause != proto.StopRestart {
+				return n.stoppedRefusal(id)
+			}
+			return nil
+		}
+		if sess.SourceKind == proto.SourceRuntime && caps != nil &&
+			caps.Send && caps.A2AWakeOnSend && (caps.StopCause == "" || caps.StopCause == proto.StopIdle || caps.StopCause == proto.StopRestart) {
+			return nil
+		}
+		return a2aBusy()
 	}
-	return false
+	return a2aBusy()
+}
+
+func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
+	return n.a2aSessionReady(ctx, id, wake, refresh) == nil
 }
 
 func (n *Node) a2aSendReady(ctx context.Context, id string) error {
-	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a && !n.a2aIdleSession(ctx, id, wake, false) {
-		return a2aBusy()
+	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
+		return n.a2aSessionReady(ctx, id, wake, false)
 	}
 	return nil
 }
@@ -55,6 +78,12 @@ func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
 		if a, ok := n.agent(id); ok {
 			return a.PaneID, nil
 		}
+	}
+	// A claude Persona drives still has the session open (its process names an enabled engine's pane) even when the
+	// live list lost the row: a socket blip, or a process read that missed. Type there. Do not resume.
+	if pane, ok := n.drivenClaudePane(id); ok {
+		log.Printf("session %s: not on the live list; its claude is in %s", id, pane)
+		return pane, nil
 	}
 	// A botmux session parked for too long to be listed is still botmux's: a reply goes to botmux, which resumes it,
 	// not to a claude --resume of ours.
@@ -136,10 +165,13 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		return r
 	}
 	if _, live := n.agent(id); !live {
-		// A claude outside Persona's panes has it open (the desktop app, another terminal): its peer inbox, or a
+		// A claude in a pane Persona drives is typed into that pane below, not handed to an outside inbox and not
+		// resumed. One outside Persona's panes (the desktop app, another terminal) uses its peer inbox, or a
 		// refusal saying why not; never a second claude on the same transcript (claudebg.go).
-		if handled, err := n.sendOutside(ctx, id, text, images); handled {
-			return err
+		if _, driven := n.drivenClaudePane(id); !driven {
+			if handled, err := n.sendOutside(ctx, id, text, images); handled {
+				return err
+			}
 		}
 	}
 	n.dropSuggestion(id)
@@ -224,6 +256,10 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		// A session of the desktop app's sidebar that nothing runs: the app opens it, and the message goes to its inbox,
 		// not to a claude --resume of ours (claudedesktop_open.go).
 		if handled, err := n.sendThroughDesktopApp(ctx, id, text, images); handled {
+			return err
+		}
+		ctx, err = n.forkTerminal(ctx, id)
+		if err != nil {
 			return err
 		}
 		// A session continuing in a runtime is taken over there (runtimecontrol.go).

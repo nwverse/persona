@@ -111,7 +111,7 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 		}
 		byID[a.ID] = a
 		order = append(order, a.ID)
-		if a.Status == "disabled" || len(ids) >= AccountsMost { // switched off on purpose: nothing to watch
+		if strings.ToLower(strings.TrimSpace(a.Status)) == "disabled" || len(ids) >= AccountsMost { // switched off on purpose: nothing to watch
 			continue
 		}
 		ids = append(ids, a.ID)
@@ -128,6 +128,10 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 	refused := -1 // the index in ids of the first account whose usage call was refused (403)
 	for start := 0; start < len(ids); start += relayBatch {
 		batch := ids[start:min(start+relayBatch, len(ids))]
+		batchSet := make(map[string]struct{}, len(batch))
+		for _, id := range batch {
+			batchSet[id] = struct{}{}
+		}
 		body, _ := json.Marshal(map[string]any{"ids": batch, "refresh": false})
 		var out struct {
 			Accounts []relayEntry `json:"accounts"`
@@ -143,14 +147,19 @@ func fetchRelay(ctx context.Context, c *client, now time.Time) (Result, error) {
 			return Result{}, err
 		}
 		for _, e := range out.Accounts {
-			a, ok := byID[e.AccountID]
-			if !ok { // an answer for an account we did not ask about is not used
+			id := strings.TrimSpace(e.AccountID)
+			if _, ok := batchSet[id]; !ok { // an answer for an account we did not ask about is not used
 				continue
 			}
-			if _, dup := entries[e.AccountID]; dup {
+			a, ok := byID[id]
+			if !ok {
 				continue
 			}
-			entries[e.AccountID] = e
+			if _, dup := entries[id]; dup {
+				continue
+			}
+			e.AccountID = id
+			entries[id] = e
 			sample(a, e)
 		}
 	}

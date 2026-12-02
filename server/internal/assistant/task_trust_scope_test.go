@@ -161,7 +161,7 @@ func TestTaskTrustSettingsTool(t *testing.T) {
 				t.Error("no card appeared")
 				return
 			}
-			if q.Summary != card {
+			if cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 			}
 			allow := true
@@ -233,7 +233,7 @@ func TestTaskTrustSettingsToolWindows(t *testing.T) {
 				t.Error("no card appeared")
 				return
 			}
-			if q.Summary != card {
+			if cardChange(q.Summary) != card {
 				t.Errorf("card %+v, want %q", q, card)
 			}
 			allow := true

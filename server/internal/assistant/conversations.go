@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -171,11 +172,15 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 		return false, err
 	}
 	if on {
-		_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
-		s.handOverArchivedSide(ctx, id)
+		s.afterConversationArchived(ctx, machine, id)
 	}
 	s.publish(ctx) // the apps get the list with the flag now
 	return true, nil
+}
+
+func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
+	_ = s.call(ctx, machine, "assistant.cache_clear", map[string]any{"session_id": id}, nil)
+	s.handOverArchivedSide(ctx, id)
 }
 
 // unarchiveOnSend brings an archived conversation back when something is sent to it (the user from the app,
@@ -205,7 +210,7 @@ func (s *Service) archiveRoutes() {
 				apierr.Write(w, http.StatusBadRequest, errors.New("invalid conversation id"))
 				return
 			}
-			machine := s.settings(r.Context()).MachineID
+			machine := s.directionMachine(r.Context(), s.settings(r.Context()), id)
 			if _, err := s.setArchived(r.Context(), machine, id, op.on, titleByUser); err != nil {
 				status := http.StatusInternalServerError
 				if errors.Is(err, errArchiveMain) || errors.Is(err, errArchiveBackground) {
@@ -290,6 +295,9 @@ type relayMsg struct {
 	// ContinuationDigest binds that instruction to the exact journal occurrence,
 	// not to whichever grant later reuses the interaction ID.
 	ContinuationDigest string `json:"continuation_digest,omitempty"`
+	// ApprovalResultMarker travels beside Text so old journal results and the
+	// body used for relay identity survive upgrades and interrupted delivery.
+	ApprovalResultMarker string `json:"approval_result_marker,omitempty"`
 	// Answer: it answers a request the receiver sent (hopLocked, #7391), so it starts no exchange of its own: what
 	// the receiver sends next costs a hop.
 	Answer bool `json:"answer,omitempty"`
@@ -367,6 +375,11 @@ type relayState struct {
 	Fanout map[string]map[string]time.Time `json:"fanout,omitempty"`
 }
 
+const (
+	drainPhaseStarted  uint8 = 1 // conversation showed working or starting while b.draining[id] was held
+	drainPhaseFinished uint8 = 2 // conversation later showed non-working while b.draining[id] was still held
+)
+
 type relayBook struct {
 	cardWakeActions cardLocks // serialized transcript reconciliation, by conversation
 	mu              sync.Mutex
@@ -374,10 +387,14 @@ type relayBook struct {
 	st              relayState
 	saveRetry       context.Context           // a failed best-effort save, cleared by a save or reload
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
+	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
-	doubted         map[string]time.Time   // by relayMsgID: when a try that ended in doubt began, its line not found then (relay_once.go)
-	holds           map[string]*time.Timer // by conversation: drains its queue again when the hold for the owner ends
-	stuck           map[string]relayMsg    // by conversation: the message that could not go in at the last drain (pickLocked)
+	// drainingPhase records a working -> non-working turn transition observed while draining[id] is active so a fast
+	// turn finishing before the drain goroutine completes still triggers the next queued message. In memory.
+	drainingPhase map[string]uint8
+	doubted       map[string]time.Time   // by relayMsgID: when a try that ended in doubt began, its line not found then (relay_once.go)
+	holds         map[string]*time.Timer // by conversation: drains its queue again when the hold for the owner ends
+	stuck         map[string]relayMsg    // by conversation: the message that could not go in at the last drain (pickLocked)
 	// failedAt: by conversation, when a delivery into it last failed because it did not take the message (it did not
 	// start, its computer was away): that message, when nothing else may go, waits relayRetryGap for its next try. A
 	// role-change refusal instead holds every message (roleChange below): passing over the last failed message must not
@@ -506,6 +523,7 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	// Reloading after an uncertain answer commit must not forget another message's in-flight drain or owner turn.
 	if b.draining == nil {
 		b.sent, b.draining, b.replacing, b.holds = map[[2]string][]time.Time{}, map[string]bool{}, map[string]bool{}, map[string]*time.Timer{}
+		b.drainingPhase = map[string]uint8{}
 		b.doubted = map[string]time.Time{}
 		b.woke = map[string]time.Time{}
 		b.quoted, b.roundsFrom = map[string]time.Time{}, map[string]time.Time{}
@@ -1149,9 +1167,10 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if msg.standalonePermission() {
 		cfg := s.settings(ctx)
 		ix, pending := s.pendingStandalonePermission(to, msg, time.Now())
-		if !pending || s.canonical(cfg.MachineID) != s.canonical(machine) || s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
+		if !pending || s.canonical(s.directionMachine(ctx, cfg, to)) != s.canonical(machine) || s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
 			return superviseRoundReply{}, false, errStandalonePermissionStale
 		}
+		ctx = context.WithValue(ctx, routedWakeKey{}, routedWake{To: to, Card: msg.Card, At: msg.At, Routed: msg.CardRouted})
 	}
 	s.availInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
@@ -1204,6 +1223,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 // relayDeliveryText sends cards, notices, supervision messages and answers as written.
 // A message from another conversation says where it comes from.
 func relayDeliveryText(msg relayMsg) string {
+	if msg.ApprovalResultMarker != "" {
+		return msg.ApprovalResultMarker + "\n" + msg.Text
+	}
 	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
 		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == extensionEventTool {
 		return msg.Text
@@ -1228,6 +1250,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		s.backgroundRoundDelivered(ctx, to, msg, time.Now())
 		s.askRelayDelivered(to, msg)
 		if signals, ok := decodeDigestSignals(msg.Signals); ok {
+			s.markTaskResultOutcome(ctx, signals, taskResultDelivered)
 			s.prMergeWakeTold(ctx, signals)
 			s.parkedDueDelivered(ctx, signals)
 			s.todoReadyTold(ctx, signals)
@@ -1379,7 +1402,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		} else if list[i].Assistant && list[i].Cwd == "" && list[i].Space == "" {
 			placeholders[i] = s.isLogicalOfflineRow(list[i])
 		}
-		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID)
+		undeliveredWaiting[i] = s.hasWaitingUndelivered(list[i].SessionID) || s.directionClearInProgress(context.Background(), machine, list[i].SessionID)
 	}
 	b := &s.relays
 	b.mu.Lock()
@@ -1397,7 +1420,18 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 	now := time.Now()
 	for i, c := range list {
 		id := c.SessionID
-		if len(b.st.Queue[id]) == 0 || b.draining[id] || b.replacing[id] || undeliveredWaiting[i] {
+		if len(b.st.Queue[id]) == 0 || b.replacing[id] || undeliveredWaiting[i] {
+			continue
+		}
+		if b.draining[id] {
+			if b.drainingPhase == nil {
+				b.drainingPhase = map[string]uint8{}
+			}
+			if c.Status == proto.StatusWorking || c.Starting {
+				b.drainingPhase[id] = drainPhaseStarted
+			} else if b.drainingPhase[id] == drainPhaseStarted {
+				b.drainingPhase[id] = drainPhaseFinished
+			}
 			continue
 		}
 		placeholder := placeholders[i]
@@ -1431,6 +1465,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			held[id] = wait
 			continue
 		}
+		if c.Status == proto.StatusBlocked && b.st.Queue[id][i].Continuation {
+			continue // The runtime may still be holding the original request.
+		}
 		last, stuck := b.stuck[id]
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
 			// A role-change refusal belongs to the conversation: pickLocked passing over b.stuck must not let two
@@ -1446,6 +1483,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		}
 		b.frontLocked(id, i)
 		b.draining[id] = true
+		delete(b.drainingPhase, id)
 		due = append(due, dueRelay{id: id, background: background, placeholder: placeholder})
 	}
 	b.mu.Unlock()
@@ -1461,6 +1499,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			q := b.st.Queue[id]
 			if len(q) == 0 {
 				delete(b.draining, id)
+				delete(b.drainingPhase, id)
 				b.mu.Unlock()
 				return
 			}
@@ -1558,8 +1597,11 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			refused, stays := false, false
 			var then func(context.Context)
 			if confirmExhausted {
-				s.logf("relay to %s: supervision send unconfirmed after %d confirmation cycle(s); retiring stuck queue head and alerting owner", short(id), msg.ConfirmFails)
-				then = func(ctx context.Context) { s.reportSupervisionUnconfirmed(ctx, machine, id) }
+				s.logf("relay to %s: supervision send unconfirmed after %d confirmation cycle(s); retiring stuck queue head", short(id), msg.ConfirmFails)
+				then = func(ctx context.Context) {
+					s.markRelayTaskResultOutcome(ctx, msg, taskResultUnconfirmed)
+					s.reportSupervisionUnconfirmed(ctx, machine, id)
+				}
 			}
 			var permBackoff time.Duration
 			if err != nil && !keep {
@@ -1609,15 +1651,18 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				switch {
 				case msg.Tool == "conversation_send" || msg.Tool == "conversation_new":
 					then = func(ctx context.Context) { s.tellRelayRefused(ctx, machine, id, msg, handoverGone) }
+				case msg.Tool == superviseTool:
+					then = func(ctx context.Context) { s.markRelayTaskResultOutcome(ctx, msg, taskResultUnconfirmed) }
 				case msg.Tool == askAnswerTool && !strings.HasPrefix(msg.From, approvalResultFrom):
 					// Preserve an owner's card answer when a side conversation is gone by moving it to the main conversation,
 					// matching askTarget and relayRefused. When the main conversation itself is gone (or unset), drop it.
 					here := s.settings(context.Background())
 					if here.Main != "" && here.Main != id && s.moveRelay(here.Main, msg) {
+						mainMachine := here.mainRouteMachine()
 						then = func(ctx context.Context) {
 							s.publish(ctx)
-							if c, ok := s.session(ctx, here.MachineID, here.Main); ok && c.Status != proto.StatusWorking && !c.Starting {
-								s.drainRelays(here.MachineID, []proto.Session{c})
+							if c, ok := s.session(ctx, mainMachine, here.Main); ok && c.Status != proto.StatusWorking && !c.Starting {
+								s.drainRelays(mainMachine, []proto.Session{c})
 							}
 						}
 					}
@@ -1625,6 +1670,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			b.mu.Lock()
 			delete(b.draining, id)
+			turnEndedDuringDrain := b.drainingPhase[id] == drainPhaseFinished
+			delete(b.drainingPhase, id)
 			// An inline answer may have committed while this send was in flight. Apply its result to the loaded queue.
 			if !b.loaded {
 				reloadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1689,9 +1736,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			if retry > 0 {
 				s.drainAfterLocked(machine, id, retry)
-			} else if err != nil && !keep && !leaves && failure != relayFailedInDoubt && msg.Tool == extensionEventTool && relayRetryGap > 0 {
+			} else if err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && relayRetryGap > 0 {
 				s.drainAfterLocked(machine, id, relayRetryGap)
 			}
+			moreQueued := len(b.st.Queue[id]) > 0
 			b.mu.Unlock()
 			if len(replay) > 0 {
 				s.restoreDigest(replay, time.Time{}, time.Time{})
@@ -1711,15 +1759,37 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			if then != nil {
 				then(context.Background())
 			}
-			if stale || refused && !stays {
+			if stale || refused && !stays || (taken && err == nil && moreQueued && turnEndedDuringDrain) {
 				if list, err := s.sessions(context.Background(), machine); err == nil {
-					s.drainRelays(machine, list) // a message queued behind the stale or refused one is due as well
+					s.drainRelays(machine, list) // a message queued behind the stale, refused, or already-finished turn is due as well
 				}
 			} else if !keep && err != nil && !refused { // relayRefused logged a refusal
 				s.logf("relay to %s: %v", short(id), err)
 			}
 		}(next.id, next.background, next.placeholder)
 	}
+}
+
+// drainIfIdle rechecks conversation id on machine after queueing a relay when the caller saw it working or starting:
+// if its turn finished between the initial status read and queueRelay, the session-list update already ran against an
+// empty queue, so drain immediately instead of stranding the message on an idle conversation.
+func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
+	if machine == "" || id == "" {
+		return
+	}
+	if c, ok := s.session(ctx, machine, id); ok && c.Status != proto.StatusWorking && !c.Starting {
+		s.ownerRoundsSeen([]proto.Session{c}) // an observed idle boundary also releases a missed owner-turn end
+		s.drainRelays(machine, []proto.Session{c})
+	}
+}
+
+// scheduleQueuedRetry arms a retry timer after a direct relay send failed and queued the message, so an idle
+// conversation with no upcoming session-list updates still retries after relayRetryGap.
+func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
+	if machine == "" || id == "" || relayRetryGap <= 0 || err == nil {
+		return
+	}
+	s.drainAfter(machine, id, relayRetryGap)
 }
 
 // --- the tools (definitions in prompts/mcp/assistant) ---
@@ -1732,11 +1802,38 @@ func (s *Service) assistantConversation(ctx context.Context, id string) (proto.S
 // spaceConversation is assistantConversation among the conversations of one space only (in == nil: any): a
 // conversation's tools reach only the conversations of its own space (docs/assistant/health.md "How directories and memory are isolated").
 func (s *Service) spaceConversation(ctx context.Context, id string, in *string) (proto.Session, error) {
-	return s.spaceConversationOnMachine(ctx, s.settings(ctx).MachineID, id, in)
+	cfg := s.settings(ctx)
+	machines := []string{cfg.MachineID}
+	if in == nil || *in == "" {
+		seen := map[string]bool{s.canonical(cfg.MachineID): true}
+		addMachine := func(m string) {
+			if m == "" {
+				return
+			}
+			if canon := s.canonical(m); !seen[canon] {
+				seen[canon] = true
+				machines = append(machines, m)
+			}
+		}
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			addMachine(s.directionMachine(ctx, cfg, trimmed))
+		}
+		for _, m := range s.assistantMachines(ctx, cfg) {
+			addMachine(m)
+		}
+	}
+	return s.spaceConversationOnMachines(ctx, machines, id, in)
 }
 
 func (s *Service) spaceConversationOnMachine(ctx context.Context, machine, id string, in *string) (proto.Session, error) {
-	list, err := s.sessions(ctx, machine)
+	return s.spaceConversationOnMachines(ctx, []string{machine}, id, in)
+}
+
+func (s *Service) spaceConversationOnMachines(ctx context.Context, machines []string, id string, in *string) (proto.Session, error) {
+	if len(machines) == 0 {
+		return proto.Session{}, errors.New("the assistant's machine is not configured")
+	}
+	primary, err := s.sessions(ctx, machines[0])
 	if errors.Is(err, ErrNoDevice) {
 		return proto.Session{}, errors.New("the assistant's machine is not configured")
 	}
@@ -1747,16 +1844,39 @@ func (s *Service) spaceConversationOnMachine(ctx context.Context, machine, id st
 	if id == "" {
 		return proto.Session{}, errors.New("id is required")
 	}
+	seen := map[[2]string]bool{}
 	var found []proto.Session
-	for _, c := range list {
-		if !c.Assistant || in != nil && spaceOf(c) != *in {
+	scan := func(machine string, list []proto.Session) (proto.Session, bool) {
+		for _, c := range list {
+			mid := cmp.Or(c.MachineID, machine)
+			key := [2]string{s.canonical(mid), c.SessionID}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if !c.Assistant || in != nil && spaceOf(c) != *in {
+				continue
+			}
+			c.MachineID = mid
+			if c.SessionID == id {
+				return c, true
+			}
+			if len(id) >= 8 && strings.HasPrefix(c.SessionID, id) {
+				found = append(found, c)
+			}
+		}
+		return proto.Session{}, false
+	}
+	if c, ok := scan(machines[0], primary); ok {
+		return c, nil
+	}
+	for _, m := range machines[1:] {
+		extra, err := s.sessions(ctx, m)
+		if err != nil {
 			continue
 		}
-		if c.SessionID == id {
+		if c, ok := scan(m, extra); ok {
 			return c, nil
-		}
-		if len(id) >= 8 && strings.HasPrefix(c.SessionID, id) {
-			found = append(found, c)
 		}
 	}
 	switch len(found) {
@@ -1768,15 +1888,35 @@ func (s *Service) spaceConversationOnMachine(ctx context.Context, machine, id st
 	return proto.Session{}, fmt.Errorf("%q is the start of %d conversations: give more of the id", id, len(found))
 }
 
-// conversations are the assistant's conversations of space ("" its own) on its machine (archived ones too when
-// asked) and the main one.
+// conversations are the assistant's conversations of space ("" its own) across this manager's computers
+// (archived ones too when asked) and the main one.
 func (s *Service) conversations(ctx context.Context, withArchived bool, space string) (list []proto.Session, main string) {
 	here := s.settings(ctx)
-	all, _ := s.sessions(ctx, here.MachineID) // none on no machine
-	for _, c := range all {
-		if c.Assistant && !c.IsDeleted() && spaceOf(c) == space && (withArchived || !c.Archived) {
-			list = append(list, c)
+	seen := map[[2]string]bool{}
+	addFrom := func(machine string) {
+		if machine == "" {
+			return
 		}
+		all, _ := s.sessions(ctx, machine) // none on no machine
+		for _, c := range all {
+			mid := cmp.Or(c.MachineID, machine)
+			key := [2]string{s.canonical(mid), c.SessionID}
+			if seen[key] {
+				continue
+			}
+			if c.Assistant && !c.IsDeleted() && spaceOf(c) == space && (withArchived || !c.Archived) {
+				c.MachineID = mid
+				seen[key] = true
+				list = append(list, c)
+			}
+		}
+	}
+	if space == "" {
+		for _, m := range s.assistantMachines(ctx, here) {
+			addFrom(m)
+		}
+	} else {
+		addFrom(here.MachineID)
 	}
 	return list, here.Main
 }
@@ -2005,17 +2145,26 @@ func (s *Service) toolConversationArchive(ctx context.Context, self string, args
 
 func (s *Service) toolConversationNew(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
-		Text  string   `json:"text"`
-		Tags  []string `json:"tags"`
-		Quote string   `json:"quote"`
-		Tier  string   `json:"tier"`
-		Pin   bool     `json:"pin"`
+		Text      string   `json:"text"`
+		MachineID string   `json:"machine_id"`
+		Tags      []string `json:"tags"`
+		Quote     string   `json:"quote"`
+		Tier      string   `json:"tier"`
+		Pin       bool     `json:"pin"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(a.Text) == "" {
 		return "", errors.New("text is empty")
+	}
+	targetMachine := strings.TrimSpace(a.MachineID)
+	if targetMachine != "" {
+		d, ok := s.device(ctx, targetMachine)
+		if !ok {
+			return "", fmt.Errorf("no machine %q", targetMachine)
+		}
+		targetMachine = d.ID
 	}
 	// Validate the tags before anything is started: an over-long or over-count call must not leave a conversation
 	// behind it.
@@ -2038,8 +2187,8 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	var tierChoice tierPick
 	a.Tier = strings.TrimSpace(a.Tier)
 	if a.Tier != "" {
-		// the conversation starts on the main chat's computer: the tier's candidate is picked for that one
-		tierChoice, err = s.pickTierCandidate(ctx, a.Tier, tierFacts{Machine: s.settings(ctx).MachineID})
+		// Pick the tier's candidate for the computer where the conversation will start.
+		tierChoice, err = s.pickTierCandidate(ctx, a.Tier, tierFacts{Machine: cmp.Or(targetMachine, s.settings(ctx).MachineID)})
 		if err != nil {
 			return "", err
 		}
@@ -2066,7 +2215,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), Space: space, Origin: OriginSpawned, OriginRef: self,
+	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), MachineID: targetMachine, Space: space, Origin: OriginSpawned, OriginRef: self,
 		Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
 	if err != nil {
 		return "", err
@@ -2241,7 +2390,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Queued for %q: %d %s in the last %d minutes already (at most %d). It goes in at about %s (in %d min), once, after what waits before it (%d waiting); no need to send it again.%s",
 			name, adm.count, adm.what, int(relayWindow.Minutes()), adm.limit, at.Format("15:04"), int(math.Ceil(time.Until(msg.Due).Minutes())), n, back), nil
 	}
-	if running := c.Status == proto.StatusWorking || c.Starting; running || s.relayWaits(c.SessionID, msg) {
+	if running := c.Status == proto.StatusWorking || c.Starting; running || s.relayWaits(c.SessionID, msg) || s.directionClearInProgress(ctx, c.MachineID, c.SessionID) {
 		n := s.queueRelay(c.SessionID, msg)
 		if n > 0 {
 			fanoutAccepted = true
@@ -2249,6 +2398,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		}
 		s.publish(ctx) // the receiver shows it waiting above its composer
 		if running {
+			if n > 0 {
+				s.drainIfIdle(ctx, c.MachineID, c.SessionID)
+			}
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) and goes in when its current turn ends.%s", name, n, back), nil
 		}
 		s.drainRelays(c.MachineID, []proto.Session{c}) // what may go goes; the rest when the hold for the user ends
@@ -2314,7 +2466,7 @@ func (s *Service) selfSpace(ctx context.Context, self string) (string, bool) {
 	if self == "" {
 		return "", true
 	}
-	machine := s.settings(ctx).MachineID
+	machine := s.directionMachine(ctx, s.settings(ctx), self)
 	c, ok := s.callerSpaceSession(ctx, machine, self)
 	if !ok {
 		cwd := s.callerCwd(ctx, machine, self)
@@ -2334,7 +2486,25 @@ func (s *Service) knownSpace(ctx context.Context, self string) (string, error) {
 // ownSpaceConversation finds conversation id among those of self's space: the conversations of different spaces (the
 // assistant's own included) don't read, rename, archive or message each other.
 func (s *Service) ownSpaceConversation(ctx context.Context, self, id string) (proto.Session, error) {
-	return s.ownSpaceConversationOnMachine(ctx, s.settings(ctx).MachineID, self, id)
+	space, err := s.knownSpace(ctx, self)
+	if err != nil {
+		return proto.Session{}, err
+	}
+	cfg := s.settings(ctx)
+	machine := s.directionMachine(ctx, cfg, strings.TrimSpace(id))
+	if row, ok, err := s.deletedConversation(ctx, machine, id); err != nil {
+		return proto.Session{}, err
+	} else if ok && row.Space == space {
+		return proto.Session{}, s.conversationAvailable(ctx, row.Machine, id)
+	}
+	if !s.sameMachine(machine, cfg.MachineID) {
+		if row, ok, err := s.deletedConversation(ctx, cfg.MachineID, id); err != nil {
+			return proto.Session{}, err
+		} else if ok && row.Space == space {
+			return proto.Session{}, s.conversationAvailable(ctx, row.Machine, id)
+		}
+	}
+	return s.spaceConversation(ctx, id, &space)
 }
 
 func (s *Service) ownSpaceConversationOnMachine(ctx context.Context, machine, self, id string) (proto.Session, error) {

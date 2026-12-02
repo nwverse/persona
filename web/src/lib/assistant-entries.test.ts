@@ -624,6 +624,16 @@ describe("Finished in the Assistant's entries", () => {
     expect(run([{ ...task, seen_at: "2026-11-09T10:00:00Z" }], "main", now - 1000).finished.map((i) => i.fresh)).toEqual([false]);
   });
 
+  it("leaves out a row its × took off, until the task finishes again (#20873)", () => {
+    const task = done("cleared", "2026-11-10T08:30:00Z");
+    const ended = Date.parse("2026-11-10T08:30:00Z");
+    const runCleared = (todos: Todo[], clearedFinished: ReadonlyMap<string, number>) =>
+      assistantEntries({ conversation: "main", main: "main", todos, sessions: [], interactions: [], plans: {}, feed: [], now, clearedFinished });
+    expect(runCleared([task, done("kept", "2026-11-10T08:10:00Z")], new Map([["cleared", ended]])).finished.map((i) => i.key)).toEqual(["task:kept"]);
+    // reopened and finished again: the mark named the earlier completion
+    expect(runCleared([{ ...task, done_at: "2026-11-10T08:50:00Z", updated_at: "2026-11-10T08:50:00Z" }], new Map([["cleared", ended]])).finished.map((i) => i.key)).toEqual(["task:cleared"]);
+  });
+
   it("leaves another conversation's finished work to it", () => {
     expect(run([done("newer", "2026-11-10T08:30:00Z")], "side").finished).toEqual([]);
     expect(run([done("side", "2026-11-10T08:30:00Z", { origin: "side" })], "side").finished.map((i) => i.key)).toEqual(["task:side"]);

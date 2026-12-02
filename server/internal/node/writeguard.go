@@ -78,6 +78,121 @@ func (n *Node) writable(real string) error {
 	return nil
 }
 
+// writableTree says whether real (absolute, clean, links already followed) may be relocated, trashed, or placed as a
+// whole entry (file.rename, file.move, file.trash, file.restore, file.copy). Beyond writable(real), it refuses any
+// path equal to or an ancestor of a protected secret/state directory or known agent config directory so relocating an
+// ancestor cannot move secrets outside the guard and placing a directory or symlink there cannot plant protected files.
+func (n *Node) writableTree(real string) error {
+	if err := n.writable(real); err != nil {
+		return err
+	}
+	if n.hasProtectedDescendant(real) {
+		return errReadOnly(real)
+	}
+	return nil
+}
+
+func pathIsOrContains(dir, target string) bool {
+	return target == dir || strings.HasPrefix(target, dir+"/")
+}
+
+// evalExistingPrefix resolves symlinks in the longest existing prefix of path and rejoins the remaining tail so paths
+// under a symlinked root (e.g. /var -> /private/var on macOS) match even before the target directory exists on disk.
+func evalExistingPrefix(path string) string {
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	var tail []string
+	cur := path
+	for {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return real
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (n *Node) protectedTargetUnder(p, rel string, hasRel bool, target string) bool {
+	tf := fold(target)
+	if isHome(tf, n.home) {
+		return false
+	}
+	if pathIsOrContains(p, tf) {
+		return true
+	}
+	if hasRel {
+		if trel, ok := homeRel(tf, n.home); ok && pathIsOrContains(rel, trel) {
+			return true
+		}
+	}
+	if resolved := evalExistingPrefix(target); resolved != "" {
+		rf := fold(resolved)
+		if !isHome(rf, n.home) && pathIsOrContains(p, rf) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Node) hasProtectedDescendant(real string) bool {
+	p := fold(filepath.Clean(real))
+	if isHome(p, n.home) {
+		return true
+	}
+	var rel string
+	var hasRel bool
+	if n.home != "" {
+		rel, hasRel = homeRel(p, n.home)
+		if hasRel {
+			for _, d := range secretDirs {
+				if pathIsOrContains(rel, strings.ToLower(d)) {
+					return true
+				}
+			}
+			for _, f := range secretFiles {
+				if pathIsOrContains(rel, strings.ToLower(f)) {
+					return true
+				}
+			}
+			for _, d := range noWriteDirs {
+				if pathIsOrContains(rel, strings.ToLower(d)) {
+					return true
+				}
+			}
+		}
+	}
+	for _, dir := range n.dataDirs() {
+		if !isHome(dir, n.home) {
+			if pathIsOrContains(p, dir) {
+				return true
+			}
+			if hasRel {
+				if drel, ok := homeRel(dir, n.home); ok && pathIsOrContains(rel, drel) {
+					return true
+				}
+			}
+		}
+	}
+	claude, codex := n.knownAgentDirs()
+	for _, list := range [][]string{claude, codex, n.knownAgyDirs()} {
+		for _, c := range list {
+			if n.protectedTargetUnder(p, rel, hasRel, c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isHome: the folded path p is the home itself, as written or with its links followed.
 func isHome(p, home string) bool {
 	home = filepath.Clean(home)

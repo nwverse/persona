@@ -39,6 +39,7 @@ type ResidentReload struct {
 	bundleExit            func()
 	bundleParked          bool
 	bundleParkToken       string
+	bundleParkGen         uint64
 	bundleParkTimer       *time.Timer
 }
 
@@ -75,6 +76,16 @@ func (r *ResidentReload) enterHeadless() error {
 		return &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting}
 	}
 	return nil
+}
+
+// admitted is the number of RPCs admitted and not yet finished (0 without a resident reload).
+func (r *ResidentReload) admitted() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active
 }
 
 // SetLogger routes reload wait diagnostics to logger instead of the process default logger.
@@ -194,7 +205,7 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			r.Resume()
 			return err
 		}
-		busy := busyAssistants()
+		busy := blockingAssistants()
 		if len(busy) == 0 {
 			// Any previously deferred long-running work has now cleared; reset deferred state
 			// so a subsequent turn starting during active-RPC draining cannot inherit it.
@@ -212,7 +223,7 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			}
 			r.mu.Unlock()
 			if ready {
-				if len(busyAssistants()) == 0 {
+				if len(blockingAssistants()) == 0 {
 					break
 				}
 				r.Resume()
@@ -326,8 +337,13 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 		timer.Stop()
 	}
 	var procs []*assistantProc
+	handover := runnerHandoverPossible()
 	liveAssistants.Range(func(key, _ any) bool {
-		procs = append(procs, key.(*assistantProc))
+		p := key.(*assistantProc)
+		if handover && p.handoverCapable() && p.registered() {
+			return true // handed to the next node process at the exit (assistantKeeper.stopAll)
+		}
+		procs = append(procs, p)
 		return true
 	})
 	stopAndWait(procs)

@@ -87,6 +87,8 @@ func TestSearchWorkToolsResults(t *testing.T) {
 			{Name: "ATS_reports"},
 			{Name: "inbox_move", DeferLoading: true},
 			{Name: "ats_deferred", DeferLoading: true},
+			{Name: "a2a_sessions", WorkGuideTool: true, DeferLoading: true},
+			{Name: "a2a_send", WorkGuideTool: true, DeferLoading: true},
 		}})
 	})
 
@@ -99,6 +101,7 @@ func TestSearchWorkToolsResults(t *testing.T) {
 		{"multiple loaded matches", "api reports", "Already loaded in this conversation: ATS_reports, ats_api. Call directly."},
 		{"deferred non-guide match", "inbox", "Matches: inbox_move. Use the runtime's tool search for deferred tools, then call the original tool."},
 		{"mixed loaded and deferred matches", " aTs\tapi ", "Already loaded in this conversation: ATS_reports, ats_api. Call directly. Deferred matches: ats_deferred. Use the runtime's tool search to open them, then call the original tool."},
+		{"a space conversation's A2A tools", "a2a", "Matches: a2a_send, a2a_sessions. Use the runtime's tool search for deferred tools, then call the original tool."},
 		{"search tool excluded", workSearchName, "No matching work tool in this conversation."},
 		{"no match", "unavailable", "No matching work tool in this conversation."},
 	} {

@@ -22,7 +22,7 @@ describe("快速筛选（iOS AgentFilter）", () => {
   it("屏蔽的需要你仍算，屏蔽的未读 / 工作中不算", () => {
     const all = [session("needs", "needs_you"), session("muted-needs", "needs_you"), session("unread", "unread"), session("muted-unread", "unread"),
       session("working", "working"), session("muted-working", "working"), session("space-muted", "working", { space_name: "安静" }), session("idle", "idle")];
-    expect(filterCounts(all, muted)).toEqual({ needs: 2, unread: 1, working: 1, bg_waiting: 0, feishu: 0, terminal: 0 });
+    expect(filterCounts(all, muted)).toEqual({ needs: 2, unread: 1, working: 1, bg_waiting: 0, feishu: 0, terminal: 0, agent_introduced_unread: 0 });
     expect(all.filter((s) => matchesFilter(s, "all", muted))).toHaveLength(all.length);
     expect(ids(all.filter((s) => matchesFilter(s, "working", muted)))).toEqual(["working"]);
   });
@@ -31,13 +31,16 @@ describe("快速筛选（iOS AgentFilter）", () => {
     expect(shownFilters("all", { needs: 0, unread: 2, working: 0, bg_waiting: 0, feishu: 0, terminal: 0 })).toEqual(["all", "unread"]);
     expect(shownFilters("needs", { needs: 0, unread: 0, working: 1, bg_waiting: 0, feishu: 0, terminal: 0 })).toEqual(["all", "needs", "working"]);
     expect(shownFilters("all", { needs: 0, unread: 0, working: 0, bg_waiting: 0, feishu: 0, terminal: 0 })).toEqual(["all"]);
+    // In a tab is not offered however many Agents run in tabs; one chosen before stays while chosen
+    expect(shownFilters("all", { needs: 1, unread: 0, working: 0, bg_waiting: 0, feishu: 0, terminal: 96 })).toEqual(["all", "needs"]);
+    expect(shownFilters("terminal", { needs: 1, unread: 0, working: 0, bg_waiting: 0, feishu: 0, terminal: 96 })).toEqual(["all", "needs", "terminal"]);
   });
 
   it("waiting in the background has its own chip and leaves Working (#6045)", () => {
     const all = [session("busy", "working"), session("sleeping", "working", { background_waiting: true }), session("muted-sleeping", "working", { background_waiting: true }),
       session("idle-flag", "idle", { background_waiting: true })];
     const mutes: AgentMutes = { ...muted, sessions: [...muted.sessions, "m/muted-sleeping"] };
-    expect(filterCounts(all, mutes)).toEqual({ needs: 0, unread: 0, working: 1, bg_waiting: 1, feishu: 0, terminal: 0 });
+    expect(filterCounts(all, mutes)).toEqual({ needs: 0, unread: 0, working: 1, bg_waiting: 1, feishu: 0, terminal: 0, agent_introduced_unread: 0 });
     expect(ids(all.filter((s) => matchesFilter(s, "working", mutes)))).toEqual(["busy"]);
     expect(ids(all.filter((s) => matchesFilter(s, "bg_waiting", mutes)))).toEqual(["sleeping"]);
     expect(shownFilters("all", filterCounts(all, mutes))).toEqual(["all", "working", "bg_waiting"]);

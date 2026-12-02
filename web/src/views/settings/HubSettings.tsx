@@ -5,7 +5,7 @@ import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 
 import { ApiError, errorText } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { formatDate, formatNumber, t } from "../../i18n";
-import { hubUpdate, setHubUpdateSettings, startHubUpdate, type HubUpdateBackup, type HubUpdateRecord, type HubUpdateStatus } from "../../lib/hub-update";
+import { hubUpdate, mergeRedactedHubUpdate, setHubUpdateSettings, startHubUpdate, type HubUpdateBackup, type HubUpdateRecord, type HubUpdateStatus } from "../../lib/hub-update";
 import {
   applyHubUpdateBackup, canCheckHubUpdate, cancelHubUpdate, channelTitle, checkHubUpdate, dockerSteps, hubUpdateBackups, hubUpdateHistory,
   latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, startLatestHubUpdate, updateFinished,
@@ -25,6 +25,7 @@ import { SettingsChapter } from "./SettingsToc";
 import { ExtensionDownloadMirrors } from "./ExtensionDownloadMirrors";
 import { RecoveryEntry } from "./RecoverySettings";
 import { HubUpdatePipeline, observeHubUpdate } from "./HubUpdatePipeline";
+import { HubUpgradeStatusPanel, hubUpgradeGateReason, isRecoveryBlocked } from "./HubUpgradeStatus";
 import type { HubBackupExplorerRequest } from "./HubBackupExplorer";
 
 const HubBackupExplorer = lazy(() => import("./HubBackupExplorer"));
@@ -79,6 +80,7 @@ function HubUpdates() {
   const [confirmBackup, setConfirmBackup] = useState(false);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [explorerRequest, setExplorerRequest] = useState<HubBackupExplorerRequest | null>(null);
+  const upgradeGateId = useId();
   const explorerNonce = useRef(0);
   const explorerRef = useRef<HTMLDivElement>(null);
   const last = useRef<string | undefined>(undefined);
@@ -87,20 +89,23 @@ function HubUpdates() {
   const checkSeq = useRef(0);
   const opened = useRef(false);
 
-  const apply = useCallback((s: HubUpdateStatus) => {
+  const apply = useCallback((s: HubUpdateStatus, redacted = false) => {
     revision.current++;
     activeSource.current = s.source ?? "release";
     const finished = updateFinished(last.current, s.state);
     last.current = s.state;
     const now = Date.now();
-    setSnapshot(prev => ({ status: s, pipeline: observeHubUpdate(prev?.pipeline, s, now) }));
+    setSnapshot(prev => {
+      const status = redacted ? mergeRedactedHubUpdate(prev?.status, s) : s;
+      return { status, pipeline: observeHubUpdate(prev?.pipeline, status, now) };
+    });
     if (finished) hubUpdateHistory().then(setHistory, () => {});
   }, []);
 
   const load = useCallback(() => {
     const before = revision.current;
     setError("");
-    return hubUpdate()
+    return hubUpdate({ dedupe: false })
       .then((s) => {
         if (revision.current === before) apply(s);
         setError("");
@@ -134,13 +139,29 @@ function HubUpdates() {
   }, [status?.source, status?.state, status?.backup?.id, status?.development?.backup_directory, loadBackups]);
 
   useEffect(() => {
+    let refresh: AbortController | undefined;
     void load();
-    const off = onHubEvent("hub_update", (m) => m.update && apply(m.update as HubUpdateStatus));
+    const off = onHubEvent("hub_update", (m) => {
+      if (!m.update) return;
+      refresh?.abort();
+      const redacted = m.redacted === true;
+      apply(m.update as HubUpdateStatus, redacted);
+      if (!redacted) return;
+
+      const before = revision.current;
+      const request = new AbortController();
+      refresh = request;
+      // A GET started before this push can still be in flight.
+      void hubUpdate({ signal: request.signal, dedupe: false }).then((s) => {
+        if (!request.signal.aborted && revision.current === before) apply(s);
+      }, () => {});
+    });
     // a reconnect the hub could not resume (a restart into the new version, often): the hub_update pushes missed
     // meanwhile (confirming, updated, rolled back) are not replayed (#4954)
     const offHello = onHubEvent("hello", (m) => !isResumed(m) && void load());
     return () => {
       checkSeq.current++;
+      refresh?.abort();
       off();
       offHello();
     };
@@ -182,7 +203,7 @@ function HubUpdates() {
     async function poll() {
       const before = revision.current;
       try {
-        const next = await hubUpdate();
+        const next = await hubUpdate({ dedupe: false });
         if (!stopped && before === revision.current) apply(next);
       } catch {
         // Keep the last confirmed progress during a brief connection loss.
@@ -202,6 +223,7 @@ function HubUpdates() {
   };
 
   const update = async (now: boolean) => {
+    if ((!now && hubUpgradeGateReason(status?.upgrade)) || (now && isRecoveryBlocked(status?.upgrade))) return;
     checkSeq.current++;
     setChecking(false);
     setStarting(true);
@@ -230,6 +252,7 @@ function HubUpdates() {
   };
 
   const restore = async () => {
+    if (hubUpgradeGateReason(status?.upgrade, { backupRestore: true })) return;
     checkSeq.current++;
     setChecking(false);
     setStarting(true);
@@ -309,6 +332,9 @@ function HubUpdates() {
   const candidate = (!selectedBackup || activeBackup) && (view.kind === "newer" || showUpdateVersion) ? status.latest : undefined;
   const warning = candidate && latestWarning(status);
   const guidance = updateGuidance(status, view);
+  const upgradeGateReason = hubUpgradeGateReason(status.upgrade);
+  const backupGateReason = hubUpgradeGateReason(status.upgrade, { backupRestore: true });
+  const recoveryBlocked = isRecoveryBlocked(status.upgrade);
 
   return (
     <>
@@ -384,10 +410,19 @@ function HubUpdates() {
             </Row>
             <SettingsHint>{t("settings-hubsettings.program_backup_hint")}</SettingsHint>
             {!working && <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2.5">
+              {backupGateReason && (
+                <span id={`${upgradeGateId}-backup`} data-upgrade-gate-reason="" className="mr-auto min-w-0 text-submeta leading-snug text-ink-2">
+                  {backupGateReason}
+                </span>
+              )}
               <Button tone="quiet" disabled={loadingBackups} onClick={() => inspectBackup(selectedBackup.id)}>
                 {t("settings-hubsettings.inspect_backup_contents")}
               </Button>
-              <Button tone="accent" busy={starting} disabled={starting || checking || savingSource || loadingBackups} onClick={() => setConfirmBackup(true)}>{t("settings-hubsettings.apply_backup")}</Button>
+              <Button tone="accent" busy={starting}
+                disabled={starting || checking || savingSource || loadingBackups || Boolean(backupGateReason)}
+                title={backupGateReason}
+                aria-describedby={backupGateReason ? `${upgradeGateId}-backup` : undefined}
+                onClick={() => setConfirmBackup(true)}>{t("settings-hubsettings.apply_backup")}</Button>
             </div>}
           </>}
         </>}
@@ -411,9 +446,19 @@ function HubUpdates() {
             )}
           </div>
         )}
+        <HubUpgradeStatusPanel upgrade={status.upgrade} />
         {!selectedBackup && view.kind === "newer" && !working && (
-          <div className="flex justify-end px-4 py-2.5">
-            <Button tone="accent" busy={starting} disabled={starting || checking || status.state === "checking"} onClick={() => void update(false)}>
+          <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
+            {upgradeGateReason && (
+              <span id={`${upgradeGateId}-update`} data-upgrade-gate-reason="" className="mr-auto min-w-0 text-submeta leading-snug text-ink-2">
+                {upgradeGateReason}
+              </span>
+            )}
+            <Button tone="accent" busy={starting}
+              disabled={starting || checking || status.state === "checking" || Boolean(upgradeGateReason)}
+              title={upgradeGateReason}
+              aria-describedby={upgradeGateReason ? `${upgradeGateId}-update` : undefined}
+              onClick={() => void update(false)}>
               {t("settings-hubsettings.update_hub")}
             </Button>
           </div>
@@ -426,7 +471,7 @@ function HubUpdates() {
         {view.kind === "unchecked" && source !== "web-dev" && !status.error && (
           <div role="status"><SettingsHint>{t(checking || status.state === "checking" ? "settings-hubsettings.checking" : "settings-hubsettings.unchecked")}</SettingsHint></div>
         )}
-        {!selectedBackup && view.kind === "current" && (source !== "web-dev" || status.last_check) && !status.error && (
+        {!selectedBackup && view.kind === "current" && (source !== "web-dev" || status.last_check) && !status.error && !recoveryBlocked && (
           <div role="status" className="flex items-center gap-2 px-4 py-3 text-meta text-green">
             <Icon name="check" size={14} stroke={2.4} />
             {t("settings-hubsettings.up_to_date")}
@@ -471,7 +516,7 @@ function HubUpdates() {
       <Dialog open={confirmBackup} onClose={() => setConfirmBackup(false)} title={t("settings-hubsettings.apply_backup")} width={400}
         footer={<>
           <Button tone="quiet" onClick={() => setConfirmBackup(false)}>{t("common.cancel")}</Button>
-          <Button tone="accent" busy={starting} disabled={starting || working || !selectedBackup} onClick={() => void restore()}>{t("settings-hubsettings.apply_backup")}</Button>
+          <Button tone="accent" busy={starting} disabled={starting || working || !selectedBackup || Boolean(backupGateReason)} onClick={() => void restore()}>{t("settings-hubsettings.apply_backup")}</Button>
         </>}>
         <p className="text-meta leading-relaxed text-ink-2">{t("settings-hubsettings.apply_backup_confirm")}</p>
       </Dialog>

@@ -14,12 +14,12 @@ import { takeFocusHandoff, toggleSidebarColumn } from "../lib/layout";
 import { CURRENT_ROW, DOT_CLASS, morePagesMenu, pageLabel, type NavPage, pageIconStyle, useActiveKey, useGo, useNavPages } from "./SidebarParts";
 import { AssistantSwitcher } from "./AssistantSwitcher";
 import { NavPageIcon } from "./extensions/NavPageIcon";
-import { useSidebarPrefs } from "../lib/sidebar-pages";
 import { arrangePageList, railPageRuns } from "./SidebarPageList";
 import { requestDirectWaiting } from "../lib/direct-waiting";
 import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { useMainWaiting } from "./assistant/use-main-waiting";
 import type { UIColor } from "../lib/extension-ui-v6";
+import { ShellLive } from "../core/ShellSlots";
 
 export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
 
@@ -40,6 +40,7 @@ export function CollapseButton({ collapsed, chord, size = "md", onToggle }: { co
       onClick={(e) => (onToggle ?? toggleSidebarColumn)(document.activeElement === e.currentTarget)}
       aria-label={label}
       aria-expanded={!collapsed}
+      data-sidebar-collapse
       title={chord ? `${label} (${formatChord(chord)})` : label}
       className={cx(SIDEBAR_CONTROL, size === "sm" ? "size-7" : "size-8")}
     >
@@ -70,12 +71,11 @@ const RAIL_ITEM = "touch-hit relative flex size-9 shrink-0 items-center justify-
  * the way back is on screen, so the fold can be kept across reloads (lib/layout.ts). The Agents' list and the
  * conversations are what fold away; ⌘K finds any of them.
  */
-export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean }) {
+export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false, onPeek }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean; /** A mouse or a pen came onto it (true) or left it (false): it may unfold over the page (SidebarPeek). */ onPeek?: (on: boolean) => void }) {
   const { phase, online, total, main, more: allMore, sections } = useNavPages();
   // the open sidebar's order, standing up: the assistant, search, the main chat and a new chat, then the pages in the
   // open sidebar's groups, a line between groups (P-D4); a folded group's pages and More wait behind the rail's More
-  const prefs = useSidebarPrefs();
-  const { runs, tucked: more } = railPageRuns(arrangePageList(sections, sections.find((g) => !g.id)?.pages ?? [], allMore, prefs));
+  const { runs, tucked: more } = railPageRuns(arrangePageList(sections, allMore));
   const hasAssistant = useStore((s) => Boolean(s.assistant));
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
@@ -105,7 +105,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
     );
   };
   return (
-    <aside data-sidebar-rail className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
+    <aside data-sidebar-rail onPointerEnter={(e) => e.pointerType !== "touch" && !document.documentElement.classList.contains("is-spatial") && onPeek?.(true)} onPointerLeave={() => onPeek?.(false)} className="flex h-full w-full flex-col items-center bg-canvas py-2.5">
       {!hideCollapse && (
         <div data-rail-top-controls className="flex flex-col items-center">
           <CollapseButton collapsed chord={bindings["left-sidebar"]} />
@@ -161,6 +161,8 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false 
         )}
         {moreMenu && <Menu anchor={moreMenu} onClose={() => setMoreMenu(null)} width={220} header={t("sidebar.more_pages")} items={morePagesMenu(more, activeKey)} />}
       </nav>
+      {/* what a module keeps live away from its page (a voice call, #20622) */}
+      <ShellLive place="rail" />
       {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
       <button type="button" onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
         <Icon name="plus" size={15} stroke={1.8} />

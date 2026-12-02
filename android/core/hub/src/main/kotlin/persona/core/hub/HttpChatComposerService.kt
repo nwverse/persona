@@ -7,6 +7,7 @@ import persona.core.contracts.HubScope
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
+import persona.core.contracts.isRemoteAttachmentPath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -98,21 +99,20 @@ class HttpChatComposerService internal constructor(
                         return@use MessageTransportResult.NoReceipt
                     }
                     if (fields?.get("delivered")?.jsonPrimitive?.contentOrNull == "later") {
-                        val kept = (fields["undelivered"] as? JsonObject)?.let {
-                            runCatching { JsonCodec.decodeFromJsonElement<HeldAgentMessage>(it) }.getOrNull()
-                        }
-                        if (kept == null || !kept.computer.isNullOrBlank()) {
-                            refused.remove(message.clientMessageId)
-                            record(message, ComposerDelivery(DeliveryState.Held))
-                            if (kept?.id == message.opId) {
-                                try { onHeld(message.session, kept) }
-                                catch (cancelled: CancellationException) { throw cancelled }
-                                catch (_: Exception) { /* A later session snapshot also carries the queue. */ }
-                            }
-                            return@use MessageTransportResult.Held
-                        }
+                        val later = decodeLaterReply(fields, message.opId)
                         refused.remove(message.clientMessageId)
-                        return@use MessageTransportResult.Kept
+                        if (later.result == MessageTransportResult.Held) {
+                            record(message, ComposerDelivery(DeliveryState.Held))
+                        }
+                        later.undelivered?.let { kept ->
+                            try { onHeld(message.session, kept) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) { /* A later session snapshot also carries the queue. */ }
+                            try { transport.onUndelivered(message.session, kept) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) { /* A later session snapshot also carries the queue. */ }
+                        }
+                        return@use later.result
                     }
                     try { transport.onAccepted(message.session, fields) }
                     catch (cancelled: CancellationException) { throw cancelled }
@@ -235,7 +235,7 @@ class HttpChatComposerService internal constructor(
                 }))
             }
             JsonCodec.parseToJsonElement(response.body!!.string()).jsonObject["path"]!!.jsonPrimitive.content.also {
-                require(it.startsWith('/') && !it.contains('\n') && !it.contains('\r'))
+                require(isRemoteAttachmentPath(it))
             }
         }
     }

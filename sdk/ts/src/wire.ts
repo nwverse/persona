@@ -450,6 +450,19 @@ export interface SkillItem {
   /** The directory, relative to the package (or to the data directory with source data). */
   dir: string;
   source?: ContentSource;
+  /**
+   * Programs the skill runs, by name (docs "Programs in a skill", #16265): each one package path per darwin-<arch>,
+   * linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill
+   * (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
+   */
+  programs?: Record<string, Record<string, string>>;
+  /**
+   * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+   * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+   * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+   * data. Hubs before it refuse the manifest.
+   */
+  agents?: boolean;
 }
 
 /**
@@ -906,6 +919,20 @@ export interface AgentFilterItem {
 }
 
 /**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+export interface ConnectorWritePolicy {
+  /** The exact action name, the connector's id and _ first. */
+  action: string;
+  /** What it does can be undone afterwards. */
+  reversible?: boolean;
+  /** The top-level string argument naming the resource it writes to. */
+  resource_arg?: string;
+  /** Its only effect is this hub-guarded ledger (needs reversible and resource_arg). */
+  ledger?: string;
+}
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 export interface ConnectorItem {
@@ -916,6 +943,16 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+   * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+   * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+   * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+   * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+   * among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+   * action whose name sends, pays, deletes or touches credentials is refused.
+   */
+  write_policies?: ConnectorWritePolicy[];
   poll_seconds?: number;
   kinds?: string[];
   kind_descriptions?: Record<string, string>;
@@ -1447,6 +1484,11 @@ export interface UIParams {
   state: string;
   action?: string;
   values?: Record<string, string>;
+  /**
+   * ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
+   * the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
+   */
+  owner_ui_token?: string;
   placement: Placement;
   size: Size;
   ui_version: number;
@@ -1909,8 +1951,9 @@ export interface TextLookupSavedResult {
 
 /**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 export interface SecretPurpose {
   kind: string;
@@ -1928,11 +1971,42 @@ export interface SecretsDescribeParams {
 }
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 export interface SecretsDescribeResult {
   title: string;
   detail?: string;
+  /**
+   * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+   * item without any.
+   */
+  websites?: string[];
+  kind?: SecretFieldKind;
+}
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else).
+ */
+export type SecretFieldKind = "concealed" | "otp" | "text";
+export const SECRET_FIELD_KINDS: readonly SecretFieldKind[] = ["concealed", "otp", "text"];
+
+/** A SecretFieldKind this app does not know, kept as it came. */
+export interface UnknownSecretFieldKind {
+  unknown: string;
+}
+
+/** A raw SecretFieldKind: one this app knows, or UnknownSecretFieldKind with the raw value. */
+export function parseSecretFieldKind(raw: string): SecretFieldKind | UnknownSecretFieldKind {
+  const known = SECRET_FIELD_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSecretFieldKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -4486,6 +4560,16 @@ export interface ConnectorManifest {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+   * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+   * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+   * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+   * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+   * among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+   * action whose name sends, pays, deletes or touches credentials is refused.
+   */
+  write_policies?: ConnectorWritePolicy[];
   poll_seconds?: number;
   kinds?: string[];
   archive_sources?: string[];
@@ -4524,6 +4608,101 @@ export interface ConnectorStatus {
   missing_scopes?: string[];
   last_sync?: string;
   last_event?: string;
+  /** Latest observations of individual synchronization stages. */
+  sync_health?: SyncHealth[];
+}
+
+/**
+ * Synchronization outcome for one stage.
+ */
+export type SyncState = "healthy" | "partial_failure" | "reconnect" | "disabled" | "degraded";
+export const SYNC_STATES: readonly SyncState[] = ["healthy", "partial_failure", "reconnect", "disabled", "degraded"];
+
+/** A SyncState this app does not know, kept as it came. */
+export interface UnknownSyncState {
+  unknown: string;
+}
+
+/** A raw SyncState: one this app knows, or UnknownSyncState with the raw value. */
+export function parseSyncState(raw: string): SyncState | UnknownSyncState {
+  const known = SYNC_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSyncState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Independently observed stage of a source's synchronization.
+ */
+export type SyncStage = "inbox_accounts" | "inbox_account" | "inbox_folders" | "inbox_summaries" | "inbox_body" | "archive_accounts" | "archive_account" | "archive_folders" | "archive_summaries" | "archive_gap" | "archive_body" | "full" | "incremental" | "subscription";
+export const SYNC_STAGES: readonly SyncStage[] = ["inbox_accounts", "inbox_account", "inbox_folders", "inbox_summaries", "inbox_body", "archive_accounts", "archive_account", "archive_folders", "archive_summaries", "archive_gap", "archive_body", "full", "incremental", "subscription"];
+
+/** A SyncStage this app does not know, kept as it came. */
+export interface UnknownSyncStage {
+  unknown: string;
+}
+
+/** A raw SyncStage: one this app knows, or UnknownSyncStage with the raw value. */
+export function parseSyncStage(raw: string): SyncStage | UnknownSyncStage {
+  const known = SYNC_STAGES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSyncStage = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Redacted reason for a synchronization outcome.
+ */
+export type SyncReadCode = "failed" | "timeout" | "rate_limited" | "login_refused" | "body_unavailable";
+export const SYNC_READ_CODES: readonly SyncReadCode[] = ["failed", "timeout", "rate_limited", "login_refused", "body_unavailable"];
+
+/** A SyncReadCode this app does not know, kept as it came. */
+export interface UnknownSyncReadCode {
+  unknown: string;
+}
+
+/** A raw SyncReadCode: one this app knows, or UnknownSyncReadCode with the raw value. */
+export function parseSyncReadCode(raw: string): SyncReadCode | UnknownSyncReadCode {
+  const known = SYNC_READ_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSyncReadCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Opaque account or binding identifier. It carries neither a display name nor an address.
+ */
+export type SyncSubject = string & { readonly __brand: "SyncSubject" };
+/** A SyncSubject from its raw string. */
+export function syncSubject(raw: string): SyncSubject {
+  return raw as SyncSubject;
+}
+
+/**
+ * Latest synchronization outcome for one stage of a source or one of its accounts or bindings.
+ */
+export interface SyncHealth {
+  subject?: SyncSubject;
+  stage: SyncStage;
+  state: SyncState;
+  code?: SyncReadCode;
+  last_attempt_at?: string;
+  last_success_at?: string;
+  failure_since?: string;
+  /** Consecutive blocking failures. A source can cap the count at its threshold. */
+  failures?: number;
+  /** The stage has an active sustained outage or needs reconnection. */
+  sustained?: boolean;
+  /** Latest P0 notification, if any. */
+  last_p0_at?: string;
+  /** Latest P1 notification, if any. */
+  last_p1_at?: string;
 }
 
 /**
@@ -4922,6 +5101,10 @@ export interface ConnectorOutboundPrepareResult {
    * re-probe peer connectors in a second prepare phase.
    */
   canonical_target?: string;
+  /**
+   * Optional concise single-line preview of the replied-to message when reply_to was verified in this conversation.
+   */
+  reply_preview?: string;
 }
 
 /**
@@ -7127,6 +7310,31 @@ export interface TodoEventExternalRun {
 }
 
 /**
+ * The rows in each section of the To-dos list, every section named, 0 when empty.
+ */
+export interface TodoListSectionCounts {
+  needs_you: number;
+  can_wait: number;
+  working: number;
+  waiting: number;
+  todo: number;
+  just_finished: number;
+  someday: number;
+  done: number;
+}
+
+/**
+ * The numbers of the To-dos list that GET /api/v1/todos answers with (counts): open to-dos except Someday, those that
+ * need the owner, those in progress (Working and Waiting), and the rows per section.
+ */
+export interface TodoListCounts {
+  open: number;
+  needs_you: number;
+  in_progress: number;
+  sections: TodoListSectionCounts;
+}
+
+/**
  * event.todo.changed: a to-do was created or deleted, or its title, whether it is done (or failed to start), its
  * supervisor, the thread it is bound to, its external responsible party or its external workflow run changed. Changes
  * within about a second of each other are told once, as the to-do is at the end of them. title, thread, done,
@@ -7515,10 +7723,11 @@ export interface ModelChannelChangedEvent {
  * connected or not set up: try again); assistant.event only: no_main_conversation (the user has no main conversation:
  * nothing was started or changed, do not retry until they have one); rate_limited (data {retry_after} in seconds: too
  * many events from this extension); queue_full (this extension already has the most events waiting behind a running
- * turn: try again later).
+ * turn: try again later). Managed rulebook writes only: conflict (data {current_head_id, existing_id}: read again and
+ * retry against the current head).
  */
-export type AssistantErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "machine_offline" | "no_main_conversation" | "rate_limited" | "queue_full" | (string & {});
-export const ASSISTANT_ERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full"] as const;
+export type AssistantErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "machine_offline" | "no_main_conversation" | "rate_limited" | "queue_full" | "conflict" | (string & {});
+export const ASSISTANT_ERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "machine_offline", "no_main_conversation", "rate_limited", "queue_full", "conflict"] as const;
 
 /**
  * assistant.conversations (assistant.read): the conversations last active at or after since, newest first.
@@ -7650,6 +7859,8 @@ export interface AssistantEntrySource {
   card_id?: string;
   file?: string;
   line?: number;
+  /** The extension whose app screen the owner wrote the entry on (a managed rulebook's owner write). */
+  ui?: string;
 }
 
 export interface AssistantEntryScope {
@@ -7693,6 +7904,7 @@ export interface AssistantLedgerEntry {
   ext_id?: string;
   origin_space: string;
   category: string[];
+  rule?: AssistantEntryRule;
 }
 
 export interface AssistantEntriesParams {
@@ -7712,10 +7924,175 @@ export interface AssistantEntriesResult {
   has_more: boolean;
 }
 
+/**
+ * The structured part of a managed rulebook entry (type rule). Its rulebook is mirrored as the tag rulebook:<slug>.
+ */
+export interface AssistantEntryRule {
+  rulebook: string;
+  /** The rule's stable key: ^[a-z0-9][a-z0-9._-]{1,79}$; one active entry per key in a rulebook. */
+  key: string;
+  group: string;
+  priority?: number;
+  compact_text?: string;
+  /** A date, YYYY-MM-DD. */
+  review_by?: string;
+  until_condition?: string;
+  supersede_note?: string;
+  provenance_note?: string;
+}
+
+/**
+ * The scope a rulebook's entries are written with.
+ */
+export interface AssistantRulebookScope {
+  executor?: string;
+  machine?: string[];
+  project?: string[];
+  personal?: boolean;
+}
+
+/**
+ * Who reads the rulebook: conversation roles (main, leader, leader:<slug>), a project, and whether its snapshot is
+ * put in their context.
+ */
+export interface AssistantRulebookAudience {
+  roles?: string[];
+  project?: string;
+  inject_snapshot?: boolean;
+}
+
+/**
+ * Who may write it: conversation roles (main, leader, leader:<slug>) and the owner on the extension's app screen.
+ */
+export interface AssistantRulebookWriters {
+  roles?: string[];
+  app_ui?: boolean;
+}
+
+/**
+ * An entry of the assistant's unified ledger, as assistant.entries.list and assistant.entries.write name it.
+ */
+export type AssistantLedgerEntryID = string & { readonly __brand: "AssistantLedgerEntryID" };
+/** A AssistantLedgerEntryID from its raw string. */
+export function assistantLedgerEntryID(raw: string): AssistantLedgerEntryID {
+  return raw as AssistantLedgerEntryID;
+}
+
+/**
+ * The machine id of a computer a managed rulebook names.
+ */
+export type AssistantRulebookComputerID = string & { readonly __brand: "AssistantRulebookComputerID" };
+/** A AssistantRulebookComputerID from its raw string. */
+export function assistantRulebookComputerID(raw: string): AssistantRulebookComputerID {
+  return raw as AssistantRulebookComputerID;
+}
+
+/**
+ * What assistant.entries.withdraw makes of an active rule: superseded retires it, wrong marks it wrong.
+ */
+export type AssistantEntryWithdrawStatus = "superseded" | "wrong";
+export const ASSISTANT_ENTRY_WITHDRAW_STATUSES: readonly AssistantEntryWithdrawStatus[] = ["superseded", "wrong"];
+
+/** A AssistantEntryWithdrawStatus this app does not know, kept as it came. */
+export interface UnknownAssistantEntryWithdrawStatus {
+  unknown: string;
+}
+
+/** A raw AssistantEntryWithdrawStatus: one this app knows, or UnknownAssistantEntryWithdrawStatus with the raw value. */
+export function parseAssistantEntryWithdrawStatus(raw: string): AssistantEntryWithdrawStatus | UnknownAssistantEntryWithdrawStatus {
+  const known = ASSISTANT_ENTRY_WITHDRAW_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantEntryWithdrawStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An optional read-only copy on one computer, named by slug only (never a path).
+ */
+export interface AssistantRulebookMaterialize {
+  enabled?: boolean;
+  machine_id?: AssistantRulebookComputerID;
+  target_slug?: string;
+}
+
+/**
+ * One managed rulebook the owner set up (assistant.rulebooks).
+ */
+export interface AssistantRulebookConfig {
+  slug: string;
+  title: string;
+  description?: string;
+  groups?: string[];
+  max_lines?: number;
+  max_bytes?: number;
+  snapshot_max_bytes?: number;
+  scope?: AssistantRulebookScope;
+  audience?: AssistantRulebookAudience;
+  writers?: AssistantRulebookWriters;
+  header_notice?: string;
+  materialize?: AssistantRulebookMaterialize;
+}
+
+/**
+ * assistant.rulebooks.list (assistant.entries.read): no parameters.
+ */
+export interface AssistantRulebooksListParams {
+}
+
+export interface AssistantRulebooksListResult {
+  rulebooks: AssistantRulebookConfig[];
+}
+
+/**
+ * assistant.entries.write (assistant.entries.write): one type rule entry of a registered rulebook. replace_ids are
+ * active entries of the same rulebook it merges (each gets a superseded record); expected_head_id must still be the
+ * newest entry of its chain; idempotency_key makes a repeat answer the first write with deduplicated true.
+ */
+export interface AssistantEntriesWriteParams {
+  entry: AssistantLedgerEntry;
+  owner_ui_token?: string;
+  caller_session?: string;
+  replace_ids?: AssistantLedgerEntryID[];
+  expected_head_id?: AssistantLedgerEntryID;
+  idempotency_key?: string;
+}
+
+export interface AssistantEntriesWriteResult {
+  entry: AssistantLedgerEntry;
+  id: AssistantLedgerEntryID;
+  head_id: AssistantLedgerEntryID;
+  replaced_ids?: AssistantLedgerEntryID[];
+  deduplicated?: boolean;
+}
+
+/**
+ * assistant.entries.withdraw (assistant.entries.write): retire (superseded) or mark wrong one active rule of a
+ * registered rulebook, with a reason.
+ */
+export interface AssistantEntriesWithdrawParams {
+  id: AssistantLedgerEntryID;
+  status: AssistantEntryWithdrawStatus;
+  reason: string;
+  owner_ui_token?: string;
+  caller_session?: string;
+  expected_head_id?: AssistantLedgerEntryID;
+  idempotency_key?: string;
+}
+
+export interface AssistantEntriesWithdrawResult {
+  entry: AssistantLedgerEntry;
+  id: AssistantLedgerEntryID;
+  head_id: AssistantLedgerEntryID;
+}
+
 export interface AssistantEntriesChangedEvent {
   id: string;
   record_id: string;
-  status: "wrong";
+  status: string;
+  /** The managed rulebook of the changed entry; absent for any other entry. */
+  rulebook?: string;
 }
 
 /**
@@ -9749,6 +10126,9 @@ export const CALLS: Record<string, Call> = {
   "assistant.messages": { from: "program", params: "AssistantMessagesParams", result: "AssistantMessagesResult" },
   "assistant.memory": { from: "program", params: "AssistantMemoryParams", result: "AssistantMemoryResult" },
   "assistant.entries.list": { from: "program", params: "AssistantEntriesParams", result: "AssistantEntriesResult" },
+  "assistant.rulebooks.list": { from: "program", params: "AssistantRulebooksListParams", result: "AssistantRulebooksListResult" },
+  "assistant.entries.write": { from: "program", params: "AssistantEntriesWriteParams", result: "AssistantEntriesWriteResult" },
+  "assistant.entries.withdraw": { from: "program", params: "AssistantEntriesWithdrawParams", result: "AssistantEntriesWithdrawResult" },
   "assistant.event": { from: "program", params: "AssistantEventParams", result: "AssistantEventResult" },
   "assistant.gate_rules": { from: "hub", params: "AssistantGateRulesParams", result: "AssistantGateRulesResult" },
   "event.assistant.entries.changed": { from: "hub", params: "AssistantEntriesChangedEvent", event: true },

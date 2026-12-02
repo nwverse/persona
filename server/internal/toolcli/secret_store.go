@@ -85,7 +85,27 @@ func storeManifest(raw []byte) (storeFileManifest, wire.SecretStoreTarget, error
 	}
 	return m, t, t.Validate()
 }
+
+const secretStoreUsage = `personad tool secret_store --from-file <private metadata manifest | ->
+Create or edit a 1Password item through the configured resident 1Password computer after phone approval.
+Manifest and every field file must be private regular files (0600, no symlinks). Values are read only after approval and HPKE-encrypted to the resident computer.
+
+Create example:
+  {"operation":"create","vault":"Personal","title":"Service key","category":"API_CREDENTIAL","fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/key"}]}
+
+Edit example:
+  {"operation":"edit","vault":"<vault-id>","item":"<item-id>","fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/key"}]}
+
+Read-only metadata tools (never prompt or return secret values):
+  personad tool onepassword_vaults '{}'
+  personad tool onepassword_search '{"vault":"<vault-id>","query":"<title>"}'
+  personad tool onepassword_item '{"vault":"<vault-id>","item":"<item-id>"}'`
+
 func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Fprintln(stdout, secretStoreUsage)
+		return exitOK
+	}
 	fail := failer{name: "personad tool secret_store", stderr: stderr}
 	var raw []byte
 	var err error
@@ -125,7 +145,8 @@ func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return fail.fail(code, firstText(res), retry)
 	}
 	var key wire.SecretStoreResult
-	if json.Unmarshal([]byte(firstText(res)), &key) != nil || key.KeyID == "" || key.Key == "" || key.Target.Validate() != nil {
+	if json.Unmarshal([]byte(firstText(res)), &key) != nil || key.KeyID == "" || key.Key == "" ||
+		key.Target.Operation != target.Operation || key.Target.Validate() != nil {
 		return fail.fail(exitFailed, "invalid secret storage preparation", 0)
 	}
 	// Only the metadata may have been canonicalized; fields must be exactly those whose files were named.

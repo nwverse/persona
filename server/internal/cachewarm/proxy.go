@@ -446,7 +446,9 @@ func (p *Proxy) Tick(ctx context.Context, now time.Time, policy *assistantwire.C
 					Output        int `json:"output_tokens"`
 				} `json:"usage"`
 			}
-			e = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
+			limited := io.LimitReader(resp.Body, 1<<20)
+			e = json.NewDecoder(limited).Decode(&result)
+			_, _ = io.Copy(io.Discard, limited)
 			_ = resp.Body.Close()
 			if e == nil && result.Usage != nil {
 				usage = *result.Usage
@@ -489,8 +491,11 @@ func (rt roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	gen := p.generation
 	blocked := p.blocked
 	p.mu.Unlock()
-	capture := &boundedBuffer{}
-	r.Body = &teeBody{Reader: io.TeeReader(r.Body, capture), Closer: r.Body}
+	var capture *boundedBuffer
+	if !blocked {
+		capture = &boundedBuffer{}
+		r.Body = &teeBody{Reader: io.TeeReader(r.Body, capture), Closer: r.Body}
+	}
 	at := time.Now()
 	resp, err := rt.forward(r, true)
 	if err != nil {
@@ -499,13 +504,20 @@ func (rt roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 		p.mu.Unlock()
 		return resp, err
 	}
-	capturedBody, over := capture.snapshot()
-	c := &captured{body: capturedBody, header: r.Header.Clone(), target: r.URL.String(), at: at, generation: gen}
-	valid := !blocked && !over && resp.StatusCode >= 200 && resp.StatusCode < 300
-	if _, _, e := Replay(c.body); e != nil {
-		valid = false
+	var c *captured
+	valid := !blocked && capture != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
+	if valid {
+		capturedBody, over := capture.snapshot()
+		if over {
+			valid = false
+		} else if _, _, e := Replay(capturedBody); e != nil {
+			valid = false
+		} else {
+			c = &captured{body: capturedBody, header: r.Header.Clone(), target: r.URL.String(), at: at, generation: gen}
+		}
 	}
-	tap := &responseTap{p: p, c: c, valid: valid, stream: strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")}
+	stream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	tap := &responseTap{p: p, c: c, valid: valid, stream: stream}
 	originalBody := resp.Body
 	if originalBody == nil {
 		originalBody = http.NoBody
@@ -554,8 +566,12 @@ func (b *boundedBuffer) Write(v []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := len(v)
+	if b.over {
+		return n, nil
+	}
 	if b.Len()+n > bodyMost {
 		b.over = true
+		b.Buffer = bytes.Buffer{}
 		return n, nil
 	}
 	_, _ = b.Buffer.Write(v)
@@ -565,7 +581,10 @@ func (b *boundedBuffer) Write(v []byte) (int, error) {
 func (b *boundedBuffer) snapshot() ([]byte, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return bytes.Clone(b.Bytes()), b.over
+	if b.over {
+		return nil, true
+	}
+	return bytes.Clone(b.Bytes()), false
 }
 
 type teeBody struct {
@@ -580,7 +599,18 @@ type responseTap struct {
 	p                   *Proxy
 	c                   *captured
 	valid, stream, done bool
+	scanned             int
 	buf                 []byte
+}
+
+type tapEvent struct {
+	Type    string     `json:"type"`
+	ID      string     `json:"id"`
+	Usage   cacheUsage `json:"usage"`
+	Message struct {
+		Usage cacheUsage `json:"usage"`
+		ID    string     `json:"id"`
+	} `json:"message"`
 }
 
 func (t *responseTap) Write(v []byte) (int, error) {
@@ -588,22 +618,15 @@ func (t *responseTap) Write(v []byte) (int, error) {
 	if !t.valid || t.done {
 		return n, nil
 	}
-	if len(t.buf)+n > 64<<10 {
-		t.done = true
-		t.buf = nil
-		return n, nil
-	}
-	t.buf = append(t.buf, v...)
-	var event struct {
-		Type    string     `json:"type"`
-		ID      string     `json:"id"`
-		Usage   cacheUsage `json:"usage"`
-		Message struct {
-			Usage cacheUsage `json:"usage"`
-			ID    string     `json:"id"`
-		} `json:"message"`
-	}
+	const maxTapBuf = 64 << 10
 	if !t.stream {
+		if len(t.buf)+n > maxTapBuf {
+			t.done = true
+			t.buf = nil
+			return n, nil
+		}
+		t.buf = append(t.buf, v...)
+		var event tapEvent
 		if json.Unmarshal(t.buf, &event) == nil && event.ID != "" && event.Usage.cached() {
 			t.p.candidate(event.ID, t.c)
 			t.done = true
@@ -611,6 +634,14 @@ func (t *responseTap) Write(v []byte) (int, error) {
 		}
 		return n, nil
 	}
+	rem := maxTapBuf - t.scanned
+	capped := n >= rem
+	chunk := v
+	if n > rem {
+		chunk = v[:rem]
+	}
+	t.scanned += len(chunk)
+	t.buf = append(t.buf, chunk...)
 	for {
 		i := bytes.IndexByte(t.buf, '\n')
 		if i < 0 {
@@ -621,12 +652,17 @@ func (t *responseTap) Write(v []byte) (int, error) {
 		if !bytes.HasPrefix(line, []byte("data:")) {
 			continue
 		}
+		var event tapEvent
 		if json.Unmarshal(bytes.TrimSpace(line[5:]), &event) == nil && event.Type == "message_start" && event.Message.ID != "" && event.Message.Usage.cached() {
 			t.p.candidate(event.Message.ID, t.c)
 			t.done = true
 			t.buf = nil
 			break
 		}
+	}
+	if !t.done && capped {
+		t.done = true
+		t.buf = nil
 	}
 	return n, nil
 }

@@ -9,8 +9,10 @@ import { openAgent, openTask } from "../../lib/handoff";
 import { interactionKicker } from "../../lib/row-line";
 import { stateName } from "../../lib/state-labels";
 import { useStore } from "../../lib/store";
-import { openAsk, personalVerificationAsk } from "../../lib/todos";
-import { reviewState } from "../../lib/supervision";
+import { buildChildrenByParent } from "../../lib/todo-list-filter";
+import { openAsk, personalVerificationAsk, type Todo } from "../../lib/todos";
+import { latestReview, reviewState } from "../../lib/supervision";
+import { useCachedDirectionNames } from "../../lib/direction-names";
 import type { Interaction, Session } from "../../lib/types";
 import { Button, cx, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -20,10 +22,12 @@ import { TaskActivityDetail } from "./TaskActivityDetail";
 import type { AssistantTray } from "./Tasks";
 import { FinishedTasks, isDecision, NeedsYouBody, OpenEntry, openWaitingSession, ParkedTasks, ProgressTaskRow, waitingSessionTitle } from "./TaskRows";
 import { conversationTitle } from "./conversations";
-import { RunningModeToggle, RunningOverviewList } from "./RunningOverview";
-import { SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
+import { RunningModeToggle, RunningNotStartedSection, RunningOverviewList } from "./RunningOverview";
+import { shortSourceName, SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
 import { TaskSourceLabel } from "./TaskSourceLabel";
 import { interactionTime, needsYouTime, needsYouTimeParts, type NeedsYouTime } from "../../lib/needs-you-time";
+
+const NO_SUBTASKS: readonly Todo[] = [];
 
 /** What a Needs you row says folded (#5569): its mark, the title and, under it, what it waits for, with the kind at the
  *  end. None for the rows that are one line already (an Agent with no question, a task that only waits, a failed start). */
@@ -40,7 +44,10 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   if (!calmVerify && reviewState(item.todo) === "user_check" && !personalVerificationAsk(item.todo)) return undefined;
   const ask = openAsk(item.todo);
   // a decision held for the briefing says so folded too (#5803): why it did not ring
-  if (isDecision(item.todo)) return { title: item.todo.title, line: ask?.verdict, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+  if (isDecision(item.todo)) {
+    const review = latestReview(item.todo.supervision);
+    return { title: item.todo.title, line: ask?.verdict || review?.reason || review?.note, kicker: ask?.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
+  }
   if (reviewState(item.todo) === "user_check") return { title: item.todo.title, line: ask?.verdict || item.todo.supervision?.reviews?.at(-1)?.note, kicker: t("assistant-tasks.review_user_check") };
   if (ask) return { title: item.todo.title, line: ask.verdict, kicker: ask.for_briefing === true ? t("todos.ask_held") : stateName("needs_you") };
   return undefined;
@@ -122,6 +129,13 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   // where the task the row shows came from (#18618), unless the Needs you group heading it sits under names that one
   const source = shown.kind === "task" ? taskSourceId(shown.todo, conversation) : undefined;
   const sourceTodo = shown.kind === "task" && source && source !== group ? shown.todo : undefined;
+  const directionNames = useCachedDirectionNames();
+  const directionId = shown.kind === "task"
+    ? (shown.todo.effective_direction_id?.trim() || shown.todo.direction_id?.trim() || (shown.todo.supervision?.state === "needs_user" ? shown.todo.supervision.supervisor?.trim() : "") || "")
+    : "";
+  const directionLabel = shown.kind === "task" && !sourceTodo && directionId && directionId !== conversation && directionId !== group
+    ? (shown.todo.effective_direction_name?.trim() || directionNames.get(directionId)?.trim() || undefined)
+    : undefined;
   const folded = foldedRow(shown, verify) ?? (steps?.length && shown.kind === "task" ?
     { title: shown.todo.title, kicker: stateName("needs_you") } : undefined);
   // Whether the To-dos page counts this to-do as open (#3331): no attribute on rows that are no to-do. The chip badge
@@ -136,17 +150,22 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
     } : undefined;
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
   const time = !open ? needsYouTime(shown) : undefined;
+  const directionPill = (cls: string) => directionLabel ? (
+    <span data-needs-direction={directionId} title={directionLabel} className={cx("max-w-full shrink-0 items-center whitespace-nowrap rounded-full border border-line px-1.5 text-xs text-ink-2", cls)}>
+      {shortSourceName(directionLabel)}
+    </span>
+  ) : null;
   const label = <>
     {verify ? <span aria-hidden className="size-2 shrink-0 rounded-full bg-orange" /> : <StatusMark state="needs_you" />}
-    {sourceTodo ? (
-      // from another conversation (#18618): the label beside the title, or leading the line under it on a narrow row
+    {sourceTodo || directionLabel ? (
+      // from another conversation (#18618) or supervised by another direction: the label beside the title, or leading the line under it on a narrow row
       <span className="@container/task-row min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 truncate font-semibold">{folded.title}</span>
-          <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_INLINE} />
+          {sourceTodo ? <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_INLINE} /> : directionPill(SOURCE_INLINE)}
         </span>
         <span className="flex min-w-0 items-start gap-1.5">
-          <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} />
+          {sourceTodo ? <TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} /> : directionPill(SOURCE_NARROW)}
           {line && <span className="min-w-0 flex-1 truncate text-xs text-ink-2">{line}</span>}
         </span>
         {time && <NeedsYouTimeLine key={`${time.since}|${time.deadline}`} time={time} />}
@@ -296,11 +315,13 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
     [useSummaries, sessionSummaries, sessionsByMachine],
   );
   const plans = useFeed((s) => s.plans);
-  const runningDetails = useMemo(
-    () => (tray === "running" ? partitionRunningDetails({ running: entries.running, shelved: entries.shelved, todos, sessions, plans }) : undefined),
-    [tray, entries.running, entries.shelved, todos, sessions, plans],
-  );
   const [runningMode, setRunningMode] = useState<RunningTrayMode>(() => loadRunningTrayMode());
+  const showRunningDetails = tray === "running" && runningMode === "details";
+  const runningDetails = useMemo(
+    () => (showRunningDetails ? partitionRunningDetails({ running: entries.running, shelved: entries.shelved, todos, sessions, plans }) : undefined),
+    [showRunningDetails, entries.running, entries.shelved, todos, sessions, plans],
+  );
+  const subtasksByParent = useMemo(() => showRunningDetails ? buildChildrenByParent(todos) : undefined, [showRunningDetails, todos]);
   const changeRunningMode = (next: RunningTrayMode) => {
     setRunningMode(next);
     saveRunningTrayMode(next);
@@ -309,7 +330,18 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
   const own = groups[0].items;
   const asking = own.filter(isAsking);
   const rest = own.filter((item) => !asking.includes(item));
-  const supervisorTitle = (id: string) => {
+  const directionNames = useCachedDirectionNames();
+  const supervisorTitle = (id: string, groupItems?: readonly NeedsYouItem[]) => {
+    const cached = directionNames.get(id)?.trim();
+    if (cached) return cached;
+    const effective = groupItems?.find(
+      (item) => item.kind === "task" &&
+        (item.todo.effective_direction_id === id || item.todo.direction_id === id || item.todo.supervision?.supervisor === id) &&
+        item.todo.effective_direction_name?.trim(),
+    );
+    if (effective?.kind === "task" && effective.todo.effective_direction_name?.trim()) {
+      return effective.todo.effective_direction_name.trim();
+    }
     const row = conversations?.find((c) => c.session_id === id);
     return row ? conversationTitle(row) : t("assistant-tasks.needs_group_another");
   };
@@ -319,9 +351,9 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
   };
   return (
     // The header stays visible while the list and its sticky actions scroll below it.
-    <section id={id} aria-label={label} data-expanded={expanded || undefined} className="assistant-action-tray flex min-h-0 flex-col overflow-hidden rounded-card bg-surface shadow-card">
-      <div className="flex shrink-0 items-center gap-2 bg-surface px-3 py-2 text-sm">
-        <h2 className="min-w-0 flex-1 truncate font-semibold">{label}</h2>
+    <section id={id} aria-label={label} data-expanded={expanded || undefined} className={cx("assistant-action-tray flex min-h-0 flex-col overflow-hidden rounded-card bg-surface shadow-card", tray === "running" && "@container/running-tray")}>
+      <div className={cx("flex shrink-0 items-center gap-2 bg-surface px-3 py-2 text-sm", tray === "running" && "@max-sm/running-tray:flex-wrap @max-sm/running-tray:gap-y-1")}>
+        <h2 className={cx("min-w-0 flex-1 truncate font-semibold", tray === "running" && "@max-sm/running-tray:basis-full")}>{label}</h2>
         {tray === "running" && <RunningModeToggle mode={runningMode} onChange={changeRunningMode} />}
         <Button onClick={openBoard}>{t("assistant-tasks.all")}</Button>
         <IconButton icon={expanded ? "collapse" : "expand"} label={t(expanded ? "assistant-tasks.tray_restore" : "assistant-tasks.tray_expand")} onClick={toggleExpanded} />
@@ -339,9 +371,11 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
             toggleShelved={toggleShelved}
           />
         )}
-        {tray === "running" && runningMode === "details" && <div className="divide-y divide-line">
-          {(runningDetails?.working ?? entries.running).map((item) => item.kind === "task" ? <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} activity={item.activity} countsOpen={item.countsOpen} /> : <RunningAgentRow key={item.key} session={item.session} activity={item.activity} />)}
-          {runningDetails && runningDetails.queued.length > 0 && (
+        {runningDetails && <div className="divide-y divide-line">
+          {runningDetails.working.map((item) => item.kind === "task"
+            ? <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} activity={item.activity} countsOpen={item.countsOpen} subtasks={subtasksByParent?.get(item.todo.id) ?? NO_SUBTASKS} />
+            : <RunningAgentRow key={item.key} session={item.session} activity={item.activity} />)}
+          {runningDetails.queued.length > 0 && (
             <div data-details-queued className="divide-y divide-line">
               <div data-details-queued-header className="px-3 py-1.5 text-submeta font-medium text-ink-3">
                 {t("assistant-tasks.overview_queued_group", { count: runningDetails.queued.length })}
@@ -351,7 +385,7 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
               ))}
             </div>
           )}
-          {!entries.running.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_progress")}</p>}
+          {!runningDetails.working.length && !runningDetails.queued.length && <p className="px-3 py-3 text-sm text-ink-2">{t("assistant-tasks.tray_empty_progress")}</p>}
           {entries.shelved.length > 0 && (
             <button type="button" data-progress-shelved aria-expanded={showShelved} onClick={toggleShelved} title={t("assistant-tasks.tray_shelved_hint")} className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-ink-2 hover:bg-hover">
               <Icon name={showShelved ? "chevron" : "chevronRight"} size={12} className="shrink-0" />
@@ -359,6 +393,7 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
             </button>
           )}
           {showShelved && entries.shelved.map((item) => item.kind === "task" && <ProgressTaskRow key={item.key} card={item.card} conversation={conversation} activity={item.activity} countsOpen={item.countsOpen} />)}
+          <RunningNotStartedSection items={runningDetails.notStarted} conversation={conversation} />
         </div>}
         {/* how a task ended, instead of a card in the chat (#8237): what finished in the last 24 hours, newest first, seen
             or not; one nobody opened yet says Just finished (#10922) */}
@@ -384,12 +419,15 @@ export function AssistantTrayContents({ tray, id, label, expanded, toggleExpande
           {asking.map((item) => needsRow(item))}
           {ownAsks.map((ix) => <OwnAskRow key={ix.id} ix={ix} onOpen={() => openOwn(ix.id)} />)}
           {rest.map((item) => needsRow(item))}
-          {groups.slice(1).map((group) => (
-            <section key={group.supervisor} data-needs-supervisor={group.supervisor} aria-label={supervisorTitle(group.supervisor)} className="flex flex-col gap-2">
-              <h3 className="truncate px-1 pt-1 text-xs text-ink-2">{supervisorTitle(group.supervisor)}</h3>
-              {[...group.items.filter(isAsking), ...group.items.filter((item) => !isAsking(item))].map((item) => needsRow(item, group.supervisor))}
-            </section>
-          ))}
+          {groups.slice(1).map((group) => {
+            const heading = supervisorTitle(group.supervisor, group.items);
+            return (
+              <section key={group.supervisor} data-needs-supervisor={group.supervisor} aria-label={heading} className="flex flex-col gap-2">
+                <h3 className="truncate px-1 pt-1 text-xs text-ink-2">{heading}</h3>
+                {[...group.items.filter(isAsking), ...group.items.filter((item) => !isAsking(item))].map((item) => needsRow(item, group.supervisor))}
+              </section>
+            );
+          })}
           {!needsCount && <p className="px-1 py-2 text-sm text-ink-2">{t("assistant-tasks.tray_empty_pending")}</p>}
         </div>}
       </div>

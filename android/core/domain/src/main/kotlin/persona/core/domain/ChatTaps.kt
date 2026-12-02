@@ -99,6 +99,7 @@ fun shownUndelivered(session: Session?, items: List<Item>, drawn: List<OutboxMes
     val landed = items.filter(MessageEcho::candidate).flatMap { item ->
         listOfNotNull(MessageEcho.tag(item), item.id)
     }
-    val skip = (landed + drawn.map { it.clientMessageId }).mapTo(mutableSetOf()) { it.lowercase() }
+    val skip = (landed + drawn.flatMap { listOfNotNull(it.clientMessageId, it.opId) })
+        .mapTo(mutableSetOf()) { it.lowercase() }
     return kept.filter { it.id.lowercase() !in skip }
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -190,7 +191,9 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 		}
 	}
 	if useStartFile {
-		path, err := writeStartScript(n.dir, cmd, startPrelude(launch, shells...))
+		// The Agent's own systemd scope, where the computer has one to give (agentscope.go, #18675).
+		prelude := startPrelude(launch, shells...) + agentScopeLines(agentScopeUnit(anchor, strconv.FormatInt(time.Now().UnixNano(), 36)), shells...)
+		path, err := writeStartScript(n.dir, cmd, prelude)
 		if err != nil {
 			if closeOnError {
 				n.closeNewTab(ctx, launch, created, ws)
@@ -248,16 +251,16 @@ func startRunError(err error) error {
 
 // closeNewTab closes the tab a start made (newTab) once the start has failed: left open it is an empty shell, and a
 // retry opens another. A pane the user picked ("Run Agent Here") stays.
-func (n *Node) closeNewTab(ctx context.Context, launch host.Launcher, created *host.Created, ws string) {
+func (n *Node) closeNewTab(ctx context.Context, launch host.Launcher, created *host.Created, ws string) bool {
 	org, ok := launch.(host.Organizer)
 	if !ok || adoptedPane(ctx) != nil {
-		return
+		return false
 	}
 	space := created.SpaceID
 	if space == "" {
 		space = ws
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_ = org.Close(cctx, created.Pane, space, created.SlotID)
-	cancel()
+	defer cancel()
+	return org.Close(cctx, created.Pane, space, created.SlotID) == nil
 }

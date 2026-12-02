@@ -127,6 +127,7 @@ SERVER = {
     "briefing": {},
     "office": {},
     "phone-extra": {},
+    "engines-extra": {},
     # The weekly review's list and settings answer on the test hub (an empty list, the defaults); POST would start a
     # review, which the gate leaves alone.
     "weekly-review": {"routes": ["/api/v1/weekly-reviews", "/api/v1/weekly-review/settings"]},
@@ -269,7 +270,7 @@ WEB = {
         "chunks": [r"/assets/RecordingDetail-[\w-]+\.js", r"/src/modules/recording/"],
         "chunk_when_on": ["test"],
     },
-    # briefing, phone-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
+    # briefing, phone-extra, engines-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
     # execution-pools has none either: the web app shows pools on the execution_pools capability the manager announces
     # only while the module is loaded, not on its module flag.
     # briefing and knowledge-ui change what the hub returns (a scheduled job, the knowledge history import); phone-extra

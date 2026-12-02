@@ -57,8 +57,124 @@ func (s *Service) externalSessionRefusal(ctx context.Context, self string, am De
 		(t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t)) {
 		return nil
 	}
+	if self != "" && s.sessionInOwnedTaskWorkspace(ctx, self, am.ID, c) {
+		return nil
+	}
 	return fmt.Errorf("%s on %s is an external runtime session (source_kind=%s) that was not started by Persona and is not assigned to an open task of this conversation. Use agent_read instead",
 		agentLabel(c), am.Name, c.SourceKind)
+}
+
+// dedicatedTaskWorkspaceTodo finds the Persona to-do that owns the dedicated
+// task workspace (new worktree, scratch, or prepared backend workspace)
+// matching machineID and cwd. Shared/existing directories never match so
+// external user sessions outside Persona-allocated task checkouts stay strictly
+// isolated. When multiple to-dos reference the same dedicated workspace, an open
+// or failed-start to-do wins over a closed one.
+func (s *Service) dedicatedTaskWorkspaceTodo(ctx context.Context, machineID, cwd string) (Todo, bool) {
+	return s.dedicatedTaskWorkspaceTodoWithKey(ctx, machineID, cwd, nil)
+}
+
+// dedicatedTaskWorkspaceTodoWithKey is dedicatedTaskWorkspaceTodo using an
+// optional caller-provided dirKey (for example from workView's cached Device)
+// and resolving s.taskDirKey lazily only when at least one dedicated-workspace
+// candidate exists on effMachine, avoiding unnecessary device RPCs or lock
+// re-entry during background ticks.
+func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machineID, cwd string, dirKey func(string) string) (Todo, bool) {
+	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(cwd) == "" {
+		return Todo{}, false
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return Todo{}, false
+	}
+	todos := s.todosOf(ctx, "*")
+	if len(todos) == 0 {
+		return Todo{}, false
+	}
+	effMachine := s.effectiveBoardMachine(machineID)
+	history := s.planHistoryOnce()
+	wantCwd := ""
+	var best Todo
+	bestFound := false
+	bestActive := false
+	for _, t := range todos {
+		p, idx, err := s.currentPlanAssignmentIn(ctx, t, history)
+		if err != nil {
+			continue
+		}
+		pt := p.Tasks[idx]
+		if !pt.hasDedicatedTaskWorkspace() || strings.TrimSpace(pt.Cwd) == "" {
+			continue
+		}
+		if s.effectiveBoardMachine(pt.Machine) != effMachine {
+			continue
+		}
+		if dirKey == nil {
+			dirKey = s.taskDirKey(ctx, machineID)
+		}
+		if wantCwd == "" {
+			wantCwd = dirKey(cwd)
+			if wantCwd == "" {
+				return Todo{}, false
+			}
+		}
+		if dirKey(pt.Cwd) != wantCwd {
+			continue
+		}
+		active := t.DoneAt == nil || t.failedStart()
+		if !bestFound || (active && !bestActive) || (active == bestActive && t.UpdatedAt.After(best.UpdatedAt)) {
+			best = t
+			bestFound = true
+			bestActive = active
+		}
+	}
+	return best, bestFound
+}
+
+// sessionInOwnedTaskWorkspace reports whether an unlinked runtime session c is
+// running inside a dedicated task workspace allocated for a Persona to-do owned
+// or supervised by self (or controlled by the main conversation), including
+// after the to-do has closed so leftover orphan sessions in that worktree can
+// still be stopped or cleaned up. Shared/existing directories never qualify so
+// external user sessions outside Persona-allocated task checkouts stay strictly
+// read-only.
+func (s *Service) sessionInOwnedTaskWorkspace(ctx context.Context, self, machineID string, c proto.Session) bool {
+	if self == "" || c.Assistant || strings.TrimSpace(c.Cwd) == "" {
+		return false
+	}
+	t, ok := s.dedicatedTaskWorkspaceTodo(ctx, machineID, c.Cwd)
+	if !ok {
+		return false
+	}
+	return t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t) || s.isMain(ctx, self)
+}
+
+// isSupersededWorkspaceOrphan reports whether c is an unlinked non-assistant
+// session running inside a Persona-allocated dedicated task workspace whose
+// owning to-do is already closed (not a failed start) or already has another
+// active linked agent. Such orphan sessions must not raise user-facing triage
+// cards.
+func (s *Service) isSupersededWorkspaceOrphan(ctx context.Context, machineID string, c proto.Session) bool {
+	return s.isSupersededWorkspaceOrphanWithKey(ctx, machineID, c, nil)
+}
+
+func (s *Service) isSupersededWorkspaceOrphanWithKey(ctx context.Context, machineID string, c proto.Session, dirKey func(string) string) bool {
+	if c.Assistant || strings.TrimSpace(c.SessionID) == "" || strings.TrimSpace(c.Cwd) == "" {
+		return false
+	}
+	canon := s.canonical(machineID)
+	if _, linked := s.taskOf(ctx, canon, c.SessionID); linked {
+		return false
+	}
+	t, ok := s.dedicatedTaskWorkspaceTodoWithKey(ctx, machineID, c.Cwd, dirKey)
+	if !ok {
+		return false
+	}
+	for _, a := range t.Agents {
+		if s.canonical(a.MachineID) == canon && a.SessionID == c.SessionID {
+			return false
+		}
+	}
+	return (t.DoneAt != nil && !t.failedStart()) || len(activeTodoAgents(t)) > 0
 }
 
 // ---- agent_interrupt ----
@@ -127,6 +243,9 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 			return "", fmt.Errorf("stop: %w", err)
 		}
 		s.logf("agent_interrupt %s on %s (from %s)", short(c.SessionID), am.ID, short(self))
+		if !over && self != "" {
+			s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
+		}
 		stopped = !over && (res.Settled || s.interruptLanded(ctx, am.ID, c.SessionID))
 	}
 	const overSaid = "%s on %s had already ended its turn: nothing was interrupted, and its background work is still running " +
@@ -178,6 +297,9 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 			return "", fmt.Errorf("stopped it, but sending the new instruction failed: %w", err)
 		}
 		return "", err
+	}
+	if self != "" {
+		s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 	}
 	if t, ok := s.taskOf(ctx, am.ID, c.SessionID); ok && (t.Origin == self || t.Supervision != nil && t.Supervision.Supervisor == self) {
 		// The conversation shows what it told its task, as for agent_send to a task (routed); marked when it cut in, and
@@ -1287,46 +1409,80 @@ func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, tex
 		"Nobody is woken and nobody answers right away: go on with other work. " + retry, true
 }
 
+// isSpawnedSubagentWithActivePrimary reports whether (machine, session) is a spawned subagent on t while at least one
+// non-spawned primary agent of t is still active. Such a subagent's kind=done report finishes only its sub-part and
+// must not close or mark the parent task as completed.
+func (s *Service) isSpawnedSubagentWithActivePrimary(t Todo, machine, session string) bool {
+	if machine != "" && s.devs != nil {
+		machine = s.devs.Canonical(machine)
+	}
+	spawned := false
+	hasActivePrimary := false
+	for _, a := range t.Agents {
+		if a.ReleasedAt != nil || a.DismissedAt != nil {
+			continue
+		}
+		if a.MachineID == machine && a.SessionID == session {
+			if a.Source == sourceSpawned {
+				spawned = true
+			}
+			continue
+		}
+		if a.Source != sourceSpawned {
+			hasActivePrimary = true
+		}
+	}
+	return spawned && hasActivePrimary
+}
+
 // reportNow sends a report to the supervisor of task t as a signal, and shows it in its conversation.
 func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
 	current, _ := s.todoNow(t.ID)
-	done := kind == upReportDone && (current.Phase != assistantwire.TaskPhaseWaiting || current.WaitState == nil)
+	subagentDone := kind == upReportDone && s.isSpawnedSubagentWithActivePrimary(t, machine, session)
+	effectiveKind := kind
+	if subagentDone {
+		effectiveKind = upReportProgress
+	}
+	done := effectiveKind == upReportDone && (current.Phase != assistantwire.TaskPhaseWaiting || current.WaitState == nil)
 	if done {
 		s.recordBriefCompletion(ctx, t, briefCompletionReport, now)
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine,
-		Session: session, Report: kind, Detail: text, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
-	if !immediate && kind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
+		Session: session, Report: effectiveKind, Detail: text, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}
 	if !s.deliverReportingReport(ctx, t, g) {
 		s.signal(g)
 	}
-	progress := TaskProgress{Kind: kind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
+	progress := TaskProgress{Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
 		machine: machine, session: session}
 	if text != progress.Text {
 		progress.Detail = text
 	}
 	if s.noteProgress(ctx, t.ID, progress) {
-		s.goReportLine(t, progress.At, kind, text) // off the tool call: it answers right away
+		s.goReportLine(t, progress.At, effectiveKind, text) // off the tool call: it answers right away
 	}
 	if !current.hasTaskRuntime() {
 		s.advanceTaskReply(ctx, t, machine, session, strings.Join(append([]string{text}, evidence...), "\n"))
 	}
 	// What it asks, what blocks it and its finish show in the supervisor's conversation too, so the user can follow
 	// the handoff; progress reports only update the card (the stream stays quiet).
-	if kind != upReportProgress {
-		body := reportBody{Kind: kind, Text: text, Evidence: evidence, Step: step, Steps: steps}
+	if effectiveKind != upReportProgress {
+		body := reportBody{Kind: effectiveKind, Text: text, Evidence: evidence, Step: step, Steps: steps}
 		if _, err := s.appendFeed(ctx, t.Supervision.Supervisor, feedReport, t.ID, body); err != nil {
 			s.logf("task %s: report feed: %v", t.ID, err)
 		}
 	}
-	s.logf("task %s: %s reports %s", t.ID, short(session), kind)
+	s.logf("task %s: %s reports %s", t.ID, short(session), effectiveKind)
 	if done {
 		s.goRecordWorkerReport(ctx, t, machine, session, text, evidence, now)
 	}
-	if kind == upReportProgress {
+	if subagentDone {
+		return "Noted as subagent progress for your supervisor (the primary agent is still active on this task).", nil
+	}
+	if effectiveKind == upReportProgress {
 		return "Noted for your supervisor: it reads it with its next supervision message. Go on with the work.", nil
 	}
 	return "Sent to your supervisor: it reads it within minutes and answers you by message. Don't wait idle for it if there is " +
@@ -1377,8 +1533,12 @@ func (s *Service) deliverReportingReport(ctx context.Context, t Todo, g supervis
 		if !queue() {
 			return false
 		}
-		if ok && !c.Starting && c.Status != proto.StatusWorking {
-			s.drainRelays(machine, []proto.Session{c})
+		if ok {
+			if !c.Starting && c.Status != proto.StatusWorking {
+				s.drainRelays(machine, []proto.Session{c})
+			} else {
+				s.drainIfIdle(ctx, machine, t.Origin)
+			}
 		}
 		return true
 	}
@@ -1387,7 +1547,11 @@ func (s *Service) deliverReportingReport(ctx context.Context, t Todo, g supervis
 			return true
 		}
 		s.logf("task %s: reporting report: %v; queued", t.ID, err)
-		return queue()
+		if queue() {
+			s.scheduleQueuedRetry(machine, t.Origin, err)
+			return true
+		}
+		return false
 	}
 	return true
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // Usage is the hub's commands, as `personad hub …` (clitext.Named puts the program's name in).
@@ -93,13 +94,22 @@ func Hub(ctx context.Context, build update.Build, args []string) error {
 			return noArguments("slot")
 		}
 		return hub.RunSlot(ctx, build)
+	case "preflight": // verified candidate used by the Hub updater
+		if len(rest) != 0 {
+			return noArguments(sub)
+		}
+		return upgrade.ServeHubPreflight(ctx, os.Stdin, os.Stdout, build.Number)
 	case "switch":
 		return runHubSwitch(rest)
 	case "publish-packages": // deploy.sh passes its verified build directory
 		if len(rest) != 1 {
 			return usageError("hub publish-packages requires one staging directory")
 		}
-		return update.PublishPackages(rest[0], identity.NodeBinaryDir(), build)
+		preflight, err := upgrade.PublishedHubPolicy()
+		if err != nil {
+			return err
+		}
+		return update.PublishPackages(rest[0], identity.NodeBinaryDir(), build, preflight)
 	case "sync-local-node": // deploy.sh can restart a Hub without an edge
 		if len(rest) != 0 {
 			return noArguments(sub)

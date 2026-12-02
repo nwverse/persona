@@ -2,7 +2,7 @@
 // categories are in the left sidebar and /settings is "General"; phone width, /settings is the list (as on iOS), a category is
 // /settings?tab=… pushed over it, and Back goes back to the list. An item's page (an extension, a channel, a connector) is
 // pushed over its category's page the same way at any width, so Back steps out of it one level (#2800).
-import { registeredModules } from "../../core/module-host";
+import { enabledModelsPageAnchors, registeredModules } from "../../core/module-host";
 import { enabledSettingsTabs } from "../../core/module-settings";
 import { t } from "../../i18n";
 import { settingsTab } from "../../lib/channels";
@@ -56,6 +56,9 @@ const LEGACY_APPEARANCE_ANCHORS = new Set([
   "agent-engine-badge",
   "sidebar-icons",
   "phone-nav",
+  "turn-loading",
+  "turn-loading-icon",
+  "turn-loading-surface",
   "conversation-topics-bar",
 ]);
 
@@ -112,6 +115,10 @@ export const isCoreTab = (k: string): k is CoreTab => (TABS as string[]).include
 /** Whether a key is an enabled module's category. */
 export const isModuleTab = (k: string): boolean => !isCoreTab(k) && enabledSettingsTabs().some((m) => m.key === k);
 
+/** Whether a key is an enabled module's assistant-scoped Settings category. */
+export const isAssistantModuleTab = (k: string): boolean =>
+  !isCoreTab(k) && enabledSettingsTabs().some((m) => m.key === k && m.group === "assistant");
+
 /** A category's words and icon: the core's own, or what its module's descriptor says (read even while the module is
  *  off, for a page left open as it goes). */
 export function tabInfo(k: Tab): { label: string; icon: IconName; hint: string } {
@@ -138,6 +145,9 @@ export function navGroups(integrationsV2 = false): { key: NavGroup; tabs: Tab[] 
 /** The current assistant's group: its pages follow the pick, and an item opened in one goes back to its list when the
  *  pick changes (an item is one assistant's). */
 export const ASSISTANT_TABS: ReadonlySet<Tab> = new Set<Tab>(NAV_GROUPS[0].tabs);
+
+/** Core assistant-group tabs plus any enabled module tab registered under group `"assistant"`. */
+export const isAssistantGroupTab = (k: Tab): boolean => ASSISTANT_TABS.has(k) || isAssistantModuleTab(k);
 
 /** The category and item a URL's query names; `tab` is null when it names none (the phone's list). */
 export function settingsAt(search: string, hash = ""): { tab: Tab | null; sub: string | null; section: SettingsSection | null } {
@@ -183,6 +193,9 @@ export function redirectLegacySettings(
     if (pathRoute.manager && !q.get("manager")) {
       q.set("manager", pathRoute.manager);
     }
+  } else if (path === "/settings/persona" || path === "/settings/persona/") {
+    changed = true;
+    q.set("tab", "persona");
   }
 
   const old = settingsTab(q.get("tab"));
@@ -234,7 +247,10 @@ function sectionOfHash(hash: string, tab: Tab): SettingsSection | null {
   if (tab === "persona" && hash === "#repositories") return "repositories";
   if (tab === "knowledge" && hash === "#knowledge-items") return "knowledge-items";
   const section = hash.startsWith("#settings-") ? hash.slice("#settings-".length) : "";
-  if (tab === "models" && (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels" || section === "execution-pools" || section === "execution-zones")) return section;
+  if (tab === "models") {
+    if (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels") return section;
+    if (section && enabledModelsPageAnchors().has(`settings-${section}`)) return section as SettingsSection;
+  }
   if (tab === "agents" && (AGENT_KINDS as readonly string[]).includes(section)) return section as AgentTab;
   if (tab === "general" && section === "translation") return section;
   return null;

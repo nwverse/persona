@@ -148,11 +148,16 @@ func normalizeTopologyPriority(raw string) (string, error) {
 	}
 }
 
-// splitTodo creates children, their dependencies, copied links and the source's audit in one write.
+// splitTodo keeps the compatibility entry points under the To-dos v2 switch.
 func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRequest) (todoSplitResponse, error) {
 	if !s.settings(ctx).todosV2On() {
 		return todoSplitResponse{}, topology.NewConflict(errors.New("todo split requires todos_v2 to be enabled"))
 	}
+	return s.splitTodoTopology(ctx, sourceID, in)
+}
+
+// splitTodoTopology creates children, their dependencies, copied links and the source's audit in one write.
+func (s *Service) splitTodoTopology(ctx context.Context, sourceID string, in todoSplitRequest) (todoSplitResponse, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return todoSplitResponse{}, errTodosUnavailable
 	}
@@ -252,7 +257,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 			}
 			rows[i] = db.TodoRow{
 				ID: childIDs[i], Title: c.Title, Notes: c.Notes, Priority: c.Priority, PartOf: source.ID,
-				After: cleanIDs(after), DirectionID: source.DirectionID, DirectionStored: true, Project: source.Project, ItemType: source.ItemType,
+				After: cleanIDs(after), DirectionID: source.DirectionID, DirectionStored: true, ConversationID: source.ConversationID, Project: source.Project, ItemType: source.ItemType,
 				CreatedAt: w.at, UpdatedAt: w.at,
 			}
 		}
@@ -354,11 +359,16 @@ func splitSourceBlockers(ctx context.Context, st topology.Edges, sourceID string
 	return byID, nil
 }
 
-// mergeTodos transfers the source's links, blockers, active decisions and children before closing it.
+// mergeTodos keeps the compatibility entry points under the To-dos v2 switch.
 func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeRequest) (todoMergeResponse, error) {
 	if !s.settings(ctx).todosV2On() {
 		return todoMergeResponse{}, topology.NewConflict(errors.New("todo merge requires todos_v2 to be enabled"))
 	}
+	return s.mergeTodoTopology(ctx, targetID, in)
+}
+
+// mergeTodoTopology transfers the source's links, blockers, active decisions and children before closing it.
+func (s *Service) mergeTodoTopology(ctx context.Context, targetID string, in todoMergeRequest) (todoMergeResponse, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return todoMergeResponse{}, errTodosUnavailable
 	}

@@ -21,7 +21,7 @@ from pathlib import Path
 # python -I removes the script's directory from sys.path. These modules are the
 # trusted sibling implementation, not imports from an untrusted PR checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pr_watch_common import WatchError, atomic_json, bounded, checked, fingerprint, gh_json, pr_snapshot, repository, run, SHA, verification_env
+from pr_watch_common import WatchError, atomic_json, bounded, checked, fingerprint, gh_json, pr_snapshot, repository, run, SHA, temporary_verification_env
 from pr_watch_merge import linked_issue, merge as generic_merge
 import pr_watch_merge
 import pr_watch_common
@@ -816,9 +816,10 @@ class Watcher:
         rounds = int(old.get("repair_rounds", 0))
         if rounds >= REPAIR_LIMIT:
             return self.exhaust_repair(repo, number, pr, old.get("evidence_key"), error)
-        comparison = pr_watch_repair.main_failure_comparison(repo, pr, str(worktree), getattr(error, "output", "") or str(error),
-                                                             git_root=config["checkout"], command=getattr(error, "command", None),
-                                                             failures=getattr(error, "failures", None), environ=verification_env())
+        with temporary_verification_env() as env:
+            comparison = pr_watch_repair.main_failure_comparison(repo, pr, str(worktree), getattr(error, "output", "") or str(error),
+                                                                 git_root=config["checkout"], command=getattr(error, "command", None),
+                                                                 failures=getattr(error, "failures", None), environ=env)
         if comparison.get("reproduced"):
             self.log("%s#%s failure also reproduces on clean main; continue the remaining gates" % (repo, number))
             self.state.put(repo, number, pr["headRefOid"], evidence_key=old.get("evidence_key"),
@@ -843,7 +844,8 @@ class Watcher:
             # main may have moved on since the PR was read (#7840): the merged head stands on the main it brought in
             base = pr_watch_repair.merged_main(str(worktree), updated_head)
             merged_pr = dict(pr, headRefOid=updated_head, baseRefOid=base)
-            results = verify(repo, merged_pr, str(worktree), config["verify"], environ=verification_env())
+            with temporary_verification_env() as env:
+                results = verify(repo, merged_pr, str(worktree), config["verify"], environ=env)
             scanner = Path(__file__).resolve().parents[2] / "scripts" / "privacy_check.py"
             checked(["python3", "-I", str(scanner), "--range", base + ".." + updated_head],
                     cwd=worktree, timeout=180, environ=dict(os.environ, PERSONA_PRIVACY_ROOT=str(worktree)))
@@ -1517,7 +1519,8 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                     if updated_head:
                         base = pr_watch_repair.merged_main(str(worktree), updated_head)
                         merged_pr = dict(pr, headRefOid=updated_head, baseRefOid=base)
-                        results = verify(repo, merged_pr, str(worktree), config["verify"], environ=verification_env())
+                        with temporary_verification_env() as env:
+                            results = verify(repo, merged_pr, str(worktree), config["verify"], environ=env)
                         scanner = Path(__file__).resolve().parents[2] / "scripts" / "privacy_check.py"
                         checked(["python3", "-I", str(scanner), "--range", base + ".." + updated_head],
                                 cwd=worktree, timeout=180, environ=dict(os.environ, PERSONA_PRIVACY_ROOT=str(worktree)))
@@ -1666,7 +1669,8 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                 self.phase(key, "repository verification")
                 phase = "verification"
                 try:
-                    results = verify(repo, pr, str(worktree), config["verify"], environ=verification_env())
+                    with temporary_verification_env() as env:
+                        results = verify(repo, pr, str(worktree), config["verify"], environ=env)
                 except pr_watch_common.VerificationError as error:
                     if self.dry_run:
                         raise

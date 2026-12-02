@@ -40,30 +40,41 @@ type mcpRPCError struct {
 // ServeMCP serves the on-demand read-only machine diagnostics MCP protocol over
 // newline-delimited JSON-RPC stdio until stdin closes or ctx is cancelled.
 func ServeMCP(ctx context.Context, version string, provider Provider, in io.Reader, out io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if provider == nil {
 		provider = NewLocalProvider()
 	}
 	if strings.TrimSpace(version) == "" {
 		version = "dev"
 	}
-	ctx, stop := context.WithCancel(ctx)
+	parent := ctx
+	ctx, stop := context.WithCancel(parent)
 	defer stop()
 
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(out)
 
+	type inflightCall struct {
+		cancel context.CancelFunc
+	}
 	var (
 		mu       sync.Mutex
-		inflight = map[string]context.CancelFunc{}
+		inflight = map[string][]*inflightCall{}
 		wg       sync.WaitGroup
 		werr     error
 	)
 
 	for sc.Scan() {
+		if parent.Err() != nil {
+			break
+		}
 		line := sc.Bytes()
 		var req mcpRequest
-		if err := json.Unmarshal(line, &req); err != nil || req.Method == "" {
+		if err := json.Unmarshal(line, &req); err != nil || req.JSONRPC != "2.0" || req.Method == "" ||
+			(len(req.ID) > 0 && !validMCPRequestID(req.ID)) {
 			if id, rerr := rejectMCPLine(line); rerr != nil {
 				mu.Lock()
 				if err := enc.Encode(mcpResponse{JSONRPC: "2.0", ID: id, Error: rerr}); err != nil && werr == nil {
@@ -78,42 +89,63 @@ func ServeMCP(ctx context.Context, version string, provider Provider, in io.Read
 				var p struct {
 					RequestID json.RawMessage `json:"requestId"`
 				}
-				_ = json.Unmarshal(req.Params, &p)
-				mu.Lock()
-				if cancel := inflight[mcpIDKey(p.RequestID)]; cancel != nil {
-					cancel()
+				if json.Unmarshal(req.Params, &p) == nil && validMCPRequestID(p.RequestID) {
+					key := mcpIDKey(p.RequestID)
+					mu.Lock()
+					calls := inflight[key]
+					delete(inflight, key)
+					for _, c := range calls {
+						c.cancel()
+					}
+					mu.Unlock()
 				}
-				mu.Unlock()
 			}
 			continue
 		}
 
 		rctx, cancel := context.WithCancel(ctx)
 		key := mcpIDKey(req.ID)
+		call := &inflightCall{cancel: cancel}
 		mu.Lock()
-		inflight[key] = cancel
+		inflight[key] = append(inflight[key], call)
 		mu.Unlock()
 
 		wg.Add(1)
-		go func(req mcpRequest, key string, rctx context.Context, cancel context.CancelFunc) {
+		go func(req mcpRequest, key string, rctx context.Context, call *inflightCall) {
 			defer wg.Done()
 			res, rerr := handleMCP(rctx, version, provider, req)
 			mu.Lock()
 			defer mu.Unlock()
 			cancelled := rctx.Err() != nil
-			delete(inflight, key)
-			cancel()
+			if list := inflight[key]; len(list) > 0 {
+				kept := list[:0]
+				for _, c := range list {
+					if c != call {
+						kept = append(kept, c)
+					}
+				}
+				if len(kept) == 0 {
+					delete(inflight, key)
+				} else {
+					clear(list[len(kept):])
+					inflight[key] = kept
+				}
+			}
+			call.cancel()
 			if cancelled {
 				return
 			}
 			if err := enc.Encode(mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res, Error: rerr}); err != nil && werr == nil {
 				werr = err
 			}
-		}(req, key, rctx, cancel)
+		}(req, key, rctx, call)
 	}
 
 	wg.Wait()
 	stop()
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	if werr != nil {
 		return werr
 	}
@@ -231,12 +263,31 @@ func callMCPTool(ctx context.Context, provider Provider, name string, args json.
 			}
 		}
 	case ToolProcesses:
-		var params proto.MachineProcessesParams
-		if err = decodeStrictJSON(args, &params); err == nil {
-			if params, err = validateProcessesParams(params); err == nil {
-				tctx, cancel := context.WithTimeout(ctx, processesTimeout)
-				defer cancel()
-				out, err = provider.Processes(tctx, params)
+		var raw struct {
+			Sort       string `json:"sort,omitempty"`
+			Query      string `json:"query,omitempty"`
+			OrphanOnly bool   `json:"orphan_only,omitempty"`
+			Limit      *int   `json:"limit,omitempty"`
+		}
+		if err = decodeStrictJSON(args, &raw); err == nil {
+			params := proto.MachineProcessesParams{
+				Sort:       raw.Sort,
+				Query:      raw.Query,
+				OrphanOnly: raw.OrphanOnly,
+			}
+			if raw.Limit != nil {
+				if *raw.Limit <= 0 {
+					err = errors.New("limit must be a positive integer")
+				} else {
+					params.Limit = *raw.Limit
+				}
+			}
+			if err == nil {
+				if params, err = validateProcessesParams(params); err == nil {
+					tctx, cancel := context.WithTimeout(ctx, processesTimeout)
+					defer cancel()
+					out, err = provider.Processes(tctx, params)
+				}
 			}
 		}
 	case ToolServices:
@@ -247,12 +298,29 @@ func callMCPTool(ctx context.Context, provider Provider, name string, args json.
 			out, err = provider.Services(tctx)
 		}
 	case ToolServiceLogs:
-		var params proto.MachineServiceLogsParams
-		if err = decodeStrictJSON(args, &params); err == nil {
-			if params, err = validateServiceLogsParams(params); err == nil {
-				tctx, cancel := context.WithTimeout(ctx, serviceLogsTimeout)
-				defer cancel()
-				out, err = provider.ServiceLogs(tctx, params)
+		var raw struct {
+			Kind  proto.ServiceKind `json:"kind"`
+			ID    proto.ServiceID   `json:"id"`
+			Lines *int              `json:"lines,omitempty"`
+		}
+		if err = decodeStrictJSON(args, &raw); err == nil {
+			params := proto.MachineServiceLogsParams{
+				Kind: raw.Kind,
+				ID:   raw.ID,
+			}
+			if raw.Lines != nil {
+				if *raw.Lines <= 0 {
+					err = errors.New("lines must be a positive integer")
+				} else {
+					params.Lines = *raw.Lines
+				}
+			}
+			if err == nil {
+				if params, err = validateServiceLogsParams(params); err == nil {
+					tctx, cancel := context.WithTimeout(ctx, serviceLogsTimeout)
+					defer cancel()
+					out, err = provider.ServiceLogs(tctx, params)
+				}
 			}
 		}
 	default:
@@ -445,13 +513,26 @@ func rejectMCPLine(line []byte) (json.RawMessage, *mcpRPCError) {
 	if !ok {
 		return nil, nil
 	}
-	var v any
-	_ = json.Unmarshal(id, &v)
-	switch v.(type) {
-	case string, float64:
+	if validMCPRequestID(id) {
 		return id, invalid
 	}
 	return null, invalid
+}
+
+func validMCPRequestID(id json.RawMessage) bool {
+	if len(bytes.TrimSpace(id)) == 0 {
+		return false
+	}
+	var v any
+	if json.Unmarshal(id, &v) != nil {
+		return false
+	}
+	switch v.(type) {
+	case string, float64:
+		return true
+	default:
+		return false
+	}
 }
 
 func mcpIDKey(id json.RawMessage) string {

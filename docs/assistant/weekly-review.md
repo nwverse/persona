@@ -7,7 +7,7 @@ of the work. It lives in Assistant and speaks plainly; directories and tokens ne
 It is the `weekly-review` feature module (`server/internal/modules/weekly-review`, flag `module.weekly-review`), built in
 three steps: the review and its presenter (#19125), booking the review meeting as a timed to-do on Persona's own
 calendar (#19126), and Persona calling at that time to walk through it (#19127). This page describes what is built;
-the clients' slot choice and the push that opens the review follow #19126's server part.
+#19127's server part is built, and the iPhone's walk through the review on the call and the web's follow.
 
 ## What a review is
 
@@ -129,15 +129,101 @@ timed to-do (one due within 30 minutes of it) and no part of the quiet hours of 
   everywhere).
 - A time not offered now (taken meanwhile) is refused with 409; the client reads the review again.
 
+## The call
+
+At the booked time Persona calls the owner's iPhone and walks them through the review (#19127;
+`modules/weekly-review/call.go`, the owner's decisions of 2026-12-02). Booking a time is the owner's consent to the
+call: an owner who never books is never called, and nothing else needs to be switched on. The meeting's clock is a
+loop of its own (`weekly-review-meeting`, every 15 seconds), so a review being prepared never makes a call late. It
+looks only at the newest review's booked meeting, at the time its to-do says now.
+
+- **Five minutes before**, a quiet push (P2): "Persona calls in 5 minutes: week 49 review" (with notifications only, "In
+  5 minutes: week 49 review meeting"), opening the review, where the owner can change the time or keep just the
+  document.
+- **At the time** the call rings once, through the urgent calls' ring under the meeting's own rules
+  ([urgent-call.md](urgent-call.md) "Review meeting calls"): no rule or quote, not counted toward the urgent calls'
+  daily limit. It does not ring when the owner chose notifications only (`call: "notify"`), inside the quiet hours of
+  Settings › To-dos or of the urgent calls, while another call rings or is on, or when no iPhone takes it; then a push
+  says the time has come ("Time for your week 49 review meeting"), quiet inside quiet hours, with a sound otherwise.
+  Focus and Do Not Disturb are the phone's to apply; nothing asks to get past them. A clock that comes more than 10
+  minutes late (the manager was down) pushes instead of ringing, and after the meeting's 30 minutes sends nothing.
+- **On the call** the phone walks the review a page at a time from each page's script, for at most 10 minutes. What the
+  owner asks goes to the call's own conversation, named for the meeting: it starts with the review as its first
+  message (`prompts/assistant/weekly_review_meeting.md`, marked as the review's, never the owner's words), answers in a
+  sentence or three Persona can say aloud, and reads any change back for a spoken "confirm" before making it. Every
+  call about the same review talks in the same conversation, and its transcript is kept there as the call's row. No
+  audio is recorded.
+- **Missed or declined**: no second ring. One push with a sound, "Missed call: week 49 review meeting", opens the
+  review, where **Call me now** rings again at once, another time can be picked, or just the document kept. The to-do
+  stays: moving it books a new call at the new time.
+- **Held**: once the call ends, the meeting's to-do is done.
+- **What came of it** is the meeting's `call`, for the time booked now only: `ringing`, `answered`, `missed` (or
+  declined, or it could not ring), `ended`, or `notified` (a push instead of a ring). Moving the to-do starts afresh.
+- **Call me now** (`choice: "call"`) rings at once for the booked meeting, before its time too, unless a call about it
+  rings or is on (409); inside quiet hours it is refused with 409, and with no iPhone to take it, 503. A meeting that is
+  not booked, or whose to-do is done, is refused with 409.
+
+### On the iPhone
+
+The call rings as the meeting's, never as an urgent one: the call and the Lock Screen say "Weekly review meeting" (the
+app's own words while Lock Screen details are off), with nothing of the review. The phone takes calls (PushKit) while
+a meeting is booked, as it does while urgent calls are on, and lets go when the owner keeps just the document or skips
+the week. Missed, it adds no "missed" notice of its own: the hub's push is the one.
+
+Answered, the weekly-review module walks the review (`WeeklyReviewCallWalk`, through the core's `ReviewMeetingCall`) on
+the urgent call's voice, one turn at a time:
+
+- Persona says what the meeting is and how to steer it, then reads each page's script (its title and lead when it has
+  none) and pauses three seconds. Silence turns to the next page; "next", "back", "again" and "stop" (in the app's
+  three languages, short phrases only) do what they say.
+- Anything longer is a question: it goes to the call's conversation as the owner's message, and the conversation's
+  answer is read out once it stops growing (at most 45 seconds; else Persona says the answer will be in the
+  conversation and goes on).
+- After the last page Persona asks once more for questions, then says goodbye and hangs up.
+- The call's page shows the page Persona is on, turning with it; a swipe or the arrows turn it too, cutting what is
+  being said, and Persona goes on from there. Under the page, the last line said and the call's controls.
+- At `max_seconds` (ten minutes) Persona stops wherever it is, says the time is up, and hangs up.
+
+Without the module (or when the review cannot be read) the call talks as an urgent one, on the urgent call page.
+
+On the review's page the meeting bar shows what came of the booked time's call ("You missed Persona's call at …") and
+**Call Me Now** while nothing rings; Settings › Weekly Review › Review Meeting offers Persona Calls You or Notification
+Only, only when the hub's settings carry `call`.
+
+### On the web
+
+A review call rings the browser too where the owner lets urgent calls ring computers (`docs/assistant/urgent-call.md`
+"Who rings"; the incoming call card, `docs/web/web.md` "Incoming calls"), named for the meeting. Answered there, the
+core hands it to the weekly-review module (`callKinds: ["review"]`, `takeAnsweredCall`, as the iPhone's core hands it
+to `ReviewMeetingCall`), which opens `/reviews/<id>/call/<call id>` and walks the review as the iPhone does
+(`web/src/modules/weekly-review/call-walk.ts`, the same lines, pause, commands and limits):
+
+- Persona speaks with the browser's own speech (`speechSynthesis`, in the interface language, a sentence at a time); the
+  owner is heard through the hub's dictation in the pauses only, so Persona's own voice is never taken for theirs.
+- A question goes to the call's conversation as the owner's message (`queueToSession`), and the answer is read from its
+  new items (`after_seq`) once it stops growing, at most 45 seconds.
+- The page is the presenter on the page Persona is on; the arrows, the dots and the keys turn it, cutting what is being
+  said. Under it, the call's bar: its name and clock, the last line Persona said, Mute (the owner is not heard) and
+  Hang Up.
+- The call ends when the walk does, on Hang Up, on leaving the page, or at `max_seconds` (Persona says the time is up):
+  `POST /api/v1/assistant/calls/{id}/state` `ended` with its seconds and the transcript ("Persona: …" and the owner's
+  lines), and the review shows again with the meeting held. A reload loses the call (the page then shows the review);
+  without the module the call goes on as an urgent one, in its conversation with a voice call.
+
 ## Settings
 
 `assistant.weekly_review` (persona_settings, through the owner's approval card), or `GET` / `PUT
 /api/v1/weekly-review/settings` from a client (the owner's own change, a full-role device only): the whole object
-`{enabled, weekday, time, sources: {todos, assistant, conversations, agents, chats, knowledge}}`, `weekday` 1 (Monday)
-to 7 (Sunday), `time` `"HH:MM"`. Off by default, Friday 17:00, every source. Within `sources` a client that knows fewer
-switches sends only those (the others keep their stored value) and a switch this hub does not know is ignored. The
-value is stored with the assistant's settings, so it stays while the module is off; a stored value this module cannot
-read counts as the defaults.
+`{enabled, weekday, time, sources: {todos, assistant, conversations, agents, chats, knowledge}, call}`, `weekday` 1
+(Monday) to 7 (Sunday), `time` `"HH:MM"`, `call` `"ring"` (Persona calls at the booked time) or `"notify"` (a push
+only). Off by default, Friday 17:00, every source, ring. Within `sources` a client that knows fewer switches sends only
+those (the others keep their stored value) and a switch this hub does not know is ignored; a client that does not send
+`call` keeps the stored one. The value is stored with the assistant's settings, so it stays while the module is off; a
+stored value this module cannot read counts as the defaults.
+
+Rolling upgrades (#19127): `GET` always answers `call`, and a client offers the switch only when it is there (a module
+from before refuses a `PUT` with a field it does not know). `"ring"` is stored by leaving `call` out, so a module from
+before still reads the stored value after a rollback.
 
 ## API
 
@@ -146,7 +232,7 @@ read counts as the defaults.
 | `GET /api/v1/weekly-reviews` | `WeeklyReviewList`: the kept reviews, newest first, without their pages |
 | `GET /api/v1/weekly-reviews/{id}` | `WeeklyReview`; 404 for an id that is none |
 | `POST /api/v1/weekly-reviews` | 202 with the `WeeklyReview` being prepared; 403 for a read-only device |
-| `POST /api/v1/weekly-reviews/{id}/meeting` | `WeeklyReviewMeetingPick`; the `WeeklyReview` with its meeting; 404 for no such review, 409 for one not ready or a time no longer free, 400 for anything else, 403 for a read-only device |
+| `POST /api/v1/weekly-reviews/{id}/meeting` | `WeeklyReviewMeetingPick`; the `WeeklyReview` with its meeting; 404 for no such review, 409 for one not ready or a time no longer free, 400 for anything else, 403 for a read-only device. `choice: "call"` (Call me now): 409 when no meeting is booked, a call rings or is on, or it is inside quiet hours; 503 when no iPhone took it |
 | `GET /api/v1/weekly-review/settings` | `WeeklyReviewSettings` in force |
 | `PUT /api/v1/weekly-review/settings` | the whole `WeeklyReviewSettings`; 400 for anything else, 403 for a read-only device |
 
@@ -159,7 +245,11 @@ Without the module the manager answers 404 and the hello has no `module.weekly-r
 - **Web** (`web/src/modules/weekly-review`, gated on `module.weekly-review`): Settings › Weekly review holds the switch,
   the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
   at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
-  It has no sidebar entry.
+  It has no sidebar entry. The meeting bar under the pages says what came of the booked time's call (Persona calling,
+  on the call, missed with a time to pick, held) and offers **Call Me Now** while no call rings or is on, reading the
+  review again every 5 seconds while one does; Settings › Weekly review › Review Meeting offers Persona Calls You or
+  Notification Only only when the hub's settings carry `call` (#19127). A review call rings the web too where the
+  owner lets urgent calls ring computers (`docs/assistant/urgent-call.md` "Who rings").
 - **iPhone and iPad** (`apple/Modules/WeeklyReview`, gated on `module.weekly-review`): Settings › Advanced › Weekly
   Review holds the same switches, Review My Week and the kept reviews; a review opens full screen, swiped a page at a
   time, its title, week and page in the header. `docs/apple/ios.md` "Modules".
@@ -168,5 +258,7 @@ Without the module the manager answers 404 and the hello has no `module.weekly-r
 ## Storage
 
 The module's records are settings rows in the manager's database under `weekly_review.` (the index, each review whole,
-the week the schedule last prepared one for, and the day digests), written and read only through the port. A review that leaves the
+the week the schedule last prepared one for, the day digests, and what the meeting's clock did about the newest booked
+meeting: the review and time it is about, whether it reminded, the call and what came of it), written and read only
+through the port. A review that leaves the
 index has its row cleared. Switching the module off keeps them; switching it back on finds them again.

@@ -102,6 +102,12 @@ test('QuickCommandPalette respects workspace visibility and workbench/LiveView f
   assert.equal(wsIdsHidden.includes('workspace:todos'), false);
   const actionIdsHidden = hidden.find((g) => g.category === 'actions').entries.map((e) => e.id);
   assert.deepEqual(actionIdsHidden, ['action:open_token_usage', 'action:open_xiaoyi', 'action:toggle_theme']);
+
+  const compactActions = buildQuickCommandGroups('', [], {
+    showWorkbench: true,
+    showShortcuts: false
+  }).find((g) => g.category === 'actions').entries;
+  assert.equal(compactActions.some((e) => e.subtitle.includes('Ctrl/⌘')), false);
 });
 
 test('Smart book_half_open posture and Ctrl/Meta+K open_palette shortcut work cleanly alongside hover_tabletop', () => {
@@ -155,6 +161,7 @@ test('Smart book_half_open posture and Ctrl/Meta+K open_palette shortcut work cl
   });
   assert.equal(bookLayout.posture, 'book_half_open');
   assert.equal(bookLayout.navigationMode, 'split');
+  assert.equal(bookLayout.masterWidth, 339);
   assert.equal(bookLayout.isFoldableSplit, true);
   assert.equal(bookLayout.supportsInspector, true);
   assert.equal(bookLayout.hoverMode, false);
@@ -214,7 +221,7 @@ test('QuickCommandSheet, FoldInspectorPanel, SessionTools, and Index wire stage-
   assert.match(index, /hasCompetingModalOverlay\(\)[\s\S]*phoneSettingsShown[\s\S]*activityVisible[\s\S]*readerShown[\s\S]*directionPermissionsVisible[\s\S]*spacesShown[\s\S]*showSheet[\s\S]*chatForward\.isChoosing/);
   assert.match(index, /openQuickPalette\(\)[\s\S]*hasCompetingModalOverlay\(\)[\s\S]*chatSearchShown/);
   assert.match(index, /startPhonePan[\s\S]*this\.quickPaletteOpen/);
-  assert.match(index, /peerSegmentWidth\(\)[\s\S]*- 64 - paletteReserve/);
+  assert.match(index, /peerSegmentWidth\(\)[\s\S]*chromeBudget[\s\S]*paletteReserve[\s\S]*topicsReserve/);
   assert.match(index, /resolveFoldKeyboardShortcut\(/);
   assert.match(index, /action === 'open_palette'/);
   assert.match(index, /id\('shell\.quick\.palette'\)/);

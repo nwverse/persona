@@ -16,8 +16,9 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	canWait, cannotWait := true, false
 	cases := []struct {
-		record         stateadapt.Record
-		section, phase string
+		record  stateadapt.Record
+		section string
+		phase   assistantwire.TodoPhase
 	}{
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "idle"}, "todo", "todo"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "queued"}, "working", "working"},
@@ -57,6 +58,46 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 	}
 }
 
+func TestCanonicalUnseenCompletionAndOwnerDecision(t *testing.T) {
+	var noCompletion state.LegacyCompletion
+	var noActivity state.LegacyActivity
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	completedAt := now.Add(-time.Hour)
+	accepted, err := stateadapt.Restore(stateadapt.Record{}, state.ParseLegacyCompletion(true, "review", false, ""), noActivity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unread := stateadapt.DisplayOf(accepted)
+	canWait := false
+	askedAt := now.Add(-time.Minute)
+	askID := DecisionAskID(askedAt)
+	waiting, err := stateadapt.Restore(stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: askID, CanWait: &canWait},
+		noCompletion, noActivity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := stateadapt.DisplayOf(waiting)
+	facts := []Facts{
+		{ID: "todo_completed", CreatedAt: completedAt, UpdatedAt: completedAt, DoneAt: &completedAt, DoneBy: "review",
+			TodosV2: true, Canonical: &unread, Supervision: &Supervision{State: reviewAccepted}},
+		{ID: "todo_decision", CreatedAt: completedAt, UpdatedAt: askedAt, TodosV2: true, Canonical: &decision,
+			Supervision: &Supervision{State: reviewNeedsUser},
+			Ask:         &Ask{AskedAt: askedAt, Outcome: outcomeDecide, Question: "Which date works?", Verdict: "Confirm the workshop date"}},
+	}
+	views, _ := ViewsAndWaits(facts, now)
+	if v := views[0]; v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonFinishedUnseen ||
+		v.Line == nil || v.Line.Key != string(assistantwire.TodoLineKeyFinished) || len(v.Asks) != 0 {
+		t.Fatalf("unseen completion = %+v, want needs_you/finished_unseen with a finished line and no asks", v)
+	}
+	if v := views[1]; v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonOwnerDecides ||
+		len(v.Asks) != 1 || v.Asks[0].ID != askID {
+		t.Fatalf("owner decision = %+v, want needs_you/owner_decides with ask %q", v, askID)
+	}
+	if got := Counts(facts, views).NeedsYou; got != 2 {
+		t.Fatalf("needs_you count = %d, want 2 for both rows in the section", got)
+	}
+}
+
 func TestCanonicalIdleReadsOnlyActiveBlocker(t *testing.T) {
 	var completion state.LegacyCompletion
 	var activity state.LegacyActivity
@@ -85,8 +126,9 @@ func TestCanonicalIdleKeepsExternalRunPresentation(t *testing.T) {
 	}}
 	f.ExternalRun = &assistantwire.TodoExternalRun{Source: "workflow", RunID: "run-1", UpdatedAt: now, Summary: "Checks"}
 	for _, tc := range []struct {
-		status              assistantwire.TodoExternalRunStatus
-		phase, boardSection string
+		status       assistantwire.TodoExternalRunStatus
+		phase        assistantwire.TodoPhase
+		boardSection string
 	}{
 		{assistantwire.TodoExternalRunStatusRunning, assistantwire.TodoPhaseWorking, "working"},
 		{assistantwire.TodoExternalRunStatusWaiting, assistantwire.TodoPhaseWorking, "working"},
@@ -135,7 +177,7 @@ func TestCanonicalParentRollsUpWorkingAndWaitingSteps(t *testing.T) {
 			t.Fatalf("active parent should not be inactive: %+v", views[0])
 		}
 		counts := Counts([]Facts{parent, child}, views)
-		if counts.InProgress != 1 || counts.Sections[assistantwire.TodoListSectionTodo] != 0 || counts.Open != 1 {
+		if counts.InProgress != 1 || counts.Sections.Of(assistantwire.TodoListSectionTodo) != 0 || counts.Open != 1 {
 			t.Fatalf("counts = %+v, want in_progress=1 todo=0 open=1", counts)
 		}
 	})
