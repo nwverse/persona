@@ -70,6 +70,8 @@ type Settings struct {
 	// Main is the main conversation (the Persona tab opens it): one long-running conversation, the others are side ones.
 	Main          string `json:"main,omitempty"`
 	MainMachineID string `json:"main_machine_id,omitempty"` // confirmed routing device of Main
+	// MainRotatedFrom links the automatically archived predecessor of the current (or next) main chat.
+	MainRotatedFrom *SessionRef `json:"main_rotated_from,omitempty"`
 	// Former are the main conversations replaced since (newest first, POST /api/v1/assistant/main/new): their machine
 	// keeps listing them, archived, however long they are quiet.
 	Former []FormerMain `json:"former_main,omitempty"`
@@ -89,6 +91,10 @@ type Settings struct {
 	IdleAutoCompact           *bool     `json:"idle_auto_compact,omitempty"`
 	IdleAutoCompactMinutes    *int      `json:"idle_auto_compact_minutes,omitempty"`
 	IdleAutoCompactTokens     *int      `json:"idle_auto_compact_tokens,omitempty"`
+	IdleAutoRotate            *bool     `json:"idle_auto_rotate,omitempty"`
+	IdleAutoRotateMinutes     *int      `json:"idle_auto_rotate_minutes,omitempty"`
+	IdleAutoRotateTurns       *int      `json:"idle_auto_rotate_turns,omitempty"`
+	IdleAutoRotateDays        *int      `json:"idle_auto_rotate_days,omitempty"`
 	AgyIdleAutoCompact        *bool     `json:"agy_idle_auto_compact,omitempty"`
 	AgyIdleAutoCompactMinutes *int      `json:"agy_idle_auto_compact_minutes,omitempty"`
 	AgyIdleAutoCompactTokens  *int      `json:"agy_idle_auto_compact_tokens,omitempty"`
@@ -1099,6 +1105,10 @@ type assistantView struct {
 	IdleAutoCompact            bool               `json:"idle_auto_compact"`
 	IdleAutoCompactMinutes     int                `json:"idle_auto_compact_minutes"`
 	IdleAutoCompactTokens      int                `json:"idle_auto_compact_tokens"`
+	IdleAutoRotate             bool               `json:"idle_auto_rotate"`
+	IdleAutoRotateMinutes      int                `json:"idle_auto_rotate_minutes"`
+	IdleAutoRotateTurns        int                `json:"idle_auto_rotate_turns"`
+	IdleAutoRotateDays         int                `json:"idle_auto_rotate_days"`
 	AgyIdleAutoCompact         bool               `json:"agy_idle_auto_compact"`
 	AgyIdleAutoCompactMinutes  int                `json:"agy_idle_auto_compact_minutes"`
 	AgyIdleAutoCompactTokens   int                `json:"agy_idle_auto_compact_tokens"`
@@ -1218,9 +1228,13 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 	if sp == "" {
 		v.MainMachineID = s.confirmedMainMachine(ctx, v)
 	}
+	if from := v.MainRotatedFrom; from != nil && (sp != "" || s.conversationAvailable(ctx, from.MachineID, from.SessionID) != nil) {
+		v.MainRotatedFrom = nil
+	}
 	v.Launcher = s.launcherNow(ctx)
 	effectiveRules, _ := workspacenaming.Effective(v.WorkspaceRules, workspacenaming.Rules{})
 	_, machineHandoffs := s.store().(machineHandoffStore)
+	rotation := idleAutoRotateOf(v)
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		TodoReadMetadata:    todoReadMetadataOf(v),
 		ApprovalMirrorMain:  quietOn(v.ApprovalMirrorMain),
@@ -1228,6 +1242,7 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		StartRequestedTasks: quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		RecordingTextDays: recordingTextDaysOf(v), MinutesDays: kb.MinutesDaysFor(minutesDaysSetting(v), recordingTextDaysOf(v)),
 		IdleAutoCompact: idleAutoCompactOf(v), IdleAutoCompactMinutes: idleAutoCompactMinutesOf(v), IdleAutoCompactTokens: idleAutoCompactTokensOf(v),
+		IdleAutoRotate: rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
 		AgyIdleAutoCompact: agyIdleAutoCompactOf(v), AgyIdleAutoCompactMinutes: agyIdleAutoCompactMinutesOf(v), AgyIdleAutoCompactTokens: agyIdleAutoCompactTokensOf(v),
 		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests,
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),

@@ -581,8 +581,11 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 	return ""
 }
 func (e *workspaceExecutor) inspect(ctx context.Context, r *taskworkspace.Instance) string {
-	if !e.owned(e.journal.Plan.RootPath) || !e.owned(r.Path) {
-		return "identity_mismatch"
+	if code := e.ownershipProblem(e.journal.Plan.RootPath); code != "" {
+		return code
+	}
+	if code := e.ownershipProblem(r.Path); code != "" {
+		return code
 	}
 	if code := e.checkRegistration(ctx, r); code != "" {
 		return code

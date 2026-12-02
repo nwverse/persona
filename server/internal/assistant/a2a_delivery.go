@@ -359,6 +359,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	if err != nil || !ok {
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
+	sess = s.a2aDecorated(sess) // the node's row: the hub's Assistant flag, which a2aTaskSendable and a2aResumeAllowed read
 	allowSubagent := t.Launch != nil && t.target() == to
 	resume := e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
 	if !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {

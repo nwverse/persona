@@ -728,14 +728,24 @@ func (s *Service) mainAutoCompactSessionIdle(machine string, sess proto.Session)
 }
 
 func (s *Service) hasPendingMainInteraction(machine, sid string) bool {
-	for _, ix := range s.pendingQuestions() {
+	matches := func(ix proto.Interaction) bool {
 		if ix.SessionID == sid && (ix.MachineID == "" || ix.MachineID == machine) {
+			return true
+		}
+		foldedMachine := ix.FoldedUnderMachineID
+		if foldedMachine == "" {
+			foldedMachine = ix.MachineID
+		}
+		return ix.FoldedUnder == sid && (foldedMachine == "" || foldedMachine == machine)
+	}
+	for _, ix := range s.pendingQuestions() {
+		if matches(ix) {
 			return true
 		}
 	}
 	if s.fleetOn() {
 		for _, ix := range s.pendingInteractions() {
-			if ix.SessionID == sid && (ix.MachineID == "" || ix.MachineID == machine) {
+			if matches(ix) {
 				return true
 			}
 		}

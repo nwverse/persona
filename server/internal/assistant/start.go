@@ -930,6 +930,9 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 		if externalCarried && v.Main != "" && v.Main != sess.SessionID {
 			return i18n.Err("external-adapter.scope_required")
 		}
+		if v.Main != "" && v.Main != sess.SessionID {
+			v.MainRotatedFrom = nil
+		}
 		v.Main, v.MainMachineID = sess.SessionID, sess.MachineID
 		return nil
 	}); err != nil {
@@ -973,7 +976,17 @@ func (s *Service) dropCarriedPick(ctx context.Context, h mainHandoff) {
 // one, renamed and archived. The next message to the main conversation starts a new one (startMain). It answers the
 // old conversation's id ("" when there was none) and whether anything of it is carried over.
 func (s *Service) newMain(ctx context.Context, carry bool, expect string) (string, bool, error) {
-	s.main.mu.Lock()
+	return s.replaceMain(ctx, carry, expect, nil)
+}
+
+// replaceMain is the common New main chat cutover. Maintenance supplies an already read summary and rechecks
+// eligibility here, under the same lock as manual replacement, clearing and starting a main conversation.
+func (s *Service) replaceMain(ctx context.Context, carry bool, expect string, rotation *idleMainRotation) (string, bool, error) {
+	if rotation == nil {
+		s.main.mu.Lock()
+	} else if !s.main.mu.TryLock() {
+		return "", false, &rpc.Error{Code: "busy", Message: i18n.T(s.lang(ctx), "assistant-start.main_busy")}
+	}
 	defer s.main.mu.Unlock()
 	cfg := s.settings(ctx)
 	old := cfg.Main
@@ -986,6 +999,22 @@ func (s *Service) newMain(ctx context.Context, carry bool, expect string) (strin
 		}
 		return "", false, nil
 	}
+	if rotation != nil {
+		ref := rotation.ref
+		if !isMainSession(cfg, ref.MachineID, ref.SessionID) {
+			return "", false, &rpc.Error{Code: "main_changed", Message: i18n.T(s.lang(ctx), "assistant-start.main_changed")}
+		}
+		row, idle := s.idleRotationSession(ctx, ref, rotation.checkAt, rotation.policy.minutes)
+		if !idle || idleAutoRotateOf(cfg) != rotation.policy || row.Rev != rotation.row.Rev ||
+			!row.UpdatedAt.Equal(rotation.row.UpdatedAt) || !s.conversationsOut.reserveRotation(rotation.watch) {
+			return "", false, &rpc.Error{Code: "busy", Message: i18n.T(s.lang(ctx), "assistant-start.main_busy")}
+		}
+		rotation.handoff.Until = time.Now().UTC()
+		if err := s.putAwayIdleMain(ctx, rotation); err != nil {
+			return "", false, err
+		}
+		return old, rotation.handoff.Summary != "" || len(rotation.handoff.Recent) > 0, nil
+	}
 	machine, c, found := s.findSession(ctx, old, cfg.mainRouteMachine())
 	if found && (c.Status == proto.StatusWorking || (c.Compaction != nil && c.Compaction.State == proto.CompactionRunning)) {
 		return "", false, &rpc.Error{Code: "busy", Message: i18n.T(s.lang(ctx), "assistant-start.main_busy")}
@@ -995,16 +1024,13 @@ func (s *Service) newMain(ctx context.Context, carry bool, expect string) (strin
 	}
 	now := time.Now().UTC()
 	handoff := mainHandoff{From: old, MachineID: machine, Until: now}
-	carried := false
 	if carry && (found || s.historyKnown(ctx, machine, old)) {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := s.call(cctx, machine, DeviceAssistantHandoff, map[string]any{"session_id": old}, &handoff)
-		cancel()
-		handoff.From, handoff.MachineID, handoff.Until = old, machine, now
+		var err error
+		handoff, err = s.prepareMainHandoff(ctx, machine, old)
+		handoff.Until = now
 		if err != nil {
 			s.logf("assistant: what the main conversation left: %v", err)
 		}
-		carried = handoff.Summary != "" || len(handoff.Recent) > 0
 	}
 	if err := s.saveHandoff(ctx, handoff); err != nil {
 		return "", false, err
@@ -1012,8 +1038,18 @@ func (s *Service) newMain(ctx context.Context, carry bool, expect string) (strin
 	if err := s.putAwayMain(ctx, machine, old, now); err != nil {
 		return "", false, err
 	}
+	carried := handoff.Summary != "" || len(handoff.Recent) > 0
 	s.logf("assistant: main conversation %s put away (carried over: %v)", short(old), carried)
 	return old, carried, nil
+}
+
+func (s *Service) prepareMainHandoff(ctx context.Context, machine, old string) (mainHandoff, error) {
+	read, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var handoff mainHandoff
+	err := s.call(read, machine, DeviceAssistantHandoff, map[string]any{"session_id": old}, &handoff)
+	handoff.From, handoff.MachineID = old, machine
+	return handoff, err
 }
 
 // clearMain clears the main conversation's context in place (the apps' "Clear context" and /clear, as Cindy's /clear
@@ -1064,6 +1100,13 @@ func (s *Service) clearMainLocked(ctx context.Context, expect string) (old, mach
 		return "", "", c, false, err
 	}
 	if old == "" {
+		if cfg.MainRotatedFrom != nil {
+			_, err := s.updateSettings(ctx, func(v *Settings) error { v.MainRotatedFrom = nil; return nil })
+			if err != nil {
+				return "", "", c, false, err
+			}
+			s.settingsChanged(ctx)
+		}
 		return "", "", c, false, nil
 	}
 	machine, c, found = s.findSession(ctx, old, cfg.mainRouteMachine())
@@ -1099,23 +1142,34 @@ func (s *Service) closeMain(ctx context.Context, machine string, c proto.Session
 func (s *Service) putAwayMain(ctx context.Context, machine, old string, now time.Time) error {
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
 		*v = s.effective(ctx, *v)
-		v.Main, v.MainMachineID = "", ""
-		v.Former = slices.DeleteFunc(v.Former, func(f FormerMain) bool { return f.SessionID == old })
-		v.Former = append([]FormerMain{{MachineID: machine, SessionID: old, Until: now}}, v.Former...)
-		if len(v.Former) > maxFormerMains {
-			v.Former = v.Former[:maxFormerMains]
-		}
+		markMainAway(v, machine, old, now)
+		v.MainRotatedFrom = nil
 		return nil
 	}); err != nil {
 		return err
 	}
-	local := now.In(s.location(ctx))
-	s.titleSet(machine, old, fmt.Sprintf("旧主对话 · 至 %d月%d日", local.Month(), local.Day()), titleByUser)
+	s.renameFormerMain(ctx, machine, old, now)
 	if _, err := s.setArchived(ctx, machine, old, true, titleByUser); err != nil {
 		s.logf("assistant: archive the old main conversation %s: %v", short(old), err)
 	}
 	s.settingsChanged(ctx)
 	return nil
+}
+
+func markMainAway(v *Settings, machine, old string, now time.Time) {
+	v.Main, v.MainMachineID = "", ""
+	former := []FormerMain{{MachineID: machine, SessionID: old, Until: now}}
+	for _, f := range v.Former {
+		if f.SessionID != old && len(former) < maxFormerMains {
+			former = append(former, f)
+		}
+	}
+	v.Former = former
+}
+
+func (s *Service) renameFormerMain(ctx context.Context, machine, old string, now time.Time) {
+	local := now.In(s.location(ctx))
+	s.titleSet(machine, old, fmt.Sprintf("旧主对话 · 至 %d月%d日", local.Month(), local.Day()), titleByUser)
 }
 
 // findSession is the session id on the machine preferred, else on any machine (false when none lists it).
@@ -1429,7 +1483,14 @@ func (s *Service) SendParams(ctx context.Context, p SendParams) (map[string]any,
 // place (a channel's "answer again"), which preempts nothing.
 func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (map[string]any, error) {
 	received := time.Now()
-	if err := s.conversationAvailable(ctx, p.MachineID, p.SessionID); err != nil {
+	available := func() error { return s.conversationAvailable(ctx, p.MachineID, p.SessionID) }
+	if text, _ := p.Params["text"].(string); hasOwnerMessageContent(text, p.Params["images"]) {
+		leave, err := s.admitConversationWrite(ctx, map[string]any{"session_id": p.SessionID}, available)
+		if err != nil {
+			return nil, err
+		}
+		defer leave()
+	} else if err := available(); err != nil {
 		return nil, err
 	}
 	if p.Params == nil {

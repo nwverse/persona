@@ -237,7 +237,7 @@ func (s *Service) admitDispatchedWorkspace(ctx context.Context, t *PlanTask) err
 		return err
 	}
 	if head != nil && (head.State == "failed" && head.Error != nil && head.Error.Code == "workspace_drift" ||
-		t.Continues != "" && head.OperationID != op && (head.State == "ready" || head.State == "cancelled")) {
+		(t.Continues != "" || t.ReuseTodo != "") && head.OperationID != op && (head.State == "ready" || head.State == "cancelled")) {
 		if replaced, err := s.replaceDriftedDispatch(ctx, st, t, op, head); replaced || err != nil {
 			return err
 		}
@@ -276,7 +276,7 @@ func (s *Service) replaceDriftedDispatch(ctx context.Context, st taskWorkspaceSt
 		return false, nil
 	}
 	drifted := observed.Error != nil && observed.Error.Code == "workspace_drift"
-	cleanContinuation := t.Continues != "" && old.OperationID != op && (old.State == "ready" || old.State == "cancelled") &&
+	cleanContinuation := (t.Continues != "" || t.ReuseTodo != "") && old.OperationID != op && (old.State == "ready" || old.State == "cancelled") &&
 		observed.State == old.State && observed.Error == nil && old.Cleanup == nil && observed.Cleanup == nil &&
 		(observed.Launch != nil && len(old.Uses) > 0 || observed.Launch == nil && len(old.Uses) == 0)
 	for _, repo := range observed.Repositories {
