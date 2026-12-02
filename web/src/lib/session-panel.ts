@@ -14,6 +14,7 @@ import { agentId, agentName, providerAgent } from "./agent-kind";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, launcherAgent, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
 import { launcherBlock } from "./launcher-health";
 import { validModelId } from "./model-id";
+import { localizeModelDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
 import { canSwitchModel, isCurrentModel, modelBusy, sessionLauncher } from "./model-switch";
 import { launcherTitle } from "./provider-names";
@@ -35,12 +36,13 @@ function rowEfforts(engine: string, m: AgentModel, listed: boolean, current: boo
 /** A row of the panel; `listed` false: the model the session runs, which its list doesn't name. */
 function panelModel(m: AgentModel, engine: string, current: boolean, s: Session, listed = true): PanelModel {
   const out: PanelModel = { id: m.id, name: modelName(m), efforts: rowEfforts(engine, m, listed, current, s) };
-  if (m.description) out.description = m.description;
+  if (m.description) out.description = localizeModelDescription(m.description);
   if (m.resolved) out.resolved = m.resolved;
   if (m.aliases?.length) out.aliases = m.aliases;
   if (m.default_effort && (!current || s.effort || effortVariantBase(m.id, m.default_effort))) out.defaultEffort = m.default_effort;
   if (m.custom) out.custom = true;
   if (m.price) out.price = m.price;
+  if (m.edge_tier) out.edgeTier = m.edge_tier;
   if (current && activityOf(s) !== "offline" && sessionCan(s, "send")) {
     const speeds = speedOptions(s);
     if (speeds.length) out.speeds = engine === "claude" ? speeds.map((choice) => choice.id === "fast" ? { ...choice, description: t("ui-modelpanel.claude_fast") } : choice) : speeds;

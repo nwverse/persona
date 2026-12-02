@@ -426,6 +426,7 @@ gradle :platform:capsule core
 gradle :platform:notify core
 gradle :platform:phonetools core
 gradle :platform:shortcuts core
+gradle :spacepro core
 
 # --- Web (web/src) ----------------------------------------------------------------------------------------------
 web web/src/admin core

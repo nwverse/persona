@@ -513,7 +513,15 @@ func (s *Service) taskTurnEnded(ctx context.Context, machine, sid string) {
 // taskTurnEndedOutcome preserves whether this particular settlement could not reach an agent. A later probe is not a
 // substitute: a transient failure may already have recovered by then, losing the reason to retain the recheck.
 func (s *Service) taskTurnEndedOutcome(ctx context.Context, machine, sid string) (turnSettle, bool) {
-	time.Sleep(s.settleDelay(ctx)) // a turn that ends to ask, or goes on at once, is not the end
+	if delay := s.settleDelay(ctx); delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return settleLater, false
+		case <-timer.C:
+		}
+	}
 	var unreachable bool
 	result := s.settleTurnReporting(ctx, machine, sid, "", &unreachable)
 	return result, unreachable

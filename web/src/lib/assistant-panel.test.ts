@@ -207,7 +207,7 @@ describe("the setup a Persona chat's next message runs on", () => {
   it("the pill: the provider's name for people, its list's name for the model (none set: what the default entry runs, else the model it is set up with)", () => {
     const view = (c: AssistantChat, launchers = info) => assistantPillView(c, assistantSetup(c, launchers), launchers, listOf(assistantSetup(c, launchers).provider));
     expect(view(chat({ isMain: true }))).toMatchObject({ engine: "claude", provider: "Claude Code", model: "Opus 5.5", effort: "high" });
-    expect(view(chat({ session: session({ model_pick: { launcher: "team-api" } }) }))).toMatchObject({ provider: "Team API", model: "sonnet 5.5" });
+    expect(view(chat({ session: session({ model_pick: { launcher: "team-api" } }) }))).toMatchObject({ provider: "Team API", model: "Sonnet 5.5" });
     // a pick of a launcher's default entry (no model): never "Default (recommended)", but what it runs. On the chat's
     // default launcher, the model Model settings name there (the hub fills it in); elsewhere, the launcher's own default
     const pickedDefault = chat({ session: session({ model_pick: { launcher: "claude" } }) });
@@ -322,7 +322,7 @@ describe("the panel's providers", () => {
     expect(relay.models!.map((m) => m.id)).toEqual(["default"]);
     expect(relay.typable).toBeUndefined();
     // a direct API whose list is empty: the model it is set up with
-    expect(providers.find((p) => p.id === "team-api")!.models).toEqual([{ id: "claude-sonnet-5-5", name: "sonnet 5.5", efforts: ALL }]);
+    expect(providers.find((p) => p.id === "team-api")!.models).toEqual([{ id: "claude-sonnet-5-5", name: "Sonnet 5.5", efforts: ALL }]);
   });
 
   it("a chat that runs keeps its engine: another engine's providers are off with why, as in an Agent's panel; the new-chat page offers every kind", () => {
@@ -500,7 +500,7 @@ describe("synthetic execution provider IDs and runtime alias matching", () => {
     const panel = assistantPanel(setup, info, trackedListOf, { running: true, engine: "claude", switching: true });
     expect(requested).not.toContain("execution:gw:claude");
     expect(panel.providers.some((p) => p.id === "execution:gw:claude")).toBe(false);
-    expect(assistantPillView(picked, setup, info, {})).toMatchObject({ engine: "claude", provider: "gw", model: "sonnet 5.5" });
+    expect(assistantPillView(picked, setup, info, {})).toMatchObject({ engine: "claude", provider: "gw", model: "Sonnet 5.5" });
   });
 
   it("folds antigravity and agy together when evaluating cross-engine availability", () => {
@@ -522,5 +522,29 @@ describe("synthetic execution provider IDs and runtime alias matching", () => {
     expect(panel.providers.find((p) => p.id === "claude")?.unavailable).toBe(
       t("chat-modelpanel.other_engine", { from: agentName("agy"), to: agentName("claude") }),
     );
+  });
+
+  it("preserves hub-provided edge_tier on launcher models", () => {
+    const relayInfo: AssistantLaunchers = {
+      launchers: [{ name: "relay", source: "persona", agent: "claude", display_name: "RelayGate" }],
+      def: { provider: "relay" },
+      unavailable: [],
+    };
+    const relayList = (): ModelList => ({
+      list: {
+        agent: "claude",
+        models: [
+          { id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "high"] },
+          { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "high"], edge_tier: "bridged_stable" },
+          { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", efforts: ["low", "high"], edge_tier: "bridged_experimental" },
+        ],
+      },
+    });
+    const { providers } = assistantPanel({ provider: "relay", model: "claude-opus-5-5", source: "own" }, relayInfo, relayList);
+    expect(providers[0].models?.filter((m) => !m.providerDefault).map((m) => [m.id, m.edgeTier])).toEqual([
+      ["claude-opus-5-5", undefined],
+      ["gemini-4-neon", "bridged_stable"],
+      ["gpt-6.2-sol", "bridged_experimental"],
+    ]);
   });
 });

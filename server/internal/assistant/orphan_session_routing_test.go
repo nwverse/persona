@@ -2,7 +2,9 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +12,71 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// orphanPlanFleetMem backs fleetMem with an in-memory task_plans table so route
+// tests that persist plans run cleanly under both core-only and full builds.
+type orphanPlanFleetMem struct {
+	*fleetMem
+	pmu   sync.Mutex
+	plans map[string]db.TaskPlanRow
+}
+
+func newOrphanPlanFleetMem() *orphanPlanFleetMem {
+	return &orphanPlanFleetMem{fleetMem: newFleetMem(), plans: map[string]db.TaskPlanRow{}}
+}
+
+func (m *orphanPlanFleetMem) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	m.plans[p.ID] = p
+	return nil
+}
+
+func (m *orphanPlanFleetMem) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	p, ok := m.plans[id]
+	if !ok {
+		return nil, db.ErrTaskPlanNotFound
+	}
+	return &p, nil
+}
+
+func (m *orphanPlanFleetMem) TaskPlans(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	var out []db.TaskPlanRow
+	for _, p := range m.plans {
+		if p.Conversation == conversation {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *orphanPlanFleetMem) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	var out []db.TaskPlanRow
+	for _, id := range ids {
+		if p, ok := m.plans[id]; ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *orphanPlanFleetMem) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	p, ok := m.plans[id]
+	if !ok || p.State != from {
+		return false, nil
+	}
+	p.State, p.Tasks, p.UpdatedAt = to, tasks, at
+	m.plans[id] = p
+	return true, nil
+}
 
 // Hub-generated client_msg_id prefixes (inline wait, deferred task start, leader
 // notes, health notices, model retries) must never be misclassified as an owner
@@ -67,7 +134,7 @@ func TestHubDispatchedClientMsgIDNotMisclassifiedAsOwnerTurn(t *testing.T) {
 // turn"), even if its turn carries a client_msg_id. Its question card routes to
 // the task's supervisor, who can answer it cleanly via interaction_answer.
 func TestOrphanSessionInDedicatedTaskWorkspaceRoutesToSupervisorAndIsAnswerable(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
+	e := newRouteEnv(t, newOrphanPlanFleetMem(), true)
 	withTurn(t, e, ownerInput())
 
 	const wsCwd = "/worktrees/task-todo_orphan_route"

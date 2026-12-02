@@ -98,9 +98,9 @@ describe("the providers of an Agent's chat", () => {
   it("adds the model it runs when the list doesn't name it, and has no current model before one is known", () => {
     const own = (s: Session, l: ModelList) => sessionPanel(s, [], lists({ gateway: l })).providers[0];
     const sonnet = own(session({ model: "claude-sonnet-4-9" }), { list: claudeList });
-    expect(sonnet.models!.at(-1)).toEqual({ id: "claude-sonnet-4-9", name: "sonnet 4.9", efforts: ALL, context: 200000 });
+    expect(sonnet.models!.at(-1)).toEqual({ id: "claude-sonnet-4-9", name: "Sonnet 4.9", efforts: ALL, context: 200000 });
     // an older hub has no list: the model still has its row
-    expect(own(session(), { list: null }).models).toEqual([{ id: "claude-opus-5-5", name: "opus 5.5", efforts: ALL, context: 200000 }]);
+    expect(own(session(), { list: null }).models).toEqual([{ id: "claude-opus-5-5", name: "Opus 5.5", efforts: ALL, context: 200000 }]);
     // no reply yet: the default entry is what runs
     expect(sessionPanel(session({ model: undefined }), [], lists({ gateway: { list: claudeList } })).state.current?.model).toBe("default");
     expect(sessionPanel(session({ model: undefined }), [], lists({})).state.current).toBeNull();
@@ -217,7 +217,7 @@ describe("what a pick sends", () => {
 describe("what the pill says", () => {
   it("the list's name for the model once read, a short id before; the launcher, engine, effort and speed", () => {
     expect(pillView(session(), { list: claudeList })).toEqual({ engine: "claude", provider: "gateway", model: "Opus 5.5", effort: "high", loading: false, failed: false });
-    expect(pillView(session(), {}).model).toBe("opus 5.5");
+    expect(pillView(session(), {}).model).toBe("Opus 5.5");
     expect(pillView(codex({ service_tier: "priority" }), {})).toMatchObject({ engine: "codex", provider: "cx", model: "GPT-5.5", speed: "fast" });
     expect(pillView(session({ launcher: undefined, agent: undefined }), {})).toMatchObject({ engine: "claude", provider: "claude" });
   });
@@ -259,7 +259,7 @@ describe("what the pill says", () => {
     expect(pillView(session({ model: undefined }), { loading: true })).toMatchObject({ loading: true, failed: false });
     expect(pillView(session({ model: undefined }), { loading: true }).model).toBeUndefined();
     expect(pillView(session(), { list: claudeList, loading: true }).loading).toBe(false);
-    expect(pillView(session(), { error: "x" })).toMatchObject({ failed: true, model: "opus 5.5" });
+    expect(pillView(session(), { error: "x" })).toMatchObject({ failed: true, model: "Opus 5.5" });
     // never Claude Code's "Default (recommended)": the list's name for the model it runs
     expect(pillView(session({ model: undefined }), { list: claudeList })).toMatchObject({ model: "Opus 5.5", effort: "high" });
     // nothing says what the entry runs: its own name still
@@ -269,7 +269,7 @@ describe("what the pill says", () => {
   it("names what a start with no model runs: the list's name for the default entry's model, else a short form of its id", () => {
     const entry = { id: "default", name: "Default (recommended)", resolved: "claude-opus-5-5", efforts: ALL };
     expect(defaultRunsName(claudeList)).toBe("Opus 5.5");
-    expect(defaultRunsName({ agent: "claude", models: [{ ...entry, default: true, resolved: "claude-sonnet-5-5" }] })).toBe("sonnet 5.5");
+    expect(defaultRunsName({ agent: "claude", models: [{ ...entry, default: true, resolved: "claude-sonnet-5-5" }] })).toBe("Sonnet 5.5");
     // nothing says what it runs
     expect(defaultRunsName({ agent: "claude", models: [{ id: "default", name: "Default (recommended)", default: true }] })).toBe("");
     expect(defaultRunsName(undefined)).toBe("");
@@ -280,24 +280,24 @@ describe("what the pill says", () => {
     expect(defaultRunsName(fixed([{ id: "opus", name: "Opus", default: true, resolved: "claude-opus-5-5" }, { id: "claude-opus-5-5", name: "Opus 5.5" }]))).toBe("Opus 5.5");
     expect(defaultRunsName(fixed([{ id: "claude-fable-5-2[1m]", name: "Fable", default: true }]))).toBe("Fable");
     // a launcher that fixes its own --model, or whose list marks no default: the launcher's model
-    expect(defaultRunsName({ ...claudeList, locked: "--model" }, "claude-haiku-5-5")).toBe("haiku 5.5");
+    expect(defaultRunsName({ ...claudeList, locked: "--model" }, "claude-haiku-5-5")).toBe("Haiku 5.5");
     expect(defaultRunsName({ ...claudeList, locked: "--model" })).toBe("");
     expect(defaultRunsName({ agent: "claude", models: [{ id: "opus", name: "Opus 5.5" }] }, "glm-5.3")).toBe("glm-5.3");
     // Model settings name a model on it: that one, by the list's name, even where the entry resolves to it too; a launcher
     // that fixes its own --model still runs that
     expect(defaultRunsName(claudeList, undefined, "haiku")).toBe("Haiku 5.5");
-    expect(defaultRunsName({ agent: "claude", models: [{ ...entry, default: true }, { id: "sonnet", name: "Sonnet 5.5", resolved: "claude-sonnet-5-5" }] }, undefined, "claude-opus-5-5")).toBe("opus 5.5");
-    expect(defaultRunsName({ ...claudeList, locked: "--model" }, "claude-haiku-5-5", "opus")).toBe("haiku 5.5");
+    expect(defaultRunsName({ agent: "claude", models: [{ ...entry, default: true }, { id: "sonnet", name: "Sonnet 5.5", resolved: "claude-sonnet-5-5" }] }, undefined, "claude-opus-5-5")).toBe("Opus 5.5");
+    expect(defaultRunsName({ ...claudeList, locked: "--model" }, "claude-haiku-5-5", "opus")).toBe("Haiku 5.5");
   });
 
   it("names ids briefly where no list does, keeping gateway routing prefixes intact", () => {
-    expect(modelLabel("claude-opus-5-5")).toBe("opus 5.5");
+    expect(modelLabel("claude-opus-5-5")).toBe("Opus 5.5");
     expect(modelLabel("anthropic/claude-opus-5-5")).toBe("anthropic/claude-opus-5-5");
-    expect(modelLabel("claude-opus-5-5[1m]")).toBe("opus 5.5 1M");
-    expect(modelLabel("claude-fable-5-2[1m]")).toBe("fable 5.2 1M");
-    expect(modelLabel("claude-sonnet-5-5[1m]")).toBe("sonnet 5.5 1M");
-    expect(modelLabel("claude-opus-5-5-20260101")).toBe("opus 5.5");
-    expect(modelLabel("claude-haiku-5-5")).toBe("haiku 5.5");
+    expect(modelLabel("claude-opus-5-5[1m]")).toBe("Opus 5.5 1M");
+    expect(modelLabel("claude-fable-5-2[1m]")).toBe("Fable 5.2 1M");
+    expect(modelLabel("claude-sonnet-5-5[1m]")).toBe("Sonnet 5.5 1M");
+    expect(modelLabel("claude-opus-5-5-20260101")).toBe("Opus 5.5");
+    expect(modelLabel("claude-haiku-5-5")).toBe("Haiku 5.5");
     expect(modelLabel("gpt-5.5-codex")).toBe("GPT-5.5 Codex");
     expect(modelLabel("vendor/model-x")).toBe("vendor/model-x");
     expect(modelLabel("route-a/gemini-4-carbon")).toBe("route-a/gemini-4-carbon");

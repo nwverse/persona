@@ -140,6 +140,17 @@ it("shows the meeting transcription's service and glossary where the hub has the
   expect(host.querySelector('[data-testid="meeting-glossary-count"]')?.textContent).toBe(t("settings-assistantsettings.meeting_glossary_count", { count: 2 }));
 });
 
+it("names the meeting setting when the hub does not confirm a transcription change", async () => {
+  transcription = { meeting_transcription_extension: "", meeting_glossary: ["Persona"] };
+  answer = () => json({ manager: "work", ...transcription });
+  await render();
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="meeting-glossary-edit"]')!.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="meeting-glossary-save"]')!.click());
+  await flush();
+  expect(toast).toHaveBeenCalledWith(t("settings-assistantsettings.save_failed", { error: t("settings-assistantsettings.meeting_attendance_unconfirmed") }), "error");
+  expect(document.querySelector('[data-testid="meeting-glossary-terms"]')).not.toBeNull(); // still open
+});
+
 it("has no transcription rows on a hub without them", async () => {
   await render();
   expect(host.querySelector('[data-testid="meeting-service"]')).toBeNull();
