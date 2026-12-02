@@ -47,7 +47,7 @@ import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
 import { chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../lib/background-fold";
-import type { BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
+import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../lib/types";
 import { orcaChatRenamesSpace } from "../../lib/host-abilities";
 import { anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, UNFOLD_PAUSE, type ScrollAnchor } from "../../lib/disclosure";
@@ -105,7 +105,7 @@ import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
-import { backgroundCount, backgroundLine, backgroundWaitLine, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflows";
+import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflows";
 import { backgroundTurn, waitingOnSubagents } from "../../lib/background-work";
 import { doneOverviewSubagentsAsk, doneSubagentLink, doneSubagentPanelAsk, splitSubagentLink, useOverviewSubagentsAsk, useSubagentLink, useSubagentPanelAsk } from "../../lib/subagent-link";
 import { childCall, childCardKey, childOfCall, childPlaces, childRefOfCall, exchangeStarts, placeChildren, type ChildPlace } from "../../lib/child-cards";
@@ -168,7 +168,7 @@ import { sessionMarkName } from "../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
-import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext } from "../assistant/Handoff";
+import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
@@ -2163,7 +2163,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (embedded || inPanel) return;
       if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
         if (e.target instanceof Element && e.target.closest("[data-session-overview]")) return;
-        if (foregroundWorking && view !== "term" && !document.querySelector("[role=dialog],[role=menu]")) {
+        if (foregroundWorking && view !== "term" && !document.querySelector('[role=dialog],[role=menu],[data-queue-wait-inspector="open"]')) {
           e.preventDefault();
           void interrupt();
           return;
@@ -3026,6 +3026,29 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   ) : null;
   // Persona's own chats too (#3654), and from the moment the message is in, not from the hub's next push
   const background = useMemo(() => backgroundLine(session), [session]);
+  const heldBackground = useMemo(
+    () => heldBackgroundCommands(session, {
+      state,
+      backgroundEnded,
+      streaming: Boolean(streaming),
+      outgoing: outgoing > 0,
+      awaiting,
+      replyFinished: step.kind === "text",
+    }),
+    [session, state, backgroundEnded, streaming, outgoing, awaiting, step.kind],
+  );
+  const queuedWaitTasks = useMemo(
+    () => (heldBackground.length > 0
+      ? heldBackground
+      : hasQueue && state === "working" && backgroundEnded && !streaming && outgoing === 0 && !awaiting
+        ? activeBackgroundCommands(session)
+        : []),
+    [heldBackground, hasQueue, state, backgroundEnded, streaming, outgoing, awaiting, session],
+  );
+  const showAmbientWait = Boolean(isAssistantMode && !hasQueue && heldBackground.length > 0 && canCompose);
+  const openBackgroundTask = useCallback((task: BackgroundTask) => {
+    openPanel({ kind: "background", mid, sid, task: task.id });
+  }, [mid, sid]);
   // ✓ Done only for a turn that finished: one waiting on you, stopped or cut off by an error keeps its last words
   const done = !detached && turnDone(state, session, lastLine, tr.items);
   const running = session && dockBarShown ? (
@@ -3036,8 +3059,25 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // at the top of the composer's card, as cindy's pending queue (#5327); a phone on its side keeps it to one line beside
   // the run's status. The same element while nothing in it changes: the composer is memoized.
   const queue = useMemo(
-    () => (session && hasQueue ? <QueueStrip session={session} draftKey={draftKey} canEdit={canCompose} compact={short} persona={assistant ? persona.name : undefined} pending={queueCandidates} optimistic={optimisticQueue} memory={queueMemory} onAccepted={queuedAccepted} cancelQueued={cancelQueued} /> : null),
-    [session, hasQueue, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, cancelQueued],
+    () => (session && (hasQueue || showAmbientWait) ? (
+      <QueueStrip
+        session={session}
+        draftKey={draftKey}
+        canEdit={canCompose}
+        compact={short}
+        persona={assistant ? persona.name : undefined}
+        pending={queueCandidates}
+        optimistic={optimisticQueue}
+        memory={queueMemory}
+        onAccepted={queuedAccepted}
+        cancelQueued={cancelQueued}
+        waitTasks={queuedWaitTasks.length > 0 ? queuedWaitTasks : undefined}
+        onStopWait={canStopForeground ? interrupt : undefined}
+        stoppingWait={stopping}
+        onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
+      />
+    ) : null),
+    [session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, cancelQueued, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
   );
   // with the plan's pill showing, "Jump to bottom" goes beside it (over the chat, they hid each other); the pill keeps
   // one wrapper either way, so a flyout pinned open on it stays when the reader scrolls
@@ -3456,6 +3496,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     ...failedBefore(d.kind === "chat" ? d.id : ""),
                     d.kind === "handoff_run" ? (
                       <HandoffFeedRun key={d.id} items={d.items} renderOther={renderSimplifiedFeedLine} />
+                    ) : d.kind === "inbox_forward_run" ? (
+                      <InboxForwardFeedRun key={d.id} items={d.items} />
                     ) : d.kind === "feed" ? (
                       <FeedLineView key={d.id} item={d.item} simplified />
                     ) : d.kind === "quick" ? (
@@ -3558,7 +3600,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </div>
           <Suspense fallback={null}><CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} /></Suspense>
         </div>
-        {/* NavRail uses the natural left gutter beside the centered transcript. */}
+        {/* NavRail uses the natural right gutter beside the centered transcript, where the user's own messages sit. */}
         {railOn && (
           <Suspense fallback={null}>
             <ChatNavRail mid={mid} sid={sid} lines={lines} items={earlier.liveItems} retained={detached ? live.items : undefined}
@@ -3735,7 +3777,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <Composer
           draftKey={draftKey}
           commentImagesRef={commentImagesRef}
-          placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
+          placeholder={offlineLine ? offlineLine : waitsFirst ? t("chat-chatview.codex_first_placeholder") : refusedNoRow ? t(gone ? "chat-chatview.session_gone_placeholder" : "chat-chatview.connecting_placeholder") : viewOnlyRow(session) ? t("chat-chatview.view_only") : computerAway && awayLine ? awayLine : heldBackground.length > 0 && (isAssistantMode || queuesWhileWorking(session)) ? t("chat-chatview.queue_placeholder_background") : (state === "working" && !backgroundEnded) || state === "needs_you" ? t("chat-chatview.queue_placeholder") : assistant ? askPlaceholder ?? (tr.items.length > 0 ? t("chat-chatview.reply_placeholder", { name: persona.name }) : t("chat-chatview.ask_placeholder", { name: persona.name })) : state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")}
           machineId={mid}
           agent={session?.agent}
           uploadDest={session?.space === "health" ? "health" : undefined}
@@ -4296,8 +4338,10 @@ export const Header = memo(function Header({
   const panelItems = chrome?.items ?? [];
   // a single Agent's menu is laid out by views/agent-menu-layout.ts, which comes with its first opening (#18057): the menu
   // opens once it is in, never in the order before it. Grouped or not, it has items exactly when `own` has.
-  const menuLayout = agentMenuLayout.useModule(isAgentMenu && Boolean(menu.anchor));
-  const sessionItems = isAgentMenu && menuLayout ? menuLayout.groupAgentMenu(own) : own;
+  // a Persona conversation's too, in the phone's sections and order (groupAssistantMenu)
+  const laidOut = isAgentMenu || Boolean(assistant && session);
+  const menuLayout = agentMenuLayout.useModule(laidOut && Boolean(menu.anchor));
+  const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
   const items = panelItems.length && sessionItems.length
     ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
     : [...panelItems, ...sessionItems];
@@ -4447,7 +4491,7 @@ export const Header = memo(function Header({
       {chrome?.page && <IconButton icon="chat" label={t("chat-chatview.open_agent_page")} onClick={openAgentPage} />}
       {chrome && <IconButton icon="x" label={t("sidepanel.close")} onClick={chrome.onClose} />}
       </div>
-      {menu.anchor && (menuLayout || !isAgentMenu) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
+      {menu.anchor && (menuLayout || !laidOut) && <Menu anchor={menu.anchor} onClose={menu.close} align={menuAlign} items={items} />}
       {tabs.anchor && (
         <Menu
           anchor={tabs.anchor}

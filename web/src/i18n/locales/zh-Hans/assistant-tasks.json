@@ -270,5 +270,19 @@
   "plan_overlap_skip_task": "跳过此项",
   "plan_overlap_skipped_label": "已跳过",
   "plan_auto_covered_toast": "该工作已由进行中的任务覆盖",
-  "plan_overlap_open": "查看原任务"
+  "plan_overlap_open": "查看原任务",
+  "inbox_forward_summary_one_task": "已自动转发 {count} 条收件箱消息给「{title}」",
+  "inbox_forward_summary_tasks": "已自动转发 {count} 条收件箱消息给 {tasks} 个任务",
+  "inbox_forward_single_to": "已自动转发给「{title}」",
+  "inbox_forward_from": "来自 {sender}",
+  "inbox_forward_status_forwarded": "已转发",
+  "inbox_forward_status_queued": "已排队",
+  "inbox_forward_status_resumed": "已恢复并转发",
+  "inbox_forward_status_fallback": "已转交督办",
+  "inbox_forward_status_failed": "转发失败",
+  "inbox_forward_status_unknown": "已处理",
+  "inbox_forward_summary_fallback_other": "{count} 条已转交督办",
+  "inbox_forward_summary_failed_other": "{count} 条转发失败",
+  "inbox_forward_open_message": "查看原消息",
+  "inbox_forward_open_link": "查看链接"
 }

@@ -270,5 +270,19 @@
   "plan_overlap_skip_task": "スキップする",
   "plan_overlap_skipped_label": "スキップ済み",
   "plan_auto_covered_toast": "進行中のタスクで既に対応されています",
-  "plan_overlap_open": "元のタスクを開く"
+  "plan_overlap_open": "元のタスクを開く",
+  "inbox_forward_summary_one_task": "受信箱のメッセージ {count} 件を「{title}」に自動転送しました",
+  "inbox_forward_summary_tasks": "受信箱のメッセージ {count} 件を {tasks} 件のタスクに自動転送しました",
+  "inbox_forward_single_to": "「{title}」に自動転送",
+  "inbox_forward_from": "{sender} より",
+  "inbox_forward_status_forwarded": "転送済み",
+  "inbox_forward_status_queued": "待機中",
+  "inbox_forward_status_resumed": "再開して転送",
+  "inbox_forward_status_fallback": "監督へ引き継ぎ",
+  "inbox_forward_status_failed": "転送失敗",
+  "inbox_forward_status_unknown": "処理済み",
+  "inbox_forward_summary_fallback_other": "{count} 件を監督へ引き継ぎ",
+  "inbox_forward_summary_failed_other": "{count} 件転送失敗",
+  "inbox_forward_open_message": "元のメッセージ",
+  "inbox_forward_open_link": "リンクを開く"
 }
