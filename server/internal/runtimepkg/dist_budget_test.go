@@ -158,11 +158,12 @@ import (
 // Runtime `session.live` push support in runtime-sdk and pure-local Antigravity streaming TPS estimation, tool-phase pause, and transcript step-end calibration (`antigravity/lib/live-tps.js`) add 1,992 B (354,605 B -> 356,597 B).
 // The merged changes measure 358,285 B (3,680 B over the 354,605 B shared baseline).
 // Main measured 359,493 B. Reserving a private Assistant ACP launch directory adds 719 B (360,212 B total).
-// The merged upstream sources measure 360,357 B. Model-scoped quota recovery and
-// native refresh acknowledgement (#19387) add 221 B (360,578 B after integration).
+// Subsequent main runtime change (#20930, +229 B) plus Antigravity lightweight history-reset spans for non-trivial rewrites, uninitialized watch cursor seeding, runtime-sdk `append({ reset })`, and depth-aware context-resource leading block stripping in `isPagePrompt` (#20749, +667 B) bring the total to 361,108 B (budget 360,212 B -> 361,108 B).
+// Model-scoped quota recovery and native refresh acknowledgement (#19387) add 221 B
+// to the measured upstream total of 361,108 B (361,329 B after integration).
 // Raise the budget only for code a runtime needs, never to embed the packages raw again.
 func TestDistBudget(t *testing.T) {
-	const budget = 360_578
+	const budget = 361_329
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

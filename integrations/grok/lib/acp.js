@@ -65,6 +65,11 @@ export class GrokAcp extends EventEmitter {
     this.emit('gone', error)
   }
 
+  _stdinWritable(child) {
+    const stdin = child?.stdin
+    return Boolean(stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable)
+  }
+
   async answer(child, msg) {
     let response
     try {
@@ -73,11 +78,24 @@ export class GrokAcp extends EventEmitter {
     } catch (error) {
       response = { error: { code: -32000, message: error.message } }
     }
-    if (this.child === child && child.stdin.writable) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...response })}\n`)
+    if (this.child !== child || !this._stdinWritable(child)) return
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...response })}\n`
+    } catch (error) {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: error?.message ?? 'Grok ACP response could not be serialized' } })}\n`
+    }
+    try {
+      child.stdin.write(payload)
+    } catch (error) {
+      this.log(`Grok ACP answer write failed: ${error?.message ?? error}`)
+      this.lost(child, error)
+      try { child.kill('SIGTERM') } catch {}
+    }
   }
 
   raw(method, params, timeout = 30_000) {
-    if (!this.child?.stdin.writable) return Promise.reject(new Error('Grok is not connected'))
+    if (!this._stdinWritable(this.child)) return Promise.reject(new Error('Grok is not connected'))
     const id = ++this.nextId
     let payload
     try {
@@ -105,7 +123,24 @@ export class GrokAcp extends EventEmitter {
   async call(method, params, timeout) { await this.ready(); return this.raw(method, params, timeout) }
 
   notify(method, params) {
-    if (this.child?.stdin.writable) this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
+    const child = this.child
+    if (!this._stdinWritable(child)) return false
+    let payload
+    try {
+      payload = `${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`
+    } catch (error) {
+      this.log(`Grok ACP notify serialization failed: ${error?.message ?? error}`)
+      return false
+    }
+    try {
+      child.stdin.write(payload)
+      return true
+    } catch (error) {
+      this.log(`Grok ACP notify write failed: ${error?.message ?? error}`)
+      this.lost(child, error)
+      try { child.kill('SIGTERM') } catch {}
+      return false
+    }
   }
 
   stop() {

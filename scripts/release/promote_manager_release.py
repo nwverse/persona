@@ -3,6 +3,7 @@ import builtins
 import datetime as dt
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -20,15 +21,19 @@ from node_artifacts import verify_binary
 from promote_hub_release import api, nodes
 
 
-def snapshot_api(root, path):
+def _transient_call(fn, *args):
     try:
-        return api(root, path)
+        return fn(*args)
     except HTTPError as error:
         if error.code not in (502, 503, 504):
             raise
         raise SnapshotPending('Manager reconnect is temporarily unavailable') from error
-    except (URLError, TimeoutError) as error:
+    except (URLError, ConnectionError, TimeoutError, http.client.HTTPException, json.JSONDecodeError) as error:
         raise SnapshotPending('Manager reconnect request is temporarily unavailable') from error
+
+
+def snapshot_api(root, path):
+    return _transient_call(api, root, path)
 
 
 def _sha256_file(path):
@@ -299,15 +304,15 @@ def promote(payload):
                 try:
                     try:
                         manager, identity, _ = snapshot(root, target, require_idle=False)
+                        if manager.get('version') != manifest['version'] or identity != before_identity:
+                            raise RuntimeError('Manager live version or preserved identity differs')
+                        if _transient_call(nodes, root) != before_nodes:
+                            raise RuntimeError('Node inventory changed during manager-only publication')
                     except SnapshotPending as pending:
                         if time.monotonic() >= reconnect_deadline:
                             raise TimeoutError('Manager reconnect/resync did not complete within 60 seconds') from pending
                         time.sleep(2)
                         continue
-                    if manager.get('version') != manifest['version'] or identity != before_identity:
-                        raise RuntimeError('Manager live version or preserved identity differs')
-                    if nodes(root) != before_nodes:
-                        raise RuntimeError('Node inventory changed during manager-only publication')
                     remote(argv, [*command, 'confirm', '--plan', staged_target['plan']])
                 except Exception as health_error:
                     # The watchdog also rolls back if the transport has disconnected.

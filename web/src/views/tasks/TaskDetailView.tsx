@@ -13,7 +13,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { TaskDetailSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
-import { ago } from "../../lib/format";
+import { ago, safeWebURL } from "../../lib/format";
 import { openFromPage } from "../../lib/handoff";
 import { lazyPage } from "../../lib/lazy-page";
 import { defaultManager } from "../../lib/manager-choice";
@@ -1589,7 +1589,9 @@ export function TaskDetailView({
               <p className="text-tree-row text-ink-3">{t("tasks-core.links_empty")}</p>
             ) : (
               <ul className="flex flex-col gap-2">
-                {links.map((lk) => (
+                {links.map((lk) => {
+                  const safeUrl = safeWebURL(lk.url);
+                  return (
                   <li key={lk.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-inset px-3 py-2" data-link-role={lk.role}>
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1610,8 +1612,8 @@ export function TaskDetailView({
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      {lk.url && (
-                        <Button tone="quiet" size="sm" icon="external" href={lk.url}>
+                      {safeUrl && (
+                        <Button tone="quiet" size="sm" icon="external" href={safeUrl}>
                           {t("tasks-core.link_open")}
                         </Button>
                       )}
@@ -1634,7 +1636,8 @@ export function TaskDetailView({
                       )}
                     </div>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -1829,11 +1832,14 @@ export function TaskDetailView({
                     {t("tasks-core.meta_updated", { time: ago(task.external_run.updated_at) || formatDate(task.external_run.updated_at) })}
                   </span>
                 </div>
-                {task.external_run.url && (
-                  <Button tone="quiet" size="sm" icon="external" href={task.external_run.url}>
-                    {t("tasks-core.link_open")}
-                  </Button>
-                )}
+                {(() => {
+                  const safeRunUrl = safeWebURL(task.external_run.url);
+                  return safeRunUrl ? (
+                    <Button tone="quiet" size="sm" icon="external" href={safeRunUrl}>
+                      {t("tasks-core.link_open")}
+                    </Button>
+                  ) : null;
+                })()}
               </div>
             )}
           </section>

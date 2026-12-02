@@ -436,7 +436,7 @@ private fun IntegrationsFilterBar(
 
 @Composable
 private fun IntegrationCatalogRow(
-    item: IntegrationCatalogItem,
+    item: IntegrationCatalogEntry,
     selected: Boolean,
     logoApi: ExtensionManagement?,
     logoLoader: coil3.ImageLoader?,
@@ -504,7 +504,7 @@ private fun IntegrationCatalogRow(
 }
 
 internal fun isIntegrationItemSelected(
-    item: IntegrationCatalogItem,
+    item: IntegrationCatalogEntry,
     detailKey: NavKey?,
     roster: persona.core.contracts.api.ManagerRoster?,
 ): Boolean = when (val dest = item.destination) {

@@ -63,8 +63,16 @@ func (e *workspaceExecutor) startSession(ctx context.Context, req taskworkspace.
 			if observed := e.observedLaunch(ctx); observed != nil {
 				return map[string]any{"session": observed}, nil
 			}
+			if e.launchStopped(ctx) {
+				j.Launch = nil
+				if err := e.save(); err != nil {
+					return nil, err
+				}
+			}
 		}
-		return problem("operation_unknown")
+		if j.Launch != nil {
+			return problem("operation_unknown")
+		}
 	}
 	if !e.owned(j.Plan.RootPath) {
 		return problem("identity_mismatch")
@@ -168,6 +176,9 @@ func (e *workspaceExecutor) observedLaunch(ctx context.Context) *proto.Session {
 func (e *workspaceExecutor) launchStopped(ctx context.Context) bool {
 	id := e.journal.Launch.SessionID
 	if id == "" {
+		id = e.journal.Launch.ExpectedSessionID
+	}
+	if id == "" {
 		return false
 	}
 	n := e.n
@@ -189,7 +200,7 @@ func (e *workspaceExecutor) launchStopped(ctx context.Context) bool {
 	}
 	for _, s := range n.sessionList(ctx, false) {
 		if s.SessionID == id && !s.Starting && s.Cwd == e.journal.Plan.RootPath {
-			return s.Status == proto.StatusInterrupted || s.Status == proto.StatusOffline && (s.ReadOnlyReason == stoppedReason || s.Archived)
+			return s.Status == proto.StatusInterrupted || s.Status == proto.StatusOffline && (s.ReadOnlyReason == stoppedReason || s.Archived || s.StartError != "")
 		}
 	}
 	return false
