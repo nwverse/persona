@@ -2,9 +2,17 @@ package feishubot
 
 import (
 	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/botcard"
 )
 
 // newTestConn returns a connection with a controllable clock and no network.
@@ -23,11 +31,11 @@ func partsLen(c *Conn) int {
 
 func TestCombineAssemblesPartsInTime(t *testing.T) {
 	c, now := newTestConn()
-	if got := c.combine("m", 2, 0, []byte("a")); got != nil {
+	if got := c.combine(t.Context(), "m", 2, 0, []byte("a")); got != nil {
 		t.Fatalf("the first part assembled a message early: %q", got)
 	}
 	*now = now.Add(time.Second)
-	if got := c.combine("m", 2, 1, []byte("b")); string(got) != "ab" {
+	if got := c.combine(t.Context(), "m", 2, 1, []byte("b")); string(got) != "ab" {
 		t.Fatalf("got %q, want ab", got)
 	}
 	if partsLen(c) != 0 {
@@ -39,11 +47,11 @@ func TestCombineAssemblesPartsInTime(t *testing.T) {
 // sender is still sending this message, so it must still assemble.
 func TestCombineAssemblesPartsAfterSlowLinkGap(t *testing.T) {
 	c, now := newTestConn()
-	if got := c.combine("m", 2, 0, []byte("a")); got != nil {
+	if got := c.combine(t.Context(), "m", 2, 0, []byte("a")); got != nil {
 		t.Fatalf("first part = %q, want nil", got)
 	}
 	*now = now.Add(partsLifetime + time.Second)
-	if got := c.combine("m", 2, 1, []byte("b")); string(got) != "ab" {
+	if got := c.combine(t.Context(), "m", 2, 1, []byte("b")); string(got) != "ab" {
 		t.Fatalf("parts arriving %s apart assembled to %q, want ab", partsLifetime+time.Second, got)
 	}
 }
@@ -52,23 +60,23 @@ func TestCombineAssemblesPartsAfterSlowLinkGap(t *testing.T) {
 // not sweep the message, because a part of it arrived recently.
 func TestCombineKeepsPartialAliveWhilePartsKeepArriving(t *testing.T) {
 	c, now := newTestConn()
-	c.combine("m", 3, 0, []byte("a"))
+	c.combine(t.Context(), "m", 3, 0, []byte("a"))
 	*now = now.Add(8 * time.Second)
-	c.combine("m", 3, 1, []byte("b"))
+	c.combine(t.Context(), "m", 3, 1, []byte("b"))
 	*now = now.Add(8 * time.Second)
-	c.combine("n", 2, 0, []byte("x")) // triggers the expiry sweep inside combine
+	c.combine(t.Context(), "n", 2, 0, []byte("x")) // triggers the expiry sweep inside combine
 	*now = now.Add(8 * time.Second)
-	if got := c.combine("m", 3, 2, []byte("c")); string(got) != "abc" {
+	if got := c.combine(t.Context(), "m", 3, 2, []byte("c")); string(got) != "abc" {
 		t.Fatalf("got %q, want abc", got)
 	}
 }
 
 func TestCombineRejectsBadSeq(t *testing.T) {
 	c, _ := newTestConn()
-	if got := c.combine("m", 2, -1, []byte("a")); got != nil {
+	if got := c.combine(t.Context(), "m", 2, -1, []byte("a")); got != nil {
 		t.Fatalf("seq -1 returned %q", got)
 	}
-	if got := c.combine("m", 2, 2, []byte("a")); got != nil {
+	if got := c.combine(t.Context(), "m", 2, 2, []byte("a")); got != nil {
 		t.Fatalf("seq 2 returned %q", got)
 	}
 	if partsLen(c) != 0 {
@@ -76,11 +84,112 @@ func TestCombineRejectsBadSeq(t *testing.T) {
 	}
 }
 
+func TestCombineAndDataSplitFrameValidation(t *testing.T) {
+	t.Run("empty message_id rejected", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "", 2, 0, []byte("a")); got != nil {
+			t.Fatalf("empty id returned %q", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("empty id left %d partial(s)", partsLen(c))
+		}
+	})
+
+	t.Run("excessive sum rejected", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "huge", 10000, 0, []byte("a")); got != nil {
+			t.Fatalf("excessive sum returned %q", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("excessive sum left %d partial(s)", partsLen(c))
+		}
+	})
+
+	t.Run("nil payload part still completes", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "m1", 2, 0, []byte("hello")); got != nil {
+			t.Fatalf("first part returned %q", got)
+		}
+		if got := c.combine(t.Context(), "m1", 2, 1, nil); got == nil || string(got) != "hello" {
+			t.Fatalf("got %#v, want []byte(\"hello\")", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("completed partial remained: %d", partsLen(c))
+		}
+	})
+
+	t.Run("all-nil payload parts return non-nil empty slice", func(t *testing.T) {
+		c, _ := newTestConn()
+		if got := c.combine(t.Context(), "m2", 2, 0, nil); got != nil {
+			t.Fatalf("first part returned %#v", got)
+		}
+		got := c.combine(t.Context(), "m2", 2, 1, nil)
+		if got == nil || len(got) != 0 {
+			t.Fatalf("got %#v, want non-nil empty slice", got)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("completed partial remained: %d", partsLen(c))
+		}
+	})
+
+	t.Run("data rejects missing or invalid seq without corrupting part 0", func(t *testing.T) {
+		var delivered []string
+		c, _ := newTestConn()
+		c.logf = t.Logf
+		c.handler = func(_ context.Context, payload []byte) (any, error) {
+			delivered = append(delivered, string(payload))
+			return nil, nil
+		}
+		noopWrite := func(*Frame) error { return nil }
+
+		// Valid part 0 arrives.
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("good"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}, {"seq", "0"}}}, noopWrite)
+		// Malformed split frames with missing or non-numeric seq must be ignored, not overwrite seq 0.
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("BAD1"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}}}, noopWrite)
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("BAD2"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}, {"seq", "abc"}}}, noopWrite)
+		// Valid part 1 arrives and assembles with the original part 0.
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("-tail"),
+			Headers: []Header{{"type", "event"}, {"message_id", "e1"}, {"sum", "2"}, {"seq", "1"}}}, noopWrite)
+
+		if len(delivered) != 1 || delivered[0] != "good-tail" {
+			t.Fatalf("delivered = %v, want [good-tail]", delivered)
+		}
+	})
+
+	t.Run("data rejects malformed sum and unknown frame types", func(t *testing.T) {
+		var delivered []string
+		c, _ := newTestConn()
+		c.logf = t.Logf
+		c.handler = func(_ context.Context, payload []byte) (any, error) {
+			delivered = append(delivered, string(payload))
+			return nil, nil
+		}
+		noopWrite := func(*Frame) error { return nil }
+
+		for _, sum := range []string{"abc", "0", "-1"} {
+			c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("bad"),
+				Headers: []Header{{"type", "event"}, {"message_id", "m"}, {"sum", sum}, {"seq", "0"}}}, noopWrite)
+		}
+		c.data(t.Context(), &Frame{Method: frameData, Payload: []byte("ignored"),
+			Headers: []Header{{"type", "other"}, {"message_id", "u1"}, {"sum", "2"}, {"seq", "0"}}}, noopWrite)
+
+		if len(delivered) != 0 {
+			t.Fatalf("unexpected deliveries: %v", delivered)
+		}
+		if partsLen(c) != 0 {
+			t.Fatalf("malformed or unknown frames left %d partial(s)", partsLen(c))
+		}
+	})
+}
+
 // The rest of a split message never arrives: once it is older than partsLifetime the periodic
 // sweep reclaims it (each frame can be up to 16 MiB).
 func TestAbandonedPartialIsReapedAfterTheLifetime(t *testing.T) {
 	c, now := newTestConn()
-	c.combine("m", 2, 0, []byte("first half that never gets a second"))
+	c.combine(t.Context(), "m", 2, 0, []byte("first half that never gets a second"))
 	*now = now.Add(partsLifetime)
 	c.sweepParts()
 	if partsLen(c) != 1 {
@@ -95,9 +204,9 @@ func TestAbandonedPartialIsReapedAfterTheLifetime(t *testing.T) {
 
 func TestSweepPartsKeepsFreshPartials(t *testing.T) {
 	c, now := newTestConn()
-	c.combine("old", 2, 0, []byte("a"))
+	c.combine(t.Context(), "old", 2, 0, []byte("a"))
 	*now = now.Add(partsLifetime / 2)
-	c.combine("recent", 2, 0, []byte("x"))
+	c.combine(t.Context(), "recent", 2, 0, []byte("x"))
 	*now = now.Add(partsLifetime/2 + time.Second) // old is 11s old, recent is 6s old
 	c.sweepParts()
 	c.mu.Lock()
@@ -106,6 +215,107 @@ func TestSweepPartsKeepsFreshPartials(t *testing.T) {
 	c.mu.Unlock()
 	if old || !recent {
 		t.Fatalf("sweep kept old=%v recent=%v, want old=false recent=true", old, recent)
+	}
+}
+
+func TestCardCallbackTransportProof(t *testing.T) {
+	for _, tc := range []struct {
+		name, domain string
+		plainSocket  bool
+		redirect     bool
+		want         bool
+	}{
+		{name: "official Feishu", domain: DomainFeishu, want: true},
+		{name: "official Lark", domain: DomainLark, want: true},
+		{name: "custom TLS"},
+		{name: "custom plaintext", plainSocket: true},
+		{name: "official plaintext socket", domain: DomainFeishu, plainSocket: true},
+		{name: "official endpoint redirected to custom TLS", domain: DomainFeishu, redirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			mux := http.NewServeMux()
+			var socketURL string
+			var customEndpoint string
+			mux.HandleFunc("POST /callback/ws/endpoint", func(w http.ResponseWriter, r *http.Request) {
+				if tc.redirect && r.Host == strings.TrimPrefix(tc.domain, "https://") {
+					http.Redirect(w, r, customEndpoint+r.URL.Path, http.StatusTemporaryRedirect)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"URL": socketURL}})
+			})
+			mux.HandleFunc("GET /socket", func(w http.ResponseWriter, r *http.Request) {
+				ws, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer ws.CloseNow()
+				frame := Frame{Service: 9, Method: frameData, Headers: []Header{{"type", "card"}}, Payload: []byte("{}")}
+				if err := ws.Write(ctx, websocket.MessageBinary, frame.Marshal()); err != nil {
+					t.Error(err)
+					return
+				}
+				for ctx.Err() == nil {
+					if _, _, err := ws.Read(ctx); err != nil {
+						return
+					}
+				}
+			})
+			tlsServer := httptest.NewTLSServer(mux)
+			defer tlsServer.Close()
+			customEndpoint = tlsServer.URL
+			domain := tc.domain
+			if domain == "" {
+				domain = tlsServer.URL
+			}
+			socketURL = "wss" + strings.TrimPrefix(tlsServer.URL, "https") + "/socket"
+			if tc.plainSocket {
+				plain := httptest.NewServer(mux)
+				defer plain.Close()
+				socketURL = "ws" + strings.TrimPrefix(plain.URL, "http") + "/socket"
+				if tc.domain == "" {
+					domain = plain.URL
+				}
+			}
+			client := tlsServer.Client()
+			transport := client.Transport.(*http.Transport)
+			transport.Proxy = nil
+			// Route the official endpoint to the local certificate without disabling TLS verification.
+			transport.TLSClientConfig.ServerName = "127.0.0.1"
+			transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address == strings.TrimPrefix(tc.domain, "https://")+":443" {
+					address = tlsServer.Listener.Addr().String()
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			}
+			got := make(chan bool, 1)
+			conn := NewConn(New("cli_fixture", "secret", domain).WithHTTP(client), func(ctx context.Context, _ []byte) (any, error) {
+				got <- botcard.FromOfficialConnection(ctx)
+				return nil, nil
+			}, t.Logf)
+			old, stopOld := context.WithCancel(ctx)
+			conn.combine(old, "card", 2, 0, []byte("old connection"))
+			stopOld()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = conn.once(ctx)
+			}()
+			defer func() { cancel(); <-done }()
+			select {
+			case verified := <-got:
+				if verified != tc.want {
+					t.Fatalf("transport proof = %v, want %v", verified, tc.want)
+				}
+				if partsLen(conn) != 0 || conn.combine(old, "card", 2, 0, []byte("late part")) != nil || partsLen(conn) != 0 {
+					t.Fatal("a partial from the old connection reached the current one")
+				}
+			case <-ctx.Done():
+				t.Fatal("no callback reached the event handler")
+			}
+		})
 	}
 }
 

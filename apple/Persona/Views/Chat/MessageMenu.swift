@@ -295,22 +295,6 @@ extension View {
         modifier(MessageActionBarHost(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
                                       delete: delete, starItem: starItem, showsStar: showsStar))
     }
-    /// Messages shown with the bar outside the chat's list (the background tasks' drawer): a tap or a drag there closes
-    /// it, as on the list, and it closes with the sheet (#1388: it stayed until one of its buttons was used).
-    func closesMessageBar() -> some View { modifier(ClosesMessageBar()) }
-}
-
-private struct ClosesMessageBar: ViewModifier {
-    @Environment(MessageMenu.self) private var menu: MessageMenu?
-
-    func body(content: Content) -> some View {
-        content
-            .simultaneousGesture(TapGesture().onEnded { menu?.dismiss() })
-            .onScrollPhaseChange { _, phase in
-                if phase == .tracking || phase == .interacting { menu?.dismiss() }
-            }
-            .onDisappear { menu?.close() }
-    }
 }
 
 private struct MessageLongPress<P: View>: ViewModifier {
@@ -613,7 +597,8 @@ struct MessageActionBar: View {
 
     private var items: [Item] {
         var all = [Item(title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
-            UIPasteboard.general.string = text
+            // A reply copies what shows: its translation while one does (#20662).
+            UIPasteboard.general.string = isUser ? text : ReplyTranslations.shared.copied(text: text)
             Haptics.success()
         }]
         // "Select Text", not "Select": next to Copy a bare Select reads as picking messages (WeChat's multi-select); the

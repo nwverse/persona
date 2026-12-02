@@ -132,6 +132,7 @@ import { chatFiles } from "../../lib/mentions";
 import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
 import { MainRuntimeSlot } from "../assistant/MainRuntimeSlot";
 import { AssistantFace, CompactionStrip, useAssistantMenu } from "../assistant/AssistantChat";
+import { MainRotationNotice } from "../assistant/MainRotationNotice";
 import { PageBoundary } from "../PageBoundary";
 import { ViewLayer } from "../session/ViewLayer";
 import { conversationTitle } from "../assistant/conversations";
@@ -2950,6 +2951,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         takeoverBusy={takeoverPending}
       />}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
+      {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
@@ -3008,8 +3010,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       {reCtl?.banner}
       <div className="relative min-h-0 flex-1">
+        <ChatActionsContext.Provider value={actions}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
-          <ChatActionsContext.Provider value={actions}>
           <div data-chat-content className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
             {session?.start_error && (session.start_error_code ? (
               // a refusal with a code (#1642): the hub's whole sentence in the user's language, its remedy last, under a title
@@ -3178,7 +3180,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             ) : <ChatTail {...slotPage} />}
           </div>
           <Suspense fallback={null}><CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={canCompose && !composerDisabled && !editingLast ? addCommentImages : undefined} /></Suspense>
-          </ChatActionsContext.Provider>
         </div>
         {/* NavRail uses the natural left gutter beside the centered transcript. */}
         {railOn && (
@@ -3190,6 +3191,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               drawerOpen={importantOpen} onCloseDrawer={closeImportant} />
           </Suspense>
         )}
+        </ChatActionsContext.Provider>
         {(away || detached) && !jumpInDock && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} />}
         {picked && !search.open && <ReturnPill onClick={backToOrigin} />}
         {(tr.notLive || refreshFailed) && (

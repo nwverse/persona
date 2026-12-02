@@ -67,27 +67,30 @@ type Store interface {
 }
 
 type persistedSnapshot struct {
-	SeqHighWater  uint64                                                                     `json:"seq_high_water,omitempty"`
-	Groups        map[collabwire.GroupID]collabwire.Group                                    `json:"groups"`
-	Members       map[collabwire.GroupID]map[collabwire.ParticipantID]collabwire.GroupMember `json:"members"`
-	Runs          map[collabwire.GroupRunID]collabwire.GroupRun                              `json:"runs"`
-	Messages      map[collabwire.GroupID][]collabwire.GroupMessage                           `json:"messages"`
-	TurnOutcomes  map[string]collabwire.SubmitTurnResult                                     `json:"turn_outcomes"`
-	ReadPositions map[string]int64                                                           `json:"read_positions"`
-	OrgNodes      map[collabwire.OrgNodeID]collabwire.OrgNode                                `json:"org_nodes"`
-	Edges         map[collabwire.ReportingEdgeID]collabwire.ReportingEdge                    `json:"edges"`
-	Objectives    map[collabwire.ObjectiveID]collabwire.Objective                            `json:"objectives"`
-	KeyResults    map[collabwire.KeyResultID]collabwire.KeyResult                            `json:"key_results"`
-	GroupOrgLinks []collabwire.GroupOrgLink                                                  `json:"group_org_links"`
-	TodoLinks     []collabwire.CollabTodoLink                                                `json:"todo_links"`
+	SeqHighWater       uint64                                                                     `json:"seq_high_water,omitempty"`
+	Groups             map[collabwire.GroupID]collabwire.Group                                    `json:"groups"`
+	Members            map[collabwire.GroupID]map[collabwire.ParticipantID]collabwire.GroupMember `json:"members"`
+	Runs               map[collabwire.GroupRunID]collabwire.GroupRun                              `json:"runs"`
+	Messages           map[collabwire.GroupID][]collabwire.GroupMessage                           `json:"messages"`
+	TurnOutcomes       map[string]collabwire.SubmitTurnResult                                     `json:"turn_outcomes"`
+	ReadPositions      map[string]int64                                                           `json:"read_positions"`
+	OrgNodes           map[collabwire.OrgNodeID]collabwire.OrgNode                                `json:"org_nodes"`
+	Edges              map[collabwire.ReportingEdgeID]collabwire.ReportingEdge                    `json:"edges"`
+	Objectives         map[collabwire.ObjectiveID]collabwire.Objective                            `json:"objectives"`
+	KeyResults         map[collabwire.KeyResultID]collabwire.KeyResult                            `json:"key_results"`
+	GroupOrgLinks      []collabwire.GroupOrgLink                                                  `json:"group_org_links"`
+	TodoLinks          []collabwire.CollabTodoLink                                                `json:"todo_links"`
+	RevokedPermits     map[collabwire.GroupRunID]*collabwire.TurnPermit                           `json:"revoked_permits,omitempty"`
+	RevokedPermitOrder []collabwire.GroupRunID                                                    `json:"revoked_permit_order,omitempty"`
 }
 
 // MemoryStore is a concurrency-safe Store implementation with deep-copied records and optional atomic JSON file
 // persistence for crash/restart recovery tests and single-node operation.
 type MemoryStore struct {
-	mu       sync.RWMutex
-	filePath string
-	state    persistedSnapshot
+	mu          sync.RWMutex
+	filePath    string
+	state       persistedSnapshot
+	lastFlushed []byte
 }
 
 // NewMemoryStore constructs an empty in-memory Store.
@@ -116,6 +119,9 @@ func NewFileStore(path string) (*MemoryStore, error) {
 		}
 		ensureSnapshotMaps(&s.state)
 		s.state.SeqHighWater = scanSnapshotMaxSeq(s.state)
+		if encoded, err := json.Marshal(s.state); err == nil {
+			s.lastFlushed = encoded
+		}
 	}
 	return s, nil
 }
@@ -198,6 +204,12 @@ func scanSnapshotMaxSeq(snap persistedSnapshot) uint64 {
 	}
 	for _, link := range snap.TodoLinks {
 		consider(string(link.ID))
+	}
+	for runID, permit := range snap.RevokedPermits {
+		consider(string(runID))
+		if permit != nil {
+			consider(string(permit.TurnID))
+		}
 	}
 	return high
 }
@@ -302,24 +314,113 @@ func ensureSnapshotMaps(snap *persistedSnapshot) {
 	if snap.KeyResults == nil {
 		snap.KeyResults = map[collabwire.KeyResultID]collabwire.KeyResult{}
 	}
+	if snap.RevokedPermits == nil {
+		snap.RevokedPermits = map[collabwire.GroupRunID]*collabwire.TurnPermit{}
+	}
+}
+
+func (s *MemoryStore) restoreLocked() {
+	var restored persistedSnapshot
+	if len(s.lastFlushed) > 0 {
+		_ = json.Unmarshal(s.lastFlushed, &restored)
+	}
+	ensureSnapshotMaps(&restored)
+	s.state = restored
 }
 
 func (s *MemoryStore) flushLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		s.restoreLocked()
 		return err
 	}
 	raw, err := json.Marshal(s.state)
 	if err != nil {
+		s.restoreLocked()
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(s.filePath)+".*.tmp")
+	if err != nil {
+		s.restoreLocked()
 		return err
 	}
-	return os.Rename(tmp, s.filePath)
+	tmp := f.Name()
+	fail := func(err error) error {
+		_ = os.Remove(tmp)
+		s.restoreLocked()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		return fail(err)
+	}
+	if err := os.Rename(tmp, s.filePath); err != nil {
+		return fail(err)
+	}
+	s.lastFlushed = raw
+	return nil
+}
+
+func (s *MemoryStore) RecordRevokedPermit(_ context.Context, runID collabwire.GroupRunID, permit *collabwire.TurnPermit) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.state.RevokedPermits[runID]; !exists {
+		for len(s.state.RevokedPermitOrder) >= maxRevokedPermits {
+			evict := s.state.RevokedPermitOrder[0]
+			delete(s.state.RevokedPermits, evict)
+			s.state.RevokedPermitOrder[0] = ""
+			s.state.RevokedPermitOrder = s.state.RevokedPermitOrder[1:]
+		}
+		if cap(s.state.RevokedPermitOrder) > 2*maxRevokedPermits {
+			s.state.RevokedPermitOrder = slices.Clone(s.state.RevokedPermitOrder)
+		}
+		s.state.RevokedPermitOrder = append(s.state.RevokedPermitOrder, runID)
+	}
+	if permit == nil {
+		s.state.RevokedPermits[runID] = nil
+	} else {
+		cp := cloneViaJSON(*permit)
+		s.state.RevokedPermits[runID] = &cp
+		s.observeIDLocked(string(runID), string(cp.TurnID))
+	}
+	return s.flushLocked()
+}
+
+func (s *MemoryStore) LoadRevokedPermits(_ context.Context) (map[collabwire.GroupRunID]*collabwire.TurnPermit, []collabwire.GroupRunID, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries := make(map[collabwire.GroupRunID]*collabwire.TurnPermit, len(s.state.RevokedPermits))
+	for runID, permit := range s.state.RevokedPermits {
+		if permit == nil {
+			entries[runID] = nil
+			continue
+		}
+		cp := cloneViaJSON(*permit)
+		entries[runID] = &cp
+	}
+	order := slices.Clone(s.state.RevokedPermitOrder)
+	if len(order) == 0 && len(entries) > 0 {
+		order = make([]collabwire.GroupRunID, 0, len(entries))
+		for runID := range entries {
+			order = append(order, runID)
+		}
+		slices.Sort(order)
+	}
+	return entries, order, nil
 }
 
 func cloneViaJSON[T any](v T) T {

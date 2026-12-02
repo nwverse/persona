@@ -38,7 +38,11 @@ func (e planInvalid) Unwrap() error { return e.error }
 // itself from now on (scheduleGranting, #8045), each task's kind is added to that schedule's grant; never in the
 // health space.
 func (s *Service) startPlan(ctx context.Context, id string, edits []PlanTask, remember bool) (*TaskPlan, error) {
-	return s.startPlanWithRelease(ctx, id, edits, remember, nil)
+	return s.startPlanWithReleaseOptions(ctx, id, edits, remember, nil, planStartOptions{})
+}
+
+func (s *Service) startPlanWithOptions(ctx context.Context, id string, edits []PlanTask, remember bool, opts planStartOptions) (*TaskPlan, error) {
+	return s.startPlanWithReleaseOptions(ctx, id, edits, remember, nil, opts)
 }
 
 type automaticPlanRelease struct {
@@ -46,6 +50,10 @@ type automaticPlanRelease struct {
 }
 
 func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []PlanTask, remember bool, automatic *automaticPlanRelease) (_ *TaskPlan, err error) {
+	return s.startPlanWithReleaseOptions(ctx, id, edits, remember, automatic, planStartOptions{})
+}
+
+func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, edits []PlanTask, remember bool, automatic *automaticPlanRelease, opts planStartOptions) (_ *TaskPlan, err error) {
 	// An automatic start and a delayed tap must share one admission and its saved result.
 	s.tasks.planStarts.acquire(id)
 	defer s.tasks.planStarts.release(id)
@@ -56,7 +64,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	if err != nil {
 		return nil, err
 	}
-	if ownerStarts(ctx) && p.State == planStarted {
+	if ownerStarts(ctx) && (p.State == planStarted || p.State == planDismissed && p.Resolution == planResolutionCovered) {
 		return p, nil
 	}
 	from := p.State
@@ -90,19 +98,18 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 			applyPlanEdit(&p.Tasks[i], edits[i])
 		}
 	}
-	// A waiting card can gain a matching task or repository link after planning.
-	if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, p.Tasks, s.modelLedOrchestration(ctx)); err != nil {
-		return nil, planInvalid{err}
+	if settled, settledPlan, ovErr := s.resolvePlanStartOverlaps(ctx, p, from, retryVersion, opts); ovErr != nil {
+		return nil, ovErr
+	} else if settled {
+		admitted = true
+		return settledPlan, nil
 	}
+	rewriteSkippedIntraPlanDeps(p.Tasks)
 	for i := range p.Tasks {
+		if p.Tasks[i].Skipped {
+			continue
+		}
 		task := &p.Tasks[i]
-		var request *BriefRequest
-		if task.Brief != nil {
-			request = task.Brief.Request
-		}
-		if err := s.checkDispatchReuse(ctx, p.Conversation, *task, request); err != nil {
-			return nil, planInvalid{err}
-		}
 		task.CloseTabOnAccept = ownerStarts(ctx) && i < len(edits) && edits[i].CloseTabOnAccept
 		task.TerminalTarget, task.TerminalCleanup = taskTerminalTarget{}, ""
 		task.TerminalAuthorized = false
@@ -232,17 +239,28 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 	}
 	// Waiting cards may have changed, or gained a conflicting association, since planning.
-	if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, p.Tasks, s.modelLedOrchestration(ctx)); err != nil {
-		return nil, planInvalid{err}
+	if repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, nil, s.modelLedOrchestration(ctx)); repoErr != nil {
+		return nil, planInvalid{repoErr}
+	} else if len(repoConflicts) > 0 {
+		return nil, planInvalid{&planOverlapConflictsError{
+			plan:      s.planWithSpace(ctx, p),
+			conflicts: repoConflicts,
+		}}
 	}
 	// Recheck every explicit target before the plan changes state or any to-do/session is created.
 	for i := range p.Tasks {
+		if p.Tasks[i].Skipped {
+			continue
+		}
 		if err := s.enforcePlacementMachineVerdict(ctx, &p.Tasks[i], p.Tasks[i].Machine, true); err != nil {
 			return nil, err
 		}
 	}
 	p.State = planStarted
 	for i := range p.Tasks {
+		if p.Tasks[i].Skipped {
+			continue
+		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
 		// Remembered by startTaskAgent once admission fixed the folder that runs: its repository is the kind, never
 		// the one the plan was made from when the workspace is in another (#8259).
@@ -267,18 +285,23 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 		}
 		return nil, errPlanNotOpen
 	}
+	s.clearPlanOverlapCache(p.ID)
 	admitted = true
 	planOwners := map[string]Todo{}
 	planQueuedKeys := map[string]bool{}
 	pendingPlacementBatchSize := 0
 	for i := range p.Tasks {
-		if p.Tasks[i].Machine == "" && p.Tasks[i].RequestGate == "" {
+		if !p.Tasks[i].Skipped && p.Tasks[i].Machine == "" && p.Tasks[i].RequestGate == "" {
 			pendingPlacementBatchSize++
 		}
 	}
 	pendingPlacementBatchIdx := 0
+	var createdTodos []Todo
 	for i := range p.Tasks {
 		t := &p.Tasks[i]
+		if t.Skipped {
+			continue
+		}
 		s.refreshSoftInbox(ctx, t)
 		if t.InboxNotice != "" {
 			if _, err := s.appendFeedOnce(ctx, p.ID+fmt.Sprintf("-inbox-%d", i), p.Conversation, feedNotice, p.ID, noticeBody{Text: i18n.T(s.lang(ctx), "assistant-tasks.inbox_link_removed")}); err != nil {
@@ -431,12 +454,14 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 				s.failPlanSupervision(ctx, todo, t, err)
 				continue
 			}
+			todo = s.applyPlanTaskDue(ctx, todo, t, time.Now()) // every supervised task has a deadline (plan_due.go)
 		}
 		if err := s.queuePlanTodo(ctx, t); err != nil {
 			t.Error = err.Error()
 			s.releaseTakenTodo(firstNonEmpty(t.ReuseTodo, t.TodoID))
 			continue
 		}
+		createdTodos = append(createdTodos, todo)
 		if t.Parent != "" { // a task leader's worker: supervised by its leader's agent, with no conversation to show a card in
 			continue
 		}
@@ -470,7 +495,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	// before goroutines reach admitTaskWorkspace.
 	for i := range p.Tasks {
 		task := p.Tasks[i]
-		if task.TodoID == "" || task.Error != "" || task.Queue != nil || task.Workspace == nil ||
+		if task.Skipped || task.TodoID == "" || task.Error != "" || task.Queue != nil || task.Workspace == nil ||
 			task.Workspace.Mode != workspaceExisting || (task.WorkspaceInferred && !task.Workspace.Queue) || task.WorkspaceResolved == nil {
 			continue
 		}
@@ -482,7 +507,7 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	}
 	var queuedRecheck []workspaceTarget
 	for i := range p.Tasks {
-		if task := p.Tasks[i]; task.TodoID != "" && task.Error == "" {
+		if task := p.Tasks[i]; !task.Skipped && task.TodoID != "" && task.Error == "" {
 			if task.Queue != nil && task.Placement != nil {
 				s.savePlacement(ctx, task.Placement)
 			}
@@ -528,6 +553,10 @@ func (s *Service) startPlanWithRelease(ctx context.Context, id string, edits []P
 	for _, target := range queuedRecheck {
 		s.drainWorkspaceQueue(ctx, target.machine, target.path)
 	}
+	for _, created := range createdTodos {
+		s.reconcileOpenPlansForTodo(ctx, created)
+	}
+	s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
 	return p, nil
 }
 
@@ -809,10 +838,7 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 
 // sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
 func sessionNamesID(row proto.Session, id string) bool {
-	if row.SessionID == id {
-		return true
-	}
-	return slices.Contains(row.Aliases(), id)
+	return proto.SessionNamesID(row, id)
 }
 
 // otherTodoOwnsNamedSession reports whether an ACTIVE row id/alias the machine lists for a.SessionID is
@@ -1020,7 +1046,7 @@ func runtimeCanInterruptOnly(c proto.Session) bool {
 		c.Capabilities.Interrupt
 }
 
-// runtimeSessionBusy reports whether a runtime session has active or queued work that must be interrupted before
+// runtimeSessionBusy reports whether a session has active or queued work that must be interrupted before
 // releasing its to-do link.
 func runtimeSessionBusy(c proto.Session) bool {
 	return c.Status == proto.StatusWorking ||
@@ -1033,13 +1059,21 @@ func runtimeSessionBusy(c proto.Session) bool {
 		len(c.Queued) > 0
 }
 
+// After a pane is lost, an idle read-only session has nothing to stop (#19712).
+func uncontrollableIdleSession(c proto.Session) bool {
+	caps := c.Capabilities
+	return !c.Assistant && c.PaneID == "" && caps != nil &&
+		!caps.Send && !caps.Interrupt && !caps.Terminal && !caps.Attach &&
+		(caps.Close == nil || !*caps.Close) && !runtimeSessionBusy(c)
+}
+
 // stopContinuedAgent stops one active predecessor Agent during a task_plan(continues=...) handoff (#16231).
 // Terminal-backed Agents always use session.stop so their terminal pane stays open (#4754).
 // Non-terminal runtime sessions use their declared lifecycle control: session.close when Capabilities.Close is true
 // (e.g. native Antigravity companion, Paseo, Opencode companion, Grok, Orca, T3Code, Cindy, Pi Web), or
 // session.interrupt when Close is unavailable and Interrupt is true while busy (e.g. Antigravity Desktop, DSH,
-// Managed Agents, Opencode TUI). When an unlisted non-terminal session answers no_terminal to session.stop,
-// session.close is attempted only if the live session list confirmed no terminal pane exists for it.
+// Managed Agents, Opencode TUI). The legacy close fallback requires a successful list that shows no terminal
+// for the session. A listed idle read-only session needs no fallback.
 func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
 	targetID := a.SessionID
 	if listed && sess.SessionID != "" && (sess.PaneID != "" || runtimeCanClose(sess) || runtimeCanInterruptOnly(sess)) {
@@ -1060,6 +1094,7 @@ func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess prot
 		canFallbackClose := listErr == nil &&
 			!sess.Assistant &&
 			sess.PaneID == "" &&
+			!(listed && uncontrollableIdleSession(sess)) &&
 			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
 		if canFallbackClose && isNoTerminalStopError(err) {
 			return s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": targetID}, nil)
@@ -1180,6 +1215,10 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			err := s.stopContinuedAgent(ctx, a, target, listed, listErr)
 			switch {
 			case err == nil:
+				s.endSessionCards(a.MachineID, a.SessionID)
+			case listed && isNoTerminalStopError(err) && uncontrollableIdleSession(target):
+				s.logf("continues: agent %s/%s on to-do %s is read-only, has no terminal or launcher control, and is idle; treating it as stopped and releasing its link",
+					a.MachineID, a.SessionID, todo.ID)
 				s.endSessionCards(a.MachineID, a.SessionID)
 			case liveListed || !stopErrSaysSessionGone(err, a.SessionID):
 				// A session the list shows live, or any uncertain/refusal error, stays fail-closed: the handoff fails
@@ -1588,6 +1627,8 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if saveErr := s.patchPlanTask(linkCtx, planID, i, func(pt *PlanTask) {
 			if pt.TodoID == t.TodoID {
 				pt.Dispatch = t.Dispatch // the latest start's: a start on no tier clears an earlier one
+				pt.WorkspaceError = nil
+				pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 			}
 		}); saveErr != nil {
 			s.logf("task %s: record dispatch: %v", t.TodoID, saveErr)
@@ -2255,12 +2296,9 @@ func withoutWithdrawn(plans []*TaskPlan, events []db.WorkEvent) []*TaskPlan {
 			withdrawn[id] = true
 		}
 	}
-	if len(withdrawn) == 0 {
-		return plans
-	}
 	out := make([]*TaskPlan, 0, len(plans))
 	for _, p := range plans {
-		if !withdrawn[p.ID] {
+		if !withdrawn[p.ID] && p.Resolution != planResolutionCovered {
 			out = append(out, p)
 		}
 	}

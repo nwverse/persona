@@ -104,7 +104,8 @@ func validateBatchDecisionItems(raw []batchDecisionItem) ([]batchDecisionItem, e
 	seen := make(map[string]bool, len(raw))
 	out := make([]batchDecisionItem, 0, len(raw))
 	for i, it := range raw {
-		todoID := strings.TrimSpace(it.TodoID)
+		it = cleanBatchDecisionItem(it)
+		todoID := it.TodoID
 		if todoID == "" {
 			return nil, fmt.Errorf("items[%d]: todo_id cannot be empty", i)
 		}
@@ -112,26 +113,33 @@ func validateBatchDecisionItems(raw []batchDecisionItem) ([]batchDecisionItem, e
 			return nil, fmt.Errorf("items[%d]: duplicate todo_id %q", i, todoID)
 		}
 		seen[todoID] = true
-		option := strings.TrimSpace(it.Option)
-		reply := strings.TrimSpace(it.Reply)
-		if option == "" && reply == "" {
-			return nil, fmt.Errorf("items[%d]: option or reply must be specified", i)
+		if err := validateBatchDecisionReply(it); err != nil {
+			return nil, fmt.Errorf("items[%d]: %w", i, err)
 		}
-		if option != "" && reply != "" {
-			return nil, fmt.Errorf("items[%d]: specify either option or reply, not both", i)
-		}
-		if utf8.RuneCountInString(reply) > decisionTextMax {
-			return nil, fmt.Errorf("items[%d]: reply is longer than %d characters", i, decisionTextMax)
-		}
-		out = append(out, batchDecisionItem{
-			TodoID:          todoID,
-			Option:          option,
-			Reply:           reply,
-			ExpectedAskID:   strings.TrimSpace(it.ExpectedAskID),
-			ExpectedAskedAt: strings.TrimSpace(it.ExpectedAskedAt),
-		})
+		out = append(out, it)
 	}
 	return out, nil
+}
+
+func cleanBatchDecisionItem(it batchDecisionItem) batchDecisionItem {
+	it.TodoID = strings.TrimSpace(it.TodoID)
+	it.Option = strings.TrimSpace(it.Option)
+	it.Reply = strings.TrimSpace(it.Reply)
+	it.ExpectedAskID = strings.TrimSpace(it.ExpectedAskID)
+	it.ExpectedAskedAt = strings.TrimSpace(it.ExpectedAskedAt)
+	return it
+}
+
+func validateBatchDecisionReply(it batchDecisionItem) error {
+	switch {
+	case it.Option == "" && it.Reply == "":
+		return errors.New("option or reply must be specified")
+	case it.Option != "" && it.Reply != "":
+		return errors.New("specify either option or reply, not both")
+	case utf8.RuneCountInString(it.Reply) > decisionTextMax:
+		return fmt.Errorf("reply is longer than %d characters", decisionTextMax)
+	}
+	return nil
 }
 
 // errBatchDecisionIneligible is returned by a batchDecisionGuard when an item is not allowed
@@ -260,6 +268,11 @@ func batchDecisionCandidate(todo Todo, ask *todoAsk) bool {
 }
 
 func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) assistantwire.TodoDecisionGroupsResponse {
+	pending, titlesByID := s.pendingDecisionEntries(ctx, isExtension)
+	return s.groupPendingDecisions(ctx, pending, titlesByID, s.settings(ctx).todosV2On())
+}
+
+func (s *Service) pendingDecisionEntries(ctx context.Context, isExtension bool) ([]pendingDecisionEntry, map[string]string) {
 	s.todos.mu.RLock()
 	openTodos := make([]Todo, 0, len(s.todos.todos))
 	titlesByID := make(map[string]string, len(s.todos.todos))
@@ -301,7 +314,10 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) a
 		}
 		pending = filtered
 	}
+	return pending, titlesByID
+}
 
+func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDecisionEntry, titlesByID map[string]string, includeBlockers bool) assistantwire.TodoDecisionGroupsResponse {
 	if len(pending) == 0 {
 		return assistantwire.TodoDecisionGroupsResponse{Groups: []assistantwire.TodoDecisionGroup{}, TotalPending: 0}
 	}
@@ -312,7 +328,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) a
 	})
 
 	blockersByTodo := map[string][]db.TodoBlockerRow{}
-	if s.settings(ctx).todosV2On() {
+	if includeBlockers {
 		if bst := s.todoBlockerDB(); bst != nil {
 			if rows, err := bst.ListActiveTodoBlockers(ctx); err == nil {
 				for _, row := range rows {

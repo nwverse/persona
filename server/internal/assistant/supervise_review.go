@@ -312,7 +312,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				exempt.untouched = s.untouchedDispatch(ctx, t)
 			}
 			if exempt.untouched.SessionID == "" || s.taskCloseSnapshotErrorExcept(t, time.Now(), exempt) != nil {
-				return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, activityErr), taskCloseReviewGuidance(verdict))
+				return "", s.taskCloseToolError(ctx, activityErr, taskCloseReviewGuidance(verdict))
 			}
 		}
 	}
@@ -411,7 +411,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var priorReply *decisionAgentReply
 	reworkOverPre, _, _ := t.Supervision.reworkBlockedWithLimit(a.ReworkKind, modelLed, reworkCap)
 	mayRaiseDecision := verdict == reviewNeedsUser || verdict == reviewRework && decided && reworkOverPre
-	if mayRaiseDecision && scheduledCheckOf(ctx) == "" {
+	_, findingDrop := findingDropID(decision.Reason)
+	if mayRaiseDecision && !findingDrop && scheduledCheckOf(ctx) == "" {
 		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(
 			strings.TrimSpace(a.QuestionQuote),
 			strings.TrimSpace(a.Reason),
@@ -646,7 +647,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		closing.closed = closing.row != nil
 	}
 	if err != nil {
-		return "", s.taskCloseToolError(ctx, s.deferTaskReview(ctx, t.ID, err), taskCloseReviewGuidance(verdict))
+		return "", s.taskCloseToolError(ctx, err, taskCloseReviewGuidance(verdict))
 	}
 	if findingErr != nil {
 		return "", findingErr
@@ -1217,7 +1218,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			return nil, nil, db.ErrTodoNotFound
 		}
 		row = db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID,
-			ReopenedAt: t.ReopenedAt, Quiet: t.Quiet}
+			ReopenedAt: t.ReopenedAt}
 		reviewClose(&row, close.reason, close.accepted, now)
 		t.keepPlan(&row)
 	}
@@ -1263,13 +1264,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if before.failedStart() {
-			if p, _, err := s.currentPlanAssignment(ctx, before); err == nil {
-				s.tasks.planEdits.acquire(p.ID)
-				if current, err := s.loadPlan(ctx, p.ID); err == nil {
-					s.publishTaskPlan(ctx, current)
-				}
-				s.tasks.planEdits.release(p.ID)
-			}
+			s.republishTodoPlan(ctx, before)
 		}
 		s.afterReviewClose(ctx, before, row, close.accepted)
 	}, nil

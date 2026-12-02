@@ -18,12 +18,28 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+type logicalRefusalError struct {
+	code string
+	rpc  *rpc.Error
+}
+
+func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
+func (e *logicalRefusalError) Unwrap() error { return e.rpc }
+
+func isLogicalRefusal(err error, code string) bool {
+	var re *logicalRefusalError
+	return errors.As(err, &re) && re.code == code
+}
+
 func logicalRefusal(ctx context.Context, code string) error {
 	wire := CodeBadRequest
 	if code == "busy" {
 		wire = assistantwire.CodeConversationBusy
 	}
-	return &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)}
+	return &logicalRefusalError{
+		code: code,
+		rpc:  &rpc.Error{Code: wire, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: json.RawMessage(`{"delivered":"none"}`)},
+	}
 }
 
 // logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
@@ -76,6 +92,9 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 		}
 	}
 	ctx = context.WithValue(ctx, logicalSourceKey{}, true)
+	if err := s.checkRoutedWake(ctx, method); err != nil {
+		return nil, err
+	}
 	if d := s.physicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 			original.MachineID, original.Method, original.Params = machine, method, raw
@@ -385,6 +404,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			}
 			physical["history"] = active.SourceHistory
 		}
+		if err := s.checkRoutedWake(ctx, method); err != nil {
+			return err
+		}
 		if active.Ordinal > 1 && (logicalSendMethod(method) || method == assistantwire.DeviceAssistantAnswerAgain) {
 			marker, ok := s.store().(logicalSegmentInputStore)
 			if !ok {
@@ -459,6 +481,9 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 	params := maps.Clone(p)
 	delete(params, "supervision_instructions")
 	queued := logicalInput{Method: method, Params: params}
+	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
+		queued.Wake = &wake
+	}
 	if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 		original.Params, original.Fallback = nil, nil
 		original.Request = ""

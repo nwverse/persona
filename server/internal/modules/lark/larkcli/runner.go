@@ -618,41 +618,56 @@ func (r *Runner) GetChatAs(ctx context.Context, identity, chatID string) (Chat, 
 // explicitly reports a missing OAuth scope (never on generic forbidden or
 // not_found errors).
 func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string) (string, bool, error) {
+	msg, found, err := r.MessageAs(ctx, identity, messageID)
+	if err != nil || !found {
+		return "", false, err
+	}
+	return msg.ChatID, true, nil
+}
+
+// MessageAs looks up one message by ID via read-only `im +messages-mget` under
+// the explicit identity ("bot" or "user"). Returns (Message{}, false, nil) when
+// the command returned a valid response without messageID or explicitly reported
+// the message as not found.
+// Returns an error wrapping ErrMessageReadScopeMissing ONLY when Feishu/lark-cli
+// explicitly reports a missing OAuth scope (never on generic forbidden or
+// not_found errors).
+func (r *Runner) MessageAs(ctx context.Context, identity, messageID string) (Message, bool, error) {
 	if r == nil {
-		return "", false, &Error{Kind: KindNotInstalled}
+		return Message{}, false, &Error{Kind: KindNotInstalled}
 	}
 	if identity != "bot" && identity != "user" {
-		return "", false, ErrInvalidIdentity
+		return Message{}, false, ErrInvalidIdentity
 	}
 	if !ValidMessageID(messageID) {
-		return "", false, ErrInvalidMessageID
+		return Message{}, false, ErrInvalidMessageID
 	}
 	res, started, stdoutTruncated, err := r.runCommand(ctx, []string{"im", "+messages-mget", "--message-ids", messageID, "--no-reactions"}, outputJSON, identity, nil, true)
 	if err != nil {
 		if !started {
 			var cliErr *Error
 			if errors.As(err, &cliErr) && cliErr.Kind != KindOther {
-				return "", false, err
+				return Message{}, false, err
 			}
-			return "", false, cliError(KindOther, errors.New("could not start lark-cli"))
+			return Message{}, false, cliError(KindOther, errors.New("could not start lark-cli"))
 		}
 		if KindOf(err) == KindTimeout {
-			return "", false, err
+			return Message{}, false, err
 		}
 		notFound, cerr := classifyMessageLookupFailure(res)
 		if notFound {
-			return "", false, nil
+			return Message{}, false, nil
 		}
 		if cerr != nil {
 			if identity == "user" && signedOut(KindOf(cerr)) {
 				r.invalidateAuth()
 			}
-			return "", false, cerr
+			return Message{}, false, cerr
 		}
-		return "", false, cliError(KindOther, errors.New("message query failed"))
+		return Message{}, false, cliError(KindOther, errors.New("message query failed"))
 	}
 	if stdoutTruncated {
-		return "", false, cliError(KindOther, errors.New("message query output truncated"))
+		return Message{}, false, cliError(KindOther, errors.New("message query output truncated"))
 	}
 	out := bytes.TrimSpace(res.stdout)
 	var env struct {
@@ -661,21 +676,21 @@ func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string
 		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(out, &env); err != nil {
-		return "", false, cliError(KindOther, errors.New("invalid message JSON"))
+		return Message{}, false, cliError(KindOther, errors.New("invalid message JSON"))
 	}
 	code := parseErrorCode(env.Code)
 	if (env.OK != nil && !*env.OK) || (code != "" && code != "0") || hasJSONError(env.Error) {
 		notFound, cerr := classifyMessageLookupFailure(commandResult{stdout: out})
 		if notFound {
-			return "", false, nil
+			return Message{}, false, nil
 		}
 		if cerr != nil {
 			if identity == "user" && signedOut(KindOf(cerr)) {
 				r.invalidateAuth()
 			}
-			return "", false, cerr
+			return Message{}, false, cerr
 		}
-		return "", false, cliError(KindOther, errors.New("message query failed"))
+		return Message{}, false, cliError(KindOther, errors.New("message query failed"))
 	}
 	var page MessagePage
 	if err := decodeData(out, &page); err == nil {
@@ -683,28 +698,27 @@ func (r *Runner) MessageChatIDAs(ctx context.Context, identity, messageID string
 			if m.MessageID == messageID {
 				cid := strings.TrimSpace(m.ChatID)
 				if ValidChatID(cid) {
-					return cid, true, nil
+					m.ChatID = cid
+					return m, true, nil
 				}
 			}
 		}
 	}
 	var raw struct {
-		Items []struct {
-			MessageID string `json:"message_id"`
-			ChatID    string `json:"chat_id"`
-		} `json:"items"`
+		Items []Message `json:"items"`
 	}
 	if err := decodeData(out, &raw); err == nil {
 		for _, item := range raw.Items {
 			if item.MessageID == messageID {
 				cid := strings.TrimSpace(item.ChatID)
 				if ValidChatID(cid) {
-					return cid, true, nil
+					item.ChatID = cid
+					return item, true, nil
 				}
 			}
 		}
 	}
-	return "", false, nil
+	return Message{}, false, nil
 }
 
 // ListDirectChats lists the user's direct (p2p) chats, most recently active

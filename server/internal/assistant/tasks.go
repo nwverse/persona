@@ -92,7 +92,7 @@ type PlanTask struct {
 	Effort             string `json:"effort,omitempty"`
 	Speed              string `json:"speed,omitempty"`
 	Tier               string `json:"tier,omitempty"`
-	// Pool names an execution pool (execution_pools.go) that resolves the target machine and execution spec.
+	// Pool names an execution pool (internal/modules/execution-pools) that resolves the target machine and execution spec.
 	Pool       string `json:"pool,omitempty"`
 	Permission string `json:"permission,omitempty"`
 	// Dispatch is the hub's record of the candidate the tier gave the task's latest start (tier_pick.go, #14700):
@@ -156,9 +156,14 @@ type PlanTask struct {
 	Reroute *PlanReroute `json:"reroute,omitempty"`
 	// DoneWhen: what done means, criteria the supervisor checks before it accepts the work. ExpectMinutes is an optional
 	// override of the hub-selected estimate; EstimateSource records which automatic estimate the brief owns (#11685).
-	DoneWhen         []string              `json:"done_when,omitempty"`
-	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
-	EstimateSource   string                `json:"estimate_source,omitempty"`
+	DoneWhen       []string `json:"done_when,omitempty"`
+	ExpectMinutes  int      `json:"expect_minutes,omitempty"`
+	EstimateSource string   `json:"estimate_source,omitempty"`
+	// Due: the to-do's deadline as task_plan's due gave it (todo_create's forms, kept as a day or an RFC 3339 moment),
+	// and once the task started the deadline its to-do has; DueSource says whose it is (plan_due.go): "explicit" from
+	// due, "kept" from the reused to-do, "auto" from the estimate. DueSource is the hub's, never the tool call's.
+	Due              string                `json:"due,omitempty"`
+	DueSource        string                `json:"due_source,omitempty"`
 	EstimateEvidence *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
 	// EstimateCalibration is set only by task_plan and stored with the task.
 	// Direct owner starts and older plans have no calibration provenance.
@@ -224,10 +229,14 @@ type PlanTask struct {
 	// coded refusal when it was one (launcher_missing, claude_missing… with its details, as a session's
 	// start_error_code / start_error_args), for a card to offer its remedy (#1642). ErrorArgs' launcher is the launcher
 	// that start ran, added by the hub when the refusal does not name it, also with no code (ranLauncher, #10365).
-	TodoID    string            `json:"todo_id,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	ErrorCode string            `json:"error_code,omitempty"`
-	ErrorArgs map[string]string `json:"error_args,omitempty"`
+	TodoID string `json:"todo_id,omitempty"`
+	// CoveredBy and Skipped record when a planned task was skipped or automatically reconciled because existing work
+	// already covered it. Both are hub-owned; incoming tool arguments clear them.
+	CoveredBy *assistantwire.PlanTaskCoveredBy `json:"covered_by,omitempty"`
+	Skipped   bool                             `json:"skipped,omitempty"`
+	Error     string                           `json:"error,omitempty"`
+	ErrorCode string                           `json:"error_code,omitempty"`
+	ErrorArgs map[string]string                `json:"error_args,omitempty"`
 	// An automatic attempt stopped before admission. Persisted separately from the client task.
 	automaticStartFailed bool
 	// RetryWith: when its start failed because of its launcher on that computer, the other launchers there a retry may
@@ -322,8 +331,11 @@ type TaskPlan struct {
 	Conversation string     `json:"conversation"`
 	Tasks        []PlanTask `json:"tasks"`
 	State        string     `json:"state"` // planOpen, planStarted, planDismissed
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	// Resolution distinguishes why a dismissed plan closed ("" for owner dismiss/withdraw; "covered" when every task
+	// was automatically reconciled against confirmed existing work). Derived from tasks when loaded.
+	Resolution string    `json:"resolution,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 	// Suggestion: the owner started this kind of task three times; the open plan's card offers to start it directly
 	// from now on (rule_suggest.go, #4929). Filled in where the apps read the plan, never kept with it.
 	Suggestion *proto.RuleSuggestion `json:"suggestion,omitempty"`
@@ -333,10 +345,23 @@ type TaskPlan struct {
 }
 
 const (
-	planOpen      = "open"
-	planStarted   = "started"
-	planDismissed = "dismissed"
+	planOpen              = "open"
+	planStarted           = "started"
+	planDismissed         = "dismissed"
+	planResolutionCovered = "covered"
 )
+
+func planResolution(p *TaskPlan) string {
+	if p == nil || p.State != planDismissed || len(p.Tasks) == 0 {
+		return ""
+	}
+	for _, t := range p.Tasks {
+		if t.CoveredBy == nil || !t.CoveredBy.Auto {
+			return ""
+		}
+	}
+	return planResolutionCovered
+}
 
 // FeedItem is the conversation feed item shared by live events and feed reads.
 type FeedItem = assistantwire.FeedItem
@@ -346,7 +371,7 @@ const (
 	feedTask     = "task"     // ref: the todo id; body: taskCardBody, a wake for a task that did not start its Agent (taskCard)
 	feedAnswered = "answered" // ref: the todo id; body: answeredBody (answered.go)
 	feedReceipt  = "receipt"  // ref: the todo id; body: title, state, summary, pr, machine
-	feedRouted   = "routed"   // ref: the todo id; body: text, interrupted (agent_interrupt stopped its turn first), from
+	feedRouted   = "routed"   // ref: the todo id; body: text, interrupted (agent_interrupt stopped its turn first), from, relay, answer
 	feedReport   = "report"   // ref: the todo id; body: reportBody (a supervised task's agent reported, agent_control.go)
 	feedMessage  = "message"  // ref: the inbox item id; body: MessageCard (a message about a task, with its draft reply)
 )
@@ -448,6 +473,10 @@ type tasksState struct {
 	quiet quietTurns
 	// dirMeta: short-TTL, bounded, singleflight cache for immutable directory/repo identity RPCs during task placement and start.
 	dirMeta taskDirRPCCache
+	// todoVersion increments when to-dos or agent links mutate so per-conversation async overlap refreshes dedupe cleanly.
+	todoVersion    uint64
+	overlapCache   map[string]planOverlapCache
+	overlapRefresh map[string]uint64
 }
 
 func newTasksState() tasksState {
@@ -456,6 +485,8 @@ func newTasksState() tasksState {
 		outcomes: map[string]time.Time{}, reusing: map[string]bool{}, taking: map[string]*taskStart{}, sendsOut: map[[2]string]*sendsOut{},
 		workspaceDispatching: map[string]bool{},
 		sendsRetryAfter:      sendsRetryEvery,
+		overlapCache:         map[string]planOverlapCache{},
+		overlapRefresh:       map[string]uint64{},
 		turns: turnsState{again: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
 			retry:   map[turnRecoveryKey]turnRetry{},
 			judging: map[string]int{}, closed: map[SessionRef]turnLook{}}}
@@ -559,6 +590,7 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 			p.Tasks[i].automaticStartFailed = task.AutomaticStartFailed
 		}
 	}
+	p.Resolution = planResolution(p)
 	return p
 }
 
@@ -1324,8 +1356,10 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		var in struct {
-			Tasks    []PlanTask `json:"tasks"`
-			Remember bool       `json:"remember"`
+			Tasks               []PlanTask `json:"tasks"`
+			Remember            bool       `json:"remember"`
+			SkipIndices         []int      `json:"skip_indices"`
+			AllowOverlapIndices []int      `json:"allow_overlap_indices"`
 			// ScheduleGrant: let the scheduled task whose round made this plan start these kinds by itself (#8045).
 			ScheduleGrant bool `json:"schedule_grant"`
 		}
@@ -1339,12 +1373,15 @@ func (s *Service) taskRoutes() {
 		if in.ScheduleGrant {
 			ctx = scheduleGranting(ctx)
 		}
-		p, err := s.startPlan(ctx, r.PathValue("id"), in.Tasks, in.Remember)
+		p, err := s.startPlanWithOptions(ctx, r.PathValue("id"), in.Tasks, in.Remember, planStartOptionsFromInput(in.SkipIndices, in.AllowOverlapIndices))
 		if err != nil {
 			s.writePlanStartErr(w, r, err)
 			return
 		}
 		out := map[string]any{"plan": s.planWithSpace(r.Context(), p)}
+		if p.State == planDismissed && p.Resolution == planResolutionCovered {
+			out["auto_covered"] = true
+		}
 		if warnings := placementSchedulerWarnings(p.Tasks); len(warnings) > 0 {
 			out["warnings"] = warnings
 		}
@@ -1370,7 +1407,7 @@ func (s *Service) taskRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
-	s.handle("POST /api/v1/todos/{id}/retry", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot start tasks"))
 			return
@@ -1400,7 +1437,7 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 		}
 	})
-	s.handle("POST /api/v1/todos/{id}/start/answer", s.postTaskStartAnswer) // the startup question its start stopped on (start_answer.go)
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/start/answer", assistantwire.RouteTaskStartAnswer, s.postTaskStartAnswer)
 	s.handle("GET /api/v1/assistant/conversations/{id}/feed", func(w http.ResponseWriter, r *http.Request) {
 		var since time.Time
 		if s := r.URL.Query().Get("since"); s != "" {

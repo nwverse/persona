@@ -9,6 +9,7 @@ import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct PhoneInboxSources {
@@ -18,6 +19,7 @@ export struct PhoneInboxSources {
   @Event onWeb:(address:string)=>void=(_address:string):void=>{};
   @Local private graph:InboxSourcesGraph=new InboxSourcesGraph();
   @Local private showingDetails:boolean=false;
+  @Local private env: NativeEnvironment = nativeEnvironment;
   private owner:string='';
   private removeListener:(()=>void)|undefined=undefined;
   private refreshTimer:number=-1;
@@ -95,11 +97,15 @@ export struct PhoneInboxSources {
   @Builder sourceRow(source:Record<string,Object>) {
     Button({type:ButtonType.Normal}) {
       Row({space:8}) {
-        Text(this.readName(source)).fontSize(13).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.secondary)
-        Text(Wire.text(source,'name')).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1)
-        if (Wire.text(Wire.object(source,'badge'),'text')) Text(Wire.text(Wire.object(source,'badge'),'text')).fontSize(13).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.secondary)
+        Text(this.readName(source)).fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+        Text(Wire.text(source,'name')).fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).layoutWeight(1)
+        if (Wire.text(Wire.object(source,'badge'),'text')) Text(Wire.text(Wire.object(source,'badge'),'text'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         ForEach(['inbox','kb'],(key:string)=>{
-          SymbolGlyph(key==='inbox' ? Symbols.inbox : Symbols.folder).fontSize('15vp')
+          SymbolGlyph(key==='inbox' ? Symbols.inbox : Symbols.folder).fontSize(Tokens.cappedFontVp('secondary', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([Wire.bool(source,'reading') ? Colors.link : Colors.secondary]).opacity(this.graph.destinations(source).includes(key) ? 1 : 0).accessibilityLevel('no')
         },(key:string)=>key)
       }.width('100%')
@@ -109,26 +115,38 @@ export struct PhoneInboxSources {
   }
   @Builder graphGroup(group:InboxSourceGroup) {
     Column({space:4}) {
-      Text(Wire.text(group.entry,'name')+'  '+String(group.sources.length)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+      Text(Wire.text(group.entry,'name')+'  '+String(group.sources.length)).fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.ink)
         .width('100%').padding({left:12,top:12,right:12})
       ForEach(group.sources,(source:Record<string,Object>)=>{this.sourceRow(source)},(source:Record<string,Object>)=>Wire.text(source,'id'))
     }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
   }
   @Builder graphContent() {
     if (!Object.keys(this.graph.data).length && this.graph.loading) LoadingProgress().width(32).height(32)
-    else if (this.graph.error) Button(tr('retry')).accessibilityDescription(tr(this.graph.error)).onClick(()=>this.graph.load(this.model)).id('graph.retry')
+    else if (this.graph.error) Button(tr('retry'))
+      .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .constraintSize({minHeight:Tokens.controlBar}).accessibilityDescription(tr(this.graph.error)).onClick(()=>this.graph.load(this.model)).id('graph.retry')
     else if (!this.visibleSourceCount('all')) Column({space:8}) {
-      Text(tr('phone_sources_empty')).fontSize(20).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
-      Text(tr('phone_sources_empty_hint')).fontSize(15).fontColor(Colors.secondary).textAlign(TextAlign.Center)
+      Text(tr('phone_sources_empty')).fontSize(Tokens.typeSize('pageTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.typeMaxScale('pageTitle')).fontWeight(600).fontColor(Colors.ink)
+      Text(tr('phone_sources_empty_hint')).fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).textAlign(TextAlign.Center)
     }.width('100%').padding(20).id('graph.empty')
     else Scroll() {
       Column({space:12}) {
-        Text(tr('phone_sources_graph_hint')).fontSize(15).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.secondary)
+        Text(tr('phone_sources_graph_hint')).fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
         Scroll() {
           Row({space:8}) {
             ForEach(['all','inbox','kb','idle'],(key:string)=>{
-              Button(this.filterTitle(key)+' '+String(this.visibleSourceCount(key)),{type:ButtonType.Capsule})
-                .fontSize(14).fontColor(this.graph.filter===key ? Colors.onAction : Colors.ink)
+              Button({type:ButtonType.Capsule}) {
+                Text(this.filterTitle(key)+' '+String(this.visibleSourceCount(key)))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals)
+                  .fontColor(this.graph.filter===key ? Colors.onAction : Colors.ink)
+              }
+                .constraintSize({minHeight:Tokens.controlBar})
+                .padding({left:Tokens.spaceM,right:Tokens.spaceM})
                 .backgroundColor(this.graph.filter===key ? Colors.action : Colors.surface).accessibilitySelected(this.graph.filter===key)
                 .onClick(()=>{this.graph.filter=key;}).id('graph.filter.'+key)
             },(key:string)=>key)
@@ -149,23 +167,32 @@ export struct PhoneInboxSources {
   @Builder details() {
     Scroll() {
       Column({space:12}) {
-        Text(Wire.text(this.picked,'name')).fontSize(22).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+        Text(Wire.text(this.picked,'name')).fontSize(Tokens.typeSize('pageTitle', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('pageTitle')).maxFontScale(Tokens.typeMaxScale('pageTitle')).fontWeight(600).fontColor(Colors.ink)
         Text([Wire.text(this.extensionFor(this.picked),'name'),this.readName(this.picked),this.destinations(this.picked)].filter((v:string)=>!!v).join(' › '))
-          .fontSize(17).fontColor(Colors.ink)
-        if (Wire.text(this.picked,'line')) Text(Wire.text(this.picked,'line')).fontSize(15).fontColor(Colors.secondary)
-        if (this.duplicateName()) Text(tr('phone_sources_duplicate').replace('{name}',this.duplicateName())).fontSize(15).fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
+        if (Wire.text(this.picked,'line')) Text(Wire.text(this.picked,'line'))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
+        if (this.duplicateName()) Text(tr('phone_sources_duplicate').replace('{name}',this.duplicateName()))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink)
         if (inboxSourcesLink(Wire.text(this.picked,'ask'))?.kind==='ask' && this.sourceEntryAllowed(this.picked)) Button(tr('phone_sources_ask')).width('100%')
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .constraintSize({minHeight:Tokens.controlBar})
           .onClick(()=>{const frame=this.navigation.current();const ask=Wire.text(this.picked,'ask');this.showingDetails=false;if(frame)this.openAddress(frame,ask);}).id('graph.ask')
-        Button(tr('phone_sources_open')).width('100%').onClick(()=>{
-          const state=Wire.text(this.picked,'state'),frame=this.navigation.current();this.showingDetails=false;
-          if (frame && this.current(frame)) this.navigation.push(state,Wire.text(this.picked,'name'));
-        }).id('graph.open')
+        Button(tr('phone_sources_open')).width('100%')
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .constraintSize({minHeight:Tokens.controlBar})
+          .onClick(()=>{
+            const state=Wire.text(this.picked,'state'),frame=this.navigation.current();this.showingDetails=false;
+            if (frame && this.current(frame)) this.navigation.push(state,Wire.text(this.picked,'name'));
+          }).id('graph.open')
       }.width('100%').alignItems(HorizontalAlign.Start).padding(20)
     }.width('100%')
   }
   build() {
     Column() {
-      if (!this.model.connected || !this.model.features.includes('inbox_sources')) Text(tr('extension_ui_offline')).fontColor(Colors.secondary)
+      if (!this.model.connected || !this.model.features.includes('inbox_sources')) Text(tr('extension_ui_offline'))
+        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
       else ForEach(this.navigation.frames.slice(-1),(frame:InboxSourcesFrame)=>{
         if (frame.graph) this.graphContent()
         else ExtensionPage({model:this.model,extensionId:subscriptionsPageId,uiId:subscriptionsPageUI,state:frame.state,context:this.pageContext,

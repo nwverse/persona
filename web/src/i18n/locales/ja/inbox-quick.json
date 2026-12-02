@@ -10,7 +10,7 @@
   "more_agents": "その他…",
   "target_label": "任せる相手：{target}",
   "hand_to": "{target}に任せる",
-  "one_tap_hint": "タップですぐ任せます。5 秒以内なら取り消せます",
+  "quick_actions": "AI に任せるクイック操作",
   "field_placeholder": "AIへの指示…",
   "field_label": "AIへの指示",
   "handing": "{target}に任せます：{what}…",

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,7 +14,7 @@ import (
 var agyProcLocksPath = "/proc/locks"
 
 // agyPresenceLocks reads the process's open files from /proc.
-func agyPresenceLocks(pid int) string {
+func agyPresenceLocks(_ context.Context, pid int) string {
 	dir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
 	entries, err := os.ReadDir(dir)
 	if err != nil {

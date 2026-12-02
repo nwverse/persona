@@ -63,9 +63,12 @@ func historyReasonText(l i18n.Lang, r historyReason) string {
 	if r.Text != "" && i18n.Has(key+"_text") { // the same reason, with a person's or the source's own words
 		key += "_text"
 	}
-	args := i18n.Args{"text": r.Text}
+	args := i18n.Args{}
 	for k, v := range r.Args {
 		args[k] = v
+	}
+	if r.Text != "" || args["text"] == nil {
+		args["text"] = r.Text
 	}
 	return i18n.T(l, key, args)
 }

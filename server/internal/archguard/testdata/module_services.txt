@@ -25,6 +25,7 @@ health (test) internal/db
 # "PR 5 has landed", lists them).
 recording internal/kb
 #
-# The knowledge pages' module imports the connectors' older chat history into the knowledge base and marks a day's
-# lines by the sent ledger: it writes and reads the knowledge base (kb.Engine, kb.Selection), the core's memory (#14407).
+# The knowledge pages' module imports the connectors' older chat history into the knowledge base: it writes and reads
+# the knowledge base (kb.Engine, kb.Selection), the core's memory (#14407). The marks of a day's lines by the sent
+# ledger are the core's (#16266).
 knowledge-ui internal/kb

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -20,7 +21,6 @@ type kbImportProviderReadFixture struct {
 	calls        int
 	binding      assistantwire.KBImportProvider
 	onCheckpoint func()
-	day          func(assistantwire.KBDayParams) assistantwire.KBDayResult
 }
 
 func (f *kbImportProviderReadFixture) ProviderCheckpoint(_ *kb.Engine, _ *assistantwire.KBHistory, binding assistantwire.KBImportProvider, _ string, _ time.Time) (wire.KBImportCheckpointResult, bool) {
@@ -29,10 +29,6 @@ func (f *kbImportProviderReadFixture) ProviderCheckpoint(_ *kb.Engine, _ *assist
 		f.onCheckpoint()
 	}
 	return wire.KBImportCheckpointResult{State: "running", Approval: "approved", Read: 10, Written: 7}, binding == f.binding
-}
-
-func (f *kbImportProviderReadFixture) Day(_ context.Context, _ *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return f.day(p), nil
 }
 
 func requireKBProviderRPCError(t *testing.T, result any, err error, code, message string) {
@@ -67,14 +63,27 @@ func TestKBProviderRPCStrictParams(t *testing.T) {
 func TestKBProviderReadRPC(t *testing.T) {
 	ctx := context.Background()
 	f := newFakeHub()
-	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+	ledger := &kbSentLedgerStore{kbStore: newKBStore()}
+	s := kbServiceOn(t, f, ledger, t.TempDir(), nil)
 	b := assistantwire.KBImportProvider{Extension: "knowledge-provider", StorageID: "old-install", InstalledAt: time.Date(2026, 11, 1, 12, 1, 2, 123000, time.UTC), Connector: "example", SourceID: "account-chat", FiledAs: "archive"}
 	enabled := func() *KBSettings {
 		return &KBSettings{ImportProvider: &b, History: &assistantwire.KBHistory{Enabled: true, Sources: []assistantwire.KBHistorySource{{Name: b.Connector.String()}}}}
 	}
 	set := func(cfg *KBSettings) { f.mu.Lock(); f.hello.KB = cfg; f.mu.Unlock() }
 	set(enabled())
-	kbEng(t, s)
+	e := kbEng(t, s)
+	// The bound chat's archive: two of the owner's lines, the second sent from Persona and since recalled.
+	chat := &kb.Chat{ID: kb.ChatID(b.FiledAs, string(b.SourceID)), Source: b.FiledAs, SourceID: string(b.SourceID), Connector: b.Connector.String(), Name: "Example"}
+	if err := e.Store.PutChat(chat); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 1, 12, 0, 0, 0, e.Store.Zone())
+	// i18n-ignore: the archive's canonical owner label
+	owner := "我"
+	if err := e.Store.AppendMessages(chat, []kb.Line{{At: at, Sender: owner, Text: "private other person"}, {At: at.Add(time.Minute), Sender: owner, Text: "private archived text"}}); err != nil {
+		t.Fatal(err)
+	}
+	ledger.rows = []db.SentAsUser{{ID: 99, At: at.Add(time.Minute), Connector: b.Connector.String(), Target: json.RawMessage(`{"chat":"account-chat"}`), Text: "private archived text", RecalledAt: &b.InstalledAt}}
 	layer := &kbImportProviderReadFixture{Layer: s.ui, binding: b}
 	s.ui = layer
 	caller := assistantwire.KBProviderRequest{Extension: b.Extension, StorageID: b.StorageID, InstalledAt: b.InstalledAt.Format(time.RFC3339Nano)}
@@ -155,18 +164,10 @@ func TestKBProviderReadRPC(t *testing.T) {
 
 	const query = `{"approval":"approved","day":"2026-11-01"}`
 	deny(t, markers, caller, `{"approval":"superseded","day":"2026-11-01"}`)
-	layer.day = func(assistantwire.KBDayParams) assistantwire.KBDayResult {
-		return assistantwire.KBDayResult{SentOrigin: "unavailable"}
-	}
+	ledger.fail = true
 	out, err := call(t, markers, caller, query)
 	requireKBProviderRPCError(t, out, err, "unavailable", "sent markers unavailable")
-	archive := func(q assistantwire.KBDayParams) assistantwire.KBDayResult {
-		if q.ID.String() != kb.ChatID(b.FiledAs, string(b.SourceID)) || q.Day != "2026-11-01" {
-			t.Fatalf("archive lookup %+v", q)
-		}
-		return assistantwire.KBDayResult{SentOrigin: "available", Messages: []kb.DayMessage{{N: 2, Text: "private other person"}, {N: 3, SentBy: "assistant", SentLedgerID: 99, Text: "private archived text", RecalledAt: &b.InstalledAt}}}
-	}
-	layer.day = archive
+	ledger.fail = false
 	result, err = call(t, markers, caller, query)
 	if err != nil {
 		t.Fatal(err)
@@ -175,16 +176,16 @@ func TestKBProviderReadRPC(t *testing.T) {
 		t.Fatalf("sent markers result type %T", result)
 	}
 	got, err = json.Marshal(result)
-	if err != nil || string(got) != fmt.Sprintf(`{"markers":[{"n":3,"sent_by":"assistant","recalled_at":%q}]}`, caller.InstalledAt) {
+	if err != nil || string(got) != fmt.Sprintf(`{"markers":[{"n":4,"sent_by":"assistant","recalled_at":%q}]}`, caller.InstalledAt) {
 		t.Fatalf("marker payload %s (%v)", got, err)
 	}
-	layer.day = func(q assistantwire.KBDayParams) assistantwire.KBDayResult {
+	// The binding moves to another chat while the ledger is read.
+	ledger.onRead = func() {
 		other := b
 		other.SourceID = "another-account-chat"
 		cfg := enabled()
 		cfg.ImportProvider = &other
 		set(cfg)
-		return archive(q)
 	}
 	deny(t, markers, caller, query)
 }

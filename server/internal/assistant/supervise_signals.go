@@ -109,6 +109,7 @@ type mergeTrainTurnWake struct {
 type superviseSignal struct {
 	WorkerSet       string `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
 	Todo, Kind, Key string
+	TaskResultID    string `json:"task_result_id,omitempty"`
 	// Handoff is an idle-shaped report that an owner's decision or review rework did not reach the agent.
 	// It is not a turn-end stop, so a native wakeup must not defer it.
 	Handoff bool
@@ -1022,7 +1023,7 @@ func (s *Service) superviseTimings() superviseTimings {
 }
 
 func superviseGatherAt(g superviseSignal, gather time.Duration) time.Time {
-	if g.Kind == sigIdle && g.Handoff {
+	if g.Kind == sigIdle && g.Handoff || g.TaskResultID != "" {
 		return g.At
 	}
 	return g.At.Add(gather)
@@ -1083,6 +1084,10 @@ func (s *Service) signalReplacing(old *superviseSignal, g superviseSignal) bool 
 		g.At = time.Now()
 	}
 	s.restoreSupervisePending(context.Background())
+	g, allowed := s.taskResultReviewSignal(context.Background(), g)
+	if !allowed {
+		return false
+	}
 	b := &s.supervise
 	if turnSignalKind(g) && !g.Handoff && s.turnSignalled(g) {
 		// How its turn ended was told already, by this manager or by the one before a restart (task_turns.go).
@@ -1505,6 +1510,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.askTick(now)                 // cards held past their time go up a rung (ask_route.go)
 	s.handOverUnreviewed(ctx, now) // a review a side conversation left waiting goes to the main one's follow-up (side_handover.go)
 	routed := s.routedSessions()
+	escalated := s.escalatedUserSessions()
 	s.pruneTurns(ctx) // the turns' ledger: read before the first signal (what was told before a restart is not told again), closed tasks off it
 	s.recoverTaskInboxEvents(ctx)
 	// Only the open tasks: everything below passes the finished ones by, and there can be thousands of them.
@@ -1540,7 +1546,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			// A legacy completion judged while no main existed deliberately stayed unjudged. Once main is configured,
 			// recover that exact ledger turn instead of leaving it outside every future supervised sweep (#5732).
 			if _, reporting := s.reporterOf(ctx, t.Origin); reporting {
-				if e, ok := s.turnOf(ctx, t.ID); ok && e.State == turnDone && e.Judged == nil {
+				if e, ok := s.turnOf(ctx, t.ID); ok && e.State == turnDone && !e.settled() {
 					s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
 				}
 				continue
@@ -1613,8 +1619,8 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 					continue
 				}
 			}
-			if g.Kind == sigNeedsYou && routed[[2]string{g.Machine, g.Session}] {
-				continue // its card is with the supervisor as an ask already
+			if g.Kind == sigNeedsYou && (routed[[2]string{g.Machine, g.Session}] || escalated[[2]string{g.Machine, g.Session}]) {
+				continue // its card is with the supervisor as an ask or already escalated to the user
 			}
 			s.signal(g)
 		}

@@ -492,9 +492,13 @@ func (s *session) maybePrepare(c *conn) {
 		return
 	}
 	s.mu.Lock()
+	if s.prepared == c {
+		s.mu.Unlock()
+		return
+	}
 	s.prepared = c
 	s.mu.Unlock()
-	go func() {
+	if !s.m.spawn(func() {
 		ctx, cancel := context.WithTimeout(s.m.ctx, prepareTimeout)
 		defer cancel()
 		_, err := s.m.Call(ctx, s.udid, opMountDDI, json.RawMessage(`{}`))
@@ -520,7 +524,13 @@ func (s *session) maybePrepare(c *conn) {
 		default:
 			s.m.logf("iphone %s: mounting the developer disk image again: %v", short(s.udid), err)
 		}
-	}()
+	}) {
+		s.mu.Lock()
+		if s.prepared == c {
+			s.prepared = nil
+		}
+		s.mu.Unlock()
+	}
 }
 
 // prepareAgain are the failures of an automatic mount that can clear by themselves, so the link's next health check

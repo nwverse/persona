@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,51 @@ func TestMain(m *testing.M) {
 			return extension.InitializeResult{Protocol: 9, ID: "demo", Version: "1.0.0"}, nil
 		}
 		_ = peer.Serve(context.Background(), os.Stdin)
+	case "badproto_exit":
+		sc := bufio.NewScanner(os.Stdin)
+		if sc.Scan() {
+			var req struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(sc.Bytes(), &req)
+			_, _ = os.Stdout.WriteString(`{"event":"demo.init_notice","params":{}}` + "\n")
+			waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
+			reply, _ := json.Marshal(map[string]any{
+				"id":    req.ID,
+				"error": map[string]any{"code": extension.CodeWrongProtocol, "message": "need newer host protocol"},
+			})
+			_, _ = os.Stdout.Write(append(reply, '\n'))
+		}
+		os.Exit(1)
+	case "rpc_final_burst":
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+				continue
+			}
+			switch req.Method {
+			case extension.MInitialize:
+				reply, _ := json.Marshal(map[string]any{
+					"id":     req.ID,
+					"result": extension.InitializeResult{Protocol: extension.Protocol, ID: "demo", Version: "1.0.0"},
+				})
+				_, _ = os.Stdout.Write(append(reply, '\n'))
+			case "demo.burstAndExit":
+				_, _ = os.Stdout.WriteString(`{"event":"demo.slow_first","params":{}}` + "\n")
+				waitGate(os.Getenv("HOST_TEST_GATE_ADDR"))
+				reply, _ := json.Marshal(map[string]any{
+					"id":     req.ID,
+					"result": "final-ok",
+				})
+				_, _ = os.Stdout.Write(append(reply, '\n'))
+				_, _ = os.Stdout.WriteString(`{"event":"demo.last_event","params":{"done":true}}` + "\n")
+				os.Exit(0)
+			}
+		}
 	case "quit": // a program that ends by itself as soon as it starts
 		os.Exit(3)
 	case "lastwords": // a program that says why it is dying right before it exits, like a panic
