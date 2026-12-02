@@ -1,8 +1,10 @@
 """Serving evidence uses VCS settings and exact installed web artifact receipts."""
+import http.client
 import importlib.util
 from pathlib import Path
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -156,6 +158,96 @@ class ServingReceiptTests(unittest.TestCase):
                     with self.assertRaises((SystemExit, ValueError, RuntimeError)):
                         action.main()
             self.assertEqual(calls, [])
+
+    def test_verify_retries_on_transient_http_client_exceptions(self):
+        attempts = [0]
+        flags = "binary: go1.24.0\n\tbuild\tvcs.revision=" + COMMIT + "\n\tbuild\tvcs.modified=false\n"
+
+        def fake_status():
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise http.client.IncompleteRead(b'{"version":')
+            if attempts[0] == 2:
+                raise http.client.BadStatusLine("HTTP/1.1 ")
+            return {"version": "v0.4.0-1-gaaaaaaa-1", "build": 1, "channel": "release", "state": "confirmed", "confirmed": True}
+
+        def fake_check_output(cmd, **kwargs):
+            if cmd[-2:] == ["switch", "--status"]:
+                return "active slot a pid 4321\n"
+            if cmd[:2] == ["go", "version"]:
+                return flags
+            raise AssertionError(cmd)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(action, "state_root", return_value=root), \
+                    patch.object(action, "expected_version", return_value="v0.4.0-1-gaaaaaaa"), \
+                    patch.object(action, "status", side_effect=fake_status), \
+                    patch.object(action.subprocess, "check_output", side_effect=fake_check_output), \
+                    patch.object(Path, "read_bytes", return_value=b"identical-binary"), \
+                    patch.object(action.time, "sleep", lambda _: None):
+                evidence = action.verify(COMMIT, root)
+        self.assertEqual(attempts[0], 3)
+        self.assertIs(evidence["confirmed"], True)
+        self.assertEqual(evidence["serving_pid"], 4321)
+
+    def test_notify_and_deploy_evidence_writes_are_private_durable_and_clean_on_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence_dir = root / "evidence"
+            evidence_dir.mkdir()
+            evidence = evidence_dir / "evidence.json"
+            evidence.write_text('{"old": true}\n', encoding="utf-8")
+
+            worktree = root / "worktree"
+            installed = root / "installed"
+            (worktree / "web/dist").mkdir(parents=True)
+            (installed / "web").mkdir(parents=True)
+            (worktree / "web/dist/index.html").write_text("bundle", encoding="utf-8")
+            (installed / "web/index.html").write_text("bundle", encoding="utf-8")
+
+            cases = [
+                ("notify", ["hub_action.py", "notify", "--title", "Release", "--message", "done",
+                            "--evidence", str(evidence)]),
+                ("deploy", ["hub_action.py", "deploy", "--commit", COMMIT, "--worktree", str(worktree),
+                            "--machine", "hub", "--evidence", str(evidence)]),
+            ]
+            for label, argv in cases:
+                with self.subTest(action=label):
+                    evidence.write_text('{"old": true}\n', encoding="utf-8")
+                    with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                            patch.object(sys, "argv", argv), \
+                            patch.object(action, "state_root", return_value=installed), \
+                            patch.object(action, "api", return_value={"sent": True}), \
+                            patch.object(action.subprocess, "call", return_value=0), \
+                            patch.object(action, "verify", return_value={"commit": COMMIT, "confirmed": True}), \
+                            patch.object(action.os, "replace", side_effect=OSError("replace failed")), \
+                            patch.object(Path, "replace", side_effect=OSError("replace failed")):
+                        with self.assertRaises(OSError):
+                            action.main()
+                    self.assertEqual(json.loads(evidence.read_text(encoding="utf-8")), {"old": True})
+                    self.assertEqual([p.name for p in evidence_dir.iterdir()], ["evidence.json"],
+                                     f"{label} leaked temporary evidence files on replace failure")
+
+                    fsync_modes = []
+                    real_fsync = action.os.fsync
+
+                    def spy_fsync(fd):
+                        fsync_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+                        return real_fsync(fd)
+
+                    with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                            patch.object(sys, "argv", argv), \
+                            patch.object(action, "state_root", return_value=installed), \
+                            patch.object(action, "api", return_value={"sent": True}), \
+                            patch.object(action.subprocess, "call", return_value=0), \
+                            patch.object(action, "verify", return_value={"commit": COMMIT, "confirmed": True}), \
+                            patch.object(action.os, "fsync", side_effect=spy_fsync):
+                        rc = action.main()
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(fsync_modes, [0o600], f"{label} must fsync a 0600 temp file before replacing")
+                    self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+                    self.assertEqual([p.name for p in evidence_dir.iterdir()], ["evidence.json"])
 
 
 if __name__ == "__main__":

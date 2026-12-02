@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/managerupdate"
@@ -110,28 +111,21 @@ func (e *env) runManager(ctx context.Context, build update.Build, dir string) er
 	out := e.stdout
 	env := os.Environ()      // as it started: RunManager points PERSONA_HOME at dir
 	hostDataDir := dataDir() // host's ~/.persona captured before RunManager redirects PERSONA_HOME to dir
-	c, err := assistant.ReadManagerConfig(dir)
-	if err != nil {
-		return ConfigError{err} // restarting cannot fix it (the service's unit does not, exit 2)
-	}
-	// Its own Postgres comes up with it (started again after a reboot; made here when install did not).
-	if _, err := e.ownDatabase(ctx, dir, c); err != nil {
-		return err
-	}
-	dir, err = filepath.Abs(dir)
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
 	err = managerupdate.RunDevelopment(ctx, dir, build, out, func(ctx context.Context) error {
 		return e.runBoundManager(ctx, build, dir, hostDataDir, env, out)
 	})
-	if errors.Is(err, managerupdate.ErrReloadLauncher) && !managerupdate.IsUpdateWorker(dir, build) {
+	worker := managerupdate.IsUpdateWorker(dir, build)
+	if errors.Is(err, managerupdate.ErrReloadLauncher) && !worker {
 		if shouldWatchBinary(e.getenv) {
 			return nil // the supervisor starts the installed launcher again
 		}
 		return reexec(env)
 	}
-	return err
+	return managerDatabaseStartError(err)
 }
 
 func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, hostDataDir string, env []string, out io.Writer) error {
@@ -151,7 +145,10 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		watch.hostDataDir = hostDataDir
 	}
 	for {
-		before, _ := assistant.ReadManagerConfig(dir)
+		before, err := assistant.ReadManagerConfig(dir)
+		if err != nil {
+			return ConfigError{err} // the service needs a valid binding
+		}
 		run, stop := context.WithCancel(ctx)
 		var idle atomic.Pointer[assistant.Idle]
 		var pendingFn atomic.Pointer[func(bool)]
@@ -180,10 +177,27 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		} else {
 			close(watched)
 		}
-		err := runManagerWith(run, build, dir, assistant.MainHooks{
-			HostDataDir: hostDataDir,
-			Ready:       func(p assistant.Idle) { idle.Store(&p) },
-			HubVersion:  watch.setHubVersion,
+		var acknowledgeStop func() error
+		var stopErr error
+		err = runManagerWith(run, build, dir, assistant.MainHooks{
+			PrepareDatabase: func(ctx context.Context, dir string, c *assistant.ManagerConfig) error {
+				controlled, err := managerupdate.AdmitManagerStartup(ctx, dir, build, c.DatabaseURL)
+				if err != nil {
+					return err
+				}
+				if controlled {
+					return checkManagerDatabase(ctx, dir, c.DatabaseURL, e.l())
+				}
+				_, err = e.prepareDatabase(ctx, dir, c)
+				return err
+			},
+			BeforeDatabaseClose: func(database *db.DB) {
+				acknowledgeStop, stopErr = managerupdate.ObserveManagerShutdown(dir, build, database)
+			},
+			HostDataDir:          hostDataDir,
+			Ready:                func(p assistant.Idle) { idle.Store(&p) },
+			HubVersion:           watch.setHubVersion,
+			PreferManagerPackage: watch.setPreferPackage,
 			PendingRestart: func(fn func(bool)) {
 				pendingFn.Store(&fn)
 				if pendingState.Load() {
@@ -193,6 +207,12 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		})
 		stop()
 		<-watched
+		if stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		if acknowledgeStop != nil && (err == nil || errors.Is(err, context.Canceled)) {
+			return errors.Join(err, acknowledgeStop())
+		}
 		if renew.Load() && ctx.Err() == nil {
 			if worker && watch.prepareExitForNew(ctx) {
 				return managerupdate.ErrReloadLauncher

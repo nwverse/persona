@@ -157,10 +157,11 @@ func (c *Connector) startDevice(ctx context.Context) (connectorwire.Prompt, erro
 	}
 	p := devicePending{code: r.DeviceCode, userCode: r.UserCode, uri: r.VerificationURI, interval: max(r.Interval, 5),
 		expires: time.Now().Add(time.Duration(r.ExpiresIn) * time.Second)}
+	prompt := p.prompt("")
 	c.mu.Lock()
 	c.pending = &p
 	c.mu.Unlock()
-	return p.prompt(""), nil
+	return prompt, nil
 }
 
 // pollDevice asks GitHub once whether the user has entered the code; the same step while not yet.
@@ -187,12 +188,16 @@ func (c *Connector) pollDevice(ctx context.Context) (connectorwire.Prompt, error
 	switch {
 	case r.AccessToken != "":
 	case r.Error == "authorization_pending":
-		return p.prompt(""), nil
+		c.mu.Lock()
+		prompt := p.prompt("")
+		c.mu.Unlock()
+		return prompt, nil
 	case r.Error == "slow_down":
 		c.mu.Lock()
 		p.interval = max(r.Interval, p.interval+5)
+		prompt := p.prompt("")
 		c.mu.Unlock()
-		return p.prompt(""), nil
+		return prompt, nil
 	case r.Error == "expired_token":
 		return c.restartDevice(ctx, "验证码过期了，换了一个新的")
 	case r.Error == "access_denied":

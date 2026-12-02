@@ -67,6 +67,7 @@ func builtinJoins() http.Handler {
 // keys as they were, 0600. Another manager's code, a hub that still starts the built-in manager, a refusal from far
 // away: configuration errors, nothing written.
 func TestJoinBuiltin(t *testing.T) {
+	assumeManagerDatabaseCompatible(t)
 	home := isolate(t)
 	data := filepath.Join(home, ".persona")
 	srv := builtinHub(t)

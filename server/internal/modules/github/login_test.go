@@ -271,3 +271,62 @@ func TestDeviceLoginNetworkFailure(t *testing.T) {
 		}
 	}
 }
+
+// Concurrent device-login polls receiving slow_down and authorization_pending must not race on pending.interval.
+func TestPollDeviceConcurrentIntervalRace(t *testing.T) {
+	ctx := context.Background()
+	const workers = 8
+	var (
+		mu       sync.Mutex
+		n        int
+		released = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/device/code":
+			_, _ = w.Write([]byte(`{"device_code":"dc1","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}`))
+		case "/login/oauth/access_token":
+			mu.Lock()
+			n++
+			idx := n
+			ch := released
+			if n == workers {
+				close(released)
+			}
+			mu.Unlock()
+			<-ch
+			if idx%2 == 0 {
+				_, _ = w.Write([]byte(`{"error":"slow_down","interval":10}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Config{}, "", nil)
+	c.web, c.api = srv.URL, srv.URL
+	c.UseSecrets(&memSecrets{})
+	if _, err := c.LoginStep(ctx, "", nil); err != nil {
+		t.Fatalf("start device: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, err := c.LoginStep(ctx, "device", nil)
+			if err != nil {
+				t.Errorf("poll device: %v", err)
+				return
+			}
+			if p.Step != "device" || p.Interval < 5 {
+				t.Errorf("unexpected prompt: %+v", p)
+			}
+		}()
+	}
+	wg.Wait()
+}

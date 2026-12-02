@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hubedge"
@@ -17,6 +18,28 @@ import (
 )
 
 var hubCutoverRegistry = installupgrade.HubMigrationRegistry
+
+var publishedManagerPredecessor = sync.OnceValue(func() int64 {
+	raw, err := installupgrade.PublishedHubPolicy()
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	policy, err := installupgrade.ParseHubPolicy(raw)
+	if err != nil {
+		return 0
+	}
+	_, from := policy.MigrationGenerations()
+	return from
+})
+
+// Independent Managers follow a confirmed package and supervise their own database cutover. Their machines
+// cannot be prerequisites for clearing the Hub's pending switch and authorizing that package.
+func (u *updater) controlledConfirmationMachines(online []string) []string {
+	return slices.DeleteFunc(online, func(machine string) bool {
+		owner := u.h.machineOwner(machine)
+		return owner != devicesOwner && owner != unknownMachineOwner
+	})
+}
 
 func (u *updater) loadStartupConfig() (*Config, error) {
 	if u.controlledBoot != nil {

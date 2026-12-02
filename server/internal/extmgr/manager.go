@@ -177,6 +177,7 @@ type Manager struct {
 	githubExt        githubExtREST
 	media            mediaCache
 	avatars          *remoteimage.Fetcher // the avatars route's (avatars.go)
+	mapTiles         *mapTiles            // the map tiles routes' (map_tiles.go)
 	recalls          recallLocks
 	extensions       *extensions
 	hostCLIMu        sync.Mutex
@@ -278,6 +279,7 @@ func New(opts Options) *Manager {
 	h.extTokens.dropped = h.tellHubDropped
 	h.droppedWait = time.Second
 	h.avatars = newAvatars(cfg.dir, h.avatarDoH, opts.Logf)
+	h.mapTiles = newMapTiles(cfg, h.avatarDoH, opts.Logf)
 	return h
 }
 
