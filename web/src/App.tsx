@@ -91,7 +91,8 @@ connectModuleHub(getState, subscribe);
 // first screen for nothing. Its chunk (and its words, the login namespace) loads when it is drawn.
 const Login = lazyPage(() => import("./views/Login").then((m) => m.Login));
 // the folded sidebar unfolding over the page while the pointer rests on the rail (views/SidebarPeek.tsx)
-const SidebarPeek = lazyPage(() => import("./views/SidebarPeek").then((m) => m.default), { idle: true });
+// (fetched when a pointer first comes onto the rail, which a peek has to rest on anyway; the idle tier has no room)
+const SidebarPeek = lazyPage(() => import("./views/SidebarPeek").then((m) => m.default));
 const AgentsView = lazyPage(() => import("./views/agents/AgentsView").then((m) => m.AgentsView), { routes: ["agents"] });
 const AgentArchives = lazyPage(() => import("./views/agents/AgentArchives").then((m) => m.AgentArchives), { routes: ["agent-archives"] });
 const CompareRuns = lazyPage(() => import("./views/CompareRuns").then((m) => m.CompareRuns), { routes: ["compare"] });
@@ -806,9 +807,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
           </div>
         )}
         {rail && peek && !sidebarAnimating && (
-          <SidebarPeek onClose={(muted) => { peekMuted.current = muted; setPeek(false); }}>
-            <Sidebar route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
-          </SidebarPeek>
+          <Suspense fallback={null}>
+            <SidebarPeek onClose={(muted) => { peekMuted.current = muted; setPeek(false); }}>
+              <Sidebar route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+            </SidebarPeek>
+          </Suspense>
         )}
         {!narrow && !rail && sidebarShown(layout) && <SidebarResize column={sidebarId} />}
       </div>
