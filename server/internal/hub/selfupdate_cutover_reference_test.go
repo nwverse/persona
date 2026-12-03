@@ -100,7 +100,7 @@ func runCutoverFixture() (int, bool) {
 		}
 		state := installState(filepath.Dir(os.Args[2]))
 		err = update.Watch(ctx, &http.Client{Timeout: time.Second}, p, os.Args[2], time.Now().Add(30*time.Second),
-			100*time.Millisecond, func() error {
+			100*time.Millisecond, func() error { return state.CheckRollback(p.ControlledAttempt) }, func() error {
 				return state.RollbackPrograms(p.ControlledAttempt, func() error { return update.RestoreAll(p) })
 			},
 			func() error { return errors.New("the candidate failed to confirm in the reference drill") })
