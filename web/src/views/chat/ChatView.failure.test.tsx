@@ -377,7 +377,7 @@ describe("the working chat's outgoing queue", () => {
     expect(rows()).toHaveLength(1);
     expect(rows()[0].textContent).toContain(text);
     expect(host.querySelector('[data-user-bubble]')).toBeNull();
-    await open({ ...captured.session!, state: "blocked", status: "blocked" });
+    await open({ ...captured.session!, state: "needs_you", status: "blocked" });
     expect(rows()).toHaveLength(1); // Queue acceptance does not become delivery when the current turn blocks.
     await pushQueue([text]);
     expect(rows()).toHaveLength(1);

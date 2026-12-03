@@ -106,6 +106,9 @@ A successful send can carry `queued: true`; move that input into the existing qu
 bubble. Rebuild external Codex queues from their persistent home on each inventory pass, retaining duplicates and
 order. A failed read is not consumption. Explicitly disable queue editing and send-now when the native integration
 only supports enqueueing; absent capabilities can enable legacy client defaults.
+A bounded history-scan fallback must retain the last confirmed native queue and explicit unsupported queue-control
+flags. Rebuilding only identity/live status makes exact-session reloads intermittently erase pending input even
+though Codex still persists it. A successful inventory read, not an unavailable home, clears consumed input.
 
 ## A held Codex rollout needs its engine's pane identity (#17406)
 
