@@ -22,7 +22,7 @@ type larkFlow struct {
 	call     bool     // lark-cli's own call (or ssh's, read remotely): its words reach no other program
 	filter   bool     // an output filter: it prints what it is given or told, and runs none of it
 	program  bool     // anything else: a program that may run a file
-	inline   bool     // inline Python that starts, evaluates and loads nothing, pickle included (inertPythonCode)
+	inline   bool     // inline Python that starts, evaluates and loads nothing, pickle included (inertPythonCode), with no shell expansion in its words
 	opaque   bool     // a program whose code the command does not show (a script, a shell reading its input)
 	writes   bool     // it writes a file
 	notes    []string // the notes it writes (larkNoteFile): run only by a program that names them (#8148)

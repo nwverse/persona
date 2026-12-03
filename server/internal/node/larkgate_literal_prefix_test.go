@@ -616,6 +616,13 @@ func TestLarkLiteralFileOutput(t *testing.T) {
 		{"redirected fetch loaded by inline lua stays blocked", batch + "\nlua -e 'dofile(\"/tmp/example/one.json\")'", 1},
 		{"redirected fetch required by inline node stays blocked", batch + "\nnode -e 'require(\"/tmp/example/one.json\")'", 1},
 		{"redirected fetch run by inline perl do stays blocked", batch + "\nperl -e 'do \"/tmp/example/one.json\"'", 1},
+		// The shell fills in inline code from a variable or a command at run time: the words show none of it.
+		{"script written then inline python from a variable stays blocked", "echo 'lark-cli im +messages-send --text hi' > /tmp/example/x.sh; python3 -c \"$CODE\"", 1},
+		{"script written then inline python from a braced variable stays blocked", "echo 'lark-cli im +messages-send --text hi' > /tmp/example/x.sh; python3 -c \"import json; ${CODE}\"", 1},
+		{"script written then inline python from a command stays blocked", "echo 'lark-cli im +messages-send --text hi' > /tmp/example/x.sh; python3 -c \"$(cat /tmp/example/payload)\"", 1},
+		{"script written then inline python from backquotes stays blocked", "echo 'lark-cli im +messages-send --text hi' > /tmp/example/x.sh; python3 -c \"`cat /tmp/example/payload`\"", 1},
+		{"redirected fetch then inline python from a variable stays blocked", batch + "\npython3 -c \"$CODE\"", 1},
+		{"redirected fetch then inline python from a command stays blocked", batch + "\npython3 -c \"$(cat /tmp/example/payload)\"", 1},
 		{"eval with a literal redirect stays blocked", bind + `eval "$PAYLOAD" > /tmp/example/one.json; ` + fetch, 1},
 		{"rm with a literal redirect still clears the binding", bind + "rm -f /tmp/example/a > /tmp/example/out.json; " + fetch, 1},
 		{"assignment with a literal redirect stays blocked", bind + "X=1 > /tmp/example/one.json; " + fetch, 1},
