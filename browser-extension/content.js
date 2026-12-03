@@ -678,8 +678,12 @@
       commentInput.focus();
     } catch (err) {
       sending = false;
-      preserveOpId = true;
-      errorBox.textContent = msg("errorSendFailed", [err?.message || "Unexpected error"]);
+      const invalidated = contextInvalidated() ||
+        /context invalidated|extension context/i.test(err?.message || "");
+      preserveOpId = !invalidated;
+      errorBox.textContent = invalidated
+        ? msg("errorContextInvalidated")
+        : msg("errorSendFailed", [err?.message || "Unexpected error"]);
       errorBox.hidden = false;
       sendBtn.disabled = false;
       sendBtn.textContent = msg("popoverRetry");

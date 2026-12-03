@@ -271,10 +271,17 @@ function createTestHubServer() {
         return;
       }
       const body = await readBody(req);
+      // Mirror server/internal/hub/clientops.go: X-Persona-Op-Id must be a bare UUID;
+      // the earlier mock accepted "bext-<uuid>" and missed the real-hub 400 bug.
+      const opIdHeader = req.headers["x-persona-op-id"] || "";
+      if (opIdHeader && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(opIdHeader)) {
+        sendJson(res, 400, { code: "invalid_op_id", error: "operation id must be a UUID" });
+        return;
+      }
       receivedMessages.push({
         text: body.text,
         clientMsgId: body.client_msg_id,
-        opId: req.headers["x-persona-op-id"] || "",
+        opId: opIdHeader,
         client: req.headers["x-persona-client"] || "",
         token: auth.replace(/^Bearer /, ""),
       });
