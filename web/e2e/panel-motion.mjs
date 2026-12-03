@@ -31,6 +31,8 @@ async function measure(page, act) {
     window.__restoreAnimate = () => { Element.prototype.animate = animate; };
     Element.prototype.animate = function (frames, options) {
       const a = animate.call(this, frames, options);
+      // a busy mark turning for good (a spinner) is not a panel's motion
+      if (a.effect.getTiming().iterations === Infinity) return a;
       const entry = { a, start: null, duration: Number(a.effect.getTiming().duration), props: [...new Set((Array.isArray(frames) ? frames : [frames]).flatMap((f) => Object.keys(f).filter((k) => !["offset", "easing", "composite"].includes(k))))] };
       created.push(entry);
       return a;
@@ -54,6 +56,9 @@ async function measure(page, act) {
     const gaps = [];
     for (let i = 1; i < frames.length; i++) if (frames[i] > start && frames[i - 1] < end) gaps.push(frames[i] - frames[i - 1]);
     const aside = document.querySelector("[data-side-panel], [data-session-overview]");
+    const column = document.querySelector("[data-sidebar-column]");
+    // the sidebar at rest: its column has its own width again, nothing of the motion left on it or the shell
+    const sidebarHeld = Boolean(column?.style.width || column?.style.overflow || document.querySelector("[data-app-shell]")?.hasAttribute("data-sidebar-animating"));
     const stillMoved = window.__motion.filter(({ a }) => a.playState === "running" || a.playState === "paused").length;
     return {
       animations: window.__motion.length,
@@ -63,6 +68,7 @@ async function measure(page, act) {
       over: gaps.filter((g) => g > 20).length,
       floating: aside ? getComputedStyle(aside).position === "absolute" : null,
       stillMoved,
+      sidebarHeld,
       started: live.length,
     };
   });
@@ -85,12 +91,20 @@ for (const rate of rates) {
     await cdp.send("Emulation.setCPUThrottlingRate", { rate });
     const files = () => page.getByRole("button", { name: "Files", exact: true }).first().click();
     const overview = () => page.getByRole("button", { name: "Session overview", exact: true }).first().click();
-    for (const [label, act, open] of [["files open", files, true], ["files close", files, false], ["overview open", overview, true], ["overview close", overview, false]]) {
+    // the pointer comes over the sidebar before it presses the button: that loads the fold's motion
+    const fold = async () => {
+      await page.hover("[data-sidebar-column]");
+      await page.waitForTimeout(400);
+      await page.getByRole("button", { name: "Collapse sidebar", exact: true }).first().click();
+    };
+    const unfold = () => page.getByRole("button", { name: "Expand sidebar", exact: true }).first().click();
+    for (const [label, act, open] of [["files open", files, true], ["files close", files, false], ["overview open", overview, true], ["overview close", overview, false], ["sidebar fold", fold, null], ["sidebar unfold", unfold, null]]) {
       const r = await measure(page, act);
       if (!r.started) failures.push(`${label} run ${run}: nothing moved`);
-      console.log(`cpu×${rate} run ${run} ${label}: ${r.started}/${r.animations} animations of ${r.props.join("+")} over ${r.ms} ms; main thread meanwhile worst ${r.worst} ms, ${r.over} frames over 20 ms; at rest ${open ? (r.floating ? "FLOATING" : "in the page") : "gone"}, ${r.stillMoved} still moving`);
+      console.log(`cpu×${rate} run ${run} ${label}: ${r.started}/${r.animations} animations of ${r.props.join("+")} over ${r.ms} ms; main thread meanwhile worst ${r.worst} ms, ${r.over} frames over 20 ms; at rest ${open === null ? (r.sidebarHeld ? "HELD" : "sidebar laid out") : open ? (r.floating ? "FLOATING" : "in the page") : "gone"}, ${r.stillMoved} still moving`);
       if (r.props.some((p) => !["transform", "opacity"].includes(p))) failures.push(`${label}: animated ${r.props}`);
       if (open && r.floating !== false) failures.push(`${label}: panel not back in the page's flow`);
+      if (r.sidebarHeld) failures.push(`${label}: the sidebar column still held at rest`);
       if (r.stillMoved) failures.push(`${label}: ${r.stillMoved} elements still moving at rest`);
       if (rate === 1) worst.set(label, [...(worst.get(label) ?? []), r.worst]);
     }
