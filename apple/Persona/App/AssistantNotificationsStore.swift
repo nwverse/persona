@@ -4,7 +4,8 @@ import Observation
 import PersonaWire
 
 /// In-app assistant notifications backed by `GET /api/v1/assistant/notifications`, live `assistant_notifications`
-/// WebSocket invalidations, and `POST /api/v1/assistant/notifications/{id}/ack`.
+/// and `push_grading` WebSocket invalidations, `POST /api/v1/assistant/notifications/{id}/ack`, and (when
+/// Low-Distraction Mode is enabled) today's hub-intercepted pushes from `GET /api/v1/push/intercepts`.
 ///
 /// Pre-computes filtered lists and counts on every change (P4) and retains existing entries during reloads so the
 /// unread badge never flickers between 0 and N.
@@ -15,6 +16,7 @@ import PersonaWire
 
     private(set) var group: String?
     private(set) var state = LoadState.idle
+    private(set) var lowDistractionEnabled = false
     private(set) var entries: [AssistantNotificationEntry] = []
     private(set) var unhandledEntries: [AssistantNotificationEntry] = []
     private(set) var handledEntries: [AssistantNotificationEntry] = []
@@ -25,7 +27,11 @@ import PersonaWire
     private(set) var errorMessage: String?
 
     @ObservationIgnored private let deps: AssistantDeps
+    @ObservationIgnored private let knownTodoIDs: @MainActor () -> Set<String>
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let calendar: Calendar
     @ObservationIgnored private var records: [AssistantNotification] = []
+    @ObservationIgnored private var intercepts: [PushIntercept] = []
     @ObservationIgnored private var manager: String?
     @ObservationIgnored private var defaultManager: String?
     @ObservationIgnored private var defaultMachineID: String?
@@ -35,8 +41,14 @@ import PersonaWire
     @ObservationIgnored private var inFlight = false
     @ObservationIgnored private var pendingReload = false
 
-    init(deps: AssistantDeps) {
+    init(deps: AssistantDeps,
+         knownTodoIDs: @escaping @MainActor () -> Set<String> = { Set(TasksStore.shared.todos.keys) },
+         now: @escaping () -> Date = { .now },
+         calendar: Calendar = .current) {
         self.deps = deps
+        self.knownTodoIDs = knownTodoIDs
+        self.now = now
+        self.calendar = calendar
     }
 
     @discardableResult
@@ -53,24 +65,26 @@ import PersonaWire
         let changed = reset || group != self.group || (!resolvedDefault && manager != self.manager) || !sameAuthority
         let machineChanged = defaultMachineID != self.defaultMachineID
         self.defaultMachineID = defaultMachineID
+        self.group = group
+        self.manager = manager
+        self.defaultManager = defaultManager
+        authority = next
         if changed {
             scope += 1
             readID += 1
             inFlight = false
             pendingReload = false
             records = []
+            intercepts = []
+            lowDistractionEnabled = false
             busyIDs = []
             errorMessage = nil
             isRefreshing = false
-            applyRecords([])
+            applyRecords()
             state = .idle
-        } else if machineChanged, !records.isEmpty {
-            applyRecords(records)
+        } else if machineChanged, (!records.isEmpty || !intercepts.isEmpty) {
+            applyRecords()
         }
-        self.group = group
-        self.manager = manager
-        self.defaultManager = defaultManager
-        authority = next
         return changed
     }
 
@@ -87,6 +101,42 @@ import PersonaWire
             return
         }
         await load()
+    }
+
+    /// Reacts to `push_grading` WebSocket events and Settings › Notifications › Low-Distraction Mode toggles.
+    func handlePushGradingChanged(enabled: Bool) {
+        Task { await handlePushGradingChangedAndWait(enabled: enabled) }
+    }
+
+    func handlePushGradingChangedAndWait(enabled: Bool) async {
+        if lowDistractionEnabled != enabled {
+            lowDistractionEnabled = enabled
+            if !enabled {
+                intercepts = []
+                applyRecords()
+            }
+        }
+        if inFlight {
+            pendingReload = true
+            return
+        }
+        await load()
+    }
+
+    /// Re-resolves typed to-do destinations once `TasksStore` finishes loading to-dos.
+    func refreshDestinations() {
+        guard lowDistractionEnabled, !intercepts.isEmpty else { return }
+        applyRecords()
+    }
+
+    /// Keeps hub-only intercepted pushes (e.g. finished agents) fresh while Low-Distraction Mode is on and the
+    /// assistant tab is visible, matching the previous `PushInterceptsModel` cadence without polling when off.
+    func pollWhileLowDistraction() async {
+        while !Task.isCancelled && lowDistractionEnabled {
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled, lowDistractionEnabled else { break }
+            await load()
+        }
     }
 
     func refresh() {
@@ -111,23 +161,62 @@ import PersonaWire
                 }
             }
         }
-        do {
-            let response = try await api.assistantNotifications(limit: limit)
-            guard current(owner, api), ticket == readID else { return }
+
+        async let notificationsResult: Result<AssistantNotificationsResponse, Error> = {
+            do { return .success(try await api.assistantNotifications(limit: limit)) } catch { return .failure(error) }
+        }()
+        async let lnModeResult: Result<LnModeResponse, Error> = {
+            do { return .success(try await api.pushLnMode()) } catch { return .failure(error) }
+        }()
+
+        let (notifRes, modeRes) = await (notificationsResult, lnModeResult)
+        guard current(owner, api), ticket == readID else { return }
+
+        var nextLnEnabled = lowDistractionEnabled
+        switch modeRes {
+        case .success(let mode):
+            nextLnEnabled = mode.enabled
+        case .failure(let error):
+            if error is CancellationError { return }
+            if isUnsupportedHub(error) { nextLnEnabled = false }
+        }
+
+        var nextIntercepts: [PushIntercept] = nextLnEnabled ? intercepts : []
+        if nextLnEnabled {
+            do {
+                let response = try await api.pushIntercepts()
+                guard current(owner, api), ticket == readID else { return }
+                nextIntercepts = response.intercepts
+            } catch is CancellationError {
+                return
+            } catch {
+                guard current(owner, api), ticket == readID else { return }
+                if isUnsupportedHub(error) {
+                    nextLnEnabled = false
+                    nextIntercepts = []
+                }
+                // Transient intercept read failure retains previous intercepts so the unread count does not flicker.
+            }
+        }
+
+        lowDistractionEnabled = nextLnEnabled
+        intercepts = nextIntercepts
+
+        switch notifRes {
+        case .success(let response):
             records = response.notifications
-            applyRecords(records)
+            applyRecords()
             errorMessage = nil
             state = .ready
-        } catch is CancellationError {
-            return
-        } catch {
-            guard current(owner, api), ticket == readID else { return }
+        case .failure(let error):
+            if error is CancellationError { return }
             if isUnsupportedHub(error) {
                 records = []
-                applyRecords([])
+                applyRecords()
                 errorMessage = nil
-                state = .unsupported
+                state = nextLnEnabled ? .ready : .unsupported
             } else {
+                applyRecords()
                 errorMessage = error.localizedDescription
                 if state != .ready { state = .failed }
             }
@@ -144,7 +233,7 @@ import PersonaWire
         var optimistic = previous
         optimistic.ack = AssistantNotificationAck(state: nextState, at: handled ? Date.now.formatted(.iso8601) : nil)
         records[index] = optimistic
-        applyRecords(records)
+        applyRecords()
         defer {
             if owner == scope { busyIDs.remove(id) }
         }
@@ -153,13 +242,13 @@ import PersonaWire
             guard current(owner, api) else { return }
             if let updated = response.notification, let currentIndex = records.firstIndex(where: { $0.id == id }) {
                 records[currentIndex] = updated
-                applyRecords(records)
+                applyRecords()
             }
         } catch {
             guard current(owner, api) else { return }
             if let currentIndex = records.firstIndex(where: { $0.id == id }) {
                 records[currentIndex] = previous
-                applyRecords(records)
+                applyRecords()
             }
             deps.toast(Toast(String(localized: "Couldn't update notification. [Notifications]"), style: .error))
         }
@@ -205,8 +294,18 @@ import PersonaWire
         return apiError.status == 404 || apiError.status == 405
     }
 
-    private func applyRecords(_ list: [AssistantNotification]) {
-        let built = AssistantNotificationsLogic.entries(from: list, defaultMachineID: defaultMachineID)
+    private func applyRecords() {
+        let built = AssistantNotificationsLogic.merge(
+            notifications: records,
+            intercepts: intercepts,
+            includeIntercepts: lowDistractionEnabled,
+            now: now(),
+            calendar: calendar,
+            defaultMachineID: defaultMachineID,
+            knownTodoIDs: knownTodoIDs(),
+            shownManager: manager,
+            defaultManager: defaultManager
+        )
         let unhandled = built.filter { !$0.isHandled }
         let handled = built.filter(\.isHandled)
         if entries != built { entries = built }

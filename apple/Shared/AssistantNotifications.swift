@@ -186,7 +186,9 @@ nonisolated enum AssistantNotificationHeldReason: Equatable, Hashable, Sendable,
 
 nonisolated enum AssistantNotificationDestination: Equatable, Sendable {
     case conversation(machineID: String, sessionID: String)
+    case session(group: String, machineID: String, sessionID: String)
     case todo(String)
+    case url(URL)
 }
 
 nonisolated enum AssistantNotificationsFilter: String, CaseIterable, Identifiable, Sendable {
@@ -198,22 +200,70 @@ nonisolated enum AssistantNotificationsFilter: String, CaseIterable, Identifiabl
 /// Pre-derived row data so SwiftUI views render without sorting, filtering, or date parsing in `body`.
 nonisolated struct AssistantNotificationEntry: Identifiable, Equatable, Sendable {
     var id: String
-    var record: AssistantNotification
+    var record: AssistantNotification?
+    var intercept: PushIntercept?
     var date: Date?
     var title: String
     var summary: String?
+    var extraLines: [String]
     var sourceLabel: String?
     var isHandled: Bool
+    var canAck: Bool
     var isRoutine: Bool
     var heldReason: AssistantNotificationHeldReason?
     var destination: AssistantNotificationDestination?
+
+    init(id: String, record: AssistantNotification? = nil, intercept: PushIntercept? = nil, date: Date?,
+         title: String, summary: String? = nil, extraLines: [String] = [], sourceLabel: String? = nil,
+         isHandled: Bool = false, canAck: Bool = true, isRoutine: Bool = false,
+         heldReason: AssistantNotificationHeldReason? = nil, destination: AssistantNotificationDestination? = nil) {
+        self.id = id
+        self.record = record
+        self.intercept = intercept
+        self.date = date
+        self.title = title
+        self.summary = summary
+        self.extraLines = extraLines
+        self.sourceLabel = sourceLabel
+        self.isHandled = isHandled
+        self.canAck = canAck
+        self.isRoutine = isRoutine
+        self.heldReason = heldReason
+        self.destination = destination
+    }
 }
 
 nonisolated enum AssistantNotificationsLogic {
+    /// Window for matching a hub `/api/v1/push/intercepts` entry against the same push recorded in
+    /// `/api/v1/assistant/notifications` (the assistant logs milliseconds after the hub grades the push, and the hub
+    /// may merge same-minute P1 conclusion pushes).
+    private static let dedupeWindowSeconds: TimeInterval = 120
+
     private static func trimmed(_ value: String?) -> String? {
         guard let value else { return nil }
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return clean.isEmpty ? nil : clean
+    }
+
+    private static func normalizedReason(_ value: String?) -> String {
+        (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func relatedTodoID(_ relatedKey: String?) -> String? {
+        guard let related = trimmed(relatedKey), related.hasPrefix("todo:") else { return nil }
+        let rest = related.dropFirst("todo:".count)
+        let id = rest.split(whereSeparator: { $0 == "@" || $0 == ":" }).first.map(String.init)
+        return trimmed(id)
+    }
+
+    private static func interceptDestination(_ record: PushIntercept, knownTodoIDs: Set<String>) -> AssistantNotificationDestination? {
+        guard let target = PushInterceptsLogic.destination(record, knownTodoIDs: knownTodoIDs) else { return nil }
+        switch target {
+        case .todo(let id): return .todo(id)
+        case .session(let group, let machineID, let sessionID):
+            return .session(group: group, machineID: machineID, sessionID: sessionID)
+        case .url(let url): return .url(url)
+        }
     }
 
     static func destination(for record: AssistantNotification, defaultMachineID: String? = nil) -> AssistantNotificationDestination? {
@@ -245,18 +295,165 @@ nonisolated enum AssistantNotificationsLogic {
                 summary: summary,
                 sourceLabel: sourceLabel,
                 isHandled: rec.isHandled,
+                canAck: true,
                 isRoutine: rec.kind == "routine_push",
                 heldReason: AssistantNotificationHeldReason.resolve(held: rec.isHeld, reason: rec.heldReason),
                 destination: destination(for: rec, defaultMachineID: defaultMachineID)
             ))
         }
-        out.sort { a, b in
+        return sorted(out)
+    }
+
+    /// Combines `/api/v1/assistant/notifications` with today's `/api/v1/push/intercepts` when Low-Distraction Mode is on.
+    /// Hub intercepts that duplicate a held assistant notification (unhandled or already handled) are omitted so the same
+    /// alert never appears twice, while hub-only intercepts (e.g. finished agents, task results, "Please verify") stay
+    /// visible with their plain-language held reasons and `PushInterceptsLogic.destination` links.
+    static func merge(
+        notifications: [AssistantNotification],
+        intercepts: [PushIntercept],
+        includeIntercepts: Bool,
+        now: Date = .now,
+        calendar: Calendar = .current,
+        defaultMachineID: String? = nil,
+        knownTodoIDs: Set<String> = [],
+        shownManager: String? = nil,
+        defaultManager: String? = nil
+    ) -> [AssistantNotificationEntry] {
+        var out = entries(from: notifications, defaultMachineID: defaultMachineID)
+        guard includeIntercepts, !intercepts.isEmpty else { return out }
+
+        let heldNotifs: [(record: AssistantNotification, date: Date, reason: String, title: String, body: String)] = notifications.compactMap { rec in
+            guard rec.isHeld, let date = JSON.parseDate(rec.at) else { return nil }
+            return (
+                record: rec,
+                date: date,
+                reason: normalizedReason(rec.heldReason),
+                title: PushInterceptsLogic.oneLine(rec.title),
+                body: PushInterceptsLogic.oneLine(rec.body)
+            )
+        }
+
+        let shownMgr = trimmed(shownManager)
+        let defaultMgr = trimmed(defaultManager)
+        var occurrences: [String: Int] = [:]
+
+        for rec in intercepts {
+            let reason = normalizedReason(rec.reason)
+            guard !reason.isEmpty,
+                  rec.level.isEmpty || rec.level == "P0" || rec.level == "P1" || rec.level == "P2",
+                  let date = JSON.parseDate(rec.at),
+                  calendar.isDate(date, inSameDayAs: now) else { continue }
+
+            // Multi-manager scope: when viewing a specific manager, keep global (manager-less) and that manager's intercepts.
+            if let recMgr = trimmed(rec.manager), let targetMgr = shownMgr ?? defaultMgr, recMgr != targetMgr {
+                continue
+            }
+
+            let primary = [rec.title, rec.summary].lazy.map(PushInterceptsLogic.oneLine).first { !$0.isEmpty } ?? ""
+            let bodyText = PushInterceptsLogic.oneLine(rec.body)
+            let alsoTitles = (rec.also ?? []).map(PushInterceptsLogic.oneLine).filter { !$0.isEmpty }
+
+            let primaryCovered = isCovered(title: primary, body: bodyText, intercept: rec, date: date, reason: reason, by: heldNotifs)
+            let remainingAlso = alsoTitles.filter { extra in
+                !isCovered(title: extra, body: "", intercept: rec, date: date, reason: reason, by: heldNotifs)
+            }
+
+            if primaryCovered && remainingAlso.isEmpty {
+                continue
+            }
+
+            let displayTitle: String
+            let displaySummary: String?
+            let extraLines: [String]
+            if primaryCovered {
+                displayTitle = remainingAlso.first ?? ""
+                displaySummary = nil
+                extraLines = Array(remainingAlso.dropFirst())
+            } else if !primary.isEmpty {
+                displayTitle = primary
+                displaySummary = (!bodyText.isEmpty && bodyText != primary) ? bodyText : nil
+                extraLines = remainingAlso
+            } else {
+                displayTitle = bodyText
+                displaySummary = nil
+                extraLines = remainingAlso
+            }
+
+            let base = [rec.at, rec.level, rec.reason, rec.relatedKey ?? "", rec.manager ?? ""].joined(separator: "\u{1e}")
+            let occurrence = occurrences[base] ?? 0
+            occurrences[base] = occurrence + 1
+            let rowID = occurrence == 0 ? "intercept:\(base)" : "intercept:\(base)#\(occurrence)"
+
+            out.append(AssistantNotificationEntry(
+                id: rowID,
+                record: nil,
+                intercept: rec,
+                date: date,
+                title: displayTitle,
+                summary: displaySummary,
+                extraLines: extraLines,
+                sourceLabel: nil,
+                isHandled: false,
+                canAck: false,
+                isRoutine: false,
+                heldReason: AssistantNotificationHeldReason.resolve(held: true, reason: rec.reason),
+                destination: interceptDestination(rec, knownTodoIDs: knownTodoIDs)
+            ))
+        }
+
+        return sorted(out)
+    }
+
+    private static func isCovered(
+        title: String,
+        body: String,
+        intercept: PushIntercept,
+        date: Date,
+        reason: String,
+        by heldNotifs: [(record: AssistantNotification, date: Date, reason: String, title: String, body: String)]
+    ) -> Bool {
+        let recSession = trimmed(intercept.sessionID)
+        let recMachine = trimmed(intercept.machineID)
+        let recTodo = trimmed(intercept.todoID) ?? relatedTodoID(intercept.relatedKey)
+
+        for notif in heldNotifs {
+            guard abs(notif.date.timeIntervalSince(date)) <= dedupeWindowSeconds else { continue }
+            if !notif.reason.isEmpty && notif.reason != reason { continue }
+
+            let notifSession = trimmed(notif.record.sessionID)
+            let notifMachine = trimmed(notif.record.machineID)
+            let notifTodo = trimmed(notif.record.todoID)
+
+            // Reject if both records name conflicting sessions or conflicting to-dos.
+            if let rs = recSession, let ns = notifSession {
+                if rs != ns { continue }
+                if let rm = recMachine, let nm = notifMachine, rm != nm { continue }
+            }
+            if let rt = recTodo, let nt = notifTodo, rt != nt { continue }
+
+            let sameSession = recSession != nil && recSession == notifSession
+                && (recMachine == nil || notifMachine == nil || recMachine == notifMachine)
+            let sameTodo = recTodo != nil && recTodo == notifTodo
+            let sameTarget = sameSession || sameTodo
+
+            if !title.isEmpty && !notif.title.isEmpty && title == notif.title {
+                return true
+            }
+            if sameTarget && !body.isEmpty && !notif.body.isEmpty {
+                if body == notif.body { return true }
+                if body.hasSuffix("…") && notif.body.hasPrefix(String(body.dropLast())) { return true }
+            }
+        }
+        return false
+    }
+
+    private static func sorted(_ entries: [AssistantNotificationEntry]) -> [AssistantNotificationEntry] {
+        entries.sorted { a, b in
             let ta = a.date ?? .distantPast
             let tb = b.date ?? .distantPast
             if ta != tb { return ta > tb }
             return a.id > b.id
         }
-        return out
     }
 
     static func filter(_ entries: [AssistantNotificationEntry], by filter: AssistantNotificationsFilter) -> [AssistantNotificationEntry] {
