@@ -609,6 +609,7 @@ def machine_metrics(mid, span, step):
 # (the Machines page's share bar with minimum-width parts). The studio's node is an older one (its usage
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
+MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -700,6 +701,8 @@ def usage_history_day(day, part=1.0):
     days off, busier lately, cache reads most of it; part: how much of the day has passed (today)."""
     import datetime
     h = int(hashlib.md5(f"day{day.isoformat()}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    if MOCK_BUSY_TODAY and day == datetime.date.fromtimestamp(time.time()):
+        h = 0.62  # MOCK_BUSY_TODAY=1: today is a working day, whatever its date draws (shots of today's pace)
     if MOCK_TOKENS == "empty" or h < 0.08:
         return {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
     ago = (datetime.date.fromtimestamp(T0) - day).days
@@ -734,11 +737,7 @@ def usage_history_hours(n):
     while t <= now:
         l = time.localtime(t)
         day = datetime.date(l.tm_year, l.tm_mon, l.tm_mday)
-        whole = usage_history_day(day)
-        shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
-        h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
-        f = shape * (0.6 + 0.8 * h) / 11
-        row = {k: int(v * f) for k, v in whole.items()}
+        row = usage_history_hour(t)
         hours.append({"t": t, "date": day.isoformat(), "hour": l.tm_hour, **row})
         for k in total:
             total[k] += row[k]
@@ -754,7 +753,43 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True}
+            "stored": True, **({"pace": pace} if (pace := usage_pace(now)) else {})}
+
+
+def usage_history_hour(t):
+    """One hour's made-up tokens (the hour starting at t): its day's, shaped by the hour on the clock."""
+    import datetime
+    import math
+    l = time.localtime(t)
+    whole = usage_history_day(datetime.date(l.tm_year, l.tm_mon, l.tm_mday))
+    shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
+    h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    f = shape * (0.6 + 0.8 * h) / 11
+    return {k: int(v * f) for k, v in whole.items()}
+
+
+def usage_pace(now):
+    """The hours' pace (#21788): today so far against the 7 days before it, up to this time of day and whole, by the
+    hour on the clock (the hour under way counts in part); None with nothing used in those days."""
+    lt = time.localtime(now)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    into = now - midnight
+    tot = lambda r: r["in"] + r["cache_write"] + r["cache_read"] + r["out"]
+    before = after = 0
+    usual = [0] * 24
+    for d in range(1, 8):
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - d, 0, 0, 0, 0, 0, -1))
+        for hr in range(24):
+            v = tot(usage_history_hour(int(start) + hr * 3600))
+            usual[hr] += v
+            part = min(1.0, max(0.0, (into - hr * 3600) / 3600))
+            before += v * part
+            after += v * (1 - part)
+    if before + after == 0:
+        return None
+    today = sum(tot(usage_history_hour(int(midnight) + hr * 3600)) * min(1.0, max(0.0, (into - hr * 3600) / 3600)) for hr in range(24))
+    return {"today": int(today), "usual_by_now": int(before / 7), "usual_day": int((before + after) / 7),
+            "projected": int(today + after / 7), "days": 7, "usual_hours": [int(v / 7) for v in usual]}
 
 
 # Token usage by project (#16530): the calendar's days (usage_history_day) split into made-up projects, each range's
@@ -2224,7 +2259,19 @@ SESSION_DELETED = []
 PINS = {"spaces": ["macbook/weather"], "sessions": []}  # GET / PUT /api/v1/pins: what the Agents list keeps on top
 # GET / PUT /api/v1/agents/display-settings (server/internal/assistant/agents_display.go): both new switches are off by default
 AGENTS_DISPLAY = {"show_botmux": True, "configured": False, "use_herdr_tab_name": False, "sort_by_activity": False, "show_filter": False,
-                  "botmux_owner_union_id": ""}
+                  "botmux_owner_union_id": "", "grouping": "", "sort": "", "row_style": ""}
+# The Agents list's grouping, sort and row style (#18750, #18851) as the hub keeps them: "" while nobody chose one.
+# MOCK_AGENTS_SORT=<word> is a saved sort; MOCK_AGENTS_SORT_BY_ACTIVITY=0|1 a saved older switch, which without a saved
+# sort stands for one: updated on, the default priority off (agentlistviewadapt.OrderOfActivity, #21940).
+AGENTS_SORTS = ("priority", "updated", "structural")
+AGENTS_GROUPINGS = ("repo", "space", "todo", "state", "machine", "app", "recent", "direction")
+AGENTS_ROW_STYLES = ("avatar", "compact", "cards", "list")
+if os.environ.get("MOCK_AGENTS_SORT_BY_ACTIVITY") in ("0", "1"):
+    AGENTS_DISPLAY["sort_by_activity"] = os.environ["MOCK_AGENTS_SORT_BY_ACTIVITY"] == "1"
+    AGENTS_DISPLAY["sort"] = "updated" if AGENTS_DISPLAY["sort_by_activity"] else "priority"
+if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
+    AGENTS_DISPLAY["sort"] = os.environ["MOCK_AGENTS_SORT"]
+    AGENTS_DISPLAY["sort_by_activity"] = AGENTS_DISPLAY["sort"] == "updated"
 # GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/agents_botmux_owner.go): made-up union_ids only
 BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
@@ -26539,6 +26586,7 @@ VOICE_VOICES = {
 # What --help lists after the options.
 MOCK_HELP = [
     "MOCK_TURN_USAGE=1|multi|unpriced  What a finished exchange cost, after the reply's time: \"菜谱搜索按用时排序\" on Opus 5.5 (1), with a Sonnet 5.5 subagent (multi), or on Haiku 5.5 without a price (unpriced: its tokens); the main conversation's last exchange the same (#5426)",
+    "MOCK_BUSY_TODAY=1  Today a working day in the token history whatever its date draws, so usage/hours' pace (#21788) and the Resources page's first card have a today to show",
     "MOCK_CF_ACCESS=<client id>:<client secret>  The hub behind Cloudflare Access: /api/ requests without those two CF-Access-Client-* headers get a 302 to an Access login (no token) or Access's 403 page (wrong token) (#3502)",
     "MOCK_TODO_PROJECTS=1  To-dos filed under the example knowledge-base projects (#7077: the detail's Project, Group By › Project)",
     "MOCK_TODO_SEEN_OPEN=1  (with MOCK_TODO_LIST) One more to-do: its Agent finished a turn the owner has seen, and nobody closed it (Check and close, #19378)",
@@ -29661,8 +29709,15 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/agents/display-settings" and self.command == "PUT":  # exactly one boolean per request
             body = json.loads(self.last_body or b"{}")
             sent = [k for k in ("show_botmux", "use_herdr_tab_name", "sort_by_activity", "show_filter") if isinstance(body.get(k), bool)]
-            if isinstance(body.get("botmux_owner_union_id"), str): sent.append("botmux_owner_union_id")
+            sent += [k for k in ("botmux_owner_union_id", "grouping", "sort", "row_style") if isinstance(body.get(k), str)]
             if len(sent) != 1: return self.send_json({"error": "send exactly one switch"}, 400)
+            words = {"grouping": AGENTS_GROUPINGS, "sort": AGENTS_SORTS, "row_style": AGENTS_ROW_STYLES}.get(sent[0])
+            if words is not None and body[sent[0]] not in words:
+                return self.send_json({"error": f"{sent[0]} must be one of {', '.join(words)}"}, 400)
+            if sent[0] in ("sort", "sort_by_activity"):  # saved together: the switch on is updated, off the default priority
+                sort = body["sort"] if sent[0] == "sort" else ("updated" if body["sort_by_activity"] else "priority")
+                AGENTS_DISPLAY["sort"], AGENTS_DISPLAY["sort_by_activity"] = sort, sort == "updated"
+                return self.send_json(AGENTS_DISPLAY)
             if sent[0] == "botmux_owner_union_id":
                 owner = body["botmux_owner_union_id"].strip()
                 if owner and not re.fullmatch(r"on_[A-Za-z0-9_-]{1,125}", owner):

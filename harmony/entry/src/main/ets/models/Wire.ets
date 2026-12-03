@@ -226,6 +226,7 @@ export class HeldAgentMessage {
   computer: string = '';
   line: string = '';
   state: string = '';
+  queued: boolean = false;
   images: number = 0;
   at: string = '';
   deleteOnly: boolean = false;
@@ -235,6 +236,7 @@ export class HeldAgentMessage {
     if (!id || !computer || (state !== 'waiting' && state !== 'failed')) return undefined;
     const held = new HeldAgentMessage();
     held.id = id; held.computer = computer; held.state = state;
+    held.queued = Wire.bool(data, 'queued') && state !== 'failed';
     held.text = Wire.text(data, 'text'); held.line = Wire.text(data, 'error'); held.images = Wire.number(data, 'images');
     held.at = Wire.text(data, 'at'); held.deleteOnly = Wire.bool(data, 'delete_only');
     return held;
@@ -272,6 +274,7 @@ export class ChatMessage {
   imageId: string = '';
   imageIds: string[] = [];
   itemId: string = '';
+  textLang: string = '';
   userTextClipped: boolean = false;
   taskBrief: boolean = false;
   sourceFingerprint: string = '';

@@ -119,6 +119,10 @@ func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.L
 	lines := ns.lines(i18n.Lang(lang))
 	b := ns.body(lines)
 	_, hasStore := p.s.store().(northStarStore)
+	today := ns.Today
+	attention := ns.Unknown || !ns.yesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
+		today.Interruptions.RepeatedItems != 0 || today.Interruptions.PendingAuthorization.Count != 0 ||
+		len(today.Availability.Failures) != 0 || today.ProactiveSync != nil && today.ProactiveSync.Directions > 0
 	return modapi.BriefNorthStar{
 		Lines:                  b.Lines,
 		Interruptions:          b.Interruptions,
@@ -129,6 +133,7 @@ func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.L
 		Attempts:               b.Attempts,
 		OK:                     b.OK,
 		HasStore:               hasStore,
+		Attention:              attention,
 	}
 }
 
@@ -561,27 +566,38 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 
 	// deliver preserves this stable notification ID (push/pushResult would replace it with a random one).
 	s.noteAsked(req.Run.SessionID)
-	s.deliverCard(cardBriefFallback, Notification{
-		ID:        "ntf_brief_fallback_" + req.ID,
+	space, spaceKnown := s.scheduledTaskSpace(ctx, req.Run.RefID)
+	entry := notificationEntry{
+		id:         "ntf_brief_fallback_" + req.ID,
+		kind:       assistantwire.NotificationKindRoutinePush,
+		source:     cardBriefFallback,
+		title:      req.Label,
+		body:       plain,
+		at:         time.Now(),
+		machineID:  req.Device.ID,
+		sessionID:  req.Run.SessionID,
+		taskID:     req.Run.RefID,
+		taskTitle:  req.Label,
+		runID:      req.Run.ID,
+		runStatus:  assistantwire.NotificationRunStatusFailed,
+		space:      space,
+		spaceKnown: spaceKnown,
+	}
+	// Recorded with what the hub answered: a push it refused or never got told nobody (see deliverCardThen).
+	s.deliverCardThen(cardBriefFallback, Notification{
+		ID:        entry.id,
 		Kind:      assistantwire.NotifyDone,
 		DeviceID:  req.Device.ID,
 		Subtitle:  req.Device.Name,
 		SessionID: req.Run.SessionID,
 		Title:     req.Label,
 		Body:      plain,
-	})
-	s.recordNotification(ctx, notificationEntry{
-		id:        "ntf_brief_fallback_" + req.ID,
-		kind:      assistantwire.NotificationKindRoutinePush,
-		source:    cardBriefFallback,
-		title:     req.Label,
-		body:      plain,
-		machineID: req.Device.ID,
-		sessionID: req.Run.SessionID,
-		taskID:    req.Run.RefID,
-		taskTitle: req.Label,
-		runID:     req.Run.ID,
-		runStatus: assistantwire.NotificationRunStatusFailed,
+	}, func(ctx context.Context, res NotifyResult, err error) {
+		entry.held, entry.heldReason = res.Held, res.Reason
+		if err != nil {
+			entry.deliveryFailed, entry.deliveryReason = true, err.Error()
+		}
+		s.recordNotification(ctx, entry)
 	})
 	s.briefListed(req.Facts)
 }
@@ -626,4 +642,17 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 		return i18n.T(i18n.Lang(lang), key)
 	}
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
+}
+
+// scheduledTaskSpace is the space of scheduled task id ("" the main one) and whether the task is known.
+func (s *Service) scheduledTaskSpace(ctx context.Context, id string) (string, bool) {
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		return "", false
+	}
+	defer sc.mu.Unlock()
+	if i := sc.indexLocked(id); i >= 0 {
+		return sc.tasks[i].Space, true
+	}
+	return "", false
 }

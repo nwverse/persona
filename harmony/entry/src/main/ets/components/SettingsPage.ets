@@ -37,6 +37,9 @@ import { LiveViewSettingsCard } from './LiveViewSettingsCard';
 import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
+import { NotificationSettingsPanel } from './NotificationSettingsSheet';
+import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
+import { TranslationSettingsSheet } from './TranslationSettingsSheet';
 import { ModelProfilesSection } from './ModelProfilesSection';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
@@ -91,6 +94,7 @@ export struct SettingsPage {
   private catalogBindingOwner: Object | undefined;
   private catalogBindingScope: string = '';
   @Local notifications: NativeNotifications = nativeNotifications;
+  @Local private notificationsStore: AssistantNotificationsStore = assistantNotificationsStore;
   @Local addComputerOpen: boolean = false;
   @Local computerName: string = '';
   @Local computerOs: string = 'mac';
@@ -162,6 +166,7 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
+    if (this.page === 'notifications') this.notificationsStore.configure(this.model);
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -189,10 +194,10 @@ export struct SettingsPage {
     this.serviceTier = Wire.text(owner.selected.data(), 'service_tier');
     this.syncConnectorStartPoll();
   }
-  private openDetail(page: string, item?: ManagementRow): void {
+  private openDetail(page: string, item?: ManagementRow, managerOverride: string = ''): void {
     if (!this.mounted || !this.active) return;
     const row = new ResourceRow(item?.id || 'catalog', item?.title || tr('extension_market'), 'settings_detail');
-    row.group = this.model.profile.id; row.manager = this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
+    row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
   aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
@@ -687,6 +692,15 @@ export struct SettingsPage {
     const id=Wire.text(row,'id');
     if (!id || !this.management.modelCatalogRows().some((entry:Record<string,Object>)=>Wire.text(entry,'id')===id)) return;
     this.openDetail('model_purpose',new ManagementRow(id,this.purposeLabel(row),Wire.text(row,'description'),row));
+  }
+  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string = ''): void {
+    const id = Wire.text(rowData, 'id');
+    const resolvedManager = managerId || (this.model.rosterDefaultId && !this.model.demo ? this.model.rosterDefaultId : this.model.profile.manager);
+    if (!id) {
+      this.openDetail('models', new ManagementRow('models', tr('phone_settings_models'), '', Wire.payload([], [])), resolvedManager);
+      return;
+    }
+    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData), resolvedManager);
   }
   @Builder modelCatalogPage() {
     List({space:8}) {
@@ -2600,6 +2614,59 @@ export struct SettingsPage {
       ListItem() {
         Button({ type: ButtonType.Normal }) {
           Row({ space: Tokens.inset }) {
+            SymbolGlyph($r('sys.symbol.bell')).fontSize('18vp').fontColor([Colors.link]).accessibilityLevel('no')
+            Column({ space: 2 }) {
+              Text(tr('notif_center_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+                .width('100%')
+              Text(tr('notif_center_subtitle'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if (this.notificationsStore.unhandledCount > 0) {
+              Text(this.notificationsStore.unhandledCount > 99 ? '99+' : String(this.notificationsStore.unhandledCount))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.link)
+                .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 2, bottom: 2 })
+                .backgroundColor(Colors.control)
+                .borderRadius(Tokens.radiusCapsule)
+                .maxLines(1)
+                .id('settings.notifications.center.badge')
+            }
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+        .onClick(() => { Haptics.tap(); this.onOpen('assistant_notifications'); })
+        .id('settings.notifications.center')
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        NotificationSettingsPanel({ model: this.model, active: this.active && this.page === 'notifications' })
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: 0 })
+      ListItem() {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.inset }) {
             SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('18vp').fontColor([Colors.danger]).accessibilityLevel('no')
             Column({ space: 2 }) {
               Text(tr('urgent_calls_title'))
@@ -2655,7 +2722,7 @@ export struct SettingsPage {
         .shadow(PhoneStyle.cardElevation(this.env.dark))
         .onClick(() => { Haptics.tap(); this.onOpen('push_intercepts'); })
         .id('settings.notifications.push_intercepts')
-      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+      }.padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.spaceXl })
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
   }
 
@@ -2820,7 +2887,14 @@ export struct SettingsPage {
     Column() {
       if (this.management.loading) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
       if (this.page === 'models') this.modelCatalogPage()
-      else if (this.page === 'model_purpose' || this.page === 'translation') this.modelsPage()
+      else if (this.page === 'model_purpose') this.modelsPage()
+      else if (this.page === 'translation') TranslationSettingsSheet({
+        model: this.model,
+        active: this.active,
+        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string): void => {
+          this.openTranslationModel(purposeId, defaultTitle, rowData, managerId);
+        }
+      })
       else if (this.page === 'session_permissions') this.sessionModePage('permission_mode')
       else if (this.page === 'session_effort') this.sessionModePage('effort')
       else if (this.page === 'session_model') this.sessionModePage('model')
@@ -2842,7 +2916,7 @@ export struct SettingsPage {
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

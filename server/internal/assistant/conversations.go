@@ -357,7 +357,8 @@ type relayMsg struct {
 	LookAfter    time.Time `json:"look_after,omitzero"`
 	ConfirmFails int       `json:"confirm_fails,omitempty"`
 	// DeliveryQueued records that the logical input queue or runtime accepted this exact send for later execution.
-	// Only its non-queued transcript item confirms delivery; waiting downstream does not consume confirmation retries.
+	// Waiting downstream does not consume confirmation retries until relayDeliveryQueuedMaxWait elapses, after which
+	// the lock clears back to staleness recheck and bounded confirmation/retirement.
 	DeliveryQueued bool `json:"delivery_queued,omitempty"`
 	// Quote: the owner's message the sender carried (conversation_send / conversation_new quote), as the hub verified
 	// it (relay_quote.go, #3822). A version that does not know it drops it on its next save: the message then goes
@@ -1373,6 +1374,7 @@ func sameRelayHeadContent(a, b relayMsg) bool {
 	a.LookAfter, b.LookAfter = time.Time{}, time.Time{}
 	a.DoubtedAt, b.DoubtedAt = time.Time{}, time.Time{}
 	a.ConfirmFails, b.ConfirmFails = 0, 0
+	a.DeliveryQueued, b.DeliveryQueued = false, false
 	return a == b
 }
 
@@ -1621,13 +1623,30 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			var retry time.Duration
 			landed := false
 			previousLooks := msg.Looks
+			wasDeliveryQueued := msg.DeliveryQueued
 			if !stale && !keep && (!msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()) {
 				if msg.TriedAt.IsZero() {
 					msg.TriedAt = msg.DoubtedAt
 				}
-				landed = s.lookForRelay(machine, id, &msg)
-				if !landed && msg.Looks < relayLookLimit {
-					keep, retry = true, relayLookGap
+				var lookWait time.Duration
+				landed, lookWait = s.lookForRelay(machine, id, &msg)
+				if !landed && (msg.DeliveryQueued || msg.Looks < relayLookLimit) {
+					keep, retry = true, lookWait
+				}
+			}
+			// Once a queued delivery ages past relayDeliveryQueuedMaxWait, recheck supervision staleness immediately
+			// so resolved or obsolete digests retire quietly on the first recovery drain without burning extra looks.
+			if !stale && keep && !landed && wasDeliveryQueued && !msg.DeliveryQueued && msg.Tool == superviseTool {
+				checked, digestStale, digestKeep, _ := s.recheckQueuedDigestDetailed(ctx, id, original)
+				if digestStale {
+					stale, keep, retry = true, false, 0
+				} else if !digestKeep {
+					updated := checked
+					updated.TriedAt = msg.TriedAt
+					updated.Looks = msg.Looks
+					updated.LookAfter = msg.LookAfter
+					updated.DeliveryQueued = msg.DeliveryQueued
+					original, msg = checked, updated
 				}
 			}
 			suppressed := false       // it was not sent because automatic supervision messages are off (supervise_switch.go)
@@ -1839,7 +1858,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			if taken {
 				s.publish(context.Background()) // it no longer shows waiting
 			}
-			if confirmExhausted && taken {
+			if (confirmExhausted || stale && msg.Tool == superviseTool) && taken {
 				s.schedulePendingSupervision() // unblock supervision signals that waited behind the retired head
 			}
 			if suppressed {

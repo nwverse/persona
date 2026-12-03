@@ -479,5 +479,5 @@ it("retains approvals when the authoritative route rejects a stale owner before 
   await flush();
   expect(list().textContent).toContain("org.example.editor");
   expect(list().textContent).not.toContain("Saved approval removed");
-  expect(dialog().textContent).toContain("Refresh the machine page");
+  expect(dialog().textContent).toContain("Refresh the computer's page");
 });

@@ -720,6 +720,7 @@ button:disabled { cursor: default; }
 
 /* Assistant prose (react-markdown): reading first, no bubble. */
 .prose-j { font-size: 14px; line-height: 1.7; color: var(--ink); overflow-wrap: anywhere; }
+[data-work-detail] [data-answer] .prose-j { color: var(--ink-2); }
 .prose-j > :first-child { margin-top: 0; }
 .prose-j > :last-child { margin-bottom: 0; }
 .prose-j p { margin: .55em 0; }

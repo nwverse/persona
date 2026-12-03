@@ -195,8 +195,8 @@ internal/mdns app-exported-record 3
 internal/modelhttp app-exported-record 1
 internal/modules/briefing app-exported-record 1
 internal/modules/imessage app-exported-record 12
-internal/modules/knowledge-ui/kbhistory app-exported-record 9
-internal/modules/knowledge-ui/kbhistory app-named-primitive 1
+internal/modules/knowledge-history/kbhistory app-exported-record 9
+internal/modules/knowledge-history/kbhistory app-named-primitive 1
 internal/modules/lark app-exported-record 1
 internal/modules/lark app-named-primitive 1
 internal/modules/lark/connector/larkcli app-exported-record 2

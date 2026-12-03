@@ -516,11 +516,17 @@ A manager's own sections of the configuration are in its `manager.json`, not in 
 
   The manager reads them (see **Edits** above for when a hand edit takes effect); `GET /api/v1/agents/display-settings` reports the effective values ([protocol.md](../protocol/protocol.md) "Agents display settings").
 - `agents.review` (#2173): the independent review of a supervised task's finished change ([unified-entry.md](../assistant/unified-entry.md) ("Independent review")). **Off by default**, on once `launcher` names a launcher on the working agent's computer (pick one on another model than your agents'; there is no default reviewer).
-  `model` and `effort` (optional) override the launcher's own; `permission` is the reviewer's permission mode (default `plan`); `timeout_minutes` bounds one review (default 30). The reviewer works in a disposable copy of the change, so its permission mode is a second guard, not the only one. Example:
+  `model` and `effort` (optional) override the launcher's own; `permission` is the reviewer's permission mode (default `plan`); `timeout_minutes` bounds one review (default 30).
+  Because the reviewer runs as a hidden, quiet session (`source: "review"`) inside a disposable worktree copy (`worktree.snapshot`), no one sees its session in the apps or receives pushed approval prompts for it. If the hidden reviewer remains continuously blocked on an unapprovable permission/approval prompt — or stalls without output after an `auto` permission-mode degradation (`auto_degraded`) — for 75 seconds, the manager fails the review fast instead of waiting out `timeout_minutes`, closes the hidden reviewer session, removes its disposable worktree snapshot, and hands the failure back to the supervising conversation. Active `working` sessions (including degraded `auto` sessions still making progress) are not interrupted, and transient blocks that resume working reset the timer.
+  When using a launcher or third-party Anthropic-compatible endpoint that prompts for tool or plan approval under `plan` or `auto` mode, set `permission` explicitly to `"bypassPermissions"` (the disposable snapshot already isolates the change from the task's working tree). Example:
 
   ```json
   "agents": {
-    "review": { "launcher": "<launcher name>", "model": "<model id>" }
+    "review": {
+      "launcher": "<launcher name>",
+      "model": "<model id>",
+      "permission": "bypassPermissions"
+    }
   }
   ```
 

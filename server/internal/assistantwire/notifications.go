@@ -221,6 +221,7 @@ type NotificationRecord struct {
 	RunID                ScheduleRunID         `json:"run_id,omitempty"`
 	RunStatus            NotificationRunStatus `json:"run_status,omitempty"`
 	Space                string                `json:"space,omitempty"`
+	SpaceKnown           bool                  `json:"space_known,omitempty"` // Space was resolved when written: "" then is the main space
 	Held                 bool                  `json:"held,omitempty"`
 	HeldReason           string                `json:"held_reason,omitempty"`
 	PushID               PushID                `json:"push_id,omitempty"`

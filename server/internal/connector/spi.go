@@ -67,6 +67,7 @@ type (
 	OutboundSendResult    = connectorwire.OutboundSendResult
 	OutboundSender        = connectorwire.OutboundSender
 	ChatTitleReader       = connectorwire.ChatTitleReader
+	MessageChatReader     = connectorwire.MessageChatReader
 	Archive               = connectorwire.Archive
 	ArchiveMedia          = connectorwire.ArchiveMedia
 	History               = connectorwire.History
@@ -162,7 +163,8 @@ var (
 	WriteWithApproval = connectorwire.WriteWithApproval
 	RecallerOf        = connectorwire.RecallerOf
 	OutboundSenderOf  = connectorwire.OutboundSenderOf
-	ChatTitleReaderOf = connectorwire.ChatTitleReaderOf
+	ChatTitleReaderOf   = connectorwire.ChatTitleReaderOf
+	MessageChatReaderOf = connectorwire.MessageChatReaderOf
 	CheckKinds        = connectorwire.CheckKinds
 )
 

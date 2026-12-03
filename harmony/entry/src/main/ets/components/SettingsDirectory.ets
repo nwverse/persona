@@ -9,7 +9,9 @@ import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
 import { tr } from '../design/Strings';
 import { supportedInterfaceLocale } from '../core/ClientLocale';
+import { translationLanguageName } from '../core/ReplyTranslation';
 import { ClientModel } from '../models/ClientModel';
+import { replyTranslationStore, ReplyTranslationStore } from '../models/ReplyTranslationStore';
 import { ResourceRow, Wire } from '../models/Wire';
 import { MeetingPreferences, settingsMeetingRoleLabel } from '../models/MeetingPreferences';
 import { machineOnline } from '../models/MachineDashboard';
@@ -39,6 +41,7 @@ function settingIcon(id:string):Resource {
     case 'standing_authorizations': return $r('sys.symbol.checkmark_shield');
     case 'owner_approval': return $r('sys.symbol.checkmark_shield');
     case 'saved_prompts': return $r('sys.symbol.doc_plaintext');
+    case 'assistant_notifications': return $r('sys.symbol.bell');
     case 'push_intercepts': return $r('sys.symbol.bell_slash');
     case 'channels': return $r('sys.symbol.ellipsis_bubble');
     case 'connectors': return $r('sys.symbol.link');
@@ -89,6 +92,7 @@ function settingIcon(id:string):Resource {
 function settingTint(id:string):ResourceColor {
   switch (id) {
     case 'notifications':
+    case 'assistant_notifications':
     case 'urgent_calls':
     case 'push_intercepts':
     case 'phone_native_alarms':
@@ -154,6 +158,7 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'standing_authorizations') return tr('standing_auth_title');
   if (id === 'owner_approval') return tr('owner_approval_title');
   if (id === 'saved_prompts') return tr('saved_prompts_title');
+  if (id === 'assistant_notifications') return tr('notif_center_title');
   if (id === 'push_intercepts') return tr('push_intercepts_title');
   if (id === 'urgent_calls') return tr('urgent_calls_title');
   if (id === 'appearance') return tr('phone_settings_display');
@@ -225,6 +230,7 @@ export struct SettingsDirectory {
   private statusRevision:number=0;
   @Local hubUpdate:Record<string,Object>={};
   @Local private savedPromptsOpen: boolean = false;
+  @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
 
   aboutToAppear(): void { this.mounted=true; this.query=this.initialQuery; this.meeting.open(this.model); this.readHubStatus(); }
   aboutToDisappear():void { this.mounted=false; this.statusRevision++; this.meeting.close(); }
@@ -255,6 +261,12 @@ export struct SettingsDirectory {
     }
     if (id==='phone_meeting_options') return this.meeting.ready ? tr(settingsMeetingRoleLabel(this.meeting.role)) : '';
     if (id === 'phone_language_options') return currentLanguage(this.model);
+    if (id === 'translation') {
+      if (!this.translationStore.prefsLoaded) return '';
+      return this.translationStore.prefs.enabled
+        ? translationLanguageName(this.translationStore.prefs.target)
+        : tr('settings_translation_subtitle_off');
+    }
     if (id === 'machines') {
       const profile = this.model.profile;
       const roster = this.model.directoryMachines.filter((r:ResourceRow) => r.group === profile.id && (!profile.manager || r.manager === profile.manager));

@@ -33,7 +33,7 @@
   "launchers_failed": "Couldn't load launchers: {error}",
   "no_launchers": "No launchers on this computer",
   "sidebar": "Sidebar",
-  "machines": "Machines",
+  "machines": "Resources",
   "memory": "Memory",
   "download": "Down",
   "upload": "Up",

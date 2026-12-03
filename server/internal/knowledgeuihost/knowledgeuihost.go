@@ -1,5 +1,5 @@
-// Package knowledgeuihost is the seam between the core and the knowledge pages' module (internal/modules/knowledge-ui,
-// docs/architecture/core-and-modules.md "Knowledge UI"): what the core asks of the module (Layer) and what the module
+// Package knowledgeuihost is the seam between the core and the knowledge history import's module
+// (internal/modules/knowledge-history, docs/architecture/core-and-modules.md "Knowledge history import"): what the core asks of the module (Layer) and what the module
 // asks of the core (Host), each in terms both sides name (the standard library, the knowledge base, the contracts).
 // The composition root (internal/modules/all) provides the module in the init of its file, under the module's build
 // constraint; without it nothing is provided and the core runs with no such layer: no history import, its tools and
@@ -24,8 +24,13 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// ModuleID is the module's id (its module.json): the kernel's switch turns it off by this name.
-const ModuleID = "knowledge-ui"
+// ModuleID is the module's id (its module.json): the kernel's switch turns it off by this name, and by PagesModuleID
+// (modapi.ImpliedOff).
+const ModuleID = "knowledge-history"
+
+// PagesModuleID is the knowledge pages' client-only module (modapi.ClientModules), the id the history import had
+// until #16266: switching it off switches the import off too.
+const PagesModuleID = "knowledge-ui"
 
 // Layer is what the core asks of the knowledge pages' module.
 type Layer interface {

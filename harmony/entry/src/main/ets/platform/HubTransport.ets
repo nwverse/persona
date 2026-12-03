@@ -1,4 +1,5 @@
 import type { HubAccess } from '../core/HubAccess';
+import { CLIENT_PROTOCOL, MIN_HUB_PROTOCOL } from '../core/HubCompat';
 import { SocketReceiveBuffer } from '../core/SocketReceiveBuffer';
 import { defaultHealthIntakeRoute, legacyClientHeader, legacyOperationHeader } from '../core/WireCompatibility';
 import { clientLocale } from '../core/ClientLocale';
@@ -12,6 +13,8 @@ import { cert } from '@kit.DeviceCertificateKit';
 import { connection, socket } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { url, util } from '@kit.ArkTS';
+
+export { CLIENT_PROTOCOL, MIN_HUB_PROTOCOL };
 
 const MAX_HTTP_BYTES: number = 4 * 1024 * 1024;
 const MAX_BINARY_BYTES: number = 32 * 1024 * 1024;
@@ -352,7 +355,11 @@ export class HubTransport {
 
   hello(features: string[]): boolean {
     const identity = JSON.parse(JSON.stringify(this.clientMetadata())) as Record<string, Object>;
-    identity['type'] = 'client_hello'; identity['features'] = features.concat([AGENT_MESSAGE_HOLD, 'session_live', 'session_live_tools']); identity['locale'] = clientLocale(i18n.getSystemLanguage());
+    identity['type'] = 'client_hello';
+    identity['features'] = features.concat([AGENT_MESSAGE_HOLD, 'session_live', 'session_live_tools']);
+    identity['locale'] = clientLocale(i18n.getSystemLanguage());
+    identity['client_protocol'] = CLIENT_PROTOCOL;
+    identity['min_hub_protocol'] = MIN_HUB_PROTOCOL;
     return this.send(JSON.stringify(identity));
   }
   private authHeaders(includeManager:boolean = true): Record<string, string> {
@@ -513,7 +520,7 @@ export class HubTransport {
     const generation = this.generation;
     this.connectionStage = 'open_socket';
     try {
-      const path = this.streamPath === '/api/v1/ws' ? this.streamPath + '?features=sessions_list' : this.streamPath;
+      const path = this.streamPath === '/api/v1/ws' ? this.streamPath + '?features=sessions_list,counts_view' : this.streamPath;
       const requestPath = routePath(this.endpoint, path);
       const cancelled = new Promise<void>((_, reject) => { this.openReject = reject; });
       const open = this.endpoint.scheme === 'https' ? this.connectSecure(requestPath, generation) : this.connectPlain(requestPath, generation);

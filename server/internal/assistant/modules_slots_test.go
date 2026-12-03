@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 type testSlotModule struct {
@@ -410,8 +412,11 @@ func TestClientOnlyModuleFlagsFollowTheSwitch(t *testing.T) {
 	}
 	got := newService([]modapi.Module{}).moduleFeatures()
 	for _, id := range ids {
-		if !slices.Contains(got, "module."+id) {
-			t.Errorf("a core-only manager does not announce client-only module %s: %v", id, got)
+		// Persona Core alone leaves out the few whose flag it never announced (modapi.FullEditionClientModules).
+		want := update.ThisEdition != nodeproto.EditionCore || !slices.Contains(modapi.FullEditionClientModules(), id)
+		if slices.Contains(got, "module."+id) != want {
+			t.Errorf("a manager without built-in modules announces client-only module %s: %v, want %v (%s edition): %v",
+				id, !want, want, update.ThisEdition, got)
 		}
 	}
 	off := ids[0]

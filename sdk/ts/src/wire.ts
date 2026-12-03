@@ -5423,6 +5423,7 @@ export interface ConnectorInboxThing {
   meta?: unknown;
   parent?: ConnectorThingParent;
   owner_promise?: ConnectorOwnerPromise;
+  owner_response?: ConnectorOwnerResponse;
   channel?: ConnectorThingChannel;
 }
 
@@ -5490,6 +5491,50 @@ export interface ConnectorOwnerPromise {
    * thing's context), whether it is one.
    */
   model?: boolean;
+}
+
+/**
+ * What the owner did in the source after the thread's newest incoming messages, as evidence (docs/assistant/inbox.md
+ * "Handled elsewhere"): a reply (with done replied) or a reaction (on an ordinary thing, no done). The hub asks the
+ * Inbox triage model what it means for an open Needs you item instead of filing it on the report; a hub that does not
+ * know the field ignores it.
+ */
+export interface ConnectorOwnerResponse {
+  kind: ConnectorOwnerResponseKind;
+  /** The owner's reply text, for a reply; the hub keeps the first 1000 characters. */
+  text?: string;
+  /** The reaction type, for a reaction (for example OK). */
+  reaction?: string;
+  /** The message the reply answers or the reaction is on, when known. */
+  on?: string;
+  /** When the owner responded, when known. */
+  at?: string;
+  /**
+   * A stable mark of this response: the hub records it once it files the item, so moving the item back is never
+   * undone by the same response.
+   */
+  position: string;
+}
+
+/**
+ * What the owner did: reply (wrote in the thread) or reaction (reacted to a message).
+ */
+export type ConnectorOwnerResponseKind = "reply" | "reaction";
+export const CONNECTOR_OWNER_RESPONSE_KINDS: readonly ConnectorOwnerResponseKind[] = ["reply", "reaction"];
+
+/** A ConnectorOwnerResponseKind this app does not know, kept as it came. */
+export interface UnknownConnectorOwnerResponseKind {
+  unknown: string;
+}
+
+/** A raw ConnectorOwnerResponseKind: one this app knows, or UnknownConnectorOwnerResponseKind with the raw value. */
+export function parseConnectorOwnerResponseKind(raw: string): ConnectorOwnerResponseKind | UnknownConnectorOwnerResponseKind {
+  const known = CONNECTOR_OWNER_RESPONSE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOwnerResponseKind = { unknown: raw };
+  return unknown;
 }
 
 /**

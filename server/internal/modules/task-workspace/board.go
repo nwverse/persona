@@ -36,8 +36,24 @@ func boardHandler(todos modapi.TodoPort, logf func(string, ...any)) http.Handler
 
 func boardQuery(values url.Values) (modapi.WorkspaceBoardQuery, bool) {
 	query := modapi.WorkspaceBoardQuery{
-		Direction:  modapi.WorkspaceDirectionID(strings.TrimSpace(values.Get("direction"))),
-		Repository: modapi.WorkspaceRepositoryID(strings.TrimSpace(values.Get("repository"))),
+		Direction: modapi.WorkspaceDirectionID(strings.TrimSpace(values.Get("direction"))),
+	}
+	seen := make(map[modapi.WorkspaceRepositoryID]struct{})
+	for _, value := range values["repository"] {
+		for part := range strings.SplitSeq(value, ",") {
+			id := modapi.WorkspaceRepositoryID(strings.TrimSpace(part))
+			if id == "" {
+				continue
+			}
+			if _, duplicate := seen[id]; duplicate {
+				continue
+			}
+			seen[id] = struct{}{}
+			query.Repositories = append(query.Repositories, id)
+		}
+	}
+	if len(query.Repositories) == 1 {
+		query.Repository = query.Repositories[0]
 	}
 	switch values.Get("include_open_children") {
 	case "true":

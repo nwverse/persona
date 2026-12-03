@@ -72,6 +72,7 @@
   "rules_list": "规则",
   "mutes_offline": "当前处于离线状态，恢复连接后将显示其静音列表。",
   "selection": "选中的条目",
+  "stop_selecting": "退出选择",
   "select_all": "全选",
   "deselect_all": "取消全选",
   "selected_count": "已选 {count} 项",

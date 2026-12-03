@@ -80,6 +80,7 @@
   "rules_list": "Rules",
   "mutes_offline": "Offline: its mutes show here once it is back.",
   "selection": "Selected items",
+  "stop_selecting": "Stop selecting",
   "select_all": "Select all",
   "deselect_all": "Deselect all",
   "selected_count_one": "{count} selected",

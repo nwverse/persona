@@ -23,6 +23,7 @@ import androidx.navigation3.runtime.NavKey
 import persona.core.contracts.Machine
 import persona.core.contracts.api.HubUpdateRecord
 import persona.core.contracts.api.HubUpdateStatus
+import persona.core.contracts.api.HubOpsApi
 import persona.core.contracts.api.HubUpdates
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
@@ -41,14 +42,19 @@ internal fun HubUpdatePage(
     online: Boolean = true,
     /** Opens a computer's page ("Redeploy" lives there); null where there is no navigation host. */
     onMachine: ((NavKey) -> Unit)? = null,
+    /** Hub backup explorer and extension download mirrors; null in demo mode or tests without wiring. */
+    hubOps: HubOpsApi? = null,
 ) {
     if (updates == null) {
-        JListPage(title = stringResource(R.string.settings_hub_update_title), onBack = onBack) { item { JNotice(stringResource(R.string.settings_hub_update_demo), Modifier.padding(top = Tokens.Space.m)) } }
+        JListPage(title = stringResource(R.string.settings_hub_update_title), onBack = onBack) {
+            item { JNotice(stringResource(R.string.settings_hub_update_demo), Modifier.padding(top = Tokens.Space.m)) }
+            if (hubOps != null) extensionDownloadMirrorsSection(hubOps)
+        }
         return
     }
     val model = remember(updates) { HubUpdateModel(updates) }
     val state by model.state.collectAsState()
-    HubUpdateContent(state, machines, onBack, onMachine, model)
+    HubUpdateContent(state, machines, onBack, onMachine, model, hubOps)
     LaunchedEffect(model, online) { if (online) model.load() }
     LaunchedEffect(model) { updates.events.collect { model.receive(it) } }
 }
@@ -56,6 +62,7 @@ internal fun HubUpdatePage(
 @Composable
 internal fun HubUpdateContent(
     state: HubUpdateState, machines: List<Machine>, onBack: () -> Unit, onMachine: ((NavKey) -> Unit)?, model: HubUpdateModel?,
+    hubOps: HubOpsApi? = null,
 ) {
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
@@ -91,8 +98,19 @@ internal fun HubUpdateContent(
                     Note(stringResource(R.string.settings_hub_update_auto_footer))
                 }
             }
+            if (hubOps != null && s.source == "web-dev" && s.development != null) {
+                hubDevelopmentBackupSection(
+                    status = s,
+                    hubOps = hubOps,
+                    onStatusUpdated = { updated -> model?.apply(updated) },
+                )
+            }
             nodes(machines, onMachine)
             if (state.history.isNotEmpty()) history(state.history)
+        }
+        // Independent of the hub's updater: older hubs and failed update reads must not hide download mirrors.
+        if (hubOps != null) {
+            extensionDownloadMirrorsSection(hubOps)
         }
     }
     if (confirmNow) JDialog(

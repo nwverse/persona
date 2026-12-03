@@ -31,6 +31,15 @@ func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.Works
 	directions := s.todoDirectionLabels(ctx, cfg)
 	// Resolve inherited directions with the full hierarchy before applying filters.
 	s.populateTodoEffectiveDirections(rows, directions)
+	selectedRepos := make(map[modapi.WorkspaceRepositoryID]struct{}, len(query.Repositories)+1)
+	if query.Repository != "" {
+		selectedRepos[query.Repository] = struct{}{}
+	}
+	for _, id := range query.Repositories {
+		if id != "" {
+			selectedRepos[id] = struct{}{}
+		}
+	}
 	matched := rows[:0]
 	filtered := todoProjection{repos: p.repos}
 	for i, row := range rows {
@@ -39,7 +48,7 @@ func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.Works
 			continue
 		}
 		applyWorkspaceTerminalSection(&row, task.summary.Phase)
-		if !workspaceBoardMatches(row, p.repos[row.ID], p.facts[i].Sessions, now, query) {
+		if !workspaceBoardMatches(row, p.repos[row.ID], selectedRepos, p.facts[i].Sessions, now, query) {
 			continue
 		}
 		row.ChildSummary = nil
@@ -68,12 +77,13 @@ func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTask
 	}
 }
 
-func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
+func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, selectedRepos map[modapi.WorkspaceRepositoryID]struct{}, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
 	if query.Direction != "" && row.EffectiveDirectionID != string(query.Direction) {
 		return false
 	}
-	if query.Repository != "" && !slices.ContainsFunc(repos, func(repo repository.TaskRepository) bool {
-		return repo.RepoID == string(query.Repository)
+	if len(selectedRepos) > 0 && !slices.ContainsFunc(repos, func(repo repository.TaskRepository) bool {
+		_, selected := selectedRepos[modapi.WorkspaceRepositoryID(repo.RepoID)]
+		return selected
 	}) {
 		return false
 	}

@@ -96,7 +96,8 @@ try {
       const turn = page.locator("[data-segment]").filter({ has: group });
       const slot = turn.locator("[data-latest-text]");
       const interleaved = ["live", "interrupted"].includes(state);
-      const current = interleaved ? b : ["streaming", "persisted"].includes(state) ? d : final;
+      const trailingLive = ["streaming", "persisted"].includes(state);
+      const current = interleaved ? b : trailingLive ? d : final;
       if (state === "streaming") await slot.getByText(current, { exact: true }).waitFor();
       else await turn.getByText(current, { exact: true }).waitFor(state === "live" ? { timeout: 60000 } : undefined);
       if (interleaved) {
@@ -124,7 +125,23 @@ try {
       assert.equal(await detail.locator('[data-tool-use="first"] > button').getAttribute("title"), "Run the first check");
       await detail.getByText(/echo later-check/).waitFor();
       assert.equal(await count(current), 1, `${state}: latest text appears once`);
-      assert.equal(await detail.getByText(current, { exact: true }).count(), Number(interleaved), `${state}: latest text placement`);
+      assert.equal(await detail.getByText(current, { exact: true }).count(), Number(interleaved || trailingLive), `${state}: latest text placement`);
+      if (trailingLive) {
+        const metrics = text => turn.getByText(text, { exact: true }).evaluate(el => ({
+          left: el.closest(".prose-j").getBoundingClientRect().left,
+          color: getComputedStyle(el).color,
+        }));
+        assert.deepEqual(await metrics(d), await metrics(b), `${state}: latest narration matches earlier narration`);
+        const ink = await detail.evaluate(el => {
+          const sample = document.createElement("span");
+          sample.style.color = "var(--ink-2)";
+          el.append(sample);
+          const color = getComputedStyle(sample).color;
+          sample.remove();
+          return color;
+        });
+        assert.equal((await metrics(d)).color, ink, `${state}: narration uses secondary ink`);
+      }
       const actual = await detail.innerText();
       const expected = ["A: I’ll inspect", "echo first-check", "B: I found", "echo later-check"];
       let position = -1;
@@ -147,7 +164,7 @@ try {
       if (!interleaved) await slot.evaluate(el => Promise.all(el.getAnimations({ subtree: true }).filter(a => a.effect?.getTiming().iterations !== Infinity).map(a => a.finished.catch(() => {}))));
       assert.deepEqual(errors, [], "no page errors");
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-      if (interleaved || state === "reloaded") await turn.screenshot({ path: join(output, `${state}-${theme}-${textSize}-${width}.png`) });
+      if (interleaved || state === "persisted" || state === "reloaded") await turn.screenshot({ path: join(output, `${state}-${theme}-${textSize}-${width}.png`) });
       if (state === "interrupted") {
         await button.press("Enter");
         await slot.getByText(current, { exact: true }).waitFor();

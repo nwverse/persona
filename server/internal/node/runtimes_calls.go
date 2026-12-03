@@ -252,6 +252,11 @@ func errRuntimeUnsupported(label, what string) error {
 	return &rpc.Error{Message: fmt.Sprintf("unsupported: %s 的会话不支持%s", label, what), Code: "unsupported"}
 }
 
+func runtimeModesUnsupported(ctx context.Context) error {
+	return refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"),
+		map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
+}
+
 // runtimeCallParams are the parameters of a hub call about a runtime's session that the node looks at.
 type runtimeCallParams struct {
 	MessageSource     *proto.MessageSource      `json:"message_source"`
@@ -590,7 +595,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	case "terminal.unwatch":
 		return okResult(nil), nil, true
 	case "session.modes":
-		if !caps.Modes || p.Model != "" && !caps.Model || strings.Contains(p.SessionID, subagentSep) {
+		if !caps.Modes {
+			return nil, runtimeModesUnsupported(ctx), true
+		}
+		if p.Model != "" && !caps.Model || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
 		}
 		if !p.Orchestrator.Empty() && h.agent() != agyAgent {
