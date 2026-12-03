@@ -25,7 +25,8 @@
         }
       },
       "expected": {
-        "choice": "action"
+        "choice": "action",
+        "open_collapsed": false
       }
     },
     {
@@ -49,7 +50,8 @@
         }
       },
       "expected": {
-        "choice": "action"
+        "choice": "action",
+        "open_collapsed": false
       }
     },
     {
@@ -75,7 +77,8 @@
         }
       },
       "expected": {
-        "choice": "working"
+        "choice": "working",
+        "open_collapsed": false
       }
     },
     {
@@ -101,7 +104,8 @@
         }
       },
       "expected": {
-        "choice": "fyi"
+        "choice": "fyi",
+        "open_collapsed": false
       }
     },
     {
@@ -127,12 +131,13 @@
         }
       },
       "expected": {
-        "choice": "fyi"
+        "choice": "fyi",
+        "open_collapsed": false
       }
     },
     {
       "name": "collapsed",
-      "description": "已折叠的落在已折叠（它自己的选项）。",
+      "description": "已折叠的没有自己的选项：落在全部，并展开已折叠。",
       "source": [
         "docs/assistant/inbox.md: Section bar (#9053)"
       ],
@@ -153,7 +158,8 @@
         }
       },
       "expected": {
-        "choice": "noise"
+        "choice": "all",
+        "open_collapsed": true
       }
     },
     {
@@ -180,7 +186,8 @@
         }
       },
       "expected": {
-        "choice": "done"
+        "choice": "done",
+        "open_collapsed": false
       }
     }
   ]
