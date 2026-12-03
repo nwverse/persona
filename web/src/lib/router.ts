@@ -39,8 +39,8 @@ export type Route =
   | { name: "module"; module: string; base: string; path: string[] }
   // a domain space (docs/web/web.md "Domain spaces", #13500): `/tracks/<slug>` opens its latest conversation, `/tracks/<slug>/new`
   // its home (its conversations, SPACE.md, a box to start one), `/tracks/<slug>/<id>` one of them. A space a module
-  // has its own page for (the health module's `/tracks/health…`) opens that page
-  | { name: "track"; slug: string; sid?: string; fresh?: boolean }
+  // has its own page for (the health module's `/tracks/health…`) opens that page. `at` lands on one message.
+  | { name: "track"; slug: string; sid?: string; fresh?: boolean; at?: string }
   // the new space form (`/tracks/new`)
   | { name: "track-new" }
   | { name: "profile" }
@@ -122,17 +122,18 @@ export function parse(path: string, search = ""): Route {
   if (p[0] === "overview") return { name: "home" };
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
+  const trackAt = new URLSearchParams(search).get("at") ?? undefined;
   const module = moduleRouteAt(p);
   // Existing Health data has a default-panel read-only route both when its module is switched off and when a
   // core-only build has no descriptor for it. Other absent modules keep their not-found behavior.
-  const healthArchive = healthReadOnlyRoute(p);
+  const healthArchive = healthReadOnlyRoute(p, trackAt);
   if (healthArchive) return healthArchive;
   if (module === "absent") return notFound(path, search);
   if (module) return module;
   if (p[0] === "tracks" && p[1] === "new" && !p[2]) return { name: "track-new" };
   if (p[0] === "tracks" && p[1]) {
     const fresh = p[2] === "new" && !p[3];
-    return fresh ? { name: "track", slug: p[1], fresh: true } : { name: "track", slug: p[1], sid: p[2] || undefined };
+    return fresh ? { name: "track", slug: p[1], fresh: true } : { name: "track", slug: p[1], sid: p[2] || undefined, ...(trackAt && p[2] ? { at: trackAt } : {}) };
   }
   if (p[0] === "assistant") return { name: "profile" };
   if (p[0] === "inbox") {
@@ -251,7 +252,8 @@ export function routePath(r: Route): string {
       return "/tracks/new";
     case "track": {
       const base = `/tracks/${encodeURIComponent(r.slug)}`;
-      return r.sid ? `${base}/${encodeURIComponent(r.sid)}` : r.fresh ? `${base}/new` : base;
+      const path = r.sid ? `${base}/${encodeURIComponent(r.sid)}` : r.fresh ? `${base}/new` : base;
+      return r.at ? `${path}?at=${encodeURIComponent(r.at)}` : path;
     }
     case "profile":
       return "/assistant";

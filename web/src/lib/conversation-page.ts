@@ -28,8 +28,8 @@ export function inboxConversationPage(sid: string, mid: string, manager: string 
 
 /** A conversation's page: the assistant's are in Persona (/persona/<sid>, naming its computer and manager with several
  *  assistants), an agent's is /s/<machine>/<sid>. Use a session summary when that's where the caller found the row. */
-export function conversationRoute(mid: string, sid: string, sessions: Record<string, Session[]>, assistant: AssistantInfo | null, row = sessions[mid]?.find((x) => x.session_id === sid)): Route {
-  if (row?.assistant && row.space) return spacePage(row.space, sid);
+export function conversationRoute(mid: string, sid: string, sessions: Record<string, Session[]>, assistant: AssistantInfo | null, row = sessions[mid]?.find((x) => x.session_id === sid), at?: string): Route {
+  if (row?.assistant && row.space) return spacePage(row.space, sid, at);
   const own = assistant?.machine_id === mid && assistant.conversations.some((c) => c.session_id === sid);
   if (!row?.assistant && !own) return { name: "session", mid, sid };
   const owner = row?.manager ?? (own ? chosenManager() ?? undefined : undefined);
@@ -38,7 +38,7 @@ export function conversationRoute(mid: string, sid: string, sessions: Record<str
 
 /** A space's conversation's page: its track's `/tracks/<slug>/<sid>` (the health space's too, which the health module's
  *  track page opens), where its plan cards, questions and tasks show (the bare `/s/…` chat is an agent's and shows none
- *  of them). */
-export function spacePage(space: string, sid: string): Route {
-  return { name: "track", slug: space, sid };
+ *  of them). `at` lands on one message. */
+export function spacePage(space: string, sid: string, at?: string): Route {
+  return { name: "track", slug: space, sid, ...(at ? { at } : {}) };
 }
