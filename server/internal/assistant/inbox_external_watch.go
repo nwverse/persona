@@ -105,14 +105,20 @@ func (s *Service) deliverExternalWatches(ctx context.Context, store externalInbo
 		if !claimed {
 			continue
 		}
+		var deliverErr error
 		switch claimedWatch.OnMatch {
 		case w.ExternalWatchActionNotify:
-			if err := s.deliverExternalWatchNotify(ctx, claimedWatch, work, now); err != nil {
-				failures = append(failures, err)
-			}
+			deliverErr = s.deliverExternalWatchNotify(ctx, claimedWatch, work, now)
 		case w.ExternalWatchActionWake:
-			if err := s.deliverExternalWatchWake(ctx, claimedWatch, work, now); err != nil {
-				failures = append(failures, err)
+			deliverErr = s.deliverExternalWatchWake(ctx, claimedWatch, work, now)
+		}
+		if deliverErr != nil {
+			failures = append(failures, deliverErr)
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			releaseErr := store.ReleaseExternalWatchHit(releaseCtx, claimedWatch.ID, work.Key, now)
+			cancel()
+			if releaseErr != nil {
+				failures = append(failures, releaseErr)
 			}
 		}
 	}
