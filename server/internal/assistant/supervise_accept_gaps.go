@@ -14,7 +14,23 @@ import (
 
 // Evidence must explicitly name unfinished verification; ordinary negative research findings
 // and quoted historical prose are not completion signals.
-var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;\n][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|pending (?:verification|validation|acceptance)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+
+// Evaluate each statement separately: an explicit negation such as "No tests pending"
+// must not hide a real pending status in the next statement.
+func acceptanceEvidenceHasGap(text string) bool {
+	for _, statement := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(";；\n.,，。!?！？", r) }) {
+		statement = strings.TrimSpace(statement)
+		lower := strings.ToLower(statement)
+		if strings.HasPrefix(lower, "no ") || strings.HasPrefix(lower, "nothing ") || strings.HasPrefix(lower, "there is no ") || strings.HasPrefix(lower, "there are no ") {
+			continue
+		}
+		if acceptanceGapEvidence.MatchString(statement) {
+			return true
+		}
+	}
+	return false
+}
 
 // Older agents used a translated Missing label. Normalize only whole field prefixes;
 // deliveryCloseout still enforces a complete, final, unquoted report.
@@ -27,7 +43,7 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []ReviewC
 	for _, check := range checks {
 		if !check.Met {
 			gaps = append(gaps, check.Criterion)
-		} else if acceptanceGapEvidence.MatchString(strings.TrimSpace(check.Evidence)) {
+		} else if acceptanceEvidenceHasGap(check.Evidence) {
 			gaps = append(gaps, check.Evidence)
 		}
 	}
@@ -103,7 +119,7 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []ReviewCheck, not
 	for i, check := range proof {
 		gap := check.Criterion
 		unfinished := !check.Met
-		if check.Met && acceptanceGapEvidence.MatchString(strings.TrimSpace(check.Evidence)) {
+		if check.Met && acceptanceEvidenceHasGap(check.Evidence) {
 			gap, unfinished = check.Evidence, true
 		}
 		if unfinished && (followUpID != "" && strings.Contains(strings.ToLower(oneLine(scope)), strings.ToLower(oneLine(gap))) || reviewDeclinesGap(note+"\n"+reason, gap)) {

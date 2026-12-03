@@ -96,12 +96,16 @@ func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
 	}{
 		{"待验证", true}, {"仍缺截图", true}, {"本地通过；仍缺截图", true}, {"现场效果待验证", true}, // i18n-ignore: agent evidence
 		{"待办已全部完成", false}, // i18n-ignore: completed work is not a gap
+		{"pending", true}, {"not yet", true}, {"not yet done", true}, {"CI pending", true},
+		{"Local checks passed. CI pending", true}, {"No pending work remains", false}, {"No CI pending", false},
+		{"All checks passed; no pending work remains", false}, {"No tests pending", false}, {"There is no verification pending", false},
+		{"No pending work remains; CI pending", true},
 		{"Not run", true}, {"Missing: live check", true}, {"Tests not yet run", true},
 		{"Local checks passed; pending verification on device", true}, {"未验证线上效果", true}, // i18n-ignore: agent evidence
 		{"The hypothesis does not hold", false}, {"The experiment was inconclusive", false},
 		{"Verified the missing-field regression", false}, {"No missing evidence", false},
 	} {
-		if got := acceptanceGapEvidence.MatchString(tc.text); got != tc.gap {
+		if got := acceptanceEvidenceHasGap(tc.text); got != tc.gap {
 			t.Errorf("%q: gap=%v want %v", tc.text, got, tc.gap)
 		}
 	}
@@ -179,14 +183,40 @@ func TestAcceptanceGapsLatestAnswerSupersedesPreview(t *testing.T) {
 }
 
 func TestAcceptanceGapsCompletionWordingIsNotGap(t *testing.T) {
-	s, _, todo := acceptanceGapTask(t, "The available work is complete.")
-	checks := metChecks()
-	checks[0].Evidence = "待办已全部完成" // i18n-ignore: completed work is not a gap
-	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks})); err != nil {
-		t.Fatal(err)
+	for _, evidence := range []string{"待办已全部完成", "No pending work remains", "No CI pending", "No tests pending", "There is no verification pending", "All checks passed; no pending work remains"} { // i18n-ignore: agent evidence
+		t.Run(evidence, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+			checks := metChecks()
+			checks[0].Evidence = evidence
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks})); err != nil {
+				t.Fatal(err)
+			}
+			if todoNow(s, todo.ID).DoneAt == nil {
+				t.Fatal("completed work was not accepted")
+			}
+		})
 	}
-	if todoNow(s, todo.ID).DoneAt == nil {
-		t.Fatal("completed work was not accepted")
+}
+
+func TestAcceptanceGapsPendingStatesRejectMetCheck(t *testing.T) {
+	for _, evidence := range []string{"pending", "not yet", "not yet done", "CI pending", "Local checks passed; CI pending", "Local checks passed. CI pending", "No pending work remains; CI pending"} {
+		for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+			t.Run(policy+"/"+evidence, func(t *testing.T) {
+				s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })
+				checks := metChecks()
+				checks[0].Evidence = evidence
+				before := len(todoNow(s, todo.ID).Supervision.Reviews)
+				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": "All work is finished"}))
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("unfinished evidence was accepted: %q: %v", evidence, err)
+				}
+				cur := todoNow(s, todo.ID)
+				if cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
+					t.Fatal("refused acceptance mutated task or audit")
+				}
+			})
+		}
 	}
 }
 
