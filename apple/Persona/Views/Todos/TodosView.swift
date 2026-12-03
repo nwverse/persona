@@ -451,8 +451,8 @@ struct TodosView: View {
         .accessibilityIdentifier("todos.row.\(todo.id)")
     }
 
-    /// Got It (#5707, docs/assistant/todo-status-sop.md "Seen"): filed under Done at once, or Other open for an open
-    /// concern (#3582); the hub keeps the mark for every device, and the toast's Undo takes it off.
+    /// Got It (#5707, docs/assistant/todo-status-sop.md "Seen"): filed under Check and Close at once, still open (#19378),
+    /// or Other open for an open concern (#3582); the hub keeps the mark for every device, and the toast's Undo takes it off.
     private func markSeen(_ todo: TodoItem, after: Date) {
         let id = todo.id
         let openConcern = todo.isConcern && todo.doneAt == nil
@@ -461,10 +461,10 @@ struct TodosView: View {
             do { try await store.setSeen(id: id, true, after: after) } catch {
                 AppModel.shared.toast = Toast(openConcern
                     ? String(localized: "Couldn't move it to Other open: \(error.localizedDescription)")
-                    : String(localized: "Couldn't move it to Done: \(error.localizedDescription)"), style: .error)
+                    : String(localized: "Couldn't move it to Check and Close: \(error.localizedDescription)"), style: .error)
             }
         }
-        AppModel.shared.toast = Toast(openConcern ? String(localized: "Moved to Other open") : String(localized: "Moved to Done"),
+        AppModel.shared.toast = Toast(openConcern ? String(localized: "Moved to Other open") : String(localized: "Moved to Check and Close"),
                                       style: .success,
                                       action: Toast.Action(title: String(localized: "Undo")) {
             Task {
@@ -595,7 +595,7 @@ private extension TodoSection {
         case .working: StatusPalette.working
         case .justDone: StatusPalette.unread
         case .pr: StatusTone(dot: Theme.accent, text: Theme.accent)
-        case .other, .shelved, .done, .cancelled: StatusPalette.idle
+        case .check, .other, .shelved, .done, .cancelled: StatusPalette.idle
         }
     }
 }
@@ -898,7 +898,7 @@ struct TodoRow: View {
         .buttonStyle(.borderless)
         .accessibilityLabel(todo.isConcern && todo.doneAt == nil
             ? Text("Got It: move \(todo.title) to Other open")
-            : Text("Got It: move \(todo.title) to Done"))
+            : Text("Got It: move \(todo.title) to Check and Close"))
         .accessibilityIdentifier("todos.seen.\(todo.id)")
     }
 

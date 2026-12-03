@@ -982,7 +982,7 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 				})
 				continue
 			}
-			return false, nil, planInvalid{err}
+			return false, nil, err
 		}
 	}
 
