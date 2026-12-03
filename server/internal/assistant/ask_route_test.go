@@ -1777,3 +1777,17 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+// ask_escalate names the task as the model wrote it when no open supervised task has that id: the id is looked up
+// trimmed, and the error keeps its spaces (the same words as before the arguments were parsed on their own).
+func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	_, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": " missing ", "reason": "x"})
+	if err == nil || err.Error() != "no open supervised task  missing " {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
+		err.Error() != "provide exactly one of todo_id and interaction_id" {
+		t.Fatalf("got %v", err)
+	}
+}
