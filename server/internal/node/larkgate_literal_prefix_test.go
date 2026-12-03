@@ -609,6 +609,13 @@ func TestLarkLiteralFileOutput(t *testing.T) {
 		{"script naming lark-cli written then run stays blocked", bind + "echo 'lark-cli im +messages-send --text hi' > /tmp/example/x.sh; " + fetch + "; bash /tmp/example/x.sh", 1},
 		{"redirected fetch executed by inline python stays blocked", batch + "\npython3 -c 'exec(open(\"/tmp/example/one.json\").read())'", 1},
 		{"redirected fetch run through inline os.system stays blocked", batch + "\npython3 -c 'import os; os.system(\"sh /tmp/example/one.json\")'", 1},
+		// Inline code that passes selfContainedCode can still load and run a written file.
+		{"redirected fetch loaded by inline pickle stays blocked", batch + "\npython3 -c 'import pickle; pickle.load(open(\"/tmp/example/one.json\",\"rb\"))'", 1},
+		{"redirected fetch loaded by inline marshal stays blocked", batch + "\npython3 -c 'import marshal; marshal.load(open(\"/tmp/example/one.json\",\"rb\"))'", 1},
+		{"redirected fetch required by inline ruby stays blocked", batch + "\nruby -e 'require \"/tmp/example/one.json\"'", 1},
+		{"redirected fetch loaded by inline lua stays blocked", batch + "\nlua -e 'dofile(\"/tmp/example/one.json\")'", 1},
+		{"redirected fetch required by inline node stays blocked", batch + "\nnode -e 'require(\"/tmp/example/one.json\")'", 1},
+		{"redirected fetch run by inline perl do stays blocked", batch + "\nperl -e 'do \"/tmp/example/one.json\"'", 1},
 		{"eval with a literal redirect stays blocked", bind + `eval "$PAYLOAD" > /tmp/example/one.json; ` + fetch, 1},
 		{"rm with a literal redirect still clears the binding", bind + "rm -f /tmp/example/a > /tmp/example/out.json; " + fetch, 1},
 		{"assignment with a literal redirect stays blocked", bind + "X=1 > /tmp/example/one.json; " + fetch, 1},
