@@ -19,6 +19,10 @@ const desktopWaitCases = [
   ['permission', 'summary', { requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' } },
     { tool_name: 'Bash', tool_input: { command: 'pwd', description: '' } },
     { allow: true }, { runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' } }],
+  ['permission', 'rpc', { requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd', cwd: '/workspace/command' }, cwd: '/workspace/step' },
+    { cwd: '/workspace/command' }, { allow: true }, { runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' } }],
+  ['permission', 'transcript', { requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' }, cwd: '/workspace/step' },
+    { cwd: '/workspace/step' }, { allow: true }, { runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' } }],
   ['question', 'rpc', { requestedInteraction: { askQuestion: { questions: [
     { question: 'Which color?', options: [{ id: 'b', text: 'Blue' }] }, { question: 'Which label?' },
   ] } } }, { questions: [
@@ -71,6 +75,7 @@ for (const [kind, source, step, cardFields, reply, nativeReply] of desktopWaitCa
     assert.equal(node.last('runtime.sessions').sessions[0].status, 'blocked')
     const card = node.asked[0], listed = lists
     assert.deepEqual([card.kind, card.session_id], [kind, session_id])
+    if (step.runCommand && !step.runCommand.cwd && !step.cwd) assert.equal(Object.hasOwn(card, 'cwd'), false)
     for (const [key, value] of Object.entries(cardFields)) assert.deepEqual(card[key], value)
     await waitUntil('Desktop polled with card pending', () => lists >= listed + 2)
     assert.equal(node.asked.length, 1)
@@ -92,10 +97,13 @@ for (const failure of ['ECONNREFUSED', 'HTTP 500']) {
   test(`desktop interaction delivery recovers from ${failure}`, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-delivery-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const id = '11111111-2222-4333-8444-555555555555', deliveries = [], replies = []
+    const id = '11111111-2222-4333-8444-555555555555', deliveries = [], replies = [], decided = new Set()
     const node = await startFakeNode(t)
     let discoveries = 0, polls = 0
-    node.resolve = () => new Promise(resolve => replies.push(resolve))
+    node.resolve = card => {
+      assert.ok(!decided.has(card.id), 'the node must accept each new card ID')
+      return new Promise(resolve => replies.push(reply => { decided.add(card.id); resolve(reply) }))
+    }
     const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 25,
       hubCacheMs: 60000, discover: async () => ({ generation: ++discoveries }),
       call: async (hub, method, params) => {
@@ -117,7 +125,9 @@ for (const failure of ['ECONNREFUSED', 'HTTP 500']) {
     replies[0]({ allow: true })
     if (failure === 'HTTP 500') {
       await waitUntil('failed delivery is re-asked', () => replies.length === 2)
-      assert.equal(node.asked[0].id, node.asked[1].id)
+      assert.notEqual(node.asked[0].id, node.asked[1].id)
+      assert.match(node.asked[0].id, /-1$/)
+      assert.equal(node.asked[1].id, node.asked[0].id.replace(/-1$/, '-2'))
       replies[1]({ allow: true })
     }
     await waitUntil('delivery retried', () => deliveries.length === 2)
@@ -167,6 +177,33 @@ test('desktop reads the active hub directory unless a directory was explicit', a
   }
 })
 
+test('desktop reloads cached models when the hub port or directory changes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-catalog-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const node = await startFakeNode(t), loads = []
+  const hubs = [
+    { dir, httpPort: 12345, model: 'pro' },
+    { dir, httpPort: 12346, model: 'flash' },
+    { dir: join(dir, 'ide'), httpPort: 12346, model: 'flash_lite' },
+  ]
+  let active = hubs[0]
+  const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 0,
+    discover: async () => active, call: async () => ({ trajectorySummaries: {} }),
+    discoverModels: async hub => { loads.push(hub.model); return { models: [{ id: hub.model }] } },
+  })
+  t.after(() => runtime.stop())
+  await runtime.start()
+  await node.ready
+  for (active of hubs) {
+    const catalog = await node.peer.call('launchers.models', { launcher: 'antigravity-desktop' })
+    assert.deepEqual(catalog.models.map(model => model.id), [active.model])
+    const loaded = loads.length
+    assert.deepEqual(await node.peer.call('launchers.models', { launcher: 'antigravity-desktop' }), catalog)
+    assert.equal(loads.length, loaded, 'unchanged hubs keep their cached catalog')
+  }
+  assert.deepEqual(loads, hubs.map(hub => hub.model))
+})
+
 test('desktop findHub selects newest live hub, breaks mtime ties by port, and skips dead processes or ports', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-multi-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -203,7 +240,7 @@ test('desktop findHub selects newest live hub, breaks mtime ties by port, and sk
   assert.equal((await findHub(dir)).httpPort, low)
 })
 
-test('desktop findHub discovers antigravity-ide with omitted/default dir and scopes explicit directories', async t => {
+test('desktop findHub discovers antigravity-ide with omitted dir and scopes all explicit directories', async t => {
   const home = mkdtempSync(join(tmpdir(), 'desktop-agy-ide-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const server = createServer()
@@ -224,9 +261,11 @@ test('desktop findHub discovers antigravity-ide with omitted/default dir and sco
     console.log(JSON.stringify(results));
   `], { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf8', timeout: 5000 }))
   writeHub(ide, 'ide', 1000)
-  assert.deepEqual(discover(), ['ide', 'ide', 'ide', null])
+  assert.deepEqual(discover(), ['ide', null, 'ide', null])
   writeHub(dir, 'desktop', 2000)
   assert.deepEqual(discover(), ['desktop', 'desktop', 'ide', null])
+  writeHub(ide, 'ide', 3000)
+  assert.deepEqual(discover(), ['ide', 'desktop', 'ide', null])
 })
 
 test('desktop initializes first message for empty trajectory sessions without ConversationService', async t => {
