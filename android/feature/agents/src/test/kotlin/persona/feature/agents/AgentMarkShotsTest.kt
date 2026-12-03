@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -142,6 +143,54 @@ class AgentMarkShotsTest {
                         rule.onAllNodesWithContentDescription(said, useUnmergedTree = true).fetchSemanticsNodes().size)
                 }
             }
+        }
+    }
+
+    @Test fun antigravityDesktopGeminiGrokAndOrcaBadgeShots() {
+        val focusSessions = listOf(
+            Session("mac", "shot-agy-desktop", title = "Antigravity Desktop", cwd = "/code/app", state = "unread", spaceId = "w1", spaceName = "app",
+                agent = "antigravity-desktop", agentLabelHint = "Antigravity Desktop", model = "gemini-4-neon-xhigh", updatedAt = ago(1)),
+            Session("mac", "shot-gemini", title = "Gemini CLI", cwd = "/code/app", state = "unread", spaceId = "w1", spaceName = "app",
+                agent = "gemini", agentLabelHint = "Gemini CLI", model = "gemini-2.5-pro", updatedAt = ago(2)),
+            Session("mac", "shot-grok", title = "Grok", cwd = "/code/app", state = "unread", spaceId = "w1", spaceName = "app",
+                agent = "grok", agentLabelHint = "Grok", updatedAt = ago(3)),
+            Session("mac", "shot-agy-orca", title = "Antigravity Orca", cwd = "/code/app", state = "unread", spaceId = "w1", spaceName = "app",
+                agent = "agy", agentLabelHint = "Antigravity", host = "orca", agentSurface = "desktop", updatedAt = ago(4)),
+            Session("mac", "shot-claude-orca", title = "Claude Orca", cwd = "/code/app", state = "unread", spaceId = "w1", spaceName = "app",
+                agent = "claude", host = "orca", agentSurface = "desktop", updatedAt = ago(5)),
+        )
+        val model = AgentsViewModel(Repository(focusSessions, machines), Interactions(), Connection(), Sender(), preferences())
+        val styleStore = AppStyleStore(rule.activity)
+        var dark by mutableStateOf(false)
+        rule.setContent {
+            CompositionLocalProvider(LocalAppStyleStore provides styleStore) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true, style = AppStyle.Glass) {
+                    Box(Modifier.testTag("focus-shot").width(400.dp).height(760.dp).background(PersonaTheme.palette.background)) {
+                        AgentsScreen(model, Nowhere, AgentsMetadata())
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+        try {
+            for (backdrop in listOf(AgentIconBackdrop.None, AgentIconBackdrop.Circle)) {
+                rule.runOnIdle { styleStore.setAgentIconBackdrop(backdrop) }
+                for (d in listOf(false, true)) {
+                    rule.runOnIdle { dark = d }
+                    rule.waitForIdle()
+                    val bitmap = rule.onNodeWithTag("focus-shot").captureToImage().asAndroidBitmap()
+                    val suffix = "${backdrop.key}-${if (d) "dark" else "light"}"
+                    File(out(), "focus-marks-$suffix.png").outputStream().use {
+                        assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                    for (said in listOf("Antigravity Desktop", "Gemini CLI", "Grok", "Antigravity（桌面版） · Orca", "Claude Code（桌面版） · Orca")) {
+                        assertEquals("$said in $suffix", 1,
+                            rule.onAllNodesWithContentDescription(said, useUnmergedTree = true).fetchSemanticsNodes().size)
+                    }
+                }
+            }
+        } finally {
+            styleStore.setAgentIconBackdrop(AgentIconBackdrop.None)
         }
     }
 }

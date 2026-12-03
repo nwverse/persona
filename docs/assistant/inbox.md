@@ -1133,9 +1133,8 @@ which users saw as one action: clear this batch they do not need to handle now. 
 
 One row of choices at the top of the list picks which section the Inbox shows: **Needs you · In progress · FYI · Collapsed · Done · All**
 (zh-Hans 需要你 · 进行中 · 知悉即可 · 已折叠 · 已处理 · 全部; Collapsed since 2026-12-03, #21821, the owner). It replaces scrolling past every Needs-you row to reach FYI or Done.
-Who it serves: everyone using the Inbox on the Assistant side; it adds no setting. Shared cases: `spec/fixtures/inbox/bar.json`,
-`bar_landing.json` and `bar_search.json`, replayed by web, iOS / iPadOS and Android (README "Section bar"); Collapsed's own choice
-(#21821) is in `spec/fixtures/inbox/collapsed/`, laid over the first two by web and iOS, and by Android from #21822 (README "Collapsed's own choice").
+The bar serves everyone using the Inbox on the Assistant side and adds no setting. Web, iOS / iPadOS and Android replay the shared
+cases in `spec/fixtures/inbox/bar.json`, `bar_landing.json` and `bar_search.json` (README "Section bar").
 
 - **Choices**: Needs you and All always; In progress, FYI and Collapsed while they have a row (or are chosen); Done while it has a row, the hub's
   day counts name a done item (no filter or search on; the apps read the counts when the Inbox is shown, as Done already did), or it

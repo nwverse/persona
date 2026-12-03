@@ -491,6 +491,9 @@ Start from a reproduction, measure the base, change one thing, measure again.
    `PerfAssistantTests`, `PerfComposerTests`, …) do this with `XCTHitchMetric` and report through
    `scripts/app/perf_report.py`.
 
+   The reporter's `--compare` directory must contain a saved report or raw results with at least one test ID in common
+   with the current run. A missing or unrelated baseline is an input error and leaves the output directory untouched.
+
    `scripts/app/perf-test.sh launch` instead runs `PerfLaunchTests` with `XCTApplicationLaunchMetric` and no frame probe.
    Cold launches reset the saved pairing and delete the development snapshot before each fresh process; the host-side test
    runner performs that deletion in its assigned simulator's container, without changing app-side cleanup. Warm launches
