@@ -632,7 +632,7 @@ func TestDriveWalkFailureKeepsTheCatchUpPending(t *testing.T) {
 	}
 }
 
-// When readWiki encounters large private wiki spaces that exceed its budget share, readWiki stops partway without
+// When readWiki encounters large personal wiki spaces that exceed its budget share, readWiki stops partway without
 // starving readDocSearch, readMinuteSearch, or readLinkedDocs, and unfinished spaces are prioritized ahead of
 // already-walked spaces.
 func TestWikiBudgetCapPreventsStarvingSearchAndLinkedDocs(t *testing.T) {
@@ -641,8 +641,8 @@ func TestWikiBudgetCapPreventsStarvingSearchAndLinkedDocs(t *testing.T) {
 	emptyDocs(f)
 	var walked []string
 	f.data("/open-apis/wiki/v2/spaces", map[string]any{"items": []any{
-		map[string]any{"space_id": "spDone", "space_type": "team", "visibility": "private"},
-		map[string]any{"space_id": "spSlow", "space_type": "team", "visibility": "private"},
+		map[string]any{"space_id": "spDone", "space_type": "person", "visibility": "private"},
+		map[string]any{"space_id": "spSlow", "space_type": "my_library", "visibility": "private"},
 	}})
 	f.handle("/open-apis/wiki/v2/spaces/spSlow/nodes", func(w http.ResponseWriter, _ *http.Request) {
 		walked = append(walked, "spSlow")

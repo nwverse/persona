@@ -193,10 +193,12 @@ missing a scope marks only that binding, and the others and the chat bot carry o
 
 Each enabled binding runs once a day, at `schedule_hour` local time (default 3) plus a minute of its own, or at once with
 **Sync now** (`POST /api/v1/bots/feishu/sync/bindings/{key}/run`). The first run reads the last 30 days of chats; later runs read what
-changed since the cursors, with a few minutes of overlap. Drive and every personal or private wiki space are read in full, however old (tenant-wide public team wiki spaces, where
-`space_type` is `team` and `visibility` is `public`, are skipped during full-tree walks so company-wide wikis do not
-flood the knowledge base or exhaust the run budget; individual public wiki pages explicitly linked in messages still sync
-on demand via `get_node`): until a walk with no time floor has completed once (`drive:full`, `wiki:<space_id>:full` in
+changed since the cursors, with a few minutes of overlap. Drive and personal wiki spaces (`my_library` / `person`) are read in full, however old (team wiki spaces — where
+`space_type` is `team`, whether `public` or `private` — are never full-tree or incrementally walked so company-wide
+policies, handbooks and org wikis do not flood the knowledge base or exhaust the run budget; existing `wiki:<space_id>`
+and `wiki:<space_id>:full` cursors for team spaces stay frozen without advancing; individual team wiki pages still enter
+through document search when the owner opens or edits them, or on demand via `get_node` when linked in messages or
+external knowledge-base stubs): until a walk with no time floor has completed once (`drive:full`, `wiki:<space_id>:full` in
 `lark_sync_cursors`), each run walks the whole tree, and only a complete walk moves the cursor and sets the mark, so a
 binding whose first run read only 30 days (hubs before #18432) catches up on its next runs. Documents the dedup index already holds at their revision cost
 only the index's answer, and the per-walk cap (2000) counts documents read, not documents listed.
@@ -207,7 +209,7 @@ the first pass walks backward in 30-day windows across runs (widening to a 180-d
 gains that source. **Minutes** are listed too (`POST /open-apis/minutes/v1/minutes/search`,
 `minutes:minutes.search:read`) in bounded `create_time` windows across three deduplicated phases per window — the time window alone (catching accessible minutes shared with the owner beyond strict owner/participant attribution), `owner_ids`, and `participant_ids` — walking backward in 30-day windows on the first pass (widening to 180 days after an empty window and stopping after 2 consecutive empty windows or 3 years), then querying `[since - 24h, now]` incrementally (`minutes_search` cursor, source `minute_search`). Both search cursors record `last_run_at`, `last_hits`, `windows_checked`, and `zero_runs`, and 0-hit or failed passes are logged explicitly (failures also surface in binding health) rather than disappearing silently. A minute that
 cannot be read (no permission on it, a transcript that cannot be exported) is kept as its link or title and the reason
-in `Note` at revision 0, tried again when it is seen next, and named in the hub's log; it is never skipped silently. A run has a 20-minute budget; in full mode, wiki walks, document search, and minutes search each take at most half of the remaining budget (and wiki walks prioritize unfinished and oldest-cursor spaces first) so a large private wiki cannot starve search or linked-document backfill; what is left is read next time.
+in `Note` at revision 0, tried again when it is seen next, and named in the hub's log; it is never skipped silently. A run has a 20-minute budget; in full mode, wiki walks, document search, and minutes search each take at most half of the remaining budget (and wiki walks prioritize unfinished and oldest-cursor spaces first) so a large personal wiki cannot starve search or linked-document backfill; what is left is read next time.
 For bindings that include chat history (`full_with_im`), a lightweight incremental chat sync also runs every 15 minutes
 (5-minute budget) after the first full run: it reads only new messages since each chat's cursor, discovers newly started
 single chats (`chat_type: "p2p_chat"`), and follows any newly linked cloud documents and meeting minutes without walking

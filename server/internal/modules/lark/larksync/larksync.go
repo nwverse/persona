@@ -125,7 +125,7 @@ func (r *run) read(ctx context.Context) error {
 		return nil
 	}
 	// In full mode, IM, search and Drive share the run's full deadline; wiki, doc search and minutes search each
-	// take at most half of the remaining budget when they start so a large private wiki tree (or a deep first-pass
+	// take at most half of the remaining budget when they start so a large personal wiki tree (or a deep first-pass
 	// search backfill) cannot starve downstream search, minutes, and linked-document readers.
 	type fullStep struct {
 		fn       func(context.Context) error

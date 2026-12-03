@@ -919,14 +919,16 @@ func TestSkipWikiSpace(t *testing.T) {
 	}{
 		{name: "public team space", space: apiWikiSpace{SpaceID: "sp1", SpaceType: "team", Visibility: "public"}, want: true},
 		{name: "public team space case and whitespace", space: apiWikiSpace{SpaceID: "sp2", SpaceType: " TEAM ", Visibility: " Public "}, want: true},
-		{name: "private team space", space: apiWikiSpace{SpaceID: "sp3", SpaceType: "team", Visibility: "private"}, want: false},
+		{name: "private team space", space: apiWikiSpace{SpaceID: "sp3", SpaceType: "team", Visibility: "private"}, want: true},
+		{name: "private team space case and whitespace", space: apiWikiSpace{SpaceID: "sp3b", SpaceType: " Team ", Visibility: " Private "}, want: true},
+		{name: "team space with omitted visibility", space: apiWikiSpace{SpaceID: "sp10", SpaceType: "team"}, want: true},
 		{name: "personal space public", space: apiWikiSpace{SpaceID: "sp4", SpaceType: "person", Visibility: "public"}, want: false},
 		{name: "personal space private", space: apiWikiSpace{SpaceID: "sp5", SpaceType: "person", Visibility: "private"}, want: false},
 		{name: "personal space omitted visibility", space: apiWikiSpace{SpaceID: "sp6", SpaceType: "person"}, want: false},
+		{name: "personal space explicit personal type", space: apiWikiSpace{SpaceID: "sp6b", SpaceType: "personal", Visibility: "private"}, want: false},
 		{name: "my_library public", space: apiWikiSpace{SpaceID: "sp7", SpaceType: "my_library", Visibility: "public"}, want: false},
 		{name: "my_library private", space: apiWikiSpace{SpaceID: "sp8", SpaceType: "my_library", Visibility: "private"}, want: false},
 		{name: "omitted space_type with public visibility", space: apiWikiSpace{SpaceID: "sp9", Visibility: "public"}, want: false},
-		{name: "team space with omitted visibility", space: apiWikiSpace{SpaceID: "sp10", SpaceType: "team"}, want: false},
 		{name: "legacy fixture with omitted fields", space: apiWikiSpace{SpaceID: "sp11"}, want: false},
 	}
 	for _, tc := range cases {
@@ -936,11 +938,11 @@ func TestSkipWikiSpace(t *testing.T) {
 	}
 }
 
-// readWiki skips full-tree walks of tenant-wide public team spaces (space_type=="team" && visibility=="public") across
-// paginated space listings without touching their nodes or cursors, while still walking private team, personal,
-// my_library, and omitted-field spaces, and still syncing public wiki pages explicitly linked in messages via
-// readLinkedDocs.
-func TestReadWikiSkipsPublicTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
+// readWiki skips full-tree and incremental walks of all team wiki spaces (space_type=="team", whether visibility is
+// public, private, or omitted) across paginated space listings without touching their nodes or advancing pre-existing
+// cursors, while still walking personal ("person", "my_library") and legacy omitted-field spaces, and still syncing
+// team wiki pages explicitly linked in messages via readLinkedDocs.
+func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 	clk := &fakeClock{t: testNow}
 	f := newFakeOpen(t, clk)
 	s := newTestSyncer(t, clk)
@@ -952,14 +954,14 @@ func TestReadWikiSkipsPublicTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testin
 		map[string]any{"chat_id": "oc_1", "name": "Team", "chat_mode": "group"},
 	}})
 	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
-		textMsg("om_1", "oc_1", "ou_peer", "Please read https://tenant.feishu.cn/wiki/wikPubLinked", testNow.Add(-10*time.Minute)),
+		textMsg("om_1", "oc_1", "ou_peer", "Please read https://tenant.feishu.cn/wiki/wikPubLinked and https://tenant.feishu.cn/wiki/wikPrivLinked", testNow.Add(-10*time.Minute)),
 	}})
 	emptySearch(f)
 	f.data("/open-apis/drive/v1/files", map[string]any{"files": []any{}})
 
-	// Three pages of wiki spaces, including a middle page with ONLY skipped public team spaces to verify pagination
-	// continues to subsequent pages. Public team spaces intentionally have NO /nodes handlers registered on fakeOpen,
-	// so any attempt to walk them fails the test immediately.
+	// Three pages of wiki spaces, including a middle page with ONLY skipped team spaces to verify pagination continues
+	// to subsequent pages. Team spaces intentionally have NO /nodes handlers registered on fakeOpen, so any attempt to
+	// walk them (full or incremental) fails the test immediately.
 	f.handle("/open-apis/wiki/v2/spaces", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("page_token") {
 		case "":
@@ -999,11 +1001,9 @@ func TestReadWikiSkipsPublicTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testin
 	keptSpaces := []struct {
 		spaceID, nodeToken, docToken, title, body string
 	}{
-		{"sp_priv", "wikPriv", "doxPriv", "Private Team Doc", "private team body"},
 		{"sp_person", "wikPerson", "doxPerson", "Personal Doc", "personal body"},
 		{"sp_mylib", "wikMyLib", "doxMyLib", "My Library Doc", "my library body"},
 		{"sp_legacy", "wikLegacy", "doxLegacy", "Legacy Doc", "legacy body"},
-		{"sp_team_novis", "wikTeamNoVis", "doxTeamNoVis", "Team No Vis Doc", "team no vis body"},
 		{"sp_pub_notype", "wikPubNoType", "doxPubNoType", "Pub No Type Doc", "pub no type body"},
 	}
 	registerDocx := func(id, title, body string) {
@@ -1023,22 +1023,27 @@ func TestReadWikiSkipsPublicTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testin
 		registerDocx(ks.docToken, ks.title, ks.body)
 	}
 
-	// Explicitly linked page belonging to the skipped public team space sp_pub1.
+	// Explicitly linked pages belonging to skipped public and private team spaces.
 	f.handle("/open-apis/wiki/v2/spaces/get_node", func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("token"); got != "wikPubLinked" {
-			t.Errorf("get_node token = %q, want wikPubLinked", got)
+		switch tok := r.URL.Query().Get("token"); tok {
+		case "wikPubLinked":
+			writeData(w, map[string]any{"node": map[string]any{
+				"space_id": "sp_pub1", "node_token": "wikPubLinked", "obj_token": "doxPubLinked",
+				"obj_type": "docx", "title": "Linked Public Wiki Page", "obj_edit_time": edited,
+			}})
+		case "wikPrivLinked":
+			writeData(w, map[string]any{"node": map[string]any{
+				"space_id": "sp_priv", "node_token": "wikPrivLinked", "obj_token": "doxPrivLinked",
+				"obj_type": "docx", "title": "Linked Private Wiki Page", "obj_edit_time": edited,
+			}})
+		default:
+			t.Errorf("unexpected get_node token = %q", tok)
 		}
-		writeData(w, map[string]any{"node": map[string]any{
-			"space_id":      "sp_pub1",
-			"node_token":    "wikPubLinked",
-			"obj_token":     "doxPubLinked",
-			"obj_type":      "docx",
-			"title":         "Linked Public Wiki Page",
-			"obj_edit_time": edited,
-		}})
 	})
 	registerDocx("doxPubLinked", "Linked Public Wiki Page", "linked public wiki body")
+	registerDocx("doxPrivLinked", "Linked Private Wiki Page", "linked private wiki body")
 
+	skippedSpaces := []string{"sp_pub1", "sp_pub_case", "sp_priv", "sp_pub2", "sp_team_novis"}
 	res, err := s.Run(t.Context(), b, staticToken("tok"), nil, idx)
 	if err != nil {
 		t.Fatal(err)
@@ -1050,15 +1055,15 @@ func TestReadWikiSkipsPublicTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testin
 		t.Errorf("wiki spaces listed %d times, want 3 pages", got)
 	}
 
-	for _, skipped := range []string{"sp_pub1", "sp_pub_case", "sp_pub2"} {
+	for _, skipped := range skippedSpaces {
 		if f.count("/open-apis/wiki/v2/spaces/"+skipped+"/nodes") != 0 {
-			t.Errorf("skipped public team space %s had /nodes called", skipped)
+			t.Errorf("skipped team space %s had /nodes called", skipped)
 		}
 		if _, ok := res.Cursors["wiki:"+skipped]; ok {
-			t.Errorf("skipped public team space %s unexpectedly wrote cursor", skipped)
+			t.Errorf("skipped team space %s unexpectedly wrote cursor", skipped)
 		}
 		if _, ok := res.Cursors["wiki:"+skipped+fullSuffix]; ok {
-			t.Errorf("skipped public team space %s unexpectedly wrote :full cursor", skipped)
+			t.Errorf("skipped team space %s unexpectedly wrote :full cursor", skipped)
 		}
 	}
 
@@ -1072,22 +1077,41 @@ func TestReadWikiSkipsPublicTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testin
 		}
 	}
 
-	linked, ok := docByKey(res.Docs, larksyncwire.KeyDoc+"doxPubLinked")
-	if !ok || linked.Body != "linked public wiki body" || !slices.Equal(linked.Aliases, []string{"wikPubLinked"}) || !slices.Equal(entries(linked.Sources), []string{b.Key + "/message_link"}) {
-		t.Fatalf("explicitly linked public wiki doc = %+v (ok=%v)", linked, ok)
+	for tok, body := range map[string]string{"doxPubLinked": "linked public wiki body", "doxPrivLinked": "linked private wiki body"} {
+		linked, ok := docByKey(res.Docs, larksyncwire.KeyDoc+tok)
+		if !ok || linked.Body != body || !slices.Equal(entries(linked.Sources), []string{b.Key + "/message_link"}) {
+			t.Fatalf("explicitly linked team wiki doc %s = %+v (ok=%v)", tok, linked, ok)
+		}
 	}
 
-	// Second run with persisted cursors: public team spaces remain skipped and unchanged docs are not re-emitted.
-	res2, err := s.Run(t.Context(), b, staticToken("tok"), res.Cursors, idx)
+	// Second (incremental) run with pre-existing legacy cursors for team spaces (public & private):
+	// team spaces must not have /nodes listed and their existing cursors must not advance.
+	prevCursors := map[string]string{}
+	for k, v := range res.Cursors {
+		prevCursors[k] = v
+	}
+	oldTeamCursor := secs(testNow.Add(-48 * time.Hour))
+	for _, legacy := range []string{"sp_pub1", "sp_priv"} {
+		prevCursors["wiki:"+legacy] = oldTeamCursor
+		prevCursors["wiki:"+legacy+fullSuffix] = "1"
+	}
+	clk.advance(time.Hour)
+	res2, err := s.Run(t.Context(), b, staticToken("tok"), prevCursors, idx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(res2.Errors) != 0 || res2.Partial || len(res2.Docs) != 0 {
 		t.Fatalf("second run = errors %+v partial %v docs %+v", res2.Errors, res2.Partial, res2.Docs)
 	}
-	for _, skipped := range []string{"sp_pub1", "sp_pub_case", "sp_pub2"} {
+	for _, skipped := range skippedSpaces {
+		if f.count("/open-apis/wiki/v2/spaces/"+skipped+"/nodes") != 0 {
+			t.Errorf("second run called /nodes for skipped team space %s", skipped)
+		}
 		if _, ok := res2.Cursors["wiki:"+skipped]; ok {
-			t.Errorf("second run wrote cursor for skipped space %s", skipped)
+			t.Errorf("second run advanced cursor for skipped team space %s", skipped)
+		}
+		if _, ok := res2.Cursors["wiki:"+skipped+fullSuffix]; ok {
+			t.Errorf("second run advanced :full cursor for skipped team space %s", skipped)
 		}
 	}
 }
