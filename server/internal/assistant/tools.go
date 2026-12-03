@@ -323,7 +323,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// The lock screen and the channels hear there is news, not what it is (health.go): decided once, for the push and
 		// its copies alike.
-		space, _ := s.selfSpace(ctx, self)
+		space, spaceKnown := s.selfSpace(ctx, self)
+		if !spaceKnown && self != "" {
+			spaceKnown = s.isMain(ctx, self) || s.isLeader(ctx, self) // the assistant's own, even before its machine lists it
+		}
 		if s.exitPolicy(ctx, a.Title+"\n"+a.Body, self, space).Redact {
 			a.Title, a.Body = s.redactedNotice(ctx, s.lang(ctx), space)
 		}
@@ -368,6 +371,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			machineID:            machine,
 			sessionID:            self,
 			space:                space,
+			spaceKnown:           spaceKnown,
 			held:                 res.Held,
 			heldReason:           res.Reason,
 			deliverySuppressWake: suppressWake,

@@ -415,6 +415,9 @@ type Snapshot struct {
 	// title: so it does not tell the same thing again in other words (assistant/notified_snapshot.go).
 	Notified      []SnapshotNotified
 	NotifiedTotal int // all of them in the window (Notified is the newest few)
+	// NotifiedUnavailable: the log could not be read just now. The line says so instead of leaving it out, which the
+	// node would report as "no longer there" (an empty window is the same, no line).
+	NotifiedUnavailable bool
 	// Asked: the assistant's ask_user questions nobody answered in time, now to-dos waiting for the user's call (#1617),
 	// oldest first.
 	Asked []SnapshotAsked
@@ -438,7 +441,7 @@ type Snapshot struct {
 // and count with where to see the rows (a tool, or the App for Inbox follow-ups), never as empty: the node sends only
 // what changed, so a section that went missing would read as gone, and one rendered without its items as "none".
 type SnapshotOmit struct {
-	Notified, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
+	Notified, NotifiedAll, Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
 }
 
 // SnapshotCut is the line a snapshot cut short ends with (assistant/snapshot_cut).
