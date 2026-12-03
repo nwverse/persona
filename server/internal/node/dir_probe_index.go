@@ -68,7 +68,9 @@ func (i *dirProbeIndex) readable(dir string, deadline time.Time) (string, bool) 
 	if dir == "" {
 		return "", false
 	}
-	key := filepath.Clean(dir)
+	// The path as given, not filepath.Clean: Clean drops ".." lexically, before EvalSymlinks would follow a symlink
+	// in front of it, and it drops a missing component that makes the path unusable ("gone/..").
+	key := dir
 	if i == nil {
 		return dirProbeEval(key)
 	}
@@ -122,7 +124,7 @@ func (i *dirProbeIndex) readable(dir string, deadline time.Time) (string, bool) 
 
 func (n *Node) dirReadable(dir string, deadline time.Time) (string, bool) {
 	if n == nil {
-		return dirProbeEval(filepath.Clean(dir))
+		return dirProbeEval(dir)
 	}
 	return n.dirProbes.readable(dir, deadline)
 }

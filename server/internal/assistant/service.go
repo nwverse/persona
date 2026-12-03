@@ -340,6 +340,7 @@ type Service struct {
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
 	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
+	viewActions      viewActionWakeBook     // view_actions.go: pending card actions waiting for their conversation
 	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
 	avail            availBook              // availability.go
@@ -1581,6 +1582,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 		s.drainRelays(d.MachineID, d.Sessions)
 	}
 	s.undeliveredSeen(d)                      // kept owner messages go once their conversation runs again (undelivered.go)
+	s.viewActionsSeen(d)                      // pending card actions retry once their conversation settles (view_actions.go)
 	s.originsChanged(d.MachineID, d.Sessions) // conversations from before origins were noted (origins.go)
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
