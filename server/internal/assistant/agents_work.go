@@ -125,6 +125,11 @@ const (
 	workSampleGap = 5 * time.Minute
 )
 
+// legacyConversationReplyBy marks the inferred prose-question fallback (#21098),
+// reverted because keyword matches falsely labelled scheduled-task and stale
+// conversations as waiting for a reply. Persisted rows are retired on load.
+const legacyConversationReplyBy = "conversation_reply"
+
 // continueText (tasks_start.go) is what goes on a turn the model service cut off, as the chat's "Retry" on an API error card.
 
 // Card answers the manager acts on itself instead of handing them to the agent: each one's default-language label,
@@ -522,10 +527,25 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	now := time.Now()
 	var forgot []db.SessionWork
 	var forgotIDs []string
+	var retiredReplyIDs []string
 	cards := map[string]proto.Interaction{}
 	var up map[string]proto.Interaction
 	for i := range rows {
 		e := rows[i]
+		// Rollback of #21098: retire persisted inferred "conversation_reply"
+		// fallback cards on upgrade so a false positive does not survive the revert.
+		if e.Work.By == legacyConversationReplyBy {
+			if e.InteractionID != "" {
+				forgotIDs = append(forgotIDs, e.InteractionID)
+				retiredReplyIDs = append(retiredReplyIDs, e.InteractionID)
+			}
+			e.InteractionID, e.WakeAt = "", nil
+			e.Work = proto.WorkState{TurnAt: e.TurnAt}
+			e.UpdatedAt = now.UTC()
+			rows[i] = e
+			forgot = append(forgot, e)
+			continue
+		}
 		if c, ok := v.session(e.MachineID, e.SessionID); ok {
 			if retired, recovered := retiredRetry(c, e); recovered {
 				rows[i] = retired
@@ -579,6 +599,11 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	}
 	for _, id := range forgotIDs {
 		s.recordEnd(id, "cancelled", nil) // kept pending across the restart for this (db ExpireStaleInteractions)
+	}
+	for _, id := range retiredReplyIDs {
+		// The interaction inventory can restore a legacy card before work loads.
+		// Ending history alone would leave that live card keeping sessionBusy true.
+		s.finishInteraction(id)
 	}
 	return true
 }
@@ -823,24 +848,10 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 // workCards are the cards out (the snapshot's interactions besides ask_user's), oldest first.
 func (s *Service) workCards() []proto.Interaction {
 	s.work.mu.Lock()
+	defer s.work.mu.Unlock()
 	out := make([]proto.Interaction, 0, len(s.work.cards))
-	var replies []int
 	for _, ix := range s.work.cards {
-		if e := s.work.entries[[2]string{ix.MachineID, ix.SessionID}]; e != nil && e.Work.By == conversationReplyBy && e.InteractionID == ix.ID {
-			replies = append(replies, len(out))
-		}
 		out = append(out, ix)
-	}
-	s.work.mu.Unlock()
-	if len(replies) > 0 {
-		cfg := s.settings(context.Background())
-		mainMachine := s.confirmedMainMachine(context.Background(), cfg)
-		for _, i := range replies {
-			if cfg.Main != "" && mainMachine != "" && (out[i].SessionID != cfg.Main || out[i].MachineID != mainMachine) {
-				// One request home in Main; the original session remains the answer target.
-				out[i].FoldedUnder, out[i].FoldedUnderMachineID = cfg.Main, mainMachine
-			}
-		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
