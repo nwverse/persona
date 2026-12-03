@@ -72,6 +72,7 @@
     { "name": "todo_calendar_open_full_detail", "value": "打开完整详情" },
     { "name": "todo_detail_subtasks", "value": "子任务 ({n})" },
     { "name": "todo_subtask_waiting", "value": "等待中" },
+    { "name": "todo_state_waiting", "value": "等待中" },
     { "name": "todo_toggled_done_toast", "value": "已完成「{title}」" },
     { "name": "todo_toggled_open_toast", "value": "已重开「{title}」" }
   ]

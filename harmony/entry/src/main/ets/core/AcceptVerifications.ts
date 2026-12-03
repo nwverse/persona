@@ -176,6 +176,7 @@ export function acceptVerificationErrorKey(status: number, code: string = ''): s
   if (cleanCode === 'not_main_conversation') return 'accept_all_not_main';
   if (cleanCode === 'not_verification') return 'accept_all_not_verification';
   if (cleanCode === 'round_changed' || cleanCode === 'todo_accept_round_changed') return 'accept_all_round_changed';
+  if (cleanCode === 'owner_approval' || cleanCode === 'active_work' || cleanCode === 'dismissed') return 'accept_all_none';
   if (status === 403) return 'permission_denied';
   if (status === 400) return 'failed';
   return 'failed';
@@ -201,9 +202,14 @@ export function summarizeAcceptVerificationCounts(
     };
   }
   if (doneCount === 0 && leftCount > 0) {
+    let messageKey = 'accept_all_none';
+    if (detailCode === 'not_main_conversation') messageKey = 'accept_all_not_main';
+    else if (detailCode === 'not_verification') messageKey = 'accept_all_not_verification';
+    else if (detailCode === 'round_changed' || detailCode === 'todo_accept_round_changed') messageKey = 'accept_all_round_changed';
+    else if (skipped === 0 && failed > 0 && !detailCode) messageKey = 'failed';
     return {
       kind: 'error',
-      messageKey: detailCode ? acceptVerificationErrorKey(0, detailCode) : 'accept_all_none',
+      messageKey,
       acceptedCount: 0,
       leftCount,
       detailCode

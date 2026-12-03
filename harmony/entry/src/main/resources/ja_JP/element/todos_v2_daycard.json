@@ -72,6 +72,7 @@
     { "name": "todo_calendar_open_full_detail", "value": "詳細ページを開く" },
     { "name": "todo_detail_subtasks", "value": "サブタスク ({n})" },
     { "name": "todo_subtask_waiting", "value": "待機中" },
+    { "name": "todo_state_waiting", "value": "待機中" },
     { "name": "todo_toggled_done_toast", "value": "「{title}」を完了にしました" },
     { "name": "todo_toggled_open_toast", "value": "「{title}」を再開しました" }
   ]

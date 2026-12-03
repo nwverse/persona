@@ -416,6 +416,11 @@ test('#21898: AcceptVerifications eligibility, max 50 cap, partial failure feedb
     leftCount: 1,
     detailCode: 'round_changed'
   });
+  const allSkippedOwner = acceptAll.parseAcceptVerificationsReply({
+    results: [{ todo_id: 'a', result: 'skipped', code: 'owner_approval' }],
+    accepted: 0, handled: 0, skipped: 1, failed: 0
+  });
+  assert.equal(acceptAll.summarizeAcceptVerificationsReply(allSkippedOwner).messageKey, 'accept_all_none');
   assert.equal(acceptAll.acceptVerificationErrorKey(403, 'not_main_conversation'), 'accept_all_not_main');
 
   // DemoRepository /api/v1/todos/accept-verifications route
@@ -522,6 +527,7 @@ test('#21790: DayCard state transitions, CalendarKit safety guard, 15-min drag s
   await ws.open(wsHarness.client);
   assert.equal(ws.subtasksFor(ws.items.find((i) => i.id === 'p1')).length, 1);
   assert.equal(ws.state(ws.items.find((i) => i.id === 'p1')), 'waiting');
+  assert.equal(ws.hubSection(ws.items.find((i) => i.id === 'p1'), Date.now()), 'waiting');
   const created = await ws.createQuick('Day quick task', '2026-11-18');
   assert.equal(created?.dueDate, '2026-11-18');
 });
@@ -542,10 +548,21 @@ test('UI architectural guards & 4-locale todos_v2_daycard.json parity (base, en_
   assert.match(todoPage, /Column\(\)\.width\(0\)\.height\(0\)\s*\.bindSheet\(\$\$this\.dayCardOpen/);
   assert.match(todoPage, /detents:\s*\[SheetSize\.MEDIUM,\s*SheetSize\.LARGE\]/);
   assert.match(todoPage, /enableOutsideInteractive:\s*true/);
+  assert.match(todoPage, /calendarViewModeChanged\(\)/);
   assert.match(todoPage, /Haptics\.tick\(\)/);
   assert.match(todoPage, /TodoCalendarDayCard\(/);
   assert.match(todoPage, /todos\.calendar\.month_style\./);
   assert.match(todoPage, /todos\.calendar\.system_events\.toggle/);
+
+  // API 26 menu builder binding: direct parameterized builder call (no arrow wrapper)
+  const labsPage = etsText('components/LabsSettingsPage.ets');
+  assert.match(labsPage, /\.bindMenu\(this\.pickerMenu\(kind\)\)/);
+  assert.doesNotMatch(labsPage, /\.bindMenu\(menuBuilder\)/);
+
+  // DayCard async detail guard reads from full workspace items
+  const dayCardPage = etsText('components/TodoCalendarDayCard.ets');
+  assert.match(dayCardPage, /detailOpenSeq/);
+  assert.match(dayCardPage, /this\.workspace\.items\.find/);
 
   // Accept all button wired in AssistantCards and AssistantBriefCard
   assert.match(etsText('components/AssistantCards.ets'), /tray-accept-all/);
@@ -559,7 +576,7 @@ test('UI architectural guards & 4-locale todos_v2_daycard.json parity (base, en_
   const keyMaps = new Map();
   for (const loc of locales) {
     const entries = JSON.parse(readFileSync(new URL(`../entry/src/main/resources/${loc}/element/todos_v2_daycard.json`, import.meta.url), 'utf8')).string;
-    assert.ok(Array.isArray(entries) && entries.length === 74, `${loc} unexpected entry count`);
+    assert.ok(Array.isArray(entries) && entries.length === 75, `${loc} unexpected entry count`);
     const map = new Map();
     for (const e of entries) {
       assert.ok(e.name && typeof e.value === 'string' && e.value.length > 0, `${loc} invalid entry ${e.name}`);
@@ -567,6 +584,7 @@ test('UI architectural guards & 4-locale todos_v2_daycard.json parity (base, en_
       assert.equal(stringJsonKeys.has(e.name), false, `${loc} collides with string.json: ${e.name}`);
       map.set(e.name, e.value);
     }
+    assert.ok(map.has('todo_state_waiting'), `${loc} missing todo_state_waiting`);
     keyMaps.set(loc, map);
   }
   const baseKeys = [...keyMaps.get('base').keys()];

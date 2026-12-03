@@ -12,7 +12,7 @@ import {
 import { Colors } from '../design/Colors';
 import { PersonaSectionLabel } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
@@ -96,8 +96,11 @@ export struct LabsSettingsPage {
     if (!this.model.todosV2Supported || this.model.todosV2Saving || nextValue === this.model.todosV2) return;
     Haptics.tap();
     const ok = await this.model.setTodosV2(nextValue);
-    if (ok && this.mounted) {
+    if (!this.mounted) return;
+    if (ok) {
       toastCenter.success(tr('labs_todos_v2_saved'));
+    } else if (!this.model.todosV2Conflict) {
+      toastCenter.error(trError(this.model.todosV2Error || 'failed'));
     }
   }
 
@@ -105,8 +108,11 @@ export struct LabsSettingsPage {
     if (!this.model.todosV2Supported || !this.model.todosV2 || this.model.todosV2Saving) return;
     Haptics.selection();
     const ok = await this.model.saveTodosV2AttentionPrefs(patch);
-    if (ok && this.mounted) {
+    if (!this.mounted) return;
+    if (ok) {
       toastCenter.success(tr('labs_todos_v2_saved'));
+    } else if (!this.model.todosV2Conflict) {
+      toastCenter.error(trError(this.model.todosV2Error || 'failed'));
     }
   }
 
@@ -166,63 +172,53 @@ export struct LabsSettingsPage {
     .alignItems(HorizontalAlign.Start)
   }
 
-  @Builder autoSeenMenu() {
+  @Builder pickerMenu(kind: string) {
     Menu() {
-      ForEach(TODOS_V2_AUTO_SEEN_OPTIONS.slice(), (mode: string) => {
-        MenuItem({ content: this.autoSeenLabel(mode) })
-          .selected(this.model.todosV2Prefs.todos_v2_auto_seen === mode)
-          .selectIcon(true)
-          .onClick(() => {
-            void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_auto_seen: mode as TodosV2AutoSeen }));
-          })
-          .id('settings.labs.auto_seen.' + mode)
-      }, (mode: string) => mode)
+      if (kind === 'auto_seen') {
+        ForEach(TODOS_V2_AUTO_SEEN_OPTIONS.slice(), (mode: string) => {
+          MenuItem({ content: this.autoSeenLabel(mode) })
+            .selected(this.model.todosV2Prefs.todos_v2_auto_seen === mode)
+            .selectIcon(true)
+            .onClick(() => {
+              void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_auto_seen: mode as TodosV2AutoSeen }));
+            })
+            .id('settings.labs.auto_seen.' + mode)
+        }, (mode: string) => mode)
+      } else if (kind === 'pending_review') {
+        ForEach(TODOS_V2_PENDING_REVIEW_SLA_OPTIONS.slice(), (hours: number) => {
+          MenuItem({ content: this.pendingReviewLabel(hours) })
+            .selected(this.model.todosV2Prefs.todos_v2_pending_review_sla_hours === hours)
+            .selectIcon(true)
+            .onClick(() => {
+              void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_pending_review_sla_hours: hours }));
+            })
+            .id('settings.labs.pending_review_sla.' + String(hours))
+        }, (hours: number) => String(hours))
+      } else if (kind === 'wait_sla') {
+        ForEach(TODOS_V2_CAN_WAIT_SLA_OPTIONS.slice(), (hours: number) => {
+          MenuItem({ content: this.canWaitLabel(hours) })
+            .selected(this.model.todosV2Prefs.todos_v2_can_wait_sla_hours === hours)
+            .selectIcon(true)
+            .onClick(() => {
+              void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_can_wait_sla_hours: hours }));
+            })
+            .id('settings.labs.can_wait_sla.' + String(hours))
+        }, (hours: number) => String(hours))
+      } else {
+        ForEach(TODOS_V2_DIGEST_WINDOW_OPTIONS.slice(), (minutes: number) => {
+          MenuItem({ content: this.digestLabel(minutes) })
+            .selected(this.model.todosV2Prefs.todos_v2_digest_window_minutes === minutes)
+            .selectIcon(true)
+            .onClick(() => {
+              void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_digest_window_minutes: minutes }));
+            })
+            .id('settings.labs.digest_window.' + String(minutes))
+        }, (minutes: number) => String(minutes))
+      }
     }
   }
 
-  @Builder pendingReviewMenu() {
-    Menu() {
-      ForEach(TODOS_V2_PENDING_REVIEW_SLA_OPTIONS.slice(), (hours: number) => {
-        MenuItem({ content: this.pendingReviewLabel(hours) })
-          .selected(this.model.todosV2Prefs.todos_v2_pending_review_sla_hours === hours)
-          .selectIcon(true)
-          .onClick(() => {
-            void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_pending_review_sla_hours: hours }));
-          })
-          .id('settings.labs.pending_review_sla.' + String(hours))
-      }, (hours: number) => String(hours))
-    }
-  }
-
-  @Builder canWaitMenu() {
-    Menu() {
-      ForEach(TODOS_V2_CAN_WAIT_SLA_OPTIONS.slice(), (hours: number) => {
-        MenuItem({ content: this.canWaitLabel(hours) })
-          .selected(this.model.todosV2Prefs.todos_v2_can_wait_sla_hours === hours)
-          .selectIcon(true)
-          .onClick(() => {
-            void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_can_wait_sla_hours: hours }));
-          })
-          .id('settings.labs.can_wait_sla.' + String(hours))
-      }, (hours: number) => String(hours))
-    }
-  }
-
-  @Builder digestMenu() {
-    Menu() {
-      ForEach(TODOS_V2_DIGEST_WINDOW_OPTIONS.slice(), (minutes: number) => {
-        MenuItem({ content: this.digestLabel(minutes) })
-          .selected(this.model.todosV2Prefs.todos_v2_digest_window_minutes === minutes)
-          .selectIcon(true)
-          .onClick(() => {
-            void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_digest_window_minutes: minutes }));
-          })
-          .id('settings.labs.digest_window.' + String(minutes))
-      }, (minutes: number) => String(minutes))
-    }
-  }
-
-  @Builder pickerRow(title: string, hint: string, valueText: string, identity: string, menuBuilder: () => void) {
+  @Builder pickerRow(title: string, hint: string, valueText: string, identity: string, kind: string) {
     Column({ space: Tokens.spaceXs }) {
       Button({ type: ButtonType.Normal }) {
         Row({ space: Tokens.spaceS }) {
@@ -263,7 +259,7 @@ export struct LabsSettingsPage {
       .padding(0)
       .backgroundColor(Color.Transparent)
       .enabled(this.model.todosV2Supported && this.model.todosV2 && !this.model.todosV2Saving)
-      .bindMenu(menuBuilder)
+      .bindMenu(this.pickerMenu(kind))
       .id(identity)
     }
     .width('100%')
@@ -340,6 +336,28 @@ export struct LabsSettingsPage {
         }
       }
 
+      if (this.model.todosV2Error && !this.model.todosV2Conflict) {
+        ListItem() {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill'))
+              .fontSize('18vp')
+              .fontColor([Colors.danger])
+              .accessibilityLevel('no')
+            Text(trError(this.model.todosV2Error))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.danger)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding(Tokens.spaceL)
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .id('settings.labs.error')
+        }
+      }
+
       if (this.loadError && !this.model.todosV2Supported) {
         ListItem() {
           Row({ space: Tokens.spaceS }) {
@@ -410,6 +428,7 @@ export struct LabsSettingsPage {
                 Toggle({ type: ToggleType.Switch, isOn: this.model.todosV2 })
                   .selectedColor(Colors.positive)
                   .enabled(this.model.todosV2Supported && !this.model.todosV2Saving)
+                  .accessibilityText(tr('labs_todos_v2_title'))
                   .onChange((isOn: boolean) => {
                     void this.toggleTodosV2(isOn);
                   })
@@ -467,7 +486,7 @@ export struct LabsSettingsPage {
                 tr('labs_todos_v2_auto_seen_hint'),
                 this.autoSeenLabel(this.model.todosV2Prefs.todos_v2_auto_seen),
                 'settings.labs.auto_seen',
-                () => { this.autoSeenMenu(); }
+                'auto_seen'
               )
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
               this.pickerRow(
@@ -475,7 +494,7 @@ export struct LabsSettingsPage {
                 tr('labs_todos_v2_pending_review_sla_hint'),
                 this.pendingReviewLabel(this.model.todosV2Prefs.todos_v2_pending_review_sla_hours),
                 'settings.labs.pending_review_sla',
-                () => { this.pendingReviewMenu(); }
+                'pending_review'
               )
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
               this.pickerRow(
@@ -483,7 +502,7 @@ export struct LabsSettingsPage {
                 tr('labs_todos_v2_can_wait_sla_hint'),
                 this.canWaitLabel(this.model.todosV2Prefs.todos_v2_can_wait_sla_hours),
                 'settings.labs.can_wait_sla',
-                () => { this.canWaitMenu(); }
+                'wait_sla'
               )
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
               this.pickerRow(
@@ -491,7 +510,7 @@ export struct LabsSettingsPage {
                 tr('labs_todos_v2_digest_window_hint'),
                 this.digestLabel(this.model.todosV2Prefs.todos_v2_digest_window_minutes),
                 'settings.labs.digest_window',
-                () => { this.digestMenu(); }
+                'digest'
               )
               Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
               Row({ space: Tokens.spaceM }) {
@@ -513,6 +532,7 @@ export struct LabsSettingsPage {
                 Toggle({ type: ToggleType.Switch, isOn: this.model.todosV2Prefs.todos_v2_fold_children })
                   .selectedColor(Colors.positive)
                   .enabled(!this.model.todosV2Saving)
+                  .accessibilityText(tr('labs_todos_v2_fold_children_label'))
                   .onChange((isOn: boolean) => {
                     if (isOn !== this.model.todosV2Prefs.todos_v2_fold_children) {
                       void this.applyAttentionPatch(buildTodosV2AttentionPatchPayload({ todos_v2_fold_children: isOn }));
@@ -536,13 +556,14 @@ export struct LabsSettingsPage {
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.secondary)
-                Row({ space: Tokens.spaceS }) {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
                   TextInput({
                     text: this.quietHoursDraft,
                     placeholder: tr('labs_todos_v2_quiet_hours_placeholder')
                   })
-                    .layoutWeight(1)
-                    .constraintSize({ minHeight: Tokens.controlBar })
+                    .constraintSize({ minWidth: 132, minHeight: Tokens.controlBar })
+                    .flexGrow(1)
+                    .flexShrink(1)
                     .backgroundColor(Colors.control)
                     .borderRadius(Tokens.radiusControl)
                     .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))

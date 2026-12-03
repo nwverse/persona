@@ -450,9 +450,10 @@ export struct AssistantCards {
   }
 
   private async executeAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    const scope = this.trayScope();
     try {
       const reply = await this.feed.acceptVerifications(items);
-      if (!reply) return;
+      if (!reply || !this.active || this.trayScope() !== scope) return;
       const summary = summarizeAcceptVerificationCounts(
         reply.accepted,
         reply.handled,
@@ -475,6 +476,7 @@ export struct AssistantCards {
         toastCenter.error(tr(summary.messageKey));
       }
     } catch (error) {
+      if (!this.active || this.trayScope() !== scope) return;
       Haptics.error();
       const rec = error as Object as Record<string, Object>;
       const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
@@ -1062,13 +1064,20 @@ export struct AssistantCards {
   }
   @Builder trayList() {
     Column() {
-      Row({space:8}) {
+      Flex({
+        wrap: FlexWrap.Wrap,
+        alignItems: ItemAlign.Center,
+        alignContent: FlexAlign.Center,
+        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+      }) {
         Text(this.trayLabel(this.trayBucket))
           .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.secondary).layoutWeight(1)
+          .fontColor(Colors.secondary)
+          .flexGrow(1)
+          .flexShrink(1)
         if (this.trayBucket === 'needs' && isAcceptAllEligibleCount(this.acceptAllCandidates().length)) {
           Button({ type: ButtonType.Capsule }) {
             if (this.feed.acceptingVerifications) {

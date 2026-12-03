@@ -632,6 +632,9 @@ export class TodoWorkspace {
       if (!this.loadCurrent(client, revision)) return;
       this.boundRepo = owner.repo();
       this.syncSessions(owner);
+      if (this.effectiveGroup() === 'direction') {
+        this.loadDirections().catch(() => undefined);
+      }
       const refreshRevision = this.listRequestRevision + 1;
       await this.refresh();
       if (!this.loadCurrent(client, revision)) return;
@@ -1657,7 +1660,7 @@ export class TodoWorkspace {
   hubSection(item: TodoWorkspaceItem, now: number): string {
     if (item.hubView) return item.hubView.section;
     const local = this.state(item);
-    if (local === 'needs_you' || local === 'working') return local;
+    if (local === 'needs_you' || local === 'working' || local === 'waiting') return local;
     if (local === 'checking') return 'just_finished';
     if (local === 'done') {
       const closed = Date.parse(item.doneAt), seen = Date.parse(Wire.text(item.data(), 'seen_at'));

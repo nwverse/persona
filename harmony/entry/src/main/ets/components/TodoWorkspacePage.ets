@@ -145,7 +145,7 @@ export struct TodoWorkspacePage {
   }
   aboutToDisappear(): void {
     clearTimeout(this.seenNoticeTimer);
-    this.pageAvailable = false; this.clearDrag();
+    this.pageAvailable = false; this.dayCardOpen = false; this.clearDrag();
     clearInterval(this.clockTimer); this.clockTimer=-1;
     this.openSerial++;
     this.workspaceOpening = false;
@@ -167,7 +167,7 @@ export struct TodoWorkspacePage {
 
   @Monitor('model.profile') profileChanged(): void {
     this.detailEditor.reset(); this.detailPlanKey='';
-    this.expandedGroups=[]; this.showDone=false; this.showShelved=false; this.clearDrag();
+    this.expandedGroups=[]; this.showDone=false; this.showShelved=false; this.dayCardOpen = false; this.clearDrag();
     this.previousAgentsOpen = false;
     this.syncRowBindings();
     if (this.pageAvailable) this.openWorkspace();
@@ -181,6 +181,7 @@ export struct TodoWorkspacePage {
     const becameVisible = !this.lastVisible && this.visible;
     this.lastVisible = this.visible;
     if (!this.visible) {
+      this.dayCardOpen = false;
       this.clearDrag();
       this.workspace.hide();
     }
@@ -211,6 +212,13 @@ export struct TodoWorkspacePage {
   @Monitor('workspace.calendarOpen', 'workspace.calendarAnchor', 'workspace.calendarMode', 'workspace.calendarShowSystemEvents', 'visible')
   calendarEventsTrigger(): void {
     this.refreshSystemCalendarEvents();
+  }
+
+  @Monitor('workspace.calendarOpen', 'workspace.calendarMode', 'workspace.calendarMonthStyle')
+  calendarViewModeChanged(): void {
+    if (!this.workspace.calendarOpen || this.workspace.calendarMode !== 'month' || this.workspace.calendarMonthStyle === 'list') {
+      this.dayCardOpen = false;
+    }
   }
 
   private refreshSystemCalendarEvents(): void {
@@ -1318,7 +1326,7 @@ export struct TodoWorkspacePage {
   }
   private sectionTint(key:string):ResourceColor {
     if (key==='needs_you') return Colors.needs;
-    if (key==='working') return Colors.working;
+    if (key==='working' || key==='waiting') return Colors.working;
     if (key==='just_done' || key==='just_finished' || key==='check') return Colors.unread;
     return key==='pr' ? Colors.link : Colors.secondary;
   }
@@ -1431,6 +1439,7 @@ export struct TodoWorkspacePage {
           .accessibilitySelected(this.workspace.calendarOpen===(mode==='calendar')).enabled(this.workspace.calendarReady)
           .onClick(() => {
             Haptics.selection();
+            if (mode !== 'calendar' || this.workspace.calendarMode !== 'month') this.dayCardOpen = false;
             Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
               this.workspace.setCalendar(mode==='calendar');
             });
@@ -1676,7 +1685,10 @@ export struct TodoWorkspacePage {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .constraintSize({ minHeight: condensed ? 20 : 30 })
+    .constraintSize({ minHeight: condensed ? 20 : Tokens.controlBar })
+    .responseRegion(condensed
+      ? { x: 0, y: -12, width: '100%', height: Tokens.controlBar }
+      : { x: 0, y: 0, width: '100%', height: Tokens.controlBar })
     .padding({ left: condensed ? 2 : 8, right: condensed ? 2 : 8, top: 2, bottom: 2 })
     .backgroundColor(Colors.tealWash)
     .borderRadius(Tokens.radiusBadge)
@@ -1742,11 +1754,22 @@ export struct TodoWorkspacePage {
             Row() { this.calendarItem(item, false) }.layoutWeight(1)
           }
           .width('100%')
-        }, (item: TodoWorkspaceItem) => 'ml:' + item.id + ':' + item.title + ':' + String(item.isDone()) + ':' + item.updatedAt)
+        }, (item: TodoWorkspaceItem) => [
+          'ml',
+          item.id,
+          item.title,
+          String(item.isDone()),
+          item.startError,
+          this.workspace.state(item),
+          item.dueAt,
+          item.dueDate,
+          this.liftedId === item.id ? '1' : '0',
+          item.updatedAt
+        ].join('|'))
 
         ForEach(this.dayEvents(this.workspace.calendarAnchor), (ev: CalendarSystemEvent) => {
           this.calendarSystemEventChip(ev, false)
-        }, (ev: CalendarSystemEvent) => 'mlev:' + ev.id)
+        }, (ev: CalendarSystemEvent) => ['mlev', ev.id, ev.title, ev.calendarName, String(ev.startMs)].join('|'))
       }
     }
     .width('100%')
@@ -1788,11 +1811,11 @@ export struct TodoWorkspacePage {
           }.width(26).height(26)
           if (month && this.workspace.calendarMonthStyle === 'stacked') {
             this.lunarDaySubLabel(this.lunarDayLabel(day))
-            ForEach(this.agendaItems(day).slice(0,3),(item:TodoWorkspaceItem)=>{ this.calendarItem(item,true,day) },(item:TodoWorkspaceItem)=>item.id + ':' + item.title + ':' + String(item.isDone()) + ':' + item.dueAt + ':' + item.dueDate + ':' + item.updatedAt)
+            ForEach(this.agendaItems(day).slice(0,3),(item:TodoWorkspaceItem)=>{ this.calendarItem(item,true,day) },(item:TodoWorkspaceItem)=>[item.id,item.title,String(item.isDone()),item.startError,item.dueAt,item.dueDate,this.liftedId===item.id ? '1' : '0',item.updatedAt].join('|'))
             if (this.agendaItems(day).length < 3 && this.dayEvents(day).length > 0) {
               ForEach(this.dayEvents(day).slice(0, Math.max(0, 3 - this.agendaItems(day).length)), (ev: CalendarSystemEvent) => {
                 this.calendarSystemEventChip(ev, true)
-              }, (ev: CalendarSystemEvent) => ev.id)
+              }, (ev: CalendarSystemEvent) => [ev.id, ev.title, ev.calendarName, String(ev.startMs)].join('|'))
             }
             if (this.agendaItems(day).length + this.dayEvents(day).length > 3) Text('+'+String(this.agendaItems(day).length + this.dayEvents(day).length - 3))
               .fontSize(Tokens.typeSize('badge', this.listCompact())).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
@@ -1803,7 +1826,15 @@ export struct TodoWorkspacePage {
               Row({ space: 2 }) {
                 ForEach(this.agendaItems(day).slice(0, 3), (item: TodoWorkspaceItem) => {
                   Circle().width(4).height(4).fill(item.isDone() ? Colors.secondary : Colors.link)
-                }, (item: TodoWorkspaceItem) => 'dot:' + item.id)
+                }, (item: TodoWorkspaceItem) => [
+                  'dot',
+                  item.id,
+                  String(item.isDone()),
+                  item.startError,
+                  item.dueAt,
+                  item.dueDate,
+                  item.updatedAt
+                ].join('|'))
                 if (this.dayEvents(day).length > 0) {
                   Circle().width(4).height(4).fill(Colors.teal)
                 }
@@ -1832,9 +1863,9 @@ export struct TodoWorkspacePage {
           ForEach(this.calendarPageDays,(day:number)=>{
             Column({space:2}) {
               ForEach(this.agendaItems(day).filter((item:TodoWorkspaceItem)=>hour<0 ? !item.dueAt : !!item.dueAt && new Date(item.due).getHours()===hour),
-                (item:TodoWorkspaceItem)=>{ this.calendarItem(item,this.calendarPageDays.length>1) },(item:TodoWorkspaceItem)=>item.id + ':' + item.title + ':' + String(item.isDone()) + ':' + item.dueAt + ':' + item.dueDate + ':' + item.updatedAt)
+                (item:TodoWorkspaceItem)=>{ this.calendarItem(item,this.calendarPageDays.length>1) },(item:TodoWorkspaceItem)=>[item.id,item.title,String(item.isDone()),item.startError,item.dueAt,item.dueDate,this.liftedId===item.id ? '1' : '0',item.updatedAt].join('|'))
               ForEach(this.dayEvents(day).filter((ev:CalendarSystemEvent)=>hour<0 ? ev.allDay : !ev.allDay && new Date(ev.startMs).getHours()===hour),
-                (ev:CalendarSystemEvent)=>{ this.calendarSystemEventChip(ev, this.calendarPageDays.length>1) }, (ev:CalendarSystemEvent)=>ev.id)
+                (ev:CalendarSystemEvent)=>{ this.calendarSystemEventChip(ev, this.calendarPageDays.length>1) }, (ev:CalendarSystemEvent)=>[ev.id, ev.title, ev.calendarName, String(ev.startMs)].join('|'))
             }.layoutWeight(1).constraintSize({minHeight:hour<0 ? 30 : 48}).backgroundColor(this.selectedDrop(day,hour) ? Colors.selection : Color.Transparent)
               .onClick(()=>this.calendarCreate(hour,day))
               .id('todos.calendar.slot.'+todoDayKey(new Date(day))+'.'+String(hour))
@@ -1857,6 +1888,7 @@ export struct TodoWorkspacePage {
             .responseRegion({x:0,y:-6,width:'100%',height:Tokens.controlBar})
             .accessibilitySelected(this.workspace.calendarMode===mode).onClick(() => {
               Haptics.selection();
+              if (mode !== 'month') this.dayCardOpen = false;
               Motion.run(this.getUIContext(), Motion.sharedElement(nativeEnvironment.reduceMotion), () => {
                 this.workspace.setCalendar(true,mode);
               });
@@ -1918,6 +1950,7 @@ export struct TodoWorkspacePage {
             const up=this.calendarUpMode();
             if (up) {
               Haptics.selection();
+              if (up !== 'month') this.dayCardOpen = false;
               Motion.run(this.getUIContext(), Motion.sharedElement(nativeEnvironment.reduceMotion), () => {
                 this.workspace.setCalendar(true,up);
               });
@@ -1988,7 +2021,7 @@ export struct TodoWorkspacePage {
                 .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
                 .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .fontFeature(Tokens.tabularNumerals).fontColor(Colors.link)
-            }.onClick(() => this.workspace.setCalendar(false))
+            }.onClick(() => { this.dayCardOpen = false; this.workspace.setCalendar(false); })
           }.width('100%').alignItems(HorizontalAlign.Start) }.layoutWeight(1).width('100%').enableScrollInteraction(!this.liftedId).id('todos.calendar.scroll')
         }
       }.layoutWeight(1).width('100%').clip(true)
@@ -2006,6 +2039,7 @@ export struct TodoWorkspacePage {
                 const next = evaluateCalendarPinchStep(this.workspace.calendarMode, ev.scale);
                 if (next) {
                   this.calendarPinchCommitted = true;
+                  if (next !== 'month') this.dayCardOpen = false;
                   Haptics.tick();
                   Motion.run(this.getUIContext(), Motion.layout(nativeEnvironment.reduceMotion), () => {
                     this.workspace.setCalendar(true, next);
@@ -2137,6 +2171,7 @@ export struct TodoWorkspacePage {
             .animation(Motion.state(nativeEnvironment.reduceMotion))
             .accessibilitySelected(mode==='list').enabled(this.workspace.calendarReady).onClick(() => {
               Haptics.selection();
+              if (mode !== 'calendar' || this.workspace.calendarMode !== 'month') this.dayCardOpen = false;
               Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
                 this.workspace.setCalendar(mode==='calendar');
               });

@@ -120,7 +120,7 @@ export struct PhoneTodoDetailForm {
   }
 
   private async toggleSubtaskDone(child: TodoWorkspaceItem): Promise<void> {
-    if (this.workspace.saving || child.startError) return;
+    if (!this.workspace.detailEditable() || this.workspace.saving || child.startError) return;
     const nextDone = !child.isDone();
     if (nextDone) Haptics.success(); else Haptics.tap();
     const ok = await this.workspace.setDone(child, nextDone, true);
@@ -167,7 +167,7 @@ export struct PhoneTodoDetailForm {
               .height(Tokens.controlBar)
               .padding(0)
               .backgroundColor(Color.Transparent)
-              .enabled(!this.workspace.saving)
+              .enabled(this.workspace.detailEditable() && !this.workspace.saving && !child.startError)
               .accessibilityText(tr(child.isDone() ? 'reopen' : 'todo_complete') + ' · ' + child.title)
               .onClick(() => { void this.toggleSubtaskDone(child); })
               .id('todo.detail.subtask.tick.' + child.id)
@@ -219,7 +219,16 @@ export struct PhoneTodoDetailForm {
           }
           .width('100%')
           .padding({ left: Tokens.spaceXs })
-        }, (child: TodoWorkspaceItem) => child.id + ':' + child.title + ':' + String(child.isDone()) + ':' + child.updatedAt)
+        }, (child: TodoWorkspaceItem, idx: number) => [
+          child.id,
+          idx > 0 ? 'd' : 'f',
+          child.title,
+          String(child.isDone()),
+          child.startError,
+          this.subtaskState(child),
+          this.workspace.detailEditable() ? 'e' : 'r',
+          child.updatedAt
+        ].join('|'))
       }
       .width('100%')
       .backgroundColor(Colors.surface)

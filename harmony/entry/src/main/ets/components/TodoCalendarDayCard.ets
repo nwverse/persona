@@ -45,10 +45,18 @@ export struct TodoCalendarDayCard {
   @Local private quickAddSaving: boolean = false;
   @Local private editor: PhoneTodoDetailEditor = new PhoneTodoDetailEditor();
   private lastDayKey: string = '';
+  private mounted: boolean = false;
+  private detailOpenSeq: number = 0;
 
   aboutToAppear(): void {
+    this.mounted = true;
     this.lastDayKey = formatIsoDayKey(this.dayMs);
     this.syncDetailEditor();
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.detailOpenSeq++;
   }
 
   @Monitor('dayMs')
@@ -56,6 +64,7 @@ export struct TodoCalendarDayCard {
     const nextKey = formatIsoDayKey(this.dayMs);
     if (nextKey !== this.lastDayKey) {
       this.lastDayKey = nextKey;
+      this.detailOpenSeq++;
       this.detailTodoId = '';
       this.expandedEventId = '';
       this.quickAddOpen = false;
@@ -70,7 +79,7 @@ export struct TodoCalendarDayCard {
 
   private syncDetailEditor(): void {
     if (!this.detailTodoId) return;
-    const item = this.dayTodos().find((t: TodoWorkspaceItem) => t.id === this.detailTodoId);
+    const item = this.workspace.items.find((t: TodoWorkspaceItem) => t.id === this.detailTodoId);
     if (item && this.workspace.selected.id === item.id) {
       this.editor.sync(this.workspace);
     }
@@ -184,16 +193,27 @@ export struct TodoCalendarDayCard {
 
   private async openTodoInline(todo: TodoWorkspaceItem): Promise<void> {
     Haptics.selection();
-    this.detailTodoId = todo.id;
+    const seq = ++this.detailOpenSeq;
+    const targetDayKey = formatIsoDayKey(this.dayMs);
+    const targetId = todo.id;
     await this.workspace.openRow(todo);
-    await this.workspace.loadDetailProjects();
-    this.editor.sync(this.workspace);
+    if (!this.mounted || seq !== this.detailOpenSeq || formatIsoDayKey(this.dayMs) !== targetDayKey) return;
+    if (this.workspace.selected.id === targetId) {
+      this.detailTodoId = targetId;
+      this.editor.sync(this.workspace);
+      await this.workspace.loadDetailProjects();
+      if (!this.mounted || seq !== this.detailOpenSeq || formatIsoDayKey(this.dayMs) !== targetDayKey) return;
+      if (this.workspace.selected.id === targetId && this.detailTodoId === targetId) {
+        this.editor.sync(this.workspace);
+      }
+    }
   }
 
   private jumpToAgent(agent: TodoWorkspaceAgent): void {
     Haptics.tap();
     const sessionRow = this.workspace.agentSession(agent);
     // Close DayCard before opening Agent chat so no sheet stays behind the conversation push.
+    this.detailOpenSeq++;
     this.detailTodoId = '';
     this.onClose();
     this.onOpenAgent(sessionRow);
@@ -481,7 +501,6 @@ export struct TodoCalendarDayCard {
           tone: Colors.link,
           statusMenu: () => { this.todoStatusMenu(); },
           onOpenSubtask: (child: TodoWorkspaceItem) => {
-            this.detailTodoId = child.id;
             void this.openTodoInline(child);
           }
         })
@@ -524,7 +543,13 @@ export struct TodoCalendarDayCard {
                   .backgroundColor(Color.Transparent)
                   .onClick(() => this.jumpToAgent(agent))
                   .id('todo.calendar.daycard.agent.' + agent.sessionId)
-              }, (agent: TodoWorkspaceAgent) => agent.machineId + ':' + agent.sessionId)
+              }, (agent: TodoWorkspaceAgent, idx: number) => [
+                agent.machineId,
+                agent.sessionId,
+                idx > 0 ? 'd' : 'f',
+                agent.title,
+                this.workspace.machineName(agent.machineId)
+              ].join('|'))
             }
             .width('100%')
             .backgroundColor(Colors.surface)
@@ -545,6 +570,7 @@ export struct TodoCalendarDayCard {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(() => {
             Haptics.tap();
+            this.detailOpenSeq++;
             this.detailTodoId = '';
             this.onClose();
             this.onOpenFullDetail(todo);
@@ -572,6 +598,7 @@ export struct TodoCalendarDayCard {
         trailingIdentity: this.activeDetailTodo() ? '' : 'todo.calendar.daycard.show_day',
         showDivider: true,
         onClose: () => {
+          this.detailOpenSeq++;
           if (this.activeDetailTodo()) {
             this.detailTodoId = '';
           } else {
@@ -579,6 +606,7 @@ export struct TodoCalendarDayCard {
           }
         },
         onTrailing: () => {
+          this.detailOpenSeq++;
           this.detailTodoId = '';
           this.onShowDay(this.dayMs);
         }
@@ -639,7 +667,20 @@ export struct TodoCalendarDayCard {
                     ForEach(this.dayTodos(), (item: TodoWorkspaceItem, idx: number) => {
                       if (idx > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.controlBar + Tokens.spaceM })
                       this.todoDayRow(item)
-                    }, (item: TodoWorkspaceItem) => item.id + ':' + item.title + ':' + String(item.isDone()) + ':' + item.updatedAt)
+                    }, (item: TodoWorkspaceItem, idx: number) => [
+                      item.id,
+                      idx > 0 ? 'd' : 'f',
+                      this.focusedId === item.id ? '1' : '0',
+                      item.title,
+                      String(item.isDone()),
+                      item.startError,
+                      this.workspace.state(item),
+                      item.dueAt,
+                      item.dueDate,
+                      this.workspace.projectTitle(item),
+                      this.leadAgentSummary(item),
+                      item.updatedAt
+                    ].join('|'))
                   }
                   .width('100%')
                   .backgroundColor(Colors.surface)
@@ -661,7 +702,16 @@ export struct TodoCalendarDayCard {
                       ForEach(this.dayEvents(), (ev: CalendarSystemEvent, idx: number) => {
                         if (idx > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.controlBar + Tokens.spaceM })
                         this.systemEventRow(ev)
-                      }, (ev: CalendarSystemEvent) => ev.id)
+                      }, (ev: CalendarSystemEvent, idx: number) => [
+                        ev.id,
+                        idx > 0 ? 'd' : 'f',
+                        this.expandedEventId === ev.id ? '1' : '0',
+                        ev.title,
+                        ev.calendarName,
+                        String(ev.startMs),
+                        String(ev.endMs),
+                        String(ev.allDay)
+                      ].join('|'))
                     }
                     .width('100%')
                     .backgroundColor(Colors.surface)
