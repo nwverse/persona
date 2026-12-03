@@ -4,6 +4,7 @@ import type { NextStepProposal, ToolTurnProjection, TranscriptItem } from '../co
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
 import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
+import type { EngineSwitchContext } from '../core/EngineSwitch';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -294,6 +295,9 @@ export class ChatMessage {
   historical: boolean = false;
   unread: boolean = false;
   replyUsage: ReplyTokenUsage | null = null;
+  engineSwitch?: EngineSwitchContext;
+  replyModel: string = '';
+  replySeq: number = 0;
   raw: string = '{}';
   constructor(id: string = '', role: string = 'assistant', text: string = '') { this.id = id; this.role = role; this.text = text; }
 }

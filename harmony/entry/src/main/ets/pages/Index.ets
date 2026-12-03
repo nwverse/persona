@@ -81,7 +81,8 @@ import { SessionWorkspace } from '../models/SessionWorkspace';
 import { sessionModeAvailable } from '../models/SessionModes';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ComposeListItemV2, ContentItemV2, KeyboardAvoidMode, TextModifier, SymbolGlyphModifier, CapsuleSegmentButtonV2, SegmentButtonV2Items, ColorMetrics, LengthMetrics, uiMaterial, window, IconTypeV2 } from '@kit.ArkUI';
-import { ClientModel, client } from '../models/ClientModel';
+import { ClientModel, client, SideLandingTarget } from '../models/ClientModel';
+import { pickerAvailable } from '../core/AssistantModelSwitchLogic';
 import { ResourceRow, HubProfile, Wire } from '../models/Wire';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { Pairing, PairingTarget } from '../platform/Pairing';
@@ -211,6 +212,8 @@ struct Index {
   @Local activityVisible: boolean = false;
   @Local chatBodyMenuVisible: boolean = false;
   @Local chatMenuRevision: number = 0;
+  @Local askSideRequest: number = 0;
+  @Local assistantModelRequest: number = 0;
   @Local private phoneHeaderHeight: number = 0;
   private routeRevision: number = 0;
   @Local stack: NavPathStack = new NavPathStack();
@@ -2447,15 +2450,28 @@ struct Index {
     return copy;
   }
   private openRow(row: ResourceRow, root: boolean = true): void {
-    const name = NavigationContext.destination(row);
+    const resolved = row.kind === 'session' && typeof this.model.resolveEngineSwitchHome === 'function'
+      ? this.model.resolveEngineSwitchHome(row)
+      : row;
+    const name = NavigationContext.destination(resolved);
     this.chatReady = false; this.detailRoute = '';
-    if (row.kind === 'session') { this.relatedAnchors.clear(); this.stack.clear(); this.tool = 0; }
-    const target = this.routeTarget(row, root || !this.stack.size()), data = target.data();
+    if (resolved.kind === 'session') { this.relatedAnchors.clear(); this.stack.clear(); this.tool = 0; }
+    const target = this.routeTarget(resolved, root || !this.stack.size()), data = target.data();
     const handoff = target.kind === 'inbox' && Wire.bool(data, 'open_handoff');
     if (Wire.has(data, 'open_handoff')) { data['open_handoff'] = false; target.raw = JSON.stringify(data); }
     const param = JSON.stringify(target);
     if (handoff) this.pendingInboxHandoff = this.childKey(name, param);
     this.stack.pushPath({ name: name, param: param }); this.savePath();
+  }
+  private openUnreadSideSession(parentRow: ResourceRow, sideKey: string): void {
+    const side = this.model.sessions.find((item: ResourceRow) => item.key() === sideKey) ||
+      this.agentWorkspace.sideRowsFor(parentRow).find((item: ResourceRow) => item.key() === sideKey);
+    if (side) {
+      const landing = new SideLandingTarget(parentRow.key(), side);
+      this.model.sideLanding = landing;
+      this.detailModel.sideLanding = landing;
+    }
+    this.openRow(parentRow);
   }
   private async openMachineChat(param: Object, agent: ResourceRow, name: string = 'settings'): Promise<void> {
     const source = this.childKey(name, param), machine = name === 'machine_settings' || name === 'machine_agents' ? this.routeRow(param) : NavigationContext.from(name, param as string).row;
@@ -3617,6 +3633,15 @@ struct Index {
     sheets.push({ title: tr('voice'), group:'controls', symbol:$r('sys.symbol.mic'), action: () => { if (valid()) this.openSettings('voice', true); } });
     if (canEdit && sessionModeAvailable(owner.selected, 'effort')) sheets.push({ title: tr('effort'), group:'controls', symbol:$r('sys.symbol.slider_horizontal_2'), action: () => { if (valid()) this.openSettings('session_effort', true); } });
     if (canEdit && sessionModeAvailable(owner.selected, 'model')) sheets.push({ title: tr('model'), group:'controls', symbol:$r('sys.symbol.square_stack_3d'), action: () => { if (valid()) this.openSettings('session_model', true); } });
+    if (owner.connected && owner.selected.kind === 'conversation' && Array.isArray(owner.features) && pickerAvailable(true, owner.features)) {
+      sheets.push({
+        title: tr('model'),
+        identity: 'chat.actions.assistant_model',
+        group: 'controls',
+        symbol: $r('sys.symbol.square_stack_3d'),
+        action: () => { if (valid()) { this.assistantModelRequest++; } }
+      });
+    }
     if ((canEdit || owner.demo) && sessionModeAvailable(owner.selected, 'service_tier')) sheets.push({ title: tr('session_speed'), identity: 'chat.actions.speed', group:'controls', symbol:$r('sys.symbol.bolt'), action: () => { if (valid()) this.openSettings('session_speed', true); } });
     if (owner.selected.kind === 'conversation' && (owner.selected.session || owner.selected.id)) {
       sheets.push({
@@ -3646,6 +3671,15 @@ struct Index {
     }
     const sid = owner.selected.session || owner.selected.id;
     const isMainChat = owner.selected.kind === 'conversation' && sid === owner.mainId && (!owner.mainMachineId || owner.selected.machine === owner.mainMachineId);
+    if (typeof owner.canAskOnTheSide === 'function' && owner.canAskOnTheSide(owner.selected)) {
+      sheets.push({
+        title: tr('ask_on_side'),
+        identity: 'chat.actions.ask_side',
+        group: 'chat',
+        symbol: $r('sys.symbol.message'),
+        action: () => { if (valid()) { this.askSideRequest++; } }
+      });
+    }
     if (owner.connected && owner.isChat() && !isMainChat && owner.selected.machine && (owner.demo || Wire.bool(owner.selected.data(), 'can_fork'))) {
       sheets.push({ title: tr('fork_continue_new_chat'), identity: 'chat.actions.fork', group:'chat', symbol:$r('sys.symbol.arrowshape_turn_up_right'), action: () => { if (valid()) { void this.forkCurrentChat(); } } });
     }
@@ -3798,7 +3832,7 @@ struct Index {
       onRepositoryOpen:(kind:string,key:string) => this.openAgentRepositoryRoute(kind,key),
       onRepositoryChanged:(tree:ProjectWorktree,change:WorktreeChange) => { this.worktreeChanged(tree,change,'agent_repositories',():boolean => this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo' && (this.wide() || !this.stack.size())).catch((err:Error) => this.model.reportError(err)); },
       onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, onOpenHubUpdate:()=>{this.openSettings('hub_update');}, dismissSearchRevision: this.dismissSearchRevision, closeSpaceDismissRevision: this.closeSpaceDismissRevision, onCloseSpaceOpenChange: (open: boolean) => { this.closeSpaceSheetOpen = open; }, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1 && (this.wide() || this.rail() || !this.phoneTop), selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
-      onOpen: (row: ResourceRow) => this.openRow(row), onVisible: (row: ResourceRow, ratio: number) => {
+      onOpen: (row: ResourceRow) => this.openRow(row), onOpenUnreadSide: (parentRow: ResourceRow, sideKey: string) => this.openUnreadSideSession(parentRow, sideKey), onVisible: (row: ResourceRow, ratio: number) => {
         this.rowVisibility.set(this.model.scope() + row.key(), ratio); if (row.key() === this.detailModel.selected.key()) this.visibilityEpoch++;
       } })
   }
@@ -4096,7 +4130,7 @@ struct Index {
   @Builder projectAgentMatches(workspace:AgentWorkspace,tasks:AgentTaskGrouping,decisions:AgentDecisionQueue) {
     AgentListPage({model:this.model,workspace:workspace,taskGrouping:tasks,decisions:decisions,projectCatalog:this.projectCatalog,externalSearchControls:true,
       compactRoot:true,retainWorkspace:true,active:this.projectPlace(),selectedRow:this.detailModel.selected,
-      onOpen:(row:ResourceRow) => this.openLinkedResource(row),onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row)})
+      onOpen:(row:ResourceRow) => this.openLinkedResource(row),onOpenUnreadSide:(parentRow:ResourceRow,sideKey:string) => this.openUnreadSideSession(parentRow,sideKey),onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row)})
   }
   @Builder railSpaceButton(kind: string) {
     if (kind === 'notifications') {
@@ -5558,7 +5592,7 @@ struct Index {
           const child = this.childKey(name, param);
           if (floating && this.activeChild === child && this.targetReady(name, param)) this.longDraftIdentity = child;
           else if (!floating && this.longDraftIdentity === child) this.longDraftIdentity = '';
-        }, onPrimaryStop: (shown: boolean) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.inlineStopIdentity = shown ? JSON.stringify([this.detailModel.scope(), this.detailModel.connectionGeneration(), this.detailModel.target()]) : ''; }, onShowActions: () => this.showChatActions(name, param), actionItems: this.chatMenuActions, actionsVisible: this.chatBodyMenuVisible && this.activeChild === this.childKey(name, param), actionsRequest: this.chatMenuRevision, onHideActions: (request: number) => this.closeChatActions(request) })
+        }, onPrimaryStop: (shown: boolean) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.inlineStopIdentity = shown ? JSON.stringify([this.detailModel.scope(), this.detailModel.connectionGeneration(), this.detailModel.target()]) : ''; }, onShowActions: () => this.showChatActions(name, param), actionItems: this.chatMenuActions, actionsVisible: this.chatBodyMenuVisible && this.activeChild === this.childKey(name, param), actionsRequest: this.chatMenuRevision, askSideRequest: this.askSideRequest, assistantModelRequest: this.assistantModelRequest, onHideActions: (request: number) => this.closeChatActions(request) })
         else this.targetLoading(name, param)
       } else if (name === 'history') {
         if (this.targetReady(name, param)) InteractionHistoryPage({ model: this.detailModel, active: this.activeChild === this.childKey(name, param), onLink: (address: string) => this.openReader(address) })

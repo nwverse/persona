@@ -43,6 +43,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersonalAgentSources, shouldShowPersonalAgentsHeading } from '../core/PersonalAgents';
 import { PersonalAgentsSheet } from './PersonalAgentsSheet';
+import { SideUnreadLine } from './SideSessionsViews';
 import {
   NeedsYouTimeModel,
   NeedsYouTimePart,
@@ -212,6 +213,7 @@ export struct AgentListPage {
   @Local refreshing: boolean = false;
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Event onOpen: (row: ResourceRow) => void = () => {};
+  @Event onOpenUnreadSide: (parentRow: ResourceRow, sideKey: string) => void = () => {};
   @Event onOpenTodo: (row: ResourceRow) => void = () => {};
   @Event onRepositoryOpen: (kind:string,key:string) => void = () => {};
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
@@ -713,8 +715,9 @@ export struct AgentListPage {
   }
 
   private openRow(row: ResourceRow): void {
+    const resolved = this.workspace.resolveEngineHome(this.workspace.sideFoldHome(row));
     if (this.compactRoot) { this.searchField.stopEditing(); this.resetSearchReveal(); }
-    this.workspace.selectRow(row); this.onOpen(row);
+    this.workspace.selectRow(resolved); this.onOpen(resolved);
   }
 
   private openRename(row: ResourceRow): void {
@@ -1348,7 +1351,9 @@ export struct AgentListPage {
         showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
         controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
-        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName})
+        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
+        sideUnread:this.workspace.sideUnreadSummary(binding.bound.value),
+        onOpenUnreadSide:(sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)})
     }.width('100%').accessibilityGroup(true)
       .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
         this.rowTime(binding.presentation),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
@@ -1477,7 +1482,14 @@ export struct AgentListPage {
               if (binding.presentation.muted) { SymbolGlyph(Symbols.muted).fontSize('12vp').fontColor([Colors.secondary]) }
               if (!this.narrowRow() && this.rowTime(binding.presentation)) Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }.width('100%').alignItems(VerticalAlign.Center)
-            if (binding.presentation.recentContent) {
+            if (this.workspace.sideUnreadSummary(binding.bound.value)) {
+              SideUnreadLine({
+                summary: this.workspace.sideUnreadSummary(binding.bound.value)!,
+                fontScale: this.environment.fontScale,
+                onOpenSide: (sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)
+              })
+            }
+            if (binding.presentation.recentContent && !(this.workspace.sideUnreadSummary(binding.bound.value)?.replacesPreview)) {
               Row({ space: 6 }) {
                 Text(binding.presentation.recentContent).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
                   .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
