@@ -2332,9 +2332,14 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	c, err := s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(msg), msg.source()), MachineID: targetMachine, Space: space, Origin: OriginSpawned, OriginRef: self,
-		Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
-	if err != nil {
+	event := s.relaySystemEvent(sctx, relayMsgID(relayNewKey, msg), msg)
+	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
+		delivery := msg
+		delivery.Text = body
+		return s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(delivery), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self,
+			Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, RequireLauncher: a.Tier != ""})
+	})
+	if err != nil && c.SessionID == "" {
 		return "", err
 	}
 	started = true
@@ -2357,6 +2362,9 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	}
 	b.mu.Unlock()
 	s.titleNew(c.MachineID, c.SessionID, time.Now())
+	if err != nil {
+		return "", err
+	}
 	note := quoteNote(quote)
 	lang := s.lang(ctx)
 	if a.Tier != "" {

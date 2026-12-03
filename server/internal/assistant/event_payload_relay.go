@@ -15,20 +15,7 @@ func (s *Service) budgetRelayEvent(ctx context.Context, machine, to, onceID stri
 	}
 	switch msg.Tool {
 	case "conversation_send", "conversation_new":
-		if len(msg.Text) <= eventRelayBytes {
-			return text, false, nil
-		}
-		budget := eventRelayBytes
-		if msg.Quote != nil {
-			budget = eventActionBytes // The separately verified quote is rendered in full.
-		}
-		if len(msg.Text) <= budget {
-			return text, false, nil
-		}
-		body, err := s.budgetSystemEvent(ctx, machine, to, systemEvent{
-			budget: budget, key: onceID, title: msg.FromTitle, source: msg.From,
-			status: "relayed", link: sessionLink(s.webBase(ctx), "", msg.From, true), payload: msg.Text,
-		})
+		body, err := s.budgetSystemEvent(ctx, machine, to, s.relaySystemEvent(ctx, onceID, msg))
 		if err != nil || body == msg.Text {
 			return text, false, err
 		}
@@ -42,6 +29,18 @@ func (s *Service) budgetRelayEvent(ctx context.Context, machine, to, onceID stri
 	default:
 		return text, false, nil
 	}
+}
+
+func (s *Service) relaySystemEvent(ctx context.Context, key string, msg relayMsg) systemEvent {
+	budget := eventRelayBytes
+	if msg.Quote != nil {
+		budget = eventActionBytes // The separately verified quote is rendered in full.
+	}
+	event := systemEvent{budget: budget, key: key, title: msg.FromTitle, source: msg.From, status: "relayed", payload: msg.Text}
+	if len(msg.Text) > budget {
+		event.link = sessionLink(s.webBase(ctx), "", msg.From, true)
+	}
+	return event
 }
 
 func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceID string, msg relayMsg, text, header string) (string, bool, error) {

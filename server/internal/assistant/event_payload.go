@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
@@ -30,6 +32,16 @@ const (
 type systemEventStore interface {
 	PutSystemEventPayload(ctx context.Context, machine, session, id string, payload []byte) error
 	SystemEventPayloadPage(ctx context.Context, machine, session, id string, offset, limit int) ([]byte, error)
+}
+
+type systemEventLaunchStore interface {
+	ReserveSystemEventLaunch(ctx context.Context, machine, id string, payload []byte) error
+	BindSystemEventLaunch(ctx context.Context, machine, session, id string) error
+}
+
+type systemEventLaunchWait struct {
+	machine string
+	done    chan struct{}
 }
 
 type systemEvent struct {
@@ -57,6 +69,15 @@ func (s *Service) budgetSystemEvent(ctx context.Context, machine, session string
 	if !ok || machine == "" || session == "" {
 		return "", errors.New("cannot retain system event for this conversation")
 	}
+	id, summary := summarizeSystemEvent(machine, session, event)
+	if err := st.PutSystemEventPayload(ctx, machine, session, id, []byte(event.payload)); err != nil {
+		s.logf("store system event %s: %v", id, err)
+		return "", errors.New("system event could not be retained")
+	}
+	return summary, nil
+}
+
+func summarizeSystemEvent(machine, session string, event systemEvent) (string, string) {
 	// Bind retries to the same content without overwriting a previously
 	// delivered ID if a queued event is refreshed before a subsequent send.
 	digest := sha256.New()
@@ -64,13 +85,8 @@ func (s *Service) budgetSystemEvent(ctx context.Context, machine, session string
 		_, _ = io.WriteString(digest, part)
 		_, _ = io.WriteString(digest, "\x00")
 	}
-	payload := []byte(event.payload)
-	_, _ = digest.Write(payload)
+	_, _ = io.WriteString(digest, event.payload)
 	id := eventIDPrefix + hex.EncodeToString(digest.Sum(nil)[:16])
-	if err := st.PutSystemEventPayload(ctx, machine, session, id, payload); err != nil {
-		s.logf("store system event %s: %v", id, err)
-		return "", errors.New("system event could not be retained")
-	}
 
 	excerpt := event.excerpt
 	if excerpt == "" {
@@ -89,7 +105,53 @@ func (s *Service) budgetSystemEvent(ctx context.Context, machine, session string
 		Status: eventSummaryField(event.status, 96), Excerpt: eventSummaryField(excerpt, 512),
 		URL: event.link, EventID: id, ExpandEvent: expandEventInput{ID: id},
 	})
-	return string(summary), nil
+	return id, string(summary)
+}
+
+// startSystemEvent keeps a launch spill sealed until a trusted start reply
+// supplies the recipient, including runtimes that choose their own session ID.
+func (s *Service) startSystemEvent(ctx context.Context, machine string, event systemEvent, start func(machine, body string) (proto.Session, error)) (proto.Session, error) {
+	if len(event.payload) <= event.budget {
+		return start(machine, event.payload)
+	}
+	if machine == "" {
+		machine = s.settings(ctx).MachineID
+	}
+	machine = s.canonical(machine)
+	store, ok := s.store().(systemEventLaunchStore)
+	if !ok || machine == "" {
+		return proto.Session{}, errors.New("cannot retain system event for the new conversation")
+	}
+	event.key += "\x00" + randomHex(16)
+	id, summary := summarizeSystemEvent(machine, "", event)
+	if err := store.ReserveSystemEventLaunch(ctx, machine, id, []byte(event.payload)); err != nil {
+		s.logf("reserve system event launch %s: %v", id, err)
+		return proto.Session{}, errors.New("system event could not be retained")
+	}
+	wait := systemEventLaunchWait{machine: machine, done: make(chan struct{})}
+	s.eventLaunches.Store(id, wait)
+	defer func() {
+		close(wait.done)
+		s.eventLaunches.Delete(id)
+	}()
+
+	session, err := start(machine, summary)
+	if session.SessionID == "" {
+		if err != nil {
+			return session, err
+		}
+		return session, errors.New("the node did not identify the system event recipient")
+	}
+	if s.canonical(session.MachineID) != machine {
+		return session, errors.Join(err, errors.New("system event launch returned a different computer"))
+	}
+	bindCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if bindErr := store.BindSystemEventLaunch(bindCtx, machine, session.SessionID, id); bindErr != nil {
+		s.logf("bind system event launch %s: %v", id, bindErr)
+		return session, errors.Join(err, fmt.Errorf("conversation %s started, but its system event is unavailable", session.SessionID))
+	}
+	return session, err
 }
 
 func eventUTF8Prefix(text string, limit int) string {
@@ -136,7 +198,20 @@ func (s *Service) toolExpandEvent(ctx context.Context, machine, session string, 
 	if !ok || machine == "" || session == "" {
 		return "", unavailable
 	}
+	starting, _ := s.eventLaunches.Load(in.ID)
 	body, err := st.SystemEventPayloadPage(ctx, machine, session, in.ID, in.Offset, eventPageBytes+1)
+	if launch, ok := starting.(systemEventLaunchWait); ok && launch.machine == machine && len(body) == 0 && err == nil {
+		// A runtime can ask for its first turn's event before assistant.send
+		// replies. Wait for its receipt, then repeat the same scoped read.
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		case <-launch.done:
+			body, err = st.SystemEventPayloadPage(ctx, machine, session, in.ID, in.Offset, eventPageBytes+1)
+		}
+	}
 	if err != nil {
 		s.logf("read system event %s: %v", in.ID, err)
 		return "", errors.New("system event could not be read")

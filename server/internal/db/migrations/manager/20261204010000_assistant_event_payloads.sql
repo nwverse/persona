@@ -6,7 +6,7 @@ CREATE TABLE assistant_event_payloads (
     expires_at timestamptz NOT NULL,
     payload bytea NOT NULL,
     payload_bytes integer GENERATED ALWAYS AS (octet_length(payload)) STORED,
-    PRIMARY KEY (machine_id, session_id, id)
+    PRIMARY KEY (machine_id, id)
 );
 
 CREATE INDEX assistant_event_payloads_expiry ON assistant_event_payloads (expires_at);

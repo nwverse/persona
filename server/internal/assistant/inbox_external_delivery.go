@@ -409,9 +409,12 @@ func (s *Service) renderExternalUpdateBody(ctx context.Context, work w.ExternalI
 }
 
 func (s *Service) budgetExternalInboxEvent(ctx context.Context, machine, session, key, status string, work w.ExternalInboxEvent) (string, error) {
-	payload := firstNonEmpty(work.Payload, work.Summary)
-	return s.budgetSystemEvent(ctx, machine, session, systemEvent{
+	return s.budgetSystemEvent(ctx, machine, session, externalInboxSystemEvent(key, status, work))
+}
+
+func externalInboxSystemEvent(key, status string, work w.ExternalInboxEvent) systemEvent {
+	return systemEvent{
 		budget: eventExternalBytes, key: key, title: work.Title, source: string(work.Ref.Provider), status: status,
-		link: work.URL, payload: payload,
-	})
+		link: work.URL, payload: firstNonEmpty(work.Payload, work.Summary),
+	}
 }

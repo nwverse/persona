@@ -102,3 +102,41 @@ func TestSystemEventPayloadManagerCaps(t *testing.T) {
 		t.Fatalf("older large event survived: %q, %v", got, err)
 	}
 }
+
+func TestSystemEventLaunchBinding(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	const machine, session, id = "event-machine", "new-recipient", "launch-event"
+	payload := []byte("stored before launch")
+	if err := d.ReserveSystemEventLaunch(ctx, machine, id, payload); err != nil {
+		t.Fatal(err)
+	}
+	read := func(session string) []byte {
+		t.Helper()
+		got, err := d.SystemEventPayloadPage(ctx, machine, session, id, 0, 128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if read("") != nil || read(session) != nil {
+		t.Fatal("a launch without a confirmed receiver exposed its payload")
+	}
+	if err := d.BindSystemEventLaunch(ctx, "other-computer", session, id); err == nil {
+		t.Fatal("another computer bound the reservation")
+	}
+	for range 2 {
+		if err := d.BindSystemEventLaunch(ctx, machine, session, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.ReserveSystemEventLaunch(ctx, machine, id, []byte("duplicate")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BindSystemEventLaunch(ctx, machine, "other-session", id); err == nil {
+		t.Fatal("an acknowledged event was reassigned after a repeated reservation")
+	}
+	if got := read(session); !bytes.Equal(got, payload) || read("other-session") != nil {
+		t.Fatalf("payload for the confirmed recipient = %q", got)
+	}
+}

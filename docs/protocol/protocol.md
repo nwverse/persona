@@ -7746,7 +7746,7 @@ UTF-8 bytes and apply to the event payload outside its routing envelope.
 
 | Delivery | Inline limit |
 | --- | ---: |
-| Inbox forwards to an Agent or its supervisor, routed external updates, watch wakes into an existing chat and extension warnings | 3,072 |
+| Inbox forwards to an Agent or its supervisor, routed external updates, watch wakes and extension warnings | 3,072 |
 | FYI Inbox forwards, informational supervision digests, quiet relays carried into a turn, A2A progress and informational extension events | 2,048 |
 | Cross-conversation relay text and A2A receipts | 4,096 |
 | Routine supervision signals and Agent reports, including reports to coding Agent leaders | 8,192 |
@@ -7759,8 +7759,10 @@ decision. A2A requests and receipts that ask for input or authorization also kee
 At or below the limit the payload goes in verbatim. Above it, a JSON summary gives the title, source, status,
 leading excerpt, original link when available, and `event_id` with `expand_event` arguments. The Manager writes the
 original payload to its Postgres database before sending the reference. Existing provenance and delivery receipts
-continue to drive the folded transcript and retries. Launch prompts for runtimes that assign their own session
-IDs, feed-only updates and scheduled routine prompts follow their existing delivery contracts.
+continue to drive the folded transcript and retries. When a watch or relay opens a new chat, the payload is reserved
+before the start. It becomes readable when the node confirms the actual receiving session. An unconfirmed start
+leaves an unreadable reservation subject to the same expiry and limits. Feed-only updates and separately scheduled
+routine prompts follow their existing delivery contracts.
 
 `expand_event({"id":"event_…"})` reads up to 4,096 payload bytes at a UTF-8 boundary. Pass the result's
 `next_offset` as `offset` to read the next page. The node attests the caller's session and the Manager reads only

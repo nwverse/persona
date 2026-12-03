@@ -193,8 +193,8 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 	if machine == "" {
 		machine = s.settings(ctx).MachineID
 	}
+	key := namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key)
 	if !watch.NewConversation && watch.SessionID != "" {
-		key := namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key)
 		summary, err := s.budgetExternalInboxEvent(ctx, machine, string(watch.SessionID), key, "watch matched", work.ExternalInboxEvent)
 		if err != nil {
 			return err
@@ -220,14 +220,19 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		s.clearExternalWatchWake(string(watch.SessionID))
 		s.logf("inbox: external watch %s originating chat %s unavailable (%v); opening a new conversation", watch.ID, short(string(watch.SessionID)), err)
 	}
-	sess, err := s.startConversation(ctx, startParams{
-		Text:      prompts.RenderExternalWatchWake(message),
-		Source:    msgSource,
-		Origin:    OriginTask,
-		OriginRef: string(watch.ID),
-		MachineID: machine,
-		Space:     watch.Space,
-	})
+	sess, err := s.startSystemEvent(ctx, machine, externalInboxSystemEvent(key, "watch matched", work.ExternalInboxEvent),
+		func(machine, body string) (proto.Session, error) {
+			delivery := message
+			delivery.Summary = body
+			return s.startConversation(ctx, startParams{
+				Text:      prompts.RenderExternalWatchWake(delivery),
+				Source:    msgSource,
+				Origin:    OriginTask,
+				OriginRef: string(watch.ID),
+				MachineID: machine,
+				Space:     watch.Space,
+			})
+		})
 	if err != nil {
 		if sess.SessionID != "" || startResultUnknown(err) || sendUnknown(err) {
 			// Ambiguous start after the hit was durably claimed: the node may already have created

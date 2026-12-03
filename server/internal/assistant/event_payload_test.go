@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"encoding/json"
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,61 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestSystemEventLaunchDelivery(t *testing.T) {
+	ctx := t.Context()
+	d, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	s, h := newQuietServiceOn(t, d)
+	const machine = "server"
+	payload := strings.Repeat("文", eventRelayBytes/3+1) + "\nComplete launch details"
+	eventID := regexp.MustCompile(`"event_id":"(event_[a-f0-9]{32})"`)
+	checkDelivery := func() {
+		t.Helper()
+		h.mu.Lock()
+		if len(h.sends) == 0 {
+			h.mu.Unlock()
+			t.Fatal("the node did not receive the launch message")
+		}
+		sent, _ := h.sends[len(h.sends)-1]["text"].(string)
+		recipient := fmt.Sprintf("s%d", h.made)
+		h.mu.Unlock()
+		ref := eventID.FindStringSubmatch(sent)
+		if len(ref) != 2 || strings.Contains(sent, "Complete launch details") {
+			t.Fatalf("first turn did not receive a bounded event reference: %q", sent)
+		}
+		for _, session := range []string{"", "conv1", recipient} {
+			got, err := d.SystemEventPayloadPage(ctx, machine, session, ref[1], 0, len(payload)+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case session == recipient && string(got) != payload:
+				t.Fatalf("new recipient %q read %d of %d original bytes", recipient, len(got), len(payload))
+			case session != recipient && got != nil:
+				t.Fatalf("unrelated session %q read a launch payload", session)
+			}
+		}
+	}
+	relay, _ := json.Marshal(map[string]string{"text": payload})
+	if _, err := s.toolConversationNew(ctx, "conv1", relay); err != nil {
+		t.Fatal(err)
+	}
+	checkDelivery()
+
+	watch := assistantwire.ExternalWatch{ID: "launch-watch", MachineID: machine, SessionID: "conv1", NewConversation: true}
+	work := assistantwire.ExternalInboxWork{ExternalInboxEvent: assistantwire.ExternalInboxEvent{
+		Key: "source-launch", Title: "Source update", Summary: "Preview of source update", Payload: payload,
+		URL: "https://example.com/source/42",
+	}}
+	if err := s.deliverExternalWatchWake(ctx, watch, work, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	checkDelivery()
+}
 
 func TestSystemEventPayloadBoundary(t *testing.T) {
 	s := &Service{}
