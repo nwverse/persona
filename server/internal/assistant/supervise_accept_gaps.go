@@ -14,7 +14,11 @@ import (
 
 // Evidence must explicitly name unfinished verification; ordinary negative research findings
 // and quoted historical prose are not completion signals.
-var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收|执行)|未(?:完成|验证|测试|执行)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+
+// A pending-item description can report completion rather than an unfinished status.
+// Match the complete statement, so later unfinished work cannot be exempted with it.
+var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|tests?|work|items?|verification|validation|acceptance)[[:space:]]+(?:are|is|were|was)[[:space:]]+(?:complete|completed|done|finished|resolved)$`)
 
 // Evaluate each statement separately: an explicit negation such as "No tests pending"
 // must not hide a real pending status in the next statement.
@@ -23,6 +27,9 @@ func acceptanceEvidenceHasGap(text string) bool {
 		statement = strings.TrimSpace(statement)
 		lower := strings.ToLower(statement)
 		if strings.HasPrefix(lower, "no ") || strings.HasPrefix(lower, "nothing ") || strings.HasPrefix(lower, "there is no ") || strings.HasPrefix(lower, "there are no ") {
+			continue
+		}
+		if completedPendingEvidence.MatchString(statement) {
 			continue
 		}
 		if acceptanceGapEvidence.MatchString(statement) {
