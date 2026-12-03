@@ -46,7 +46,6 @@
   "watch_machine": "{machine} · {seconds} 秒ごと",
   "watch_timeout": "確認の制限時間：{seconds} 秒",
   "watch_risk": "リスク：{risk}",
-  "watch_unknown": "記録なし",
   "watch_risk_low": "低",
   "watch_risk_approval": "承認が必要",
   "watch_risk_forbidden": "許可されていません",
