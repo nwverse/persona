@@ -136,6 +136,15 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.CodexWaiting -> R.string.designsystem_core_codex_waiting
     CoreText.Key.StateNotRunning -> R.string.designsystem_core_state_not_running
     CoreText.Key.StateUnknown -> R.string.designsystem_core_state_unknown
+    CoreText.Key.StateError -> R.string.designsystem_core_state_error
+    CoreText.Key.StateDone -> R.string.designsystem_core_state_done
+    CoreText.Key.PhaseIdle -> R.string.designsystem_core_phase_idle
+    CoreText.Key.ReasonRestarted -> R.string.designsystem_core_reason_restarted
+    CoreText.Key.ReasonRestartedResumable -> R.string.designsystem_core_reason_restarted_resumable
+    CoreText.Key.ReasonModelError -> R.string.designsystem_core_reason_model_error
+    CoreText.Key.ReasonUsageLimit -> R.string.designsystem_core_reason_usage_limit
+    CoreText.Key.ReasonCardsHeld -> R.string.designsystem_core_reason_cards_held
+    CoreText.Key.ReasonTerminalDialog -> R.string.designsystem_core_reason_terminal_dialog
     CoreText.Key.AgentsNoTodo -> R.string.designsystem_core_agents_no_todo
     CoreText.Key.AgentsManual -> R.string.designsystem_core_agents_manual
     CoreText.Key.AgentsQuietSpaces -> R.string.designsystem_core_agents_quiet_spaces
@@ -245,12 +254,21 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.EngineFound -> R.string.designsystem_core_engine_found
     CoreText.Key.EngineFoundVersion -> R.string.designsystem_core_engine_found_version
     CoreText.Key.EngineMissing -> R.string.designsystem_core_engine_missing
+    CoreText.Key.EngineStopped -> R.string.designsystem_core_engine_stopped
+    CoreText.Key.EngineStoppedVersion -> R.string.designsystem_core_engine_stopped_version
+    CoreText.Key.EngineIncompatibleVersion -> R.string.designsystem_core_engine_incompatible_version
     CoreText.Key.EngineFooter -> R.string.designsystem_core_engine_footer
     CoreText.Key.EngineFooterOffline -> R.string.designsystem_core_engine_footer_offline
     CoreText.Key.EngineFooterNone -> R.string.designsystem_core_engine_footer_none
     CoreText.Key.EngineFooterNoneOffline -> R.string.designsystem_core_engine_footer_none_offline
     CoreText.Key.EngineSwitched -> R.string.designsystem_core_engine_switched
     CoreText.Key.EngineSavedOffline -> R.string.designsystem_core_engine_saved_offline
+    CoreText.Key.EngineSetNotice -> R.string.designsystem_core_engine_set_notice
+    CoreText.Key.EngineFooterSet -> R.string.designsystem_core_engine_footer_set
+    CoreText.Key.EngineFooterSetOffline -> R.string.designsystem_core_engine_footer_set_offline
+    CoreText.Key.EngineFooterSetOne -> R.string.designsystem_core_engine_footer_set_one
+    CoreText.Key.EngineFooterSetOneOffline -> R.string.designsystem_core_engine_footer_set_one_offline
+    CoreText.Key.EngineDefaultChanged -> R.string.designsystem_core_engine_default_changed
     CoreText.Key.ToolRun -> R.string.designsystem_core_tool_run
     CoreText.Key.ToolRead -> R.string.designsystem_core_tool_read
     CoreText.Key.ToolEdit -> R.string.designsystem_core_tool_edit

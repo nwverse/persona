@@ -4,13 +4,24 @@ import (
 	"context"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 )
 
-// closeAfterExit finishes an explicit Close whose Agent exited before lookup.
-// Its caller holds the session's recovery and typing locks. Only Herdr's marked
-// retained shells are handled here; other engines keep their existing behavior.
-func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState) error {
+// samePaneDir reports whether a pane's directory matches the session's recorded directory, allowing symlink spellings
+// (such as /var vs /private/var on macOS) to agree without relaxing distinct directories.
+func samePaneDir(pane, cwd string) bool {
+	if pane == "" || cwd == "" {
+		return false
+	}
+	cleanPane, cleanCwd := filepath.Clean(pane), filepath.Clean(cwd)
+	return cleanPane == cleanCwd || realPath(cleanPane) == realPath(cleanCwd)
+}
+
+// closeAfterExit finishes an explicit Close or after-exit retire whose Agent exited before lookup.
+// Its caller holds the session's recovery and typing locks. It returns closed true when it closed the kept terminal
+// (or confirmed it vanished during close).
+func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, beforeClose func() error) (bool, error) {
 	pane := st.Pane
 	if pane == "" {
 		if p, ok := n.keptPane(id); ok {
@@ -18,26 +29,35 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState) e
 		}
 	}
 	if pane == "" {
-		return nil // Preserve idempotent Close for older state with no terminal identity.
+		return false, nil // Preserve idempotent Close for older state with no terminal identity.
+	}
+	if host.ParsePane(pane).Kind == host.Orca {
+		h, ref, err := n.paneHost(pane)
+		if err != nil {
+			return false, err
+		}
+		o, ok := h.(*orcaHost)
+		if !ok {
+			return false, unsupported(h)
+		}
+		return n.closeStoppedOrca(ctx, o, id, ref.String(), st, beforeClose)
 	}
 	if host.ParsePane(pane).Kind != host.Herdr {
-		return nil
+		return false, nil
 	}
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
-		return err
+		return false, err
 	}
 	hh, ok := h.(*herdrHost)
 	if !ok {
-		return unsupported(h)
+		return false, unsupported(h)
 	}
 	target, err := hh.target(ctx, ref.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	busy := func() error {
-		return refusal("agent_busy", "the stopped terminal changed or is in use; check it before closing", nil)
-	}
+	busy := terminalChangedRefusal
 	owned := func() (host.Agent, bool, error) {
 		// Host.Snapshot can reuse a disconnected named session's cached layout.
 		// Read the selected server directly, including when proving absence.
@@ -70,8 +90,8 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState) e
 			if p.PaneID != pane {
 				continue
 			}
-			if p.Agent != "" || p.Tokens[personaTabToken] != id || p.TabID == "" || p.WorkspaceID == "" ||
-				st.Cwd != "" && (paneDir(p) == "" || filepath.Clean(paneDir(p)) != filepath.Clean(st.Cwd)) {
+			if p.RestoreFailed || p.Agent != "" || p.Tokens[personaTabToken] != id || p.TabID == "" || p.WorkspaceID == "" ||
+				st.Cwd != "" && !samePaneDir(paneDir(p), st.Cwd) {
 				return host.Agent{}, false, busy()
 			}
 			return p, true, nil
@@ -80,23 +100,54 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState) e
 	}
 	before, present, err := owned()
 	if err != nil || !present {
-		return err
+		return false, err
 	}
-	names, err := hh.PaneForeground(ctx, ref)
+	rest, err := hh.PaneShellAtRest(ctx, ref)
+	if herdr.IsPaneNotFound(err) {
+		if cerr := n.confirmHerdrPaneGone(ctx, id, pane); cerr != nil {
+			return false, cerr
+		}
+		n.forgetFinishedPane(pane)
+		return true, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if len(names) == 0 || !allShells(names) {
-		return busy()
+	if !rest {
+		return false, busy()
 	}
 	after, present, err := owned()
 	if err != nil || !present {
-		return err
+		return false, err
 	}
 	if after.TabID != before.TabID || after.WorkspaceID != before.WorkspaceID || paneDir(after) != paneDir(before) {
-		return busy()
+		return false, busy()
 	}
 	// Snapshot checks and close are separate calls, not an atomic engine claim.
 	// Close just this pane; Herdr removes its parent tab only if it becomes empty.
-	return target.c.PaneClose(ctx, target.id)
+	if beforeClose != nil {
+		if err := beforeClose(); err != nil {
+			return false, err
+		}
+	}
+	err = target.c.PaneClose(ctx, target.id)
+	if herdr.IsPaneNotFound(err) {
+		if cerr := n.confirmHerdrPaneGone(ctx, id, pane); cerr != nil {
+			return false, cerr
+		}
+		n.forgetFinishedPane(pane)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	n.forgetFinishedPane(pane)
+	return true, nil
+}
+
+func (n *Node) forgetFinishedPane(pane string) {
+	n.mu.Lock()
+	delete(n.finishedSince, pane)
+	delete(n.herdrTabMarks, pane)
+	n.mu.Unlock()
 }

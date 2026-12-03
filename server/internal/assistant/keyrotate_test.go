@@ -40,7 +40,12 @@ var rotPlain = map[string]string{
 
 func newRotRig(t *testing.T) *rotRig {
 	t.Helper()
-	r := &rotRig{t: t, url: newDatabase(t), home: t.TempDir()}
+	return newRotRigSets(t, db.ManagerSet)
+}
+
+func newRotRigSets(t *testing.T, sets db.Sets) *rotRig {
+	t.Helper()
+	r := &rotRig{t: t, url: newMigratedDatabase(t, sets), home: t.TempDir()}
 	ctx := context.Background()
 	was := oldKeyGrace
 	oldKeyGrace = 0 // the old key goes as soon as nothing else holds it (TestTheOldKeyStaysForItsGrace has one)
@@ -394,7 +399,7 @@ func TestTheRotationNeverTouchesTheHubs(t *testing.T) {
 		}
 	})
 	t.Run("the hub's database", func(t *testing.T) {
-		r := newRotRig(t)
+		r := newRotRigSets(t, db.AllSets)
 		shared, err := db.Open(context.Background(), r.url, db.AllSets) // the hub's set too: a database it shares
 		if err != nil {
 			t.Fatal(err)
@@ -493,6 +498,7 @@ func TestRestoringADatabaseFromBeforeTheRotation(t *testing.T) {
 // A running manager that kept the old key deletes it once the other process stops, without a restart; the watcher
 // never rotates itself.
 func TestTheOldKeyGoesWhileItRuns(t *testing.T) {
+	freshDatabases(t) // renames a table away and back
 	r := newRotRig(t)
 	other, err := db.Attach(context.Background(), r.url, db.ManagerSet)
 	if err != nil {
@@ -595,6 +601,7 @@ func TestTheOldKeyStaysForItsGrace(t *testing.T) {
 // A start that cannot read which key its secrets are sealed with does not start: a rotation stopped before its rename
 // would stay unfinished, and the services would seal with a key the database does not name.
 func TestAStartThatCannotReadTheRecord(t *testing.T) {
+	freshDatabases(t) // renames a table away and back
 	r := newRotRig(t)
 	keyRotationStep = func(s string) error {
 		if s == "resealed" {

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -115,10 +116,28 @@ func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, 
 	if change.apply == nil {
 		return change.summary, nil // nothing to change
 	}
-	shown, _ := json.Marshal(map[string]string{"setting": s.title, "action": a.Action})
+	sensitive := proto.SecretKey(s.key)
+	for _, f := range change.fields {
+		if f.Secret {
+			sensitive = true
+			break
+		}
+	}
+	payload := map[string]any{"setting": s.title, "key": s.key, "action": a.Action}
+	if sensitive {
+		payload["redacted"] = true
+	} else if len(bytes.TrimSpace(a.Value)) > 0 {
+		if redacted := proto.RedactArgs(a.Value); redacted != "" {
+			payload["value"] = json.RawMessage(redacted)
+		}
+	} else if a.Action == "remove" && strings.TrimSpace(a.ID) != "" {
+		payload["id"] = a.ID
+	}
+	shown, _ := json.Marshal(payload)
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: m.cfg.ID, SessionID: sessionID, Kind: proto.IxPermission,
 		ToolName: "persona_settings", Summary: change.summary, ToolInput: shown, Fields: change.fields, SessionTitle: "Persona",
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
+		DecisionClass: proto.SettingDecisionClass(s.key, a.Action, len(change.fields) > 0),
+		CreatedAt:     time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
 	original := *change
 	out, err := h.waitPreparedSetting(ctx, from, ix, m.cfg.ID+"\x00"+sessionID+"\x00"+s.key,
 		func(ctx context.Context, r proto.Resolution) (string, error) {
@@ -152,18 +171,14 @@ func orNone(s string) string {
 // (#5907). When the caller stops waiting, so does the manager, which withdraws its card (serveBus's Cancels). Reading
 // (get) shows no card and keeps the two minutes.
 func (h *Hub) managerSettingsTool(ctx context.Context, id, action string, params any) (string, error) {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return "", err
-	}
-	call := h.callBus
+	c := h.managerCaller(id)
 	if action != "get" {
-		call = h.callBusAsIs
+		c.call = h.callBusAsIs
 	}
 	var res struct {
 		Text string `json:"text"`
 	}
-	if err := call(ctx, id, extwire.MethodHubCall, extwire.HubCall{Method: extwire.HubSettingsTool, Params: raw}, &res); err != nil {
+	if err := callExtensionManager(ctx, c, extwire.HubSettingsTool, params, &res); err != nil {
 		return "", err
 	}
 	return res.Text, nil

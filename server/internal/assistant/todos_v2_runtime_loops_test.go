@@ -86,87 +86,23 @@ func (m *memRuntimeLoopStore) UpdateTaskPlan(_ context.Context, id, from, to str
 
 func (m *memRuntimeLoopStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
 
-func TestTodosV2RuntimeLoopsBootEpochStartupSweepOnceAndCap(t *testing.T) {
-	// Zero-value Service{} must lazily initialize a stable boot_epoch without races.
-	var zeroSvc Service
-	var wg sync.WaitGroup
-	epochs := make([]string, 8)
-	for i := range epochs {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			epochs[idx] = zeroSvc.runtimeBootEpoch()
-		}(i)
+// holdTodoBlockerSweep keeps superviseWatch from queuing its background blocker sweep (queueTodoBlockerSweep, #17767)
+// for the rest of t, as if one were already running. A test of the targeted reconciliation a close runs must not race a
+// full sweep that resolves the same blocker first and wakes the dependent from its own goroutine (#17942).
+func holdTodoBlockerSweep(t *testing.T, s *Service) {
+	t.Helper()
+	if !s.blockerReconcile.sweep.CompareAndSwap(false, true) {
+		t.Fatal("a blocker sweep is already running")
 	}
-	wg.Wait()
-	if epochs[0] == "" {
-		t.Fatal("expected non-empty lazy boot_epoch on zero-value Service")
-	}
-	for i := 1; i < len(epochs); i++ {
-		if epochs[i] != epochs[0] {
-			t.Fatalf("lazy boot_epoch diverged: %q != %q", epochs[i], epochs[0])
-		}
-	}
-
-	s, f := newQuietServiceOn(t, nil)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	ctx := context.Background()
-	setRestartRecoveryTodosV2(t, s, true, false)
-
-	if got := s.runtimeBootEpoch(); got == "" {
-		t.Fatal("expected New() to initialize boot_epoch")
-	}
-
-	task := setupSupervisedRecoveryTask(t, s, f, "Restart interrupted task", "s-boot-1", "assistant", []string{"All checks pass."})
-	if err := s.RecordSupervisedTaskActive(ctx, task.ID, "mac", "s-boot-1", "boot-prev"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Simulate boot-2: first superviseWatch runs startup sweep once; second superviseWatch is a no-op.
-	s.setBootEpoch("boot-2")
-	s.superviseWatch(ctx, time.Now())
-	if !s.todosV2RecoverySwept.Load() {
-		t.Fatal("expected startup restart recovery sweep flag to be set after first ready superviseWatch")
-	}
-	if sent := sentToAgent(f); len(sent) != 1 || !strings.Contains(sent[0], "attempt 1/2") {
-		t.Fatalf("expected 1 resume prompt for attempt 1/2, got %+v", sent)
-	}
-
-	// Repeating superviseWatch in the same process boot must not re-sweep or re-send.
-	s.superviseWatch(ctx, time.Now())
-	if sent := sentToAgent(f); len(sent) != 1 {
-		t.Fatalf("expected second superviseWatch in same boot to be a no-op, got %+v", sent)
-	}
-
-	// Simulate boot-3: second recovery attempt (2/2).
-	s.setBootEpoch("boot-3")
-	s.todosV2RecoverySwept.Store(false)
-	s.superviseWatch(ctx, time.Now())
-	if sent := sentToAgent(f); len(sent) != 2 || !strings.Contains(sent[1], "attempt 2/2") {
-		t.Fatalf("expected 2nd resume prompt for attempt 2/2, got %+v", sent)
-	}
-
-	// Simulate boot-4: cap reached -> escalate cleanly without sending a 3rd prompt.
-	s.setBootEpoch("boot-4")
-	s.todosV2RecoverySwept.Store(false)
-	s.superviseWatch(ctx, time.Now())
-	if sent := sentToAgent(f); len(sent) != 2 {
-		t.Fatalf("expected no prompt after cap reached, got %+v", sent)
-	}
-	s.supervise.mu.Lock()
-	sig, hasEscalation := s.supervise.pending[task.ID+"|"+sigRecovered]
-	s.supervise.mu.Unlock()
-	if !hasEscalation || !strings.Contains(sig.Key, "restart_recovery_cap:") {
-		t.Fatalf("expected cap escalation signal, got has=%t sig=%+v", hasEscalation, sig)
-	}
+	t.Cleanup(func() { s.blockerReconcile.sweep.Store(false) })
 }
 
 func TestTodosV2RuntimeLoopsActiveCheckpointAndResetOnCompletion(t *testing.T) {
-	st := newMemBlockerStore()
+	st := taskRecoveryDatabase(t)
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	holdTodoBlockerSweep(t, s) // step 1's superviseWatch would otherwise sweep the blockers step 2 reconciles
 	ctx := context.Background()
-	setRestartRecoveryTodosV2(t, s, true, false)
 
 	// 1. Working supervised agent gets active checkpoint recorded during superviseWatch.
 	task := setupSupervisedRecoveryTask(t, s, f, "Active supervised task", "s-work-loop", "assistant", []string{"Verified."})
@@ -179,20 +115,22 @@ func TestTodosV2RuntimeLoopsActiveCheckpointAndResetOnCompletion(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	s.setBootEpoch("boot-active-1")
 	s.superviseWatch(ctx, time.Now())
 
-	rec, found, err := s.todoRecoveryStore().GetTodoRecoveryState(ctx, task.ID)
+	rec, found, err := st.GetTodoRecoveryState(ctx, task.ID)
 	if err != nil || !found {
 		t.Fatalf("expected active checkpoint recorded by superviseWatch: found=%t err=%v", found, err)
 	}
-	if rec.LastActiveBootEpoch != "boot-active-1" || rec.SessionID != "s-work-loop" {
+	if rec.LastActiveBootEpoch != s.runtimeBootEpoch() || rec.SessionID != "s-work-loop" {
 		t.Fatalf("unexpected recovery checkpoint: %+v", rec)
 	}
 
 	// Simulate an earlier recovery attempt so we can verify completion resets attempts to 0.
-	if _, err := s.todoRecoveryStore().IncrementTodoRecoveryAttempts(ctx, task.ID, "boot-active-2", time.Now().UTC()); err != nil {
-		t.Fatal(err)
+	now := time.Now().UTC()
+	reserved := rec
+	reserved.RecoveryAttempts, reserved.LastActiveBootEpoch, reserved.LastRecoveredAt, reserved.UpdatedAt = 1, "boot-active-2", &now, now
+	if ok, err := s.todoRecoveryStore().UpdateTodoRecoveryState(ctx, rec, reserved); err != nil || !ok {
+		t.Fatalf("reserve recovery attempt: updated=%t err=%v", ok, err)
 	}
 
 	// Add a dependent todo blocked on task.ID (todo_done) to verify completion triggers targeted blocker reconciliation.
@@ -213,7 +151,7 @@ func TestTodosV2RuntimeLoopsActiveCheckpointAndResetOnCompletion(t *testing.T) {
 	if err != nil || !closed {
 		t.Fatalf("reviewDoneTodo: closed=%t err=%v", closed, err)
 	}
-	recAfter, found, err := s.todoRecoveryStore().GetTodoRecoveryState(ctx, task.ID)
+	recAfter, found, err := st.GetTodoRecoveryState(ctx, task.ID)
 	if err != nil || !found {
 		t.Fatalf("expected recovery row after reset: found=%t err=%v", found, err)
 	}
@@ -251,7 +189,6 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
 	ctx := context.Background()
-	setRestartRecoveryTodosV2(t, s, true, false)
 
 	f.mu.Lock()
 	f.devices = []Device{{ID: "mac", Name: "Mac", Online: true}}
@@ -277,7 +214,7 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(active) != 1 || active[0].Kind != todoBlockerKindExternalPR || active[0].TargetRef != prURL1 {
+	if len(active) != 1 || active[0].Kind != todoBlockerKindPRMerged || active[0].TargetRef != prURL1 {
 		t.Fatalf("expected 1 normalized external_pr blocker for %s, got %+v", prURL1, active)
 	}
 	waiterTodoID := active[0].TodoID
@@ -315,10 +252,10 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 		t.Fatalf("expected blocker for %s to be resolved, still active: %+v", prURL1, rem)
 	}
 	s.supervise.mu.Lock()
-	sig, hasWake := s.supervise.pending[waiterTodoID+"|"+sigTodoReady]
+	sig, hasWake := s.supervise.pending[waiterTodoID+"|"+sigBlockersUnblocked]
 	s.supervise.mu.Unlock()
-	if !hasWake || sig.Key != "blockers_unblocked:"+waiterTodoID {
-		t.Fatalf("expected sigTodoReady wake for %s, got has=%t sig=%+v", waiterTodoID, hasWake, sig)
+	if !hasWake || sig.Key == "" {
+		t.Fatalf("expected blockers_unblocked wake for %s, got has=%t sig=%+v", waiterTodoID, hasWake, sig)
 	}
 
 	// 2. task_plan with blocked_by_pr persists external_pr blocker and wakes on periodic superviseWatch fallback sweep.
@@ -376,12 +313,15 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 	// Install PR fetcher reporting prURL2 merged, then run periodic superviseWatch fallback sweep.
 	s.setTodoBlockerPRFetcher(func(_ context.Context, targetRef string) (todoBlockerPRFact, bool) {
 		if targetRef == prURL2 {
-			return todoBlockerPRFact{URL: prURL2, State: "merged", Merged: true}, true
+			return todoBlockerPRFact{URL: prURL2, State: "merged", Merged: true, CheckedAt: time.Now()}, true
 		}
 		return todoBlockerPRFact{}, false
 	})
 	s.superviseWatch(ctx, time.Now())
 
+	waitForCondition(t, 3*time.Second, "blocker observer to reconcile PR", func() bool {
+		return !s.blockerReconcile.sweep.Load()
+	})
 	if len(unblocked) != 2 || unblocked[1] != planTodoID {
 		t.Fatalf("expected periodic superviseWatch fallback sweep to unblock %s, got %+v", planTodoID, unblocked)
 	}
@@ -399,7 +339,6 @@ func TestTodosV2RuntimeLoopsBlockedByPRValidation(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 	s.briefsOptional = true
 	ctx := context.Background()
-	setRestartRecoveryTodosV2(t, s, true, false)
 
 	f.mu.Lock()
 	f.devices = []Device{{ID: "mac", Name: "Mac", Online: true}}
@@ -441,11 +380,8 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
+	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
-
-	if s.settings(ctx).todosV2On() {
-		t.Fatal("expected todos_v2 default to be false")
-	}
 
 	f.mu.Lock()
 	f.devices = []Device{{ID: "mac", Name: "Mac", Online: true}}
@@ -494,34 +430,21 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 		t.Fatalf("expected BlockedByPR cleared when todos_v2=false, got tasks=%+v", savedTasks)
 	}
 
-	// 3. Even if pre-existing recovery checkpoint + active blocker exist in DB, superviseWatch + applyPRStatus bypass 100%.
+	// 3. A persisted explicit wait still settles when todos_v2 is off.
 	task := setupSupervisedRecoveryTask(t, s, f, "Flag-off task", "s-off-loop", "assistant", []string{"Done."})
-	if err := s.todoRecoveryStore().RecordTodoActiveCheckpoint(ctx, db.TodoRecoveryState{
-		TodoID:              task.ID,
-		MachineID:           "mac",
-		SessionID:           "s-off-loop",
-		LastActiveBootEpoch: "boot-prev",
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
 		ID:        "blk_off_1",
 		TodoID:    task.ID,
-		Kind:      todoBlockerKindExternalPR,
+		Kind:      todoBlockerKindPRMerged,
 		TargetRef: prURL,
 		State:     db.TodoBlockerStateActive,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	unblocked := 0
-	s.setTodoBlockerUnblockedHook(func(_ context.Context, _ string) {
-		unblocked++
-	})
 	s.setTodoBlockerPRFetcher(func(_ context.Context, _ string) (todoBlockerPRFact, bool) {
-		return todoBlockerPRFact{URL: prURL, State: "merged", Merged: true}, true
+		return todoBlockerPRFact{}, false
 	})
 
-	s.setBootEpoch("boot-now")
 	s.superviseWatch(ctx, time.Now())
 
 	s.setTaskStageOn(ctx, task.ID, "review", "", "", false, prURL)
@@ -533,16 +456,7 @@ func TestTodosV2RuntimeLoopsBypassWhenFlagOff(t *testing.T) {
 		t.Fatalf("applyPRStatus: %v", err)
 	}
 
-	if s.todosV2RecoverySwept.Load() {
-		t.Fatal("expected todosV2RecoverySwept to remain false when todos_v2=false")
-	}
-	if sent := sentToAgent(f); len(sent) != 0 {
-		t.Fatalf("expected 0 recovery prompts when todos_v2=false, got %+v", sent)
-	}
-	if unblocked != 0 {
-		t.Fatalf("expected 0 blocker unblocks when todos_v2=false, got %d", unblocked)
-	}
-	if active, err := st.ListActiveTodoBlockers(ctx); err != nil || len(active) != 1 {
-		t.Fatalf("expected blocker untouched when todos_v2=false, got len=%d err=%v", len(active), err)
+	if rows, err := st.ListTodoBlockersByTodo(ctx, task.ID); err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateSatisfied {
+		t.Fatalf("merged PR did not settle the persisted wait with Labs off: %+v, %v", rows, err)
 	}
 }

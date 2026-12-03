@@ -2,19 +2,25 @@
 // its entry is on the sidebar), the cards on "Overview" (overview_card, as the user arranged them: lib/overview-cards.ts,
 // laid out among Overview's own sections by views/OverviewBody.tsx) and the sections on a machine's page (machine_section). Each draws the extension's declarative View with ExtensionUI;
 // the list comes from lib/extension-slots.ts.
-import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UIPlace, type UIPush, type UITone } from "../../lib/extension-ui";
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { PAGES_INDEX, PAGES_UI, uiIcon, type UIIcon, type UIPlace, type UITone } from "../../lib/extension-ui-slots";
+import type { UIPush } from "../../lib/extension-ui";
 import { useExtensionPlace, useExtensionSlot } from "../../lib/extension-slots";
 import { halvesPaired, type ArrangedCard, type ArrangedItem, type CardSpan, type SectionId } from "../../lib/overview-cards";
-import { href, navigate, onLinkClick, type Route } from "../../lib/router";
-import { useKnownDefault } from "../../lib/manager-choice";
+import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
+import { href, navigate, onLinkClick, stripExtensionState, type Route } from "../../lib/router";
+import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { t } from "../../i18n";
-import { cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
+import { Button, cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { Empty } from "../session/files/empty";
 import { lazyPage } from "../../lib/lazy-page";
-import { NEW_ICON_GLYPH } from "./icon-map";
+import { ROW_ICON } from "./icon-map";
+import { NavPageIcon } from "./NavPageIcon";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
+
+export { NavPageIcon, type NavPageIconProps } from "./NavPageIcon";
 
 // The extension page is its own chunk (#1794): App.tsx reaches this file for the sidebar's and the nav page's icons and
 // titles, and the first screen draws no extension UI. A page, a card and a section each wait under their own Suspense
@@ -31,9 +37,9 @@ const OwnerScope = ({ extension, children }: { extension: string; children: Reac
   <ExtensionOwnerScope owner={extension}>{children}</ExtensionOwnerScope>
 );
 
-/** A nav_page's icon from the fixed vocabulary, as one of the web's icons (unknown: the extension's). */
-const NAV_ICON: Record<UIIcon, IconName> = { extension: "extension", plugin: "extension", chart: "chart", gauge: "gauge", list: "list", bell: "bell", doc: "read", calendar: "calendar", money: "money",
-  branch: "branch", code: "code", pull_request: "pullRequest", merge: "merge", map: "map", ...NEW_ICON_GLYPH };
+/** A nav_page's icon from the fixed vocabulary, as one of the web's icons: the glyph a row draws for the name (#16281),
+ *  and `map`; unknown: the extension's. */
+const NAV_ICON: Record<UIIcon, IconName> = { ...ROW_ICON, map: "map" };
 export const navIcon = (icon?: string): IconName => NAV_ICON[uiIcon(icon)];
 
 /** A badge's tone as the sidebar's badge colors. */
@@ -50,18 +56,41 @@ export function nameBesideTitle(name: string | undefined, title: string): string
 }
 
 /** An extension's page, full size (a nav_page opened from the sidebar, or what a card opens). */
-export function ExtensionNavPage({ extension, ui, onToggleSidebar }: { extension: string; ui: string; onToggleSidebar: () => void }) {
-  const place = useExtensionPlace(extension, ui);
+export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSidebar }: { extension: string; ui: string; state?: string; onToggleSidebar: () => void }) {
+  const picked = useChosenManager();
+  const knownDefault = useKnownDefault();
+  const slotManager = picked ?? undefined;
+  const place = useExtensionPlace(extension, ui, slotManager);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "offline");
   const [n, setN] = useState(0);
-  // a page a card or a section pushed opens here with the state it was pushed with (?state=)
-  const state = useMemo(() => new URLSearchParams(location.search).get("state") ?? undefined, [extension, ui]);
+  const active = picked ?? knownDefault;
+  // Discovering the initial default on load keeps the mounted page (preserving typed input);
+  // switching assistants or moving to a different default unmounts the prior installation cleanly.
+  const settled = useRef(active);
+  if (!settled.current && active) settled.current = active;
+  const switchKey = active === settled.current ? "" : active;
+  // a page a card or a section pushed opens here with the state it was pushed with (?state=);
+  // switching assistants drops stale state from the previous installation immediately.
+  const routeKey = `${extension}\0${ui}`;
+  const rawState = routeState !== undefined ? (routeState || undefined) : (new URLSearchParams(location.search).get("state") ?? undefined);
+  const stateOwner = useRef({ routeKey, switchKey, dropped: false });
+  if (stateOwner.current.routeKey !== routeKey) stateOwner.current = { routeKey, switchKey, dropped: false };
+  else if (stateOwner.current.switchKey !== switchKey) stateOwner.current = { routeKey, switchKey, dropped: Boolean(rawState) };
+  else if (!rawState && stateOwner.current.dropped) stateOwner.current.dropped = false;
+  const dropped = stateOwner.current.dropped;
+  const state = dropped ? undefined : rawState;
+  useEffect(() => {
+    if (!dropped) return;
+    const next = stripExtensionState();
+    if (next !== null) navigate(next, true);
+  }, [dropped, switchKey]);
   // Dashboards (#15017): a page is titled by its own view (the hub writes the page's title there), since only a pinned
   // page is listed; then its place's, then the product's name, never its id. Every page but the index says under its
   // title that Persona keeps it, in the app's words at every width: the page's own words cannot pass for the app's.
   const pages = extension === PAGES_UI;
   const owned = pages && ui !== PAGES_INDEX;
-  // the title its view gave, for the page it was given for (this page stays mounted from one page to the next)
-  const at = `${extension}/${ui}`;
+  // the title its view gave, for the page and assistant it was given for (this page stays mounted from one page to the next)
+  const at = `${switchKey}\0${extension}/${ui}`;
   const [drawn, setDrawn] = useState<{ at: string; title?: string }>();
   const onTitle = useCallback((title?: string) => setDrawn({ at, title }), [at]);
   const viewTitle = pages && drawn?.at === at ? drawn.title : undefined;
@@ -84,12 +113,27 @@ export function ExtensionNavPage({ extension, ui, onToggleSidebar }: { extension
   const [wideAt, setWideAt] = useState<{ at: string; wide: boolean }>();
   const onWide = useCallback((next: boolean) => setWideAt({ at, wide: next }), [at]);
   const wide = wideAt?.at === at && wideAt.wide;
+  const missingView = (
+    <div role="status">
+      <Empty
+        icon="extension"
+        title={t("extensions-extensionslots.page_unavailable")}
+        action={<Button tone="secondary" icon="home" onClick={() => navigate({ name: "persona" })}>{t("extensions-extensionslots.back_to_main")}</Button>}
+      />
+    </div>
+  );
   return (
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("extensions-extensionslots.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-2">
-          <Icon name={navIcon(place?.icon ?? (pages ? "chart" : undefined))} size={14} />
+          <NavPageIcon
+            icon={navIcon(place?.icon ?? (pages ? "chart" : undefined))}
+            navIconUrl={place?.nav_icon_url}
+            manager={active || undefined}
+            size={14}
+            templateSize={15}
+          />
         </span>
         {owned ? (
           <div className="min-w-0">
@@ -106,7 +150,20 @@ export function ExtensionNavPage({ extension, ui, onToggleSidebar }: { extension
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div data-extension-page-container className={cx("mx-auto flex flex-col px-4 py-6 sm:px-8", wide ? "max-w-[1680px]" : "max-w-[880px]")}>
           <Suspense fallback={<Loading />}>
-            <OwnerScope extension={extension}><ExtensionUI key={`${extension}/${ui}/${n}`} extension={extension} ui={ui} title={title} bare state={state} onWide={onWide} remember {...(pages ? { onTitle, openPage } : {})} /></OwnerScope>
+            <ExtensionUI
+              key={JSON.stringify([extension, ui, owner, switchKey, n])}
+              manager={slotManager}
+              setupOwner={active}
+              extension={extension}
+              ui={ui}
+              title={title}
+              bare
+              state={state}
+              missingView={missingView}
+              onWide={onWide}
+              remember
+              {...(pages ? { onTitle, openPage } : {})}
+            />
           </Suspense>
         </div>
       </div>
@@ -137,7 +194,7 @@ export function OverviewArranging(props: { items: readonly ArrangedItem<UIPlace>
  *  page wide enough for two columns of rows takes one of them. `editing`: Overview is being arranged (cards dragged,
  *  moved with their arrows, widened, hidden or shown; `items`, all of them and the sections), the hidden ones drawn in
  *  their place without their content. */
-export function OverviewCards({ cards, items, editing = false, fold }: { cards: readonly ArrangedCard<UIPlace>[]; items: readonly ArrangedItem<UIPlace>[]; editing?: boolean; fold?: readonly [boolean, () => void] }) {
+export function OverviewCards({ cards, items, manager, editing = false, fold }: { cards: readonly ArrangedCard<UIPlace>[]; items: readonly ArrangedItem<UIPlace>[]; manager?: string; editing?: boolean; fold?: readonly [boolean, () => void] }) {
   const shown = cards.filter((c) => !c.hidden);
   const drawn = editing ? cards : shown;
   // A section like the page's others, with their heading (its name and how many cards it shows), and it folds (#11148):
@@ -160,12 +217,12 @@ export function OverviewCards({ cards, items, editing = false, fold }: { cards: 
           </button>
         )}
       </div>
-      {open && <CardGrid id={grid} items={items} drawn={drawn} editing={editing} />}
+      {open && <CardGrid id={grid} items={items} drawn={drawn} manager={manager} editing={editing} />}
     </section>
   );
 }
 
-function CardGrid({ id, items, drawn, editing }: { id: string; items: readonly ArrangedItem<UIPlace>[]; drawn: readonly ArrangedCard<UIPlace>[]; editing: boolean }) {
+function CardGrid({ id, items, drawn, manager, editing }: { id: string; items: readonly ArrangedItem<UIPlace>[]; drawn: readonly ArrangedCard<UIPlace>[]; manager?: string; editing: boolean }) {
   return (
     // a card is never wider than one of the overview's two columns of rows below it (Home's GRID.rows, from 60rem of
     // the page) unless the user made it a full row: alone at 1920 px it stretched its chart to 1540 px of sparse bars,
@@ -174,7 +231,7 @@ function CardGrid({ id, items, drawn, editing }: { id: string; items: readonly A
     // the shorter one in every row, and the rows read as ragged (#11093 tried it, #11109 took it back)
     <div id={id} className={cx("grid grid-cols-1 gap-3 @min-[60rem]:grid-cols-2", halvesPaired(drawn, editing) && "md:grid-cols-2")}>
       {drawn.map((c, i) => (
-        <OverviewCard key={c.key} place={c.card} i={i} span={c.span} hidden={c.hidden} edit={editing ? items : undefined} />
+        <OverviewCard key={`${manager ?? ""}\0${c.key}`} place={c.card} manager={manager} i={i} span={c.span} hidden={c.hidden} edit={editing ? items : undefined} />
       ))}
     </div>
   );
@@ -190,7 +247,7 @@ const CARD_FADE = "[mask-image:linear-gradient(to_bottom,black_calc(100%-2.75rem
 
 /** One card; `edit`: Overview's cards and sections being arranged, this one among them (its controls and drag are the
  *  editor's). */
-function OverviewCard({ place, i, span = "half", hidden = false, edit }: { place: UIPlace; i: number; span?: CardSpan; hidden?: boolean; edit?: readonly ArrangedItem<UIPlace>[] }) {
+function OverviewCard({ place, manager, i, span = "half", hidden = false, edit }: { place: UIPlace; manager?: string; i: number; span?: CardSpan; hidden?: boolean; edit?: readonly ArrangedItem<UIPlace>[] }) {
   const [gone, setGone] = useState(false);
   // its entrance plays once: a card moved while arranging is moved in the DOM, which would play it again (and keep the
   // card invisible for its delay), so once played it is dropped; the card looks the same after it either way
@@ -270,7 +327,7 @@ function OverviewCard({ place, i, span = "half", hidden = false, edit }: { place
           <div data-card-view data-cut={limited && cut ? true : undefined} className={cx(limited && `${CARD_MAX} overflow-hidden`, limited && cut && CARD_FADE)}>
             <div ref={view} className="flex flex-col">
               <Suspense fallback={<Loading />}>
-                <OwnerScope extension={place.extension}><ExtensionUI extension={place.extension} ui={place.id} context={context} compact remember onMissing={() => setGone(true)} /></OwnerScope>
+                <ExtensionUI extension={place.extension} ui={place.id} manager={manager} context={context} compact remember onMissing={() => setGone(true)} />
               </Suspense>
             </div>
           </div>

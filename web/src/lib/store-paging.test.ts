@@ -198,14 +198,28 @@ describe("negotiated bounded runtime lists", () => {
       waiting: undefined,
       background: [{ id: "bg", kind: "shell" }],
       background_ended: [{ id: "done", kind: "shell", status: "completed" }],
-      subagents: [], workflows: [], queued: ["Queued task"], permission_mode: "plan",
+      subagents: [], workflows: [], queued: ["Queued task"], queued_relayed: 1, permission_mode: "plan",
     })]);
     applyCompleteSessions([session("s0", { waiting: undefined, title: "Complete latest", permission_mode: "default" })]);
     expect(getSession("demo", "s0")?.title).toBe("Complete latest");
     expect(getSession("demo", "s0")?.background).toBeUndefined();
     expect(getSession("demo", "s0")?.background_ended).toBeUndefined();
     expect(getSession("demo", "s0")?.queued).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
     expect(getSession("demo", "s0")?.permission_mode).toBe("default");
+  });
+  it("clears omitted queued fields on complete session upsert while preserving them on summary patches", async () => {
+    hello(["sessions_list", "sessions_lookup"]);
+    await settle();
+    upsertSession(session("s0", { waiting: undefined, queued: ["Queued item"], queued_relayed: 1 }));
+    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item"]);
+    expect(getSession("demo", "s0")?.queued_relayed).toBe(1);
+    upsertSession(session("s0", { waiting: true, title: "Summary patch" }));
+    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item"]);
+    expect(getSession("demo", "s0")?.queued_relayed).toBe(1);
+    upsertSession(session("s0", { waiting: undefined, title: "Complete pushed row" }));
+    expect(getSession("demo", "s0")?.queued).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
   });
   it("retains a clicked filtered-row hint without treating it as complete detail", async () => {
     hello(["sessions_list", "sessions_lookup"]);
@@ -230,6 +244,40 @@ describe("negotiated bounded runtime lists", () => {
     expect(getState().sessions.demo.map((s) => s.session_id)).toEqual(["legacy"]);
     expect(getState().sessionSummaries).toEqual([]);
     expect(requests.some((r) => r.pathname === "/api/v1/sessions" && !r.search)).toBe(true);
+  });
+
+  it("bounds display-settings reads across paged session-list bursts", async () => {
+    hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
+    await settle();
+    const displayReads = () => requests.filter((r) => r.pathname === "/api/v1/agents/display-settings").length;
+    const initial = displayReads();
+    for (const revision of ["r2", "r3", "r4"]) {
+      Socket.last.push({ type: "sessions_list", revision });
+      await settleThrottled();
+    }
+    expect(displayReads()).toBe(initial);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    Socket.last.push({ type: "sessions_list", revision: "r5" });
+    await settleThrottled();
+    expect(displayReads()).toBe(initial + 1);
+  });
+
+  it("bounds display-settings reads across legacy session pushes", async () => {
+    hello(["sessions_delta"]);
+    await settle();
+    const displayReads = () => requests.filter((r) => r.pathname === "/api/v1/agents/display-settings").length;
+    const initial = displayReads();
+    for (let index = 0; index < 3; index++) {
+      Socket.last.push({ type: "sessions", machine_id: "demo", sessions: [session(`legacy-${index}`)] });
+    }
+    await settle();
+    expect(displayReads()).toBe(initial);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    Socket.last.push({ type: "sessions", machine_id: "demo", sessions: [session("legacy-later")] });
+    await settle();
+    expect(displayReads()).toBe(initial + 1);
   });
 });
 

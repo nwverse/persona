@@ -64,33 +64,41 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 	if exists && (r.Writer == nil || r.Writer.By != by) {
 		return RecordingWriteResult{ID: recordingwire.ID(id)}, ErrNotRecordingWriter
 	}
-	if exists && r.Writer.Sum == sum {
+	chars := recordingwire.RecordChars(segs)
+	hasTranscript := len(segs) > 0 && chars > 0
+	// A previously trimmed recording back within retention (or with forever text retention) must
+	// still restore its transcript when the extension replays the same write.
+	restoringTrimmed := exists && r.Trimmed() && hasTranscript && !pastRetention(w.StartedAt, now, e.RecordingDays())
+	if exists && r.Writer.Sum == sum && !restoringTrimmed {
 		return RecordingWriteResult{ID: recordingwire.ID(id), Revision: r.Revision, Unchanged: true, MinutesVersion: r.MinutesVersion}, nil
 	}
 	if !exists {
-		r = &Recording{ID: id}
+		r = &Recording{ID: recordingwire.ID(id)}
 	}
 	r.Revision++
 	r.StartedAt, r.EndedAt, r.Duration = w.StartedAt.UTC(), nil, 0
-	if w.EndedAt != nil {
+	if !w.EndedAt.IsZero() {
 		end := w.EndedAt.UTC()
 		r.EndedAt, r.Duration = &end, end.Sub(r.StartedAt).Seconds()
 	} else if n := len(segs); n > 0 {
 		r.Duration = segs[n-1].End
 	}
 	r.Title, r.Language, r.Kind, r.Complete = oneLine(w.Title), strings.TrimSpace(w.Language), RecordingMeeting, true
-	r.Segments, r.Chars = len(segs), recordingwire.RecordChars(segs)
+	r.Segments, r.Chars = len(segs), chars
+	if hasTranscript {
+		r.TrimmedAt = nil
+	}
 	// The recording module neither matches it to a calendar item nor writes its summary: the extension said what it
 	// was, and spends no model call of the user's.
 	r.MatchedRev, r.SummarizedRev = r.Revision, r.Revision
 	if w.Meeting != nil {
-		it, _ := st.Item(w.Meeting.Kind, string(w.Meeting.ID))
+		it, _ := st.Item(string(w.Meeting.Kind), string(w.Meeting.ID))
 		for _, old := range []*recordingwire.MeetingRef{r.Meeting, r.ImportedMeeting} {
 			if old != nil {
-				r.Items = removeStrings(r.Items, []string{old.Kind + "/" + old.ID})
+				r.Items = removeStrings(r.Items, []string{string(old.Kind) + "/" + string(old.ID)})
 			}
 		}
-		ref := &recordingwire.MeetingRef{Kind: it.Kind, ID: it.ID, Name: oneLine(it.Title)}
+		ref := &recordingwire.MeetingRef{Kind: recordingwire.MeetingRefKind(it.Kind), ID: recordingwire.ItemID(it.ID), Name: oneLine(it.Title)}
 		if it.Kind == KindMeeting {
 			r.Meeting, r.ImportedMeeting = nil, ref
 		} else {
@@ -150,7 +158,7 @@ func (e *Engine) checkRecordingWrite(w *RecordingWrite) ([]RecordingSegment, err
 	if w.StartedAt.IsZero() {
 		return nil, badRecording("started_at is required")
 	}
-	if w.EndedAt != nil && w.EndedAt.Before(w.StartedAt) {
+	if !w.EndedAt.IsZero() && w.EndedAt.Before(w.StartedAt) {
 		return nil, badRecording("ended_at is before started_at")
 	}
 	if len(w.Transcript) > recordingwire.RecordingWriteMaxSegments {
@@ -161,7 +169,7 @@ func (e *Engine) checkRecordingWrite(w *RecordingWrite) ([]RecordingSegment, err
 		if sg.Start < 0 || sg.End < sg.Start {
 			return nil, badRecording("a transcript segment ends before it starts")
 		}
-		if sg.Text, sg.N, sg.Source, sg.Echo = strings.TrimSpace(sg.Text), 0, "", false; sg.Text != "" {
+		if sg.Text, sg.N, sg.Source, sg.Echo, sg.Speaker, sg.SpeakerUnsure = strings.TrimSpace(sg.Text), 0, "", false, "", false; sg.Text != "" {
 			segs = append(segs, sg)
 		}
 	}
@@ -198,10 +206,10 @@ func (e *Engine) checkRecordingWrite(w *RecordingWrite) ([]RecordingSegment, err
 	}
 	w.Projects = slices.Compact(slices.Sorted(slices.Values(w.Projects)))
 	if mt := w.Meeting; mt != nil {
-		if mt.Kind != KindEvent && mt.Kind != KindMeeting || strings.TrimSpace(string(mt.ID)) == "" {
+		if !mt.Kind.Valid() || strings.TrimSpace(string(mt.ID)) == "" {
 			return nil, badRecording("meeting needs kind %q or %q and an id", KindEvent, KindMeeting)
 		}
-		if _, ok := e.Store.Item(mt.Kind, string(mt.ID)); !ok {
+		if _, ok := e.Store.Item(string(mt.Kind), string(mt.ID)); !ok {
 			return nil, badRecording("no %s item %q", mt.Kind, mt.ID)
 		}
 	}
@@ -231,7 +239,7 @@ func (e *Engine) extensionMinutes(r *Recording, in *recordingwire.RecordingWrite
 		m.Title = r.Name
 	}
 	m.When = fmt.Sprintf("%s – %s", start.Format("2006-01-02 15:04"), end.Format("15:04"))
-	if old, err := e.Store.ReadMinutes(r.ID); err == nil {
+	if old, err := e.Store.ReadMinutes(string(r.ID)); err == nil {
 		m.Version = max(m.Version, old.Version+1)
 		todos := map[string]string{} // an action the user made a to-do of keeps it
 		for _, a := range old.Actions {

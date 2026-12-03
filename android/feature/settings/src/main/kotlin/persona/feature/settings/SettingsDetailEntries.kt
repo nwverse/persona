@@ -28,7 +28,8 @@ import persona.core.navigation.ExtensionUiRoute
  * of "Channels".
  */
 fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, services: SettingsServices,
-    askPersona: ((Navigator, String) -> Unit)? = null) {
+    askPersona: ((Navigator, String) -> Unit)? = null,
+    composePersona: ((Navigator, String, String?) -> Unit)? = null) {
     val demo = services.demo
     entry<EngineRoute> { route ->
         EngineSelectionScreen(route.machineId, services.sessions, services.machines.takeUnless { demo }, pairing = false,
@@ -37,7 +38,19 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
     entry<ModelPurposeRoute> { route ->
         val machines by services.sessions.machines.collectAsState()
         ModelPurposePage(services.models.takeUnless { demo }, route.purposeId, onBack = navigator::back,
-            providers = services.providers.takeUnless { demo }, manager = route.manager, machines = machines)
+            providers = services.providers.takeUnless { demo }, manager = route.manager, machines = machines,
+            onOpenOrigin = { target ->
+                when (val parsed = parseOriginJumpTarget(target)) {
+                    is OriginJumpTarget.Purpose -> navigator.navigate(ModelPurposeRoute(parsed.id, route.manager))
+                    is OriginJumpTarget.Agent -> when (parsed.tab) {
+                        "claude" -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.ClaudeCode))
+                        "codex" -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Codex))
+                        "agy" -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Agy))
+                    }
+                    OriginJumpTarget.Providers -> navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.Providers))
+                    null -> Unit
+                }
+            })
     }
     entry<ExtensionRoute> { route ->
         val manager = remember(route) { ExtensionOwners.of(route.manager) }
@@ -64,7 +77,9 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             shown = LocalExtensionPageVisible.current && (persona.core.navigation.LocalDetailKey.current == null || persona.core.navigation.LocalDetailKey.current == route),
             onPush = { navigator.navigate(it.copy(manager = it.manager ?: route.manager)) }, manager = route.manager,
             notificationActionToken = route.notificationActionToken,
+            onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
+            onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
             onConversation = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) })
     }
     // The market of the current assistant's Extensions (docs/assistant/managers.md "Clients"): what it installs is that one's.
@@ -94,7 +109,18 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
     }
     entry<persona.core.navigation.ModelProviderRoute> { route ->
         val machines by services.sessions.machines.collectAsState()
-        ProviderDetailPage(services.forCurrentAssistant().providers.takeUnless { demo }, route.name, machines, onBack = navigator::back)
+        ProviderDetailPage(
+            services.forCurrentAssistant().providers.takeUnless { demo },
+            route.name,
+            machines,
+            onBack = navigator::back,
+            onEditInChannels = services.execution.takeUnless { demo }?.let {
+                { channelName ->
+                    ExecutionChannelNavigation.requestOpen(channelName)
+                    navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.ModelConfig))
+                }
+            },
+        )
     }
     entry<LauncherRoute> { route ->
         // Only the machines' names (for "Quota"'s footer): their live metrics change all the time and would redraw the page.

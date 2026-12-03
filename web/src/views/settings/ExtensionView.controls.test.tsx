@@ -41,6 +41,7 @@ vi.mock("../../lib/store", async (original) => ({
 }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: (text: string, kind: string) => hub.toasts.push([kind, text]) }));
 import { ExtensionUI } from "./ExtensionView";
+import { setRosterDefault } from "../../lib/manager-choice";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -74,6 +75,7 @@ const flip = async () => {
 const acts = () => hub.asked.filter((a) => a.kind === "act");
 
 beforeEach(async () => {
+  setRosterDefault("assistant");
   hub.asked.length = 0;
   hub.toasts.length = 0;
   hub.listeners.clear();
@@ -105,7 +107,7 @@ describe("UI 6：行内控件", () => {
     expect(sw().getAttribute("aria-checked")).toBe("true");
   });
 
-  it("sends the action to the page's manager, as a button's is; the default's names none", async () => {
+  it("sends a control action to the manager that drew the page, including the known default", async () => {
     await open(page(false), "m-3");
     await flip();
     expect(acts()[0]).toMatchObject({ action: "toggle", manager: "m-3" });
@@ -114,7 +116,7 @@ describe("UI 6：行内控件", () => {
     hub.asked.length = 0;
     await open(page(false));
     await flip();
-    expect(acts()[0].manager).toBeUndefined();
+    expect(acts()[0].manager).toBe("assistant");
   });
 
   it("puts back the value the extension drew when the action fails, and says why", async () => {
@@ -191,6 +193,68 @@ describe("UI 6：行内控件", () => {
     await act(async () => cancel!.click());
     await settle();
     expect(acts()).toHaveLength(0);
+    expect(sw().getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("drops queued follow-up control requests and late side effects after unmount", async () => {
+    await open(page(false));
+    await flip(); // in-flight
+    await flip(); // queued
+    expect(acts()).toHaveLength(1);
+    const firstAct = acts()[0];
+    const drawsBefore = hub.asked.filter((a) => a.kind === "draw").length;
+
+    act(() => root.unmount());
+    await answer(firstAct, { toast: "late", reload: true });
+    expect(acts()).toHaveLength(1);
+    expect(hub.asked.filter((a) => a.kind === "draw")).toHaveLength(drawsBefore);
+    expect(hub.toasts).toEqual([]);
+  });
+
+  it("drops queued follow-up control requests and late reload/toast after switching pages", async () => {
+    await open(page(false));
+    await flip(); // in-flight on ui="home"
+    await flip(); // queued on ui="home"
+    const firstAct = acts()[0];
+
+    await act(async () => root.render(<ExtensionUI extension="demo" ui="other" history={false} />));
+    await settle();
+    const otherDraw = hub.asked.filter((a) => a.kind === "draw").at(-1);
+    await answer(otherDraw, page(false));
+    const drawsBefore = hub.asked.filter((a) => a.kind === "draw").length;
+
+    await answer(firstAct, { toast: "stale", reload: true });
+    expect(acts()).toHaveLength(1);
+    expect(hub.asked.filter((a) => a.kind === "draw")).toHaveLength(drawsBefore);
+    expect(hub.toasts).toEqual([]);
+  });
+
+  it("drops queued control follow-up and late side effects across push -> pop ABA back to the same page", async () => {
+    const pageWithPush = (on: boolean) => ({
+      sections: [{ items: [lamp(on), { type: "row", title: "详情", action: { id: "open-b", push: { state: "b" } } }] }],
+    });
+    await open(pageWithPush(false));
+    await flip(); // in-flight during visit 1
+    await flip(); // queued during visit 1
+    const visit1Act = acts()[0];
+
+    // Push Page B, then pop back to Page A (visit 2 has the exact same pageKey & top.id).
+    const openB = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("详情"))!;
+    await act(async () => openB.click());
+    await settle();
+    await answer(hub.asked.filter((a) => a.kind === "draw").at(-1), page(false));
+
+    const backBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("返回"))!;
+    await act(async () => backBtn.click());
+    await settle();
+    await answer(hub.asked.filter((a) => a.kind === "draw").at(-1), pageWithPush(false));
+    const drawsBefore = hub.asked.filter((a) => a.kind === "draw").length;
+
+    // Visit 1's control finishes now: must NOT fire queued edit, patch view, toast, or reload Visit 2.
+    await answer(visit1Act, { items: [lamp(true)], toast: "aba-stale", reload: true });
+    expect(acts()).toHaveLength(1);
+    expect(hub.asked.filter((a) => a.kind === "draw")).toHaveLength(drawsBefore);
+    expect(hub.toasts).toEqual([]);
     expect(sw().getAttribute("aria-checked")).toBe("false");
   });
 });

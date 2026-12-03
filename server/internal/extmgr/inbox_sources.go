@@ -11,7 +11,9 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/subscriptionsui"
@@ -68,14 +70,14 @@ var builtinIcons = map[string]string{"mail": "mail", "github": "code", "imessage
 
 // listed says a connector is one of the pages' sources: it brings things into the Inbox or the knowledge base, and it
 // was set up (one never configured is no source of the user's yet).
-func (b builtinSources) listed(ctx context.Context, c connector.Connector) (bool, string) {
+func (b builtinSources) listed(ctx context.Context, c connector.Connector) (bool, connectorwire.Status) {
 	m := c.Manifest()
 	_, inbox := connector.As[connector.Inbox](c)
 	if !(m.Has(connector.CapInbox) && inbox) && !m.Has(connector.CapArchive) && c.ID() != "mail" {
-		return false, ""
+		return false, connectorwire.Status{}
 	}
-	state := connector.StatusOf(ctx, c).State
-	return state != connector.StateNotConfigured, state
+	status := connector.StatusOf(ctx, c)
+	return status.State != connector.StateNotConfigured || len(status.SyncHealth) != 0, status
 }
 
 func (b builtinSources) List(ctx context.Context) []subscriptionsui.Builtin {
@@ -85,12 +87,12 @@ func (b builtinSources) List(ctx context.Context) []subscriptionsui.Builtin {
 	}
 	var out []subscriptionsui.Builtin
 	for _, c := range h.connectors.All() {
-		ok, state := b.listed(ctx, c)
+		ok, status := b.listed(ctx, c)
 		if !ok {
 			continue
 		}
 		id, m := c.ID(), c.Manifest()
-		src := subscriptionsui.Builtin{ID: id, Name: connector.DisplayName(ctx, c), Icon: builtinIcons[id], Status: state,
+		src := subscriptionsui.Builtin{ID: id, Name: connector.DisplayName(ctx, c), Icon: builtinIcons[id], Status: status.State, SyncHealth: status.SyncHealth,
 			Read: h.inboxReads.get(id)}
 		if !h.connectors.Enabled(id) {
 			src.Status = connector.StateDisabled
@@ -109,8 +111,9 @@ func (b builtinSources) List(ctx context.Context) []subscriptionsui.Builtin {
 				src.ArchiveEvery = int(m.Poll / time.Second)
 			}
 		}
+		src.SyncHealth = h.projectConnectorSync(id, src.SyncHealth, src.Inbox, src.Archive)
 		if id == "mail" {
-			b.mail(&src)
+			b.mail(ctx, &src)
 		}
 		b.rules(&src)
 		b.via(ctx, &src)
@@ -127,10 +130,8 @@ const assistantSource = "assistant"
 // cannot be reached the switch shows on, its default, and a change is refused by SetFeed.
 func (b builtinSources) assistant(ctx context.Context) subscriptionsui.Builtin {
 	on := true
-	var res struct {
-		On bool `json:"on"`
-	}
-	if err := b.h.callAssistant(ctx, assistantwire.MethodInboxPost, map[string]any{}, &res); err == nil {
+	params := assistantwire.InboxPostParams{On: assistantwire.InboxPostLeftOut}
+	if res, err := buswire.Call(ctx, assistantCaller(b.h.callAssistant), assistantwire.InboxPostMethod, params); err == nil {
 		on = res.On
 	}
 	return subscriptionsui.Builtin{ID: assistantSource, Name: i18n.T(b.h.userLang(), "extmgr-inbox_sources.assistant"), Icon: "robot",
@@ -171,6 +172,9 @@ func (b builtinSources) via(ctx context.Context, src *subscriptionsui.Builtin) {
 		via.On, via.Subscription = s.Migrated != nil, s.ID
 		if via.On {
 			src.Read = subscriptionRead(s) // the Inbox round no longer reads it (#11762)
+			if health := s.SyncHealth(); health != nil {
+				src.SyncHealth = append(src.SyncHealth, *health)
+			}
 		}
 	}
 	if withheld[src.ID] && !via.On {
@@ -212,21 +216,52 @@ func (b builtinSources) SetMigrated(ctx context.Context, id string, on bool, by 
 }
 
 // mail is the mail source's accounts: every account's inbox is read each mail round, with no switch for it.
-func (b builtinSources) mail(src *subscriptionsui.Builtin) {
+func (b builtinSources) mail(ctx context.Context, src *subscriptionsui.Builtin) {
 	h := b.h
 	if h.mail == nil {
 		return
 	}
 	on := h.connectors.Feeds("mail", connector.FeedInbox) // its Add to Inbox switch (#5307)
 	src.Inbox, src.InboxEvery, src.Mutable, src.Read = &on, int(inboxMailPoll/time.Second), true, nil
+	health := h.mailSync(ctx)
+	enabled := src.Status != connector.StateDisabled && !h.inboxVisibilityBlocksSource("mail")
+	inboxOn := enabled && on
+	src.SyncHealth = h.projectMailSync(health, enabled, src.Inbox, src.Archive)
+	at := h.sourceHealthTime()
+	if inboxOn {
+		src.Read = syncInboxRead(health[connectorwire.SyncInboxAccounts][""].WithElapsed(at, inboxMailPoll))
+	}
 	accounts, err := h.mail.ListAccounts()
 	if err != nil {
-		h.logf("inbox sources: mail accounts: %v", err)
 		return
 	}
 	for _, a := range accounts {
-		src.Accounts = append(src.Accounts, subscriptionsui.Account{ID: a.ID, Name: a.Email, Read: h.inboxReads.get("mail:" + a.ID)})
+		out := subscriptionsui.Account{ID: a.ID.String(), Name: a.Email}
+		if inboxOn {
+			out.Read = syncInboxRead(health[connectorwire.SyncInboxAccount][connectorwire.SyncSubject(a.ID)].WithElapsed(at, inboxMailPoll))
+			if out.Read == nil {
+				out.Read = h.inboxReads.get("mail:" + a.ID.String())
+				if out.Read != nil && out.Read.Error != "" {
+					out.Read = nil
+				}
+			}
+		}
+		src.Accounts = append(src.Accounts, out)
 	}
+}
+
+func syncInboxRead(h connectorwire.SyncHealth) *subscriptionsui.Read {
+	if h.LastAttemptAt.IsZero() {
+		return nil
+	}
+	r := &subscriptionsui.Read{At: h.LastAttemptAt}
+	if h.Alertable() {
+		r.Error = string(h.Code)
+	}
+	if !h.LastSuccessAt.IsZero() {
+		r.OK = &h.LastSuccessAt
+	}
+	return r
 }
 
 // rules are a source's own triage rules where it can have them: a plugin's that declares triage_rules, lark-cli's
@@ -253,7 +288,12 @@ func (b builtinSources) SetFeed(ctx context.Context, id string, inbox, on bool, 
 		if !inbox {
 			return fmt.Errorf("%q has no knowledge-base feed", id)
 		}
-		return b.h.callAssistant(ctx, assistantwire.MethodInboxPost, map[string]any{"on": on}, nil)
+		post := assistantwire.InboxPostOff
+		if on {
+			post = assistantwire.InboxPostOn
+		}
+		_, err := buswire.Call(ctx, assistantCaller(b.h.callAssistant), assistantwire.InboxPostMethod, assistantwire.InboxPostParams{On: post})
+		return err
 	}
 	f := connector.FeedArchive
 	if inbox {
@@ -288,27 +328,24 @@ func (b builtinSources) SetRules(ctx context.Context, id, rules string, _ subscr
 	if id != "larkcli" {
 		return errors.New("this source has no triage rules of its own")
 	}
-	var o map[string]json.RawMessage
-	if err := json.Unmarshal(h.optionsOf(id), &o); err != nil || o == nil {
-		o = map[string]json.RawMessage{}
+	edit := func(before json.RawMessage) (json.RawMessage, error) {
+		var o map[string]json.RawMessage
+		if err := json.Unmarshal(before, &o); err != nil || o == nil {
+			o = map[string]json.RawMessage{}
+		}
+		o["triage_rules"], _ = json.Marshal(rules)
+		return json.Marshal(o)
 	}
-	o["triage_rules"], _ = json.Marshal(rules)
-	raw, _ := json.Marshal(o)
-	if err := h.setConnectorOptions(ctx, id, raw); err != nil {
-		return err
-	}
-	h.auditConnector(ctx, id, auditConnectorOptions, nil)
-	return nil
+	return h.changeConnectorSettings(ctx, id, connectorPatch{editOptions: edit})
 }
 
 // errInboxAway: the assistant could not say what is muted (away, or its stored mutes unreadable).
 var errInboxAway = errors.New("the inbox is not available")
 
 func (b builtinSources) Mutes(ctx context.Context, source string) ([]subscriptionsui.Mute, error) {
-	var res struct {
-		Mutes []assistantwire.InboxMute `json:"mutes"`
-	}
-	if err := b.h.callAssistant(ctx, assistantwire.MethodInboxMutes, map[string]string{"source": source}, &res); err != nil {
+	res, err := buswire.Call(ctx, assistantCaller(b.h.callAssistant), assistantwire.InboxMutesMethod,
+		assistantwire.InboxMutesParams{Source: source})
+	if err != nil {
 		return nil, errors.Join(errInboxAway, err)
 	}
 	out := []subscriptionsui.Mute{}
@@ -319,7 +356,9 @@ func (b builtinSources) Mutes(ctx context.Context, source string) ([]subscriptio
 }
 
 func (b builtinSources) Unmute(ctx context.Context, id string) error {
-	return b.h.callAssistant(ctx, assistantwire.MethodInboxUnmute, map[string]string{"id": id}, nil)
+	_, err := buswire.Call(ctx, assistantCaller(b.h.callAssistant), assistantwire.InboxUnmuteMethod,
+		assistantwire.InboxUnmuteParams{ID: assistantwire.InboxMuteID(id)})
+	return err
 }
 
 // Native is the built-in source that reads a catalog service: the mail account on its domain (the mail source), or
@@ -355,11 +394,9 @@ func (b builtinSources) Native(service string) (string, string) {
 // triagePreview has the assistant's triage model try a preview's items (the pages' Try Triage with the Model): one
 // verdict each, nothing kept.
 func (h *Manager) triagePreview(ctx context.Context, tp subscriptions.TriagePreview) ([]subscriptionsui.Verdict, error) {
-	var res struct {
-		Verdicts []assistantwire.InboxTriageVerdict `json:"verdicts"`
-	}
 	in := assistantwire.InboxTriagePreview{Source: tp.Source, Name: tp.Name, Kinds: tp.Kinds, Things: tp.Things}
-	if err := h.callAssistant(ctx, assistantwire.MethodInboxTriagePreview, in, &res); err != nil {
+	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.InboxTriagePreviewMethod, in)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]subscriptionsui.Verdict, 0, len(res.Verdicts))

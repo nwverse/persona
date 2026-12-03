@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { initI18n, t } from "../../i18n";
 import type { OutboxEntry } from "../../lib/outbox";
 import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
 
@@ -35,9 +36,34 @@ describe("dedupeQueuedOutbox", () => {
     expect(dedupeQueuedOutbox([photoOnly], ["Some unrelated text"]).map((e) => e.id)).toEqual(["img1"]);
     expect(dedupeQueuedOutbox([photoOnly], ["<attached_images>\n/tmp/a.png\n</attached_images>"])).toEqual([]);
   });
+
+  const inboxItemId = "lark:example:42";
+  const prompt = '<persona-context kind="context" title="Lark · Example" url="">Original message</persona-context>\n\nSummarize this.';
+  const queuedHandoff = '<persona-context kind="context" title="Inbox matter · Example" url="">'
+    + `Write back with inbox_suggest and item: "${inboxItemId}".</persona-context>\n` + prompt;
+
+  it("accounts for the hub's Inbox context once per queued handoff", () => {
+    const first = entry({ id: "first", text: prompt, inboxItemId });
+    const second = entry({ ...first, id: "second" });
+
+    expect(dedupeQueuedOutbox([first, second], [queuedHandoff])).toEqual([second]);
+    expect(dedupeQueuedOutbox([first, second], [queuedHandoff, queuedHandoff])).toEqual([]);
+    expect(dedupeQueuedOutbox([first], [])).toEqual([first]);
+  });
+
+  it("preserves previews for a different Inbox item, source context, or send state", () => {
+    const others = [
+      entry({ id: "ordinary", text: prompt }),
+      entry({ id: "other-item", text: prompt, inboxItemId: "lark:example:43" }),
+      entry({ id: "other-source", text: prompt.replace("Original message", "Different message"), inboxItemId }),
+      entry({ id: "failed-handoff", text: prompt, inboxItemId, state: "failed" }),
+    ];
+
+    expect(dedupeQueuedOutbox(others, [queuedHandoff])).toEqual(others);
+  });
 });
 
-describe("OutboxBubbles queued deduplication", () => {
+describe("OutboxBubbles", () => {
   let host: HTMLDivElement;
   let root: Root;
 
@@ -63,5 +89,31 @@ describe("OutboxBubbles queued deduplication", () => {
     act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={entries} queued={["Run the test suite..."]} />));
     const rendered = [...host.querySelectorAll<HTMLElement>("[data-outbox]")].map((el) => el.dataset.outbox);
     expect(rendered).toEqual(["other", "f1"]);
+  });
+
+  it.each([
+    { lang: "en", label: "Open terminal", reason: "A dialog is open on the computer: “Choose a workspace”. Deal with it, then send" },
+    { lang: "zh-Hans", label: "打开终端", reason: "电脑上开着对话框「Choose a workspace」，先处理它再发" },
+    { lang: "ja", label: "ターミナルを開く", reason: "コンピューターでダイアログ「Choose a workspace」が開いています。先に対応してから送信してください" },
+  ] as const)("shows the named refusal and action in $lang", async ({ lang, label, reason }) => {
+    await initI18n(lang);
+    const failed = entry({ id: "f1", text: "Go on", state: "failed", code: "dialog_open", dialog: "Choose a workspace", dialogMachine: "box", dialogSession: "agent" });
+    act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[failed]} />));
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain(reason);
+    expect([...alert!.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      label, t("chat-outboxbubbles.retry"), t("chat-outboxbubbles.delete"),
+    ]);
+  });
+
+  it.each([
+    { name: "missing target", patch: {} },
+    { name: "partial target", patch: { dialogMachine: "box" } },
+    { name: "uncertain delivery", patch: { dialogMachine: "box", dialogSession: "agent", inDoubt: true } },
+  ])("omits Open terminal for $name", async ({ patch }) => {
+    await initI18n("en");
+    const failed = entry({ id: "f1", text: "Go on", state: "failed", code: "dialog_open", ...patch });
+    act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[failed]} />));
+    expect(host.textContent).not.toContain("Open terminal");
   });
 });

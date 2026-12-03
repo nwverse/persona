@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -33,41 +34,101 @@ var FleetRoutes = []string{
 	"POST /api/v1/sessions/{mid}/{sid}/seen",
 }
 
+func requestedInteractionOccurrence(r *http.Request) (*time.Time, error) {
+	raw := r.Header.Get(assistantwire.InteractionCreatedAtHeader)
+	if raw == "" {
+		return nil, nil
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return nil, errors.New("invalid interaction occurrence")
+	}
+	return &at, nil
+}
+
 // fleetHandler serves FleetRoutes, the rest going to next.
 func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/interactions/{id}/resolve", func(w http.ResponseWriter, r *http.Request) {
 		var res proto.Resolution
-		if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
+		if err := decodeBody(w, r, &res, 1<<18); err != nil {
+			writeBodyErr(w, err, err)
+			return
+		}
+		res.AnsweredBy, res.Reason = "", ""                         // only the assistant's interaction_answer says it answered
+		res.Remembered = false                                      // only the manager's own "Always allow" answers say so
+		res.Late = false                                            // only the history's record of an answer after expiry says so
+		res.Pending, res.ApprovalID, res.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
+		id := r.PathValue("id")
+		expected, err := requestedInteractionOccurrence(r)
+		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		res.AnsweredBy, res.Reason = "", "" // only the assistant's interaction_answer says it answered
-		res.Remembered = false              // only the manager's own "Always allow" answers say so
-		res.Late = false                    // only the history's record of an answer after expiry says so
-		id := r.PathValue("id")
 		var approver *assistantwire.HandoffApprover // the device the hub vouched may approve a hand-off card
 		if a, ok := assistantwire.HandoffApproverOf(r.Context()); ok {
 			approver = &a
 		}
 		// An answer through this route is a device's, the user's own on one of theirs (an extension's when the hub says
 		// so): the history keeps it as such (interactions.ended_by), so it is told from a card that expired or was
-		// withdrawn, or that someone answered for the user.
+		// withdrawn, or that someone answered for the user. The exact occurrence header still fences which card it answers.
 		by := db.EndedByDevice
 		if r.Header.Get(RoleHeader) == roleExtension {
 			by = db.EndedByExtension
 		}
-		if err := s.resolveApproved(db.WithEndedBy(r.Context(), by), id, res, approver); err != nil {
+		if notOwnerAnswer(r) {
+			// An extension's token or a scoped credential makes no standing grant: its "Always" allows this card once
+			// (a kept grant would allow later owner-only cards unseen). It may only decline or dismiss a card the owner
+			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
+			// claimed: the card stays pending for the owner.
+			res.Always = false
+			if ix, open := s.openForAnswer(id); open {
+				if card := extensionAnswerRefused(ix, res); card.ownerOnly() {
+					s.refuseOwnerOnly(w, r, ix, card, "resolve")
+					return
+				}
+			}
+		}
+		if err := s.resolveApprovedAt(db.WithEndedBy(r.Context(), by), id, res, approver, expected); err != nil {
 			switch {
+			case errors.Is(err, errCodexAnswerQueued):
+				if r.Header.Get("Prefer") == "respond-async" {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusAccepted)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": proto.AnswerQueued})
+				} else {
+					// A client without the queued receipt would close the card on any 2xx.
+					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
+				}
+			case errors.Is(err, errCodexAnswerUnconfirmed):
+				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
+			case errors.Is(err, errInvalidCodexQuestionAnswer):
+				apierr.Write(w, http.StatusBadRequest, err)
+			case errors.Is(err, errOutboundSettingsChanged):
+				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
+			case errors.Is(err, errOutboundOwnerAnswer):
+				apierr.Write(w, http.StatusForbidden, err)
 			case errors.Is(err, errHandoffElsewhere):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere, err)
 			case errors.Is(err, errSecretRunEnv):
 				apierr.WriteCode(w, http.StatusForbidden, proto.CodeSecretRunEnvElsewhere, err)
 			case errors.Is(err, errNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
-			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer):
+			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
+				errors.Is(err, errInvalidSenderSelection), errors.Is(err, errMissingAllow), errors.Is(err, errMissingApprove):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
+				var refusal *commandInputRefusal
+				if errors.As(err, &refusal) {
+					// A refused line typed nothing: 409, the card stays answerable. An unconfirmed one may be in: 502,
+					// as an answer whose outcome is unknown, so an app that does not know the code looks before retrying.
+					status := http.StatusConflict
+					if refusal.code == "command_input_unconfirmed" {
+						status = http.StatusBadGateway
+					}
+					apierr.WriteCode(w, status, refusal.code, refusal)
+					return
+				}
 				apierr.Call(w, err) // prompt_changed: 409, nothing pressed
 			}
 			return
@@ -85,7 +146,12 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		}
 		// This endpoint has no resolution or field-value envelope: clarification
 		// cannot allow, deny, dismiss or attribute the card.
-		if err := s.clarify(r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil); err != nil {
+		expected, err := requestedInteractionOccurrence(r)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.clarifyAt(r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
 			case errors.Is(err, errClarifyUnavailable):
 				apierr.Write(w, http.StatusGone, err)
@@ -141,6 +207,10 @@ func (s *Service) writeEnded(ctx context.Context, w http.ResponseWriter, id stri
 			out["resolution"] = kept
 		}
 		apierr.WriteJSON(w, out)
+		return
+	}
+	if status == "failed" && strings.HasPrefix(id, "cxq_") {
+		apierr.WriteCode(w, http.StatusGone, proto.CodexAnswerGone, i18n.Err("assistant-codex_delivery.gone"))
 		return
 	}
 	body := apierr.Body(http.StatusGone, "", err)
@@ -249,6 +319,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 			if d, found := s.decoratedSession(m.ID, a.SessionID); found {
 				sess.State, sess.PendingInteractions, sess.StateSince = d.State, d.PendingInteractions, d.StateSince
 			}
+			s.applyAssistantRewindSwitch(ctx, &sess)
 		}
 		out, err := json.Marshal(map[string]any{"session": sess, "ok": ok})
 		return out, true, err
@@ -275,6 +346,7 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 		MessageID     string            `json:"message_id"`
 		Action        string            `json:"action"`
 		Channel       string            `json:"channel"`
+		CreatedAt     *time.Time        `json:"created_at"`
 	}
 	if err := json.Unmarshal(p.Params, &a); err != nil {
 		return nil, true, err
@@ -289,6 +361,10 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 		}
 	case assistantwire.InteractionsAnswer:
 		ok, err := s.answerQuestion(a.MachineID, a.SessionID, a.InteractionID, a.Answers, a.Reason)
+		if errors.Is(err, errCodexAnswerQueued) {
+			out = map[string]any{"ok": true, "status": proto.AnswerQueued}
+			break
+		}
 		if err != nil {
 			return nil, true, err
 		}
@@ -298,14 +374,14 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 			out = map[string]any{"ok": false, "status": s.interactionOutcome(ctx, a.InteractionID)}
 		}
 	case InteractionsResolve:
-		r, err := s.channelResolve(ctx, a.Channel, a.InteractionID, a.Resolution, a.Action)
+		r, err := s.channelResolveAt(ctx, a.Channel, a.InteractionID, a.Resolution, a.Action, a.CreatedAt)
 		if err != nil {
 			return nil, true, err
 		}
 		out = r
 	case assistantwire.InteractionsClarify:
-		r, err := s.channelClarify(ctx, a.Channel, a.InteractionID, a.Text, a.ClientMsgID, a.Action,
-			&clarificationOrigin{Channel: a.Channel, ChatID: a.ChatID, MessageID: a.MessageID})
+		r, err := s.channelClarifyAt(ctx, a.Channel, a.InteractionID, a.Text, a.ClientMsgID, a.Action,
+			&clarificationOrigin{Channel: a.Channel, ChatID: a.ChatID, MessageID: a.MessageID}, a.CreatedAt)
 		if err != nil {
 			return nil, true, err
 		}
@@ -322,10 +398,17 @@ func (s *Service) localFleetAppCall(ctx context.Context, p AppCall) (json.RawMes
 // card the channel takes typed), once — the hub takes it (interactions.owner_action, with the card's kind from the
 // queue) before the card is answered. It is the user's own answer (no AnsweredBy).
 func (s *Service) channelResolve(ctx context.Context, ch, id string, r proto.Resolution, action string) (any, error) {
+	return s.channelResolveAt(ctx, ch, id, r, action, nil)
+}
+
+func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (any, error) {
 	id = strings.TrimSpace(id)
 	ix, ok := s.pendingIx(id)
 	if !ok {
 		return map[string]any{"ok": false, "status": s.interactionOutcome(ctx, id)}, nil
+	}
+	if expected != nil && !ix.CreatedAt.Equal(*expected) {
+		return map[string]any{"ok": false, "status": "stale"}, nil
 	}
 	if len(ix.Fields) > 0 {
 		// What the card asks for (a password) is typed in the app, never in a channel: there it can only be declined.
@@ -338,13 +421,20 @@ func (s *Service) channelResolve(ctx context.Context, ch, id string, r proto.Res
 	if !editedAnswerAllowed(ix, r) {
 		return nil, errInvalidEditedAnswer
 	}
-	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsOwnerAction, map[string]any{"interaction_id": id,
-		"action": action, "channel": ch, "kind": ix.Kind}, nil); err != nil {
+	if err := validateSenderSelection(ix, r); err != nil {
 		return nil, err
 	}
-	r.AnsweredBy, r.Remembered = "", false
+	params := map[string]any{"interaction_id": id, "action": action, "channel": ch, "kind": ix.Kind}
+	if expected != nil {
+		params["created_at"] = expected.Format(time.RFC3339Nano)
+	}
+	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsOwnerAction, params, nil); err != nil {
+		return nil, err
+	}
+	r.AnsweredBy, r.Remembered, r.Pending, r.ApprovalID, r.EditedFrom = "", false, false, "", ""
 	if ownerActionProposal(ix) {
-		if err := s.resolveOwnerProposal(ctx, ix, r, ownerActionCardProof(ix, ch)); err != nil {
+		expectation := &interactionExpectation{occurrence: &ix}
+		if err := s.resolveOwnerProposalAt(ctx, ix, r, ownerActionCardProof(ix, ch), expectation); err != nil {
 			if errors.Is(err, errNotPending) {
 				return map[string]any{"ok": false, "status": s.endedStatus(ctx, id, err)}, nil
 			}
@@ -352,7 +442,16 @@ func (s *Service) channelResolve(ctx context.Context, ch, id string, r proto.Res
 		}
 		return map[string]any{"ok": true}, nil
 	}
-	if err := s.resolve(id, r); err != nil {
+	var err error
+	if expected == nil {
+		err = s.resolve(id, r)
+	} else {
+		err = s.resolveAnswerAt(ctx, id, r, true, nil, nil, &interactionExpectation{occurrence: &ix})
+	}
+	if errors.Is(err, errCodexAnswerQueued) {
+		return map[string]any{"ok": true, "status": proto.AnswerQueued}, nil
+	}
+	if err != nil {
 		if errors.Is(err, errNotPending) {
 			return map[string]any{"ok": false, "status": s.endedStatus(ctx, id, err)}, nil
 		}
@@ -365,6 +464,10 @@ func (s *Service) channelResolve(ctx context.Context, ch, id string, r proto.Res
 // takes the separate non-final path. Blank and over-limit input is rejected
 // before that action is consumed. Field values never enter this envelope.
 func (s *Service) channelClarify(ctx context.Context, ch, id, text, clientMsgID, action string, origin *clarificationOrigin) (any, error) {
+	return s.channelClarifyAt(ctx, ch, id, text, clientMsgID, action, origin, nil)
+}
+
+func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgID, action string, origin *clarificationOrigin, expected *time.Time) (any, error) {
 	if err := validateClarifyQuestion(text); err != nil {
 		return nil, err
 	}
@@ -376,21 +479,33 @@ func (s *Service) channelClarify(ctx context.Context, ch, id, text, clientMsgID,
 	if !ok {
 		return map[string]any{"ok": false, "status": s.interactionOutcome(ctx, id)}, nil
 	}
+	if expected != nil && !ix.CreatedAt.Equal(*expected) {
+		return map[string]any{"ok": false, "status": "stale"}, nil
+	}
 	if ch != channel.Feishu || !ix.CanClarify || ix.Private {
 		return nil, errClarifyUnavailable
 	}
 	var proof struct {
 		Token string `json:"clarification_proof"`
 	}
-	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsOwnerAction, map[string]any{"interaction_id": id,
-		"action": action, "channel": ch, "kind": ix.Kind, "clarify": true, "text": text, "client_msg_id": clientMsgID,
-		"machine_id": ix.MachineID, "session_id": ix.SessionID}, &proof); err != nil {
+	params := map[string]any{"interaction_id": id, "action": action, "channel": ch, "kind": ix.Kind,
+		"clarify": true, "text": text, "client_msg_id": clientMsgID, "machine_id": ix.MachineID, "session_id": ix.SessionID}
+	if expected != nil {
+		params["created_at"] = expected.Format(time.RFC3339Nano)
+	}
+	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsOwnerAction, params, &proof); err != nil {
 		return nil, err
 	}
 	if proof.Token != "" {
 		ctx = assistantwire.WithClarificationProof(ctx, proof.Token)
 	}
-	if err := s.clarify(ctx, id, text, clientMsgID, origin); err != nil {
+	var err error
+	if expected == nil {
+		err = s.clarify(ctx, id, text, clientMsgID, origin)
+	} else {
+		err = s.clarifyAt(ctx, id, text, clientMsgID, origin, expected)
+	}
+	if err != nil {
 		if errors.Is(err, errClarifyUnavailable) {
 			return map[string]any{"ok": false, "status": s.interactionOutcome(ctx, id)}, nil
 		}

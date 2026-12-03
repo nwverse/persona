@@ -24,6 +24,16 @@ const captured = vi.hoisted(() => ({
   /** The manager a link tapped in the chat opens what it opens as (useLinkManager under ChatView). */
   linkManager: undefined as string | undefined,
 }));
+const routing = vi.hoisted(() => ({ askChoice: vi.fn(), openTask: vi.fn() }));
+
+vi.mock("../../lib/node-ask", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/node-ask")>(),
+  askChoice: routing.askChoice,
+}));
+vi.mock("../../lib/handoff", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/handoff")>(),
+  openTask: routing.openTask,
+}));
 
 vi.mock("./Composer", async (importOriginal) => {
   const { useLinkManager } = await import("../../lib/manager-choice");
@@ -94,8 +104,6 @@ vi.mock("../assistant/Tasks", () => ({
   QuickResultCard: () => null,
   RouteChip: () => null,
   AssistantActionBar: () => null,
-  TaskDock: () => null,
-  TaskQuestions: () => null,
 }));
 
 function sender(assistant = true) {
@@ -119,6 +127,9 @@ beforeEach(() => {
   delete captured.session.source_kind;
   delete captured.session.capabilities;
   vi.mocked(toast).mockClear();
+  routing.askChoice.mockReset();
+  routing.askChoice.mockResolvedValue("primary");
+  routing.openTask.mockReset();
   vi.stubGlobal("localStorage", { getItem: () => "", setItem: vi.fn(), removeItem: vi.fn() });
   fetcher = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "{}" });
   vi.stubGlobal("fetch", fetcher);
@@ -138,14 +149,33 @@ describe("ChatView composer task routing", () => {
     expect(JSON.parse(fetcher.mock.calls[0][1].body).text).toContain('ref="opaque-session-skill"');
     expect(JSON.parse(fetcher.mock.calls[0][1].body).text).toContain("Review this");
   });
-  it.each(["Look at this", ""])("rejects a routed image with text %j without delivering to Persona or dropping the route", async (text) => {
+  it.each(["Look at this", ""])("asks before a routed image with text %j and sends it through Persona when chosen", async (text) => {
     setRoute("c1", "task1");
     const out = { text, images: [image] };
-    expect(await sender()(out)).toBe(false);
+    expect(await sender()(out)).toBe(true);
+    expect(routing.askChoice).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe("/api/v1/sessions/hub/c1/messages");
+    expect(JSON.parse(init.body)).toMatchObject({ text, images: [image] });
+    expect(getFeedState().routes.c1).toBeUndefined();
+  });
+
+  it("opens the task chat instead, without sending or dropping the route, when that choice is picked", async () => {
+    setRoute("c1", "task1");
+    routing.askChoice.mockResolvedValueOnce("secondary");
+    expect(await sender()({ text: "Look at this", images: [image] })).toBe(false);
+    expect(routing.openTask).toHaveBeenCalledWith("task1");
     expect(fetcher).not.toHaveBeenCalled();
     expect(getFeedState().routes.c1).toBe("task1");
-    expect(out).toEqual({ text, images: [image] });
-    expect(toast).toHaveBeenCalledWith(t("chat-chatview.route_no_images"), "error");
+  });
+
+  it("treats an uploaded file tag like an image while a task route is selected", async () => {
+    setRoute("c1", "task1");
+    const text = 'Review this\n\n<persona-file kind="file" path="/uploads/a.pdf" name="a.pdf" size="42"/>';
+    expect(await sender()({ text, images: [] })).toBe(true);
+    expect(routing.askChoice).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/sessions/hub/c1/messages");
   });
 
   it("sends a text-only message to the selected task", async () => {
@@ -205,10 +235,9 @@ describe("ChatView message context availability", () => {
   });
 });
 
-// #5314: a message of yours on its way draws the turn it answers finished for a moment (the live line steps aside):
-// its last words get no reply bar until the chat's work is over, so the bar does not come and go.
+// A pending prompt starts the next exchange; the previous completed answer keeps its actions (#19309).
 describe("the reply bar while a message is sent", () => {
-  it("is held back on the last exchange while the chat is at work, and there once it is idle", () => {
+  it("stays available on the completed exchange while the next prompt is sending", () => {
     captured.items = [
       { id: "u1#0", seq: 1, kind: "text", role: "user", text: "Look at it" },
       { id: "a2#0", seq: 2, kind: "text", role: "assistant", text: "It is fine." },
@@ -217,7 +246,7 @@ describe("the reply bar while a message is sent", () => {
     captured.outbox = { [outboxKey("hub", "c1")]: [{ id: "m1", text: "And the tests?", images: [], at: Date.now(), state: "sending" }] };
     const html = renderToStaticMarkup(<ChatView mid="hub" sid="c1" />);
     expect(html).toContain("It is fine.");
-    expect(html).not.toContain("data-reply-bar");
+    expect(html).toContain("data-reply-bar");
   });
 });
 
@@ -269,7 +298,7 @@ describe("Agent context usage", () => {
       captured.items = [{ id: "a1", seq: 1, role: "assistant", kind: "text", usage: [{ in: 2000, out: 1000 }] }];
       const withUsage = await renderAssistant();
       expect(withUsage).toContain("data-composer-usage");
-      expect(withUsage).toContain("3.0k tok");
+      expect(withUsage).toContain("3K tok");
 
       captured.items = [];
       expect(await renderAssistant()).not.toContain("data-composer-usage");

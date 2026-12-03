@@ -17,6 +17,10 @@
 // Output is for a program: one line of JSON on stdout, or text for a person. A failure is one line of JSON on stderr
 // ({error, kind, retry_after}), or "<name>: …" with --format text, and an exit code by its kind; a mistake in the
 // command line is one too (kind usage), found before anything is called.
+//
+// A call may wait for its answer as long as a write waits for the owner on the phone (callTimeout), except a tool that
+// only reads (assistantwire.ReadToolWaits): it gets readTimeout, then fails as unavailable, saying what did not answer
+// (#14400). Started in a folder that does not answer, a call goes on from "/" (internal/startdir/settle).
 package toolcli
 
 import (
@@ -32,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -58,6 +63,37 @@ var kinds = map[int]string{exitFailed: "failed", exitUsage: "usage", exitUnavail
 
 // callTimeout covers a write waiting for the user on the phone (the card lasts 15 minutes).
 const callTimeout = 30 * time.Minute
+
+// readTimeout is how long a tool that only reads (assistantwire.ReadToolWaits) may take, on top of what it waits by
+// design. A read changes nothing, so when the node, the hub or the computer it asks does not answer, its caller is
+// better told soon, and can try again, than held for callTimeout. It is far longer than a read takes (about a second
+// for a long transcript from another computer) and shorter than an Agent's own command timeout (2 minutes in Claude
+// Code), so the Agent gets this error rather than a command its harness killed. A variable for tests.
+var readTimeout = 30 * time.Second
+
+// deadline is how long a call of tool may wait for its answer, and whether the tool only reads.
+func deadline(tool string) (time.Duration, bool) {
+	if wait, ok := assistantwire.ReadToolWaits[tool]; ok {
+		return readTimeout + wait, true
+	}
+	return callTimeout, false
+}
+
+// timedOut: the call ended because its deadline passed. The connection to the node has the same deadline as ctx
+// (nodeclient), so its read can fail a moment before ctx says so.
+func timedOut(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// noAnswer is the failure of a call of tool that got no answer within wait: what did not answer, and whether the call
+// can simply be made again.
+func noAnswer(tool string, wait time.Duration, read bool) string {
+	msg := fmt.Sprintf("%s got no answer within %s: the Persona node on this machine, the hub or the computer the call went to did not answer in time", tool, wait)
+	if read {
+		return msg + "; a read changes nothing, so it can be tried again"
+	}
+	return msg + "; it may still have run, so check before trying again"
+}
 
 // stdinMost is the most a command line reads from stdin (a message's text).
 const stdinMost = 1 << 20
@@ -100,6 +136,7 @@ const (
 	usage     = "personad tool: a connector's tools from the assistant's shell, through the Persona hub\n  " + usageTool + "\n  " + usageCLI +
 		"\n  from an Agent's pane: its own tools (task_spawn, todo_decisions, a task leader's task_plan, …), as its MCP server calls them" +
 		"\n  a2a_sessions, a2a_read, a2a_send, a2a_get, a2a_report, a2a_cancel: communicate through Persona A2A" +
+		"\n  onepassword_vaults, onepassword_search, onepassword_item: read-only 1Password metadata (no values, no desktop prompts)" +
 		"\n  personad tool secret_store --from-file <private metadata manifest | ->: phone-approved encrypted writes from local field files"
 )
 
@@ -139,8 +176,14 @@ func Main(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io
 	if mistake := argsMistake(toolArgs); mistake != "" {
 		return out.fail(exitUsage, mistake, 0)
 	}
+	wait, read := deadline(args[0])
+	ctx, stop := context.WithTimeout(ctx, wait)
+	defer stop()
 	res, err := call(ctx, args[0], toolArgs)
 	if err != nil {
+		if timedOut(ctx, err) {
+			return out.fail(exitUnavailable, noAnswer(args[0], wait, read), 0)
+		}
 		return out.unreachable(ctx, err)
 	}
 	text := firstText(res)
@@ -205,6 +248,9 @@ func commandLine(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	}
 	res, err := call(ctx, conn+"_cli", in)
 	if err != nil {
+		if timedOut(ctx, err) {
+			return out.fail(exitUnavailable, noAnswer(conn+"_cli", callTimeout, false), 0)
+		}
 		return out.unreachable(ctx, err)
 	}
 	if res.IsError {
@@ -234,13 +280,22 @@ func commandLine(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if p.Call == nil || p.Call.Tool == "" {
 		return out.fail(exitFailed, conn+"_cli named no tool to call", 0)
 	}
-	toolArgs := p.Call.Args
-	if len(toolArgs) == 0 {
+	toolArgs := bytes.TrimSpace(p.Call.Args)
+	if len(toolArgs) == 0 || bytes.Equal(toolArgs, []byte("null")) {
 		toolArgs = json.RawMessage(`{}`)
 	}
-	res, err = call(ctx, p.Call.Tool, toolArgs)
+	if mistake := argsMistake(toolArgs); mistake != "" {
+		return out.fail(exitFailed, conn+"_cli planned invalid arguments: "+mistake, 0)
+	}
+	wait, read := deadline(p.Call.Tool)
+	callCtx, stop := context.WithTimeout(ctx, wait)
+	defer stop()
+	res, err = call(callCtx, p.Call.Tool, json.RawMessage(toolArgs))
 	if err != nil {
-		return out.unreachable(ctx, err)
+		if timedOut(callCtx, err) {
+			return out.fail(exitUnavailable, noAnswer(p.Call.Tool, wait, read), 0)
+		}
+		return out.unreachable(callCtx, err)
 	}
 	text := firstText(res)
 	if res.IsError {
@@ -252,12 +307,14 @@ func commandLine(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return exitOK
 	}
 	shown, err := call(ctx, conn+"_cli", map[string]any{"render": p.Render, "result": text})
-	if err != nil || shown.IsError {
-		why := firstText(shown)
-		if err != nil {
-			why = err.Error()
+	if err != nil {
+		if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return out.unreachable(ctx, err)
 		}
-		return out.fail(exitFailed, "the answer could not be shown as text: "+why, 0)
+		return out.fail(exitFailed, "the answer could not be shown as text: "+err.Error(), 0)
+	}
+	if shown.IsError {
+		return out.fail(exitFailed, "the answer could not be shown as text: "+firstText(shown), 0)
 	}
 	var page struct {
 		Stdout string `json:"stdout"`
@@ -278,6 +335,9 @@ func formatFlag(args []string) (format string, words []string, mistake string) {
 	format = "json"
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
+		case a == "--":
+			words = append(words, args[i:]...)
+			return format, words, mistake
 		case a == "--format" && i+1 < len(args):
 			format = args[i+1]
 			i++

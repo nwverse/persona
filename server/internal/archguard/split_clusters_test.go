@@ -29,7 +29,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
 	{"assistant", "modules/knowledge-ui/kbhistory", []string{"kb_history"}, nil}, // moved on into the knowledge-ui module (#14407)
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
-	{"assistant", "modules/knowledge-ui/kbsent", []string{"kb_sent"}, nil}, // moved on into the knowledge-ui module (#14407)
+	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.

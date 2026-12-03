@@ -75,6 +75,7 @@ type (
 	DeviceSessions      = assistantwire.DeviceSessions
 	StartEnded          = assistantwire.StartEnded
 	ConversationSent    = assistantwire.ConversationSent
+	PushDeliveryFailed  = assistantwire.PushDeliveryFailed
 	HTTPRequest         = assistantwire.HTTPRequest
 	HTTPResponse        = assistantwire.HTTPResponse
 	Profile             = assistantwire.Profile
@@ -136,6 +137,7 @@ const (
 	FeishuMessages        = assistantwire.FeishuMessages
 	FeishuResource        = assistantwire.FeishuResource
 	FeishuSave            = assistantwire.FeishuSave
+	FeishuUploadImage     = assistantwire.FeishuUploadImage
 	FeishuUserName        = assistantwire.FeishuUserName
 	FeishuConfigure       = assistantwire.FeishuConfigure
 	FeishuTest            = assistantwire.FeishuTest
@@ -222,6 +224,7 @@ const (
 	EventUpdated             = assistantwire.EventUpdated
 	EventResync              = assistantwire.EventResync
 	EventStartEnded          = assistantwire.EventStartEnded
+	EventPushDeliveryFailed  = assistantwire.EventPushDeliveryFailed
 	CodeNoDevice             = assistantwire.CodeNoDevice
 	CodeMachineOffline       = assistantwire.CodeMachineOffline
 	CodeNodeClosed           = assistantwire.CodeNodeClosed

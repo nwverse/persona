@@ -9,6 +9,7 @@ import { currentPlatform, modName, type Platform } from "./shortcuts";
 import { navigate } from "./router";
 import { getState, putLaunch } from "./store";
 import type { DraftImage } from "./drafts";
+import type { OrchestratorConfig } from "./launcher-models";
 import type { ContextRef } from "./links";
 import type { Session } from "./types";
 import type { WorkspaceTarget } from "./workspace-target";
@@ -20,6 +21,8 @@ export interface AgentLaunch {
   machineId: string;
   cwd: string;
   launcher: string;
+  runtime?: string;
+  channel?: string;
   agentType?: string;
   /** Display-only effective target resolved at launch time (never sent to POST /sessions): keeps the sidebar Starting
    *  placeholder icon, StartingAgent header, and newly opened session composer aligned with Follow model settings. */
@@ -32,6 +35,8 @@ export interface AgentLaunch {
   /** Picked in "New agent" for this start only (launcher-models.ts startPicks); none: the launcher's own. */
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
+  serviceTier?: string;
   /** Keep the launcher's native effort even when Model settings configures this launcher. */
   launcherDefaultEffort?: boolean;
   /** Claude Code's permission mode for this start ("New agent"'s "Permission mode"); none: the launcher's own. */
@@ -49,6 +54,9 @@ export interface AgentLaunch {
   text: string;
   attachments: LocalAttachment[];
   todoId?: string;
+  /** Optional Execution Pool ID or alias routed by Core (POST /api/v1/sessions {pool}). */
+  pool?: string;
+  stickyMachine?: string;
   phase: "creating" | "uploading" | "sending" | "failed" | "ready";
   session?: Session;
   outgoing?: { text: string; images: { mime: string; data: string }[] };
@@ -75,7 +83,7 @@ export interface AgentLaunch {
 }
 
 /** `open: false` starts it without opening its conversation (Compare runs starts several and opens their page, #8916). */
-export function launchAgent(input: Pick<AgentLaunch, "machineId" | "cwd" | "workspaceId" | "desktopProjectId" | "launcher" | "agentType" | "displayLauncher" | "displayEngine" | "displayModel" | "workSession" | "inlinePrompt" | "model" | "effort" | "launcherDefaultEffort" | "permissionMode" | "host" | "ultracode" | "text" | "nameHint" | "attachments" | "todoId">, options: { open?: boolean } = {}) {
+export function launchAgent(input: Pick<AgentLaunch, "machineId" | "cwd" | "workspaceId" | "desktopProjectId" | "launcher" | "runtime" | "channel" | "agentType" | "displayLauncher" | "displayEngine" | "displayModel" | "workSession" | "inlinePrompt" | "model" | "effort" | "orchestrator" | "serviceTier" | "launcherDefaultEffort" | "permissionMode" | "host" | "ultracode" | "text" | "nameHint" | "attachments" | "todoId" | "pool" | "stickyMachine">, options: { open?: boolean } = {}) {
   const launch: AgentLaunch = { ...input, id: `local-${uuid()}`, phase: "creating", uploaded: {}, ...launchOpIds() };
   putLaunch(launch);
   if (options.open !== false) navigate({ name: "session", mid: launch.machineId, sid: launch.id });
@@ -90,7 +98,7 @@ function launchOpIds() {
 }
 
 /** The engine mark ID for a starting placeholder in the sidebar; undefined falls back to the generic agent icon. */
-export function launchDisplayEngine(launch: Pick<AgentLaunch, "launcher" | "agentType" | "displayEngine" | "displayLauncher">): string | undefined {
+export function launchDisplayEngine(launch: Pick<AgentLaunch, "launcher" | "runtime" | "channel" | "agentType" | "displayEngine" | "displayLauncher">): string | undefined {
   if (launch.displayEngine) return agentId(launch.displayEngine);
   if (launch.agentType) return agentId(launch.agentType);
   const name = (launch.displayLauncher || launch.launcher).trim().toLowerCase();
@@ -109,7 +117,8 @@ export function launchModelForSession(
 ): string | undefined {
   if (!launches || session.model) return undefined;
   for (const launch of Object.values(launches)) {
-    if (launch.machineId !== session.machine_id || launch.session?.session_id !== session.session_id) continue;
+    const launchMid = launch.session?.machine_id || launch.machineId;
+    if (launchMid !== session.machine_id || launch.session?.session_id !== session.session_id) continue;
     const expectedLauncher = launch.launcher || launch.displayLauncher;
     if (expectedLauncher && session.launcher && expectedLauncher !== session.launcher) continue;
     const model = launch.model || launch.displayModel;
@@ -121,7 +130,8 @@ export function launchModelForSession(
 /** `user` (a user message, or an item the hub tied to a message) is the copy of a started conversation's first message. */
 export function acknowledgeLaunch(mid: string, sid: string, user: Seen) {
   for (const launch of Object.values(getState().launches)) {
-    if (launch.phase !== "ready" || launch.machineId !== mid || launch.session?.session_id !== sid || !launch.outgoing) continue;
+    const launchMid = launch.session?.machine_id || launch.machineId;
+    if (launch.phase !== "ready" || launchMid !== mid || launch.session?.session_id !== sid || !launch.outgoing) continue;
     // the conversation's first message: nothing older in it can say the same, so no time to compare
     if (isEcho({ id: launch.messageId, text: parseUserText(launch.outgoing.text).text, images: launch.outgoing.images, at: 0 }, user)) putLaunch({ ...launch, outgoing: undefined });
   }
@@ -206,4 +216,3 @@ export function presetPrompt(preset: string | undefined, draft: string): string 
   if (draft.startsWith(p)) return draft;
   return `${p}\n\n${draft.trim()}`;
 }
-

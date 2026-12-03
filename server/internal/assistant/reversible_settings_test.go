@@ -326,6 +326,9 @@ func TestReversibleSettingsAutoApproveRestoreAndAudit(t *testing.T) {
 				rec.Resolution.AnsweredBy != proto.AnsweredByAssistant {
 				t.Fatalf("resolved assistant decision: %+v", rec)
 			}
+			if got := st.endedAs(rec.Interaction.ID); got != db.EndedByAssistant {
+				t.Fatalf("reversible-setting history ended_by = %q, want %q", got, db.EndedByAssistant)
+			}
 			var audit struct {
 				Actor       string          `json:"actor"`
 				Operation   string          `json:"operation"`
@@ -617,7 +620,7 @@ func TestReversibleSettingAllowlistIsExactAndNotAgentWritable(t *testing.T) {
 			t.Errorf("reversibleSettingAutoApproved(%q) = %v, want %v", o.Key, got, want)
 		}
 	}
-	for _, key := range []string{autoApproveReversibleSettingsKey, "direction.d1.prompt", "mail.accounts", "inbox.rules", "notifications.low_distraction", "extension.x"} {
+	for _, key := range []string{autoApproveReversibleSettingsKey, "direction.d1.prompt", "mail.accounts", "inbox.rules", "notifications.low_distraction", "extension.x", "extension.sample-ext.enabled"} {
 		if reversibleSettingAutoApproved(key) {
 			t.Errorf("forwarded or dynamic key %q is auto-approved", key)
 		}
@@ -674,11 +677,13 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.review_sample_percent", value: `99`},
 		{key: "assistant.leaders", value: `[]`},
 		{key: "assistant.background_supervisor_keeps_context", value: `true`},
+		{key: "assistant.main_handoff_skips_background", value: `true`},
 		{key: "assistant.interject_background", value: `true`},
 		{key: "assistant.claude_interactive", value: `true`},
 		{key: "assistant.load_all_tools", value: `true`},
 		{key: "assistant.agent_tasks", value: `true`},
 		{key: "assistant.task_lessons", value: `true`},
+		{key: "assistant.memory_dreaming", value: `true`},
 		{key: "assistant.close_ended_terminals", value: `true`},
 		{key: "assistant.inbox_signals", value: `true`},
 		{key: "assistant.auto_supervision_messages", value: `false`},

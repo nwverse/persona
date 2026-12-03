@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/shareproof"
 	"golang.org/x/net/netutil"
@@ -44,8 +45,9 @@ func endpoint(raw string) (*url.URL, error) {
 	if err != nil || u.Scheme != "http" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(u.Host, "\\ \t\r\n") {
 		return nil, errors.New("invalid HTTP endpoint")
 	}
-	port, err := strconv.Atoi(u.Port())
-	if err != nil || port < 1 || port > 65535 {
+	portStr := u.Port()
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
 		return nil, errors.New("endpoint needs an explicit valid port")
 	}
 	u.Host = strings.ToLower(u.Host)
@@ -70,7 +72,7 @@ func validate(c Config) (*url.URL, *url.URL, error) {
 	}
 	_, p, err := net.SplitHostPort(c.Listen)
 	port, perr := strconv.Atoi(p)
-	if err != nil || perr != nil || port < 1024 || port > 65535 || p != origin.Port() || origin.Host == upstream.Host {
+	if err != nil || perr != nil || port < 1024 || port > 65535 || strconv.Itoa(port) != p || p != origin.Port() || p == upstream.Port() || origin.Host == upstream.Host {
 		return nil, nil, errors.New("listen needs an independent unprivileged origin port")
 	}
 	return upstream, origin, nil
@@ -123,12 +125,35 @@ func publicPath(p string) bool {
 	return true
 }
 
+func hasAnyHeader(h http.Header, keys ...string) bool {
+	for _, k := range keys {
+		if len(h.Values(k)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUpgradeRequest(h http.Header) bool {
+	if len(h.Values("Upgrade")) > 0 {
+		return true
+	}
+	for _, v := range h.Values("Connection") {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func boundedResponse(r *http.Response) error {
 	defer r.Body.Close()
 	if r.StatusCode != 200 && r.StatusCode != 400 && r.StatusCode != 404 && r.StatusCode != 409 && r.StatusCode != 429 {
 		return errors.New("unexpected upstream status")
 	}
-	if r.Header.Get("Set-Cookie") != "" || r.Header.Get("Location") != "" || r.Header.Get("WWW-Authenticate") != "" || r.Header.Get("Content-Encoding") != "" || r.ContentLength > maxResponse {
+	if hasAnyHeader(r.Header, "Set-Cookie", "Location", "WWW-Authenticate", "Content-Encoding") || len(r.Header.Values("Content-Type")) != 1 || r.ContentLength > maxResponse {
 		return errors.New("unexpected upstream response")
 	}
 	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -152,11 +177,19 @@ func boundedResponse(r *http.Response) error {
 	return nil
 }
 
+// shutdownGrace bounds how long Serve waits for in-flight HTTP requests to drain on cancellation.
+var shutdownGrace = 5 * time.Second
+
 // Handler rejects nonpublic traffic before proxying, even if a client forges the application's Host.
 func Handler(c Config) (http.Handler, error) {
+	h, _, err := handlerWithTransport(c)
+	return h, err
+}
+
+func handlerWithTransport(c Config) (http.Handler, *http.Transport, error) {
 	upstream, origin, err := validate(c)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
 		DisableCompression: true, MaxConnsPerHost: maxRelays, MaxIdleConnsPerHost: maxRelays,
@@ -196,7 +229,7 @@ func Handler(c Config) (http.Handler, error) {
 	slots := make(chan struct{}, maxRelays)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers(w.Header())
-		if r.Method != http.MethodGet || !strings.EqualFold(r.Host, origin.Host) || r.URL.IsAbs() || r.URL.RawPath != "" || r.URL.Opaque != "" || !publicPath(r.URL.Path) || len(r.RequestURI) > 4096 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || r.Header.Get("Upgrade") != "" {
+		if r.Method != http.MethodGet || !strings.EqualFold(r.Host, origin.Host) || r.URL.IsAbs() || r.URL.RawPath != "" || r.URL.Opaque != "" || !publicPath(r.URL.Path) || len(r.RequestURI) > 4096 || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || hasUpgradeRequest(r.Header) {
 			localError(w, 404, "not_found")
 			return
 		}
@@ -221,15 +254,17 @@ func Handler(c Config) (http.Handler, error) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		proxy.ServeHTTP(w, r.WithContext(ctx))
-	}), nil
+	}), transport, nil
 }
 
-// Serve owns only this new listener. Cancellation never signals or switches the upstream hub.
+// Serve owns only this new listener. Cancellation drains in-flight requests for up to shutdownGrace
+// before closing active connections, and never signals or switches the upstream hub.
 func Serve(ctx context.Context, c Config) error {
-	h, err := Handler(c)
+	h, transport, err := handlerWithTransport(c)
 	if err != nil {
 		return err
 	}
+	defer transport.CloseIdleConnections()
 	if err := probeIngress(ctx, c); err != nil {
 		return err
 	}
@@ -240,23 +275,27 @@ func Serve(ctx context.Context, c Config) error {
 	server := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10,
 		ErrorLog: log.New(io.Discard, "", 0)}
-	defer server.Close()
-	done := make(chan struct{})
-	defer close(done)
+	server.RegisterOnShutdown(transport.CloseIdleConnections)
+	served := make(chan error, 1)
 	go func() {
-		select {
-		case <-ctx.Done():
-			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = server.Shutdown(shutdown)
-		case <-done:
-		}
+		served <- server.Serve(netutil.LimitListener(listener, maxConnections))
 	}()
-	err = server.Serve(netutil.LimitListener(listener, maxConnections))
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	select {
+	case err = <-served:
+		_ = server.Close()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return errors.New("sharing HTTP server stopped")
+	case <-ctx.Done():
 	}
-	return errors.New("sharing HTTP server stopped")
+	shutdown, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	if err := server.Shutdown(shutdown); err != nil {
+		_ = server.Close()
+	}
+	<-served
+	return nil
 }
 
 func Run(ctx context.Context, args []string, output io.Writer) error {
@@ -268,11 +307,22 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 	f.StringVar(&c.Listen, "listen", "", "independent unprivileged HTTP listen address")
 	f.StringVar(&c.Upstream, "upstream", "", "literal-loopback HTTP hub origin with explicit port")
 	f.StringVar(&c.PublicOrigin, "public-origin", "", "configured independent HTTP sharing origin with explicit port")
+	usage := "usage: " + clitext.CommandName() + " share-http --listen <address> --upstream <loopback HTTP origin> --public-origin <HTTP sharing origin> --hub-config <private configuration>"
+	if len(args) == 1 && args[0] == "help" {
+		f.Usage()
+		return flag.ErrHelp
+	}
 	if err := f.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return clitext.UsageError(usage)
 	}
 	if f.NArg() != 0 {
-		return errors.New("share-http accepts only its named flags")
+		return clitext.UsageError("share-http accepts only its named flags")
+	}
+	if configPath == "" || c.Listen == "" || c.Upstream == "" || c.PublicOrigin == "" {
+		return clitext.UsageError(usage)
 	}
 	key, err := readIngressKey(configPath)
 	if err != nil {

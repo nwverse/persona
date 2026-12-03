@@ -2,6 +2,8 @@
 // answer holds, which messages or turn interrupts may go in as the person's own, session-scoped model / effort
 // overrides, and permission / question approval bridging. Pure functions; register.ts does the I/O.
 
+import { safeSlashCommand } from './slash-commands'
+
 /** The base of the node's endpoints; the host name is not used (the request goes over the socket). */
 export const BASE = 'http://persona/claude-plugin/v1'
 
@@ -16,14 +18,14 @@ export const POLL_WAIT_MS = 25_000
 export const PERMISSION_WAIT_MS = 25_000
 
 /** Short grace window giving fast local command hooks (such as bypass-allow) a chance to decide before opening a card. */
-export const PERMISSION_GRACE_MS = 500
+export const PERMISSION_GRACE_MS = 1_000
+export const AUTH_GRACE_MS = 2 * 60 * 1_000
 
 /** Maximum total time one permission request keeps renewing before falling back to passthrough. */
 export const PERMISSION_MAX_WAIT_MS = 24 * 60 * 60 * 1_000
 
-/** Retry spacing on transient /permission errors; initial errors fail fast, while already-registered cards reconnect up to 2 minutes (matching nodeclient.ResumeWait). */
+/** Retry spacing and reconnect limit on transient /permission errors (matching nodeclient.ResumeWait). */
 export const PERMISSION_RETRY_MS = 1_000
-export const PERMISSION_MAX_ERRORS = 3
 export const PERMISSION_RECONNECT_MS = 2 * 60 * 1_000
 
 /** Maximum serialized permission request body sent to the node (matches node's 4 MiB /permission cap). */
@@ -38,6 +40,7 @@ export const TEXT_MOST = 200_000
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/
 const MODEL = /^[A-Za-z0-9._:/[\]-]{1,200}$/
+const BUILTIN_HOOKLESS_TOOLS = new Set(['View', 'GlobTool', 'GrepTool', 'ToolSearch'])
 const PRE_TOOL_META = new Set([
   'tool',
   'tool_name',
@@ -95,11 +98,64 @@ export function homeDir(userProfile: string | undefined, home: string | undefine
 /** One message the node handed over: its id, the text, and the time after which it must not be submitted. */
 export type Message = { id: string; text: unknown; deadlineMs: number }
 
+/** A main-loop compaction report the node uses for watched pane-less Claude sessions. */
+export type CompactionPhase = 'start' | 'end'
+export type CompactionTrigger = 'manual' | 'auto' | 'plugin' | 'precompute'
+
+/** Short enough that a missing node never keeps work queued behind the report. */
+export const COMPACTION_REPORT_TIMEOUT_MS = 1_000
+
 /** An owner Stop handed over by the node to cancel the running main-loop turn via $.turn.abort. */
 export type InterruptRequest = { id: string; deadlineMs: number }
 
 /** The running main-loop turn tracked from turn.start / turn.step until turn.complete. */
 export type ActiveTurn = { session: string; turnId: string }
+
+/**
+ * Whether a main-loop turn's tool calls reach the `classic.PreToolUse` hook. Claude Code's managed-settings guard can
+ * pass every `classic.*` event over a user-tier plugin. Two consecutive missed turns suspend bridging until a hook arrives.
+ */
+export type ClassicHookObservation = {
+  toolUses: number
+  preToolUses: number
+  consecutivePassedOver: number
+  passedOver: boolean
+}
+
+export function createClassicHookObservation(): ClassicHookObservation {
+  return { toolUses: 0, preToolUses: 0, consecutivePassedOver: 0, passedOver: false }
+}
+
+/** Counts main-loop tools from a completed `turn.step`; subagent steps do not prove the main-loop hook path. */
+export function noteTurnStepToolUses(
+  observation: ClassicHookObservation,
+  agentId: string | undefined,
+  step: unknown,
+): ClassicHookObservation {
+  if (agentId !== undefined || typeof step !== 'object' || step === null) return observation
+  const uses = (step as { toolUses?: unknown }).toolUses
+  if (!Array.isArray(uses)) return observation
+  const hooked = uses.filter(use => !isRecord(use) || typeof use.tool !== 'string' || !BUILTIN_HOOKLESS_TOOLS.has(use.tool))
+  return { ...observation, toolUses: observation.toolUses + hooked.length }
+}
+
+/** Any `classic.PreToolUse` event proves the plugin can receive classic hooks. */
+export function noteClassicPreToolUse(observation: ClassicHookObservation, raw: unknown): ClassicHookObservation {
+  const mainAgent = isRecord(raw) && (typeof raw.agent_id !== 'string' || raw.agent_id === '')
+  const preToolUses = observation.preToolUses + (mainAgent ? 1 : 0)
+  return { ...observation, preToolUses, consecutivePassedOver: 0, passedOver: false }
+}
+
+export function finishClassicTurn(observation: ClassicHookObservation): ClassicHookObservation {
+  if (observation.preToolUses > 0) return createClassicHookObservation()
+  const consecutivePassedOver = observation.toolUses > 0 ? observation.consecutivePassedOver + 1 : 0
+  return {
+    toolUses: 0,
+    preToolUses: 0,
+    consecutivePassedOver,
+    passedOver: observation.passedOver || consecutivePassedOver >= 2,
+  }
+}
 
 /** A session-only model / effort switch handed over by the node. */
 export type SettingsUpdate = { id: string; model?: string; effort?: EffortChoice }
@@ -120,6 +176,7 @@ export type PollAnswer =
       interrupt?: InterruptRequest
       settings?: SettingsUpdate
       permissions: boolean
+      elicitation?: true
       retryMs: number
     }
   | { kind: 'refused'; retryMs: number } // the node does not take this process for this session
@@ -131,9 +188,9 @@ export type PermissionDecision =
   | { behavior: 'deny'; message: string; interrupt?: boolean }
 
 /** Outcome of one `POST /claude-plugin/v1/permission` call. */
-export type PermissionAnswer =
+export type PermissionAnswer<Decision = PermissionDecision> =
   | { action: 'renew' }
-  | { action: 'decide'; decision: PermissionDecision }
+  | { action: 'decide'; decision: Decision }
   | { action: 'passthrough' }
   | { action: 'refused' }
   | { action: 'unavailable' }
@@ -183,8 +240,18 @@ export function readPoll(status: number, body: string): PollAnswer {
     ...(interrupt !== undefined ? { interrupt } : {}),
     ...(settings !== undefined ? { settings } : {}),
     permissions: answer.permissions === true,
+    ...(answer.elicitation === true ? { elicitation: true } : {}),
     retryMs: retryOf(answer, 0),
   }
+}
+
+/** The body of `POST /claude-plugin/v1/compact`. */
+export function buildCompactionPayload(
+  sessionId: string,
+  phase: CompactionPhase,
+  trigger: CompactionTrigger,
+): Record<string, unknown> {
+  return { session_id: sessionId, phase, trigger }
 }
 
 /** Parses and validates a `PermissionDecision` object. */
@@ -211,6 +278,34 @@ export function readPermissionDecision(raw: unknown): PermissionDecision | undef
 
 /** Reads a `POST /claude-plugin/v1/permission` answer. */
 export function readPermissionAnswer(status: number, body: string): PermissionAnswer {
+  return readInteractiveAnswer(status, body, readPermissionDecision)
+}
+
+type ElicitationDecision = { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }
+type ElicitationOutput = { hookSpecificOutput: ElicitationDecision & { hookEventName: 'Elicitation' } }
+
+function readElicitationDecision(raw: unknown): ElicitationOutput | undefined {
+  if (!isRecord(raw)) return undefined
+  const output = raw.hookSpecificOutput
+  if (!isRecord(output) || output.hookEventName !== 'Elicitation') return undefined
+  const { action, content } = output
+  if (action !== 'accept' && action !== 'decline' && action !== 'cancel') return undefined
+  if (action === 'accept' && content !== undefined) {
+    if (!isRecord(content)) return undefined
+    return { hookSpecificOutput: { hookEventName: 'Elicitation', action, content } }
+  }
+  return { hookSpecificOutput: { hookEventName: 'Elicitation', action } }
+}
+
+export function readElicitationAnswer(status: number, body: string) {
+  return readInteractiveAnswer(status, body, readElicitationDecision)
+}
+
+export function hasElicitationDecision(value: unknown): boolean {
+  return isRecord(value) && (typeof value.block === 'string' || readElicitationDecision(value) !== undefined)
+}
+
+function readInteractiveAnswer<T>(status: number, body: string, readDecision: (raw: unknown) => T | undefined): PermissionAnswer<T> {
   if (status === 403) return { action: 'refused' }
   if (status === 404 || status === 400 || status === 413) return { action: 'passthrough' }
   if (status !== 200) return { action: 'unavailable' }
@@ -219,7 +314,7 @@ export function readPermissionAnswer(status: number, body: string): PermissionAn
   if (answer.action === 'renew') return { action: 'renew' }
   if (answer.action === 'passthrough') return { action: 'passthrough' }
   if (answer.action === 'decide') {
-    const decision = readPermissionDecision(answer.decision)
+    const decision = readDecision(answer.decision)
     return decision !== undefined ? { action: 'decide', decision } : { action: 'passthrough' }
   }
   return { action: 'passthrough' }
@@ -458,6 +553,17 @@ export function buildPermissionPayload(
   return payload
 }
 
+export function buildElicitationPayload(sessionId: string, reqId: string, raw: Record<string, unknown>, waitMs: number) {
+  const payload = buildPermissionPayload(sessionId, reqId, '', raw, waitMs)
+  delete payload.tool_name
+  delete payload.tool_input
+  for (const key of ['mcp_server_name', 'mcp_config_source', 'message', 'mode', 'url', 'elicitation_id']) {
+    if (typeof raw[key] === 'string') payload[key] = raw[key]
+  }
+  if (isRecord(raw.requested_schema)) payload.requested_schema = raw.requested_schema
+  return payload
+}
+
 /** Merges a new settings update into the active session override. */
 export function mergeOverride(
   prev: SessionOverride | undefined,
@@ -511,13 +617,12 @@ export type Verdict = 'ok' | 'invalid' | 'late' | 'command'
 
 /**
  * Whether the message may go in as the person's words now (`now`, epoch ms): text that is a string with something in
- * it and not too long, before its deadline, and no slash command (the node sends none; a command would run, not be
- * read).
+ * it and not too long, before its deadline. Only safe slash commands may run through native owner input.
  */
 export function verdict(m: Message, now: number): Verdict {
   if (typeof m.text !== 'string' || m.text.trim() === '' || m.text.length > TEXT_MOST) return 'invalid'
   if (now > m.deadlineMs) return 'late'
-  if (m.text.trimStart().startsWith('/')) return 'command'
+  if (m.text.trimStart().startsWith('/') && !safeSlashCommand(m.text)) return 'command'
   return 'ok'
 }
 

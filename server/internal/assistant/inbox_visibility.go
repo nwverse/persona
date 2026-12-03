@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,7 +43,7 @@ func inboxVisibilityMatch(it *InboxItem, cfg *assistantwire.InboxVisibilityConfi
 		switch it.Kind {
 		case "dm", "bot":
 			direct, known = true, true
-		case "group", "mention":
+		case "group", "mention", connectorwire.OwnerPromiseKind:
 			known = true
 		}
 	}
@@ -335,4 +336,70 @@ func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantw
 	}
 	b.mu.Unlock()
 	s.saveWrites(ctx, writes, "the chat visibility quarantine")
+}
+
+func outboundChannelFamily(channel string) string {
+	switch strings.TrimSpace(channel) {
+	case "larkcli", "lark":
+		return "lark"
+	default:
+		return strings.TrimSpace(channel)
+	}
+}
+
+// lookupInboxReplyPreview returns a bounded single-line preview for replyTo in
+// target from open, non-excluded inbox items matching channel's family,
+// enforcing visCfg fail-closed and breaking ties deterministically by
+// UpdatedAt descending, then ID ascending.
+func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCfg *assistantwire.InboxVisibilityConfig) string {
+	if target == "" || replyTo == "" {
+		return ""
+	}
+	wantFamily := outboundChannelFamily(channel)
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var (
+		bestPreview string
+		bestAt      time.Time
+		bestID      string
+		found       bool
+	)
+	for _, it := range b.items {
+		if it == nil || !it.open() {
+			continue
+		}
+		if outboundChannelFamily(it.Source) != wantFamily {
+			continue
+		}
+		if inboxVisibilityWithMembersExcludedLocked(b, it, visCfg) {
+			continue
+		}
+		sameTarget := false
+		if it.Lark != nil && strings.TrimSpace(it.Lark.FeedID) == target {
+			sameTarget = true
+		} else if it.Connector != nil && messageTarget(it.Connector.Thread) == target {
+			sameTarget = true
+		}
+		if !sameTarget {
+			continue
+		}
+		sameMsg := strings.TrimSpace(it.Last) == replyTo || (it.Lark != nil && strings.TrimSpace(it.Lark.ReplyTo) == replyTo)
+		if !sameMsg {
+			continue
+		}
+		preview := sanitizeOutboundDisplay(it.Summary, maxOutboundReplyPreviewRunes)
+		if preview == "" {
+			if ctxLines := strings.Split(strings.TrimSpace(it.Context), "\n"); len(ctxLines) > 0 {
+				preview = sanitizeOutboundDisplay(ctxLines[len(ctxLines)-1], maxOutboundReplyPreviewRunes)
+			}
+		}
+		if preview == "" {
+			continue
+		}
+		if !found || it.UpdatedAt.After(bestAt) || (it.UpdatedAt.Equal(bestAt) && it.ID < bestID) {
+			bestPreview, bestAt, bestID, found = preview, it.UpdatedAt, it.ID, true
+		}
+	}
+	return bestPreview
 }

@@ -5,13 +5,13 @@
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { hasSlots } from "../../lib/extension-slots";
-import { LOCKED, ordered, useSidebarPrefs } from "../../lib/sidebar-pages";
+import { ordered, useSidebarPrefs } from "../../lib/sidebar-pages";
 import { saveStartPage, startPageGone, useExtensionPagesKnown, useStartPage, useStartPageSynced } from "../../lib/start-page";
 import { useStore } from "../../lib/store";
 import { useWorkspaceBoardSetting } from "../../lib/workspace-board-setting";
-import { toast } from "../../ui/atoms";
+import { cx, toast } from "../../ui/atoms";
 import { useNavPages } from "../Sidebar";
-import { Group, Row } from "./SettingsParts";
+import { Group, Row, settingsFieldClass } from "./SettingsParts";
 
 /** Chooses a page and shows a failed save beside the user's other work, without putting those words in the first screen. */
 export async function chooseStartPage(key: string) {
@@ -29,7 +29,7 @@ export function StartPageGroup() {
   const extensionsKnown = useExtensionPagesKnown();
   const boardKnown = useWorkspaceBoardSetting().enabled !== null;
   const byKey = new Map(all.map((p) => [p.k, p]));
-  const pages = ordered(all.map((p) => p.k), order).filter((k) => k !== LOCKED).map((k) => byKey.get(k)!);
+  const pages = ordered(all.map((p) => p.k), order).filter((k) => k !== "settings").map((k) => byKey.get(k)!);
   const listed = !key || byKey.has(key);
   const gone = !listed && online && startPageGone(key, false, { extensions: extensionsKnown || !slots, board: boardKnown, starred: starredKnown }) === true;
   // an extension's page with the extension it comes from (its NavPage.title is "Page · Extension", as in Sidebar pages)
@@ -43,7 +43,7 @@ export function StartPageGroup() {
           value={key}
           onChange={(e) => void chooseStartPage(e.target.value)}
           aria-label={t("settings.start_page_open_on")}
-          className="h-8 min-w-36 max-w-full rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] max-sm:w-full"
+          className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
         >
           <option value="">{t("settings.start_page_main")}</option>
           {pages.map((p) => (

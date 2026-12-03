@@ -14,9 +14,9 @@ import (
 // Capture the JSON returned to the node, including deferred-loading metadata.
 func TestGoldenMCPDiscoveryLanguages(t *testing.T) {
 	needsLarkLayer(t)
-	needsKnowledgeUIModule(t) // the golden lists the kb_history_* tools
-	needsHealthModule(t)      // the goldens list health_intake, the Health module's tool
-	ft := newFleetTest(t)
+	needsKnowledgeUIModule(t)                                // the golden lists the kb_history_* tools
+	needsHealthModule(t)                                     // the goldens list health_intake, the Health module's tool
+	ft := newFleetTest(t, personalModuleID, taskWorkspaceID) // the shared catalog captures discovery with the optional task modules off
 	ft.f.hello.Assistant.MachineID = "mac"
 	ctx := i18n.With(context.Background(), i18n.En) // request locale must not replace the owner's
 	var originalNames []string
@@ -97,14 +97,12 @@ func TestMCPLanguageChangeInvalidatesDiscoveryCursor(t *testing.T) {
 
 func TestGoldenMCPRestrictedLanguages(t *testing.T) {
 	for _, lang := range []string{"zh-Hans", "en", "ja"} {
-		for _, mode := range []string{"work", "meeting", "leader"} {
+		for _, mode := range []string{"meeting", "leader"} {
 			t.Run(lang+"/"+mode, func(t *testing.T) {
 				ft := newFleetTest(t)
 				ft.f.hello.Locale = lang
 				params := map[string]any{"session_id": "ordinary"}
 				switch mode {
-				case "work":
-					ft.d.machines["mac"].trust = "work"
 				case "meeting":
 					needsRecordingModule(t) // a meeting guest's tools are the recording module's: none without it
 					if err := ft.s.guestSetRoom(context.Background(), "mac", "ordinary", "sample-recording"); err != nil {

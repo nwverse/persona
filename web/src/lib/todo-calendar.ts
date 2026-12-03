@@ -1,12 +1,12 @@
-// The to-dos' calendar (#2029, docs/assistant/todos.md "Calendar"): which entries a day, a week or a month shows, and
-// where. The page draws entries, not to-dos: a to-do due at a moment or on a day is one source; the phone's calendar
+// The to-dos' calendar (#2029, docs/assistant/todos.md "Calendar"): which entries a day, a week, a month or a year shows,
+// and where. The page draws entries, not to-dos: a to-do due at a moment or on a day is one source; the phone's calendar
 // events can be another later (an entry with an end), and nothing here needs to change for it. iOS / Mac:
 // apple/Shared/TodoCalendar.swift, the same rules.
-import { formatDate } from "../i18n";
-import { isOverdue, todoDueDay, todoStatus, type SessionLookup, type Todo, type TodoStatus, type TodoTone } from "./todos";
+import { formatDate, formatLocale } from "../i18n";
+import { isCancelled, isOverdue, todoDueDay, todoStatus, type SessionLookup, type Todo, type TodoRepoGateLook, type TodoStatus, type TodoTone } from "./todos";
 import { todoLook, waitOf } from "./todo-wait-reason";
 
-export type CalendarMode = "day" | "week" | "month";
+export type CalendarMode = "day" | "week" | "month" | "year";
 
 /** One thing on the calendar. */
 export interface CalendarEntry {
@@ -15,6 +15,11 @@ export interface CalendarEntry {
   /** What tapping it opens. */
   todoId: string;
   title: string;
+  manager?: string;
+  createdAt: string;
+  updatedAt: string;
+  /** The original date-only wire value, including leading zeros in the year. */
+  dueDate?: string;
   /** When it is, in ms: a to-do's due moment, or the local midnight of its due day when allDay. */
   start: number;
   /** When it ends: none for a to-do, which is due at a moment; an event's end. */
@@ -33,19 +38,23 @@ export interface CalendarEntry {
 }
 
 /** A to-do on the calendar: at its due moment, or all day on its due day; undefined without either. */
-export function todoEntry(todo: Todo, lookup?: SessionLookup, now = Date.now()): CalendarEntry | undefined {
+export function todoEntry(todo: Todo, lookup?: SessionLookup, now = Date.now(), repoGateLook?: TodoRepoGateLook): CalendarEntry | undefined {
   const at = todo.due_at ? Date.parse(todo.due_at) : NaN;
   const day = todoDueDay(todo);
   const allDay = Number.isNaN(at);
   const start = allDay ? day : at;
   if (start === undefined) return undefined;
   const status = todoStatus(todo, lookup);
-  const look = todoLook(todo, status, waitOf(todo, status, lookup), status);
+  const look = todoLook(todo, status, waitOf(todo, status, lookup), status, now, repoGateLook);
   const done = Boolean(todo.done_at);
   return {
     id: `todo:${todo.id}`,
     todoId: todo.id,
     title: todo.title,
+    manager: todo.manager,
+    createdAt: todo.created_at,
+    updatedAt: todo.updated_at || todo.created_at,
+    dueDate: allDay ? todo.due_date ?? undefined : undefined,
     start,
     allDay,
     status,
@@ -62,20 +71,25 @@ export function todoEntry(todo: Todo, lookup?: SessionLookup, now = Date.now()):
  * pages its to-dos) would be asked for the same range. */
 export function calendarEntries(
   todos: readonly Todo[],
-  opts: { lookup?: SessionLookup; showDone: boolean; from: number; to: number; now?: number },
+  opts: { lookup?: SessionLookup; showDone: boolean; from: number; to: number; now?: number; repoGateLook?: TodoRepoGateLook },
 ): CalendarEntry[] {
   const out: CalendarEntry[] = [];
   for (const t of todos) {
-    if (!opts.showDone && t.done_at) continue;
-    const e = todoEntry(t, opts.lookup, opts.now);
+    if (!opts.showDone && (t.done_at || isCancelled(t))) continue;
+    const e = todoEntry(t, opts.lookup, opts.now, opts.repoGateLook);
     if (e && e.start >= opts.from && e.start < opts.to) out.push(e);
   }
   return out;
 }
 
-/** Open to-dos without a due date: not on the calendar, counted under it. */
-export function undatedCount(todos: readonly Todo[]): number {
-  return todos.filter((t) => !t.done_at && !(t.due_at && !Number.isNaN(Date.parse(t.due_at))) && todoDueDay(t) === undefined).length;
+/** Open to-dos without a due date (excluding done, cancelled, and shelved/someday): not on the calendar, counted under it. */
+export function undatedCount(todos: readonly Todo[], now = Date.now()): number {
+  return todos.filter((t) => {
+    if (t.done_at || isCancelled(t)) return false;
+    if (t.view?.section === "someday") return false;
+    if (t.someday_until && Date.parse(t.someday_until) > now) return false;
+    return !(t.due_at && !Number.isNaN(Date.parse(t.due_at))) && todoDueDay(t) === undefined;
+  }).length;
 }
 
 // ---- days ----
@@ -116,6 +130,19 @@ export function weekStartDay(locale = typeof navigator !== "undefined" ? navigat
   return 1;
 }
 
+/** The weekend's weekdays (0 Sunday … 6 Saturday) for the browser's language, drawn quieter: its week info, else
+ *  Saturday and Sunday. */
+export function weekendDays(locale = typeof navigator !== "undefined" ? navigator.language : "en-US"): number[] {
+  try {
+    const l = new Intl.Locale(locale) as Intl.Locale & { getWeekInfo?: () => { weekend?: number[] }; weekInfo?: { weekend?: number[] } };
+    const days = l.getWeekInfo?.().weekend ?? l.weekInfo?.weekend;
+    if (days?.length) return days.map((d) => d % 7);
+  } catch {
+    // an odd locale: Saturday and Sunday
+  }
+  return [6, 0];
+}
+
 export function regionWeekStart(region: string | undefined): number {
   if (region && SUNDAY_FIRST.has(region)) return 0;
   if (region && SATURDAY_FIRST.has(region)) return 6;
@@ -123,18 +150,25 @@ export function regionWeekStart(region: string | undefined): number {
 }
 
 export function startOfWeek(ms: number, first: number): number {
-  const day = startOfDay(ms);
-  const back = (new Date(day).getDay() - first + 7) % 7;
-  return addDays(day, -back);
+  const d = new Date(ms);
+  const back = (d.getDay() - first + 7) % 7;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - back).getTime();
 }
 
-/** The days a mode shows around anchor: the day; its week; the weeks its month touches, whole. */
+/** The days a mode shows around anchor: the day; its week; the weeks its month touches, whole; its year's days. */
 export function calendarDays(mode: CalendarMode, anchor: number, first: number): number[] {
   const day = startOfDay(anchor);
-  const run = (from: number, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i));
+  const run = (from: number, n: number) => {
+    const s = new Date(from);
+    return Array.from({ length: n }, (_, i) => new Date(s.getFullYear(), s.getMonth(), s.getDate() + i).getTime());
+  };
   if (mode === "day") return [day];
   if (mode === "week") return run(startOfWeek(day, first), 7);
   const d = new Date(day);
+  if (mode === "year") {
+    const from = new Date(d.getFullYear(), 0, 1).getTime();
+    return run(from, Math.round((new Date(d.getFullYear() + 1, 0, 1).getTime() - from) / 86_400_000));
+  }
   const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
   const monthLast = new Date(d.getFullYear(), d.getMonth() + 1, 0).getTime();
   const from = startOfWeek(monthStart, first);
@@ -145,16 +179,19 @@ export function calendarDays(mode: CalendarMode, anchor: number, first: number):
 /** From the start of the first day shown to the end of the last, in ms. */
 export function calendarRange(mode: CalendarMode, anchor: number, first: number): [number, number] {
   const days = calendarDays(mode, anchor, first);
-  return [days[0], addDays(days[days.length - 1], 1)];
+  // A day that starts at 01:00 after a DST jump must not carry that hour to either boundary.
+  return [startOfDay(days[0]), startOfDay(addDays(days[days.length - 1], 1))];
 }
 
-/** The anchor a page later (n 1) or earlier (-1); a month later keeps the day where the month has it (Jan 31 → Feb 28). */
+/** The anchor a page later (n 1) or earlier (-1); a month (or a year) later keeps the day where the month has it
+ * (Jan 31 → Feb 28, Feb 29 → Feb 28). */
 export function stepAnchor(anchor: number, mode: CalendarMode, n: number): number {
   if (mode === "day") return addDays(anchor, n);
   if (mode === "week") return addDays(anchor, 7 * n);
+  const months = mode === "year" ? 12 * n : n;
   const d = new Date(anchor);
-  const last = new Date(d.getFullYear(), d.getMonth() + n + 1, 0).getDate();
-  return new Date(d.getFullYear(), d.getMonth() + n, Math.min(d.getDate(), last), d.getHours(), d.getMinutes()).getTime();
+  const last = new Date(d.getFullYear(), d.getMonth() + months + 1, 0).getDate();
+  return new Date(d.getFullYear(), d.getMonth() + months, Math.min(d.getDate(), last), d.getHours(), d.getMinutes()).getTime();
 }
 
 /** All-day first, then by time; at one time open before done, then by title. */
@@ -222,6 +259,25 @@ export function lanes(timed: readonly CalendarEntry[], minutes: number): Placed[
   });
 }
 
+/** One line on the axis (#18857, as the system Calendar draws reminders): the first of the entries whose lines would
+ * overlap, which stands for all of them (`folded`, itself first). */
+export interface AxisRow {
+  entry: CalendarEntry;
+  folded: CalendarEntry[];
+}
+
+/** Lines that would overlap fold into the first one's: a line is `minutes` long from its start (or until its end when
+ * that is later), and takes every entry that starts before it ends. */
+export function foldRows(timed: readonly CalendarEntry[], minutes: number): AxisRow[] {
+  const rows: AxisRow[] = [];
+  for (const e of [...timed].sort(drawOrder)) {
+    const row = rows[rows.length - 1];
+    if (row && e.start < blockEnd(row.entry, minutes)) row.folded.push(e);
+    else rows.push({ entry: e, folded: [e] });
+  }
+  return rows;
+}
+
 /** The moment a click `minutes` into day means: snapped down to `snap` minutes, within the day. */
 export function slotAt(day: number, minutes: number, snap = 30): number {
   const clamped = Math.min(Math.max(minutes, 0), 24 * 60 - snap);
@@ -284,7 +340,7 @@ export function firstHour(days: readonly number[], timed: readonly CalendarEntry
     hours.push(sameDay(back, now) ? new Date(back).getHours() : 0);
   }
   const shown = timed.filter((e) => days.some((d) => sameDay(e.start, d)));
-  if (shown.length) hours.push(Math.max(0, new Date(Math.min(...shown.map((e) => e.start))).getHours() - 1));
+  if (shown.length) hours.push(Math.max(0, Math.min(...shown.map((e) => new Date(e.start).getHours())) - 1));
   return hours.length ? Math.min(...hours) : MORNING;
 }
 
@@ -297,20 +353,33 @@ export function fitDay<T>(entries: readonly T[], lines: number): { shown: T[]; m
   return { shown, more: entries.length - shown.length };
 }
 
+// ---- the year ----
+
+/** The first day of each month of anchor's year. */
+export function yearMonths(anchor: number): number[] {
+  const y = new Date(anchor).getFullYear();
+  return Array.from({ length: 12 }, (_, m) => new Date(y, m, 1).getTime());
+}
+
+/** The days (their local midnights) with an open to-do among entries: the year's dots. */
+export function openDays(entries: readonly CalendarEntry[]): Set<number> {
+  return new Set(entries.filter((e) => !e.done).map((e) => startOfDay(e.start)));
+}
+
 // ---- words and addresses ----
 
-/** The period's heading: "Mon, Nov 9" · "Nov 9 – 15" · "November 2026", as the language writes them. */
-export function calendarTitle(mode: CalendarMode, anchor: number, first: number): string {
-  if (mode === "day") return formatDate(anchor, { weekday: "short", month: "short", day: "numeric" });
-  if (mode === "month") return formatDate(anchor, { year: "numeric", month: "long" });
-  const days = calendarDays("week", anchor, first);
-  const from = days[0], to = days[6];
-  // in the page's language ("Nov 9 – 15"); across a month or a year, both days in full
-  const sameMonth = new Date(from).getMonth() === new Date(to).getMonth();
-  const sameYear = new Date(from).getFullYear() === new Date(to).getFullYear();
-  const start = formatDate(from, { month: "short", day: "numeric", year: sameYear ? undefined : "numeric" });
-  const end = formatDate(to, sameMonth ? { day: "numeric" } : { month: "short", day: "numeric", year: sameYear ? undefined : "numeric" });
-  return `${start} – ${end}`;
+/** The period's heading as the system Calendar writes it, its month first and bold, its year after it, lighter:
+ * "December" "2026", "12月" "2026年". The day and the week name their anchor's month; the year has no month. */
+export function calendarHeading(mode: CalendarMode, anchor: number): { month?: string; year: string } {
+  const parts = new Intl.DateTimeFormat(formatLocale(), { year: "numeric", month: "long" }).formatToParts(new Date(anchor));
+  const out = { month: "", year: "" };
+  let last: "month" | "year" | undefined;
+  for (const p of parts) {
+    if (p.type === "month" || p.type === "year") out[(last = p.type)] += p.value;
+    // a word that belongs to the figure before it ("2026年", "12月"); a space or a comma separates them
+    else if (last && /^\p{L}/u.test(p.value)) out[last] += p.value.trim();
+  }
+  return mode === "year" ? { year: out.year } : out;
 }
 
 /** The weekdays' short names in the order the weeks start, in the page's language ("Mon"; narrow: "M"). */
@@ -322,7 +391,7 @@ export function weekdayNames(first: number, narrow: boolean): string[] {
 /** A day as the address and the hub write it: "YYYY-MM-DD", local. */
 export function dayKey(ms: number): string {
   const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 /** A "YYYY-MM-DD" day's local midnight; undefined for anything else. */
@@ -334,5 +403,5 @@ export function parseDayKey(s: string | null | undefined): number | undefined {
 }
 
 export function isCalendarMode(s: string | null | undefined): s is CalendarMode {
-  return s === "day" || s === "week" || s === "month";
+  return s === "day" || s === "week" || s === "month" || s === "year";
 }

@@ -19,25 +19,27 @@ import (
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
-// serve answers a request from the app-server. Approvals may wait for the phone, so each runs on its own.
+// serve registers a request before the reader advances, then answers it independently of the next frames.
 func (c *codexConn) serve(m codexMessage) {
 	ctx, cancel := context.WithCancel(context.Background())
 	key := string(m.ID)
 	c.mu.Lock()
 	c.asks[key] = cancel
 	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.asks, key)
-		c.mu.Unlock()
-		cancel()
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.asks, key)
+			c.mu.Unlock()
+			cancel()
+		}()
+		result, err := c.decide(ctx, m.Method, m.Params)
+		if err != nil {
+			c.replyError(m.ID, -32601, err.Error())
+			return
+		}
+		c.reply(m.ID, result)
 	}()
-	result, err := c.decide(ctx, m.Method, m.Params)
-	if err != nil {
-		c.replyError(m.ID, -32601, err.Error())
-		return
-	}
-	c.reply(m.ID, result)
 }
 
 // codexRequest is the union of the request params the node reads.
@@ -77,6 +79,10 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 	var r codexRequest
 	_ = json.Unmarshal(raw, &r)
 	mode, _ := n.modesOf(p.id)
+	traex := p.agent == traexAgent
+	if traex {
+		mode = traexPermissionMode(p.origin, mode)
+	}
 	cwd := firstNonEmpty(r.Cwd, p.cwd) // where the request runs: what the gate and the memory checks go by
 	// The card is the conversation's: placed in its directory, where it started, not a subfolder the request runs in
 	// (identity.CardCwd, #2368).
@@ -114,6 +120,12 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		c.mu.Lock()
 		paths := c.files[r.ItemID]
 		c.mu.Unlock()
+		if p.origin == originInbox || n.assistantOrigin(p.id) == originInbox {
+			if n.codexPathsTouchSharedMemory(paths, r.GrantRoot, cwd, p.cwd) {
+				c.tellModel(inboxMemoryWriteRefusal)
+				return map[string]any{"decision": "decline"}, nil
+			}
+		}
 		// Writing its memory is unasked, like Claude's auto-memory (not in plan mode, which writes nothing).
 		if mode == proto.ModeBypass || mode == "acceptEdits" || (mode != "plan" && r.GrantRoot == "" && allUnder(paths, cwd, c.memDir)) {
 			return map[string]any{"decision": "accept"}, nil
@@ -139,6 +151,9 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		}
 		accept := map[string]any{"action": "accept", "content": map[string]any{}, "_meta": nil}
 		// Persona's own tools run unasked; the hub asks before the ones that act for the user (mail_send, phone writes).
+		if traex && !c.isTraexPersonaMCP(r.ServerName) {
+			return map[string]any{"action": "decline", "content": nil, "_meta": nil}, nil
+		}
 		if compat.IsMCPServer(r.ServerName) || mode == proto.ModeBypass {
 			return accept, nil
 		}
@@ -156,6 +171,9 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 
 	case "item/permissions/requestApproval":
 		deny := map[string]any{"permissions": map[string]any{}, "scope": "turn"}
+		if traex {
+			return deny, nil
+		}
 		var granted map[string]any
 		_ = json.Unmarshal(r.Permissions, &granted)
 		for k, v := range granted {
@@ -181,6 +199,9 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		return map[string]any{"permissions": granted, "scope": "turn"}, nil
 
 	case "item/tool/requestUserInput":
+		if traex {
+			return map[string]any{"answers": map[string]any{}}, nil
+		}
 		ix.Kind, ix.ToolName, ix.CanCancel = proto.IxQuestion, "request_user_input", true
 		for _, q := range r.Questions {
 			qq := proto.Question{Question: q.Question, Header: q.Header}

@@ -9,17 +9,18 @@
 // engine needs a new conversation, and an agent that can't change its model while it runs (a Codex thread) keeps its
 // effort and speed only. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
+import { activityOf, sessionCan } from "./format";
 import { agentId, agentName, providerAgent } from "./agent-kind";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, launcherAgent, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
 import { launcherBlock } from "./launcher-health";
 import { validModelId } from "./model-id";
-import { cleanSetup, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
+import { localizeModelDescription } from "./model-copy";
+import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
 import { canSwitchModel, isCurrentModel, modelBusy, sessionLauncher } from "./model-switch";
 import { launcherTitle } from "./provider-names";
-import { currentModelRow, engineSwitchable, modelLabel, pendingEngine, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, engineSwitchable, modelLabel, pendingEngine, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { speedId, speedOptions, speedTier } from "./session-speed";
 import type { Launcher, Session } from "./types";
-
-const hasFast = (s: Session) => Boolean(s.service_tiers?.some((x) => x.id === "priority"));
 
 /** The efforts a row's slider offers. Antigravity lists one model per thinking level, so its rows have none (a pick
  *  takes the variant's own); the model a thread runs takes the thread's own levels (a Codex thread says them); an ID
@@ -35,13 +36,17 @@ function rowEfforts(engine: string, m: AgentModel, listed: boolean, current: boo
 /** A row of the panel; `listed` false: the model the session runs, which its list doesn't name. */
 function panelModel(m: AgentModel, engine: string, current: boolean, s: Session, listed = true): PanelModel {
   const out: PanelModel = { id: m.id, name: modelName(m), efforts: rowEfforts(engine, m, listed, current, s) };
-  if (m.description) out.description = m.description;
+  if (m.description) out.description = localizeModelDescription(m.description);
   if (m.resolved) out.resolved = m.resolved;
   if (m.aliases?.length) out.aliases = m.aliases;
   if (m.default_effort && (!current || s.effort || effortVariantBase(m.id, m.default_effort))) out.defaultEffort = m.default_effort;
   if (m.custom) out.custom = true;
   if (m.price) out.price = m.price;
-  if (current && engine === "codex" && hasFast(s)) out.fast = true;
+  if (m.edge_tier) out.edgeTier = m.edge_tier;
+  if (current && activityOf(s) !== "offline" && sessionCan(s, "send")) {
+    const speeds = speedOptions(s);
+    if (speeds.length) out.speeds = engine === "claude" ? speeds.map((choice) => choice.id === "fast" ? { ...choice, description: t("ui-modelpanel.claude_fast") } : choice) : speeds;
+  }
   if (current && s.context_window) out.context = s.context_window;
   if (current && engine === "codex") {
     if (sessionSwitches(s).effort) out.effortNote = t("chat-modelpanel.effort_next_turn");
@@ -110,19 +115,20 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
     // a hub that moves the conversation there (#5054)
     const other = !mine && ((switching && kind === engine) || switchesEngine(s, kind, o));
     const launcher = all.find((l) => l.name === name);
-    const defaultRow = currentModelRow(e.list?.models ?? [], launcher?.model) ?? defaultModel(e.list?.models ?? []);
-    const defaultName = defaultRow ? (defaultRow.resolved ? modelLabel(defaultRow.resolved) : modelName(defaultRow)) : launcher?.model ? modelLabel(launcher.model) : undefined;
-    const p: PanelProvider = { id: name, name: launcherTitle(name, all), engine: kind, models: null, defaultModel: defaultName, status: launcherBlock(launcher)?.reason };
+    // what a start with no model runs on it: the launcher's summary says it, and so does Claude Code's own default entry
+    // (followDefaultRow), as New Agent's Default row does
+    const runs = defaultRunsName(e.list, launcher?.model);
+    const p: PanelProvider = { id: name, name: launcherTitle(name, all), engine: kind, models: null, defaultModel: runs || undefined, status: launcherBlock(launcher)?.reason };
     // the session's own provider is called what its row calls it (a Paseo provider's label, #8142)
     if (mine && s.agent_label) p.engineLabel = s.agent_label;
+    if (e.error) p.error = e.error;
+    if (e.loading || (e.list === undefined && !e.error)) p.loading = true;
     if (e.list === undefined) {
-      if (e.error) p.error = e.error;
-      else p.loading = true;
       // the model it runs stays there while its list is read or couldn't be: its flyout (effort, Fast, ultracode) works
       // as the old popover's tabs did with no list
       if (mine && shownModel) p.models = [panelModel({ id: shownModel, name: modelLabel(shownModel) }, kind, true, s, false)];
     } else {
-      let models = (e.list?.models ?? []).map((m) => panelModel(m, kind, mine && m === row, s));
+      let models = (e.list?.models ?? []).map((m) => followDefaultRow(panelModel(m, kind, mine && m === row, s), runs, { own: m.default }));
       // a launcher that fixes its own --model takes no model with a switch: its default entry, only
       if (other && e.list?.locked) models = models.filter((m) => m.id === defaultModel(e.list?.models ?? [])?.id);
       // the model it runs, when the list doesn't name it (a list that couldn't be read, an older hub, a model it lacks)
@@ -144,7 +150,7 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
 
   const model = row?.id ?? shownModel;
   const state: PanelState = {
-    current: model ? cleanSetup({ provider: own, model, effort: s.effort, fast: s.service_tier === "priority" }) : null,
+    current: model ? cleanSetup({ provider: own, model, effort: s.effort, speed: s.service_tier && speedId(s.service_tier) }) : null,
     // the models that switch at once: the session's own launcher's
     recommended: modelSwitch ? [own] : [],
   };
@@ -183,8 +189,8 @@ export function pickPlan(s: Session, config: PanelConfig, listOf: (launcher: str
   if (!same) steps.push({ model: config.model });
   const effortAfterModel = (!same && sessionEngine(s) === "agy" ? row?.default_effort : undefined) || s.effort;
   if (config.effort && config.effort !== effortAfterModel) steps.push({ effort: config.effort });
-  // a saved setup without Fast is Standard (cleanSetup drops `fast: false`)
-  const speed = speedStep(s, Boolean(config.fast));
+  // The advertised tiers belong to the running model. A different model is picked on its own.
+  const speed = same ? speedStep(s, config.speed) : undefined;
   if (speed) steps.push(speed);
   return steps;
 }
@@ -210,11 +216,10 @@ function switchPlan(s: Session, config: PanelConfig, list: LauncherModels | null
   return [step];
 }
 
-/** The speed a setup asks for (Codex's service tier): only where the thread has a Fast speed, and (a pick) only when it
- *  changes. `always`: the flyout's switch, sent whatever the session says: the session learns a speed only from the push
- *  after the agent took it, so Fast on and straight back off must send the second tap too. */
-export function speedStep(s: Session, fast: boolean | undefined, always = false): ModeStep | undefined {
-  if (fast === undefined || !hasFast(s)) return undefined;
-  const tier = fast ? "priority" : "default";
-  return always || tier !== (s.service_tier ?? "default") ? { service_tier: tier } : undefined;
+/** Speed always travels alone. An unsupported saved tier cannot turn into a different speed request. */
+export function speedStep(s: Session, speed: string | undefined, always = false): { service_tier: string } | undefined {
+  if (!speed || activityOf(s) === "offline" || !sessionCan(s, "send")) return undefined;
+  const tier = speedTier(s, speed);
+  if (!tier || (!always && speedId(s.service_tier ?? "") === speed)) return undefined;
+  return { service_tier: tier };
 }

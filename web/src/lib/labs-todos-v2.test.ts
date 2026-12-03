@@ -5,6 +5,8 @@ import { parseDocument } from "./configuration/contract";
 import {
   DEFAULT_TODOS_V2_ATTENTION_PREFS,
   getTodosV2State,
+  isValidTodosV2QuietHours,
+  parseTodosV2QuietHours,
   resetTodosV2StateForTest,
   resolveTodosV2AttentionPrefs,
   saveTodosV2AttentionPrefs,
@@ -31,34 +33,57 @@ it("binds the Labs read, save and reset to the manager whose form was opened", a
   const source = todosV2LabsSource(manager);
   expect(source.key).toBe(`labs:assistant-todos-v2:${manager}`);
   const request = vi.mocked(api);
-  request.mockResolvedValueOnce({ manager, todos_v2: false });
+  request.mockResolvedValueOnce({ manager, todos_v2: true });
   const { doc } = parseDocument(await source.read());
   expect(doc.id).toBe("assistant-todos-v2");
-  expect(doc.values.todos_v2).toBe(false);
+  expect(doc.values.todos_v2).toBe(true);
+  expect(doc.groups[0].fields[0]).toMatchObject({ default: true });
   expect(doc.groups[0].fields[0].details?.map((d) => d.title)).toEqual([
     t("settings-labs.scope"),
     t("settings-labs.activation"),
     t("settings-labs.rollback"),
   ]);
   expect(request).toHaveBeenCalledWith("/assistant", expect.objectContaining({ headers: { [MANAGER_HEADER]: manager } }));
-  request.mockResolvedValueOnce({ manager, todos_v2: true });
-  const { doc: saved } = parseDocument(await source.update({ ...doc, changes: { todos_v2: true } }));
-  expect(saved.values.todos_v2).toBe(true);
+  request.mockResolvedValueOnce({ manager, todos_v2: false });
+  const { doc: saved } = parseDocument(await source.update({ ...doc, changes: { todos_v2: false } }));
+  expect(saved.values.todos_v2).toBe(false);
   expect(saved.notices?.todos_v2?.kind).toBe("info");
   expect(request).toHaveBeenLastCalledWith("/assistant", expect.objectContaining({
-    headers: { [MANAGER_HEADER]: manager }, json: { todos_v2: true, expected_todos_v2: false },
+    headers: { [MANAGER_HEADER]: manager }, json: { todos_v2: false, expected_todos_v2: true },
   }));
-  request.mockResolvedValueOnce({ manager, todos_v2: false });
-  expect(parseDocument(await source.update({ ...saved, reset: ["todos_v2"] })).doc.values.todos_v2).toBe(false);
+  request.mockResolvedValueOnce({ manager, todos_v2: true });
+  expect(parseDocument(await source.update({ ...saved, reset: ["todos_v2"] })).doc.values.todos_v2).toBe(true);
+  expect(request).toHaveBeenLastCalledWith("/assistant", expect.objectContaining({
+    json: { todos_v2: true, expected_todos_v2: false },
+  }));
+});
+
+it("carries the server settings revision through the Labs form and the selected assistant", async () => {
+  const manager = "example";
+  chooseManager(manager);
+  const source = todosV2LabsSource(manager);
+  const request = vi.mocked(api);
+  request.mockResolvedValueOnce({ manager, todos_v2: true, settings_revision: "unified" });
+  const { doc } = parseDocument(await source.read());
+  expect(doc.revision).toBe("unified");
+
+  request.mockResolvedValueOnce({ manager, todos_v2: false, settings_revision: "legacy" });
+  const { doc: saved } = parseDocument(await source.update({ ...doc, changes: { todos_v2: false } }));
+  expect(saved.revision).toBe("legacy");
   expect(request).toHaveBeenLastCalledWith("/assistant", expect.objectContaining({
     json: { todos_v2: false, expected_todos_v2: true },
   }));
+  expect(patchAssistant).toHaveBeenCalledWith(expect.objectContaining({ todos_v2: false, settings_revision: "legacy" }));
+  expect(refreshTodos).toHaveBeenCalledWith({ invalidate: true });
+  await expect(source.update({ ...doc, reset: ["todos_v2"] })).rejects.toMatchObject({ code: "configuration_conflict" });
+  expect(request).toHaveBeenCalledTimes(2);
 });
 
 it("leaves older managers read-only, reports unconfirmed saves, and surfaces 409 conflicts", async () => {
   const source = todosV2LabsSource("example");
   vi.mocked(api).mockResolvedValueOnce({ manager: "example" });
   const { doc } = parseDocument(await source.read());
+  expect(doc.values.todos_v2).toBe(false);
   expect(doc.groups[0].fields[0].read_only).toBe(true);
   expect(doc.groups[0].fields[0].disabled_reason).toBe(t("settings-labs.todos_v2_unsupported"));
 
@@ -78,18 +103,45 @@ it("resolves attention preferences with older-hub defaults and preserves explici
     todos_v2_pending_review_sla_hours: 24,
     todos_v2_can_wait_sla_hours: 48,
     todos_v2_fold_children: true,
+    todos_v2_quiet_hours: "",
+    todos_v2_digest_window_minutes: 0,
   });
   expect(resolveTodosV2AttentionPrefs({
     todos_v2_auto_seen: "off",
     todos_v2_pending_review_sla_hours: 0,
     todos_v2_can_wait_sla_hours: 0,
     todos_v2_fold_children: false,
+    todos_v2_quiet_hours: "22:00-08:00",
+    todos_v2_digest_window_minutes: 60,
   })).toEqual({
     todos_v2_auto_seen: "off",
     todos_v2_pending_review_sla_hours: 0,
     todos_v2_can_wait_sla_hours: 0,
     todos_v2_fold_children: false,
+    todos_v2_quiet_hours: "22:00-08:00",
+    todos_v2_digest_window_minutes: 60,
   });
+  // Invalid quiet hours or unsupported digest window fall back to defaults.
+  expect(resolveTodosV2AttentionPrefs({
+    todos_v2_quiet_hours: "22:00-22:00",
+    todos_v2_digest_window_minutes: 45 as unknown as 30,
+  })).toMatchObject({
+    todos_v2_quiet_hours: "",
+    todos_v2_digest_window_minutes: 0,
+  });
+});
+
+it("validates and parses strict 24-hour quiet hours ranges", () => {
+  expect(isValidTodosV2QuietHours("")).toBe(true);
+  expect(isValidTodosV2QuietHours("22:00-08:00")).toBe(true);
+  expect(isValidTodosV2QuietHours("00:00-23:59")).toBe(true);
+  expect(isValidTodosV2QuietHours("22:00-22:00")).toBe(false);
+  expect(isValidTodosV2QuietHours("24:00-08:00")).toBe(false);
+  expect(isValidTodosV2QuietHours("9:00-17:00")).toBe(false);
+  expect(isValidTodosV2QuietHours("invalid")).toBe(false);
+  expect(parseTodosV2QuietHours("22:00-08:00")).toEqual({ start: "22:00", end: "08:00" });
+  expect(parseTodosV2QuietHours("")).toBeNull();
+  expect(parseTodosV2QuietHours("22:00-22:00")).toBeNull();
 });
 
 it("saves attention preferences without expected_todos_v2, updates store, and refreshes to-dos", async () => {
@@ -115,6 +167,8 @@ it("saves attention preferences without expected_todos_v2, updates store, and re
     todos_v2_pending_review_sla_hours: 12,
     todos_v2_can_wait_sla_hours: 72,
     todos_v2_fold_children: false,
+    todos_v2_quiet_hours: "",
+    todos_v2_digest_window_minutes: 0,
   });
   expect(getTodosV2State(manager)).toEqual({ enabled: true, prefs: saved });
   expect(patchAssistant).toHaveBeenCalledWith(saved);

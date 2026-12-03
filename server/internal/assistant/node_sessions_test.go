@@ -75,7 +75,7 @@ func TestSessionReadersAnswerAsBefore(t *testing.T) {
 	if len(listed.Workspaces) != len(want) || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("workspaces %v, want %v", listed.Workspaces, want)
 	}
-	id := workspaceForSession("laptop", proto.Session{Cwd: "/work/app"}).ID
+	id := (sessionDirectory{cwd: "/work/app"}).workspace("laptop").ID
 	st := boardState(t, boardCall(s, "POST", "/api/v1/workspace-board",
 		`{"revision":0,"action":"add_card","machine_id":"laptop","workspace_id":"`+id+`","column_id":"todo"}`, roleFull))
 	if len(st.Cards) != 1 || st.Cards[0].Title != "App" {
@@ -120,7 +120,7 @@ func TestSessionReadersCopyNoList(t *testing.T) {
 		{"completionChildrenRunning", 1690, func() { s.completionChildrenRunning("box", proto.Session{SessionID: "session-00100"}) }},
 		{"decoratedUnarchived", 13710700, func() { s.decoratedUnarchived("box") }},
 		{"publishList", 13715100, func() { s.publishList("box") }},
-		{"GET /api/v1/workspaces", 186100, func() { boardCall(board, "GET", "/api/v1/workspaces", "", roleFull) }},
+		{"GET /api/v1/workspaces", 186100, func() { discoverBoardCatalog(board) }},
 	} {
 		c.read()
 		const runs = 20

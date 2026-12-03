@@ -4,6 +4,7 @@ import persona.android.AppText
 import persona.android.R
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.domain.engines.HostAbilitiesSnapshot
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import persona.core.hub.HttpTerminalPanes
@@ -34,6 +35,27 @@ private fun <T> GroupStack.mapped(flow: Flow<T>, transform: GroupNames.(T) -> T)
 internal suspend fun refreshOwnedSessions(machineId: String, call: suspend (namespace: String?, rawMachineId: String) -> Unit) =
     call(GroupKeys.namespaceOf(machineId), GroupKeys.raw(machineId))
 
+internal fun mergeSessionListStatuses(statuses: List<SessionListStatus>): SessionListStatus {
+    fun totals(map: (SessionListCounts) -> Map<String, Int>, machines: Boolean = false) = statuses.flatMap { map(if (machines) it.machineCounts else it.counts).entries }
+        .groupBy({ it.key }, { it.value }).mapValues { (_, values) -> values.sum() }
+    val mergedSpaceOrder = statuses.mapNotNull { it.spaceOrder }.takeIf { it.isNotEmpty() }?.flatten()
+    return SessionListStatus(
+        paged = statuses.any { it.paged }, loaded = statuses.isNotEmpty() && statuses.all { it.loaded },
+        loading = statuses.any { it.loading }, failed = statuses.any { it.failed },
+        hasMore = statuses.any { it.hasMore }, hasPrevious = statuses.any { it.hasPrevious },
+        total = statuses.sumOf { it.total },
+        counts = SessionListCounts(total = statuses.sumOf { it.counts.total }, machine = totals({ it.machine }),
+            project = totals({ it.project }), group = totals({ it.group }), state = totals({ it.state }),
+            revision = statuses.joinToString("|") { it.counts.revision }, backgroundWaiting = statuses.sumOf { it.counts.backgroundWaiting },
+            paneSource = totals({ it.paneSource }), agentIntroducedUnread = statuses.sumOf { it.counts.agentIntroducedUnread }),
+        machineCounts = SessionListCounts(total = statuses.sumOf { it.machineCounts.total }, machine = totals({ it.machine }, true),
+            project = totals({ it.project }, true), group = totals({ it.group }, true), state = totals({ it.state }, true),
+            agentIntroducedUnread = statuses.sumOf { it.machineCounts.agentIntroducedUnread }),
+        filter = SessionListFilter(hiddenBotmuxHubs = statuses.flatMapTo(mutableSetOf()) { it.filter.hiddenBotmuxHubs }),
+        spaceOrder = mergedSpaceOrder,
+    )
+}
+
 internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : SessionsRepository, VerifiedSessionsRepository {
     override fun supportsFeature(machineId: String, feature: String) =
         feature in stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty()
@@ -54,32 +76,33 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
             entries.map { (previous, thread) -> key(previous) to session(thread) }.toMap()
         }
     }) { maps -> maps.fold(emptyMap()) { acc, one -> acc + one } }
+    override val optimisticUndelivered = stacks.merged(emptyMap<SessionKey, List<HeldAgentMessage>>(), { s ->
+        s.mapped(s.repositories.sessions.optimisticUndelivered) { entries ->
+            entries.map { (session, list) -> key(session) to list }.toMap()
+        }
+    }) { maps -> maps.fold(emptyMap()) { acc, one -> acc + one } }
+    override fun optimisticUndeliveredVersion(machineId: String?): Long =
+        if (machineId != null) stacks.of(machineId)?.repositories?.sessions?.optimisticUndeliveredVersion() ?: 0L
+        else stacks.stacks.value.singleOrNull()?.repositories?.sessions?.optimisticUndeliveredVersion() ?: 0L
+    override suspend fun reconcileUndelivered(rows: List<Session>, upToVersion: Long) {
+        rows.groupBy { stacks.of(it.machineId) }.forEach { (stack, owned) ->
+            if (stack == null) return@forEach
+            val rawRows = if (stack.names.plain) owned else owned.map { it.copy(machineId = GroupKeys.raw(it.machineId)) }
+            stack.repositories.sessions.reconcileUndelivered(rawRows, upToVersion)
+        }
+    }
     override val listStatus = stacks.merged(SessionListStatus(), { stack ->
-        combine(stack.repositories.sessions.listStatus, listNamespaces) { status, namespaces ->
+        combine(stack.repositories.sessions.listStatus, listNamespaces, stack.connection.serverFeatures) { status, namespaces, features ->
             if (namespaces?.contains(stack.names.namespace) == false) SessionListStatus(loaded = true)
             else status.copy(
                 filter = status.filter.copy(hiddenBotmuxHubs = if (null in status.filter.hiddenBotmuxHubs) setOf(stack.namespace) else emptySet()),
                 counts = status.counts.copy(machine = status.counts.machine.mapKeys { (id, _) -> stack.names.machineId(id) }),
                 machineCounts = status.machineCounts.copy(machine = status.machineCounts.machine.mapKeys { (id, _) -> stack.names.machineId(id) }),
+                spaceOrder = status.spaceOrder?.takeIf { SESSIONS_SPACE_ORDER in features }
+                    ?.map { it.copy(machineId = stack.names.machineId(it.machineId)) },
             )
         }
-    }) { statuses ->
-        fun totals(map: (SessionListCounts) -> Map<String, Int>, machines: Boolean = false) = statuses.flatMap { map(if (machines) it.machineCounts else it.counts).entries }
-            .groupBy({ it.key }, { it.value }).mapValues { (_, values) -> values.sum() }
-        SessionListStatus(
-            paged = statuses.any { it.paged }, loaded = statuses.isNotEmpty() && statuses.all { it.loaded },
-            loading = statuses.any { it.loading }, failed = statuses.any { it.failed },
-            hasMore = statuses.any { it.hasMore }, hasPrevious = statuses.any { it.hasPrevious },
-            total = statuses.sumOf { it.total },
-            counts = SessionListCounts(total = statuses.sumOf { it.counts.total }, machine = totals({ it.machine }),
-                project = totals({ it.project }), group = totals({ it.group }), state = totals({ it.state }),
-                revision = statuses.joinToString("|") { it.counts.revision }, backgroundWaiting = statuses.sumOf { it.counts.backgroundWaiting },
-                paneSource = totals({ it.paneSource })),
-            machineCounts = SessionListCounts(total = statuses.sumOf { it.machineCounts.total }, machine = totals({ it.machine }, true),
-                project = totals({ it.project }, true), group = totals({ it.group }, true), state = totals({ it.state }, true)),
-            filter = SessionListFilter(hiddenBotmuxHubs = statuses.flatMapTo(mutableSetOf()) { it.filter.hiddenBotmuxHubs }),
-        )
-    }
+    }, ::mergeSessionListStatuses)
     override suspend fun setListFilter(filter: SessionListFilter) = stacks.forEach { stack ->
         if (!selected(stack)) return@forEach
         val machine = filter.machineId?.let { id -> if (stack.names.owns(id)) GroupKeys.raw(id) else id }
@@ -136,6 +159,10 @@ internal fun mergedInteractions(stacks: GroupStacks): InteractionCenter = object
         resolveOutcome(id, resolution, handoffCard = false)
     override suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean) =
         stacks.use(GroupKeys.namespaceOf(id)) { it.repositories.interactions.resolveOutcome(GroupKeys.raw(id), resolution, handoffCard) }
+    override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean) =
+        stacks.use(GroupKeys.namespaceOf(interaction.id)) {
+            it.repositories.interactions.resolveOccurrence(it.names.rawInteraction(interaction), resolution, handoffCard)
+        }
     override suspend fun replyOwnerApproval(interaction: Interaction, phrase: String) =
         stacks.use(GroupKeys.namespaceOf(interaction.id)) {
             it.repositories.interactions.replyOwnerApproval(it.names.rawInteraction(interaction), phrase)
@@ -188,6 +215,8 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
             stacks.use(session) { it.repositories.chats.loadImage(it.names.raw(session), itemId) }
         override suspend fun fullText(session: SessionKey, itemId: String) =
             stacks.use(session) { it.repositories.chats.fullText(it.names.raw(session), itemId) }
+        override suspend fun branch(session: SessionKey, branchId: String) =
+            stacks.use(session) { it.repositories.chats.branch(it.names.raw(session), branchId) }
         override suspend fun markSeen(session: SessionKey, itemId: String) =
             stacks.use(session) { it.repositories.chats.markSeen(it.names.raw(session), itemId) }
     }
@@ -236,8 +265,11 @@ internal fun mergedMachineManagement(
     override suspend fun herdr(machineId: String) = routes.on(machineId) { it.herdr(machineId) }
     override suspend fun startHerdr(machineId: String) = routes.on(machineId) { it.startHerdr(machineId) }
     override suspend fun setEngine(machineId: String, engine: String) = routes.on(machineId) { it.setEngine(machineId, engine) }
+    override suspend fun setEngineHosts(machineId: String, hosts: List<String>, default: String) =
+        routes.on(machineId) { it.setEngineHosts(machineId, hosts, default) }
     override suspend fun botmux(machineId: String) = routes.on(machineId) { it.botmux(machineId) }
     override suspend fun setBotmux(machineId: String, on: Boolean) = routes.on(machineId) { it.setBotmux(machineId, on) }
+    override suspend fun setOrcaChatStarts(machineId: String, on: Boolean) = routes.on(machineId) { it.setOrcaChatStarts(machineId, on) }
     override suspend fun claudeSettings(machineId: String) = routes.on(machineId) { it.claudeSettings(machineId) }
     override suspend fun setClaudeSetting(machineId: String, key: String, value: kotlinx.serialization.json.JsonElement) =
         routes.on(machineId) { it.setClaudeSetting(machineId, key, value) }
@@ -313,6 +345,10 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
      * Terminal's pane lists and new tabs (docs/integrations/terminal.md "Standalone terminal"): each call goes to the machine's group with its plain
      * id. What comes back names no machine (host-local ids, session ids, `pane:` addresses), so it needs no translating.
      */
+    private val _hostAbilities = MutableStateFlow(HostAbilitiesSnapshot.EMPTY)
+    /** Latest reported host abilities from `GET /machines/{mid}/panes` across all hub groups (#17053). */
+    val hostAbilities: StateFlow<HostAbilitiesSnapshot> = _hostAbilities.asStateFlow()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     val panes: TerminalPanes = object : TerminalPanes {
         override val available: Flow<Boolean> = stacks.stacks.flatMapLatest { list ->
@@ -325,6 +361,7 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
             HttpTerminalPanes.offersNewSpace(stacks.of(machineId)?.connection?.serverFeatures?.value.orEmpty())
         override suspend fun panes(machineId: String) =
             stacks.use(GroupKeys.namespaceOf(machineId)) { HttpTerminalPanes(it.connection).panes(GroupKeys.raw(machineId)) }
+                .also { response -> _hostAbilities.update { it.remember(machineId, response) } }
         override suspend fun newTab(machineId: String, workspaceId: String, kind: String?, cwd: String?) =
             stacks.use(GroupKeys.namespaceOf(machineId)) { HttpTerminalPanes(it.connection).newTab(GroupKeys.raw(machineId), workspaceId, kind, cwd) }
         override suspend fun close(machineId: String, pane: String) =
@@ -357,6 +394,14 @@ internal class MergedShellServices(private val stacks: GroupStacks) {
         }
         override suspend fun fork(session: Session, atItemId: String) = of(session).fork(session, atItemId)
         override suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore) = of(session).rewind(session, target, restore)
+        override suspend fun sendEditedMessage(
+            session: Session,
+            text: String,
+            clientMessageId: String,
+            editGroupId: String?,
+            reuseImagesFromItemId: String?,
+            clearDraft: String?,
+        ) = of(session).sendEditedMessage(session, text, clientMessageId, editGroupId, reuseImagesFromItemId, clearDraft)
     }
 
     /** Every group's dashboard in one; [plain] builds the API of one group's connection (null while it has no route). */
@@ -391,6 +436,14 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = of(machineId).stat(machineId, cwd, paths)
     override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
         of(machineId).download(machineId, cwd, path, into)
+    override suspend fun download(
+        machineId: String, cwd: String, path: String, into: java.io.File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) = of(machineId).download(machineId, cwd, path, into, onProgress)
+    override suspend fun download(
+        machineId: String, cwd: String, path: String, into: java.io.OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) = of(machineId).download(machineId, cwd, path, into, onProgress)
     override suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?) =
         of(machineId).readLogTail(machineId, cwd, path, manager)
     override fun comparesVersions(machineId: String) = lookup(machineId)?.comparesVersions(machineId) == true
@@ -479,6 +532,7 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         private fun creation(index: Int?) = index?.let { creations[it] } ?: throw HubFailure(HubError.NoNetwork)
         override suspend fun launchers(machineId: String) = creation(of(machineId)).launchers(machineId)
         override suspend fun launcherList(machineId: String) = creation(of(machineId)).launcherList(machineId)
+        override suspend fun launcherList(machineId: String, host: String?) = creation(of(machineId)).launcherList(machineId, host)
         override suspend fun directories(machineId: String, path: String) = creation(of(machineId)).directories(machineId, path)
         override suspend fun start(request: AgentStartRequest, operationId: String): AgentStartResult {
             val index = of(request.machineId)
@@ -490,6 +544,7 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         override suspend fun operation(operationId: String, machineId: String) = creation(of(machineId)).operation(operationId)
         // "Follow model configuration" reads the selected group's agent.new purpose.
         override suspend fun newAgentModel() = creations.getOrNull(chosen)?.newAgentModel()
+        override suspend fun newAgentModel(machineId: String) = creation(of(machineId)).newAgentModel(machineId)
         override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) =
             creation(of(machineId)).launcherModels(machineId, launcher, refresh)
         override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean, host: String?) =
@@ -502,6 +557,10 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         // A computer's catalog workspaces come from the hub that owns it; none when no hub does.
         override suspend fun workspaces(machineId: String) = of(machineId)?.let { creations[it] }?.workspaces(machineId).orEmpty()
         override suspend fun workspaceCatalog(machineId: String) = creation(of(machineId)).workspaceCatalog(machineId)
+        // A computer's worktrees are changed through the hub that owns it.
+        override val worktrees = if (creations.none { it?.worktrees != null }) null else routedWorktreeManagement { machine ->
+            (creation(of(machine)).worktrees ?: throw HubFailure(HubError.NoNetwork)) to machine
+        }
     }
     return AgentsWiringState(
         scope = scope,

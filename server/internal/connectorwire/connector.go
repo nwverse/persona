@@ -25,7 +25,9 @@ type Connector interface {
 
 // States of a connector (Status.State).
 const (
-	StateOK            = "ok"
+	StateOK = "ok"
+	// StateStarting: the connector is starting or preparing its runtime environment; not ready yet, not broken.
+	StateStarting      = "starting"
 	StateNotConfigured = "not_configured"
 	StateNotSignedIn   = "not_signed_in"
 	StateNoPermission  = "no_permission"
@@ -38,11 +40,15 @@ const (
 // Status is how a connector is doing, for Settings › Connectors and the assistant: only an ok connector offers tools.
 type Status struct {
 	State string `json:"state"`
+	// LoginRefused is an in-process observation of explicit credential rejection.
+	// A signed-out display state may also mean the host computer is offline.
+	LoginRefused bool `json:"-"`
 	// Account is the account it reads as, for display (a GitHub login, "Messages on this Mac").
 	Account string `json:"account,omitempty"`
 	// Via says where the sign-in comes from ("gh login from <machine>").
 	Via string `json:"via,omitempty"`
-	// Error is one sentence for people when State is not ok ("The gh login on <machine> has expired…"); never a secret.
+	// Error is one sentence for people when State is not ok (a neutral progress or wait sentence for StateStarting
+	// or StateRateLimited, rather than an error: "The gh login on <machine> has expired…"); never a secret.
 	Error string `json:"error,omitempty"`
 	// Guide is how to fix it, a step a sentence, when the user can ("Open System Settings › …"); shown under Error.
 	Guide []string `json:"guide,omitempty"`
@@ -50,9 +56,10 @@ type Status struct {
 	// Open Platform permission page). Guide remains the localized explanation.
 	GuideURL string `json:"guide_url,omitempty"`
 	// MissingScopes names permissions the connector can identify as absent.
-	MissingScopes []string  `json:"missing_scopes,omitempty"`
-	LastSync      time.Time `json:"last_sync,omitempty"`
-	LastEvent     time.Time `json:"last_event,omitempty"`
+	MissingScopes []string     `json:"missing_scopes,omitempty"`
+	LastSync      time.Time    `json:"last_sync,omitempty"`
+	LastEvent     time.Time    `json:"last_event,omitempty"`
+	SyncHealth    []SyncHealth `json:"sync_health,omitempty"`
 }
 
 // Accounts is a connector that knows how it is doing. Status answers from memory (it is called on every tool list

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,8 +61,14 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
 	h, _ := n.hostOfKind(kind) // the host's checkouts directory; without one, herdr's
-	base := n.worktreesDir(h, repo.name)
 	branch = strings.TrimSpace(branch)
+	// On Orca, Orca makes it, under the Orca worktree the folder is (hostorca_agentworktree.go).
+	if o, ok := h.(*orcaHost); ok {
+		if res, done, err := n.orcaAgentWorktreeAdd(ctx, o, repo, branch, nameHint); done {
+			return res, err
+		}
+	}
+	base := n.worktreesDir(h, repo.name)
 	candidates := []string{branch}
 	if branch == "" {
 		own := agentBranch(nameHint)
@@ -92,6 +99,7 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 		if err := n.addWorktree(ctx, repo.root, dest, args...); err != nil {
 			return res, refusal("worktree_failed", gitFailure(err), nil)
 		}
+		n.worktreeLocalFiles(ctx, repo.root, dest)
 		return proto.WorktreeAdded{Path: dest, Branch: b, Root: repo.root}, nil
 	}
 	return res, noAgentBranch(ctx)
@@ -143,10 +151,11 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 		return st, nil
 	}
 	st.Branch = repo.branch
+	var h host.Host
 	if runtime {
 		st.Checkouts = n.runtimeCheckoutsOf(ctx, rt, st.Path) // the runtime's folder ("" when it cannot say)
 	} else {
-		h, _ := n.hostOfKind(kind)
+		h, _ = n.hostOfKind(kind)
 		st.Checkouts = n.worktreesDir(h, repo.name)
 	}
 	gitDir, err1 := absGit(ctx, st.Path, "--git-dir")
@@ -162,6 +171,10 @@ func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runti
 		_, st.Ours = rt.ownedWorktreeAt(st.Path)
 	} else {
 		st.Ours = within(realPath(st.Path), realPath(st.Checkouts))
+		// On Orca: any linked worktree Orca made, wherever its workspace folder is (worktreeRemove has Orca remove it).
+		if o, ok := h.(*orcaHost); ok && !st.Ours {
+			st.Ours = o.agentWorktreeAt(ctx, st.Path) != nil
+		}
 	}
 	if out, err := git(ctx, st.Path, "status", "--porcelain"); err == nil {
 		for _, line := range strings.Split(out, "\n") {
@@ -248,6 +261,29 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	if runtime { // ours: a worktree workspace the runtime made
 		return n.runtimeAgentWorktreeRemove(ctx, rt, st, deleteBranch, force)
 	}
+	// One of Orca's worktrees goes through Orca, which then drops it from its sidebar (hostorca_agentworktree.go). One
+	// Orca holds as a project of its own (a folder project's, made with Git, #13363) goes the git way, and Orca then
+	// forgets the project.
+	var forget func()
+	if h, _ := n.hostOfKind(kind); h != nil {
+		if o, ok := h.(*orcaHost); ok {
+			if w := o.agentWorktreeAt(ctx, st.Path); w != nil {
+				if project := o.orcaProjectRootAt(ctx, w); project != "" {
+					if len(w.ChildWorktreeIDs) > 0 {
+						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
+					}
+					forget = func() {
+						if err := o.c.RepoRemove(ctx, project); err != nil {
+							n.logf("worktree %s: removed, but Orca still lists its project: %v", st.Path, err)
+						}
+						_ = n.refreshHosts(ctx, o) // the worktree leaves the workspaces
+					}
+				} else if res, done, err := n.orcaAgentWorktreeRemove(ctx, o, w, deleteBranch, force); done {
+					return res, err
+				}
+			}
+		}
+	}
 	args := []string{"worktree", "remove"}
 	if force {
 		args = append(args, "--force")
@@ -256,6 +292,9 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 		return res, refusal("worktree_failed", gitFailure(err), nil)
 	}
 	res.Removed = true
+	if forget != nil {
+		forget()
+	}
 	if deleteBranch && st.Branch != "" {
 		flag := "-d"
 		if force {
@@ -275,8 +314,13 @@ func (n *Node) agentRunsIn(dir string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, a := range n.agents {
-		if a.Cwd != "" && within(realPath(filepath.Clean(a.Cwd)), d) && a.AgentStatus != proto.StatusOffline {
-			return true
+		if a.AgentStatus == proto.StatusOffline {
+			continue
+		}
+		for _, cwd := range []string{a.Cwd, a.ForegroundCwd} {
+			if cwd != "" && within(realPath(filepath.Clean(cwd)), d) {
+				return true
+			}
 		}
 	}
 	return false

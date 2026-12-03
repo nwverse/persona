@@ -53,6 +53,9 @@ func (s *Service) askAcceptanceRound(t Todo, machine, session, reply string, aga
 		t = cur // read any delivery update written just before askAcceptance (advanceTaskReply / deploy_check)
 	}
 	a := s.acceptLines(ctx, t, machine, session, reply)
+	if r := triageLatestReview(t.Supervision); r != nil && again && r.UserCheck && r.DeferredScope != "" {
+		a.How = clip(r.DeferredScope, 120)
+	}
 	a.MachineID, a.SessionID, a.AskedAt, a.Earlier = machine, session, time.Now().UTC(), earlier
 	if !s.ownerVerifies(t) {
 		s.assistantAccepts(ctx, t, a)
@@ -119,7 +122,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 		b.mu.Lock()
 		if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
 			a.Earlier = c.Earlier
-			prepared := a
+			prepared := copyAcceptAsk(&a)
 			c.prepared = &prepared
 		}
 		err := s.saveAcceptErrLocked(ctx)
@@ -146,6 +149,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	case stErr != nil:
 		s.logf("task %s: acceptance: %v (its card is tried again later)", t.ID, stErr)
 	case st.Ready && st.Features.Reports:
+		s.prepareVisualEvidence(ctx, t, &a)
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, a, false), askSummary(s.botLang(ctx), &a), acceptCardKey(t.ID, a.AskedAt))
 		if err != nil {
 			s.logf("task %s: acceptance: %v (its card is tried again later)", t.ID, err)

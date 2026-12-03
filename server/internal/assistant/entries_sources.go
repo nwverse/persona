@@ -20,7 +20,7 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 	if st == nil || status != "resolved" || ix.Kind != proto.IxQuestion || ix.Secret || len(ix.Fields) > 0 || r.Dismiss || r.Cancel || r.AnsweredBy != "" {
 		return nil
 	}
-	if s.isGuest(ctx, ix.MachineID, ix.SessionID) || s.isWorkMachine(ix.MachineID) {
+	if s.isGuest(ctx, ix.MachineID, ix.SessionID) {
 		return nil
 	}
 	for _, q := range ix.Questions {
@@ -67,7 +67,7 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 	// Only private assistant sessions have these tools; still enforce the boundary
 	// here so a direct call cannot bypass the catalog.
 	_, guest, err := s.guestOf(ctx, machine, session)
-	if err != nil || guest || s.isWorkMachine(machine) || isOutwardReader(ctx) {
+	if err != nil || guest || isOutwardReader(ctx) {
 		return "", errors.New("entries are only available in the owner's assistant conversations")
 	}
 	if name == "decisions_query" {
@@ -97,7 +97,8 @@ func (s *Service) toolEntries(ctx context.Context, machine, session, name string
 			if p.By != "" || p.Trust != "" || (p.Status != "" && p.Status != "active") {
 				memoryOmitted = "ledger_filters"
 			} else {
-				memory = s.recallExtensionMemory(ctx, session, p.Tag)
+				project := s.resolveRecallProject(ctx, session, p.Project)
+				memory = s.recallExtensionMemory(ctx, session, p.Tag, project)
 			}
 		}
 		b, err := json.Marshal(struct {

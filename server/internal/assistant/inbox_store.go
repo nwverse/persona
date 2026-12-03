@@ -20,6 +20,8 @@ type inboxStore interface {
 	PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
 	// InboxItems hands each open item, and each one done since doneSince, to each (raw is valid only during the call).
 	InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	// StoredInboxSources names every source retained, including completed items older than InboxItems holds.
+	StoredInboxSources(ctx context.Context) ([]string, error)
 	DoneInboxItems(ctx context.Context, q db.InboxDoneQuery) ([]db.InboxRow, error)
 	DoneInboxDays(ctx context.Context, zone string, connectors bool) ([]db.InboxDay, error)
 	DoneInboxItemsByID(ctx context.Context, ids []string) ([][]byte, error)
@@ -64,6 +66,21 @@ func (s *Service) inboxReady(ctx context.Context) error {
 	b.loaded.Store(true)
 	s.tellInboxNeedsYou() // the hub was told none while it was unread
 	return nil
+}
+
+// inboxItemIsGroup reports whether the referenced item is from a group chat, including older Lark items.
+func (s *Service) inboxItemIsGroup(ctx context.Context, id string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it := b.items[id]
+	return it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup), nil
 }
 
 // inboxUp is inboxReady for a route: false when it answered 503 inbox_unavailable.
@@ -330,8 +347,8 @@ func (s *Service) inboxChanged(ctx context.Context, items []assistantwire.InboxC
 }
 
 // inboxTeller is tellInboxNeedsYou's state, under inboxBook.needsYouMu: a teller runs (telling), and the inbox changed
-// since it last counted (again). A teller reads s.hub only under needsYouMu too, so a test can swap the hub while one
-// runs (setHub); nothing else changes it after New.
+// since it last counted (again). The teller reads s.hub through currentHub() (under s.hubMu), so a test can swap the
+// hub while one runs (setHub); nothing else changes it after New.
 type inboxTeller struct{ telling, again bool }
 
 // tellInboxNeedsYou tells the hub how many open items are in "Needs you" (EventInboxNeedsYou), for the roster's
@@ -353,14 +370,16 @@ func (s *Service) tellInboxNeedsYou() {
 		return
 	}
 	b.needsYou.telling = true
-	hub := s.hub
 	b.needsYouMu.Unlock()
+	hub := s.currentHub()
 	go func() {
 		for {
 			n := 0
 			b.mu.Lock()
+			cutoff := time.Now().Add(-inboxKeepDone)
+			duplicates := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true)
 			for _, it := range b.items {
-				if it.status() == StatusAction {
+				if !duplicates.hidden[it.ID] && it.status() == StatusAction {
 					n++
 				}
 			}
@@ -373,8 +392,8 @@ func (s *Service) tellInboxNeedsYou() {
 				return
 			}
 			b.needsYou.again = false
-			hub = s.hub
 			b.needsYouMu.Unlock()
+			hub = s.currentHub()
 		}
 	}()
 }

@@ -6,8 +6,9 @@ import "strings"
 // hub an extension's token may call names one (extmgr/extension_scopes.go); a route naming none is for full tokens
 // only.
 const (
-	ScopeKBRead  = "kb.read"
-	ScopeKBWrite = "kb.write"
+	ScopeKBImportStatus = "kb.import_status"
+	ScopeKBRead         = "kb.read"
+	ScopeKBWrite        = "kb.write"
 	// ScopeSentRead reveals which archived messages Persona sent as the user (kb.day).
 	ScopeSentRead      = "sent.read"
 	ScopeInboxRead     = "inbox.read"
@@ -19,6 +20,12 @@ const (
 	// pending link computer and read its connection status (machines.status). Granted by name only; newly added
 	// computers still wait for the owner's "This is my computer" confirmation.
 	ScopeMachinesPair = "machines.pair"
+	// ScopeLaunchersRead opens the read-only launcher list (GET /api/v1/launchers) through a redacted selector view:
+	// a launcher's name, display name, kind, agent, model, small model and effort, its models' id and name, has_key,
+	// hidden and pi. It never includes the base URL, proxy, args, shell rc files, machine topology, versions, origins,
+	// header or env metadata, key references or quota, and opens neither a launcher's detail, quota, uses or health
+	// routes nor the per-machine launcher routes. Granted by name only.
+	ScopeLaunchersRead = "launchers.read"
 	// ScopeBrowserRun lets an extension list browser-enabled computers (browser.machines) and run scripts inside an
 	// extension-isolated task space (browser.run) via a pluggable BrowserBackend (e.g. ego lite, future CDP). Granted
 	// by name only (#12866).
@@ -75,6 +82,10 @@ const (
 	// messages to the outbox (binding, chat_id, message_id, sender_open_id, at, type; no message body). Granted by
 	// name only, not covered by the legacy full-hub grant.
 	ScopeLarkMessagesRead = "lark.messages.read"
+	// ScopeAgentsAttention: being told that an Agent needs the owner (event.agent.needs_you) or finished
+	// (event.agent.finished), with the session's machine, id and title, and nothing else (#19435). Event-only: it opens
+	// no route, so no RouteScopes entry names it. agents.read includes it.
+	ScopeAgentsAttention = "agents.attention"
 	// ScopeCallPrefix and an extension's id: calling that extension's own HTTP (/api/v1/extensions/<id>/…).
 	ScopeCallPrefix = "extensions.call:"
 )

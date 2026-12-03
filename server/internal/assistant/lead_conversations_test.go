@@ -330,7 +330,7 @@ func TestLeadersApprovalComparesTheWholeList(t *testing.T) {
 			owner()
 			// The card's text alone does not show the change: it is what the same proposal reads now.
 			v, _ := json.Marshal(value)
-			if fresh, err := s.setLeaders(ctx, v); err != nil || fresh.apply == nil || fresh.card(s.lang(ctx)) != q.Summary {
+			if fresh, err := s.setLeaders(ctx, v); err != nil || fresh.apply == nil || fresh.card(s.lang(ctx)) != cardChange(q.Summary) {
 				t.Fatalf("the card text differs, so this does not test the whole-list comparison: %v", err)
 			}
 		}
@@ -1063,6 +1063,8 @@ func TestDirectionNotesSendThatNeverReachedTheComputerIsNotTaken(t *testing.T) {
 	}{
 		{"offline", fmt.Errorf("server: %w", apierr.ErrOffline), false},
 		{"offline, from the bus", fromBus(CodeMachineOffline), false},
+		{"reconnecting, as the devices layer answers it", &rpc.Error{Code: devicewire.CodeNodeReconnecting, Message: "reconnecting", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}, false},
+		{"reconnecting, from the bus without its data", fromBus(devicewire.CodeNodeReconnecting), false},
 		{"not one of the hub's", fmt.Errorf("%w %q", ErrNoDevice, "server"), false},
 		{"not one of the hub's, from the bus", fromBus(CodeNoDevice), false},
 		{"cancelled before it left", rpc.NotSent(context.Canceled), false},
@@ -1233,6 +1235,7 @@ func newNoticeBus(t *testing.T, s *Service) *noticeBus {
 
 func (n *noticeBus) hello() {
 	n.t.Helper()
+	n.b.client.OnConnecting()
 	if err := n.b.onHello(json.RawMessage(`{}`)); err != nil {
 		n.t.Fatal(err)
 	}
@@ -1247,7 +1250,10 @@ func (n *noticeBus) read(msg, outcome string) busEvent {
 		n.t.Fatal(err)
 	}
 	n.b.queueEvent(assistantwire.EventConversationSent, raw)
-	ev := <-n.b.events
+	ev, ok := n.b.events.take()
+	if !ok {
+		n.t.Fatal("the notice is not in line")
+	}
 	n.b.pending.Add(-1)
 	return ev
 }

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge, DesktopIslandState, DesktopNotification, DesktopPresence } from "../../spec/desktop-bridge";
+import type { DesktopBridge, DesktopDictationEvent, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome } from "../../spec/desktop-bridge";
 
 // Fixed, self-contained CommonJS capabilities; no arbitrary IPC, tokens, socket messages or Node access.
 // The annotation makes every version-1 capability, including its signature, a compile-time requirement.
@@ -8,6 +8,15 @@ import type { DesktopBridge, DesktopIslandState, DesktopNotification, DesktopPre
 ipcRenderer.send("desktop:page-started");
 const api = Object.freeze({
   version: 1,
+  dictationSupported() { return ipcRenderer.sendSync("desktop:dictation-supported") === true; },
+  startDictation(options?: { readonly lang?: string }) { return ipcRenderer.invoke("desktop:dictation-start", options); },
+  stopDictation() { ipcRenderer.send("desktop:dictation-stop"); },
+  cancelDictation() { ipcRenderer.send("desktop:dictation-cancel"); },
+  onDictationEvent(callback: (event: DesktopDictationEvent) => void) {
+    const listener = (_event: Electron.IpcRendererEvent, event: DesktopDictationEvent) => callback(event);
+    ipcRenderer.on("desktop:dictation-event", listener);
+    return () => { ipcRenderer.removeListener("desktop:dictation-event", listener); };
+  },
   platform: process.platform,
   deviceName: "Persona desktop",
   setBadge(count: number) { ipcRenderer.send("desktop:badge", count); },
@@ -37,6 +46,30 @@ const api = Object.freeze({
   setIslandState(state: DesktopIslandState) { ipcRenderer.send("desktop:island-state", state); },
   setDevDiagnostics(on: boolean) { return ipcRenderer.invoke("desktop:dev-diagnostics-set", on); },
   readDevDiagnostics() { return ipcRenderer.invoke("desktop:dev-diagnostics-read"); },
+  windowChrome(): DesktopWindowChrome { return ipcRenderer.sendSync("desktop:window-chrome"); },
+  onWindowChromeChange(callback: (chrome: DesktopWindowChrome) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, chrome: DesktopWindowChrome) => callback(chrome);
+    ipcRenderer.on("desktop:window-chrome-changed", listener);
+    return () => { ipcRenderer.removeListener("desktop:window-chrome-changed", listener); };
+  },
+  setSurfaceStyle(style: DesktopSurfaceStyle) { ipcRenderer.send("desktop:surface-style", style); },
+  setThemeSource(theme: DesktopThemeSource) { ipcRenderer.send("desktop:theme-source", theme); },
+  setLive(live: DesktopLive) { ipcRenderer.send("desktop:live", live); },
+  onLiveAction(callback: (action: DesktopLiveAction) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, action: DesktopLiveAction) => callback(action);
+    ipcRenderer.on("desktop:live-action", listener);
+    return () => { ipcRenderer.removeListener("desktop:live-action", listener); };
+  },
+  // the main process grants the page's screen share (display-capture.ts, #21411); the system's sound comes with it on
+  // Windows only
+  displayCapture() { return { sound: process.platform === "win32" }; },
+  ring(ring: DesktopRing) { ipcRenderer.send("desktop:ring", ring); },
+  stopRing(id: string) { ipcRenderer.send("desktop:ring-stop", id); },
+  onRingAction(callback: (id: string, action: DesktopRingAction) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, id: string, action: DesktopRingAction) => callback(id, action);
+    ipcRenderer.on("desktop:ring-action", listener);
+    return () => { ipcRenderer.removeListener("desktop:ring-action", listener); };
+  },
 } satisfies DesktopBridge);
 
 contextBridge.exposeInMainWorld("personaDesktop", api);

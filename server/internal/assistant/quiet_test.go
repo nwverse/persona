@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +24,30 @@ func newQuietService(t testing.TB) (*Service, *fakeHub) {
 // newQuietServiceOn is newQuietService with st as its database (nil: none).
 func newQuietServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return newQuietServiceTimed(t, st, shortSuperviseTimings)
+}
+
+// newQuietServiceTimed is newQuietServiceOn with times as the supervision timings. A database that already holds
+// pending signals has the fixture's own steps set the digest timer, so a test that wants other timings on such a
+// Service gives them here: written after the fixture returns, they race with that timer's read (#16344).
+func newQuietServiceTimed(t testing.TB, st Store, times superviseTimings) (*Service, *fakeHub) {
+	t.Helper()
+	return newQuietServiceWithOpts(t, st, times, Options{})
+}
+
+// newQuietServiceWithOpts is newQuietServiceTimed with caller-supplied Options (such as Hub or Devices) installed
+// before New starts any background work.
+func newQuietServiceWithOpts(t testing.TB, st Store, times superviseTimings, opts Options) (*Service, *fakeHub) {
+	t.Helper()
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	return newQuietServiceOnHub(t, f, st, times, opts), f
+}
+
+// newQuietServiceOnHub is newQuietServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
+func newQuietServiceOnHub(t testing.TB, f *fakeHub, st Store, times superviseTimings, opts Options) *Service {
+	t.Helper()
 	if quietNoticeDelay != 30*time.Millisecond {
 		old := quietNoticeDelay
 		quietNoticeDelay = 30 * time.Millisecond
@@ -33,17 +58,70 @@ func newQuietServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 		agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
 		t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	}
-	s, f := newTaskServiceOn(t, st)
+	s := newServiceOnOpts(t, f, st, opts)
+	// Cleanups run last registered first: the digest and notice timers below are stopped and drained, then the
+	// answered cards' hooks still running are waited for (they read the reach timings, tasks_follow.go), and only
+	// then are the timings above put back.
+	t.Cleanup(func() { waitAnsweredCardHooks(t, s) })
 	t.Cleanup(s.stopQuietTimers)
-	f.inbox = newFakeInbox()
-	shortSupervise(t, s)
+	superviseTimed(t, s, times)
 	f.mu.Lock()
+	f.inbox = newFakeInbox() // under the hub's lock: the service's first publish may already be reading its hello
 	f.hello.Assistant.MachineID = "server"
 	f.known["conv1"] = true
 	f.mu.Unlock()
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	return s, f
+	return s
+}
+
+// waitAnsweredCardHooks waits for the answered cards' hooks still running on s (interactionResolvedSoon). One that
+// never ends fails the test by name rather than holding its cleanup until the package's timeout.
+func waitAnsweredCardHooks(t testing.TB, s *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		s.fleet.resolvedRuns.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Errorf("an answered card's hook was still running 10 seconds after the test ended")
+	}
+}
+
+// The fixture puts the package's reach timings back when its test ends. An answered card's hook (InteractionResolved)
+// runs on its own goroutine and reads them (taskNeedsRecheck), so the fixture waits for it first (#16344).
+func TestQuietFixtureWaitsForAnsweredCardHook(t *testing.T) {
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	var ended atomic.Bool
+	t.Run("fixture", func(t *testing.T) {
+		s, _ := newQuietService(t)
+		s.ixResolved = func(InteractionResolved) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			ended.Store(true)
+		}
+		ix := parkOwnerPrompt()
+		putPending(s, &pending{ix: ix, done: make(chan proto.Resolution, 1), told: true})
+		if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Allow read-only"}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("ending the card did not run its hook")
+		}
+		time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	})
+	if !ended.Load() {
+		t.Fatal("the fixture's cleanup returned while an answered card's hook was still running")
+	}
 }
 
 // sessionsListCalls counts the sessions.list calls one machine got.
@@ -814,7 +892,7 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	idle := busy
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
-	s.drainRelays("server", []proto.Session{idle})
+	drainRelayTest(t, s, idle)
 	waitFor(t, "the notice", func() bool { return len(f.notices()) == 1 })
 	if n := f.notices()[0]; !strings.Contains(n, "任务「甲」") || !strings.Contains(n, "修好了") {
 		t.Fatalf("notice:\n%s", n)

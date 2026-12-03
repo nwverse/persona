@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -69,7 +68,10 @@ func (c *Connector) Thread(ctx context.Context, thread, before string, limit int
 		if m.MsgType == "post" || m.MsgType == "interactive" {
 			format = "markdown"
 		}
-		out := connectorwire.ThreadMessage{ID: m.MessageID, At: conversationTime(m.CreateTime), Sender: connectorwire.ThreadPerson{ID: m.Sender.ID, Name: m.Sender.Name}, Mine: mine, Text: text, Format: format, Edited: m.Updated}
+		out := connectorwire.ThreadMessage{ID: m.MessageID, At: conversationTime(m.CreateTime), Sender: connectorwire.ThreadPerson{ID: m.Sender.ID, Name: m.Sender.Name}, Mine: mine, Text: text, Format: format, Edited: m.Updated, Media: messageImage(m)}
+		if len(out.Media) > 0 {
+			out.Text = ""
+		}
 		// Existing Inbox items may predate stored AppLinks. Their loaded original
 		// message can still supply its source link without recollecting history.
 		link, linkErr := url.Parse(m.MessageAppLink)
@@ -133,11 +135,12 @@ func (c *Connector) conversationChat(ctx context.Context, chatID string) chatRec
 	}
 	r = chatRecord{until: now.Add(chatRecordRetry)}
 	if chat, err := c.runner.GetChat(ctx, chatID); err == nil {
-		switch chat.ChatMode {
-		case "p2p":
-			r.kind = "dm"
-		case "group", "topic":
-			r.kind = "group"
+		if direct, known := directChatType(chat.ChatType, chat.ChatMode); known {
+			if direct {
+				r.kind = "dm"
+			} else {
+				r.kind = "group"
+			}
 		}
 		r.name = strings.TrimSpace(chat.Name)
 		if r.kind != "" {
@@ -155,13 +158,85 @@ func (c *Connector) conversationChat(ctx context.Context, chatID string) chatRec
 	return r
 }
 
-// Media is deliberately unavailable until the CLI attachment contract is wired.
-// No media references are advertised by these text/card pages.
-func (c *Connector) Media(context.Context, string) (connectorwire.Media, error) {
-	return connectorwire.Media{}, errors.New("lark-cli conversation attachments are not available")
+// ChatTitle returns a best-effort human-readable display name for chatID (an
+// exact oc_ chat id), reusing the in-memory chatRecords cache and read-only
+// `im chats get`. Excluded chats under private-chat visibility controls return
+// ("", nil) without exposing metadata. It never performs writes.
+func (c *Connector) ChatTitle(ctx context.Context, chatID string) (string, error) {
+	if c == nil || c.runner == nil {
+		return "", nil
+	}
+	chatID = strings.TrimSpace(chatID)
+	if !validChatID(chatID) {
+		return "", nil
+	}
+	c.inboxMu.Lock()
+	invalid := c.managedInboxVisibilityInvalid
+	_, excluded := c.inboxExcludeChats[chatID]
+	_, managedExcluded := c.managedInboxExcludeChats[chatID]
+	c.inboxMu.Unlock()
+	if invalid || excluded || managedExcluded {
+		return "", nil
+	}
+	rec := c.conversationChat(ctx, chatID)
+	// Re-acquire inboxMu after conversationChat to close any TOCTOU window if
+	// visibility controls changed concurrently, and enforce explicit chatID +
+	// direct-chat exclusions before returning either rec.name or inboxThings.
+	c.inboxMu.Lock()
+	defer c.inboxMu.Unlock()
+	chatType := ""
+	switch rec.kind {
+	case "dm":
+		chatType = "p2p"
+	case "group":
+		chatType = "group"
+	}
+	if c.replyChatExcludedLocked(chatID, chatType, "") {
+		return "", nil
+	}
+	if rec.name != "" {
+		return rec.name, nil
+	}
+	// A direct chat's own record may have no name; reuse an in-memory collected
+	// Inbox thing's title without issuing extra subprocess reads.
+	prefix := "larkcli:chat:" + chatID
+	if thing, ok := c.inboxThings[prefix]; ok && !c.replyThingExcludedLocked(thing) {
+		if title := strings.TrimSpace(thing.Title); title != "" && title != chatID {
+			return title, nil
+		}
+	}
+	var bestTitle string
+	var bestAt time.Time
+	var bestThread string
+	for thread, thing := range c.inboxThings {
+		if !strings.HasPrefix(thread, prefix+":thread:") || c.replyThingExcludedLocked(thing) {
+			continue
+		}
+		title := strings.TrimSpace(thing.Title)
+		if title == "" || title == chatID {
+			continue
+		}
+		if bestTitle == "" || thing.At.After(bestAt) || (thing.At.Equal(bestAt) && thread < bestThread) {
+			bestTitle, bestAt, bestThread = title, thing.At, thread
+		}
+	}
+	return bestTitle, nil
+}
+
+func validChatID(chatID string) bool {
+	if !strings.HasPrefix(chatID, "oc_") || len(chatID) < 4 || len(chatID) > 200 {
+		return false
+	}
+	for _, ch := range chatID[3:] {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func conversationIDs(thread string) (chat, topic string, err error) {
+	thread, _, _ = strings.Cut(thread, ":handoff:")
 	rest, ok := strings.CutPrefix(thread, "larkcli:chat:")
 	if !ok {
 		return "", "", fmt.Errorf("invalid lark-cli conversation")

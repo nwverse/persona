@@ -516,38 +516,9 @@ struct FetchHint: Equatable {
         return nil
     }
 
-    /// Unobserved lookup across all held children (safe from actions and non-UI code, P5).
-    func rowNow(_ key: SessionKey) -> Session? {
-        for rows in heldNow.values {
-            if let found = rows.first(where: { $0.key == key }) { return found }
-        }
-        return nil
-    }
-
     func hold(_ child: Session) {
         guard let parent = ChildSessions.parentKey(child) ?? (child.isSubagent == true ? ChildSessions.directParentKey(child) : nil) else { return }
         put(parent, ChildSessions.merge(held: heldNow[parent] ?? [], changes: [child], removals: [], baseline: false))
-    }
-
-    /// Flip any held folded child/side matching `keys` to locally seen immediately (#13524): on a paged hub a side row
-    /// lives here rather than in `sessionsByMachine`, so marking it seen updates its parent's folded state at once.
-    @discardableResult
-    func markLocallySeen(_ keys: Set<SessionKey>) -> Bool {
-        guard !keys.isEmpty else { return false }
-        var changed = false
-        for (parent, rows) in heldNow {
-            var updated = rows
-            var rowChanged = false
-            for i in updated.indices where keys.contains(updated[i].key) && updated[i].needsSeen() {
-                updated[i].markLocallySeen()
-                rowChanged = true
-            }
-            if rowChanged {
-                put(parent, updated)
-                changed = true
-            }
-        }
-        return changed
     }
 
     /// One read of the parent's children. `since` follows the checkpoint. A 409 `revision_expired` reads once more

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Direction leads supervise the tasks they plan; main supervises its own work (#13362). Explicit transfers
@@ -88,19 +88,12 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 		supervisor, _ = s.defaultPlanSupervisor(ctx, conversation, "")
 		if task.Supervisor != "" && s.isLeader(ctx, task.Supervisor) {
 			supervisor = task.Supervisor
-		} else if conversation != cfg.Main {
-			if c, ok := s.session(ctx, cfg.MachineID, conversation); ok && c.Assistant && runtimeSessionSupportsSupervisionPolicy(c) && !s.isBackground(ctx, conversation) {
-				supervisor = conversation
-			}
 		}
 	}
 	if supervisor == "" {
 		return "", nil
 	}
-	machine := cfg.MachineID
-	if supervisor == cfg.Main {
-		machine = cfg.mainRouteMachine()
-	}
+	machine := s.directionMachine(ctx, cfg, supervisor)
 	if !s.runtimeWithoutSupervisionPolicy(ctx, machine, supervisor) {
 		return supervisor, nil
 	}
@@ -168,7 +161,7 @@ func (s *Service) backfillPlanSupervisors(ctx context.Context) {
 		if lead == "" || t.PlanID == "" && old == lead && len(t.Agents) == 0 {
 			continue // a direction to-do with no Agent yet stays unmarked; no-plan Agent work still needs its source
 		}
-		if s.runtimeWithoutSupervisionPolicy(ctx, cfg.MachineID, lead) {
+		if s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, lead), lead) {
 			s.logf("task %s: backfill supervision: lead %s cannot receive supervision; left with %s", t.ID, short(lead), short(old))
 			continue
 		}
@@ -270,15 +263,21 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 // keep their special target; unmarked legacy tasks retain their compatibility policy. Task
 // leaders' Agent-supervised workers are handled by leaderRoute before this function.
 func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	if (g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
+		return g.To
+	}
+	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+		return cfg.Main
+	}
 	// Explicit escalations keep their destination; needs_user alone is not an escalation.
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() &&
-		g.Kind != sigAsk && g.Kind != sigEscalated &&
+		g.Kind != sigAsk && g.Kind != sigEscalated && g.Kind != sigStuckEscalated &&
 		!(g.Kind == sigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
 		return s.effectiveSupervisor(ctx, cfg, t)
 	}
 	own := s.ownSupervisor(cfg)
-	if g.Kind == sigTodoReady || g.Kind == sigParentCloseout {
-		// Dependent readiness and parent closeout wakes go to the owning supervisor conversation (Leader or Main chat),
+	if g.Kind == sigTodoReady || g.Kind == sigParentCloseout || g.todoV2Wake() {
+		// These task wakes go to the owning supervisor conversation (Leader or Main chat),
 		// never to the background supervisor.
 		if g.To != "" && g.To != cfg.BackgroundSupervisor {
 			return g.To
@@ -298,7 +297,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 		return g.To
 	}
 	switch g.Kind {
-	case sigEscalated, sigStarted, sigLeaderStuck:
+	case sigEscalated, sigStarted, sigLeaderStuck, sigStuckEscalated:
 		return cfg.Main
 	}
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil {
@@ -315,7 +314,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 			return cfg.Main
 		}
 		// The explicit capable-runtime topology is the one side-chat exception to universal main supervision.
-		if sup != cfg.Main && sup == t.Origin && !s.isLeader(ctx, sup) && s.runtimeWithSupervisionPolicy(ctx, cfg.MachineID, sup) {
+		if sup != cfg.Main && sup == t.Origin && !s.isLeader(ctx, sup) && s.runtimeWithSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, sup), sup) {
 			return sup
 		}
 	}
@@ -335,8 +334,24 @@ func (s *Service) runtimeSupervisorFallback(ctx context.Context, cfg Settings) s
 // digestConversation resolves the notification recipient for immediate delivery and queue drains.
 // Outside directions have no conversation. Main receives their signals without taking ownership of the task.
 func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superviseSignal, to string) string {
+	if (g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
+		if s.sideDigestWaits(ctx, cfg, g.To) {
+			return ""
+		}
+		return g.To
+	}
+	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+		return cfg.Main
+	}
 	if to == "" || to == cfg.BackgroundSupervisor {
 		return to
+	}
+	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && !t.Supervision.assigned() &&
+		s.sideDigestWaits(ctx, cfg, t.Supervision.Supervisor) {
+		return "" // an unmarked legacy side ledger hands over before any of its signals wake main
+	}
+	if s.sideDigestWaits(ctx, cfg, to) {
+		return ""
 	}
 	if to != cfg.Main {
 		d, _, loaded := s.directionSnapshot(ctx, to)
@@ -347,21 +362,21 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 			return cfg.Main
 		}
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision.assigned() && to == t.Supervision.Supervisor && to != cfg.Main && s.runtimeWithoutSupervisionPolicy(ctx, cfg.MachineID, to) {
+	if t, ok := s.todoNow(g.Todo); ok && t.Supervision.assigned() && to == t.Supervision.Supervisor && to != cfg.Main && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, to), to) {
 		return "" // retain the assigned lead's work until it can receive policy; never route it to main
 	}
 	runtimeOrigin := false
 	if t, ok := s.todoNow(g.Todo); ok {
-		runtimeOrigin = s.runtimeWithoutSupervisionPolicy(ctx, cfg.MachineID, t.Origin)
+		runtimeOrigin = s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.Origin), t.Origin)
 	}
 	if to == cfg.Main && !runtimeOrigin {
 		return to
 	}
-	if to != cfg.Main && !s.runtimeWithoutSupervisionPolicy(ctx, cfg.MachineID, to) {
+	if to != cfg.Main && !s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, to), to) {
 		return to
 	}
-	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigParentCloseout {
-		return cfg.Main // the background supervisor has no start remedies and never receives todo_ready or parent_closeout wakes
+	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigParentCloseout || g.todoV2Wake() {
+		return cfg.Main // the background supervisor has no start remedies and does not receive these task wakes
 	}
 	own := s.runtimeSupervisorFallback(ctx, cfg)
 	s.logf("supervise: %s runs on a runtime that cannot take supervision policy: its signal goes to %s", short(to), short(own))
@@ -446,9 +461,14 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 	// The approval compares the whole list the card was raised against with the current one, not the card's text
 	// (#11392): the card clips both lists to 120 characters, three ids and a bit, so with four or more leaders the
 	// owner's pin or unpin after them left the text as it was, and approving wrote the card's list over it.
-	return &ownChange{applyChecksProposal: true, cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_leaders", i18n.Args{"before": shown(l, before), "after": shown(l, list)})
-	},
+	beforeLines, afterLines := strings.Join(before, "\n"), strings.Join(list, "\n")
+	return &ownChange{
+		applyChecksProposal: true,
+		preview:             &settingChangePreview{before: beforeLines, after: afterLines},
+		proposalDigest:      settingProposalDigest("assistant.leaders", "set", beforeLines, afterLines),
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_leaders", i18n.Args{"before": shown(l, before), "after": shown(l, list)})
+		},
 		apply: func(ctx context.Context) (string, error) {
 			if _, err := s.leaderList(ctx, s.settings(ctx), in); err != nil {
 				return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
@@ -482,9 +502,57 @@ func (s *Service) leadersChange(ctx context.Context, cfg Settings, in []string) 
 		}}, nil
 }
 
+// leaderCandidateSession finds a non-guest, non-deleted assistant conversation id on any computer owned by this
+// manager, checking cfg.MachineID first for fast-path parity.
+func (s *Service) leaderCandidateSession(ctx context.Context, cfg Settings, id string) (proto.Session, string, bool) {
+	check := func(machine string) (proto.Session, bool) {
+		if machine == "" {
+			return proto.Session{}, false
+		}
+		c, ok := s.session(ctx, machine, id)
+		if !ok || !c.Assistant || c.IsDeleted() {
+			return proto.Session{}, false
+		}
+		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) {
+			return proto.Session{}, false
+		}
+		c.MachineID = cmp.Or(c.MachineID, machine)
+		return c, true
+	}
+	if c, ok := check(cfg.MachineID); ok {
+		return c, cfg.MachineID, true
+	}
+	seen := map[string]bool{s.canonical(cfg.MachineID): true}
+	var others []string
+	if s.devs != nil {
+		for _, m := range s.fleetMachines() {
+			if m.ID != "" {
+				others = append(others, m.ID)
+			}
+		}
+	} else {
+		for _, d := range s.devices(ctx) {
+			if d.ID != "" {
+				others = append(others, d.ID)
+			}
+		}
+	}
+	for _, mid := range others {
+		key := s.canonical(mid)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if c, ok := check(mid); ok {
+			return c, mid, true
+		}
+	}
+	return proto.Session{}, "", false
+}
+
 // leaderList is in as assistant.leaders would keep it with settings cfg: trimmed, without blanks or repeats, each a
-// Persona conversation on the assistant's machine other than the main one and the background supervisor, at most
-// leadersMost.
+// non-guest Persona conversation on any computer owned by this manager other than the main one and the background
+// supervisor, at most leadersMost.
 func (s *Service) leaderList(ctx context.Context, cfg Settings, in []string) ([]string, error) {
 	list := []string{}
 	for _, id := range in {
@@ -502,8 +570,8 @@ func (s *Service) leaderList(ctx context.Context, cfg Settings, in []string) ([]
 			list = append(list, id) // a created conversationless direction survives whole-list edits
 			continue
 		}
-		if c, ok := s.session(ctx, cfg.MachineID, id); !ok || !c.Assistant {
-			return nil, fmt.Errorf("%s is not a Persona conversation on the assistant's machine (conversations_list has their ids)", id)
+		if _, _, ok := s.leaderCandidateSession(ctx, cfg, id); !ok {
+			return nil, fmt.Errorf("%s is not a Persona conversation on any computer of this assistant (conversations_list has their ids)", id)
 		}
 		list = append(list, id)
 	}
@@ -518,113 +586,15 @@ func sameLeaders(a, b []string) bool {
 	return slices.Equal(a, b) || len(a) == 0 && len(b) == 0
 }
 
-// ---- a cancelled task's agents ----
-
-// cancelStopWait is how long a cancelled task's closed agent may still read busy before it is left unarchived;
-// cancelStopPoll how often it is looked at meanwhile.
-var cancelStopWait, cancelStopPoll = 30 * time.Second, 500 * time.Millisecond
-
-// stopTaskAgents stops what task t's agents still ask of the user once t is cancelled: each agent on it is closed on
-// its computer (session.close: its tab and process go, its transcript stays, and where its engine can resume it a
-// message does), its
-// cards still waiting end, and it is archived (reversible, nothing deleted). It runs in the background: closing can
-// take a while and the review is answered first.
-func (s *Service) stopTaskAgents(ctx context.Context, t Todo) {
-	var agents []TodoAgent
-	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil && a.SessionID != "" {
-			agents = append(agents, a)
-		}
-	}
-	if len(agents) == 0 {
-		return
-	}
-	ctx = context.WithoutCancel(ctx)
-	go func() {
-		for _, a := range agents {
-			s.stopCancelledAgent(ctx, t.ID, a.MachineID, a.SessionID)
-		}
-	}()
-}
-
-// stopCancelledAgent stops, ends the cards of and archives one agent of cancelled task id; one that works for another
-// open task now, an assistant conversation (the user's to stop) or a session its machine does not list is left alone.
-// The agent quits and its terminal stays (session.stop, #4754); a session with no terminal (another tool's, an engine
-// that runs agents itself) is closed as before.
-func (s *Service) stopCancelledAgent(ctx context.Context, id, machine, session string) {
-	s.todos.mu.RLock()
-	other, linked := s.todos.activeBySession[[2]string{machine, session}]
-	s.todos.mu.RUnlock()
-	if linked && other != id {
-		s.logf("task %s cancelled: agent %s/%s works for %s now, left alone", id, machine, short(session), other)
-		return
-	}
-	c, err := s.agentArchiveTarget(ctx, machine, session) // refuses an assistant conversation and an unknown session
-	if err != nil {
-		s.logf("task %s cancelled: agent %s/%s left alone: %v", id, machine, short(session), err)
-		return
-	}
-	machine = c.MachineID
-	closed := false
-	if !agentCloseBusy(c) && s.closeEndedTerminals(ctx) {
-		// A cancelled task ends its idle Agent's session: with the owner's close-on-end setting its terminal goes
-		// too (#10355); a busy one is only stopped below and keeps its terminal.
-		var err error
-		if closed, err = s.closeEndedTerminal(ctx, machine, session, proto.StopUser); err != nil {
-			s.logf("task %s cancelled: close agent %s/%s: %v", id, machine, short(session), err)
-		}
-	}
-	if c.Status != proto.StatusOffline && !closed {
-		cctx, cancel := context.WithTimeout(ctx, agentArchiveCloseTimeout)
-		err := s.call(cctx, machine, deviceSessionStop, map[string]any{"session_id": session}, nil)
-		if re := (*rpc.Error)(nil); errors.As(err, &re) && re.Code == "no_terminal" {
-			err = s.call(cctx, machine, "session.close", map[string]any{"session_id": session}, nil)
-		}
-		if err != nil {
-			s.logf("task %s cancelled: stop agent %s/%s: %v", id, machine, short(session), err)
-		}
-		cancel()
-	}
-	s.endSessionCards(machine, session)
-	// The archive waits for the list to show it closed: a row still busy there (working, a card waiting) would bring
-	// it straight back (archivedSessions).
-	var row proto.Session
-	for deadline := time.Now().Add(cancelStopWait); ; time.Sleep(cancelStopPoll) {
-		r, err := s.agentArchiveTarget(ctx, machine, session)
-		if err != nil {
-			s.logf("task %s cancelled: archive agent %s/%s: %v", id, machine, short(session), err)
-			return
-		}
-		if !agentArchiveBusy(r) {
-			row = r
-			break
-		}
-		if time.Now().After(deadline) {
-			s.logf("task %s cancelled: agent %s/%s still busy, left unarchived", id, machine, short(session))
-			return
-		}
-	}
-	changedAt, err := s.noteAgentArchiveAt(ctx, row, true)
-	if err != nil {
-		s.logf("task %s cancelled: archive agent %s/%s: %v", id, machine, short(session), err)
-		return
-	}
-	row.ArchiveChangedAt = archiveChangedAt(changedAt)
-	publishMark, err := s.noteAgentArchiveClosed(ctx, row, time.Now().UTC(), false) // what it writes as it goes is not new work
-	if err != nil {
-		s.logf("task %s cancelled: archive agent %s/%s: %v", id, machine, short(session), err)
-		s.publishList(row.MachineID) // the archive itself committed; secondary metadata failure must not hide it
-	} else if publishMark != 0 {
-		s.publishListAtArchiveMark(row.MachineID, publishMark)
-	}
-	s.logf("task %s cancelled: closed and archived agent %s/%s", id, machine, short(session))
-}
-
 // endSessionCards ends the cards machine/session still waits on (cancelled in the history), as when its node goes away.
-func (s *Service) endSessionCards(machine, session string) {
+// A caller that inspected particular cards before stopping the session can limit cancellation to those ids.
+func (s *Service) endSessionCards(machine, session string, only ...string) {
 	s.fleet.mu.Lock()
 	var ids []string
 	for id, p := range s.fleet.interactions {
+		if len(only) > 0 && !slices.Contains(only, id) {
+			continue
+		}
 		if p.ix.SessionID == session && s.sameMachine(p.ix.MachineID, machine) && (p.prepared != nil || !p.claimed) {
 			if p.prepared == nil {
 				p.claimed = true

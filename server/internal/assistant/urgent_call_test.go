@@ -188,7 +188,7 @@ func TestUrgentCallRuleRings(t *testing.T) {
 	if c.State != callRinging || c.Attempt != 1 || c.Step != stepRingTimeout || c.RuleID != "money_loss" || c.RuleText == "" || c.Conversation != "conv" {
 		t.Fatalf("call %+v", c)
 	}
-	if r := ct.hub.rings[0]; r.ID != c.ID || r.Title != "云账单扣费失控" || r.ConversationID != "conv" || r.Attempt != 1 {
+	if r := ct.hub.rings[0]; r.ID.String() != c.ID || r.Title != "云账单扣费失控" || r.ConversationID != "conv" || r.Attempt != 1 {
 		t.Fatalf("ring %+v", r)
 	}
 	if len(ct.pushTitles()) != 0 {
@@ -383,8 +383,8 @@ func TestUrgentCallDeclinedAndAnswered(t *testing.T) {
 	ct.f.mu.Lock()
 	events := slices.Clone(ct.f.events)
 	ct.f.mu.Unlock()
-	if n := len(slices.DeleteFunc(events, func(e string) bool { return e != "urgent_call" })); n != 2 {
-		t.Fatalf("urgent_call messages %d, want 2 (answered, ended): %v", n, events)
+	if n := len(slices.DeleteFunc(events, func(e string) bool { return e != "urgent_call" })); n != 3 {
+		t.Fatalf("urgent_call messages %d, want 3 (ringing, answered, ended): %v", n, events)
 	}
 	if w := serveAs(ct.s, "read", "GET", "/api/v1/assistant/calls/"+id, ""); w.Code != 403 {
 		t.Fatalf("read-only device: %d", w.Code)
@@ -532,5 +532,71 @@ func TestUrgentCallNorthStar(t *testing.T) {
 	in := interruptions(q, convRoles{}, nil, events, func(time.Time) bool { return true })
 	if in.Categories[nsUrgentCall].Count != 1 || in.Total != 1 || in.Excluded.CallSkipped[skipCap] != 1 || in.Excluded.Probe != 1 {
 		t.Fatalf("interruptions %+v (excluded %+v)", in, in.Excluded)
+	}
+}
+
+// TestUrgentCallRingsTheComputers: the ring says the computers ring too unless the owner turned that off, and a ring
+// that reached a device is told to the apps (urgent_call), so an open page that rings shows the call; one that reached
+// nothing is not.
+func TestUrgentCallRingsTheComputers(t *testing.T) {
+	ct := newCallTest(t, true, nil)
+	ct.call(moneyLoss)
+	if r := ct.hub.rings[0]; !r.Computers {
+		t.Fatalf("ring %+v: the computers ring by default", r)
+	}
+	ct.f.mu.Lock()
+	told := slices.Contains(ct.f.events, "urgent_call")
+	ct.f.mu.Unlock()
+	if !told {
+		t.Fatal("the apps were not told the call rings")
+	}
+
+	off := false
+	ct2 := newCallTest(t, true, func(s *urgentCallSettings) { s.RingComputers = &off })
+	ct2.hub.phones = 0
+	ct2.call(moneyLoss)
+	if r := ct2.hub.rings[0]; r.Computers {
+		t.Fatalf("ring %+v with the computers off", r)
+	}
+	ct2.f.mu.Lock()
+	told = slices.Contains(ct2.f.events, "urgent_call")
+	ct2.f.mu.Unlock()
+	if told {
+		t.Fatal("a ring that reached nothing was told to the apps")
+	}
+}
+
+// TestUrgentSettingsRingComputers: on by default and said either way; a client that does not know it (an older app)
+// saves the other settings without turning it back on.
+func TestUrgentSettingsRingComputers(t *testing.T) {
+	ct := newCallTest(t, true, nil)
+	read := func() *bool {
+		t.Helper()
+		w := serve(ct.s, "GET", "/api/v1/assistant/urgent-call", "")
+		var got struct {
+			Settings urgentCallSettings `json:"settings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
+			t.Fatalf("get %d %s", w.Code, w.Body)
+		}
+		return got.Settings.RingComputers
+	}
+	if on := read(); on == nil || !*on {
+		t.Fatalf("default %v", on)
+	}
+	for _, step := range []struct {
+		body string
+		want bool
+	}{
+		{`{"enabled":true,"ring_computers":false}`, false},
+		{`{"enabled":true,"daily_cap":4}`, false}, // an older client
+		{`{"enabled":true,"ring_computers":true}`, true},
+	} {
+		if w := serve(ct.s, "PUT", "/api/v1/assistant/urgent-call", step.body); w.Code != 200 {
+			t.Fatalf("put %s: %d %s", step.body, w.Code, w.Body)
+		}
+		if on := read(); on == nil || *on != step.want {
+			t.Fatalf("after %s: %v", step.body, on)
+		}
 	}
 }

@@ -1,6 +1,8 @@
 // Source subscriptions (#2041, docs/extensions/subscriptions.md "Pages"): the manager draws the pages as declarative UI
 // (POST /api/v1/subscriptions/-/ui); the web opens them at /subscriptions and shows entry rows, once the manager reports
 // that subscriptions deliver to the Inbox and the knowledge base (feature source_subscriptions).
+import type { IntegrationSubscriptionAlertState } from "./integrations-projection-wire";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { itemHeaders } from "./manager-choice";
@@ -26,7 +28,7 @@ export type SubscriptionState =
   | "needs_recipe"
   | (string & {});
 
-export type SubscriptionAlertState = "failing" | "needs_recipe" | "rate_limited" | "not_connected";
+export type SubscriptionAlertState = IntegrationSubscriptionAlertState;
 
 export interface SubscriptionProblem {
   code: string;
@@ -60,7 +62,7 @@ export function isPushSubscription(sub: Pick<HubSubscription, "connector" | "rec
 }
 
 /** Whether a subscription is currently in a pull error or warning state that needs user attention. */
-export function isSubscriptionAlertState(state: string): state is SubscriptionAlertState {
+export function isSubscriptionAlertState(state: string): state is IntegrationSubscriptionAlertState {
   return state === "failing" || state === "needs_recipe" || state === "rate_limited" || state === "not_connected";
 }
 
@@ -70,8 +72,10 @@ export function subscriptionSourceState(id: string): string {
 }
 
 /** Reads all subscriptions from the hub (or a specific manager when provided). */
-export async function listSubscriptions(manager?: string): Promise<HubSubscription[]> {
-  const res = await api<{ subscriptions?: HubSubscription[] }>("/subscriptions", manager ? { headers: itemHeaders(manager) } : undefined);
+export async function listSubscriptions(manager?: string, client?: ScopedAssistantClient): Promise<HubSubscription[]> {
+  const res = client
+    ? await client.request<{ subscriptions?: HubSubscription[] }>("/subscriptions")
+    : await api<{ subscriptions?: HubSubscription[] }>("/subscriptions", manager ? { headers: itemHeaders(manager) } : undefined);
   return Array.isArray(res.subscriptions) ? res.subscriptions : [];
 }
 
@@ -106,21 +110,22 @@ export function useInboxSourcesGraphShown(): boolean {
 }
 
 /** The summary, read when subscriptions are shown and again whenever one changes (at most once a second); null before. */
-export function useSubscriptionSummary(): SubscriptionSummaryLine[] | null {
+export function useSubscriptionSummary(manager?: string): SubscriptionSummaryLine[] | null {
   const shown = useSubscriptionsShown();
-  const [lines, setLines] = useState<SubscriptionSummaryLine[] | null>(null);
+  const [summary, setSummary] = useState<{ manager?: string; lines: SubscriptionSummaryLine[] } | null>(null);
   useEffect(() => {
-    if (!shown) {
-      setLines(null);
-      return;
-    }
+    setSummary(null);
+    if (!shown) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = () =>
-      api<{ connectors?: SubscriptionSummaryLine[] }>("/subscriptions/summary").then(
-        (r) => alive && setLines(Array.isArray(r.connectors) ? r.connectors : []),
+    let sequence = 0;
+    const load = () => {
+      const read = ++sequence;
+      return api<{ connectors?: SubscriptionSummaryLine[] }>("/subscriptions/summary", { headers: itemHeaders(manager) }).then(
+        (r) => alive && read === sequence && setSummary({ manager, lines: Array.isArray(r.connectors) ? r.connectors : [] }),
         () => {}, // an entry row is a convenience: on a failure it keeps what it had (or stays hidden)
       );
+    };
     load();
     const off = onHubEvent("subscription", () => {
       clearTimeout(timer);
@@ -131,8 +136,8 @@ export function useSubscriptionSummary(): SubscriptionSummaryLine[] | null {
       clearTimeout(timer);
       off();
     };
-  }, [shown]);
-  return lines;
+  }, [shown, manager]);
+  return shown && summary && summary.manager === manager ? summary.lines : null;
 }
 
 /** The counts for the lines one entry row stands for; null when none of them can be subscribed (the row is hidden). */
@@ -148,4 +153,3 @@ export type SubscriptionsScope = { ext: string } | { c: string } | undefined;
 export function subscriptionsHref(scope?: SubscriptionsScope): string {
   return scope ? `/subscriptions?state=${encodeURIComponent(JSON.stringify(scope))}` : "/subscriptions";
 }
-

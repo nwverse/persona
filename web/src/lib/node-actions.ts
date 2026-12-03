@@ -4,8 +4,7 @@
 // device may call (server/internal/hub/panes.go); copying and folding are local.
 import { t } from "../i18n";
 import { api, enc, errorText, sessionPath } from "./api";
-import type { TermPane, TermSpace, TermTab } from "./terminals";
-import type { Launcher, Machine, Session } from "./types";
+import type { Launcher } from "./types";
 import { copyText, toast } from "../ui/atoms";
 import { openNewAgent } from "./new-agent";
 import { navigate } from "./router";
@@ -14,41 +13,10 @@ import type { MenuItem } from "../ui/menu-model";
 import { launcherBlock, usableFirst } from "./launcher-health";
 import { providerIdNote, providerTitle } from "./provider-names";
 import { closeListedAgent } from "./close-agent";
-
-export type NodeKind = "machine" | "workspace" | "tab" | "pane";
-
-export interface MenuNode {
-  kind: NodeKind;
-  /** Session rows describe the conversation, never operations on its terminal pane. */
-  sessionOnly?: boolean;
-  mid: string;
-  /** The machine is online; a node of one that is away is only copied from. */
-  online?: boolean;
-  /** The kind of terminal host the node is on ("herdr"); "" or unset: herdr, the one most machines have. */
-  host?: string;
-  /** What the node is called: a workspace's or tab's name is what "Rename" starts from. */
-  label?: string;
-  workspaceId?: string;
-  tabId?: string;
-  /** The pane the node is (kind "pane"), or one of a tab's or workspace's panes: the one a split or a git command is about. */
-  paneId?: string;
-  /** The agent session in the pane. */
-  sessionId?: string;
-  /** The agent running in the pane ("claude", "codex"…); "" a plain shell; unset when the tree does not say. */
-  agent?: string;
-  /** An agent session in the tab: a tab with one is renamed through it (what "Rename…" already does). */
-  tabSessionId?: string;
-  cwd?: string;
-  branch?: string;
-  /** The workspace's terminal host can make a Git worktree of its repository ("New worktree…", #2431). */
-  canWorktree?: boolean;
-  /** The node's fold: the row it hangs under folds and opens (the sidebar's and the terminal page's `fold:` keys). */
-  fold?: { folded: boolean; toggle: () => void };
-  /** "New terminal" in this workspace, or on this computer when it has no workspace yet (the terminal page). */
-  onOpenShell?: () => void;
-  /** Read the list again (the terminal page). */
-  onRefresh?: () => void;
-}
+import { hostAbilities, type HostAbilities } from "./host-abilities";
+import type { MenuNode } from "./node-menu-model";
+export type { MenuNode, NodeKind } from "./node-menu-model";
+export { machineNode, sessionNode, termPaneNode, termSpaceNode, termTabNode } from "./node-menu-model";
 
 /** What the items do. The defaults call the hub; a test (or the palette) passes its own. */
 export interface NodeActionDeps {
@@ -97,12 +65,9 @@ export interface NodeActionOptions {
   omit?: readonly string[];
 }
 
-/** Closing, splitting, git and running an agent in a shell are herdr's: another host (Orca, herdr-core, Tern, Rex, botmux) is
- *  not asked to do them. */
-export const canChangeHost = (host: string | undefined) => !host || host === "herdr";
-
-/** Renaming a workspace or a tab is herdr's, Tern's and Rex's (the capability table in docs/integrations/engines.md). */
-export const canRenameIn = (host: string | undefined) => canChangeHost(host) || host === "tern" || host === "rex";
+/** What a node's host can do (#17053): what the panes list said for it, else what its computer last reported for that host,
+ *  else the fallback for its kind (lib/host-abilities.ts). Never decided by the host's name here. */
+export const nodeAbilities = (node: Pick<MenuNode, "mid" | "host" | "abilities">): HostAbilities => node.abilities ?? hostAbilities(node.mid, node.host);
 
 /** Claude Code, and a launcher the computer says it starts in a pane the user picked, keeping that pane when the start
  *  fails (`run_here`: its Codex launchers, #5504). An older computer's failed Codex start closes its pane, here the
@@ -144,8 +109,9 @@ export function gitOutcomeText(res: PaneGitResult | undefined): string {
 export function nodeActions(node: MenuNode, deps: NodeActionDeps, opts: NodeActionOptions = {}): MenuItem[] {
   const { mid } = node;
   const online = node.online !== false;
-  const writes = online && canChangeHost(node.host);
-  const renames = online && canRenameIn(node.host);
+  // each item where the host does it, and only while the computer is online (#17053)
+  const can = nodeAbilities(node);
+  const renames = online && can.rename;
   const kind = node.host ? { kind: node.host } : {};
   const fail = (key: string, e: unknown) => new Error(t(key, { error: errorText(e) }));
 
@@ -257,7 +223,7 @@ export function nodeActions(node: MenuNode, deps: NodeActionDeps, opts: NodeActi
       },
     };
   };
-  const gitMenu = writes && node.kind !== "machine" && Boolean(gitTarget);
+  const gitMenu = online && can.git && node.kind !== "machine" && Boolean(gitTarget);
   const newWorktree = deps.newWorktree;
   // a pane closes with the pane's own actions, next to New pane (#7125); one an agent runs in asks as the agent's
   // Close… does, so a busy agent is never closed by the menu's second click alone
@@ -279,14 +245,14 @@ export function nodeActions(node: MenuNode, deps: NodeActionDeps, opts: NodeActi
     }),
   };
   group(
-    node.kind === "workspace" && writes && node.canWorktree && Boolean(node.workspaceId) && newWorktree && {
+    node.kind === "workspace" && online && node.canWorktree && Boolean(node.workspaceId) && newWorktree && {
       key: "node-worktree",
       label: t("worktree.menu_new"),
       icon: "git",
       accel: "w",
       onSelect: () => newWorktree(node),
     },
-    writes && Boolean(node.paneId) && node.kind !== "machine" && node.kind !== "workspace" && {
+    online && can.split && Boolean(node.paneId) && node.kind !== "machine" && node.kind !== "workspace" && {
       key: "node-split",
       label: t("lib-node-actions.new_pane"),
       icon: "layers",
@@ -294,8 +260,8 @@ export function nodeActions(node: MenuNode, deps: NodeActionDeps, opts: NodeActi
       onSelect: noop,
       children: [split("right", t("lib-node-actions.split_right"), "r"), split("down", t("lib-node-actions.split_down"), "d")],
     },
-    node.kind === "pane" && writes && Boolean(node.paneId) && closePane,
-    writes && isShell && Boolean(node.paneId) && {
+    node.kind === "pane" && online && can.closePane && Boolean(node.paneId) && closePane,
+    online && can.runHere && isShell && Boolean(node.paneId) && {
       key: "node-agent",
       label: t("lib-node-actions.run_agent_here"),
       icon: "agent",
@@ -329,7 +295,7 @@ export function nodeActions(node: MenuNode, deps: NodeActionDeps, opts: NodeActi
 
   // ── close the tab ──
   group(
-    node.kind === "tab" && writes && Boolean(node.tabId) && {
+    node.kind === "tab" && online && can.closeTab && Boolean(node.tabId) && {
       key: "node-close-tab",
       label: t("lib-node-actions.close_tab"),
       icon: "x",
@@ -351,73 +317,4 @@ export function nodeActions(node: MenuNode, deps: NodeActionDeps, opts: NodeActi
     .map((g) => g.filter((it) => !omit.has(it.key)))
     .filter((g) => g.length)
     .flatMap((g, i) => g.map((it, j) => (i > 0 && j === 0 ? { ...it, divider: true } : it)));
-}
-
-// ── the nodes of the two trees ──────────────────────────────
-
-/** A machine's header. */
-export function machineNode(m: Machine, extra: Partial<MenuNode> = {}): MenuNode {
-  return { kind: "machine", mid: m.id, online: m.online, label: m.name, ...extra };
-}
-
-/** The pane an agent session runs in (the sidebar's agent rows). */
-export function sessionNode(s: Session, online: boolean, extra: Partial<MenuNode> = {}): MenuNode {
-  return {
-    kind: "pane",
-    sessionOnly: true,
-    mid: s.machine_id,
-    online,
-    host: s.space_kind,
-    workspaceId: s.workspace_id ?? s.space_id,
-    tabId: s.tab_id ?? s.slot_id,
-    paneId: s.pane_id,
-    sessionId: s.session_id,
-    agent: s.agent || "claude",
-    cwd: s.cwd,
-    label: s.slot_name,
-    ...extra,
-  };
-}
-
-/** A workspace of the "Terminal" page. */
-export function termSpaceNode(mid: string, sp: TermSpace, online: boolean, extra: Partial<MenuNode> = {}): MenuNode {
-  return { kind: "workspace", mid, online, host: sp.host, label: sp.label, workspaceId: sp.id, cwd: sp.cwd, branch: sp.branch, canWorktree: sp.canWorktree, ...extra };
-}
-
-/** A tab of the "Terminal" page; a tab with one pane is that pane too (its agent or shell, its session). */
-export function termTabNode(mid: string, sp: TermSpace, tab: TermTab, online: boolean, extra: Partial<MenuNode> = {}): MenuNode {
-  const lone = tab.panes.length === 1 ? tab.panes[0] : undefined;
-  const first = tab.panes[0];
-  return {
-    kind: "tab",
-    mid,
-    online,
-    host: sp.host,
-    label: tab.label,
-    workspaceId: sp.id,
-    tabId: tab.id,
-    paneId: first?.pane,
-    cwd: lone?.cwd || sp.cwd,
-    branch: sp.branch,
-    ...(lone ? { sessionId: lone.sessionId, agent: lone.agent } : {}),
-    ...extra,
-  };
-}
-
-/** One pane of a tab with several, on the "Terminal" page. */
-export function termPaneNode(mid: string, sp: TermSpace, tab: TermTab, pane: TermPane, online: boolean, extra: Partial<MenuNode> = {}): MenuNode {
-  return {
-    kind: "pane",
-    mid,
-    online,
-    host: sp.host,
-    workspaceId: sp.id,
-    tabId: tab.id,
-    paneId: pane.pane,
-    sessionId: pane.sessionId,
-    agent: pane.agent,
-    cwd: pane.cwd || sp.cwd,
-    branch: sp.branch,
-    ...extra,
-  };
 }

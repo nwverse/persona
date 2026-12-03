@@ -22,6 +22,7 @@ import { getInbox, itemKey, itemPath, itemRequest, resetInboxForTests, unsentRep
 import { inboxReturnTo } from "../../lib/inbox-nav";
 import { getState } from "../../lib/store";
 import { DraftDialog } from "./InboxDialogs";
+import { resetInboxSendersCacheForTests } from "./outbound-senders";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,6 +66,7 @@ const dismiss = async () => {
 
 beforeEach(() => {
   resetInboxForTests();
+  resetInboxSendersCacheForTests();
   request.mockReset().mockImplementation(async (path) => { throw new Error(`Unexpected request: ${path}`); });
   host = document.createElement("div");
   document.body.append(host);
@@ -75,6 +77,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   resetInboxForTests();
+  resetInboxSendersCacheForTests();
   getState().assistant = null;
   history.replaceState(null, "", "/");
 });
@@ -82,6 +85,35 @@ afterEach(() => {
 registerTestMailbox();
 
 describe("AI reply drafts", () => {
+  it("loads unified /senders options, refreshes on focus, hides stale reply_to copy, and binds selected_sender to Send", async () => {
+    const lark = item({ source: "larkcli", connector: { thread: "larkcli:chat:oc_example", can_reply: true, reply_to: "Old bot description" } });
+    let defaultSender = "larkcli:bot";
+    request.mockImplementation(async (path) => {
+      if (path === `${itemPath(lark.id)}/senders`) {
+        return {
+          default_sender: defaultSender,
+          options: [
+            { key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot", chat_scope: "group" },
+            { key: "larkcli:user", label: "Me", connector: "larkcli", identity: "user", chat_scope: "group" },
+          ],
+        };
+      }
+      return lark;
+    });
+    await open(lark);
+    expect(document.querySelector('[role="radio"][data-sender-key="larkcli:bot"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(document.querySelector("[role=dialog]")?.textContent).not.toContain("Old bot description");
+    defaultSender = "larkcli:user";
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(document.querySelector('[role="radio"][data-sender-key="larkcli:user"]')?.getAttribute("aria-checked")).toBe("true");
+    await click(t("inbox-inboxdialogs.send"));
+    const replyCall = request.mock.calls.find(([path]) => path === `${itemPath(lark.id)}/reply`);
+    expect(replyCall?.[1]).toEqual(expect.objectContaining({
+      json: expect.objectContaining({ selected_sender: "larkcli:user" }),
+    }));
+    expect((replyCall?.[1] as { json?: Record<string, unknown> })?.json?.expected_sender_identity).toBeUndefined();
+  });
+
   it("opens the AI twin's archived conversation on its computer and keeps the item address", async () => {
     const draft = item({ agent: { state: "drafted", draft: "Generated reply", machine_id: "remote", session_id: "inbox-chat" } });
     history.replaceState(null, "", `/inbox/${encodeURIComponent(draft.id)}?manager=owner-a`);

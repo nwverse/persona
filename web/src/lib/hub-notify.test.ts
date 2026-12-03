@@ -16,6 +16,14 @@ describe("hubNotice", () => {
     });
   });
 
+  it("does not rebind a retained notification to a same-ID replacement", () => {
+    const at = "2026-01-02T03:04:05.000000001Z";
+    const replacement: Interaction = { id: "ask1", machine_id: "server", session_id: "main", kind: "permission", created_at: "2026-01-02T03:04:05.000000002Z" };
+    expect(hubNotice({ ...ask, interaction_created_at: at }, nobody, [replacement])).toBeUndefined();
+    const original: Interaction = { ...replacement, created_at: at };
+    expect(hubNotice({ ...ask, interaction_created_at: at }, nobody, [original])).toMatchObject({ card: "ask1", created_at: at });
+  });
+
   it("leaves a followed Agent's cards and reminders to the page's own signals", () => {
     const followed = (k: string) => k === "m/a";
     expect(hubNotice({ ...ask, machine_id: "m", session_id: "a" }, followed, [])).toBeUndefined();
@@ -24,6 +32,13 @@ describe("hubNotice", () => {
     const child: Interaction = { id: "c1", machine_id: "m", session_id: "kid", folded_under: "a", kind: "question", manager: "work" };
     expect(hubNotice({ ...ask, machine_id: "m", session_id: "kid", interaction_id: "c1" }, followed, [child])).toBeUndefined();
     expect(hubNotice({ ...ask, machine_id: "m", session_id: "kid", interaction_id: "c1" }, nobody, [child])).toMatchObject({ key: "m/a", manager: "work" });
+  });
+
+  it("opens the page an assistant push names, else its conversation (#19126)", () => {
+    const review = { kind: "assistant", machine_id: "server", session_id: "main", title: "Week 49 review is ready", link: "/reviews/2026-W49" };
+    expect(hubNotice(review, nobody, [])?.path).toBe("/reviews/2026-W49");
+    expect(hubNotice({ ...review, link: "https://evil.example/x" }, nobody, [])?.path).toBe("/s/server/main");
+    expect(hubNotice({ ...review, link: "/a/../b" }, nobody, [])?.path).toBe("/s/server/main");
   });
 
   it("leaves a card of no session, a finished turn and unknown kinds alone", () => {

@@ -19,11 +19,12 @@
 
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, relative, resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 import { createRuntime, interactionId, light, page, RpcError, snippet } from '../../runtime-sdk/index.js'
 import { isAssistantDir } from '../../runtime-sdk/lib/identity.js'
 import { contextTokens, fromRow, imageOf, lastText, liveText, loadBlobImage, messageItems, permissionCard, promptWithContext, visibleUserText } from './map.js'
 import { createMcpProxy, extractShellGates, matchShellGate } from './mcp.js'
+import { isMemoryWritePath } from './memory-write.js'
 import { buildLauncher, normalizeModels, PERSONA_EFFORTS, resolveModel } from './models.js'
 
 export const RUNTIME_VERSION = '0.3.0'
@@ -169,7 +170,9 @@ export function createOpencodeHost(deps, options = {}) {
 
   async function refreshGateRules({ throwOnError = false } = {}) {
     try {
+      if (!rt.hubConnected) throw new Error('Persona tool rules are unavailable')
       const list = await rt.tools({ assistant: true })
+      if (!rt.hubConnected) throw new Error('Persona tool rules are unavailable')
       gateShellRules = extractShellGates(list)
       gateShellRulesReady = true
     } catch (err) {
@@ -951,17 +954,61 @@ export function createOpencodeHost(deps, options = {}) {
     rt.sessionsChanged(0)
   }
 
-  function isMemoryWrite(root, action, resources) {
+  const MEMORY_EXTRA_LIST_KEYS = ['patterns', 'pattern', 'files', 'paths']
+  const MEMORY_META_DENY_KEYS = ['files', 'paths', 'patch', 'patchText', 'patch_text', 'diff']
+  const MEMORY_META_PATH_KEYS = ['filepath', 'filePath', 'path', 'file_path']
+
+  function collectPathField(val, out) {
+    if (typeof val === 'string') {
+      if (!val) return false
+      out.push(val)
+      return true
+    }
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        if (!(i in val) || typeof val[i] !== 'string' || !val[i]) return false
+        out.push(val[i])
+      }
+      return true
+    }
+    return false
+  }
+
+  function isMemoryWrite(root, action, data, mode) {
     const a = assistants.get(root)
-    if (!a?.memoryDir || a.mode === 'plan') return false
+    if (!a?.memoryDir || a.mode === 'plan' || mode === 'plan') return false
     if (action !== 'write' && action !== 'edit') return false
-    const file = Array.isArray(resources) && typeof resources[0] === 'string' ? resources[0] : ''
-    if (!file) return false
-    const baseDir = a.cwd || a.memoryDir
-    const target = isAbsolute(file) ? resolve(file) : resolve(baseDir, file)
-    const memRoot = resolve(a.memoryDir)
-    const rel = relative(memRoot, target)
-    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+    const rawResources = data?.resources
+    if (!Array.isArray(rawResources) || rawResources.length === 0) return false
+    const files = []
+    for (let i = 0; i < rawResources.length; i++) {
+      if (!(i in rawResources) || typeof rawResources[i] !== 'string' || !rawResources[i]) return false
+      files.push(rawResources[i])
+    }
+    for (let i = 0; i < MEMORY_EXTRA_LIST_KEYS.length; i++) {
+      const key = MEMORY_EXTRA_LIST_KEYS[i]
+      if (Object.prototype.hasOwnProperty.call(data, key) && data[key] !== undefined) {
+        if (!collectPathField(data[key], files)) return false
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(data, 'metadata') && data.metadata !== undefined) {
+      const meta = data.metadata
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+      for (let i = 0; i < MEMORY_META_DENY_KEYS.length; i++) {
+        const key = MEMORY_META_DENY_KEYS[i]
+        if (Object.prototype.hasOwnProperty.call(meta, key) && meta[key] !== undefined) return false
+      }
+      for (let i = 0; i < MEMORY_META_PATH_KEYS.length; i++) {
+        const key = MEMORY_META_PATH_KEYS[i]
+        if (!Object.prototype.hasOwnProperty.call(meta, key) || meta[key] === undefined) continue
+        if (typeof meta[key] !== 'string' || !meta[key]) return false
+        files.push(meta[key])
+      }
+    }
+    for (let i = 0; i < files.length; i++) {
+      if (!isMemoryWritePath(files[i], a.memoryDir, a.cwd)) return false
+    }
+    return true
   }
 
   /** The permission a session asked for: a card on the phone while the opencode dialog waits too; first answer wins. */
@@ -973,8 +1020,8 @@ export function createOpencodeHost(deps, options = {}) {
     listCache.at = 0
     rt.sessionsChanged(0)
 
-    const action = String(data.action ?? '')
-    const resources = Array.isArray(data.resources) ? data.resources.map(String) : []
+    const action = String(data.action ?? '').trim().toLowerCase()
+    const rawResources = Array.isArray(data.resources) ? data.resources : []
     const asst = isAssistant(root)
     const mode = s.mode || assistants.get(root)?.mode || 'default'
     const isShell = action === 'shell' || action === 'bash'
@@ -983,7 +1030,31 @@ export function createOpencodeHost(deps, options = {}) {
     if (asst) {
       if (isShell) {
         if (!gateShellRulesReady) await refreshGateRules()
-        const gate = matchShellGate(resources[0] ?? '', gateShellRules)
+        const shellCommands = []
+        let hasBadResource = false
+        for (let i = 0; i < rawResources.length; i++) {
+          if (typeof rawResources[i] !== 'string') {
+            hasBadResource = true
+            continue
+          }
+          if (rawResources[i].trim()) shellCommands.push(rawResources[i])
+        }
+        const meta = data.metadata
+        if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+          for (const key of ['command', 'cmd']) {
+            if (!Object.prototype.hasOwnProperty.call(meta, key) || meta[key] === undefined) continue
+            if (typeof meta[key] !== 'string') {
+              hasBadResource = true
+              continue
+            }
+            if (meta[key].trim()) shellCommands.push(meta[key])
+          }
+        }
+        let gate
+        for (const cmd of shellCommands) {
+          gate = matchShellGate(cmd, gateShellRules)
+          if (gate) break
+        }
         if (gate) {
           try {
             await ctx.permission.reply({
@@ -998,13 +1069,15 @@ export function createOpencodeHost(deps, options = {}) {
           resolvePermission(root, data.id)
           return
         }
-        if (!gateShellRulesReady) {
+        if (!gateShellRulesReady || !rt.hubConnected || hasBadResource || shellCommands.length === 0) {
           try {
             await ctx.permission.reply({
               sessionID: data.sessionID,
               requestID: data.id,
               decision: 'reject',
-              message: '助手工具门禁尚未就绪，拒绝自动执行 shell 命令。',
+              message: !gateShellRulesReady || !rt.hubConnected
+                ? '助手工具门禁尚未就绪，拒绝自动执行 shell 命令。'
+                : '助手 shell 命令缺少可检查的命令文本，拒绝自动执行。',
             })
           } catch (err) {
             log(`persona: opencode gate fail-closed reject: ${err.message}`)
@@ -1028,7 +1101,7 @@ export function createOpencodeHost(deps, options = {}) {
         return
       }
       const acceptEditAuto = mode === 'acceptEdits' && (action === 'write' || action === 'edit')
-      if (isMemoryWrite(root, action, resources) || acceptEditAuto || mode === 'bypassPermissions') {
+      if (isMemoryWrite(root, action, data, mode) || acceptEditAuto || mode === 'bypassPermissions') {
         try {
           await ctx.permission.reply({ sessionID: data.sessionID, requestID: data.id, decision: 'once' })
         } catch (err) {

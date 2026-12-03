@@ -50,6 +50,22 @@ nonisolated struct SecretHandoffRequest: Sendable {
     var machine: String
     var cwd: String
     var prompt: String
+    /// A browser fill's website (`site`, #20352): the card fills a sign-in on that site, not an Agent's start.
+    var site: String
+    /// An app's fill (`app`, its bundle id `app_id`, #20352): computer_run fills a sign-in in that app on the Mac.
+    var app: String
+    var appID: String
+    /// What an Agent's hand-off starts through (`launcher`, `launcher_kind`, #20563): shown as it is.
+    var launcher: String
+    var launcherKind: LauncherKind?
+
+    /// The launchers a hand-off goes to (`launcher_kind`).
+    nonisolated enum LauncherKind: String, Sendable {
+        case provider, claude, script, function, alias, shell
+    }
+
+    var isFill: Bool { !site.isEmpty || isAppFill }
+    var isAppFill: Bool { !app.isEmpty }
 
     init(_ input: JSONValue?) {
         func text(_ v: JSONValue?) -> String { v?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
@@ -65,6 +81,11 @@ nonisolated struct SecretHandoffRequest: Sendable {
         machine = text(input?["machine_name"])
         cwd = text(input?["cwd"])
         prompt = text(input?["prompt"])
+        site = text(input?["site"])
+        app = text(input?["app"])
+        appID = text(input?["app_id"])
+        launcher = text(input?["launcher"])
+        launcherKind = launcher.isEmpty ? nil : LauncherKind(rawValue: text(input?["launcher_kind"]))
     }
 }
 

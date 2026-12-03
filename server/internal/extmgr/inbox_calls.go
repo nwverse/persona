@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/mailwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- the routes: the manager's ----
@@ -61,8 +67,9 @@ func (h *Manager) tellInboxChanged() {
 // inboxItemRaw is an item as the manager stores it (an extension's inbox_item slot); false when there is none, or
 // the manager can't say.
 func (h *Manager) inboxItemRaw(ctx context.Context, id string) ([]byte, bool) {
-	var res assistantwire.InboxItemResult
-	if err := h.callAssistant(ctx, assistantwire.MethodInboxItem, map[string]any{"id": id}, &res); err != nil || !res.OK {
+	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.InboxItemMethod,
+		assistantwire.InboxItemParams{ID: wireids.InboxItemID(id)})
+	if err != nil || !res.OK {
 		return nil, false
 	}
 	return res.Item, true
@@ -70,10 +77,8 @@ func (h *Manager) inboxItemRaw(ctx context.Context, id string) ([]byte, bool) {
 
 // forgetInbox removes a source's inbox items (the manager's); it says how many went.
 func (h *Manager) forgetInbox(ctx context.Context, source string) (int, error) {
-	var res struct {
-		Deleted int `json:"deleted"`
-	}
-	err := h.callAssistant(ctx, assistantwire.MethodInboxForget, map[string]any{"source": source}, &res)
+	res, err := buswire.Call(ctx, assistantCaller(h.callAssistant), assistantwire.InboxForgetMethod,
+		assistantwire.InboxForgetParams{Source: source})
 	return res.Deleted, err
 }
 
@@ -87,10 +92,13 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 	var err error
 	switch p.AppID + " " + p.Method {
 	case assistantwire.AppInbox + " " + assistantwire.InboxCollect:
-		var a struct {
-			Round string `json:"round"`
-		}
+		var a assistantwire.InboxCollectRequest
 		if err = json.Unmarshal(p.Params, &a); err == nil {
+			if a.LarkReplay != nil {
+				err = h.replayLarkInbox(ctx, *a.LarkReplay)
+				out = map[string]any{}
+				break
+			}
 			round := roundFull
 			switch a.Round {
 			case assistantwire.RoundPoll:
@@ -116,6 +124,36 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		if err = json.Unmarshal(p.Params, &ask); err == nil {
 			out, err = h.inboxMailFlags(ctx, ask)
 		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxMessagePolicy:
+		out = map[string]bool{"sender_identity": true}
+	case assistantwire.AppInbox + " " + assistantwire.InboxChatTitle:
+		var a assistantwire.InboxChatTitleParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			var res assistantwire.InboxChatTitleResult
+			if h.connectors != nil && h.connectors.Enabled(a.Source) {
+				if reader, ok := connector.ChatTitleReaderOf(h.connectorOf(a.Source)); ok {
+					if title, lookupErr := reader.ChatTitle(ctx, a.Target); lookupErr == nil {
+						res.Title = strings.TrimSpace(title)
+					}
+				}
+			}
+			out = res
+		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxThreadPage:
+		var a assistantwire.InboxThreadPageParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.inboxThreadPage(ctx, a)
+		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundPrepare:
+		var a assistantwire.InboxOutboundPrepareParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.outboundPrepare(ctx, a)
+		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundSend:
+		var a assistantwire.InboxOutboundSendParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.outboundSend(ctx, a)
+		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxReplyMail:
 		var a struct {
 			assistantwire.InboxMailRef
@@ -129,9 +167,10 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxReply:
 		var a struct {
-			Source string               `json:"source"`
-			Reply  connector.InboxReply `json:"reply"`
-			SendID string               `json:"send_id"`
+			Source         string               `json:"source"`
+			Reply          connector.InboxReply `json:"reply"`
+			SendID         string               `json:"send_id"`
+			SenderIdentity string               `json:"sender_identity"`
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			in, ok := connector.As[connector.Inbox](h.connectorOf(a.Source))
@@ -151,7 +190,22 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, inboxSendRefusal(errCannotReply) // its connector is not here (the plugin switched off)
 			}
 			var sent assistantwire.InboxSent
-			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, a.Source, func(ctx context.Context) error { return in.Reply(ctx, a.Reply) })
+			if a.SenderIdentity != "" && (a.Source != "larkcli" || a.SenderIdentity != "bot" && a.SenderIdentity != "user") {
+				return nil, true, errors.New("this source does not support the selected sender identity")
+			}
+			var messageRef string
+			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, a.Source, func(ctx context.Context) error {
+				rctx := connectorwire.WithSendIdentity(ctx, a.SenderIdentity)
+				if ri, ok := in.(connector.RefInbox); ok {
+					var refErr error
+					messageRef, refErr = ri.ReplyRef(rctx, a.Reply)
+					return refErr
+				}
+				return in.Reply(rctx, a.Reply)
+			})
+			if err == nil && !sent.Already {
+				sent.MessageRef = proto.CleanMessageRef(messageRef)
+			}
 			out = sent
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxSettle:
@@ -274,6 +328,39 @@ func (h *Manager) connectorOf(id string) connector.Connector {
 	return h.connectors.Get(id)
 }
 
+// inboxThreadPage is the manager's read of a thread's newest messages (assistantwire.InboxThreadPage): a follow-up
+// waiting for a reply in a chat looks there for what came in since. Only an enabled connector that is usable now
+// answers; media and avatars are left out, the manager reads the text.
+func (h *Manager) inboxThreadPage(ctx context.Context, a assistantwire.InboxThreadPageParams) (connector.ThreadPage, error) {
+	if a.Thread == "" {
+		return connector.ThreadPage{}, errors.New("thread is required")
+	}
+	c := h.connectorOf(a.Source)
+	if c == nil || !h.connectors.Enabled(a.Source) {
+		return connector.ThreadPage{}, fmt.Errorf("no enabled connector %q", a.Source)
+	}
+	th, ok := connector.As[connector.Threads](c)
+	if !ok {
+		return connector.ThreadPage{}, fmt.Errorf("%s has no conversations to read", c.Name())
+	}
+	if st := connector.StatusOf(ctx, c); st.State != connector.StateOK {
+		return connector.ThreadPage{}, fmt.Errorf("%s: %s", c.Name(), cmp.Or(st.Error, st.State))
+	}
+	limit := connector.ThreadMost
+	if a.Limit > 0 {
+		limit = min(a.Limit, connector.ThreadMost)
+	}
+	page, err := th.Thread(ctx, a.Thread, "", limit)
+	if err != nil {
+		return connector.ThreadPage{}, err
+	}
+	page.Chat.Avatar = ""
+	for i := range page.Messages {
+		page.Messages[i].Sender.Avatar, page.Messages[i].Media = "", nil
+	}
+	return page, nil
+}
+
 // inboxConfigView is what the inbox goes by of this code's: the triage rules and the AI twin's (settings over
 // manager.json), manager.json's inbox.agent, the default Feishu account (the Feishu extension's, inboxLarkAccount), the
 // plugins' connectors, and the languages the devices want mail translated into.
@@ -350,7 +437,13 @@ func (h *Manager) inboxMailBody(ctx context.Context, ref assistantwire.InboxMail
 	if h.mail == nil {
 		return assistantwire.InboxMailMessage{}, i18n.ErrEnglish("inbox-errors.mail_unconfigured")
 	}
+	round := h.startMailSync(inboxMailPoll)
 	m, err := h.mail.GetMessage(ctx, ref.AccountID, ref.UID, ref.Mailbox)
+	if ref.UID != 0 && ref.AccountID != "" && !errors.Is(err, mailwire.ErrNoAccount) && h.connectors != nil &&
+		h.connectors.Enabled("mail") && h.connectors.Feeds("mail", connector.FeedInbox) && !h.inboxVisibilityBlocksSource("mail") {
+		round.noteBody(connectorwire.SyncInboxBody, connectorwire.SyncInboxAccount, mailwire.MailAccountID(ref.AccountID), m, err)
+		h.saveMailSync(ctx, round)
+	}
 	if err != nil {
 		return assistantwire.InboxMailMessage{}, err
 	}

@@ -137,6 +137,7 @@ struct InboxEventBlocks: View {
         } else if let s = item.summary, !s.isEmpty {
             (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
                 .font(Theme.Font.secondary)
+                .lookUpWords(plain: "\u{FFFC} " + s) // the mark is one attachment character
                 .lineHeight(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -196,8 +197,9 @@ struct InboxEventBlocks: View {
 
     @ViewBuilder private var instructionButton: some View {
         if failed {
+            // The hub retries the handling itself (`InboxSuggestionModel.retry`), as on the web (#19152).
             InboxSuggestionButton(title: InboxEventText.tryAgain, symbol: Theme.Icon.retry, prominent: false,
-                                  spinning: model.busy == "instruct") { instruct(InboxEventText.retryInstruction) }
+                                  spinning: model.busy == "retry" || model.busy == "instruct") { Task { await model.retry() } }
                 .accessibilityIdentifier("inbox.instruction.retry")
         } else if !saying {
             InboxSuggestionButton(title: InboxEventText.saySomething, symbol: Theme.Icon.instructed, prominent: false, spinning: false) {
@@ -460,7 +462,7 @@ struct InboxSuggestionCard: View {
     /// Side by side, the main one last at the trailing edge (as the draft card had them); where that does not fit (the
     /// Mac's narrow action column) one under another, full width, the main one first.
     private func buttons(_ s: InboxItem.Suggestion) -> some View {
-        let actions = InboxEventText.actions(s)
+        let actions = MailModule.access.suggestionActions(s, for: item)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Space.s) {
                 Spacer(minLength: 0)
@@ -1031,7 +1033,7 @@ struct InboxSourcePage: View {
             }
         case .mail:
             if let mail {
-                MailDetailView(summary: mail, accounts: accounts)
+                MailReaderView(item: item, summary: mail, accounts: accounts)
             } else {
                 EmptyStateView(symbol: Theme.Icon.info, title: item.title, message: item.preview)
             }
@@ -1082,6 +1084,7 @@ struct InboxEventPage: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
+        .textLookupSurface("inbox") // its words look up on a tap (#10977)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             InboxHandOffBar(item: item, draft: canDraft ? draft : nil,
                             draftTitle: item.agentDraft == nil ? nil : String(localized: "View Draft"))
@@ -1125,7 +1128,8 @@ struct InboxEventPage: View {
 
     /// Draft Reply is offered when the item can be answered from here and no suggested reply is there already.
     private var canDraft: Bool {
-        let canReply = item.connector.map { $0.canReply == true } ?? true
+        // A mail's reply goes out through the hub's mail module: not offered while it is off (#15995).
+        let canReply = (item.connector.map { $0.canReply == true } ?? true) && MailModule.access.offersReply(to: item)
         return canReply && item.currentSuggestion?.kind != "reply" && !item.isDone
     }
 }

@@ -11,10 +11,10 @@ import (
 // shell_waiting (#2570), and every retry opened another tab that stopped on the same question (#10365). What the
 // node types (agentenv.go) comes too late for that. So the tab's shell is given startShellEnv as it is made, where
 // the engine takes an environment for a new shell (host.EnvLauncher: herdr's tab.create / workspace.create env, the
-// Herdr App's terminal.run env; Orca and Tern take none yet): the Agent mark (agentMarkEnv, #10111) and the startup
-// frameworks' own switches for their questions. The typed start line unsets the switches again (startupOnlyEnv) and
-// keeps the mark, so the Agent and the shell the tab keeps run with the user's environment. Only start tabs get them:
-// a terminal the user opens, a split, a preview's server never do.
+// Herdr App's terminal.run env, Orca's terminal.create env; Tern takes none yet): the Agent mark (agentMarkEnv,
+// #10111) and the startup frameworks' own switches for their questions. The typed start line unsets the switches again
+// (startupOnlyEnv) and keeps the mark, so the Agent and the shell the tab keeps run with the user's environment. Only
+// start tabs get them: a terminal the user opens, a split, a preview's server never do.
 
 // startShellEnv is the environment ("KEY=VALUE") of a start tab's shell: the Agent mark, oh-my-zsh's update check and
 // compfix prompt off (DISABLE_AUTO_UPDATE wins over DISABLE_UPDATE_PROMPT; DISABLE_UPDATE_PROMPT alone would update
@@ -29,19 +29,33 @@ var startShellEnv = []string{
 	"POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true",
 }
 
+// startShellEnvFor returns startShellEnv plus the node's 1Password CLI guard environment (op_guard.go) for Agent tabs.
+func startShellEnvFor(nodeDir string) []string {
+	env := append([]string(nil), startShellEnv...)
+	return append(env, opGuardEnvList(nodeDir)...)
+}
+
 // createStartSpace is launch.CreateSpace for a start's new tab: its shell starts with startShellEnv where the engine
 // takes an environment for it (host.EnvLauncher).
 func createStartSpace(ctx context.Context, launch host.Launcher, cwd, label string) (*host.Created, error) {
+	return createStartSpaceWithDir(ctx, launch, "", cwd, label)
+}
+
+func createStartSpaceWithDir(ctx context.Context, launch host.Launcher, nodeDir, cwd, label string) (*host.Created, error) {
 	if el, ok := launch.(host.EnvLauncher); ok {
-		return el.CreateSpaceEnv(ctx, cwd, label, startShellEnv)
+		return el.CreateSpaceEnv(ctx, cwd, label, startShellEnvFor(nodeDir))
 	}
 	return launch.CreateSpace(ctx, cwd, label)
 }
 
 // createStartSlot is launch.CreateSlot for a start's new tab, as createStartSpace.
 func createStartSlot(ctx context.Context, launch host.Launcher, space, cwd, label string) (*host.Created, error) {
+	return createStartSlotWithDir(ctx, launch, "", space, cwd, label)
+}
+
+func createStartSlotWithDir(ctx context.Context, launch host.Launcher, nodeDir, space, cwd, label string) (*host.Created, error) {
 	if el, ok := launch.(host.EnvLauncher); ok {
-		return el.CreateSlotEnv(ctx, space, cwd, label, startShellEnv)
+		return el.CreateSlotEnv(ctx, space, cwd, label, startShellEnvFor(nodeDir))
 	}
 	return launch.CreateSlot(ctx, space, cwd, label)
 }

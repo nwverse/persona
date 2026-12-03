@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +37,7 @@ func TestTaskStageMergeRequestLinks(t *testing.T) {
 }
 
 func TestTaskStageMidTaskReply(t *testing.T) {
-	s, f := newTaskService(t)
+	s, f := newTaskServiceOn(t, repositorystore.New(todoTestDB(t)))
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
 	if got := todoNow(s, todo.ID); got.StageKind != "general" {
@@ -44,8 +45,9 @@ func TestTaskStageMidTaskReply(t *testing.T) {
 	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	url := "https://gitlab.example.com/group/repo/-/merge_requests/42"
+	reply := artifactReportProof(f, todo, "Opened "+url, url)
 	// No TurnEnded: a progress reply from the list must update a running task.
-	s.SessionsChanged(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "Opened " + url}}})
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: reply.Text, UpdatedAt: reply.TS}}})
 	if got := todoNow(s, todo.ID); got.Stage != "review" || got.PRURL != url || got.StageKind != "code" || got.DoneAt != nil {
 		t.Fatalf("mid-task review = %+v", got)
 	}
@@ -64,7 +66,7 @@ func TestTaskStageMidTaskReply(t *testing.T) {
 }
 
 func TestTaskStageClippedProgressReply(t *testing.T) {
-	s, f := newTaskService(t)
+	s, f := newTaskServiceOn(t, repositorystore.New(todoTestDB(t)))
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
 	url := "https://example.com/group/repo/-/merge_requests/73"
@@ -89,7 +91,8 @@ func TestTaskStageClippedProgressReply(t *testing.T) {
 	if got := todoNow(s, todo.ID); stageIndex(got.Stage) > stageIndex("develop") || got.PRURL != "" {
 		t.Fatalf("clipped item advanced progress: %+v", got)
 	}
-	s.taskStageItems(ctx, SessionItems{MachineID: "box", SessionID: "s1", Items: []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: text}}})
+	reply := artifactReportProof(f, todo, text, url)
+	s.taskStageItems(ctx, SessionItems{MachineID: "box", SessionID: "s1", Items: []proto.Item{reply}})
 	if got := todoNow(s, todo.ID); got.Stage != "merge" || got.PRURL != url {
 		t.Fatalf("complete item missed its MR: %+v", got)
 	}
@@ -97,12 +100,10 @@ func TestTaskStageClippedProgressReply(t *testing.T) {
 
 func TestTaskStageDeliveryPriority(t *testing.T) {
 	url := "https://example.com/g/r/merge_requests/3"
-	for _, tc := range []struct{ mark, stage string }{
-		{"停在 PR", "review"}, {"已合未上线", "merge"}, {"默认关待启用", "deploy"}, {"已上线并实测", "deploy"}, {"不涉及上线", "develop"},
-	} {
-		reply := "Merged " + url + ", deployed and verified\n交付：" + tc.mark
-		if got, pr := stageOf(reply); got != tc.stage || pr != url {
-			t.Errorf("mark %s = %s %s, want %s", tc.mark, got, pr, tc.stage)
+	for _, mark := range []string{"停在 PR", "已合未上线", "默认关待启用", "已上线并实测", "不涉及上线"} { // i18n-ignore: legacy reply markers
+		reply := "Merged " + url + ", deployed and verified\n交付：" + mark // i18n-ignore: legacy reply fixture
+		if stage, pr := stageOf(reply); stage != "verify" || pr != url {
+			t.Errorf("mark %s: got %s %s, want verify %s", mark, stage, pr, url)
 		}
 	}
 	s, f := newTaskService(t)
@@ -266,6 +267,7 @@ func TestTaskStageReviewVerdict(t *testing.T) {
 			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
+			s.setTaskStage(ctx, todo.ID, "merge", "")
 			s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
 			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 				v.Supervisor = "conv1"

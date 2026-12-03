@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -80,13 +79,15 @@ type treeDirection struct {
 	Sessions  []directionSession `json:"sessions,omitempty"`
 }
 
-// treeCounts are how many of a direction's listed tasks are in each state.
+// treeCounts are how many of a direction's listed tasks are in each state. UserCheck is the subset of Review tasks
+// accepted by their supervisor awaiting owner verification (omitted when 0 so wire shapes stay backward-compatible).
 type treeCounts struct {
-	Working  int `json:"working"`
-	NeedsYou int `json:"needs_you"`
-	Stuck    int `json:"stuck"`
-	Review   int `json:"review"`
-	Planned  int `json:"planned"`
+	Working   int `json:"working"`
+	NeedsYou  int `json:"needs_you"`
+	Stuck     int `json:"stuck"`
+	Review    int `json:"review"`
+	UserCheck int `json:"user_check,omitempty"`
+	Planned   int `json:"planned"`
 }
 
 func (c *treeCounts) add(state string) {
@@ -269,7 +270,7 @@ func (s *Service) directionTreeSync(ctx context.Context) {
 	b.digest, b.told, b.sessions, b.machines = sum, true, sessions, machines
 	b.mu.Unlock()
 	if !same {
-		s.event(ctx, map[string]any{"type": "directions"})
+		s.broadcastEvent(ctx, assistantwire.ChangedEvent{Type: assistantwire.DirectionsChanged})
 	}
 	if !wake.IsZero() {
 		s.directionTreeAt(wake)
@@ -403,14 +404,17 @@ func (s *Service) directionTreeAt(at time.Time) {
 	b.wakeTimer = time.AfterFunc(time.Until(at), fire)
 }
 
-// directionTreeParts is the tree's build. The single-direction read builds only the part taskOwner needs
-// (directionOwners); the tree limits those raw owners to current leaders in directionOf.
+// directionTreeParts builds the open tree. To-do attribution includes historical directions. directionOf restricts
+// the tree's groups to current leaders.
 func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeBuild, Settings, map[string]string) {
 	cfg := s.settings(ctx)
 	leads, names := s.currentLeaders(ctx, cfg)
 	all := s.treeTodos()
 	if err := s.listDecisionReviews(ctx, all); err != nil {
 		s.logf("direction tree decision reviews: %v", err)
+	}
+	if cfg.todosV2On() {
+		s.populateTodoActiveBlockers(ctx, all)
 	}
 	asks := s.todoAsks(ctx) // once the to-dos are let go: it reads them itself
 	var undone []Todo
@@ -440,6 +444,9 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
 	tb := newTreeBuild(s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, s.location(ctx), cfg)
+	if cfg.todosV2On() {
+		tb.effectiveDirs = tb.resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
+	}
 	return tb, cfg, names
 }
 
@@ -460,11 +467,10 @@ func (s *Service) treeTodos() []listedTodo {
 	return all
 }
 
-// directionOwners is the part of a tree build taskOwner needs, for the single-direction read's ended tasks: every
-// to-do and the task leaders' Agents. It places no task and asks no computer.
-func (s *Service) directionOwners() *treeBuild {
+// directionOwners indexes the to-dos and their task-leader Agents for attribution. It asks no computer.
+func (s *Service) directionOwners(all []listedTodo) *treeBuild {
 	tb := &treeBuild{s: s, todos: map[string]listedTodo{}, leaderAgent: map[[2]string][]string{}}
-	for _, t := range s.treeTodos() {
+	for _, t := range all {
 		tb.index(t)
 	}
 	return tb
@@ -472,18 +478,19 @@ func (s *Service) directionOwners() *treeBuild {
 
 // treeBuild is one build of the tree: the to-dos placed, the sessions by machine and id, and what is nested where.
 type treeBuild struct {
-	s        *Service
-	main     string
-	leads    []string
-	todosV2  bool
-	todos    map[string]listedTodo
-	placed   map[string]todoTriage
-	views    map[string]assistantwire.TodoSummary
-	carried  map[string]bool    // open PartOf steps already rolled up onto an open top-level parent
-	heldOnly map[[2]string]bool // canonical (machine, session) waiting only on Delegating cards
-	open     []string           // the ids the To-dos page counts open, by id
-	reached  map[string]bool
-	now      time.Time
+	s             *Service
+	main          string
+	leads         []string
+	todosV2       bool
+	effectiveDirs map[string]string // todos_v2 effective direction_id by todo id
+	todos         map[string]listedTodo
+	placed        map[string]todoTriage
+	views         map[string]assistantwire.TodoSummary
+	carried       map[string]bool    // open PartOf steps already rolled up onto an open top-level parent
+	heldOnly      map[[2]string]bool // canonical (machine, session) waiting only on Delegating cards
+	open          []string           // the ids the To-dos page counts open, by id
+	reached       map[string]bool
+	now           time.Time
 
 	sessions map[[2]string]proto.Session
 	lists    map[string][]proto.Session    // the complete lists read once for this build, by machine
@@ -537,7 +544,6 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 		c, ok := tb.sessions[[2]string{machine, id}]
 		return c, ok
 	}
-	tb.placed = triagePlace(all, look, now, loc)
 	facts := make([]projection.Facts, len(all))
 	for i := range all {
 		f := projectionFacts(all[i], tb.sessions, loc)
@@ -555,13 +561,28 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 		facts[i] = f
 	}
 	projViews := projection.Views(facts, now)
-	for i := range all {
-		tb.views[all[i].ID] = projViews[i]
-	}
-	for _, t := range all {
-		tb.index(t)
-		if triageCountsAsOpen(t.Todo, tb.placed[t.ID]) {
-			tb.open = append(tb.open, t.ID)
+	if cfg.todosV2On() {
+		tb.placed = make(map[string]todoTriage, len(all))
+		for i := range all {
+			tb.views[all[i].ID] = projViews[i]
+			tb.placed[all[i].ID] = todoTriageFromProjectionView(all[i], projViews[i], look)
+		}
+		for i, t := range all {
+			tb.index(t)
+			if projectionViewCountsAsOpen(projViews[i]) {
+				tb.open = append(tb.open, t.ID)
+			}
+		}
+	} else {
+		tb.placed = triagePlace(all, look, now, loc)
+		for i := range all {
+			tb.views[all[i].ID] = projViews[i]
+		}
+		for _, t := range all {
+			tb.index(t)
+			if triageCountsAsOpen(t.Todo, tb.placed[t.ID]) {
+				tb.open = append(tb.open, t.ID)
+			}
 		}
 	}
 	for _, id := range tb.open {
@@ -591,6 +612,8 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 			tb.workersUnder[at] = append(tb.workersUnder[at], id)
 		}
 	}
+	// Match projection.Counts step roll-up: when a top-level open parent carries a PartOf step, projection.Views rolls
+	// the step's NeedsYou onto the parent, so the step must not be double-counted in needs_you.
 	topOpen := map[string]bool{}
 	for _, id := range tb.open {
 		if _, nested := tb.workerAt[id]; !nested && tb.views[id].Phase != assistantwire.TodoPhaseDone {
@@ -599,7 +622,7 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 	}
 	for _, id := range tb.open {
 		t := tb.todos[id]
-		if t.PartOf != "" && t.PartOf != t.ID && topOpen[t.PartOf] && !strings.HasPrefix(t.ID, "todo_od_") {
+		if todoCarriedByParent(t.Todo, topOpen[t.PartOf]) {
 			tb.carried[t.ID] = true
 		}
 	}
@@ -658,8 +681,7 @@ func treeActiveLeader(t Todo, k [2]string) bool {
 	})
 }
 
-// taskOwner is the conversation that owns t, before the tree's current-leader filter: its supervisor, or the leader's
-// own supervisor for a worker listed on its own (supervisorAboveTask). The direction read uses this for ended tasks too.
+// taskOwner is t's supervisor, or its task leader's own supervisor for a worker listed on its own.
 func (tb *treeBuild) taskOwner(t Todo) string {
 	if t.Supervision == nil {
 		return ""
@@ -667,11 +689,12 @@ func (tb *treeBuild) taskOwner(t Todo) string {
 	sup := t.Supervision.Supervisor
 	if machine, sid, ok := parseLeaderRef(sup); ok {
 		sup = ""
+		// Todo reads use different row orders. The lowest ID gives the same owner in each read.
+		best := ""
 		for _, id := range tb.leaderAgent[[2]string{tb.s.canonical(machine), sid}] {
-			if l := tb.todos[id].Todo; l.Supervision != nil {
+			if l := tb.todos[id].Todo; l.Supervision != nil && (best == "" || id < best) {
 				if _, _, ref := parseLeaderRef(l.Supervision.Supervisor); !ref {
-					sup = l.Supervision.Supervisor
-					break
+					best, sup = id, l.Supervision.Supervisor
 				}
 			}
 		}
@@ -679,49 +702,45 @@ func (tb *treeBuild) taskOwner(t Todo) string {
 	return sup
 }
 
-// directionOf is the group a listed task is in: under todos_v2=true, an explicit direction_id takes precedence
-// (matching board.direction_groups as the single source of truth; an explicit direction_id that is not a current
-// leader stays in the secretary group rather than falling back to supervisor/origin). When direction_id is unset
-// (or todos_v2=false), it falls back to the existing supervisor rule (and origin under todos_v2=true), else the
-// secretary ("").
+// attributedDirection is shared by the board, open tree and ended-task reads in v2. Legacy reads use the supervisor.
+func (tb *treeBuild) attributedDirection(t Todo) string {
+	if tb.todosV2 {
+		return tb.effectiveDirs[t.ID]
+	}
+	return tb.taskOwner(t)
+}
+
+// directionOf places open work under a current leader or under the secretary.
 func (tb *treeBuild) directionOf(t Todo) string {
-	if tb.todosV2 {
-		if dirID := strings.TrimSpace(t.DirectionID); dirID != "" {
-			if slices.Contains(tb.leads, dirID) {
-				return dirID
-			}
-			return ""
-		}
-	}
-	if sup := tb.taskOwner(t); sup != "" && slices.Contains(tb.leads, sup) {
-		return sup
-	}
-	if tb.todosV2 {
-		if origin := strings.TrimSpace(t.Origin); origin != "" && slices.Contains(tb.leads, origin) {
-			return origin
-		}
+	if id := tb.attributedDirection(t); id != "" && slices.Contains(tb.leads, id) {
+		return id
 	}
 	return ""
 }
 
+// isUserCheck: an open task accepted by its supervisor awaiting optional owner verification (not blocking Needs you).
+func isUserCheck(t listedTodo) bool {
+	return t.DoneAt == nil && triageReviewState(t.Todo) == reviewUserCheck
+}
+
 // state is listed task t's state in the tree (first match wins). Needs you follows the authoritative to-do projection
-// so supervisor-held cards, supervised failed starts, deferred can_wait decisions and dismissed decisions stay out of
-// counts.needs_you and agree with GET /api/v1/todos counts.needs_you. An open personal verification (user_check) is
-// in the projection's Needs you (reason verify), so here too; a quiet or carried one, kept out of Needs you below, is
-// review.
+// (todo/projection), so sidebar direction counts, GET /api/v1/todos counts.needs_you, and main chat Needs you agree on
+// genuine owner-action items: supervisor-held (Delegating-only) cards, supervised failed starts and unescalated
+// interrupted runs, deferred can_wait decisions, user_check verification, and dismissed decisions all stay out of
+// needs_you. user_check sits in review (with counts.user_check) as the secondary "to verify" layer.
 func (tb *treeBuild) state(t listedTodo) string {
 	tr := tb.placed[t.ID]
 	v, hasView := tb.views[t.ID]
 	needsYou := tr.Section == triageWaiting
 	if hasView {
-		needsYou = v.Section == assistantwire.TodoListSectionNeedsYou && !t.Quiet && !tb.carried[t.ID]
+		needsYou = projectionViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
 	}
 	ask := triageOpenAsk(t.Ask)
 	verifyAsk := ask != nil && (ask.Outcome == "" || ask.Outcome == outcomeDone)
 	switch {
 	case needsYou:
 		return treeNeedsYou
-	case t.DoneAt == nil && triageReviewState(t.Todo) == reviewUserCheck:
+	case isUserCheck(t):
 		return treeReview
 	case tr.Section != triageWorking && (t.Supervision.state(t.Todo) == reviewPending || verifyAsk):
 		return treeReview
@@ -752,6 +771,9 @@ func (tb *treeBuild) tree(names map[string]string) directionTree {
 		}
 		state := tb.state(t)
 		g.Counts.add(state)
+		if state == treeReview && isUserCheck(t) {
+			g.Counts.UserCheck++
+		}
 		agents := tb.agents(t.ID, map[[2]string]bool{})
 		g.Running = g.Running || treeRunning(agents)
 		g.Tasks = append(g.Tasks, treeTask{ID: t.ID, Title: t.Title, State: state, Agents: agents,
@@ -846,36 +868,40 @@ func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 	return n
 }
 
-// sessionKids are the Agents under session machine/id that are not to-do Agents: its running in-session sub-agents
+// sessionKids are the Agents under session machine/id that are not to-do Agents: its reported in-session sub-agents
 // (nested by the sub-agent that launched each) and its Codex sub-agent sessions still going.
 func (tb *treeBuild) sessionKids(machine, id, agent string, seen map[[2]string]bool) []treeAgent {
 	var out []treeAgent
 	if c, ok := tb.sessions[[2]string{machine, id}]; ok {
-		running := map[string]bool{}
+		reported := map[string]bool{}
+		byParent := map[string][]int{}
+		for i, a := range c.Subagents {
+			reported[a.ID] = true
+			byParent[a.ParentID] = append(byParent[a.ParentID], i)
+		}
+		var appendNode func([]treeAgent, proto.Subagent) []treeAgent
+		appendNode = func(nodes []treeAgent, a proto.Subagent) []treeAgent {
+			sid := cmp.Or(a.SessionID, id+"@"+a.ID)
+			key := [2]string{machine, sid}
+			if seen[key] {
+				return nodes
+			}
+			seen[key] = true
+			n := treeAgent{MachineID: machine, SessionID: sid, Title: cmp.Or(a.Description, a.Type),
+				Agent: cmp.Or(agent, c.Agent), State: cond(a.Running, proto.StateWorking, proto.StateIdle)}
+			for _, i := range byParent[a.ID] {
+				n.Children = appendNode(n.Children, c.Subagents[i])
+			}
+			return append(nodes, n)
+		}
 		for _, a := range c.Subagents {
-			if a.Running {
-				running[a.ID] = true
+			if a.ParentID == "" || a.ParentID == a.ID || !reported[a.ParentID] {
+				out = appendNode(out, a)
 			}
 		}
-		launcher := func(a proto.Subagent) string { // "": the session itself
-			return cond(a.ParentID != a.ID && running[a.ParentID], a.ParentID, "")
+		for _, a := range c.Subagents { // launched by one another in a loop: at the top, so none is lost
+			out = appendNode(out, a)
 		}
-		var under func(parent string, all bool) []treeAgent
-		under = func(parent string, all bool) []treeAgent {
-			var kids []treeAgent
-			for _, a := range c.Subagents {
-				sid := cmp.Or(a.SessionID, id+"@"+a.ID)
-				if !a.Running || seen[[2]string{machine, sid}] || !all && launcher(a) != parent {
-					continue
-				}
-				seen[[2]string{machine, sid}] = true
-				kids = append(kids, treeAgent{MachineID: machine, SessionID: sid, Title: cmp.Or(a.Description, a.Type),
-					Agent: cmp.Or(agent, c.Agent), State: proto.StateWorking, Children: under(a.ID, false)})
-			}
-			return kids
-		}
-		out = append(out, under("", false)...)
-		out = append(out, under("", true)...) // launched by one another in a loop: at the top, so none is lost
 	}
 	for _, kid := range tb.codexKid[[2]string{machine, id}] {
 		k := [2]string{machine, kid.SessionID}

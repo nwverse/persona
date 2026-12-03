@@ -17,6 +17,9 @@ vi.hoisted(() => {
 const api = vi.hoisted(() => vi.fn(async () => ({})));
 vi.mock("../../lib/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../lib/api")>()), api }));
 vi.mock("../../lib/store", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../lib/store")>()), upsertSession: vi.fn() }));
+// the app's own confirmation (#18014)
+const askConfirm = vi.hoisted(() => vi.fn(async (_request: { title: string; message?: string; confirmLabel: string }) => false));
+vi.mock("../../ui/confirm", () => ({ askConfirm }));
 
 import { PermissionPicker, usePlanMode, type PlanMode } from "./PermissionPicker";
 import { requestPermissionPicker } from "../../lib/permissions-command";
@@ -60,15 +63,26 @@ const panel = () => document.querySelector<HTMLElement>('[role="menu"]')!;
 const label = (id: string) => PERMISSION_MODES.find((m) => m.id === id)!.title;
 
 describe("the chip (#5324)", () => {
-  it("names each mode in cindy's words, with its symbol and a chevron, and says what it does on hover", () => {
+  it("names each mode in cindy's words, with its symbol and a chevron (the assistant's default: its symbol alone), and says what it does on hover", () => {
     expect(PERMISSION_MODES.map((m) => m.title)).toEqual([
       t("lib-session-actions.mode_default"), t("lib-session-actions.mode_accept_edits"), t("lib-session-actions.mode_plan"), t("lib-session-actions.mode_auto"), t("lib-session-actions.mode_bypass_permissions"),
     ]);
     for (const m of PERMISSION_MODES) {
       const html = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: m.id }} assistant />);
-      expect(html).toContain(`>${m.title}<`);
       expect(html).toContain(`aria-label="${t("chat-sessiondialogs.header_mode", { mode: m.title })}"`);
       expect(html).toContain(`title="${m.id === "bypassPermissions" ? t("lib-session-actions.bypass_warning") : m.detail}"`);
+      if (m.id === "default") {
+        // the assistant's box says only what is not as usual: at the default mode the chip is its symbol alone, the
+        // words staying its accessible name and tooltip
+        expect(html).not.toContain(`>${m.title}<`);
+        expect(html.match(/<svg/g)).toHaveLength(1);
+        // an Agent's own composer still names the default mode in words
+        const agent = renderToStaticMarkup(<PermissionPicker session={{ ...session, assistant: false, permission_mode: m.id } as Session} />);
+        expect(agent).toContain(`>${m.title}<`);
+        expect(agent.match(/<svg/g)).toHaveLength(2);
+        continue;
+      }
+      expect(html).toContain(`>${m.title}<`);
       expect(html.match(/<svg/g)).toHaveLength(2); // the mode's symbol and the chevron
     }
     // a mode this page has no name for is named by its ID
@@ -334,12 +348,25 @@ describe("Plan mode, the + panel's check row (#5324)", () => {
   });
 
   it("asks first when it leaves a Full access the agent can't come back to", async () => {
-    const ask = vi.fn(() => false);
-    vi.stubGlobal("confirm", ask);
+    askConfirm.mockClear();
+    askConfirm.mockResolvedValueOnce(false);
     probe(agent({ session_id: "p4", permission_mode: "bypassPermissions" }));
     await act(async () => plan!.toggle());
-    expect(ask).toHaveBeenCalledOnce();
-    expect(String((ask.mock.calls[0] as unknown[])[0])).toContain(t("chat-sessiondialogs.leave_bypass_detail"));
+    expect(askConfirm).toHaveBeenCalledOnce();
+    expect(askConfirm.mock.calls[0][0].message).toBe(t("chat-sessiondialogs.leave_bypass_detail"));
+    expect(api).not.toHaveBeenCalled();
+    askConfirm.mockResolvedValueOnce(true);
+    await act(async () => plan!.toggle());
+    expect(api).toHaveBeenLastCalledWith(expect.stringContaining("/modes"), expect.objectContaining({ json: { permission_mode: "plan" } }));
+  });
+
+  it("does not apply a confirmation to a conversation opened while it was visible", async () => {
+    let answer!: (approved: boolean) => void;
+    askConfirm.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    probe(agent({ session_id: "original", permission_mode: "bypassPermissions" }));
+    await act(async () => plan!.toggle());
+    probe(agent({ session_id: "other", permission_mode: "bypassPermissions" }));
+    await act(async () => answer(true));
     expect(api).not.toHaveBeenCalled();
   });
 });

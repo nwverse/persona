@@ -197,6 +197,19 @@ describe("the assistant's live text", () => {
     expect(tr.streaming).toBe("Writing the reply");
   });
 
+  it("keeps live progress streaming when a late same-seq wake notice updates an earlier thinking step", async () => {
+    items([said(6, "Full completed reply."), { id: "7@r#0", seq: 7, role: "assistant", kind: "thinking", text: "Checking background task." } as Item], 5);
+    await delta("Running follow-up step...");
+    expect(tr.streaming).toBe("Running follow-up step...");
+    // Retroactive in-place update delivers the #-1 wake notice at seq 7 without clearing live streaming.
+    items([
+      { id: "6@c#-1", seq: 7, role: "system", kind: "notice", wake: true, text: "Background task updated" } as Item,
+      { id: "7@r#0", seq: 7, role: "assistant", kind: "thinking", text: "Checking background task." } as Item,
+    ], 7);
+    expect(tr.streaming).toBe("Running follow-up step...");
+    expect(tr.items.map((i) => i.wake ? "wake" : i.kind)).toEqual(["text", "text", "wake", "thinking"]);
+  });
+
   it("keeps a preview with a late echo until the next input really arrives", async () => {
     items([said(6, "The prior turn has an answer.")], 5);
     await delta("The turn is answering.");
@@ -390,5 +403,43 @@ describe("itemCoalescer coherency across page commits, replays, reads, rewrites,
     act(() => listener!.delta!("Block three.\n\nBlock four.\n"));
     expect(tr.items.find((i) => i.id === "a9#0")?.text).toBe("Block three.");
     expect(tr.streaming).toBe("Block four.\n");
+  });
+
+  it("renders large item batches via transition without dropping items or delaying subsequent live streaming", async () => {
+    await mount();
+    const bulk: Item[] = Array.from({ length: 120 }, (_, i) => said(10 + i, `bulk-${i}`));
+    items(bulk, 5);
+    expect(tr.items.filter((i) => i.id.startsWith("a") && i.text?.startsWith("bulk-"))).toHaveLength(120);
+
+    // Subsequent single live item after the coalesce window still lands immediately.
+    await act(async () => void vi.advanceTimersByTime(100));
+    items([said(130, "live-after-bulk")], 129);
+    expect(tr.items.find((i) => i.id === "a130#0")?.text).toBe("live-after-bulk");
+  });
+
+  it("commits large cache-replacing has_more replays atomically without an empty intermediate frame", async () => {
+    localStorage.setItem("persona.token", "test-token");
+    await mount();
+    expect(tr.items.map((i) => i.id)).toEqual(["u5#0"]);
+    act(() => root.unmount());
+
+    // Reopen with memory cache active while the HTTP read stays pending.
+    const observedLengths: number[] = [];
+    function TrackingProbe() {
+      tr = useTranscript("macbook", "a1f3c2d4-0000-4000-8000-000000000001", { assistant });
+      observedLengths.push(tr.items.length);
+      return null;
+    }
+    apiOverride = () => new Promise<ItemsPage>(() => {});
+    root = createRoot(document.createElement("div"));
+    act(() => root.render(<TrackingProbe />));
+    expect(observedLengths).toEqual([1]);
+
+    const bulk: Item[] = Array.from({ length: 120 }, (_, i) => said(20 + i, `replay-${i}`));
+    act(() => listener!.items!({ items: bulk, has_more: true, to_seq: 139, history: "h1" } as ItemsEvent));
+    expect(observedLengths.every((len) => len > 0)).toBe(true);
+    expect(tr.items).toHaveLength(120);
+    expect(tr.hasMore).toBe(true);
+    localStorage.clear();
   });
 });

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestTodosV2AttentionPrefsSettingsReadWriteAndValidation(t *testing.T) {
@@ -38,8 +39,8 @@ func TestTodosV2AttentionPrefsSettingsReadWriteAndValidation(t *testing.T) {
 
 	// Defaults when never written.
 	def := getView(s)
-	if def.TodosV2 {
-		t.Fatalf("default todos_v2 = true, want false")
+	if !def.TodosV2 {
+		t.Fatal("default todos_v2 is off, want on")
 	}
 	if def.TodosV2AutoSeen != todosV2AutoSeenAllAutonomous {
 		t.Fatalf("default todos_v2_auto_seen = %q, want %q", def.TodosV2AutoSeen, todosV2AutoSeenAllAutonomous)
@@ -117,7 +118,7 @@ func TestTodosV2AttentionPrefsSettingsReadWriteAndValidation(t *testing.T) {
 	}
 
 	// Persist non-default values together with todos_v2=true and verify reload from store.
-	putRaw(`{"todos_v2":true,"expected_todos_v2":false,"todos_v2_auto_seen":"subtasks","todos_v2_pending_review_sla_hours":0,"todos_v2_can_wait_sla_hours":72,"todos_v2_fold_children":false}`, http.StatusOK)
+	putRaw(`{"todos_v2":true,"expected_todos_v2":true,"todos_v2_auto_seen":"subtasks","todos_v2_pending_review_sla_hours":0,"todos_v2_can_wait_sla_hours":72,"todos_v2_fold_children":false}`, http.StatusOK)
 	// Stale expected_todos_v2 still returns 409 conflict cleanly.
 	putRaw(`{"todos_v2":false,"expected_todos_v2":false}`, http.StatusConflict)
 
@@ -168,14 +169,18 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 		}
 	}
 
+	autoSee := func(id string) {
+		completed, _ := s.todoNow(id)
+		s.autoSeeAcceptedTodo(ctx, completionOf(completed), outcomeDone, false)
+	}
 	parentID := makeDoneTodo("Parent goal", "", db.AudienceHuman)
 
 	// 1. todos_v2=false bypasses auto-seen even when mode is all_autonomous.
 	setPrefs(false, "all_autonomous")
 	offTop := makeDoneTodo("Off top autonomous", "", db.AudienceAutonomous)
 	offSub := makeDoneTodo("Off sub autonomous", parentID, db.AudienceAutonomous)
-	s.autoSeeAcceptedTodo(ctx, offTop, outcomeDone, false)
-	s.autoSeeAcceptedTodo(ctx, offSub, outcomeDone, false)
+	autoSee(offTop)
+	autoSee(offSub)
 	if cur, _ := s.todoNow(offTop); cur.SeenAt != nil {
 		t.Fatalf("todos_v2=false unexpectedly auto-saw top task")
 	}
@@ -187,8 +192,8 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	setPrefs(true, "off")
 	modeOffTop := makeDoneTodo("Mode off top", "", db.AudienceAutonomous)
 	modeOffSub := makeDoneTodo("Mode off sub", parentID, db.AudienceAutonomous)
-	s.autoSeeAcceptedTodo(ctx, modeOffTop, outcomeDone, false)
-	s.autoSeeAcceptedTodo(ctx, modeOffSub, outcomeDone, false)
+	autoSee(modeOffTop)
+	autoSee(modeOffSub)
 	if cur, _ := s.todoNow(modeOffTop); cur.SeenAt != nil {
 		t.Fatalf("mode=off unexpectedly auto-saw top task")
 	}
@@ -201,9 +206,9 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	subModeTop := makeDoneTodo("Subtasks mode top autonomous", "", db.AudienceAutonomous)
 	subModeChild := makeDoneTodo("Subtasks mode child autonomous", parentID, db.AudienceAutonomous)
 	subModeHumanChild := makeDoneTodo("Subtasks mode child human", parentID, db.AudienceHuman)
-	s.autoSeeAcceptedTodo(ctx, subModeTop, outcomeDone, false)
-	s.autoSeeAcceptedTodo(ctx, subModeChild, outcomeDone, false)
-	s.autoSeeAcceptedTodo(ctx, subModeHumanChild, outcomeDone, false)
+	autoSee(subModeTop)
+	autoSee(subModeChild)
+	autoSee(subModeHumanChild)
 	if cur, _ := s.todoNow(subModeTop); cur.SeenAt != nil {
 		t.Fatalf("mode=subtasks unexpectedly auto-saw top-level autonomous task")
 	}
@@ -219,7 +224,7 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("DELETE seen: code=%d body=%s", w.Code, w.Body.String())
 	}
-	s.autoSeeAcceptedTodo(ctx, subModeChild, outcomeDone, false)
+	autoSee(subModeChild)
 	if cur, _ := s.todoNow(subModeChild); cur.SeenAt != nil || !cur.AutoSeenUndone {
 		t.Fatalf("mode=subtasks overrode AutoSeenUndone: seen_at=%v undone=%t", cur.SeenAt, cur.AutoSeenUndone)
 	}
@@ -229,9 +234,9 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	setPrefs(true, "all_autonomous")
 	allModeTop := makeDoneTodo("All mode top autonomous", "", db.AudienceAutonomous)
 	allModeChild := makeDoneTodo("All mode child autonomous", parentID, db.AudienceAutonomous)
-	s.autoSeeAcceptedTodo(ctx, allModeTop, outcomeDone, false)
-	s.autoSeeAcceptedTodo(ctx, allModeChild, outcomeDone, false)
-	s.autoSeeAcceptedTodo(ctx, subModeChild, outcomeDone, false)
+	autoSee(allModeTop)
+	autoSee(allModeChild)
+	autoSee(subModeChild)
 	if cur, _ := s.todoNow(allModeTop); cur.SeenAt == nil {
 		t.Fatalf("mode=all_autonomous failed to auto-see top-level autonomous task")
 	}
@@ -322,7 +327,7 @@ func TestTodosV2AttentionPrefsPendingReviewSLA(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sectionOf := func() string {
+	sectionOf := func() assistantwire.TodoListSection {
 		t.Helper()
 		list, p, err := s.todosViewed(ctx, true)
 		if err != nil {
@@ -424,13 +429,13 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 	askedAt := now.Add(-30 * time.Hour)
 	rows := []listedTodo{{
 		Todo: td,
-		Ask: &todoAsk{
+		Ask: &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
 			Outcome:     outcomeDecide,
 			Verdict:     "Needs your decision",
 			AskedAt:     askedAt,
 			Question:    "Optional style choice?",
 			ForBriefing: true,
-		},
+		}},
 	}}
 
 	setSLA := func(v2 bool, hours int) {
@@ -445,7 +450,7 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sectionOf := func() string {
+	sectionOf := func() assistantwire.TodoListSection {
 		t.Helper()
 		return s.todoProjectionOf(ctx, rows, now).byID()[td.ID].Section
 	}
@@ -480,6 +485,7 @@ func TestTodosV2AttentionPrefsCanWaitSLA(t *testing.T) {
 
 func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 	s, _, _ := briefService(t, "Board projection fold_children preference and rollback")
+	setTodosV2Enabled(t, s, false)
 
 	if out, bad := tool(t, s, "todo_create", map[string]any{"title": "Goal Fold Pref"}); bad {
 		t.Fatal(out)
@@ -531,7 +537,7 @@ func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 		t.Fatalf("GET /api/v1/todos flat: code=%d body=%s", flatResp.Code, flatResp.Body.String())
 	}
 	var flatPayload struct {
-		Board *todoBoardProjection `json:"board"`
+		Board *assistantwire.TodoBoardProjection `json:"board"`
 	}
 	if err := json.Unmarshal(flatResp.Body.Bytes(), &flatPayload); err != nil {
 		t.Fatal(err)
@@ -544,7 +550,7 @@ func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 			t.Fatalf("fold_children=false group %q: visible=%d != total=%d", g.Key, g.VisibleCount, g.TotalCount)
 		}
 		for _, e := range g.Entries {
-			if len(e.FoldedChildIDs) != 0 || e.FoldedCount != 0 || len(e.SurfacedChildIDs) != 0 {
+			if len(e.FoldedChildIds) != 0 || e.FoldedCount != 0 || len(e.SurfacedChildIds) != 0 {
 				t.Fatalf("fold_children=false entry %+v unexpectedly has folded/surfaced children", e)
 			}
 		}
@@ -553,7 +559,7 @@ func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 		t.Fatalf("fold_children=false sidebar_tree len = %d, want 3 flat open nodes: %+v", len(flatPayload.Board.SidebarTree), flatPayload.Board.SidebarTree)
 	}
 	for _, n := range flatPayload.Board.SidebarTree {
-		if n.FoldedCount != 0 || len(n.ChildIDs) != 0 || len(n.SurfacedChildIDs) != 0 {
+		if n.FoldedCount != 0 || len(n.ChildIds) != 0 || len(n.SurfacedChildIds) != 0 {
 			t.Fatalf("fold_children=false sidebar node %+v unexpectedly has folded/surfaced children", n)
 		}
 	}
@@ -568,7 +574,7 @@ func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 		t.Fatalf("GET /api/v1/todos folded: code=%d body=%s", foldedResp.Code, foldedResp.Body.String())
 	}
 	var foldedPayload struct {
-		Board *todoBoardProjection `json:"board"`
+		Board *assistantwire.TodoBoardProjection `json:"board"`
 	}
 	if err := json.Unmarshal(foldedResp.Body.Bytes(), &foldedPayload); err != nil {
 		t.Fatal(err)
@@ -576,13 +582,16 @@ func TestTodosV2AttentionPrefsFoldChildrenAndRollback(t *testing.T) {
 	if len(foldedPayload.Board.SidebarTree) != 2 {
 		t.Fatalf("fold_children=true sidebar_tree len = %d, want 2", len(foldedPayload.Board.SidebarTree))
 	}
-	waitGroup := foldedPayload.Board.StatusGroups[3]
-	if waitGroup.Key != boardSectionWaiting || waitGroup.TotalCount != 1 || waitGroup.VisibleCount != 0 {
-		t.Fatalf("fold_children=true waiting group = %+v, want total=1 visible=0", waitGroup)
+	todoGroup := requireBoardStatusGroup(t, foldedPayload.Board, boardSectionTodo)
+	if todoGroup.TotalCount != 1 || todoGroup.VisibleCount != 0 {
+		t.Fatalf("fold_children=true todo group = %+v, want total=1 visible=0", todoGroup)
+	}
+	if got, want := foldedPayload.Board.Counts, flatPayload.Board.Counts; got != want || got.NeedsYou != 1 || got.OpenTotal != 1 {
+		t.Fatalf("folding changed counts or counted steps separately: folded=%+v flat=%+v", got, want)
 	}
 	var foundGoalFold bool
 	for _, e := range foldedPayload.Board.StatusGroups[0].Entries {
-		if e.TodoID == goal.ID && e.FoldedCount == 1 && reflect.DeepEqual(e.FoldedChildIDs, []string{childQuiet.ID}) {
+		if e.TodoID == wireids.TodoID(goal.ID) && e.FoldedCount == 1 && reflect.DeepEqual(e.FoldedChildIds, []wireids.TodoID{wireids.TodoID(childQuiet.ID)}) {
 			foundGoalFold = true
 		}
 	}

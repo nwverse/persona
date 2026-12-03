@@ -133,6 +133,7 @@ func TestLarkCLIRiskMissing(t *testing.T) {
 // method goes by its risk level, and one without a level, a help that only looks like a group's, or a lark-cli that
 // cannot run still shows the card. Each command is checked twice: only a level or "no such command" is cached.
 func TestLarkCLIMissingCommandHasNoCard(t *testing.T) {
+	needsLarkGate(t)
 	get := larkHelp(t, "im-messages-get")
 	helps := map[string]string{
 		"im messages get":         get,
@@ -179,8 +180,12 @@ func TestLarkCLIMissingCommandHasNoCard(t *testing.T) {
 				if got := larkCLICalls(t, calls); len(got) != tc.asked {
 					t.Fatalf("lark-cli asked %d times, want %d: %q", len(got), tc.asked, got)
 				}
-				if tc.cards > 0 && !strings.Contains(fh.interactions()[0].Summary, "（lark-cli 没给出风险等级）") {
-					t.Fatalf("card summary = %q", fh.interactions()[0].Summary)
+				if tc.cards > 0 {
+					card := fh.interactions()[0]
+					if card.GatedCommand == nil || card.GatedCommand.Risk != proto.GatedCommandUnknown ||
+						!strings.Contains(card.Summary, "无法确认此命令是否有写操作") || !strings.HasSuffix(card.Summary, tc.command) {
+						t.Fatalf("missing uncertainty or command on card: %+v", card)
+					}
 				}
 			})
 		}

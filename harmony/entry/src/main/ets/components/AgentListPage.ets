@@ -1,44 +1,84 @@
-import { LengthMetrics } from '@kit.ArkUI';
+import { LengthMetrics, SegmentButtonV2ItemOptions } from '@kit.ArkUI';
 import { PhoneGroupingGlyph } from './PhoneGroupingGlyph';
+import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
 import { util } from '@kit.ArkTS';
 import { ClientModel } from '../models/ClientModel';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
-import { AgentWorkspace, AgentWorkspaceGroup, agentGroupingLabels } from '../models/AgentWorkspace';
+import { AgentWorkspace, AgentWorkspaceGroup, agentGroupingLabels, NEEDS_GROUP } from '../models/AgentWorkspace';
 import { ProjectAgent, ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
+import { AgentFamilyLine, FamilyDisclosureButton } from './AgentFamilyLine';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { AgentNeedsYouMark } from './AgentNeedsYouMark';
+import { NeedsYouPulseDot, SessionWorkingDot } from './StatusMotionMarks';
 import { recommendedOptionTitle, interactionToolName } from '../models/InteractionDecision';
 import { agentPaneSource } from '../core/AgentListAdapter';
+import { herdrTabName } from '../core/SessionNaming';
+import { fastTextHash } from '../core/StreamMarkdown';
 import { WorktreeChange } from '../models/WorktreeActions';
 import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
+import { agentFamilySummary, agentRowPreview, runningSubagents } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
+import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
+import { unavailableSessionSources } from '../models/SessionRelations';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { Tokens } from '../design/Tokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { Symbols } from '../design/Symbols';
-import { tr } from '../design/Strings';
+import { ToolGlyph } from '../design/ToolGlyph';
+import { tr, trError } from '../design/Strings';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
+import { Motion } from '../design/Motion';
+import { MotionTokens } from '../core/MotionTokens';
+import { Haptics } from '../platform/Haptics';
+import { nativeLiveView } from '../platform/NativeLiveView';
+import { toastCenter } from '../models/ToastCenter';
+import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersonalAgentSources, shouldShowPersonalAgentsHeading } from '../core/PersonalAgents';
+import { PersonalAgentsSheet } from './PersonalAgentsSheet';
+import {
+  NeedsYouTimeModel,
+  NeedsYouTimePart,
+  NeedsYouTimeStrings,
+  NeedsYouTimeTone,
+  formatNeedsYouTimeLine,
+  interactionNeedsYouTime,
+  sessionNeedsYouTime
+} from '../core/NeedsYouTime';
+import {
+  CloseSpaceTarget,
+  SpaceCloseAgent,
+  SpaceClosePreview,
+  buildCloseSpacePreviewRequest
+} from '../core/CloseSpace';
 
 const QUICK_FILTERS: string[] = ['all', 'needsYou', 'unread', 'working', 'backgroundWaiting', 'feishu', 'terminal'];
-const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_unread', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
-const STATE_LABELS: Record<string, string> = {'pinned': 'agent_group_pinned', 'state/needs': 'needs_you',
+const QUICK_LABELS: Record<string,string> = { 'all':'all', 'needsYou':'needs_you', 'unread':'agent_group_done', 'working':'working', 'backgroundWaiting':'agent_group_background', 'feishu':'agent_source_lark_group', 'terminal':'terminal' };
+const STATE_TOTAL_GROUPS: string[] = ['pinned', NEEDS_GROUP];
+const ROW_TIME_REFRESH_MS: number = 30000;
+const STATE_LABELS: Record<string, string> = {'pinned': 'agent_group_pinned', 'needs': 'needs_you', 'state/needs': 'needs_you',
   'state/unread': 'agent_group_unread', 'state/awaiting': 'agent_group_awaiting', 'state/working': 'working',
   'state/background': 'agent_group_background', 'state/just_finished': 'agent_group_just_finished',
   'state/waiting': 'agent_group_waiting', 'state/muted': 'agent_group_muted',
-  'state/idle': 'agent_group_idle'};
+  'state/idle': 'agent_group_idle', 'state/offline': 'offline', 'state/error': 'agent_group_error', 'state/done': 'agent_group_done'};
 
 @ObservedV2
 class AgentRowPresentation {
   @Trace raw: string = '';
   @Trace lastText: string = '';
+  @Trace rootTitle: string = '';
+  @Trace relativeKind: string = '';
+  @Trace familyKind: string = 'relation_task';
+  @Trace familyCount: number = 0;
+  @Trace familySummary: string = '';
+  @Trace indented: boolean = false;
   @Trace rawStatus: string = '';
   @Trace updatedAt: number = Number.NaN;
   @Trace worktree: string = '';
@@ -47,19 +87,35 @@ class AgentRowPresentation {
   @Trace machineId: string = '';
   @Trace sessionId: string = '';
   @Trace spaceName: string = '';
+  @Trace herdrTabName: string = '';
+  @Trace waitTimeModel: NeedsYouTimeModel | undefined = undefined;
   @Trace recentContent: string = '';
   @Trace provider: string = '';
   @Trace brand: string = '';
   @Trace status: string = '';
+  /** The visible avatar mark from the effective five-phase view; empty for quiet or muted rows. */
+  @Trace tone: string = '';
+  @Trace muted: boolean = false;
+  @Trace subagents: number = 0;
+  @Trace place: string = '';
+  data: Record<string, Object> = {};
   @Trace metadata: string[] = [];
   @Trace selectionKey: string = '';
   @Trace activity: ProjectAgent | undefined = undefined;
   @Trace activitySource: string = '';
   private activityRaw: string = '';
-  prepareActivity(row:ResourceRow): void {
-    if (this.activity && this.activityRaw === row.raw && this.activity.row === row) return;
+  prepareActivity(row: ResourceRow, phase: string, stateLabel: string, reason: string): void {
+    if (this.activity && this.activityRaw === row.raw && this.activity.row === row &&
+      this.activity.stateLabel === stateLabel) return;
     const data = row.data(), source=agentPaneSource(Wire.text(data,'pane_id'));
-    this.activity = new ProjectAgent(row,data);
+    const activity = new ProjectAgent(row, data);
+    activity.state = phase === 'done' ? 'unread' : phase;
+    activity.stateLabel = stateLabel;
+    // The directory row uses these presentation slots for a quiet wait, a question or a just-finished turn.
+    activity.rank = phase === 'working' ? (reason === 'background' ? 4 : 3) :
+      phase === 'done' ? (reason === 'asks' ? 2 : reason === 'just_finished' ? 5 : 1) :
+      phase === 'needs_you' ? 0 : 8;
+    this.activity = activity;
     this.activitySource = source === 'feishu' ? 'agent_source_lark_group' : source === 'terminal' ? 'terminal' : '';
     this.activityRaw = row.raw;
   }
@@ -89,6 +145,59 @@ class BoundAgentGroup {
   constructor(identity: string, key: string, value: AgentWorkspaceGroup) { this.identity = identity; this.key = key; this.value = value; }
 }
 
+// Stable virtual-list entries allow collapsed project headers to be created on demand too.
+class SpaceListLine {
+  readonly kind: string;
+  readonly key: string;
+  readonly group: BoundAgentGroup;
+  readonly row?: BoundAgentRow;
+  constructor(kind: string, key: string, group: BoundAgentGroup, row?: BoundAgentRow) {
+    this.kind = kind; this.key = key; this.group = group; this.row = row;
+  }
+}
+
+class BoundAgentFamily {
+  readonly group: BoundAgentGroup;
+  readonly parent: BoundAgentRow;
+  shown: number;
+  constructor(group: BoundAgentGroup, parent: BoundAgentRow, shown: number) {
+    this.group = group; this.parent = parent; this.shown = shown;
+  }
+}
+
+/** The state mark on an Agent's avatar: Needs you breathes unless Reduce Motion is on. */
+@ComponentV2
+struct AgentStateMark {
+  @Param tone: string = '';
+  @Param breathing: boolean = false;
+  @Local faded: boolean = false;
+
+  @Monitor('breathing') breathingChanged(): void { this.syncBreath(); }
+  private syncBreath(): void {
+    if (this.breathing && !this.faded) {
+      this.getUIContext().animateTo({ duration: Tokens.breath, iterations: -1, playMode: PlayMode.Alternate, curve: Curve.EaseInOut },
+        () => { this.faded = true; });
+    } else if (!this.breathing && this.faded) this.getUIContext().animateTo({ duration: 0 }, () => { this.faded = false; });
+  }
+  private fill(): ResourceColor {
+    if (this.tone === 'needs_you') return Colors.needs;
+    if (this.tone === 'done') return Colors.unread;
+    if (this.tone === 'error') return Colors.danger;
+    return Colors.working;
+  }
+
+  build() {
+    if (this.tone === 'background') {
+      SymbolGlyph(Symbols.waiting).fontSize(String(Tokens.stateMark) + 'vp').fontColor([Colors.working])
+        .width(Tokens.stateMark).height(Tokens.stateMark).backgroundColor(Colors.canvas).borderRadius(Tokens.stateMark / 2)
+    } else {
+      Circle().width(Tokens.stateMark).height(Tokens.stateMark).fill(this.fill())
+        .stroke(Colors.canvas).strokeWidth(Tokens.stateMarkRing)
+        .opacity(this.faded ? Tokens.breathFloor : 1).onAppear(() => this.syncBreath())
+    }
+  }
+}
+
 @ComponentV2
 export struct AgentListPage {
   @Require @Param model: ClientModel;
@@ -107,11 +216,16 @@ export struct AgentListPage {
   @Event onRepositoryOpen: (kind:string,key:string) => void = () => {};
   @Event onRepositoryChanged: (tree:ProjectWorktree,change:WorktreeChange) => void = () => {};
   @Event onSearchMode: (editing: boolean) => void = () => {};
+  @Param dismissSearchRevision: number = 0;
+  @Param closeSpaceDismissRevision: number = 0;
+  @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
   @Param externalSearchControls:boolean = false;
+  private boundFamilies: Set<string> = new Set<string>();
+  private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
   @Local look: DeviceLook = deviceLook;
   @Computed get displayedAgentStyle():string {
@@ -122,8 +236,12 @@ export struct AgentListPage {
     this.workspace.setCompactDisplay(this.displayedAgentStyle==='list');
   }
   @Local groupBindings: BoundAgentGroup[] = [];
+  @Local railBindings: BoundAgentRow[] = [];
   @Local mixedMachines: boolean = false;
   @Local listWidth:number=0;
+  @Local private quickViewportWidth: number = 0;
+  @Local private quickContentWidth: number = 0;
+  @Computed get isCompact(): boolean { return this.environment.isCompactSlab || Tokens.isCompactWidth(this.listWidth); }
   private narrowRow():boolean { return this.listWidth>0 && this.listWidth<252*Math.min(this.environment.fontScale,Tokens.interfaceScaleFor(15)); }
   @Param decisions: AgentDecisionQueue = new AgentDecisionQueue();
   private stopDecisionEvents: (()=>void) | undefined;
@@ -145,13 +263,24 @@ export struct AgentListPage {
   @Local searchOpen: boolean = false;
   @Local searchEditing: boolean = false;
   @Local pageOriginY: number = -1;
+  @Local private pressedChoiceKey: string = '';
   private searchField: SearchController = new SearchController();
+  private quickScroller: Scroller = new Scroller();
   private agentScroller: Scroller = new Scroller();
   private pullY: number = -1;
   private pullX: number = 0;
   private revealedDuringPull: boolean = false;
   private focusSearch: boolean = false;
   private focusTimer: number = -1;
+  @Local mixedHubs: boolean = false;
+  /** Row times read this, so they move on every 30 s while the list is on screen. */
+  @Local clock: number = Date.now();
+  private clockTimer: number = -1;
+  private spaceLineCache: Map<string, SpaceListLine> = new Map();
+  private listMoving: boolean = false;
+  private directoryPending: boolean = false;
+  private bindingsPending: boolean = false;
+  private rowVisibility: Map<string, number> = new Map();
   private rowBindingOwner: Object | undefined;
   private rowBindingScope: string = '';
   private groupBindingSequence: number = 0;
@@ -161,6 +290,18 @@ export struct AgentListPage {
   @Local renameTab: string = '';
   @Local filterSheetOpen: boolean = false;
   @Local filterInset: number = 0;
+  @Local personalAgentCount: number = 0;
+  @Local personalAgentsSheetOpen: boolean = false;
+  @Local private needsTimeNow: number = Date.now();
+  private needsTickTimer: number = -1;
+  @Local private closeSpaceOpen: boolean = false;
+  @Local private closeSpaceTarget: CloseSpaceTarget | null = null;
+  @Local private closeSpacePreview: SpaceClosePreview | null = null;
+  @Local private closeSpaceLoading: boolean = false;
+  @Local private closeSpaceClosing: boolean = false;
+  @Local private closeSpaceError: string = '';
+  private closeSpaceEpoch: number = 0;
+  private personalAgentSerial: number = 0;
   private filterReady: boolean = false;
   private filterNodeId: string = 'agents.filters.' + util.generateRandomUUID();
 
@@ -172,23 +313,48 @@ export struct AgentListPage {
   }
 
   aboutToAppear(): void {
+    this.rememberSelectedMachine();
     this.workspace.setCompactDisplay(this.displayedAgentStyle==='list');
     this.stopDecisionEvents=this.model.observeEvents((_payload:string, type:string) => {
       if (['interaction','interactions','interaction_resolved'].includes(type)) this.reloadDecisions();
       if (['todo','assistant_feed'].includes(type) && ['todo','direction'].includes(this.workspace.groupingMode)) this.refreshGroupingSupport();
     });
-    this.reloadDecisions(); this.syncRowBindings(); if (this.active) this.activateWorkspace(); }
-  aboutToDisappear(): void { if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+    this.reloadDecisions(); this.syncRowBindings(); if (this.rail) this.syncRailBindings(); if (this.active) { this.activateWorkspace(); this.startClock(); }
+    this.refreshPersonalAgents().catch(() => undefined);
+    this.needsTimeNow = Date.now();
+    if (this.needsTickTimer === -1) {
+      this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    }
+  }
+  aboutToDisappear(): void { if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
-  @Monitor('active') visibleChanged(): void { if (this.active) this.reloadDecisions(); else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
+  private startClock(): void {
+    this.clock = Date.now();
+    if (this.clockTimer === -1) this.clockTimer = setInterval(() => { this.clock = Date.now(); }, ROW_TIME_REFRESH_MS);
+  }
+  private stopClock(): void { if (this.clockTimer !== -1) { clearInterval(this.clockTimer); this.clockTimer = -1; } }
+
+  @Monitor('active') visibleChanged(): void { if (!this.active) { this.listMoving=false; this.directoryPending=false; this.bindingsPending=false; } if (this.active) this.startClock(); else this.stopClock(); if (this.active) { this.reloadDecisions(); this.refreshPersonalAgents().catch(() => undefined); } else this.retireDecisions(); if (!this.active) { this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); } else this.activateWorkspace(); }
   @Monitor('model.forgottenEpoch') forgottenChanged(): void { this.retireDecisions(); this.reloadDecisions(); this.workspace.forgetHub(this.model.forgottenProfile); if (this.editingRow?.group === this.model.forgottenProfile) { this.editorOpen = false; this.editingRow = undefined; this.editingAdmission = undefined; } }
-  @Monitor('model.profile') profileChanged(): void { this.taskGrouping.clear(); this.retireDecisions(); this.reloadDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.editingAdmission = undefined; this.syncRowBindings(); if (!this.active) return; this.activateWorkspace(); }
+  @Monitor('model.profile') profileChanged(): void { this.taskGrouping.clear(); this.retireDecisions(); this.reloadDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.personalAgentsSheetOpen = false; this.personalAgentCount = 0; this.editingAdmission = undefined; this.syncRowBindings(); if (!this.active) return; this.activateWorkspace(); this.refreshPersonalAgents().catch(() => undefined); }
   @Monitor('selectedRow') externalSelectionChanged(): void { this.workspace.selectExternal(this.selectedRow); }
-  @Monitor('model.directorySessions', 'model.directoryReady') directoryChanged(): void { if (!this.active) return; this.reloadDecisions(); this.workspace.update(this.model, this.readingDetail); this.workspace.selectExternal(this.selectedRow); }
-  @Monitor('model.sessionsReady') catalogChanged(): void { if (!this.active) return; this.workspace.update(this.model, this.readingDetail); }
-  @Monitor('model.sessions') sessionsChanged(): void { if (!this.active) return; this.workspace.update(this.model, this.readingDetail); }
-  @Monitor('model.selected') selectionChanged(): void { if (!this.active) return; this.workspace.update(this.model, this.readingDetail); }
-  @Monitor('model.machines') machinesChanged(): void { if (!this.active) return; this.workspace.update(this.model, this.readingDetail); }
+  @Monitor('model.directorySessions', 'model.directoryReady') directoryChanged(): void { if (this.active && !this.listMoving) this.reloadDecisions(); }
+  @Computed get machineRosterKey(): string {
+    // Ignore metrics and last_seen updates. A reachability change also invalidates cached child activity.
+    const machines = this.model.directoryReady ? this.model.directoryMachines : this.model.machines;
+    return JSON.stringify([machines.map((row: ResourceRow) => [row.group, row.manager, row.id, row.title, row.state]),
+      unavailableSessionSources(this.model.directoryOwners())]);
+  }
+  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey')
+  catalogChanged(): void {
+    if (!this.active) return;
+    if (this.listMoving) { this.directoryPending = true; return; }
+    this.workspace.update(this.model, this.readingDetail);
+    this.workspace.selectExternal(this.selectedRow);
+  }
+  @Monitor('model.selected') selectionChanged(): void {
+    if (this.active && this.workspace.isBoundTo(this.model)) this.workspace.syncSelected(this.model);
+  }
   @Monitor('model.features') featuresChanged(): void {
     if (!this.active) return; this.workspace.update(this.model, this.readingDetail);
     this.refreshGroupingSupport();
@@ -196,10 +362,68 @@ export struct AgentListPage {
   }
   @Monitor('model.connected') connectionChanged(): void {
     this.reloadDecisions(); if (!this.active) return; this.workspace.update(this.model, this.readingDetail);
-    if (this.model.connected) { this.refreshGroupingSupport(); this.workspace.refresh(this.model).catch(() => undefined); }
+    if (this.model.connected) { this.refreshGroupingSupport(); this.workspace.refresh(this.model).catch(() => undefined); this.refreshPersonalAgents().catch(() => undefined); }
   }
-  @Monitor('workspace.groups', 'workspace.groupingMode') rowsChanged(): void { this.syncRowBindings(); }
+  @Monitor('workspace.groups', 'workspace.groupingMode') rowsChanged(): void {
+    if (!this.active) return;
+    if (this.listMoving) this.bindingsPending = true;
+    else this.syncRowBindings();
+  }
+  private finishListScroll(): void {
+    this.listMoving = false;
+    const directory = this.directoryPending, bindings = this.bindingsPending;
+    this.directoryPending = false; this.bindingsPending = false;
+    if (!this.active) return;
+    if (directory) { this.reloadDecisions(); this.catalogChanged(); }
+    else if (bindings) this.syncRowBindings();
+  }
+  @Monitor('rail', 'groupBindings', 'workspace.unpinnedRows') railBindingsChanged(): void { this.syncRailBindings(); }
   @Monitor('readingDetail') detailChanged(): void { this.workspace.setReadingDetail(this.readingDetail); }
+  @Monitor('dismissSearchRevision') dismissSearchRequested(): void {
+    this.focusSearch = false;
+    this.searchField.stopEditing();
+    this.workspace.setSearch('');
+    this.searchOpen = false;
+    this.setSearchEditing(false);
+  }
+
+  private syncRailBindings(): void {
+    if (!this.rail) {
+      if (this.railBindings.length) this.railBindings = [];
+      return;
+    }
+    const result: BoundAgentRow[] = [];
+    const seen = new Set<string>();
+    const groupSet = new Set<BoundAgentRow>();
+    for (const group of this.groupBindings) {
+      for (const rowBinding of group.rows) {
+        groupSet.add(rowBinding);
+        const key = rowBinding.bound.value.key();
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(rowBinding);
+        }
+      }
+    }
+    const extraRows: ResourceRow[] = [];
+    const unpinned = this.workspace.unpinnedRows || [];
+    for (const row of unpinned) {
+      if (row.kind !== 'session') continue;
+      const key = row.key();
+      if (!seen.has(key)) {
+        seen.add(key);
+        extraRows.push(row);
+      }
+    }
+    if (extraRows.length) {
+      const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
+      const prior = this.railBindings.filter((item: BoundAgentRow) => !groupSet.has(item));
+      const bound = reconcileBoundRows(prior.map((item: BoundAgentRow) => item.bound), extraRows,
+        (row: ResourceRow) => row.key(), this.model, this.model, scope, scope);
+      for (const item of this.bindAgentRows(prior, bound, true)) result.push(item);
+    }
+    this.railBindings = result;
+  }
 
   private refreshGroupingSupport(): void {
     if (!this.active) return;
@@ -225,8 +449,51 @@ export struct AgentListPage {
     }).catch(() => undefined);
   }
 
+  // A disclosure changes membership inside existing groups. Directory/owner changes still use the full bind.
+  @Monitor('workspace.expandedFamilies') familyDisclosureChanged(): void { if (this.active) this.syncFamilyBindings(); }
+  private syncFamilyBindings(): void {
+    const open = this.workspace.expandedFamilies;
+    const changed: string[] = [];
+    for (const key of open) if (!this.boundFamilies.has(key)) changed.push(key);
+    for (const key of this.boundFamilies) if (!open.has(key)) changed.push(key);
+    this.boundFamilies = open;
+    let changedGroup = false;
+    const scope = this.rowBindingScope;
+    const newTaskRows: ResourceRow[] = [];
+    for (const key of changed) {
+      for (const family of this.familyGroups.get(key) || []) {
+        const group = family.group, parent = family.parent, index = group.rows.indexOf(parent);
+        if (index < 0) continue;
+        const children = this.workspace.expandedChildren(parent.bound.value);
+        const bound = reconcileBoundRows([], children, (row: ResourceRow) => row.key(), undefined, this.model, '', scope);
+        const added = this.bindAgentRows([], bound, true);
+        const atEnd = index + 1 + family.shown === group.rows.length;
+        parent.last = atEnd && !added.length;
+        added.forEach((item: BoundAgentRow, i: number) => {
+          item.first = false; item.last = atEnd && i === added.length - 1;
+        });
+        group.rows = group.rows.slice(0,index + 1).concat(added,group.rows.slice(index + 1 + family.shown));
+        family.shown = added.length;
+        changedGroup = true;
+      }
+      const task = this.taskRowsByKey.get(key);
+      if (task && open.has(key)) {
+        for (const child of this.workspace.expandedChildren(task.bound.value)) {
+          if (!this.taskRowsByKey.has(child.key())) newTaskRows.push(child);
+        }
+      }
+    }
+    if (newTaskRows.length) {
+      const rows = reconcileBoundRows([], newTaskRows, (row: ResourceRow) => row.key(), this.model, this.model, scope, scope);
+      for (const item of this.bindAgentRows([], rows, true)) this.taskRowsByKey.set(item.bound.value.key(), item);
+    }
+    if (changedGroup && this.rail) this.syncRailBindings();
+  }
+
   private syncRowBindings(): void {
-    this.mixedMachines = new Set(this.workspace.visibleRows().map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
+    const visible = this.workspace.visibleRows();
+    this.mixedMachines = new Set(visible.map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
+    this.mixedHubs = new Set(visible.map((row: ResourceRow) => row.group)).size > 1;
     const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
     const sameOwnerScope = this.rowBindingOwner === this.model && this.rowBindingScope === scope;
     const previous = sameOwnerScope ? this.groupBindings : [];
@@ -238,6 +505,7 @@ export struct AgentListPage {
     });
     const occurrences = new Map<string, number>(), next: BoundAgentGroup[] = [];
     this.workspace.groups.forEach((group: AgentWorkspaceGroup) => {
+      const displayed = this.workspace.displayRows(group);
       const occurrence = occurrences.get(group.id) || 0;
       occurrences.set(group.id, occurrence + 1);
       const identity = JSON.stringify([group.id, occurrence]);
@@ -246,21 +514,35 @@ export struct AgentListPage {
       let binding: BoundAgentGroup;
       if (existing) {
         binding = existing; binding.value = group;
-        const groupRows = reconcileBoundRows(binding.rows.map((rowBinding: BoundAgentRow) => rowBinding.bound), group.rows,
+        const groupRows = reconcileBoundRows(binding.rows.map((rowBinding: BoundAgentRow) => rowBinding.bound), displayed,
           (row: ResourceRow) => row.key(), this.model, this.model, scope, scope);
         binding.rows = this.bindAgentRows(binding.rows, groupRows, true);
       } else {
         this.groupBindingSequence++;
         binding = new BoundAgentGroup(identity, 'agent-group-binding.' + String(this.groupBindingSequence), group);
-        const groupRows = reconcileBoundRows([], group.rows, (row: ResourceRow) => row.key(), undefined, this.model, '', scope);
+        const groupRows = reconcileBoundRows([], displayed, (row: ResourceRow) => row.key(), undefined, this.model, '', scope);
         binding.rows = this.bindAgentRows([], groupRows, true);
       }
       next.push(binding);
     });
+    this.familyGroups = new Map();
+    for (const group of next) {
+      if (group.value.id === 'state/needs' && this.workspace.groupingMode !== 'state') continue;
+      for (const item of group.rows) {
+        if (!item.presentation.familySummary) continue;
+        const key = item.bound.value.key();
+        const matches = this.familyGroups.get(key);
+        const family = new BoundAgentFamily(group, item, this.workspace.expandedChildren(item.bound.value).length);
+        if (matches) matches.push(family);
+        else this.familyGroups.set(key, [family]);
+      }
+    }
+    this.boundFamilies = this.workspace.expandedFamilies;
     this.groupBindings = next;
     if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
       const prior = sameOwnerScope ? Array.from(this.taskRowsByKey.values()) : [];
-      const taskRows = reconcileBoundRows(prior.map((binding:BoundAgentRow)=>binding.bound),this.workspace.unpinnedRows,
+      const sessions = this.workspace.unpinnedRows.flatMap((row: ResourceRow): ResourceRow[] => [row, ...this.workspace.expandedChildren(row)]);
+      const taskRows = reconcileBoundRows(prior.map((binding:BoundAgentRow)=>binding.bound),sessions,
         (row:ResourceRow)=>row.key(),sameOwnerScope ? this.model : undefined,this.model,scope,scope);
       const mapped = new Map<string,BoundAgentRow>();
       for (const binding of this.bindAgentRows(prior,taskRows,true)) mapped.set(binding.bound.value.key(),binding);
@@ -287,15 +569,19 @@ export struct AgentListPage {
   private updateAgentRowPresentation(presentation: AgentRowPresentation, row: ResourceRow): void {
     if (presentation.raw !== row.raw) {
       const data = Wire.parse(row.raw);
-      presentation.raw = row.raw;
+      presentation.raw = row.raw; presentation.data = data;
       presentation.lastText = Wire.text(data, 'last_text');
       const agent = (Wire.text(data, 'agent') || Wire.text(data, 'agent_type')).toLowerCase();
       const label = Wire.text(data, 'agent_label') || Wire.text(data, 'launcher');
+      const sourceKind = Wire.text(data, 'source_kind').toLowerCase();
       const known = agent || label.toLowerCase();
-      presentation.brand = known === 'codex' || known === 'openai' ? 'codex' :
-        (known === 'claude' || known === 'claude-code' || known === 'claude code' ? 'claude' : '');
+      presentation.brand = sourceKind === 'codex_app_server' || sourceKind === 'codex_history' ||
+        known.includes('codex') || known.includes('openai') ? 'codex' :
+        (known.includes('claude') ? 'claude' : '');
       presentation.provider = label || (presentation.brand === 'codex' ? 'Codex' : presentation.brand === 'claude' ? 'Claude' : agent);
       presentation.rawStatus = Wire.text(data, 'status');
+      // The source kind wins over the agent field; only a record with no agent, label or source kind defaults to Claude.
+      if (!presentation.brand && !known && !sourceKind) presentation.brand = 'claude';
       presentation.updatedAt = Date.parse(Wire.text(data, 'updated_at'));
       presentation.worktree = Wire.text(data, 'worktree');
       presentation.repositoryRoot = Wire.text(data, 'repo_root');
@@ -303,32 +589,92 @@ export struct AgentListPage {
       presentation.machineId = Wire.text(data, 'machine_id');
       presentation.sessionId = Wire.text(data, 'session_id');
       presentation.spaceName = Wire.text(data, 'space_name');
+      presentation.herdrTabName = herdrTabName(data);
+      presentation.waitTimeModel = sessionNeedsYouTime(data);
     }
-    if (this.compactRoot && !this.rail || this.workspace?.groupingMode === 'app' || this.workspace?.groupingMode === 'recent') presentation.prepareActivity(row);
-    const state = row.state || presentation.rawStatus;
-    const content = presentation.lastText || row.detail;
+    const root = this.workspace.relations.root(row), kids = this.workspace.foldedChildren(row);
+    presentation.rootTitle = root ? ((this.model.directoryOwnerFor(root)?.useHerdrTabName ?? this.model.useHerdrTabName) ? herdrTabName(root.data()) : '') || root.title || tr('agent_untitled') : '';
+    presentation.relativeKind = root ? this.workspace.relations.kind(row) : '';
+    presentation.indented = !!root && !this.workspace.isPinned(row);
+    presentation.familySummary = '';
+    presentation.familyCount = kids.length;
+    if (kids.length) {
+      const sides = kids.filter(child => this.workspace.relations.kind(child) === 'side').length;
+      presentation.familyKind = !sides ? 'relation_task' : sides === kids.length ? 'relation_side' : 'relation_related';
+      const needs = kids.filter(child => viewPhase(this.workspace.sessionDisplayView(child)) === 'needs_you').length;
+      const running = kids.filter(child => viewPhase(this.workspace.sessionDisplayView(child)) === 'working').length;
+      presentation.familySummary = agentFamilySummary(sides, kids.length - sides, needs, running, tr);
+    }
+    // A folded family also shows the state of its children, as the core sorts it and the Needs you section lists it.
+    const view = this.workspace.familyView(row);
+    const phase = viewPhase(view);
+    const state = viewStatusKey(view);
+    if (this.compactRoot && !this.rail || this.workspace?.groupingMode === 'app' || this.workspace?.groupingMode === 'recent') {
+      presentation.prepareActivity(row, phase, state, viewReason(view));
+    }
+    const muted = this.workspace.isMuted(row);
+    const content = agentRowPreview(presentation.data, viewReason(view) === 'asks' ? 'idle' : phase, muted, Date.now(), tr) || row.detail;
     const machineId = row.machine || presentation.machineId;
     const sessionId = row.session || presentation.sessionId || row.id;
     const path = row.path || presentation.worktree || presentation.repositoryRoot || presentation.cwd;
     const owner = this.model.directoryOwnerFor(row);
     const machine = machineId ? owner?.machineName(machineId) || machineId : '';
-    const identity = [this.model.groupName(row), row.manager].filter((value: string) => !!value).join(' · ');
+    // The Hub name, never its manager ID: primary screens show names (DESIGN_SYSTEM 5.6).
+    const hub = this.model.groupName(row);
     const shortPath = path ? this.model.shortPath(path) : '';
     presentation.status = state;
+    presentation.muted = muted;
+    presentation.tone = phase === 'needs_you' || phase === 'error' ? phase : muted || phase === 'idle' ? '' :
+      phase === 'working' && viewReason(view) === 'background' ? 'background' : phase;
+    presentation.subagents = runningSubagents(presentation.data);
     presentation.recentContent = content;
-    presentation.metadata = [identity, machine, shortPath, state, content];
+    presentation.place = [this.mixedHubs ? hub : '', machine].filter((value: string) => !!value).join(' · ');
+    const previous = presentation.metadata;
+    if (previous[0] !== hub || previous[1] !== machine || previous[2] !== shortPath || previous[3] !== state || previous[4] !== content) {
+      presentation.metadata = [hub, machine, shortPath, state, content];
+    }
     presentation.selectionKey = JSON.stringify(row.group ? [row.group, row.kind, row.manager, machineId, sessionId] : [row.kind, row.manager, machineId, sessionId]);
   }
+
+  /** All, the states that have agents now, and the chosen one while it empties so it can be left (as iOS). */
+
+
+  /** Folding a group, a family or the idle rows taps, as iOS. */
+  private toggleGroup(id: string): void { Haptics.tap(); this.workspace.toggleFold(id); }
+  private toggleFamilyRow(row: ResourceRow): void { Haptics.tap(); this.workspace.toggleFamily(row); }
+  private toggleIdle(id: string): void { Haptics.tap(); if (id === 'state/idle') this.workspace.toggleFold(id); else this.workspace.toggleIdleRows(id); }
+  private foldAll(fold: boolean): void {
+    if (!this.workspace.canFoldAll(fold, this.taskSections)) return;
+    Haptics.tap(); this.workspace.foldAll(fold, this.taskSections); this.filterSheetOpen = false;
+  }
+
+  /** Interrupt from the row menu (iOS), no confirmation: the turn stops and the session waits for the next message. */
+  private interruptRow(row: ResourceRow): void {
+    this.workspace.interrupt(row).then((done: boolean) => { if (done) Haptics.tap(); }).catch(() => undefined);
+  }
+
+
 
   private machineOptions(): ResourceRow[] {
     return (this.model.directoryReady ? this.model.directoryMachines : this.model.machines)
       .filter((row: ResourceRow) => this.workspace.includesHub(row.group));
   }
 
+  @Computed get selectedMachineName(): string {
+    const key = this.workspace.machineFilter;
+    if (!key) return '';
+    const row = this.machineOptions().find((item: ResourceRow) =>
+      this.workspace.machineIdentity(item) === key || item.id === key);
+    return row && row.title && row.title !== row.id ? row.title : '';
+  }
+
+  @Monitor('selectedMachineName','workspace.machineFilter') rememberSelectedMachine(): void {
+    this.workspace.rememberMachineName(this.workspace.machineFilter,this.selectedMachineName);
+  }
+
   private machineLabel(): string {
     if (!this.workspace.machineFilter) return tr('agent_filter_all_machines');
-    const row = this.machineOptions().find((item: ResourceRow) => this.workspace.machineIdentity(item) === this.workspace.machineFilter || item.id === this.workspace.machineFilter);
-    return row?.title || this.workspace.machineFilter;
+    return this.selectedMachineName || this.workspace.machineFilterName || tr('machine');
   }
 
   private machineIndex(): number {
@@ -340,13 +686,14 @@ export struct AgentListPage {
 
   private machineSelectOptions(): SelectOption[] {
     const options: SelectOption[] = [{ value: tr('agent_filter_all_machines') }];
-    this.machineOptions().forEach((row: ResourceRow) => options.push({ value: [this.model.groupName(row), row.manager, row.title || row.id].filter((value: string) => !!value).join(' · ') }));
+    const hubs = new Set(this.machineOptions().map((row: ResourceRow) => row.group)).size > 1;
+    this.machineOptions().forEach((row: ResourceRow) => options.push({ value: [hubs ? this.model.groupName(row) : '', row.title && row.title !== row.id ? row.title : tr('machine')].filter((value: string) => !!value).join(' · ') }));
     return options;
   }
 
   private selectMachine(index: number): void {
     const machine = index > 0 ? this.machineOptions()[index - 1] : undefined;
-    this.workspace.setMachineFilter(machine ? this.workspace.machineIdentity(machine) : '').catch(() => undefined);
+    this.workspace.setMachineFilter(machine ? this.workspace.machineIdentity(machine) : '', machine && machine.title !== machine.id ? machine.title : '').catch(() => undefined);
   }
 
   @Computed get availableGroupings(): string[] {
@@ -405,12 +752,153 @@ export struct AgentListPage {
       } } });
   }
 
+  private needsTimeStrings(): NeedsYouTimeStrings {
+    return {
+      justNow: tr('agent_time_just_now'),
+      minutesAgo: tr('needs_time_minutes_ago'),
+      hoursAgo: tr('needs_time_hours_ago'),
+      askedPrefix: tr('needs_time_asked'),
+      dueAt: tr('needs_time_due'),
+      leftUnderMin: tr('needs_time_left_under_min'),
+      leftSpan: tr('needs_time_left_span'),
+      justOverdue: tr('needs_time_just_overdue'),
+      overdueSpan: tr('needs_time_overdue_span'),
+      stillWaiting: tr('needs_time_still_waiting'),
+      unitMinutes: tr('needs_time_unit_minutes'),
+      unitHours: tr('needs_time_unit_hours'),
+      unitDays: tr('needs_time_unit_days')
+    };
+  }
+
+  private cardWaitLine(card: AgentDecisionCard, presentation: AgentRowPresentation): NeedsYouTimePart {
+    const model = interactionNeedsYouTime(Wire.parse(card.request.raw)) || presentation.waitTimeModel;
+    return formatNeedsYouTimeLine(model, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private rowWaitLine(presentation: AgentRowPresentation): NeedsYouTimePart {
+    if (presentation.tone !== 'needs_you') {
+      const empty: NeedsYouTimePart = { text: '', tone: 'normal' };
+      return empty;
+    }
+    return formatNeedsYouTimeLine(presentation.waitTimeModel, this.needsTimeNow, this.needsTimeStrings());
+  }
+
+  private waitTint(tone: NeedsYouTimeTone): ResourceColor {
+    if (tone === 'overdue') return Colors.danger;
+    if (tone === 'soon') return Colors.working;
+    return Colors.secondary;
+  }
+
+  @Monitor('closeSpaceDismissRevision')
+  dismissCloseSpaceRequested(): void {
+    if (this.closeSpaceOpen && !this.closeSpaceClosing) {
+      this.closeSpaceOpen = false;
+      this.onCloseSpaceOpenChange(false);
+    }
+  }
+
+  private setCloseSpaceOpen(open: boolean): void {
+    this.closeSpaceOpen = open;
+    this.onCloseSpaceOpenChange(open);
+  }
+
+  private openCloseSpace(row: ResourceRow): void {
+    const target = this.workspace.closeSpaceTargetForRow(row);
+    if (!target) return;
+    this.closeSpaceTarget = target;
+    this.closeSpacePreview = null;
+    this.closeSpaceError = '';
+    this.closeSpaceLoading = true;
+    this.closeSpaceClosing = false;
+    this.setCloseSpaceOpen(true);
+    void this.loadCloseSpacePreview(target);
+  }
+
+  private async loadCloseSpacePreview(target: CloseSpaceTarget): Promise<void> {
+    const epoch = ++this.closeSpaceEpoch;
+    this.closeSpaceLoading = true;
+    this.closeSpaceError = '';
+    try {
+      const preview = await this.workspace.previewCloseSpace(target);
+      if (epoch !== this.closeSpaceEpoch || !this.closeSpaceOpen) return;
+      this.closeSpacePreview = preview;
+    } catch (error) {
+      if (epoch !== this.closeSpaceEpoch || !this.closeSpaceOpen) return;
+      this.closeSpaceError = error instanceof Error ? error.message : 'failed';
+    } finally {
+      if (epoch === this.closeSpaceEpoch) this.closeSpaceLoading = false;
+    }
+  }
+
+  private async confirmCloseSpaceAction(): Promise<void> {
+    const target = this.closeSpaceTarget;
+    const preview = this.closeSpacePreview;
+    if (!target || !preview || !preview.ready || !preview.token || this.closeSpaceClosing) return;
+    const epoch = ++this.closeSpaceEpoch;
+    this.closeSpaceClosing = true;
+    try {
+      const done = await this.workspace.confirmCloseSpace(target, preview.token);
+      if (epoch !== this.closeSpaceEpoch) return;
+      this.setCloseSpaceOpen(false);
+      this.closeSpaceTarget = null;
+      this.closeSpacePreview = null;
+      Haptics.success();
+      const message = tr('close_space_done');
+      if (done.undoToken) {
+        const undoTok = done.undoToken;
+        toastCenter.success(message, tr('undo'), () => {
+          void this.undoCloseSpaceAction(target, undoTok);
+        });
+      } else {
+        toastCenter.success(message);
+      }
+    } catch (error) {
+      if (epoch !== this.closeSpaceEpoch) return;
+      Haptics.error();
+      this.closeSpaceError = error instanceof Error ? error.message : 'failed';
+    } finally {
+      if (epoch === this.closeSpaceEpoch) this.closeSpaceClosing = false;
+    }
+  }
+
+  private async undoCloseSpaceAction(target: CloseSpaceTarget, undoToken: string): Promise<void> {
+    try {
+      const undone = await this.workspace.undoCloseSpace(target, undoToken);
+      if (undone.failed.length > 0) {
+        toastCenter.error(tr('close_space_undone_partly'));
+      } else {
+        toastCenter.success(tr('close_space_undone').replace('{count}', String(undone.restored.length)));
+      }
+    } catch (error) {
+      toastCenter.error(trError(error instanceof Error ? error.message : 'failed'));
+    }
+  }
+
+  private closeSpaceAgentOutcomeLabel(agent: SpaceCloseAgent): string {
+    if (agent.outcome === 'close') return tr('close_space_agent_closes');
+    if (agent.outcome === 'archive') return tr('close_space_agent_archives');
+    if (agent.outcome === 'gone') return tr('close_space_agent_gone');
+    return agent.reason || tr('close_space_agent_stays');
+  }
+
+  private async triggerAutoRename(row: ResourceRow): Promise<void> {
+    const label = row.title || tr('agent_untitled');
+    const err = await this.model.autoRenameAgent(row);
+    if (err && this.active) {
+      Haptics.error();
+      toastCenter.error(trError(err) + ' · ' + label);
+    }
+  }
+
   @Builder rowMenu(binding:BoundAgentRow) { this.sessionMenu(binding.bound.value,binding.presentation.spaceName) }
   @Builder sessionMenu(row:ResourceRow,spaceName:string) {
     Menu() {
       MenuItem({ content: tr(this.workspace.isPinned(row) ? 'agent_unpin' : 'agent_pin') })
         .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
         .onClick(() => this.workspace.togglePin(row).catch(() => undefined))
+      if (this.workspace.canInterrupt(row)) {
+        MenuItem({ content: tr('agent_interrupt') }).enabled(!this.workspace.busy).onClick(() => this.interruptRow(row))
+      }
       MenuItem({ content: tr(this.workspace.isMuted(row) ? 'unmute' : 'mute') })
         .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
         .onClick(() => this.workspace.toggleMute(row).catch(() => undefined))
@@ -426,8 +914,16 @@ export struct AgentListPage {
         .enabled(!this.workspace.busy).onClick(() => this.workspace.markSeen(row).catch(() => undefined))
       if (this.workspace.canRename(row)) MenuItem({ content: tr('rename') }).enabled(!this.workspace.busy)
         .onClick(() => this.openRename(row))
+      if (this.model.canAutoRenameAgent(row)) {
+        MenuItem({ content: tr('agent_auto_rename') })
+          .enabled(!this.workspace.busy && !this.model.isAutoRenamingRow(row))
+          .onClick(() => { void this.triggerAutoRename(row); })
+          .id('agents.menu.autoname')
+      }
       if (this.workspace.canClose(row)) MenuItem({ content: tr('close') }).enabled(!this.workspace.busy)
         .onClick(() => this.confirmClose(row))
+      if (this.workspace.closeSpaceTargetForRow(row) !== null) MenuItem({ content: tr('close_space_menu') }).enabled(!this.workspace.busy)
+        .onClick(() => this.openCloseSpace(row)).id('agents.menu.close_space')
       if (this.workspace.canDelete(row)) MenuItem({ content: tr('delete') }).enabled(!this.workspace.busy)
         .onClick(() => this.confirmDelete(row))
     }
@@ -438,71 +934,73 @@ export struct AgentListPage {
     return tr(STATE_LABELS[group.id] || '') || group.machineName;
   }
   private appCountKeys(group:AgentWorkspaceGroup):string[] {
-    return ['needs_you','working','unread','backgroundWaiting','idle'].filter((key:string)=>Wire.number(group.stateCounts,key)>0);
+    return ['needs_you','error','working','unread','backgroundWaiting','idle'].filter((key:string)=>Wire.number(group.stateCounts,key)>0);
   }
   private appCountColor(key:string):ResourceColor {
-    return key === 'needs_you' ? Colors.needs : key === 'working' || key === 'backgroundWaiting' ? Colors.working : key === 'unread' ? Colors.unread : Colors.tertiary;
+    return key === 'needs_you' ? Colors.needs : key === 'error' ? Colors.danger : key === 'working' || key === 'backgroundWaiting' ? Colors.working : key === 'unread' ? Colors.unread : Colors.tertiary;
   }
   private appCountLabel(group:AgentWorkspaceGroup,key:string):string {
-    const name = key === 'unread' ? 'agent_group_unread' : key === 'backgroundWaiting' ? 'agent_group_background' : key;
+    const name = key === 'error' ? 'agent_group_error' : key === 'unread' ? 'agent_group_done' : key === 'backgroundWaiting' ? 'agent_group_background' : key;
     return String(Wire.number(group.stateCounts,key)) + ' ' + tr(name);
   }
   @Builder activityMark(group:AgentWorkspaceGroup) {
     if (group.id === 'app/desktop/claude code') Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
     else if (group.id === 'app/desktop/codex') Image($r('app.media.project_agent_openai')).width(18).height(18).objectFit(ImageFit.Contain).fillColor(Colors.ink)
-    else if (group.id.startsWith('app/desktop/') && group.presentation!=='app-project') Text(group.machineName.slice(0,1).toUpperCase()).fontSize(15).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
+    else if (group.id.startsWith('app/desktop/') && group.presentation!=='app-project') Text(group.machineName.slice(0,1).toUpperCase()).fontSize('15vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink)
     else if (group.presentation === 'app-project') SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary])
     else if (group.id === 'app/other') SymbolGlyph(Symbols.agents).fontSize('16vp').fontColor([Colors.secondary])
-    else Text('›_').fontSize('11vp').fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+    else Text('›_').fontSize('11vp').minFontScale(1).maxFontScale(1).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
       .width(18).height(14).textAlign(TextAlign.Center).border({width:1,color:Colors.secondary,radius:3}).accessibilityLevel('no')
   }
   @Builder needsYouHeader(binding:BoundAgentGroup) {
     Button({type:ButtonType.Normal}) {
       Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('sectionHeader', this.isCompact)).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
           .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_section_ink') : Colors.secondary)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         if (binding.value.totalRowCount>0) {
-          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(13)
-            .maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
+          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
             .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_ink') : Colors.needs)
-            .padding({left:6,right:6}).height(PhoneStyle.formSize(18.33,25.67,this.environment.fontScale))
-            .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale)})
+            .padding({left:6,right:6,top:2,bottom:2})
+            .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale),minHeight:PhoneStyle.formSize(18.33,25.67,this.environment.fontScale)})
             .backgroundColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_fill') : Colors.control)
-            .borderRadius(20)
+            .borderRadius(Tokens.radiusCapsule)
         }
         Blank().layoutWeight(1)
         if (binding.value.folded) SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontColor([Colors.tertiary])
       }.width('100%').padding({left:20,right:20})
-    }.width('100%').height(PhoneStyle.formSize(40.33,47.67,this.environment.fontScale)).padding(0).backgroundColor(Color.Transparent)
+    }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.33,47.67,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(this.groupTitle(binding.value)+' · '+String(binding.value.totalRowCount)+' · '+tr(binding.value.folded?'agent_expand':'agent_collapse'))
       .responseRegion([{x:0,y:-2,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
-      .onClick(()=>this.workspace.toggleFold(binding.value.id)).id('agents.group.toggle.'+binding.value.id)
+      .onClick(()=>this.toggleGroup(binding.value.id)).id('agents.group.toggle.'+binding.value.id)
   }
 
   @Builder groupHeader(binding: BoundAgentGroup) {
     if (binding.value.presentation) Column() {
       if (binding.value.presentation === 'recent') Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(600).fontColor(Colors.secondary)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.secondary)
         this.activityTotal(binding.value.totalRowCount)
       }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.3,48,this.environment.fontScale)})
         .padding({left:20,right:20}).accessibilityGroup(true).id('agents.recent.heading')
       else Button({type:ButtonType.Normal}) {
         Row({space:6}) {
           this.activityMark(binding.value)
-          Text(this.groupTitle(binding.value)).fontSize(binding.value.presentation==='app-project' ? 15 : 13)
-            .maxFontScale(Tokens.interfaceScaleFor(binding.value.presentation==='app-project' ? 15 : 13))
+          Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader', this.isCompact))
+            .minFontScale(Tokens.typeMinScale(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader'))
+            .maxFontScale(Tokens.typeMaxScale(binding.value.presentation==='app-project' ? 'secondary' : 'sectionHeader'))
             .fontWeight(600).fontColor(Colors.secondary).flexShrink(1).maxLines(2)
-          if (binding.value.subtitle) Text(binding.value.subtitle).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.tertiary).maxLines(1)
+          if (binding.value.subtitle) Text(binding.value.subtitle).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.tertiary).maxLines(1)
           Blank().layoutWeight(1)
           ForEach(this.appCountKeys(binding.value),(key:string)=>{
             Row({space:4}) {
               Circle().width(6).height(6).fill(this.appCountColor(key))
-              Text(String(Wire.number(binding.value.stateCounts,key))).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(600).fontColor(Colors.secondary)
+              Text(String(Wire.number(binding.value.stateCounts,key))).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.secondary)
             }.accessibilityGroup(true).accessibilityText(this.appCountLabel(binding.value,key)).id('agents.app.count.'+key)
           },(key:string)=>key)
           this.activityTotal(binding.value.totalRowCount)
-          SymbolGlyph(binding.value.folded ? Symbols.expand : Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
+          SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
+            .rotate({angle:binding.value.folded ? -90 : 0}).animation(Motion.state(this.environment.reduceMotion))
         }.width('100%')
       }.width('100%').constraintSize({minHeight:binding.value.presentation==='app-project' ?
         PhoneStyle.formSize(56.3,64,this.environment.fontScale) : PhoneStyle.formSize(64,78,this.environment.fontScale)})
@@ -513,64 +1011,101 @@ export struct AgentListPage {
        .accessibilityText([this.groupTitle(binding.value),binding.value.subtitle,tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'),
          ...this.appCountKeys(binding.value).map((key:string)=>this.appCountLabel(binding.value,key)),String(binding.value.totalRowCount)]
          .filter((part:string)=>!!part).join(' · '))
-       .onClick(()=>this.workspace.toggleFold(binding.value.id)).id('agents.group.toggle.'+binding.value.id)
+       .onClick(()=>this.toggleGroup(binding.value.id)).id('agents.group.toggle.'+binding.value.id)
     }.width('100%').padding({left:4,right:4})
     else if (this.compactRoot && !this.rail && binding.value.id==='state/needs') Column() {
       this.needsYouHeader(binding)
     }.width('100%').padding({left:this.floatingStatusCards?16:4,right:this.floatingStatusCards?16:4,top:20})
     else Column({ space: 4 }) {
-      if (binding.value.parent === 'quiet') {
-        Text(tr('agent_group_quiet_spaces')).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
-      }
       Button({ type: ButtonType.Normal }) {
         Row({ space: 6 }) {
           Text(this.groupTitle(binding.value))
-            .fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
-          Text(String(binding.value.totalRowCount)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.ink).flexShrink(1).maxLines(this.narrowRow() ? 4 : 2)
+          Text(String(this.groupHeaderCount(binding.value))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
           Blank().layoutWeight(1)
-          SymbolGlyph(binding.value.folded ? Symbols.expand : Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
+          SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
+            .rotate({ angle: binding.value.folded ? -90 : 0 }).animation(Motion.state(this.environment.reduceMotion))
         }.width('100%').constraintSize({ minHeight: 44 })
       }.width('100%').padding({ left: 4, right: 5 }).backgroundColor(Color.Transparent)
         .accessibilityText(this.groupTitle(binding.value) + ' · ' +
-          String(binding.value.totalRowCount) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
-        .onClick(() => this.workspace.toggleFold(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
+          String(this.groupHeaderCount(binding.value)) + ' · ' + tr(binding.value.folded ? 'agent_expand' : 'agent_collapse'))
+        .onClick(() => this.toggleGroup(binding.value.id)).id('agents.group.toggle.' + binding.value.id)
     }.width('100%').padding({ top: 6 }).alignItems(HorizontalAlign.Start)
   }
+  private groupHeaderCount(group: AgentWorkspaceGroup): number {
+    const held = group.id === 'state/done' || group.id === 'state/unread' || group.id === 'state/just_finished'
+      ? group.heldSeenIds.length : 0;
+    return Math.max(0, group.totalRowCount - held);
+  }
   @Builder activityTotal(value:number) {
-    Text(String(value)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontWeight(600).fontColor(Colors.secondary)
-      .padding({left:6,right:6,top:1,bottom:1}).backgroundColor(Colors.control).borderRadius(9)
+    Text(String(value)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(Colors.secondary)
+      .padding({left:6,right:6,top:1,bottom:1}).backgroundColor(Colors.control).borderRadius(Tokens.radiusBadge)
+  }
+
+  /** By Status sections, Pinned and Needs you say how many rows they hold, as iOS's section headers. */
+  private groupTotal(group: AgentWorkspaceGroup): string {
+    return (STATE_TOTAL_GROUPS.includes(group.id) || group.id.startsWith('state/')) && group.totalRowCount ? String(group.totalRowCount) : '';
+  }
+
+  /** What waits for the user in a computer or space, on its header even while it is folded (DESIGN_SYSTEM 3.4). */
+  private groupNeeds(group: AgentWorkspaceGroup): string {
+    const count = Wire.number(group.stateCounts, 'needs_you');
+    return count ? String(count) + ' ' + tr('needs_you') : '';
+  }
+
+  private groupCounts(group: AgentWorkspaceGroup): string {
+    const values: string[] = [];
+    const labels: Record<string, string> = {'error': 'agent_group_error', 'working': 'working', 'unread': 'agent_group_done',
+      'idle': 'agent_group_idle', 'unknown': 'unknown'};
+    ['error', 'working', 'unread', 'idle', 'unknown'].forEach((key) => {
+      const count = Wire.number(group.stateCounts, key);
+      if (count) values.push(String(count) + ' ' + tr(labels[key]));
+    });
+    if (!group.folded && group.totalRowCount > group.rows.length) values.push(String(group.totalRowCount - group.rows.length) + ' ' + tr('agent_group_more_idle'));
+    return values.join(' · ');
   }
 
   private rowStatus(presentation: AgentRowPresentation): string {
+    if (presentation.tone === 'background') return tr('agent_group_background');
     return presentation.status ? tr(presentation.status) : '';
   }
   private needsStatusLabel(groupId: string): boolean {
-    return groupId !== 'pinned' && (!groupId.startsWith('state/') || groupId === 'state/muted');
+    return groupId !== 'pinned' && !groupId.startsWith('state/');
   }
 
   private rowStatusColor(presentation: AgentRowPresentation): ResourceColor {
-    const state = presentation.status;
+    const state = presentation.tone;
+    if (presentation.tone === 'background') return Colors.working;
     if (state === 'needs_you') return Colors.needs;
+    if (state === 'error') return Colors.danger;
     if (state === 'working') return Colors.working;
-    if (state === 'unread') return Colors.unread;
+    if (state === 'done') return Colors.unread;
     return Colors.secondary;
   }
 
   private rowTime(presentation: AgentRowPresentation): string {
     if (!Number.isFinite(presentation.updatedAt)) return '';
-    const elapsed = Math.floor((Date.now() - presentation.updatedAt) / 1000);
-    if (elapsed < 0) return '';
+    const elapsed = Math.floor(((this.clock || Date.now()) - presentation.updatedAt) / 1000);
+    // A row newer than the last tick reads as just now; only a clock far behind the hub hides the time.
+    if (elapsed < -60) return '';
     if (elapsed < 60) return tr('agent_time_just_now');
     if (elapsed < 3600) return String(Math.floor(elapsed / 60)) + tr('agent_time_minute_suffix');
     if (elapsed < 86400) return String(Math.floor(elapsed / 3600)) + tr('agent_time_hour_suffix');
     return String(Math.floor(elapsed / 86400)) + tr('agent_time_day_suffix');
   }
 
+  /** Collapse all / Expand all: side by side, or full width one above the other with large text. */
+  @Builder foldAllButton(fold: boolean, stacked: boolean) {
+    Button(tr(fold ? 'agent_collapse_all' : 'agent_expand_all')).attributeModifier(ButtonStyles.secondary)
+      .width(stacked ? '100%' : 'auto').layoutWeight(stacked ? 0 : 1)
+      .enabled(this.workspace.canFoldAll(fold, this.taskSections)).onClick(() => this.foldAll(fold)).id(fold ? 'agents.collapse_all' : 'agents.expand_all')
+  }
+
   @Builder filterSheet() {
     Column() {
       if (this.model.profiles.length > 1 || this.workspace.currentHubOnly) {
         Row({ space: Tokens.page }) {
-          Text(tr('phone_agents_current_hub')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+          Text(tr('phone_agents_current_hub')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.workspace.currentHubOnly })
             .accessibilityText(tr('phone_agents_current_hub')).id('agents.current_hub')
             .onChange((value: boolean) => this.workspace.setCurrentHubOnly(value))
@@ -578,7 +1113,7 @@ export struct AgentListPage {
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       }
       Row({ space: Tokens.page }) {
-        Text(tr('agent_filter_machine')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+        Text(tr('agent_filter_machine')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         Select(this.machineSelectOptions()).selected(this.machineIndex()).value(this.machineLabel())
           .attributeModifier(SelectStyles.inline).constraintSize({ minHeight: Tokens.touch, maxWidth: '68%' })
           .onSelect((index: number) => this.selectMachine(index)).id('agents.machine_filter')
@@ -586,7 +1121,7 @@ export struct AgentListPage {
       Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       if (this.workspace.historySupported()) {
         Row({ space: Tokens.page }) {
-          Text(tr('agent_history')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+          Text(tr('agent_history')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.workspace.history })
             .onChange((value: boolean) => this.workspace.setHistory(value))
             .accessibilityText(tr('agent_history')).id('agents.history')
@@ -594,12 +1129,18 @@ export struct AgentListPage {
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
       }
       Row({ space: Tokens.page }) {
-        Text(tr('grouping')).fontSize(Tokens.body).maxFontScale(Tokens.interfaceScaleFor(Tokens.body)).fontColor(Colors.ink).layoutWeight(1)
+        Text(tr('grouping')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink).layoutWeight(1)
         Select(this.availableGroupings.map((key:string) => ({ value: tr(agentGroupingLabels[key]) } as SelectOption)))
           .selected(this.groupingIndex()).value(tr(agentGroupingLabels[this.workspace.groupingMode]))
           .attributeModifier(SelectStyles.inline).constraintSize({ minHeight: Tokens.touch, maxWidth: '68%' })
           .onSelect((index: number) => this.selectGrouping(index)).id('agents.grouping')
       }.width('100%').constraintSize({ minHeight: Tokens.header }).alignItems(VerticalAlign.Center)
+      Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
+      if (this.environment.fontScale >= 1.5) {
+        Column({ space: Tokens.gap }) { this.foldAllButton(true, true); this.foldAllButton(false, true) }.width('100%').padding({ top: Tokens.gap, bottom: Tokens.gap })
+      } else {
+        Row({ space: Tokens.gap }) { this.foldAllButton(true, false); this.foldAllButton(false, false) }.width('100%').padding({ top: Tokens.gap, bottom: Tokens.gap })
+      }
     }.alignItems(HorizontalAlign.Start).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.page + this.filterInset }).width('100%')
       .id(this.filterNodeId).onAreaChange(() => this.measureFilters())
   }
@@ -651,16 +1192,18 @@ export struct AgentListPage {
           Button({type:ButtonType.Capsule}) {
             Row({space:6}) {
               Text(this.choiceLabel(card,choice)).fontSize(String(PhoneStyle.formSize(15,20.33,this.environment.fontScale))+'vp')
+                .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .maxLines(1).fontWeight(FontWeight.Medium).fontColor(card.request.kind==='permission' && choice==='allow' ? Colors.onAction :
                   Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_quick_ink') : Colors.link)
               if (this.choiceRecommended(card,choice)) {
-                Text(tr('phone_agent_recommended')).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12))
+                Text(tr('phone_agent_recommended')).fontSize(Tokens.typeSize('label', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
                   .lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale)).maxLines(1)
                   .fontWeight(FontWeight.Medium).fontColor($r('app.color.phone_agent_recommended_ink'))
                   .padding({left:8,right:8,top:2.5,bottom:2.5}).backgroundColor($r('app.color.phone_agent_recommended_fill')).borderRadius(Tokens.capsule)
               }
             }
-          }.height(this.choiceHeight(card,choice)).padding({left:card.request.kind==='permission'?10:10.5,right:card.request.kind==='permission'?10:10.5}).flexShrink(0)
+          }.constraintSize({minHeight:this.choiceHeight(card,choice)}).padding({left:card.request.kind==='permission'?10:10.5,right:card.request.kind==='permission'?10:10.5}).flexShrink(0)
             .backgroundColor(card.request.kind==='permission' && choice==='allow' ? Colors.action :
               Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_quick_fill') : Colors.surface)
             .linearGradient(this.choiceMaterial(card.request.kind==='permission' && choice==='allow'))
@@ -669,8 +1212,23 @@ export struct AgentListPage {
             .responseRegion({x:0,y:(this.choiceHeight(card,choice)-44)/2,width:'100%',height:44})
             .accessibilityText(this.choiceRecommended(card,choice) ?
               tr('phone_agent_recommended_accessible').replace('{value}',() => this.choiceLabel(card,choice)) : this.choiceLabel(card,choice))
+            .scale({x:this.pressedChoiceKey === card.request.id+':'+choice ? MotionTokens.pressScale : 1,
+              y:this.pressedChoiceKey === card.request.id+':'+choice ? MotionTokens.pressScale : 1})
+            .animation(Motion.release(this.environment.reduceMotion))
+            .onTouch((event:TouchEvent) => {
+              const tag = card.request.id+':'+choice;
+              if (event.type === TouchType.Down) this.pressedChoiceKey = tag;
+              else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                if (this.pressedChoiceKey === tag) this.pressedChoiceKey = '';
+              }
+            })
             .enabled(this.active && this.decisions.enabled(this.model,binding.bound.value,card))
-            .onClick(() => this.decisions.answer(this.model,binding.bound.value,card,choice,util.generateRandomUUID(),this.workspace.actionTicket(binding.bound.value)))
+            .onClick(() => {
+              Haptics.tap();
+              this.decisions.answer(this.model,binding.bound.value,card,choice,util.generateRandomUUID(),this.workspace.actionTicket(binding.bound.value))
+                .then(() => { if (!this.decisions.error) Haptics.success(); else Haptics.error(); })
+                .catch(() => { Haptics.error(); });
+            })
             .id('agents.answer.'+card.request.id+'.'+choice)
         },(choice:string)=>choice)
       }
@@ -680,37 +1238,15 @@ export struct AgentListPage {
   @Builder needsYouCards(binding:BoundAgentRow) {
     ListItem() {
       Column() {
-        Column() {
-          ForEach(this.decisions.forSession(this.model,binding.bound.value),(card:AgentDecisionCard,index:number) => {
-            Column({space:12}) {
-              Button({type:ButtonType.Normal}) {
-                Row({space:8}) {
-                  AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
-                  Column({space:2}) {
-                    Text(this.cardTitle(card,binding)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(600)
-                      .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
-                    if (!index) Text([binding.bound.value.title,this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
-                      .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale))
-                      .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontWeight(600).fontColor([Colors.tertiary])
-                }.width('100%')
-              }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
-                .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
-                .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
-              if (card.preview) Text(this.decisionPreview(card)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(Colors.ink)
-                .lineSpacing(LengthMetrics.vp(PhoneStyle.sidebarMetric(17*(1.45-1.19),this.environment.fontScale)),{onlyBetweenLines:true})
-                .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(3).textAlign(TextAlign.Start)
-                .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
-              if (card.quickOptions().length) this.decisionChoices(card,binding)
-            }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
-          },(card:AgentDecisionCard) => card.key+card.request.raw)
-        }.width('100%').padding({bottom:19})
+        AgentFamilyLine({workspace:this.workspace,row:binding.bound.value,preferTab:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,inset:20,expandable:this.workspace.groupingMode==='state',
+          open:() => this.openRow(binding.bound.value),content:() => { this.decisionContent(binding) }})
         if (!this.detachedDecisionRows && !this.endsSurface(binding,'state/needs')) {
           Divider().strokeWidth(1).color(Colors.systemControls && Colors.styleID==='glass' ?
             $r('app.color.phone_agent_session_separator') : Colors.divider).margin({left:20,right:20})
         }
       }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.detachedDecisionRows || this.startsSurface(binding,'state/needs') ? 26 : 0 })
+        .shadow(this.detachedDecisionRows || this.startsSurface(binding,'state/needs') ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
         .borderRadius({topLeft:this.detachedDecisionRows || this.startsSurface(binding,'state/needs') ? 26:0,
           topRight:this.detachedDecisionRows || this.startsSurface(binding,'state/needs') ? 26:0,
           bottomLeft:this.detachedDecisionRows || this.endsSurface(binding,'state/needs') ? 26:0,
@@ -722,11 +1258,59 @@ export struct AgentListPage {
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
   }
 
+  @Builder decisionContent(binding:BoundAgentRow) {
+    Column() {
+      ForEach(this.decisions.forSession(this.model,binding.bound.value),(card:AgentDecisionCard,index:number) => {
+        Column({space:12}) {
+          Button({type:ButtonType.Normal}) {
+            Row({space:8}) {
+              AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
+              Column({space:3}) {
+                Text(this.cardTitle(card,binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
+                  .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
+                if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
+                  .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', this.environment.fontScale, this.isCompact))
+                  .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                if (this.cardWaitLine(card, binding.presentation).text) {
+                  Text(this.cardWaitLine(card, binding.presentation).text)
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontColor(this.waitTint(this.cardWaitLine(card, binding.presentation).tone))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .id('agents.needs.time.' + card.request.id)
+                }
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontWeight(600).fontColor([Colors.tertiary])
+            }.width('100%')
+          }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
+            .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
+            .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
+          if (card.preview) Text(this.decisionPreview(card))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.isCompact))
+            .fontColor(Colors.ink).maxLines(3).textAlign(TextAlign.Start)
+            .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
+          if (card.quickOptions().length) this.decisionChoices(card,binding)
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
+      },(card:AgentDecisionCard) => card.key + ':' + card.request.revision + ':' + card.request.status + ':' + fastTextHash(card.request.raw))
+    }.width('100%').padding({bottom:19})
+  }
+
+  private familySortRow(binding: BoundAgentRow): ResourceRow {
+    const row = binding.bound.value;
+    return binding.presentation.indented ? this.workspace.relations.root(row) || row : row;
+  }
+
   @Computed get orderedNeedsRows():BoundAgentRow[] {
     const group=this.groupBindings.find((item:BoundAgentGroup):boolean=>item.value.id==='state/needs');
     if (!group) return [];
     return group.rows.slice().sort((a:BoundAgentRow,b:BoundAgentRow) =>
-      this.decisions.waitingSince(this.model,a.bound.value)-this.decisions.waitingSince(this.model,b.bound.value));
+      this.decisions.waitingSince(this.model,this.familySortRow(a))-this.decisions.waitingSince(this.model,this.familySortRow(b)));
   }
   @Computed get detachedDecisionRows():boolean { return this.floatingStatusCards || this.displayedAgentStyle==='beautiful'; }
   private displayRows(group:BoundAgentGroup):BoundAgentRow[] {
@@ -738,12 +1322,12 @@ export struct AgentListPage {
   private endsSurface(row:BoundAgentRow,id:string):boolean {
     return this.compactRoot && !this.rail && id==='state/needs' ? this.orderedNeedsRows[this.orderedNeedsRows.length-1]===row : row.last;
   }
-  @Builder groupRow(binding:BoundAgentRow,groupId:string,endOfSurface:boolean=true) {
+  @Builder groupRow(binding:BoundAgentRow,groupId:string,endOfSurface:boolean=true,underProject:boolean=false) {
     if (this.compactRoot && !this.rail && groupId==='state/needs' && this.decisions.forSession(this.model,binding.bound.value).length)
       this.needsYouCards(binding)
     else if (this.compactRoot && !this.rail && binding.presentation.activity)
-      this.activityRow(binding,groupId,endOfSurface)
-    else this.agentRow(binding,groupId)
+      this.activityRow(binding,groupId,endOfSurface,0,underProject)
+    else this.agentRow(binding,groupId,0,underProject,!underProject || endOfSurface)
   }
   @Computed get floatingStatusCards():boolean {
     return this.compactRoot && !this.rail && this.displayedAgentStyle==='cards';
@@ -756,26 +1340,41 @@ export struct AgentListPage {
     const place=[value.spaceName,agent.tab !== value.spaceName ? agent.tab : ''].filter((part:string)=>!!part).join(' › ');
     return [place,this.mixedMachines ? value.metadata[1] : ''].filter((part:string)=>!!part).join(' · ');
   }
-  @Builder activityRow(binding:BoundAgentRow,groupId:string,endOfSurface:boolean,depth:number=0) {
-    ListItem() {
-      Column() {
-        AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,muted:this.workspace.isMuted(binding.bound.value),
-          hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
-          showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
-          narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*depth,
-          controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
-          tint:this.rowStatusColor(binding.presentation),activityList:true})
-      }.width('100%').backgroundColor(this.isRowSelected(binding) ? Colors.selection : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface)
-       .borderRadius({topLeft:this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,topRight:this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,
-         bottomLeft:this.endsSurface(binding,groupId) && endOfSurface ? 26:0,bottomRight:this.endsSurface(binding,groupId) && endOfSurface ? 26:0})
-    }.margin({left:this.floatingStatusCards?0:4,right:this.floatingStatusCards?0:4}).accessibilityGroup(true)
-      .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),binding.bound.value.title,
+  @Builder activitySession(binding:BoundAgentRow,groupId:string,depth:number,hasDisclosure:boolean) {
+    Column() {
+      AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
+        hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
+        showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+        narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+        controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
+        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName})
+    }.width('100%').accessibilityGroup(true)
+      .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
         this.rowTime(binding.presentation),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
-      .selectable(true).selected(this.isRowSelected(binding)).onClick(()=>this.openRow(binding.bound.value))
-      .onVisibleAreaChange([0,1],(visible:boolean,ratio:number)=>this.onVisible(binding.bound.value,visible ? ratio : 0))
-      .onDisAppear(()=>this.onVisible(binding.bound.value,0)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
+      .onClick(()=>this.openRow(binding.bound.value)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
+  }
+
+  @Builder activityRow(binding:BoundAgentRow,groupId:string,endOfSurface:boolean,depth:number=0,underProject:boolean=false) {
+    ListItem() {
+      Column() {
+        if (binding.presentation.familySummary || binding.presentation.rootTitle || binding.presentation.subagents > 0) {
+          AgentFamilyLine({ workspace:this.workspace, row:binding.bound.value,
+            preferTab:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
+            inset:(groupId.includes('/project/') ? 36 : 20) + 16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+            expandable:groupId!=='state/needs' || this.workspace.groupingMode==='state',open:() => this.openRow(binding.bound.value),
+            accessoryTime:this.displayedAgentStyle==='avatar' ? this.rowTime(binding.presentation) : '',
+            content:(shown:boolean) => { this.activitySession(binding,groupId,depth,shown) } })
+        } else {
+          this.activitySession(binding,groupId,depth,false)
+        }
+      }.width('100%').backgroundColor(this.isRowSelected(binding) ? Colors.selection : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface)
+       .borderRadius({topLeft:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,topRight:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,
+         bottomLeft:this.endsSurface(binding,groupId) && endOfSurface ? 26:0,bottomRight:this.endsSurface(binding,groupId) && endOfSurface ? 26:0})
+    }.margin({left:this.floatingStatusCards && !underProject ? 0 : 4,right:this.floatingStatusCards && !underProject ? 0 : 4}).selectable(true).selected(this.isRowSelected(binding))
+      .onVisibleAreaChange([0,1],(visible:boolean,ratio:number)=>this.onVisible(binding.bound.value,visible ? ratio : 0))
+      .onDisAppear(()=>this.onVisible(binding.bound.value,0))
   }
 
   @Builder taskRow(row:ResourceRow,depth:number) {
@@ -785,75 +1384,226 @@ export struct AgentListPage {
       else this.agentRow(this.taskRowsByKey.get(row.key())!,this.workspace.groupingMode,depth)
     }
   }
-  @Builder agentRow(binding: BoundAgentRow, groupId: string, depth:number=0) {
+  @Builder agentSwipeStart(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph(this.workspace.canMarkSeen(row) ? Symbols.check : Symbols.expand)
+          .fontSize('18vp').fontColor([this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction])
+        Text(tr(this.workspace.canMarkSeen(row) ? 'agent_mark_seen' : 'open'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(this.workspace.canMarkSeen(row) ? Color.White : Colors.onAction)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(this.workspace.canMarkSeen(row) ? Colors.swipePositiveBg : Colors.action)
+    .height('100%')
+    .constraintSize({ minWidth: 80 })
+    .onClick(() => {
+      if (this.workspace.canMarkSeen(row)) {
+        Haptics.success();
+        this.workspace.markSeen(row).catch(() => undefined);
+      } else {
+        Haptics.tap();
+        this.openRow(row);
+      }
+    })
+  }
+
+  @Builder agentSwipeEnd(row: ResourceRow) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceXs }) {
+        SymbolGlyph($r(this.workspace.isMuted(row) ? 'sys.symbol.bell' : 'sys.symbol.bell_slash'))
+          .fontSize('18vp').fontColor([Color.White])
+        Text(tr(this.workspace.isMuted(row) ? 'unmute' : 'mute'))
+          .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Color.White)
+      }.padding({ left: Tokens.spaceL, right: Tokens.spaceL }).height('100%').alignItems(VerticalAlign.Center)
+    }
+    .backgroundColor(Colors.swipeWarningBg)
+    .height('100%')
+    .constraintSize({ minWidth: 80 })
+    .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
+    .onClick(() => {
+      Haptics.tap();
+      this.workspace.toggleMute(row).catch(() => undefined);
+    })
+  }
+
+  /** A row can show twice (its group and Needs you); the list reports the larger of the two. */
+  private reportVisible(row: ResourceRow, copy: string, ratio: number): void {
+    const key = row.key();
+    this.rowVisibility.set(copy + '\n' + key, ratio);
+    this.onVisible(row, Math.max(this.rowVisibility.get('list\n' + key) || 0, this.rowVisibility.get(NEEDS_GROUP + '\n' + key) || 0));
+  }
+
+  private rowSpoken(binding: BoundAgentRow): string {
+    const presentation = binding.presentation;
+    const relation = presentation.rootTitle ? tr(presentation.relativeKind === 'side' ? 'relation_side' : 'relation_task') + ' · ' +
+      tr('relation_root') + ' · ' + presentation.rootTitle : '';
+    return [this.rowTitle(binding), relation, presentation.recentContent, presentation.metadata.slice(0, 2).filter((value: string) => !!value).join(' · '),
+      this.rowStatus(presentation), presentation.muted ? tr('agent_group_muted') : '', presentation.familySummary || this.subagentLine(presentation)]
+      .filter((value: string) => !!value).join(' · ');
+  }
+
+  private subagentLine(presentation: AgentRowPresentation): string {
+    return presentation.subagents > 0 && !presentation.familySummary ? tr('agent_subagents_running').replace('{count}', String(presentation.subagents)) : '';
+  }
+
+  @Builder agentRow(binding: BoundAgentRow, groupId: string, depth:number=0,underProject:boolean=false,endOfSurface:boolean=true) {
     ListItem() {
       Column() {
-        Row({ space: 10 }) {
+        Row({ space: 12 }) {
           Stack({ alignContent: Alignment.BottomEnd }) {
             Stack() {
-              if (this.rail) Text((binding.bound.value.title || tr('agent_untitled')).slice(0, 2)).fontSize('13vp').fontColor(Colors.ink).maxLines(1)
-              else if (binding.presentation.brand === 'codex') {
-                Image($r('app.media.project_agent_openai')).width(21).height(21).objectFit(ImageFit.Contain).fillColor(Colors.ink)
+              if (binding.presentation.brand === 'codex') {
+                Image($r('app.media.project_agent_openai')).width(18).height(18).objectFit(ImageFit.Contain).fillColor(Colors.ink)
               } else if (binding.presentation.brand === 'claude') {
-                Image($r('app.media.project_agent_claude')).width(22).height(22).objectFit(ImageFit.Contain)
+                Image($r('app.media.project_agent_claude')).width(18).height(18).objectFit(ImageFit.Contain)
               } else if (binding.presentation.provider) {
-                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').fontWeight(FontWeight.Bold).fontColor(Colors.ink)
-              } else SymbolGlyph(Symbols.agent).fontSize('18vp').fontColor([this.rowStatusColor(binding.presentation)])
-            }.width(32).height(32).backgroundColor(Colors.control).borderRadius(9)
-            if (binding.presentation.status === 'needs_you' || binding.presentation.status === 'unread') {
-              Circle().width(8).height(8).fill(this.rowStatusColor(binding.presentation))
-                .stroke(Colors.surface).strokeWidth(1.5)
+                Text(binding.presentation.provider.slice(0, 1).toUpperCase()).fontSize('16vp').minFontScale(1).maxFontScale(1).fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium).fontColor(Colors.ink)
+              } else SymbolGlyph(Symbols.agent).fontSize('17vp').fontColor([this.rowStatusColor(binding.presentation)])
+            }.width(36).height(36).backgroundColor(Colors.subtle).borderRadius(Tokens.radiusCapsule).opacity(binding.presentation.muted ? Tokens.mutedOpacity : 1)
+            if (binding.presentation.tone === 'needs_you' && this.active && !this.environment.reduceMotion) {
+              NeedsYouPulseDot({ dotSize: 10, tint: Colors.needs, surface: Colors.surface, bordered: true }).offset({ x: 3, y: 3 })
+            } else if (binding.presentation.tone === 'working') {
+              SessionWorkingDot({ diameter: 14, tint: Colors.working, surface: Colors.surface, active: this.active }).offset({ x: 4, y: 4 })
+            } else if (binding.presentation.tone) {
+              AgentStateMark({ tone: binding.presentation.tone })
             }
-          }.width(34).height(34)
-          if (!this.rail) Column({ space: 3 }) {
+          }.width(36).height(36)
+          Column({ space: 3 }) {
             Row({ space: 6 }) {
-              Text(binding.bound.value.title || tr('agent_untitled')).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).fontWeight(FontWeight.Bold)
+              Text(this.rowTitle(binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(binding.presentation.status === 'agent_group_unread' && !binding.presentation.muted ? FontWeight.Bold : FontWeight.Medium)
                 .fontColor(Colors.ink).layoutWeight(1).maxLines(this.narrowRow() ? 4 : 1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
-              if (!this.narrowRow()) Text(this.rowTime(binding.presentation)).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary)
+              if (binding.presentation.muted) { SymbolGlyph(Symbols.muted).fontSize('12vp').fontColor([Colors.secondary]) }
+              if (!this.narrowRow() && this.rowTime(binding.presentation)) Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }.width('100%').alignItems(VerticalAlign.Center)
             if (binding.presentation.recentContent) {
-              Text(binding.presentation.recentContent).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontColor(Colors.secondary).width('100%')
-                .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Row({ space: 6 }) {
+                Text(binding.presentation.recentContent).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
+                  .maxLines(this.narrowRow() ? 4 : this.look.density === 'compact' ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
+                  Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
+                }
+              }.width('100%').alignItems(VerticalAlign.Top)
+            } else if (!this.narrowRow() && binding.presentation.tone === 'needs_you') {
+              Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
             }
-            this.rowContext(this.rowPlace(binding.presentation), this.needsStatusLabel(groupId) ? this.rowStatus(binding.presentation) : '',
+          if (binding.presentation.rootTitle) {
+            Row({space:Tokens.fine}) {
+              if (binding.presentation.relativeKind === 'subtask') ToolGlyph({name:'agent', glyphSize:Tokens.meta, ink:Colors.teal})
+              Text(tr('agent_family_owner').replace('{kind}',tr(binding.presentation.relativeKind === 'side' ? 'relation_side' : 'relation_task'))
+                .replace('{parent}',binding.presentation.rootTitle))
+                .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            }.width('100%')
+          }
+            this.rowContext(binding.presentation.place || this.rowPlace(binding.presentation), this.needsStatusLabel(groupId) ? this.rowStatus(binding.presentation) : '',
               this.rowStatusColor(binding.presentation))
+            if (this.rowWaitLine(binding.presentation).text) {
+              Text(this.rowWaitLine(binding.presentation).text)
+                .fontSize(Tokens.typeSize('label', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(this.waitTint(this.rowWaitLine(binding.presentation).tone))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
             if (this.narrowRow() && this.rowTime(binding.presentation)) {
-              Text(this.rowTime(binding.presentation)).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+              Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (!this.rail) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
+          if (!this.rail && binding.presentation.familySummary) {
+            Column() {
+              FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
+                identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
+            }.constraintSize({maxWidth:'36%'})
+          } else if (!this.rail) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
         }.width('100%').alignItems(VerticalAlign.Center).justifyContent(this.rail ? FlexAlign.Center : FlexAlign.Start)
-          .padding({ left: this.rail ? 5 : 13, right: this.rail ? 5 : 11,
+          .padding({ left: this.rail ? 5 : binding.presentation.indented ? 13 + Tokens.section : 13, right: this.rail ? 5 : 11,
             top: this.look.density === 'compact' ? 7 : 10, bottom: this.look.density === 'compact' ? 7 : 10 })
+
         if (!this.endsSurface(binding,groupId) && !this.rail) Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: 57 })
       }.width('100%')
-    }.accessibilityGroup(true).accessibilityText([binding.bound.value.title || tr('agent_untitled'),
-      binding.presentation.recentContent, ...binding.presentation.metadata.slice(0, 2), this.rowStatus(binding.presentation)].filter((s: string) => !!s).join(' · '))
+    }.accessibilityGroup(true).accessibilityText(this.rowSpoken(binding))
       .selectable(true).selected(this.isRowSelected(binding)).padding({left:18*Math.min(3,Math.max(0,depth))})
       .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
-      .borderRadius({ topLeft: this.startsSurface(binding,groupId) && !this.rail ? 13 : 0, topRight: this.startsSurface(binding,groupId) && !this.rail ? 13 : 0,
-        bottomLeft: this.endsSurface(binding,groupId) && !this.rail ? 13 : 0, bottomRight: this.endsSurface(binding,groupId) && !this.rail ? 13 : 0 })
+      .border({
+        width: {
+          top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+          bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+          left: PhoneStyle.surfaceEdgeWidth(0.5),
+          right: PhoneStyle.surfaceEdgeWidth(0.5)
+        },
+        color: PhoneStyle.cardBorder(this.environment.dark),
+        radius: {
+          topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+          topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+          bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+          bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
+        }
+      })
+      .borderRadius({ topLeft: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, topRight: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0,
+        bottomLeft: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, bottomRight: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0 })
+      .shadow(endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
+      .swipeAction({
+        start: {
+          builder: () => this.agentSwipeStart(binding.bound.value),
+          actionAreaDistance: 56,
+          onEnterActionArea: () => Haptics.selection(),
+          onAction: () => {
+            const row = binding.bound.value;
+            if (this.workspace.canMarkSeen(row)) {
+              Haptics.success();
+              this.workspace.markSeen(row).catch(() => undefined);
+            } else {
+              Haptics.tap();
+              this.openRow(row);
+            }
+          }
+        },
+        end: this.workspace.rowOnline(binding.bound.value) && !this.workspace.busy ? {
+          builder: () => this.agentSwipeEnd(binding.bound.value),
+          actionAreaDistance: 56,
+          onEnterActionArea: () => Haptics.selection(),
+          onAction: () => {
+            Haptics.tap();
+            this.workspace.toggleMute(binding.bound.value).catch(() => undefined);
+          }
+        } : undefined,
+        edgeEffect: SwipeEdgeEffect.Spring
+      })
       .onClick(() => this.openRow(binding.bound.value))
-      .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.onVisible(binding.bound.value, visible ? ratio : 0))
-      .onDisAppear(() => this.onVisible(binding.bound.value, 0))
+      .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', visible ? ratio : 0))
+      .onDisAppear(() => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', 0))
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
-      .id('agent.' + binding.bound.value.group + '.' + binding.bound.value.manager + '.' + binding.bound.value.machine + '.' + binding.bound.value.id)
+      .id('agent.' + (groupId === NEEDS_GROUP ? 'needs.' : '') + binding.bound.value.group + '.' + binding.bound.value.manager + '.' + binding.bound.value.machine + '.' + binding.bound.value.id)
   }
 
   @Builder rowContext(place: string, status: string, color: ResourceColor) {
     if ((place || status) && this.narrowRow()) {
       Column({ space: 3 }) {
-        if (status) Text(status).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(color)
-        if (place) Text(place).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(3).textOverflow({overflow:TextOverflow.Ellipsis})
+        if (status) Text(status).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(color)
+        if (place) Text(place).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(3).textOverflow({overflow:TextOverflow.Ellipsis})
       }.width('100%').alignItems(HorizontalAlign.Start)
     } else if (place || status) {
       Row({ space: 5 }) {
-        if (status) Text(status).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontWeight(FontWeight.Medium).fontColor(color).maxLines(1)
-        if (place) Text(place).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).layoutWeight(1).maxLines(1)
+        if (status) Text(status).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(FontWeight.Medium).fontColor(color).maxLines(1)
+        if (place) Text(place).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).layoutWeight(1).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.width('100%')
     }
+  }
+
+  private rowTitle(binding: BoundAgentRow): string {
+    if (this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)) {
+      return tr('agent_renaming');
+    }
+    const preferTab = this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName;
+    if (preferTab && binding.presentation.herdrTabName) {
+      return binding.presentation.herdrTabName;
+    }
+    return binding.bound.value.title || tr('agent_untitled');
   }
 
   private rowPlace(presentation: AgentRowPresentation): string {
@@ -889,8 +1639,9 @@ export struct AgentListPage {
   }
   private refreshAgents(): void {
     if (this.revealedDuringPull) { this.revealedDuringPull = false; this.refreshing = false; return; }
+    this.workspace.clearFilterKept?.();
     this.reloadDecisions(); this.workspace.setReadingDetail(false);
-    const refreshes:Promise<void>[] = [this.workspace.refresh(this.model)];
+    const refreshes:Promise<void>[] = [this.workspace.refresh(this.model), this.refreshPersonalAgents()];
     if (this.workspace.groupingMode === 'repo') refreshes.push(this.projectCatalog.refresh(this.model));
     this.refreshGroupingSupport();
     Promise.all(refreshes).catch(() => {}).finally(() => {
@@ -898,10 +1649,105 @@ export struct AgentListPage {
       this.refreshing = false;
     });
   }
+
+  private async refreshPersonalAgents(): Promise<void> {
+    if (this.rail || this.externalSearchControls) return;
+    const owner = this.model;
+    const scope = owner.scope();
+    const generation = owner.connectionGeneration();
+    const serial = ++this.personalAgentSerial;
+    if (!owner.profile.id || (!owner.connected && !owner.demo)) {
+      this.personalAgentCount = 0;
+      return;
+    }
+    try {
+      const repo = owner.repo();
+      const rawSources = await repo.call('/api/v1/agents');
+      if (serial !== this.personalAgentSerial || !owner.owns(generation, scope)) return;
+      const sources = parsePersonalAgentSources(rawSources);
+      const hasConfigured = sources.some((s) =>
+        s.enabled && !['missing', 'disabled', 'no_accounts'].includes(s.setup) && s.accounts.length > 0
+      );
+      if (!hasConfigured) {
+        this.personalAgentCount = 0;
+        return;
+      }
+      const rawSessions = await repo.call('/api/v1/agents/sessions');
+      if (serial !== this.personalAgentSerial || !owner.owns(generation, scope)) return;
+      const summary = computePersonalAgentEntry(sources, parsePersonalAgentSessionsPage(rawSessions));
+      this.personalAgentCount = summary.available ? summary.count : 0;
+    } catch (_) {
+      if (serial === this.personalAgentSerial) {
+        this.personalAgentCount = 0;
+      }
+    }
+  }
+
+  @Builder personalAgentsHeadingRow() {
+    ListItem() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: Tokens.spaceM }) {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph(Symbols.agents)
+              .fontSize('18vp')
+              .fontColor([Colors.ai])
+          }
+          .width(32)
+          .height(32)
+          .borderRadius(Tokens.radiusControl)
+          .backgroundColor(Colors.aiWash)
+          .flexShrink(0)
+
+          Text(tr('personal_agents'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          PersonaStatusPill({ tone: 'neutral', label: String(this.personalAgentCount) })
+
+          SymbolGlyph(Symbols.expand)
+            .fontSize('12vp')
+            .fontColor([Colors.tertiary])
+        }
+        .width('100%')
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .padding(0)
+      .backgroundColor(Colors.surface)
+      .borderRadius(Tokens.radiusCard)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusCard })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .accessibilityText(tr('personal_agents') + ' · ' + String(this.personalAgentCount))
+      .onClick(() => {
+        Haptics.tap();
+        this.personalAgentsSheetOpen = true;
+      })
+      .id('agents.personal')
+    }
+    .margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: Tokens.spaceS, bottom: Tokens.spaceXs })
+  }
+
+  @Builder personalAgentsSheetBuilder() {
+    PersonalAgentsSheet({
+      model: this.model,
+      onClose: () => { this.personalAgentsSheetOpen = false; },
+      onChanged: () => { this.refreshPersonalAgents().catch(() => undefined); }
+    })
+  }
   @Computed get shownQuickFilters(): string[] {
     const counts = this.workspace.filterCounts;
     const known = this.workspace.quickCountsKnown();
-    return QUICK_FILTERS.filter((key: string) => !known || key === 'all' || key === this.workspace.quickFilter || Wire.number(counts,key)>0);
+    // A core can return only the two pane-source counts. A missing status still has a usable filter.
+    return QUICK_FILTERS.filter((key: string) => !known || key === 'all' || key === this.workspace.quickFilter ||
+      typeof counts[key] !== 'number' || Wire.number(counts,key) > 0);
   }
   private quickHeight(): number { return PhoneStyle.formSize(44,57.7,this.environment.fontScale); }
   private setSearchEditing(editing:boolean): void {
@@ -940,7 +1786,7 @@ export struct AgentListPage {
 
   @Builder searchControl() {
     Search({value:this.workspace.search,placeholder:tr('agents_search_prompt'),controller:this.searchField})
-      .maxFontScale(Tokens.interfaceFontMaxScale).height(44).margin(0)
+      .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({ minHeight: 44 }).margin(0)
       .cancelButton({style:this.workspace.search ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE})
       .textFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).caretStyle({color:Colors.action})
       .onFocus(() => { if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
@@ -981,6 +1827,252 @@ export struct AgentListPage {
         .onClick(() => this.filterSheetOpen = true).id('agents.filter')
     }
   }
+  private revealQuickFilter(key: string): void {
+    const index = this.shownQuickFilters.indexOf(key);
+    if (index < 0) return;
+    const chip = this.quickScroller.getItemRect(index);
+    if (chip.width > 0 && chip.x >= 0 && chip.x + chip.width <= this.quickViewportWidth) return;
+    this.quickScroller.scrollToIndex(index, !this.environment.reduceMotion, ScrollAlign.AUTO);
+  }
+
+  private confirmMarkAllSeen(): void {
+    const targets = this.workspace.unreadToMark();
+    const count = targets.length;
+    if (!count || this.workspace.busy) return;
+    const admissions = targets.map((row: ResourceRow) => this.workspace.actionTicket(row));
+    Haptics.tap();
+    this.getUIContext().showAlertDialog({
+      title: tr('agent_mark_all_seen'),
+      message: tr('agent_mark_all_seen_confirm').replace('{count}', String(count)),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('agent_mark_all_seen'),
+        action: () => {
+          this.workspace.markAllSeen(targets.filter((_row: ResourceRow, index: number) => admissions[index]())).then((marked: number) => {
+            if (marked > 0) {
+              Haptics.success();
+              toastCenter.success(tr('agents_marked_seen_toast').replace('{count}', String(marked)));
+              nativeLiveView.syncFromModel(this.model).catch(() => {});
+            }
+          }).catch(() => { Haptics.error(); toastCenter.error(tr('failed')); });
+        }
+      }
+    });
+  }
+
+  @Builder agentIntroducedUnreadRow() {
+    if (this.model.hideAgentIntroducedUnread || (this.model.hideAgentIntroducedUnreadSupported && !this.model.agentIntroducedUnreadHintDismissed && !this.model.demo)) {
+      ListItem() {
+        Column() {
+          if (this.model.hideAgentIntroducedUnread) {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 10 }) {
+                SymbolGlyph(Symbols.filter).fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale)).fontColor([Colors.secondary])
+                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_shown' : 'agents_agent_introduced_unread_hidden').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                Text(tr(this.workspace.revealAgentIntroducedUnread ? 'agents_agent_introduced_unread_hide' : 'agents_agent_introduced_unread_show')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(Colors.link).maxLines(1)
+              }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: 44 })
+            }.width('100%').padding(0).backgroundColor(Color.Transparent).onClick(() => { Haptics.tap(); this.workspace.toggleRevealAgentIntroducedUnread(); }).id('agents.unread.agent_introduced_filter')
+          } else {
+            Column({ space: 6 }) {
+              Row({ space: 8 }) {
+                Text(tr(this.workspace.agentIntroducedUnreadCount === 1 ? 'agents_agent_introduced_unread_hint_one' : 'agents_agent_introduced_unread_hint').replace('{count}', String(this.workspace.agentIntroducedUnreadCount))).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).layoutWeight(1)
+                Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('12vp').fontColor([Colors.tertiary]) }.width(28).height(28).responseRegion(ButtonStyles.touchRegion(28)).backgroundColor(Color.Transparent).accessibilityText(tr('agents_agent_introduced_unread_dismiss')).onClick(() => { Haptics.tap(); this.model.dismissAgentIntroducedUnreadHint(); }).id('agents.unread.agent_introduced_dismiss')
+              }.width('100%').alignItems(VerticalAlign.Top)
+              Button({ type: ButtonType.Normal }) { Text(tr('agents_agent_introduced_unread_enable')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium).fontColor(Colors.link) }.constraintSize({ minHeight: 36 }).padding({ left: 10, right: 10, top: 4, bottom: 4 }).backgroundColor(Colors.control).borderRadius(Tokens.radiusControl).enabled(!this.model.hideAgentIntroducedUnreadSaving).onClick(() => { Haptics.tap(); this.model.setHideAgentIntroducedUnread(true).then(() => this.workspace.rebuild()); }).id('agents.unread.agent_introduced_enable')
+            }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 14, right: 14, top: 10, bottom: 10 }).id('agents.unread.agent_introduced_hint')
+          }
+        }.width('100%').backgroundColor(Colors.surface).border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard }).shadow(PhoneStyle.cardElevation(this.environment.dark)).borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
+      }.margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: 8, bottom: 4 })
+    }
+  }
+
+  @Builder markAllSeenRow() {
+    ListItem() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 10 }) {
+          SymbolGlyph(Symbols.check)
+            .fontSize(Tokens.interfaceFontVp(16, this.environment.fontScale))
+            .fontColor([Colors.link])
+          Text(tr('agent_mark_all_seen'))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(String(this.workspace.unreadToMark().length))
+            .fontSize(Tokens.typeSize('caption', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary)
+            .maxLines(1)
+        }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: 44 })
+      }
+      .width('100%')
+      .padding(0)
+      .backgroundColor(Colors.surface)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
+      .enabled(!this.workspace.busy)
+      .accessibilityText(tr('agent_mark_all_seen') + ' · ' + String(this.workspace.unreadToMark().length))
+      .onClick(() => this.confirmMarkAllSeen())
+      .id('agents.unread.mark_all_seen')
+    }.margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: 8, bottom: 4 })
+      .transition(Motion.fadeScale(this.environment.reduceMotion, 0.96))
+  }
+
+  @Builder clearSeenRow() {
+    ListItem() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(Tokens.interfaceFontVp(15, this.environment.fontScale))
+            .fontColor([Colors.secondary])
+          Text(tr('agents_clear_seen').replace('{count}', String(this.workspace.clearSeenCount())))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(1)
+            .layoutWeight(1)
+        }.width('100%').padding({ left: 16, right: 16 }).constraintSize({ minHeight: Tokens.controlBar })
+      }
+      .width('100%')
+      .padding(0)
+      .backgroundColor(Colors.surface)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .borderRadius(this.compactRoot && !this.rail ? Tokens.radiusPanel : Tokens.radiusCard)
+      .onClick(() => {
+        Haptics.tap();
+        this.workspace.clearFilterKept();
+      })
+      .id('agents.unread.clear_seen')
+    }.margin({ left: this.floatingStatusCards ? 16 : 4, right: this.floatingStatusCards ? 16 : 4, top: 4, bottom: 4 })
+  }
+
+  @Builder closeSpaceSheetBuilder() {
+    Column({ space: Tokens.spaceM }) {
+      PersonaSheetHeader({
+        title: tr('close_space_title').replace('{name}', this.closeSpaceTarget?.name || ''),
+        closeIdentity: 'closeSpace.close',
+        onClose: () => { if (!this.closeSpaceClosing) this.setCloseSpaceOpen(false); }
+      })
+      if (this.closeSpaceLoading) {
+        Row() {
+          LoadingProgress().width(Tokens.controlCompact).height(Tokens.controlCompact).color(Colors.link)
+        }.width('100%').justifyContent(FlexAlign.Center).padding(Tokens.spaceXl)
+      } else if (this.closeSpaceError) {
+        Column({ space: Tokens.spaceM }) {
+          Text(trError(this.closeSpaceError))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.danger)
+            .width('100%')
+          Button(tr('retry'), { type: ButtonType.Capsule })
+            .attributeModifier(ButtonStyles.secondary)
+            .onClick(() => { if (this.closeSpaceTarget) void this.loadCloseSpacePreview(this.closeSpaceTarget); })
+        }.width('100%').padding(Tokens.spaceL)
+      } else if (this.closeSpacePreview) {
+        Scroll() {
+          Column({ space: Tokens.spaceM }) {
+            if (this.closeSpacePreview.agents.length > 0) {
+              PersonaSectionLabel({ text: tr('agents') })
+              Column() {
+                ForEach(this.closeSpacePreview.agents, (agent: SpaceCloseAgent, index: number) => {
+                  if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+                  Column({ space: Tokens.spaceXxs }) {
+                    Text(agent.title || tr('agent_untitled'))
+                      .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('bodyUi'))
+                      .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                      .fontColor(Colors.ink)
+                      .maxLines(2)
+                    Text(this.closeSpaceAgentOutcomeLabel(agent))
+                      .fontSize(Tokens.typeSize('caption', this.isCompact))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(agent.outcome === 'blocked' ? Colors.working : Colors.secondary)
+                  }
+                  .width('100%')
+                  .alignItems(HorizontalAlign.Start)
+                  .padding(Tokens.spaceM)
+                  .id('closeSpace.agent')
+                }, (agent: SpaceCloseAgent) => agent.sessionId + ':' + agent.outcome)
+              }
+              .width('100%')
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+              .clip(true)
+            }
+            if (this.closeSpacePreview.workspace) {
+              PersonaSectionLabel({ text: tr('close_space_workspace') })
+              Column({ space: Tokens.spaceXs }) {
+                Text(
+                  this.closeSpacePreview.workspace.action === 'close'
+                    ? tr('close_space_workspace_closes')
+                    : (this.closeSpacePreview.workspace.reason || tr('close_space_workspace_stays'))
+                )
+                  .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                if (this.closeSpacePreview.workspace.action === 'close' && this.closeSpacePreview.workspace.dirty > 0) {
+                  Text(tr('close_space_dirty').replace('{count}', String(this.closeSpacePreview.workspace.dirty)))
+                    .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontColor(Colors.working)
+                    .width('100%')
+                    .id('closeSpace.dirty')
+                }
+              }
+              .width('100%')
+              .padding(Tokens.spaceM)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+            }
+            Text(tr(this.closeSpacePreview.ready ? 'close_space_footer' : 'close_space_blocked'))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+            Button(tr('close_space_confirm'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: Tokens.controlTouch })
+              .width('100%')
+              .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+              .fontColor(this.closeSpacePreview.ready ? Color.White : Colors.secondary)
+              .backgroundColor(this.closeSpacePreview.ready ? Colors.danger : Colors.control)
+              .enabled(this.closeSpacePreview.ready && !this.closeSpaceClosing)
+              .onClick(() => { void this.confirmCloseSpaceAction(); })
+              .id('closeSpace.confirm')
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceXl })
+        }
+        .width('100%')
+        .layoutWeight(1)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.sheetBackground)
+  }
+
   @Builder filters() {
     if (!this.rail) Column({ space: this.compactRoot && this.searchVisible() ? 20 : 6 }) {
       if (this.searchVisible()) {
@@ -989,48 +2081,65 @@ export struct AgentListPage {
           if (this.searchEditing) {
             Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]) }
               .width(44).height(44).padding(0).backgroundColor(Colors.control).accessibilityText(tr('cancel'))
-              .onClick(() => { this.searchField.stopEditing(); this.workspace.setSearch(''); this.resetSearchReveal(); }).id('agents.search_cancel')
+              .onClick(() => { Haptics.tap(); this.searchField.stopEditing(); this.workspace.setSearch(''); this.resetSearchReveal(); }).id('agents.search_cancel')
           }
-        }.width('100%')
+        }.width('100%').transition(Motion.slideFade(this.environment.reduceMotion, -8))
         else this.searchControl()
       }
       Row({ space: this.compactRoot ? 0 : 6 }) {
-        Scroll() {
-          Row({ space: 4 }) {
-            ForEach(this.shownQuickFilters, (key: string) => {
-              Button({ type: ButtonType.Capsule }) {
-                Row({space:4}) {
-                  if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(5).height(5)
+        List({ scroller: this.quickScroller, space: this.isCompact ? 2 : Tokens.spaceXs }) {
+          ForEach(this.shownQuickFilters, (key: string) => {
+            ListItem() {
+              Button({ type: ButtonType.Capsule, stateEffect: false }) {
+                Row({ space: this.isCompact ? 3 : Tokens.spaceXs }) {
+                  if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(this.isCompact ? 4 : 5).height(this.isCompact ? 4 : 5)
                     .fill(key === 'needsYou' ? Colors.needs : key === 'unread' ? Colors.unread : key === 'working' ? Colors.working : Colors.secondary)
-                  Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale))
-                    .fontWeight(this.workspace.quickFilter === key ? FontWeight.Bold : FontWeight.Normal)
+                  Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(this.isCompact ? 13 : this.compactRoot ? 14 : 15, this.environment.fontScale))
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
                     .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
-                  if (key !== 'all' && this.workspace.filterCounts[key] !== undefined) Text(String(Wire.number(this.workspace.filterCounts,key)))
-                    .fontSize(Tokens.interfaceFontVp(15,this.environment.fontScale)).fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
-                }.padding({left:8,right:8,top:4,bottom:4}).borderRadius(40)
-                  .backgroundColor(this.compactRoot && this.workspace.quickFilter === key ? Colors.selection : Color.Transparent)
+                  if (key !== 'all' && typeof this.workspace.filterCounts[key] === 'number') Text(String(Wire.number(this.workspace.filterCounts,key)))
+                    .fontSize(Tokens.interfaceFontVp(this.isCompact ? 13 : this.compactRoot ? 14 : 15, this.environment.fontScale))
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontFeature(Tokens.tabularNumerals).fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
+                    .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.secondary)
+                }
+                .backgroundColor(this.workspace.quickFilter === key ? Colors.selection : this.compactRoot ? Colors.surface : Colors.control)
+                .animation(this.workspace.quickFilter === key ? Motion.press(this.environment.reduceMotion) : undefined)
+                .borderRadius(Tokens.capsule)
+                .padding({ left: this.isCompact ? 6 : Tokens.spaceS, right: this.isCompact ? 6 : Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                .constraintSize({ minWidth: this.compactRoot ? 0 : this.quickHeight(), minHeight: this.compactRoot ? 0 : this.quickHeight() })
               }
-                .height(this.quickHeight()).constraintSize({minWidth:this.quickHeight()}).padding(0)
-                .backgroundColor(this.compactRoot ? Color.Transparent : this.workspace.quickFilter === key ? Colors.selection : Colors.control)
-                .accessibilityText(tr(QUICK_LABELS[key]))
-                .accessibilityDescription(key !== 'all' && this.workspace.filterCounts[key] !== undefined ? String(Wire.number(this.workspace.filterCounts,key)) : '')
-                .accessibilitySelected(this.workspace.quickFilter === key)
-                .responseRegion({x:0,y:0,width:'100%',height:this.quickHeight()})
-                .onClick(() => { if (this.workspace.quickFilter !== key) this.workspace.setQuickFilter(key); }).id('agents.quick.' + key)
-            }, (key: string) => key)
-          }.padding({left:4,right:4})
-        }.layoutWeight(1).height(this.quickHeight()).align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-          .id('agents.quick')
+              .height(this.quickHeight()).constraintSize({minWidth:this.isCompact && key === 'all' ? 32 : this.compactRoot ? 36 : this.quickHeight()}).padding(0).backgroundColor(Color.Transparent)
+              .accessibilityText(tr(QUICK_LABELS[key]))
+              .accessibilityDescription(key !== 'all' && typeof this.workspace.filterCounts[key] === 'number' ? String(Wire.number(this.workspace.filterCounts,key)) : '')
+              .accessibilitySelected(this.workspace.quickFilter === key)
+              .responseRegion({x:0,y:0,width:'100%',height:this.quickHeight()})
+              .onClick(() => {
+                Haptics.tap();
+                this.workspace.setQuickFilter(key);
+                this.revealQuickFilter(key);
+              }).id('agents.quick.' + key)
+            }
+          }, (key: string) => key)
+        }
+        .listDirection(Axis.Horizontal).alignListItem(ListItemAlign.Center).scrollBar(BarState.Off)
+        .contentStartOffset(Tokens.spaceXs).contentEndOffset(this.isCompact ? Tokens.spaceXs : Tokens.spaceS)
+        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(Tokens.spaceS) }).edgeEffect(EdgeEffect.None)
+        .layoutWeight(1).height(this.quickHeight())
+        .onSizeChange((_:SizeOptions,size:SizeOptions) => { this.quickViewportWidth = Number(size.width); })
+        .id('agents.quick')
         if (this.compactRoot) Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
         this.filterControl()
-      }.width('100%').height(this.quickHeight()).borderRadius(this.compactRoot ? 44 : 0).clip(this.compactRoot)
-        .backgroundColor(this.compactRoot ? Colors.grouped : Color.Transparent)
-        .outlineWidth(this.compactRoot ? 0.5 : 0).outlineColor(Colors.divider).outlineRadius(44)
+      }.width('100%').height(this.quickHeight()).borderRadius(this.compactRoot ? Tokens.radiusCapsule : 0).clip(this.compactRoot)
+        .backgroundColor(this.compactRoot ? Colors.surface : Color.Transparent)
+        .shadow(this.compactRoot ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
+        .outlineWidth(this.compactRoot ? 0.5 : 0).outlineColor(Colors.divider).outlineRadius(Tokens.radiusCapsule)
       if (this.workspace.machineFilter) {
         Button({ type: ButtonType.Capsule }) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.xmark')).fontSize('11vp').fontColor([Colors.link])
-            Text(this.machineLabel()).fontSize(13).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.link).flexShrink(1).maxLines(2)
+            Text(this.machineLabel()).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.link).flexShrink(1).maxLines(2)
           }
         }.constraintSize({minHeight:44,maxWidth:'100%'}).padding({ left: 10, right: 10, top:3, bottom:3 }).backgroundColor(Colors.surface)
           .accessibilityText(this.machineLabel() + ' · ' + tr('clear')).onClick(() => this.selectMachine(0)).id('agents.machine.clear')
@@ -1041,40 +2150,210 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
+        .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')
       Row({ space: Tokens.gap }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!this.workspace.busy)
           .onClick(() => this.saveRename()).id('agents.rename_save')
       }.width('100%').justifyContent(FlexAlign.End)
-      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).width('100%')
     }.padding(Tokens.page).width('100%')
   }
 
-  @Builder resultList() {
-      List({scroller:this.agentScroller}) {
-        if (this.workspace.loading && !this.workspace.hasRows()) ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) }
-        ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
-            ListItemGroup({ header: () => this.groupHeader(binding) }) {
-              ForEach(this.displayRows(binding), (rowBinding: BoundAgentRow) => this.groupRow(rowBinding, binding.value.id,
-                binding.value.presentation !== 'app-project' || binding.value.lastProject), (rowBinding: BoundAgentRow) =>
-                rowBinding.key)
-            }.id('agents.group.' + binding.value.id)
-            if (binding.value.presentation !== 'app-parent' && !binding.value.folded &&
-                (binding.value.capped || binding.value.totalRowCount > binding.value.rows.length)) ListItem() {
-              Button() {
-                Row({ space: Tokens.gap }) {
-                  Text(binding.value.capped ? (binding.value.rows.length === binding.value.totalRowCount ? tr('agent_collapse') :
-                    tr('agent_show_all_count').replace('{count}',String(binding.value.totalRowCount))) :
-                    String(binding.value.totalRowCount-binding.value.rows.length)+' '+tr('agent_group_more_idle'))
-                    .fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link).layoutWeight(1)
-                  SymbolGlyph(Symbols.down).fontSize(Tokens.symbolFont).fontColor([Colors.link])
-                }.width('100%').padding(Tokens.page).constraintSize({ minHeight: Tokens.touch })
-              }.type(ButtonType.Normal).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).width('100%')
-                .onClick(() => this.workspace.toggleIdleRows(binding.value.id)).id('agents.idle.expand.' + binding.value.id)
+  @Builder railAvatar(binding: BoundAgentRow) {
+    ListItem() {
+      Button({ type: ButtonType.Circle }) {
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Stack() {
+            if (binding.presentation.brand === 'claude') {
+              Image($r('app.media.project_agent_claude')).width(20).height(20).objectFit(ImageFit.Contain)
+            } else if (binding.presentation.brand === 'codex') {
+              Image($r('app.media.project_agent_openai')).width(20).height(20).objectFit(ImageFit.Contain).fillColor(Colors.ink)
+            } else if (this.rowTitle(binding) || binding.presentation.provider) {
+              Text((this.rowTitle(binding) || binding.presentation.provider).trim().slice(0, 1).toUpperCase())
+                .fontSize('15vp').minFontScale(1).maxFontScale(1).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1)
+            } else {
+              SymbolGlyph(Symbols.agent).fontSize('18vp').fontColor([Colors.secondary])
             }
+          }
+          .width(40)
+          .height(40)
+          .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
+          .borderRadius(Tokens.radiusCapsule)
+          .border({
+            width: this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
+            color: this.isRowSelected(binding) ? Colors.link : Colors.divider,
+            radius: Tokens.radiusCapsule
+          })
+          .shadow(PhoneStyle.cardElevation(this.environment.dark))
+          if (binding.presentation.tone === 'needs_you') {
+            NeedsYouPulseDot({ dotSize: 9, tint: Colors.needs, surface: Colors.grouped, bordered: true }).offset({ x: 3, y: 3 })
+          } else if (binding.presentation.tone === 'working') {
+            SessionWorkingDot({ diameter: 13, tint: Colors.working, surface: Colors.grouped, active: this.active }).offset({ x: 3, y: 3 })
+          } else if (binding.presentation.tone === 'done') {
+            Circle().width(10).height(10).fill(Colors.unread)
+              .stroke(Colors.grouped).strokeWidth(1.8)
+          }
+        }.width(40).height(40)
+      }
+      .width(48)
+      .height(48)
+      .padding(0)
+      .backgroundColor(Color.Transparent)
+      .accessibilityText([this.rowTitle(binding), this.rowStatus(binding.presentation)].filter((s: string) => !!s).join(' · '))
+      .accessibilitySelected(this.isRowSelected(binding))
+      .bindTips(this.rowTitle(binding))
+      .onClick(() => {
+        Haptics.selection();
+        this.openRow(binding.bound.value);
+      })
+      .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
+      .id('agent.rail.' + binding.bound.value.id)
+    }
+    .width('100%')
+    .padding({ top: 3, bottom: 3 })
+    .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.onVisible(binding.bound.value, visible ? ratio : 0))
+    .onDisAppear(() => this.onVisible(binding.bound.value, 0))
+  }
+
+  private hasGroupOverflow(group: BoundAgentGroup): boolean {
+    return group.value.presentation !== 'app-parent' && !group.value.folded &&
+      (group.value.capped || group.value.totalRowCount > group.value.rows.length);
+  }
+
+  @Computed get quietSpaceGroups(): BoundAgentGroup[] {
+    return this.groupBindings.filter((group: BoundAgentGroup) => group.value.parent === 'quiet');
+  }
+
+  @Computed get spaceListLines(): SpaceListLine[] {
+    const lines: SpaceListLine[] = [], next = new Map<string, SpaceListLine>();
+    const append = (kind: string, group: BoundAgentGroup, row?: BoundAgentRow): void => {
+      const key = row ? row.key : kind + '/' + group.key;
+      const old = this.spaceLineCache.get(key);
+      const line = old && old.group === group && old.row === row ? old : new SpaceListLine(kind,key,group,row);
+      next.set(key,line); lines.push(line);
+    };
+    const quiet = this.quietSpaceGroups;
+    const groups = this.groupBindings.filter((group: BoundAgentGroup) => group.value.parent !== 'quiet').concat(quiet);
+    for (const group of groups) {
+      if (group === quiet[0]) append('quiet',group);
+      append('header',group);
+      for (const row of this.displayRows(group)) append('session',group,row);
+      if (this.hasGroupOverflow(group)) append('more',group);
+    }
+    this.spaceLineCache = next;
+    return lines;
+  }
+
+  @Builder quietProject(group: BoundAgentGroup, first: boolean, last: boolean) {
+    ListItem() {
+      Column() {
+        if (!first) Divider().strokeWidth(0.5).color(Colors.divider).margin({left:48,right:Tokens.page})
+        Button({type:ButtonType.Normal}) {
+          Row({space:Tokens.inset}) {
+            SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary])
+            Text(this.groupTitle(group.value)).fontSize(Tokens.userBody).minFontScale(Tokens.typeMinScaleFor(Tokens.userBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.userBody)).maxFontScale(Tokens.interfaceScaleFor(16))
+              .fontColor(Colors.ink).fontWeight(FontWeight.Medium).maxLines(2)
+              .textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1).textAlign(TextAlign.Start)
+            Text(String(group.value.totalRowCount)).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel))
+              .maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+            SymbolGlyph(group.value.folded ? Symbols.expand : Symbols.down).fontSize('11vp').fontColor([Colors.tertiary])
+          }.width('100%').constraintSize({minHeight:Tokens.touch}).padding({left:Tokens.page,right:Tokens.page,top:4,bottom:4})
+        }.width('100%').padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText(this.groupTitle(group.value) + ' · ' + group.value.totalRowCount + ' · ' + tr(group.value.folded ? 'agent_expand' : 'agent_collapse'))
+          .onClick(() => this.toggleGroup(group.value.id)).id('agents.group.toggle.' + group.value.id)
+      }.width('100%').backgroundColor(Colors.surface)
+        .borderRadius({topLeft:first ? PhoneStyle.cardRadius : 0,topRight:first ? PhoneStyle.cardRadius : 0,
+          bottomLeft:last && !group.rows.length && !this.hasGroupOverflow(group) ? PhoneStyle.cardRadius : 0,
+          bottomRight:last && !group.rows.length && !this.hasGroupOverflow(group) ? PhoneStyle.cardRadius : 0})
+    }.margin({left:4,right:4}).id('agents.group.' + group.value.id)
+  }
+
+  @Builder groupOverflow(binding: BoundAgentGroup, quiet: boolean = false, lastQuiet: boolean = false) {
+    ListItem() {
+      Button() {
+        Row({ space: Tokens.gap }) {
+          Text(binding.value.capped ? (binding.value.rows.length === binding.value.totalRowCount ? tr('agent_collapse') :
+            tr('agent_show_all_count').replace('{count}',String(binding.value.totalRowCount))) :
+            String(binding.value.totalRowCount-binding.value.rows.length)+' '+tr('agent_group_more_idle'))
+            .fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.link).layoutWeight(1)
+          SymbolGlyph(Symbols.down).fontSize(Tokens.symbolFont).fontColor([Colors.link])
+        }.width('100%').padding(Tokens.page).constraintSize({ minHeight: Tokens.touch })
+      }.type(ButtonType.Normal).buttonStyle(ButtonStyleMode.TEXTUAL)
+          .backgroundColor(quiet ? Colors.surface : Color.Transparent).width('100%')
+          .borderRadius({bottomLeft:lastQuiet ? PhoneStyle.cardRadius : 0,bottomRight:lastQuiet ? PhoneStyle.cardRadius : 0})
+        .onClick(() => this.toggleIdle(binding.value.id)).id('agents.idle.expand.' + binding.value.id)
+    }.margin({left:quiet ? 4 : 0,right:quiet ? 4 : 0})
+  }
+
+  @Builder spaceListItem(line: SpaceListLine) {
+    if (line.kind === 'quiet') {
+      ListItem() {
+        Text(tr('agent_group_quiet_spaces')).fontSize(Tokens.toolLabel).minFontScale(Tokens.typeMinScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(Tokens.toolLabel)).maxFontScale(Tokens.interfaceScaleFor(13))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+          .padding({left:Tokens.page,right:Tokens.page,top:Tokens.section,bottom:Tokens.gap})
+          .width('100%').textAlign(TextAlign.Start).id('agents.quiet.heading')
+      }
+    } else if (line.kind === 'header') {
+      if (line.group.value.parent === 'quiet') {
+        this.quietProject(line.group,line.group === this.quietSpaceGroups[0],
+          line.group === this.quietSpaceGroups[this.quietSpaceGroups.length-1])
+      } else {
+        ListItem() { this.groupHeader(line.group) }.id('agents.group.' + line.group.value.id)
+      }
+    } else if (line.kind === 'session') {
+      this.groupRow(line.row!,line.group.value.id,line.group.value.parent !== 'quiet' ||
+        (line.group === this.quietSpaceGroups[this.quietSpaceGroups.length-1] && !this.hasGroupOverflow(line.group)),
+        line.group.value.parent === 'quiet')
+    } else {
+      this.groupOverflow(line.group,line.group.value.parent === 'quiet',line.group === this.quietSpaceGroups[this.quietSpaceGroups.length-1])
+    }
+  }
+
+  @Builder resultList() {
+    if (this.rail) {
+      List({ scroller: this.agentScroller }) {
+        if (this.workspace.loading && !this.railBindings.length) {
+          ListItem() {
+            Row() { LoadingProgress().width(24).height(24) }
+              .width('100%').justifyContent(FlexAlign.Center).padding({ top: 12, bottom: 12 })
+          }
+        }
+        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)
+      }.cachedCount(5)
+      .width('100%')
+      .height('100%')
+      .alignListItem(ListItemAlign.Center)
+      .scrollBar(BarState.Off)
+      .padding({ top: 6, bottom: 12 })
+      .backgroundColor(Colors.grouped)
+      .id('agents.rail.list')
+    } else {
+      List({scroller:this.agentScroller}) {
+        if (!this.workspace.hasRows() && !this.workspace.loading && this.workspace.sourceProblem()) {
+          ListItem() { Text(tr(this.workspace.sourceProblem())).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page) }.id('agents.unavailable')
+        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) }
+        if (!this.externalSearchControls && shouldShowPersonalAgentsHeading(this.workspace.quickFilter, this.workspace.search, this.personalAgentCount)) this.personalAgentsHeadingRow()
+        if (this.workspace.quickFilter === 'unread' && this.workspace.agentIntroducedUnreadCount > 0) this.agentIntroducedUnreadRow()
+        if (this.workspace.quickFilter === 'unread' && this.workspace.unreadToMark().length > 0) this.markAllSeenRow()
+        if (this.workspace.clearSeenCount() > 0 && (this.workspace.heldSeenCount > 0 || (this.workspace.quickFilter === 'unread' && this.workspace.keepSeenUnread))) this.clearSeenRow()
+        if (this.workspace.groupingMode === 'space') {
+          Repeat<SpaceListLine>(this.spaceListLines).each((entry: RepeatItem<SpaceListLine>) => {
+            this.spaceListItem(entry.item)
+          }).key((line: SpaceListLine) => line.key).virtualScroll({totalCount:this.spaceListLines.length,reusable:false})
+        } else ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
+            ListItemGroup({ header: () => this.groupHeader(binding) }) {
+              Repeat<BoundAgentRow>(this.displayRows(binding)).each((entry: RepeatItem<BoundAgentRow>) => {
+                this.groupRow(entry.item, binding.value.id, binding.value.presentation !== 'app-project' || binding.value.lastProject)
+              }).key((row: BoundAgentRow) => row.key).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
+            }.id('agents.group.' + binding.value.id)
+            if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
           }, (binding: BoundAgentGroup) => binding.key)
         if (this.workspace.groupingMode === 'repo') {
           AgentRepositoryRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog,rows:this.workspace.unpinnedRows,
@@ -1087,22 +2366,27 @@ export struct AgentListPage {
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
           }).key((section:AgentTaskSection)=>section.key)
-        } else if (!this.workspace.hasRows() && !this.workspace.loading) ListItem() {
-          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).padding(Tokens.page).width('100%')
+        } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
+          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).padding(Tokens.page).width('100%')
         }.id('agents.empty')
-      }.width('100%').height('100%').onAreaChange((_:Area,area:Area)=>{this.listWidth=Number(area.width);}).padding({ left: this.rail || this.floatingStatusCards ? 0 : 12, right: this.rail || this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+        .onScrollStart(() => { this.listMoving = true; })
+        .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
+    }
   }
 
   build() {
     Column() {
       if (!this.externalSearchControls) this.filters()
-      if (this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
-      if (this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
-      if (this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.meta).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta))
+      if (!this.rail && this.model.directoryUnavailable > 0) Text(tr('directory_partly_unavailable')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('sys.color.font_secondary')).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.decisions.error) Text(tr(this.decisions.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(Tokens.inset).width('100%')
+      if (!this.rail && this.workspace.error && !this.editorOpen) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
-      if (this.externalSearchControls) {
-        this.resultList()
+      if (this.externalSearchControls || this.rail) {
+        Column() {
+          this.resultList()
+        }.width('100%').layoutWeight(1)
       } else Refresh({ refreshing: $$this.refreshing }) {
         this.resultList()
       }.width('100%').layoutWeight(1).onRefreshing(() => this.refreshAgents())
@@ -1116,5 +2400,9 @@ export struct AgentListPage {
         if (this.compactRoot && Math.abs(y-this.pageOriginY)>0.2) this.pageOriginY=y;
       })
       .bindSheet($$this.editorOpen, this.renameForm(), { title: { title: tr('rename') }, height: SheetSize.MEDIUM, showClose: true })
+      .bindSheet($$this.personalAgentsSheetOpen, this.personalAgentsSheetBuilder(), { height: SheetSize.LARGE, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground })
+      .bindSheet($$this.closeSpaceOpen, this.closeSpaceSheetBuilder(), { height: SheetSize.MEDIUM, detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground,
+        onWillDismiss: (action: DismissSheetAction) => { if (!this.closeSpaceClosing) action.dismiss(); },
+        onDisappear: () => { this.setCloseSpaceOpen(false); this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; } })
   }
 }

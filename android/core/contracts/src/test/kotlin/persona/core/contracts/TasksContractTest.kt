@@ -3,9 +3,12 @@ package persona.core.contracts
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.api.ScheduledTask
+import persona.core.contracts.generated.TodoWaitKind
+import persona.core.contracts.generated.TodoWaitPRBlocker
 
 /** The unified entry's wire shapes (docs/protocol/protocol.md "Tasks and the chat feed") decode, and its events enter the stream. */
 class TasksContractTest {
@@ -134,6 +137,21 @@ class TasksContractTest {
         assertEquals("concern", JsonCodec.decodeFromString<Todo>("""{"id":"c","kind":"concern"}""").kind)
         assertEquals("", JsonCodec.decodeFromString<Todo>("""{"id":"t"}""").kind)
         assertEquals("future-kind", JsonCodec.decodeFromString<Todo>("""{"id":"u","kind":"future-kind"}""").kind)
+    }
+
+    @Test fun todoCarriesTheServersTypedWaitAndAnOlderHubHasNone() {
+        val todo = JsonCodec.decodeFromString<Todo>("""{"id":"t1","title":"Ship the release",
+            "wait":{"kind":"pr_merge","waiting_on":"PR #88","reason":"Fix CSV escaping",
+              "wake_condition":"Checks pass","wake_at":"2026-11-19T10:15:00Z",
+              "until":"2026-11-19T11:30:00Z","since":"2026-11-18T09:45:00Z",
+              "url":"https://github.com/example/app/pull/88",
+              "pr_blockers":["review_required","checks_pending"]}}""")
+        val wait = todo.wait ?: error("wait missing")
+        assertEquals(TodoWaitKind.PrMerge, wait.kind)
+        assertEquals("PR #88", wait.waitingOn)
+        assertEquals("Checks pass", wait.wakeCondition)
+        assertEquals(listOf(TodoWaitPRBlocker.ReviewRequired, TodoWaitPRBlocker.ChecksPending), wait.prBlockers)
+        assertNull(JsonCodec.decodeFromString<Todo>("""{"id":"older","title":"Older hub"}""").wait)
     }
 
     @Test fun unknownKindsAndTodosDecode() {
@@ -317,5 +335,30 @@ class TasksContractTest {
         assertEquals("box", encoded["machine"]?.jsonPrimitive?.content)
         assertEquals("/srv/shop", encoded["cwd"]?.jsonPrimitive?.content)
         assertEquals("review", encoded["tier"]?.jsonPrimitive?.content)
+    }
+
+    @Test fun scheduledTaskCronDecodesAndSerializesWithBackwardCompat() {
+        val decoded = JsonCodec.decodeFromString<ScheduledTask>(
+            """{"id":"c1","title":"Deploy check","prompt":"Check status","repeat":"cron","cron":"*/15 9-18 * * 1-5","cron_text":"Every 15 minutes","enabled":true}"""
+        )
+        assertEquals(ScheduledTask.CRON, decoded.repeats)
+        assertEquals("*/15 9-18 * * 1-5", decoded.cron)
+        assertEquals("Every 15 minutes", decoded.cronText)
+
+        val editable = decoded.editable()
+        assertEquals(ScheduledTask.CRON, editable["repeat"]?.jsonPrimitive?.content)
+        assertEquals("*/15 9-18 * * 1-5", editable["cron"]?.jsonPrimitive?.content)
+        assertFalse("cron_text is read-only and must not be written", editable.containsKey("cron_text"))
+        assertFalse("at must be omitted for cron tasks", editable.containsKey("at"))
+
+        // Older hubs and non-cron tasks omit cron when unset.
+        val olderHub = JsonCodec.decodeFromString<ScheduledTask>("""{"id":"d1","title":"Briefing","prompt":"Report","repeat":"daily","time":"09:00"}""")
+        assertNull(olderHub.cron)
+        assertNull(olderHub.cronText)
+        assertFalse("non-cron task without cron must omit the field for older hubs", olderHub.editable().containsKey("cron"))
+
+        // Switching a cron task to another repeat sends cron = "" explicitly so the hub clears the legacy cron rule.
+        val switched = decoded.copy(repeats = ScheduledTask.DAILY, time = "09:00", cron = "")
+        assertEquals("", switched.editable()["cron"]?.jsonPrimitive?.content)
     }
 }

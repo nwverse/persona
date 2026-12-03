@@ -51,6 +51,9 @@ type Fold struct {
 	// Images: the images the run's calls looked at, in order (FoldImage): a chat shows its turn's under the answer
 	// without opening the run.
 	Images []FoldImage `json:"images,omitempty"`
+	// Botmux: the `botmux send` replies folded into the run (Item.Botmux), in order, so a chat that shows BotMux
+	// sessions as in Lark shows them without opening the run.
+	Botmux []Botmux `json:"botmux,omitempty"`
 	// LatestThinking is a bounded preview of the run's newest thought with words. The original item stays in the fold.
 	LatestThinking *Item `json:"latest_thinking,omitempty"`
 	// SupervisionUser preserves an explicit user-visible action hidden inside this work range.
@@ -218,6 +221,9 @@ type QuestionReply struct {
 	Answer   string `json:"answer,omitempty"`
 }
 
+// NativeLoopID identifies a schedule within a runtime session.
+type NativeLoopID string
+
 // Item is one content block of a Claude Code transcript.
 type Item struct {
 	// Stored identifies an incomplete durable copy. Its source can be requested from
@@ -225,7 +231,7 @@ type Item struct {
 	Stored    *StoredItem     `json:"stored,omitempty"`
 	ID        string          `json:"id"`
 	Seq       int             `json:"seq"`
-	TS        time.Time       `json:"ts"`
+	TS        time.Time       `json:"ts,omitzero"`
 	Role      string          `json:"role"`
 	Kind      string          `json:"kind"`
 	Text      string          `json:"text,omitempty"`
@@ -254,6 +260,8 @@ type Item struct {
 	// Wake marks a background task's notice that started new work after the agent had finished its turn
 	// (not one absorbed mid-turn): the exchange before it is over and its last words are an answer.
 	Wake bool `json:"wake,omitempty"`
+	// NativeLoopID identifies the runtime schedule that fired on a wake item.
+	NativeLoopID NativeLoopID `json:"native_loop_id,omitempty"`
 	// Narration marks public progress text (Claude narration or Codex commentary), including on unfolded pages.
 	Narration bool `json:"narration,omitempty"`
 	// From names the Claude session that sent this message (cross-session messaging), not the user.
@@ -269,6 +277,14 @@ type Item struct {
 	// SupervisionUser is a user's visible action folded into this work item. Ordinary items retain it across pages
 	// and cache restores, matching the iOS model; old items without the field stay unmarked.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// BeforeCompact marks items earlier than the latest active compact_boundary, which cannot be rewound (#18238).
+	BeforeCompact bool `json:"before_compact,omitempty"`
+	// RetiredSegment marks items belonging to a retired logical segment before an engine/machine switch (#18238).
+	RetiredSegment bool `json:"retired_segment,omitempty"`
+	// BranchGroup is overlaid by the Assistant Manager on edited user items to drive the read-only version switcher (#18238).
+	BranchGroup *BranchGroup `json:"branch_group,omitempty"`
+	// BranchRef is attached when session.item falls back to an archived historical branch item (#18238).
+	BranchRef *BranchRef `json:"branch_ref,omitempty"`
 	// Task: a background task notice, or a subagent tool result associated with its launching call.
 	Task         *TaskNote     `json:"task,omitempty"`
 	TurnDuration *TurnDuration `json:"turn_duration,omitempty"`
@@ -292,6 +308,11 @@ type Item struct {
 	// nodes. A chat sums a turn's items (folds' Fold.Usage included) into the turn's usage
 	// (docs/protocol/protocol.md "Token usage on items").
 	Usage []TokenUsage `json:"usage,omitempty"`
+	// Botmux is what this item says without the wrapper BotMux put around it (docs/integrations/engines.md "botmux"):
+	// a Lark message BotMux handed the agent, a message sent through BotMux's trigger, or the agent's `botmux send`
+	// reply. Text keeps the transcript's words, for the apps to show the original. Set by the node; absent for
+	// anything else, for text it cannot read, and from older nodes.
+	Botmux *Botmux `json:"botmux,omitempty"`
 	// Visualization is set on KindVisualization items: a Codex visualize marker's reference to an HTML fragment on
 	// the node. The bytes are not carried here; the session visualization route serves them after path checks.
 	Visualization *Visualization `json:"visualization,omitempty"`
@@ -301,6 +322,11 @@ type Item struct {
 	// ToolViews are out-of-band declarative views attached to a tool_result by the node when recording the turn,
 	// rendered inline in conversation UIs and never included in model context.
 	ToolViews []wire.View `json:"tool_views,omitempty"`
+	// RawTextSHA256 and RawTextTrimmedSHA256 hold the SHA-256 hex digest of the untruncated user Text (and its
+	// \r\n-trimmed form when different), populated before light/clip truncation for local node-side matching
+	// (e.g. BotMux structured turn anchors). Never serialized over the wire.
+	RawTextSHA256        string `json:"-"`
+	RawTextTrimmedSHA256 string `json:"-"`
 }
 
 type StoredItem struct {
@@ -320,6 +346,67 @@ type Visualization struct {
 	Mode  string `json:"mode,omitempty"`
 	Title string `json:"title,omitempty"`
 }
+
+// Botmux is a BotMux-wrapped item's own words and the facts the apps show as tags (docs/protocol/protocol.md
+// "BotMux messages"). Only display names leave the node: never a Lark open_id, email or message id.
+type Botmux struct {
+	Kind BotmuxKind `json:"kind"` // BotmuxMessage | BotmuxTrigger | BotmuxReply
+	Text string     `json:"text"`
+	// Sender is the Lark sender's display name and SenderType its kind ("user", "bot"…), when BotMux named one.
+	Sender     string           `json:"sender,omitempty"`
+	SenderType BotmuxSenderType `json:"sender_type,omitempty"`
+	// Quoted: the message quoted another one; TopicContext: the topic had messages before the agent joined it.
+	Quoted       bool `json:"quoted,omitempty"`
+	TopicContext bool `json:"topic_context,omitempty"`
+	// Thread: the message was posted in a topic (BotMux's placement "thread"), not to the chat itself.
+	Thread         bool               `json:"thread,omitempty"`
+	Attachments    int                `json:"attachments,omitempty"`
+	AttachmentMeta []BotmuxAttachment `json:"attachment_meta,omitempty"`
+	Mentions       []string           `json:"mentions,omitempty"`
+	// Source names who handed a trigger turn to BotMux (its sourceName, "Persona" for the apps' own sends).
+	Source string `json:"source,omitempty"`
+	// Final and Voice describe a reply: BotMux's --response-kind final, and a voice message.
+	Final bool `json:"final,omitempty"`
+	Voice bool `json:"voice,omitempty"`
+	// Truncated: the item's text was clipped inside the wrapper, so Text is only its start.
+	Truncated bool `json:"truncated,omitempty"`
+}
+
+// BotmuxAttachment is safe attachment metadata from BotMux's structured turn record (never a local path or Lark id).
+type BotmuxAttachment struct {
+	Kind     BotmuxAttachmentKind `json:"kind"`
+	Name     string               `json:"name,omitempty"`
+	MimeType MIMEType             `json:"mime_type,omitempty"`
+}
+
+// BotmuxKind identifies the role of a BotMux-decoded transcript item.
+type BotmuxKind string
+
+// Botmux kinds.
+const (
+	BotmuxMessage BotmuxKind = "message"
+	BotmuxTrigger BotmuxKind = "trigger"
+	BotmuxReply   BotmuxKind = "reply"
+)
+
+// Valid reports whether k is one of the known BotMux item kinds.
+func (k BotmuxKind) Valid() bool {
+	return k == BotmuxMessage || k == BotmuxTrigger || k == BotmuxReply
+}
+
+// BotmuxSenderType identifies the sender category reported by BotMux (for example "user" or "bot").
+type BotmuxSenderType string
+
+const (
+	BotmuxSenderUser BotmuxSenderType = "user"
+	BotmuxSenderBot  BotmuxSenderType = "bot"
+)
+
+// BotmuxAttachmentKind identifies the kind of an attachment reported by BotMux (for example "image", "file", "audio").
+type BotmuxAttachmentKind string
+
+// MIMEType is an IANA media type reported on wire metadata (for example "image/png" or "application/pdf").
+type MIMEType string
 
 // TokenUsage is what model requests used, as the transcript records it (#5426): tokens by kind, the way the usage
 // meter counts them (UsageBucket: Input excludes the cache). Model is the model the transcript names (never Claude
@@ -432,6 +519,9 @@ const (
 	ModelRecoveryReasonUnavailable = "model_unavailable"
 )
 
+// TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
+type TaskResultTurnID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
@@ -443,10 +533,13 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
+	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 }
 
 const (
-	A2ADeliveryPrefix   = "persona-a2a-" // Manager-assigned client message IDs for A2A deliveries.
+	SegmentOnceIDPrefix = "segment-once:" // Manager-assigned client message IDs for logical once-only delivery.
+	A2ADeliveryPrefix   = "persona-a2a-"  // Manager-assigned client message IDs for A2A deliveries.
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
@@ -459,6 +552,12 @@ const (
 	SourceMeeting = "meeting"
 	// SourceExtension: an event an extension observed and reported (assistant.event). Title is the extension's name.
 	SourceExtension = "extension"
+	// SourceSideConversation is an agent_send request wrapped by RenderSideConversation: another conversation's
+	// request to an Agent that already holds a task, never the owner answering that task (prompts/assistant/side_conversation.md).
+	SourceSideConversation = "side_conversation"
+	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
+	// by Persona, never the owner's words.
+	SourceWeeklyReview = "weekly_review"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.
@@ -485,20 +584,21 @@ func SourceFromInjected(in *Injected) *MessageSource {
 type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
-	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed
-	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, what a woken agent waits for, or a question's answers
+	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed; extension_event: info|warning|critical
+	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell
 	Line    string `json:"line"`              // the one line to show
-	Detail  string `json:"detail,omitempty"`  // followup once|daily|interval: what the task asks, as the user wrote it
+	Detail  string `json:"detail,omitempty"`  // followup once|daily|interval: what the task asks; extension_event: event body/action hint
 }
 
 // Injected kinds.
 const (
-	InjectedTaskNotice = "task_notice"
-	InjectedFollowup   = "followup"
-	InjectedSystem     = "system"
+	InjectedTaskNotice     = "task_notice"
+	InjectedFollowup       = "followup"
+	InjectedSystem         = "system"
+	InjectedExtensionEvent = "extension_event"
 )
 
 // Compact says how a compaction came about: Trigger "manual" (/compact) or "auto", and the context's size before it.

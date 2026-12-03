@@ -17,6 +17,12 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
   Paths such as `~/.persona/node-attach.sock` are fine; do not put test sockets deep inside temporary directories (Claude Code's scratchpad exceeded the limit).
 - **`/tmp` is not the temporary directory**: On Windows, `os.MkdirTemp("/tmp", …)` means `\tmp` on the current drive, which usually does not exist. Tests that need short paths should use platform-specific files (`listen_*.go` in `orcarttest`).
 - **Windows Python has no `fcntl`**: a repository script that locks with `fcntl.flock` fails with `ModuleNotFoundError` under Git Bash. One that must run on a Windows dev machine locks with `msvcrt.locking` there (`LK_NBLCK` on the first byte, trying again while it raises `PermissionError`), as `scripts/hooks/merge-pr.sh` and `scripts/operations/pr_watch_merge.py` do; two programs sharing a lock file must lock the same byte (seek to 0 first: `open("a+")` starts at the end). Its `subprocess.run(["bash", …])` also searches System32 before PATH, where `bash.exe` is WSL's: take `shutil.which("bash")`.
+- **Git Bash converts an MSYS path only in a program's arguments**: a `/tmp/…` path spliced into a `python3 -c '…'`
+  string reaches Windows Python as it is, and `open()` cannot find it. `scripts/hooks/merge-pr.sh` read the PR title
+  that way, and a failed `$(…)` inside `[[ … ]]` does not trip `set -e`, so the empty title skipped the release merge
+  gate on Windows (#20658). Hand paths over as arguments (`python3 - "$dir" <<'PY'` and `sys.argv`), open JSON with
+  `encoding="utf-8"` (Windows Python's default is the ANSI code page), and read a value a gate depends on in a step
+  whose failure stops the script, never inside a test.
 
 ## Processes and shells
 
@@ -37,6 +43,7 @@ Read this before changing the Windows node (#1090), or developing or testing `pe
 - **PIDs are reused quickly and do not increase monotonically**: Sorting by PID to put wrappers first does not work on Windows. Sort by start time; when walking the parent chain, require ancestors to have started before the current process.
 - **Git Bash breaks the process tree**: MSYS2 emulates `fork`, and for `cd x && cmd` the forked bash that runs `cmd` as a new Windows process exits, so `cmd`'s parent pid names a process that is gone. A walk down from the agent (port discovery) or up to it misses everything below that point, and whether it happens depends on the command line: a lone `python -m http.server` keeps its chain, `cd dir && npx …` loses it (#9815).
   Claude Code's Bash tool is Git Bash on Windows, so this is the usual case, not an edge. A process's engine pane variables (`ORCA_PANE_KEY`, `HERDR_PANE_ID`…) survive it: MSYS passes the environment through its fork and exec. Use them where the tree comes up empty.
+- **A companion on Node.js guessed Unix names**: the Antigravity companion checked `~/.persona/bin/personad` with `existsSync` (which adds no `.exe`), concluded personad was missing and quietly gave the main chat no Persona tools; and its media guard hook was `/bin/sh -c …`, which agy runs through `cmd.exe` on Windows, so every `read_file` failed with "The system cannot find the path specified" (`integrations/antigravity/lib/compat.js`, `lib/media-guard.js`). Both hid behind the companion never connecting at all (#14480). A file check for a program needs `.exe` on Windows, and a hook written for a tool needs that tool's Windows shell.
 
 ## Paths the hub reads
 

@@ -20,6 +20,12 @@
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "continuable": true,
+        "supportWindowMode": [
+          "fullscreen",
+          "split",
+          "floating"
+        ],
         "skills": [
           {
             "entities": [
@@ -44,11 +50,89 @@
               {
                 "scheme": "persona",
                 "host": "password-login"
+              },
+              {
+                "scheme": "persona",
+                "host": "open"
+              }
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "type": "text/plain"
+              },
+              {
+                "type": "text/uri-list"
               }
             ]
           }
         ],
-        "orientation": "auto_rotation_unspecified"
+        "orientation": "auto_rotation_unspecified",
+        "metadata": [
+          {
+            "name": "ohos.ability.shortcuts",
+            "resource": "$profile:shortcuts_config"
+          }
+        ]
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "PersonaAgentExtensionAbility",
+        "srcEntry": "./ets/xiaoyi/agent/PersonaAgentExtensionAbility.ets",
+        "type": "agent",
+        "description": "$string:EntryAbility_desc",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.agent",
+            "resource": "$profile:agent_config"
+          }
+        ]
+      },
+      {
+        "name": "PersonaAgentUIAbility",
+        "srcEntry": "./ets/xiaoyi/agent/PersonaAgentUIAbility.ets",
+        "type": "agentUI",
+        "description": "$string:EntryAbility_desc",
+        "exported": true
+      },
+      {
+        "name": "PersonaFormAbility",
+        "srcEntry": "./ets/formability/PersonaFormAbility.ets",
+        "type": "form",
+        "description": "$string:widget_card_description",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
+      }
+    ],
+    "skillProfiles": [
+      {
+        "name": "persona-assistant",
+        "abilityName": "EntryAbility",
+        "version": "1.0.0",
+        "visibility": "public",
+        "srcEntries": [
+          "../../skills/persona-assistant/scripts/AssistantSkill.ets"
+        ]
+      },
+      {
+        "name": "persona-workspace",
+        "abilityName": "EntryAbility",
+        "version": "1.0.0",
+        "visibility": "public",
+        "srcEntries": [
+          "../../skills/persona-workspace/scripts/WorkspaceSkill.ets"
+        ]
       }
     ],
     "requestPermissions": [
@@ -60,6 +144,15 @@
       },
       {
         "name": "ohos.permission.GET_NETWORK_INFO"
+      },
+      {
+        "name": "ohos.permission.VIBRATE"
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      {
+        "name": "ohos.permission.DETECT_GESTURE"
       },
       {
         "name": "ohos.permission.CAMERA",

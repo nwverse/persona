@@ -49,7 +49,7 @@ func iphoneMac(t *testing.T, h *Manager, id string, devices []proto.IPhoneDevice
 		if c.ID != iphoneExtensionID {
 			t.Errorf("plugin.node.call %s.%s", c.ID, c.Method)
 		}
-		method, params = "iphone."+c.Method, c.Params
+		method, params = "iphone."+c.Method, json.RawMessage(c.Params)
 		mu.Lock()
 		defer mu.Unlock()
 		switch method {
@@ -283,6 +283,7 @@ func TestIPhoneApprovals(t *testing.T) {
 	h.refreshIPhoneMacs(ctx)
 	steps := json.RawMessage(`{"steps": [{"action": "tap", "target": {"n": 4}}, {"action": "type", "text": "secret words"}], "numbering": 7}`)
 
+	deskOf(h)
 	done := make(chan proto.ToolResult, 1)
 	go func() { done <- h.callIPhoneTool(ctx, "c", "iphone_do", steps) }()
 	card := answerCard(t, h, true, false)
@@ -596,11 +597,11 @@ func TestIPhoneInstall(t *testing.T) {
 	mux := h.routes()
 	m, seen := iphoneMac(t, h, "mac", []proto.IPhoneDevice{testIPhone}, nil)
 	m.info.Arch = "arm64"
+	src := &helperDevices{urls: []string{"https://example.com/dl/v1/persona-iphone-bridge-darwin-arm64.gz"}}
+	h.opts.Devices = src
 	if err := h.extensions.reg.SetEnabled(ctx, iphoneExtensionID, true, "test"); err != nil {
 		t.Fatal(err)
 	}
-	src := &helperDevices{urls: []string{"https://example.com/dl/v1/persona-iphone-bridge-darwin-arm64.gz"}}
-	h.opts.Devices = src
 	if code, _ := call(t, mux, "POST", "/api/v1/machines/mac/iphone/install", h.cfg.Token, ""); code != 404 {
 		t.Fatalf("installing needs the computer on: %d", code)
 	}
@@ -744,7 +745,7 @@ func TestIPhonePhonesOnlyFromTheConsent(t *testing.T) {
 		`{"config": {"machines": ["mac"], "phones": []}}`,                                      // taking one away
 		`{"config": {"machines": ["mac"]}}`,                                                    // leaving it out (a form without it)
 	} {
-		code, out := call(t, mux, "PUT", "/api/v1/extensions/iphone/-/config", h.cfg.Token, body)
+		code, out := putTestExtensionConfig(t, mux, "/api/v1/extensions/iphone/-/config", h.cfg.Token, body)
 		if code != 200 || strings.Join(phones(), ",") != "dev-a1" {
 			t.Fatalf("%s: %d %v → %v", body, code, out, phones())
 		}
@@ -871,7 +872,7 @@ func TestIPhoneSelfApp(t *testing.T) {
 	if s := h.iphone(); strings.Join(s.SelfApps, ",") != "com.example.persona" || strings.Join(s.SelfNames, ",") != "Persona" {
 		t.Fatalf("%+v", s)
 	}
-	code, _ := call(t, mux, "PUT", "/api/v1/extensions/iphone/-/config", h.cfg.Token, `{"config": {"machines": ["mac"], "self_apps": [], "self_names": ["x"]}}`)
+	code, _ := putTestExtensionConfig(t, mux, "/api/v1/extensions/iphone/-/config", h.cfg.Token, `{"config": {"machines": ["mac"], "self_apps": [], "self_names": ["x"]}}`)
 	if s := h.iphone(); code != 200 || strings.Join(s.SelfApps, ",") != "com.example.persona" || strings.Join(s.SelfNames, ",") != "Persona" {
 		t.Fatalf("the settings route keeps them: %d %+v", code, s)
 	}
@@ -909,6 +910,7 @@ func TestIPhoneTypedTextStaysOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.refreshIPhoneMacs(ctx)
+	deskOf(h)
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- h.callIPhoneTool(ctx, "c", "iphone_do", json.RawMessage(`{"steps": [{"action": "type", "text": "`+message+`", "target": {"n": 4}},

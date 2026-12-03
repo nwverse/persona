@@ -80,6 +80,39 @@ import PersonaWire
         #expect(page.ready && page.tree?.version == 1)
     }
 
+    @Test func displayedTabsUseSelectionGenerationsAndRestoreAnIneffectiveReceipt() async throws {
+        let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
+        let socket = Socket(); LiveConnection.makeLocal = { socket }
+        let connection = LiveConnection(); connection.usesExtensionUIStream = true; connection.connect(.demo)
+        let model = ExtensionViewModel(plugin: "example", ui: "page", context: .here().forPage(),
+            deps: .init(api: { nil }, connection: { connection }))
+        defer { model.stream?.close(); connection.disconnect() }
+        model.setVisible(true)
+        let request = try #require(socket.request?["request_id"]?.string)
+        socket.emit(#"{"type":"extension_ui_stream","kind":"snapshot","manager":"owner","request_id":"\#(request)","snapshot":{"protocol":1,"session":"session","epoch":"epoch","version":1,"root_key":"page","view":{"tabs":{"name":"space","value":"a","items":[{"value":"a","title":"A"},{"value":"b","title":"B"}],"action":{"id":"switch"}},"sections":[]}}}"#)
+        let stream = try #require(model.stream)
+        let revision = try #require(stream.displayedRevision)
+        let first = model.preparedTab("b", displayed: revision)
+        let second = model.preparedTab("a", displayed: revision)
+        let latest = model.preparedTab("b", displayed: revision)
+        #expect(await first().cancelled)
+        #expect(await second().cancelled)
+        #expect(model.values["space"] == "b")
+        let task = Task { await latest() }
+        for _ in 0..<10 where socket.request?["request"]?.string != "event" { await Task.yield() }
+        let event = try #require(socket.request?["interaction"]?["event_id"]?.string)
+        let eventRequest = try #require(socket.request?["request_id"]?.string)
+        #expect(socket.request?["interaction"]?["value"]?["space"] == .string("b"))
+        socket.receipt(event, request: eventRequest)
+        socket.delta()
+        let outcome = await task.value
+        #expect(outcome.error == nil && !outcome.cancelled)
+        #expect(model.values["space"] == "a", "An accepted receipt without a tab change restores the authoritative tab")
+        #expect(socket.sent.filter { $0["request"]?["request"]?.string == "event" }.count == 1)
+        _ = model.preparedTab("b", displayed: stream.displayedRevision)
+        #expect(model.values["space"] == "b", "The same tab can be selected again")
+    }
+
     @Test func reviewSummarySurvivesUpdatesAndFreezesWithItsOwnActionValues() async throws {
         let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
         let socket = Socket(); LiveConnection.makeLocal = { socket }
@@ -343,10 +376,11 @@ import PersonaWire
         let previous = LiveConnection.makeLocal; defer { LiveConnection.makeLocal = previous }
         let socket = Socket(); let (connection, page) = setup(socket); defer { page.close(); connection.disconnect() }
         socket.snapshot()
-        var resolved: [String] = []
+        var resolved: [Interaction] = []
         page.resolveHostConfirmation = { resolved.append($0) }
-        func host(_ id: String, session: String = "session", confirm: String = "Confirm saved action") {
-            socket.emit(#"{"type":"interaction","interaction":{"id":"\#(id)","machine_id":"","session_id":"\#(session)","kind":"permission","tool_name":"extension.ui","tool_input":{"id":"callback","confirm":"\#(confirm)"},"summary":"\#(confirm)"}}"#)
+        func host(_ id: String, session: String = "session", confirm: String = "Confirm saved action",
+                  createdAt: String = "2026-01-02T03:04:05.000000001Z") {
+            socket.emit(#"{"type":"interaction","interaction":{"id":"\#(id)","machine_id":"","session_id":"\#(session)","kind":"permission","created_at":"\#(createdAt)","tool_name":"extension.ui","tool_input":{"id":"callback","confirm":"\#(confirm)"},"summary":"\#(confirm)"}}"#)
         }
         let unconfirmed = try page.freeze(savedAction(page), values: [:])
         let noConsent = Task { try? await page.perform(unconfirmed) }
@@ -361,8 +395,10 @@ import PersonaWire
         host("changed-consent", confirm: "Different consent")
         #expect(resolved.isEmpty)
         host("saved-consent"); host("saved-consent")
+        host("saved-consent", createdAt: "2026-01-02T03:04:05.000000002Z")
         for _ in 0..<10 where resolved.isEmpty { await Task.yield() }
-        #expect(resolved == ["saved-consent"])
+        #expect(resolved.map(\.id) == ["saved-consent"])
+        #expect(resolved.first?.createdAtWire == "2026-01-02T03:04:05.000000001Z")
         socket.delta(); socket.receipt(confirmed.interaction.eventId)
         #expect(try await consent.value?.toast == "Once")
     }

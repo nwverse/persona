@@ -13,11 +13,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -534,10 +536,11 @@ var runningBinary = func() (path string, fi os.FileInfo, ok bool) {
 	if err != nil {
 		return "", nil, false
 	}
+	exe = strings.TrimSuffix(exe, " (deleted)")
 	if r, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = r
 	}
-	fi, err = os.Stat(exe)
+	fi, err = runningBinaryInfo(exe)
 	if err != nil {
 		return "", nil, false
 	}
@@ -590,7 +593,11 @@ type binaryWatch struct {
 	// guardPath optionally persists the last restart target identity across process restarts to break restart loops.
 	guardPath string
 	// waitUntilIdle, when true, never interrupts active turns past idleMost and cancels waiting if the file reverts.
-	waitUntilIdle bool
+	waitUntilIdle   bool
+	hostDataDir     string
+	hubVersion      atomic.Pointer[func() string]
+	preferPackage   atomic.Pointer[func() bool]
+	drainForCutover func() bool
 }
 
 // newBinaryWatch follows the file this process runs from; nil when it cannot tell which.
@@ -619,6 +626,55 @@ func (w *binaryWatch) prefix() string {
 		return w.logPrefix
 	}
 	return "assistant"
+}
+
+// A service using the Hub's installed programs follows the slot that
+// actually took over. This also holds it back during a self-update trial.
+func (w *binaryWatch) confirmedReplacement(ctx context.Context) bool {
+	if prefer := w.preferPackage.Load(); prefer != nil && (*prefer)() {
+		return false
+	}
+	if w.hostDataDir == "" {
+		return true
+	}
+	bin, err := filepath.EvalSymlinks(filepath.Join(w.hostDataDir, "bin"))
+	if err != nil || filepath.Dir(w.path) != bin {
+		return true
+	}
+	pending := update.PendingPath(filepath.Join(w.hostDataDir, "update"))
+	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if _, err := os.Lstat(update.DevelopmentAdoptionPath(filepath.Dir(pending))); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	control := filepath.Join(w.hostDataDir, "run", "hub-edge.sock")
+	if info, err := os.Stat(control); err != nil || info.Mode()&os.ModeSocket == 0 {
+		return true // standalone host or a Hub without an edge
+	}
+	hubVersion := w.hubVersion.Load()
+	if hubVersion == nil {
+		return false
+	}
+	want := (*hubVersion)()
+	if want == "" {
+		return false
+	}
+	got, err := update.BuildOf(ctx, w.path)
+	version, _, _ := strings.Cut(got, "\n")
+	return err == nil && version == want && (*hubVersion)() == want
+}
+
+func (w *binaryWatch) setPreferPackage(prefer func() bool) {
+	if w != nil {
+		w.preferPackage.Store(&prefer)
+	}
+}
+
+func (w *binaryWatch) setHubVersion(version func() string) {
+	if w != nil {
+		w.hubVersion.Store(&version)
+	}
 }
 
 func (w *binaryWatch) readRestartRecord() (binaryRestartRecord, bool) {
@@ -689,6 +745,12 @@ func (w *binaryWatch) nextWith(ctx context.Context, idle func() assistant.Idle, 
 		}
 		fi, err := os.Stat(w.path)
 		if err != nil || sameFile(fi, w.seen) {
+			continue
+		}
+		if w.drainForCutover != nil && w.drainForCutover() {
+			return true
+		}
+		if !w.confirmedReplacement(ctx) {
 			continue
 		}
 		if w.loopGuarded(fi) {
@@ -839,6 +901,8 @@ func (w *binaryWatch) prepareExitForNew(ctx context.Context) bool {
 	switch {
 	case ctx.Err() != nil:
 		return false
+	case !w.confirmedReplacement(ctx):
+		return false
 	case err != nil:
 		fmt.Fprintf(w.out, "%s: the new %s is gone (%v): going on with this one\n", w.prefix(), w.path, err)
 		return false
@@ -869,6 +933,8 @@ func (w *binaryWatch) restartOnNew(ctx context.Context, env []string) {
 	fi, err := os.Stat(w.path)
 	switch {
 	case ctx.Err() != nil:
+		return
+	case !w.confirmedReplacement(ctx):
 		return
 	case err != nil:
 		fmt.Fprintf(w.out, "assistant: the new %s is gone (%v): going on with this one\n", w.path, err)
@@ -910,6 +976,9 @@ func BindBuiltin(ctx context.Context, home, hub string, code func(context.Contex
 		}
 	case !errors.Is(err, managerconf.ErrNotBound):
 		return false, ConfigError{fmt.Errorf("%s: %w", managerconf.DefaultFile(home), err)}
+	}
+	if err := admitManagerChanges(home, i18n.Terminal()); err != nil {
+		return false, err
 	}
 	c, err := code(ctx)
 	if err != nil {

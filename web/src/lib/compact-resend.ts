@@ -9,8 +9,8 @@
 // - Sessions that do not support compaction (non-Claude terminals, runtimes, botmux, offline, read-only, or hubs
 //   without `assistant_compact`) are not offered a broken action.
 import { IMAGE_LIMIT_CODE, isRetryText } from "./api-errors";
-import { CONTEXT_RE } from "./compatibility";
-import { sessionCan, stateOf } from "./format";
+import { replaceContextBlocks } from "./compatibility";
+import { sessionCan, activityOf } from "./format";
 import { isInterjectContext, tagAttrs, withoutViewErrors, type ChatLine, type UserMessage } from "./turns";
 import type { Item, Session } from "./types";
 
@@ -84,7 +84,7 @@ export function compactResendSupport(session: Session | undefined, opts: Compact
   if (session.source_kind) return { supported: false, mode: null };
   if (session.host === "botmux") return { supported: false, mode: null };
   if (session.agent && session.agent !== "claude") return { supported: false, mode: null };
-  const st = stateOf(session);
+  const st = activityOf(session);
   if (st === "offline" || st === "needs_you" || st === "working") return { supported: false, mode: null };
   return { supported: true, mode: "claude-terminal" };
 }
@@ -95,9 +95,9 @@ export function compactResendSupport(session: Session | undefined, opts: Compact
  * forwards, `<persona-file>`, `<pasted_content>`, `<attached_images>`, slash commands, and plain text) verbatim.
  */
 export function cleanRawUserText(raw: string, stripImagePlaceholders: boolean): string {
-  let out = withoutViewErrors(raw).replace(CONTEXT_RE, (whole, attrs: string) => {
-    if (!attrs.trim()) return ""; // hub's realtime snapshot, re-prepended on send
-    const { kind, title } = tagAttrs(attrs);
+  let out = replaceContextBlocks(withoutViewErrors(raw), (block, whole) => {
+    if (!block.attrs.trim()) return ""; // hub's realtime snapshot, re-prepended on send
+    const { kind, title } = tagAttrs(block.attrs);
     if (kind === "skill-instructions" || kind === "message-source" || isInterjectContext({ kind, title })) return "";
     return whole;
   });

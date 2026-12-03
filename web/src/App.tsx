@@ -2,8 +2,8 @@
 // module's code and strings load when its page first opens.
 import "./modules";
 import { Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
-import { api, ApiError, errorText, getToken, handleUnauthorized, setToken } from "./lib/api";
-import { pair, takeToken } from "./lib/auth";
+import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, setToken } from "./lib/api";
+import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PageBoundary } from "./views/PageBoundary";
@@ -25,26 +25,29 @@ import { askSide } from "./lib/side-panel";
 import { resolveSessionLink, sessionLinkRoute, type SessionLink } from "./lib/session-link";
 import { engineSwitchHome } from "./lib/engine-switch";
 import { askSubagentPanel, followChildSession, splitSubagentLink } from "./lib/subagent-link";
-import { href, inWorkView, navigate, onLinkClick, type Route, routePath, useRoute, withWorkView } from "./lib/router";
+import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripExtensionState, useRoute, withWorkView } from "./lib/router";
 import { agentChatKey, noteChatShown, personaChatKey } from "./lib/recent-chats";
 import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
+import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
 import { watchRoster } from "./lib/managers";
-import { t } from "./i18n";
+import { useChosenManager } from "./lib/manager-choice";
+import { startOutboxRechecks } from "./lib/outbox";
+import { formatDate, t } from "./i18n";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
-import { Empty } from "./views/session/files/parts";
+import { Empty } from "./views/session/files/empty";
 import { AgentsPage } from "./views/AgentsPage";
 import { ChatView } from "./views/chat/ChatView";
 import { preloadCloseout } from "./views/chat/closeout-chunks";
-import { Home } from "./views/Home";
 import { PersonaAssistant } from "./views/PersonaAssistant";
 import { NewWorktreeHost } from "./views/NewWorktreeHost";
-import { CloseAgentHost } from "./views/CloseAgentHost";
+import { CloseAgentLauncher } from "./views/CloseAgentLauncher";
+import { CloseSpaceHost } from "./views/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
 import { selectWorkspace } from "./lib/workspace-selection";
@@ -55,8 +58,14 @@ import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent";
 import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette";
 import { sidebarRail, sidebarShown, useLayout } from "./lib/layout";
+import { useMacChromeMode } from "./lib/mac-chrome";
+import { useSidebarTransition, type MacContourDriver, type SidebarMode } from "./lib/sidebar-transition";
+import { MacBayTools, MacMainContour } from "./views/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/Sidebar";
+import { ShellLive } from "./core/ShellSlots";
+import { IncomingCallHost } from "./views/assistant/IncomingCallHost";
+import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
 import { closePanel, usePanel } from "./lib/panel";
@@ -64,10 +73,11 @@ import { ExtensionNavPage } from "./views/extensions/ExtensionSlots";
 import { useExtensionPlace } from "./lib/extension-slots";
 import { AttentionSignals } from "./lib/attention-signals";
 import { clearDesktopIsland, DesktopIslandSignals } from "./lib/desktop-island";
+import { TextLookupHost } from "./text-lookup/host";
 import { openStartPage } from "./lib/start-page";
-import { conversationRoute } from "./lib/conversation-page";
+import { conversationRoute, spacePage } from "./lib/conversation-page";
 import { useTrackTitle } from "./lib/tracks";
-import { healthReadOnly } from "./lib/health-archive";
+import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
 import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
@@ -80,6 +90,9 @@ connectModuleHub(getState, subscribe);
 // The sign-in page is only for a browser that isn't signed in yet (#4603): every load after that would carry it on the
 // first screen for nothing. Its chunk (and its words, the login namespace) loads when it is drawn.
 const Login = lazyPage(() => import("./views/Login").then((m) => m.Login));
+// the folded sidebar unfolding over the page while the pointer rests on the rail (views/SidebarPeek.tsx)
+// (fetched when a pointer first comes onto the rail, which a peek has to rest on anyway; the idle tier has no room)
+const SidebarPeek = lazyPage(() => import("./views/SidebarPeek").then((m) => m.default));
 const AgentsView = lazyPage(() => import("./views/agents/AgentsView").then((m) => m.AgentsView), { routes: ["agents"] });
 const AgentArchives = lazyPage(() => import("./views/agents/AgentArchives").then((m) => m.AgentArchives), { routes: ["agent-archives"] });
 const CompareRuns = lazyPage(() => import("./views/CompareRuns").then((m) => m.CompareRuns), { routes: ["compare"] });
@@ -96,10 +109,15 @@ const Space = lazyPage(() => import("./views/spaces/Space").then((m) => m.Space)
 const History = lazyPage(() => import("./views/assistant/History").then((m) => m.History), { routes: ["history"] });
 const Profile = lazyPage(() => import("./views/assistant/Profile").then((m) => m.Profile), { routes: ["profile"] });
 const Routines = lazyPage(() => import("./views/assistant/Routines").then((m) => m.Routines), { routes: ["routines"] });
+const Notifications = lazyPage(() => import("./views/Notifications").then((m) => m.Notifications), { routes: ["notifications"] });
+// Overview, the morning glance (#overview): a chunk of its own, fetched at the start when it is the page opened
+const Home = lazyPage(() => import("./views/Home").then((m) => m.Home), { routes: ["home"] });
 const Inbox = lazyPage(() => import("./views/inbox/Inbox").then((m) => m.Inbox), { routes: ["inbox"] });
+const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m) => m.MessagesPage), { routes: ["messages"] });
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TodosView = lazyPage(() => import("./views/Todos").then((m) => m.TodosView), { routes: ["todos"] });
+const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
 // an address that is no page (lib/router.ts "not-found"): loaded only by one
 const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound));
 // Keep the shortcut palette warm. The new-agent dialog loads only when opened.
@@ -121,6 +139,8 @@ const Palette = lazyPage(() => import("./views/Palette").then((m) => m.Palette),
 // wide screen loads too; Shell loads it once the screen is narrow. A load that fails leaves the toasts at the bottom of
 // the page until the next toast tries again.
 const ToastLift = lazyPage(() => import("./ui/toast-lift").then((m) => m.ToastLift));
+// the phone tab bar (lib/phone-nav.ts) loads only where it is drawn: a narrow screen that chose it
+const PhoneTabBar = lazyPage(() => import("./views/PhoneTabBar").then((m) => m.PhoneTabBar));
 function PhoneToasts(props: ToastLiftProps) {
   return (
     <OverlayBoundary open onClose={() => {}}>
@@ -179,24 +199,27 @@ function openWorkspaceInTree(target: WorkspaceTarget) {
 // lib/todo-triage.ts changes App's exports, so the page reloads where it used to refresh in place.
 export { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage";
 
+// What the desktop app's tray can start (#21379): its own chunk, loaded only in an app that has the bridge's setLive.
+if (typeof window !== "undefined" && window.personaDesktop?.setLive) void import("./lib/desktop-live-offers").then((m) => m.startDesktopOffers());
+
 export function App() {
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
   const [joining, setJoining] = useState(() => Boolean(linked?.token));
   const [linkError, setLinkError] = useState("");
 
+  useEffect(() => authed ? startOutboxRechecks() : undefined, [authed]);
+
   useEffect(() => {
     if (!linked?.token) return;
     let live = true;
-    // Already signed in here (the link opened again): keep this browser's token instead of minting another one.
-    const signedIn = getToken() ? api("/machines").then(() => true, () => false) : Promise.resolve(false);
-    signedIn
-      .then((ok) => (ok ? undefined : pair(linked.token)))
+    const viewLink = isViewLinkToken(linked.token);
+    openLinkedToken(linked.token)
       .then(() => live && setAuthed(true))
       .catch((err) => {
         if (!live) return;
         const msg = errorText(err);
-        const invalid = (err instanceof ApiError && err.status === 401) || msg === "invalid token";
-        setLinkError(invalid ? t("app.link_token_invalid") : msg);
+        const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
+        setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
         setAuthed(Boolean(getToken())); // still signed in from before: stay in
       })
       .finally(() => live && setJoining(false));
@@ -207,14 +230,23 @@ export function App() {
 
   useEffect(() => {
     handleUnauthorized(() => {
+      const wasTemporary = isTemporaryViewSession();
       setToken("");
       reset();
       // and the notch island's agents (#7669), as signing out clears them: not left to the shell's unmount
       clearDesktopIsland();
-      // say why the sign-in page is back: this browser's credential stopped working (revoked, or the hub forgot it)
-      setLinkError(t("app.signed_out"));
+      // say why the sign-in page is back: a temporary view link expired, or this browser's credential was revoked
+      setLinkError(t(wasTemporary ? "app.view_link_expired" : "app.signed_out"));
       setAuthed(false);
     });
+  }, []);
+
+  const exitReadOnlyView = useCallback(() => {
+    clearTemporaryViewToken();
+    reset();
+    clearDesktopIsland();
+    setLinkError("");
+    setAuthed(false);
   }, []);
 
   useEffect(() => {
@@ -230,7 +262,7 @@ export function App() {
       {joining ? (
         <Joining />
       ) : authed ? (
-        <Shell />
+        <Shell onSignIn={exitReadOnlyView} />
       ) : (
         <PageBoundary page="login">
           <Suspense fallback={<PageLoading />}>
@@ -325,23 +357,36 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     return { link: undefined, to: "", mid: route.mid, sid: pane?.sid };
   }
   if (route.name !== "session") return undefined;
+  // A page's link: the address, and the machine whose rows it opens.
+  const go = (to: string, mid = route.mid, sid?: string): PageTarget => ({ link: undefined, to, mid, sid });
   // A compact card, explicit standalone page ("Open as page"), or message link opens this conversation directly.
   const exact = (): PageTarget => ({ link: "exact", to: "", mid: route.mid, sid: route.sid });
+  // An outbox refusal names the pane to open, even when its chat normally redirects to Assistant or a parent.
+  if (route.standalone && route.view === "term") return exact();
   // Deep link to an embedded subagent (`<parent>@<agent>`): open its parent session + subagent detail panel (#14323).
   const sub = splitSubagentLink(route.sid);
   if (sub) {
-    if (route.at || route.standalone) return exact();
     const parentRow = pageRows(s, route.mid).find((r) => r.session_id === sub.parent);
+    // A stored Health parent whose module is off opens its read-only archive even for a message or standalone link:
+    // the subagent panel has no writer to embed there.
+    if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, sub.parent, route.at)));
+    // Cold start with the module off: wait for the parent row rather than mount the writer chat on a full-UUID link.
+    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    if (route.at || route.standalone) return exact();
     const dest = parentRow?.assistant
       ? conversationRoute(route.mid, sub.parent, s.sessions, s.assistant, parentRow)
       : { ...route, sid: sub.parent };
-    return { link: undefined, to: routePath(dest), mid: route.mid, sid: undefined, parent: sub.parent, subagent: { mid: route.mid, sid: route.sid } };
+    return { ...go(routePath(dest)), parent: sub.parent, subagent: { mid: route.mid, sid: route.sid } };
   }
   const rows = pageRows(s, route.mid);
   const row = rows.find((r) => r.session_id === route.sid);
+  // Cold start with the Health module off: a full-UUID link settles "exact" below and would mount the writer chat
+  // before the row that proves it a stored Health conversation arrives. Wait for the rows first (#13403).
+  if (!row && !s.loaded && healthModuleOff(true)) return go("");
   // a Persona conversation's `/s/…` link (a push, a copied address): its own page, which draws its plan cards, questions
-  // and tasks; the agent chat here shows none of them
-  if (row?.assistant && !route.at) return { link: undefined, to: routePath(conversationRoute(route.mid, route.sid, s.sessions, s.assistant, row)), mid: route.mid, sid: undefined };
+  // and tasks; the agent chat here shows none of them. A stored Health conversation whose module is off keeps this
+  // move for a message link too: the read-only archive opens at that message, never the writer chat.
+  if (row?.assistant && (!route.at || (row.space && healthReadOnly(row.space)))) return go(routePath(route.at && row.space ? spacePage(row.space, route.sid, route.at) : conversationRoute(route.mid, route.sid, s.sessions, s.assistant, row)));
   // a lead's worker's (#5180): the lead's page, the worker in its Team panel
   const worker = workerTarget(rows, route.mid, row, inWorkView(route));
   if (worker && !route.standalone) return worker;
@@ -352,17 +397,20 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   const parent = row ? foldsUnder(row) : undefined;
   const parentMid = row ? foldsUnderMachine(row) : route.mid;
   if (parent && !(parentMid === route.mid && parent === route.sid)) {
-    if (route.at || route.standalone) return exact();
     const parentRow = pageRows(s, parentMid).find((r) => r.session_id === parent);
+    // A Health parent whose module is off keeps the read-only archive even through a folded child's message link.
+    if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, parent, route.at)), parentMid);
+    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    if (route.at || route.standalone) return exact();
     const dest = parentRow?.assistant
       ? conversationRoute(parentMid, parent, s.sessions, s.assistant, parentRow)
       : withWorkView({ name: "session", mid: parentMid, sid: parent }, inWorkView(route));
-    return { link: undefined, to: routePath(dest), mid: parentMid, sid: undefined, parent, subagent: { mid: route.mid, sid: route.sid } };
+    return { ...go(routePath(dest), parentMid), parent, subagent: { mid: route.mid, sid: route.sid } };
   }
   // an earlier session of a conversation that moved between Claude Code and Codex (#5054): the conversation's own row,
   // whose chat reads that session's stretch in its place
   const home = engineSwitchHome(rows, route.sid);
-  if (home) return route.at ? exact() : { link: undefined, to: routePath(withWorkView({ name: "session", mid: route.mid, sid: home.session_id }, inWorkView(route))), mid: route.mid, sid: undefined };
+  if (home) return route.at ? exact() : go(routePath(withWorkView({ name: "session", mid: route.mid, sid: home.session_id }, inWorkView(route))));
   // an old `/s/…` link of a pane in a tab becomes that tab's `/t/…`
   const tab = tabOfSessionLink(rows, route);
   // a `/s/…` link with only the front of an id (the 8-character ones shown everywhere, #2464): the whole id's link;
@@ -375,13 +423,15 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   return { link: link.kind, to, mid: route.mid, sid: shown ? route.sid : undefined };
 }
 
-function Shell() {
+function Shell({ onSignIn }: { onSignIn: () => void }) {
   // a module switched on or off, or the hub's features changing what it serves, routes the address again
   useModuleStates();
   const route = useRoute();
   // an error report's breadcrumb: the kind of page only (its name), never the ids or the query in its address
   useEffect(() => navigationCrumb(route.name), [route.name]);
   const conn = useStore((s) => s.conn);
+  const readOnlySession = useStore((s) => s.readOnlySession);
+  const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);
   // this hub goes on the list of hubs to switch between, under the name it gives itself
   const hubName = useStore((s) => s.hubName);
   useEffect(() => void rememberHub(here(), hubName), [hubName]);
@@ -448,6 +498,7 @@ function Shell() {
 
   // ── the sidebar: a column on a wide screen, a drawer over the page on a narrow one (#1996) ──
   const narrow = useMedia(NARROW);
+  const phoneNav = usePhoneNavMode();
   // the toasts' placement, in before the first toast in practice
   useEffect(() => {
     if (narrow) void ToastLift.preload().catch(() => {});
@@ -461,10 +512,41 @@ function Shell() {
   const drawerBox = useRef<HTMLDivElement>(null);
   const sidebarId = useId();
   const scrim = useRef<HTMLDivElement>(null);
-  const mainBox = useRef<HTMLElement>(null);
+  const mainBox = useRef<HTMLElement | null>(null);
+  const [mainEl, setMainEl] = useState<HTMLElement | null>(null);
+  const setMainRef = useCallback((el: HTMLElement | null) => {
+    mainBox.current = el;
+    setMainEl(el);
+  }, []);
   const a11y = drawerA11y(narrow, drawer);
   // folded to its icons on a wide screen (⌘⌥B, kept in this browser); a narrow screen keeps the full drawer
   const rail = !narrow && sidebarRail(layout);
+  const [peek, setPeek] = useState(false);
+  if (peek && !rail) setPeek(false);
+  // folded away by a press or Esc while the pointer is on the rail: it unfolds again only once the pointer has left it
+  const peekMuted = useRef(false);
+  const onPeek = useCallback((on: boolean) => {
+    if (!on) peekMuted.current = false;
+    else if (!peekMuted.current) setPeek(true);
+  }, []);
+  const macChrome = useMacChromeMode();
+  const macWindowed = macChrome === "windowed" && !narrow;
+  const sidebarMode: SidebarMode = rail ? "rail" : sidebarShown(layout) ? "expanded" : "hidden";
+  const macBay = macWindowed ? sidebarMode : undefined;
+  const fullLayerRef = useRef<HTMLDivElement>(null);
+  const railLayerRef = useRef<HTMLDivElement>(null);
+  const contourDriverRef = useRef<MacContourDriver>(null);
+  const { animating: sidebarAnimating, leaving: leavingSidebar } = useSidebarTransition({
+    shellRef: shell,
+    columnRef: drawerBox,
+    mainEl,
+    fullLayerRef,
+    railLayerRef,
+    contourDriverRef,
+    mode: sidebarMode,
+    narrow,
+    macWindowed,
+  });
   useEffect(() => {
     if (!narrow) setDrawer(false);
   }, [narrow]);
@@ -544,10 +626,19 @@ function Shell() {
   useSessionPanels(at, pane, chat);
 
   const trackTitle = useTrackTitle(route.name === "track" ? route.slug : "");
-  const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "")?.title;
+  const extensionPicked = useChosenManager();
+  const extensionSwitchRef = useRef(extensionPicked);
+  const switchedExtension = route.name === "extension" && !moduleExtensionAt(route.extension) && extensionSwitchRef.current !== extensionPicked;
+  useEffect(() => {
+    extensionSwitchRef.current = extensionPicked;
+    if (!switchedExtension) return;
+    const next = stripExtensionState();
+    if (next !== null) navigate(next, true);
+  }, [extensionPicked, switchedExtension]);
+  const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "", extensionPicked ?? undefined)?.title;
   const title =
-    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "starred" ? t("starred.title")
-      : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? route.space : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings")
+    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title")
+      : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? route.space : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
 
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
@@ -587,7 +678,7 @@ function Shell() {
       // Health's existing data stays in the default panel without its module (including a core-only build), rather
       // than depending on the optional Space Conversations extension or opening an editable new-conversation home.
       const archive = healthReadOnly(route.slug);
-      main = route.sid || archive ? <Space key={`${route.slug}/${route.sid ?? "home"}`} slug={route.slug} sid={route.sid} fresh={route.fresh || archive} onToggleSidebar={toggle} /> : <SpaceExtensionEntry slug={route.slug} />;
+      main = route.sid || route.fresh || archive ? <Space key={`${route.slug}/${route.sid ?? "home"}`} slug={route.slug} sid={route.sid} fresh={route.fresh || archive} at={route.at} onToggleSidebar={toggle} /> : <SpaceExtensionEntry slug={route.slug} />;
       break;
     }
     case "track-new":
@@ -599,11 +690,17 @@ function Shell() {
     case "inbox":
       main = <Inbox id={route.id} manager={route.manager} onToggleSidebar={toggle} />;
       break;
+    case "messages":
+      main = <MessagesPage path={route.path} onToggleSidebar={toggle} />;
+      break;
     case "starred":
       main = <StarredMessages onToggleSidebar={toggle} />;
       break;
     case "routines":
       main = <Routines onToggleSidebar={toggle} />;
+      break;
+    case "notifications":
+      main = <Notifications onToggleSidebar={toggle} />;
       break;
     case "kb":
       main = <Knowledge kind={route.kind} id={route.id} onToggleSidebar={toggle} />;
@@ -613,6 +710,9 @@ function Shell() {
       break;
     case "todos":
       main = <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />;
+      break;
+    case "tasks":
+      main = <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
       break;
     case "agents":
       main = <AgentsView key={route.id ?? ""} id={route.id} onToggleSidebar={toggle} />;
@@ -649,18 +749,25 @@ function Shell() {
       // a reserved extension-page id a feature module draws (the health module's water and protein pages, #13176)
       main = moduleExtensionAt(route.extension)
         ? <ModuleExtensionPage key={`${route.extension}/${route.ui}${location.search}`} extension={route.extension} ui={route.ui} onToggleSidebar={toggle} />
-        : <ExtensionNavPage key={`${route.extension}/${route.ui}`} extension={route.extension} ui={route.ui} onToggleSidebar={toggle} />;
+        : <ExtensionNavPage key={`${extensionPicked ?? ""}/${route.extension}/${route.ui}`} extension={route.extension} ui={route.ui} state={switchedExtension ? "" : (route.state ?? "")} onToggleSidebar={toggle} />;
       break;
     case "not-found":
       main = <NotFound onToggleSidebar={toggle} />;
       break;
     default:
-      main = <Home onNewAgent={openNewAgent} onToggleSidebar={toggle} />;
+      main = <Home onToggleSidebar={toggle} />;
   }
 
   return (
     // #root is 100dvh (index.html); with a soft keyboard up (iOS) the shell is only the part above it (lib/viewport.ts)
-    <div ref={shell} data-app-shell data-sidebar-hidden={!sidebarShown(layout) || undefined} className="flex h-full overflow-hidden bg-page">
+    <div
+      ref={shell}
+      data-app-shell
+      data-sidebar-hidden={!sidebarShown(layout) || undefined}
+      data-mac-chrome={macChrome}
+      data-mac-bay={macBay}
+      className="flex h-full overflow-hidden bg-page"
+    >
       {/* wide: a fixed column; narrow: a drawer over the page, clear of a landscape notch and the home indicator */}
       <div
         ref={drawerBox}
@@ -675,12 +782,55 @@ function Shell() {
           drawer ? "translate-x-0 shadow-overlay" : "-translate-x-full",
           // ⌘⌥B folds it to the rail, ⌘⇧↵ hides it, on a wide screen; unfolded, its right edge drags (SidebarResize)
           rail ? "lg:w-14" : "lg:w-[var(--sidebar-w,284px)]",
-          !sidebarShown(layout) && "lg:hidden",
+          !sidebarShown(layout) && !sidebarAnimating && "lg:hidden",
         )}
         style={{ transitionTimingFunction: EASE }}
       >
-        {rail ? <SidebarRail route={route} onSearch={() => openPalette("jump")} onNewAgent={openNewAgent} /> : <Sidebar active={narrow ? drawer : sidebarShown(layout)} route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} onNavigate={close} workspaceActions={workspaceActions} />}
-        {!narrow && !rail && <SidebarResize column={sidebarId} />}
+        {(narrow || sidebarMode === "expanded" || leavingSidebar === "expanded") && (
+          <div
+            key="full"
+            ref={fullLayerRef}
+            inert={leavingSidebar === "expanded" || undefined}
+            aria-hidden={leavingSidebar === "expanded" || undefined}
+            className={cx(
+              "h-full",
+              leavingSidebar === "expanded"
+                ? "pointer-events-none absolute inset-y-0 left-0 overflow-hidden"
+                : sidebarAnimating
+                  ? "overflow-hidden"
+                  : "w-full",
+            )}
+            style={leavingSidebar === "expanded" || (sidebarAnimating && sidebarMode === "expanded") ? { width: "var(--sidebar-w, 284px)" } : undefined}
+          >
+            <Sidebar active={narrow ? drawer : sidebarMode === "expanded" || leavingSidebar === "expanded"} route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} onNavigate={close} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+          </div>
+        )}
+        {!narrow && (sidebarMode === "rail" || leavingSidebar === "rail") && (
+          <div
+            key="rail"
+            ref={railLayerRef}
+            inert={leavingSidebar === "rail" || undefined}
+            aria-hidden={leavingSidebar === "rail" || undefined}
+            className={cx(
+              "h-full",
+              leavingSidebar === "rail"
+                ? "pointer-events-none absolute inset-y-0 left-0 w-14 overflow-hidden"
+                : sidebarAnimating
+                  ? "w-14 overflow-hidden"
+                  : "w-full",
+            )}
+          >
+            <SidebarRail route={route} onSearch={() => openPalette("jump")} onNewAgent={openNewAgent} hideCollapse={macWindowed} onPeek={onPeek} />
+          </div>
+        )}
+        {rail && peek && !sidebarAnimating && (
+          <Suspense fallback={null}>
+            <SidebarPeek onClose={(muted) => { peekMuted.current = muted; setPeek(false); }}>
+              <Sidebar route={route} onSearch={searchFromSidebar} onNewAgent={openNewAgent} workspaceActions={workspaceActions} hideCollapse={macWindowed} />
+            </SidebarPeek>
+          </Suspense>
+        )}
+        {!narrow && !rail && sidebarShown(layout) && <SidebarResize column={sidebarId} />}
       </div>
       {/* the scrim fades out as well as in; a drag sets its opacity as it goes (lib/drawer.ts) */}
       <div
@@ -689,10 +839,29 @@ function Shell() {
         className={cx("fixed inset-0 z-20 bg-black/20 transition-opacity duration-200 lg:hidden", drawer ? "opacity-100 starting:opacity-0" : "pointer-events-none opacity-0", !scrimShown && "hidden")}
         onClick={close}
       />
-      <main ref={mainBox} inert={a11y.modal || undefined} className="relative flex min-w-0 flex-1 flex-col">
+      <main ref={setMainRef} inert={a11y.modal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
+        {macChrome !== undefined && <MacMainContour mainEl={mainEl} bay={macBay} animating={macWindowed && sidebarAnimating} contourRef={contourDriverRef} />}
         {/* dropped after loading: which phase, and a click explains with "Retry now" (views/ConnectionPill.tsx). A strip
             over the page that pushes it down while it shows, never a layer over its header, its fields or its title
             (web usability audit item 87); its details open over the page. */}
+        {readOnlySession && (
+          <div
+            role="status"
+            data-readonly-view-banner
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-inset px-3 py-1.5 text-xs text-ink-2"
+          >
+            <span className="min-w-0 truncate">
+              {readOnlyExpiresAt
+                ? t("app.readonly_view_until", { time: formatDate(readOnlyExpiresAt, { hour: "2-digit", minute: "2-digit" }) })
+                : t("app.readonly_view")}
+            </span>
+            <Button tone="secondary" size="sm" onClick={onSignIn} className="shrink-0">
+              {t("app.readonly_sign_in")}
+            </Button>
+          </div>
+        )}
+        {/* a narrow screen has no sidebar on screen: what a module keeps live away from its page is a strip over it (#20622) */}
+        {narrow && <ShellLive place="top" />}
         <Collapse open={conn !== "online" && loaded && !offline} lazy unclipped className="shrink-0">
           <div className="flex justify-center px-4 pt-2 pb-1">
             <ConnectionPill />
@@ -701,9 +870,14 @@ function Shell() {
         <div className="relative min-h-0 flex-1">
           <PageBoundary page={href(route)}><Suspense fallback={<PageLoading />}><PerAssistant route={route}>{main}</PerAssistant></Suspense></PageBoundary>
         </div>
+        {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}
+        {narrow && phoneNav === "tabs" && <Suspense fallback={null}><PhoneTabBar route={route} /></Suspense>}
       </main>
+      {macBay && <MacBayTools bay={macBay} onSearch={() => openPalette("jump")} />}
       <SidebarRowHoverHost />
       <SidePanelHost />
+      {/* an urgent call ringing this page (#20818): nothing until one does */}
+      <IncomingCallHost />
       {paletteOpened && (
         <OverlayBoundary open={palette.open} onClose={closePalette}>
           <Suspense fallback={null}>
@@ -720,7 +894,8 @@ function Shell() {
         </OverlayBoundary>
       )}
       <NewWorktreeHost />
-      <CloseAgentHost />
+      <CloseAgentLauncher />
+      <CloseSpaceHost />
       <ForwardHost />
       <WorktreeActionsHost onOpenWorkspace={openWorkspaceInTree} />
       {/* tab title with the "Needs you" count, favicon badge, optional sounds (#2332): a leaf, so a sessions push re-renders
@@ -728,6 +903,8 @@ function Shell() {
       <AttentionSignals label={title} pane={pane} />
       {/* the counts for the desktop app's island at the MacBook notch (#7669), only in a desktop app that has it */}
       {window.personaDesktop?.setIslandState && <DesktopIslandSignals />}
+      <TextLookupHost />
+      <NodePrompt />
     </div>
   );
 }

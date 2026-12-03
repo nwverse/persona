@@ -23,7 +23,7 @@ data class LineItem(
     val part get() = blockPart(id)
     val kind get() = item.kind
     val text get() = item.text
-    val time: Instant? get() = item.ts?.let(Instant::parse)
+    val time: Instant? get() = item.ts?.let(::parseLineInstant)
     /** Persona typed it in for the model (a task's notice, a scheduled run…): the chat shows its line, not a bubble. */
     val injected: Injected? by lazy { injectedOf(item) }
     internal val isWork get() = kind in setOf("thinking", "tool_use", "tool_result", "fold") ||
@@ -52,6 +52,16 @@ data class TaskNote(
 }
 
 internal fun blockPart(id: String): Int = id.substringAfterLast('#', "").toIntOrNull() ?: 0
+internal fun parseLineInstant(iso: String): Instant? {
+    if (iso.isNotEmpty()) {
+        val last = iso[iso.length - 1]
+        if (last == 'Z' || last == 'z') {
+            val fast = persona.core.contracts.parseTime(iso)
+            if (fast != null) return fast
+        }
+    }
+    return runCatching { Instant.parse(iso) }.getOrNull()
+}
 internal fun positionCompare(seq: Int, part: Int, otherSeq: Int, otherPart: Int): Int =
     if (seq == otherSeq) part.compareTo(otherPart) else seq.compareTo(otherSeq)
 internal val itemOrder = compareBy<LineItem> { it.seq }.thenBy { it.part }
@@ -197,6 +207,11 @@ sealed interface ChatLine {
      * stays as pictures come in and the answer changes, so the strip grows sideways in place.
      */
     data class Viewed(override val id: String, val images: List<ViewedImage>) : ChatLine
+    /**
+     * What an exchange's work sent to Lark ([botmuxReplies]), after its answer: a BotMux chat shows each reply as the
+     * agent's message while it decodes (web `BotmuxReplies`). Only exchanges with such replies have one.
+     */
+    data class BotmuxReplies(override val id: String, val replies: List<BotmuxReply>) : ChatLine
     /** What the assistant's conversation adds to the transcript (docs/assistant/unified-entry.md, `tasks.AssistantLines`): the
      *  hub's feed items, quick results, day lines; [payload] is drawn by the chat's host. */
     data class Extra(override val id: String, val payload: Any) : ChatLine
@@ -209,6 +224,11 @@ sealed interface ChatLine {
     data class EngineChanged(override val id: String, val change: EngineChange) : ChatLine
     /** A permission mode change recorded outside the transcript, merged at presentation time (#10297). */
     data class ModeChange(override val id: String, val change: persona.core.contracts.ModeChange) : ChatLine
+    /**
+     * The exchange ended with a user message and no assistant reply text (web `EmptyResponse`, #14014 / #16304 / #16368 /
+     * #17298 / #17708): drawn after the turn's work with a muted notice and a Retry action when the session can send.
+     */
+    data class EmptyResponse(override val id: String, val user: LineItem) : ChatLine
 }
 
 data class WorkSummary(val full: List<CoreText>, val short: List<CoreText>) {
@@ -235,12 +255,64 @@ private fun workDuration(s: Long): CoreText = when {
 }
 
 data class Frozen(val seq: Int, val part: Int, val liveTurnId: String? = null)
+/**
+ * Suppression guards for [ChatLine.EmptyResponse], derived purely from session metadata, transcript readiness, and
+ * pending interaction state (web #16304, #16368, #17298, #17708).
+ */
+data class EmptyResponseGuards(
+    /** Items may predate the transcript (cached page before verified read, initial load, or load error). */
+    val stale: Boolean = false,
+    /** Latest turn is paused waiting on the user (`needs_you`, `blocked`, or an open pending interaction on this session). */
+    val needsYou: Boolean = false,
+    /** Latest turn's runtime state is unknown (`status == "unknown"`, `AgentState.Unknown`, `ReasonHostUnknown`, or null session). */
+    val statusUnknown: Boolean = false,
+    /** Context compaction is currently running on this session (`session.compaction?.running == true`). */
+    val compacting: Boolean = false,
+    /** A reply item is currently streaming live text that may not yet be reflected in structural items. */
+    val streaming: Boolean = false,
+) {
+    /** Whether the latest turn must suppress [ChatLine.EmptyResponse] and Retry affordances. */
+    val suppressesLatest: Boolean get() = stale || needsYou || statusUnknown || compacting || streaming
+}
+
 data class LineOptions(
     val liveTurnId: String? = null, val openWork: Set<String> = emptySet(), val frozen: Frozen? = null,
     val pendingInteractionIds: List<String>? = null,
     /** The agent is at work (working or blocked on you): the last turn is the running one, see [chatLines]. */
     val live: Boolean = false,
-)
+    /**
+     * The items may predate what the transcript holds (a cached page before its newest verified read, while loading, or
+     * after a read error): no turn is marked empty until a verified read confirms it (web `stale`, #16304).
+     */
+    val stale: Boolean = false,
+    /**
+     * The latest turn is paused waiting for the user (`needs_you`, `blocked`, or pending interaction on this session):
+     * suppresses [ChatLine.EmptyResponse] on the latest turn only while keeping `live = false` (web `needsYou`, #17298).
+     */
+    val needsYou: Boolean = false,
+    /**
+     * The session's live state is currently unknown (`status == "unknown"` or `ReasonHostUnknown`): suppresses
+     * [ChatLine.EmptyResponse] on the latest turn only until a definite settled state lands (web `statusUnknown`, #17708).
+     */
+    val statusUnknown: Boolean = false,
+    /**
+     * Context compaction is currently running on this session (`session.compaction?.running == true`): suppresses
+     * [ChatLine.EmptyResponse] on the latest turn only while compaction is in flight.
+     */
+    val compacting: Boolean = false,
+    /**
+     * A reply item is currently streaming live text: suppresses [ChatLine.EmptyResponse] on the latest turn only.
+     */
+    val streaming: Boolean = false,
+) {
+    fun withEmptyResponseGuards(guards: EmptyResponseGuards): LineOptions = copy(
+        stale = guards.stale,
+        needsYou = guards.needsYou,
+        statusUnknown = guards.statusUnknown,
+        compacting = guards.compacting,
+        streaming = guards.streaming,
+    )
+}
 data class ChatFooter(val interactionIds: List<String>) {
     val placement get() = "above_composer"
     val partOfTranscript get() = false

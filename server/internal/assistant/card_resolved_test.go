@@ -14,7 +14,7 @@ func (f *fakeHub) toldCardOver(id string) bool {
 	defer f.mu.Unlock()
 	for _, e := range f.told {
 		var r assistantwire.FleetResolved
-		if e.event == assistantwire.EventFleetResolved && json.Unmarshal(e.params, &r) == nil && r.ID == id {
+		if e.event == assistantwire.EventFleetResolved && json.Unmarshal(e.params, &r) == nil && r.ID == assistantwire.FleetResolvedID(id) {
 			return true
 		}
 	}
@@ -39,7 +39,7 @@ func TestAFailedStartsPushLeavesOnceTheTaskStartsAgain(t *testing.T) {
 	if e.f.toldCardOver(taskFailedCardID(id)) {
 		t.Fatal("the card was over before the task started again")
 	}
-	if _, ok, err := e.s.reopenFailedTodo(ctx, id); err != nil || !ok {
+	if _, _, ok, err := e.s.reopenFailedTodo(ctx, id); err != nil || !ok {
 		t.Fatalf("retry: %v %v", ok, err)
 	}
 	if !e.f.toldCardOver(taskFailedCardID(id)) {

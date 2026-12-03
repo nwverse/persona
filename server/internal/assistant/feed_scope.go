@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,7 +18,8 @@ import (
 // 404, as /sessions does for a chat of a space, for a conversation of a space hidden from extensions and for one whose
 // space cannot be told (feedHiddenFromExtension). A feed it is shown leaves out what the to-do routes do not show it
 // (extensionFeed): the items, plans and task cards of a to-do todosHidden hides, a plan with a task in such a space,
-// and every answered card, as the timeline does. Nor the digests that gather many to-dos and cards at once (a routine's
+// every answered card, and any health-prefixed live view card, while keeping non-health feedView items alongside the
+// views, view_actions and view_blocks snapshot. Nor the digests that gather many to-dos and cards at once (a routine's
 // brief, the Today card), which would each need the rule row by row. The kinds it is shown are listed, so a kind added
 // later is left out until it says which to-do it is about.
 
@@ -57,12 +60,15 @@ func (s *Service) feedHiddenFromExtension(ctx context.Context, id string) bool {
 		if s.extensionHides(ctx, s.notedSpaces(ctx, []string{id})[id]) {
 			return true
 		}
-		if c, ok := s.session(ctx, s.conversationMachine(ctx, id, ""), id); ok {
-			if hidden := s.extensionHides(ctx, runSpace(c)); hidden {
-				return true
-			}
-			if s.isAssistantRow(c) && !(s.isLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") {
-				return false
+		if m := s.conversationMachine(ctx, id, ""); m != "" {
+			if c, ok := s.session(ctx, m, id); ok {
+				if hidden := s.extensionHides(ctx, runSpace(c)); hidden {
+					return true
+				}
+				if s.isAssistantRow(c) && !(s.isLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
+					s.spaceMachineAllowed(ctx, s.settings(ctx), m, id) {
+					return false
+				}
 			}
 		}
 	}
@@ -74,6 +80,9 @@ func (s *Service) feedHiddenFromExtension(ctx context.Context, id string) bool {
 // which of the task cards worked out from them (above). One read (todosHidden) decides every to-do the items, their
 // message cards and the plans name; a plan is judged as it is now and as its item keeps it.
 func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map[string]*TaskPlan) ([]FeedItem, map[string]*TaskPlan, func(TaskCard) bool) {
+	aboutTodo := func(it FeedItem) bool {
+		return slices.Contains(todoFeedKinds, it.Kind) || it.Kind == feedNotice && it.Ref != ""
+	}
 	messageTodo := func(it FeedItem) string {
 		var c MessageCard
 		_ = json.Unmarshal(it.Body, &c)
@@ -94,7 +103,7 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 	}
 	for _, it := range items {
 		switch {
-		case slices.Contains(todoFeedKinds, it.Kind):
+		case aboutTodo(it):
 			ids = append(ids, it.Ref)
 		case it.Kind == feedMessage:
 			ids = append(ids, messageTodo(it))
@@ -133,9 +142,14 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 	planItems := map[string]bool{} // the plans whose items it is shown
 	out := make([]FeedItem, 0, len(items))
 	for _, it := range items {
+		// A report-only routine stores its provider digest as an ordinary notice for older
+		// clients. Give it the same extension visibility as the structured brief item.
+		if it.Kind == feedNotice && strings.HasPrefix(it.ID, routineContributionNoticePrefix) {
+			continue
+		}
 		var shown bool
 		switch {
-		case slices.Contains(todoFeedKinds, it.Kind):
+		case aboutTodo(it):
 			shown = todoShown(it.Ref)
 		case it.Kind == feedMessage:
 			shown = todoShown(messageTodo(it))
@@ -145,6 +159,10 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 			planItems[it.Ref] = planItems[it.Ref] || shown
 		case it.Kind == feedNotice, it.Kind == feedInboxSuggestion:
 			shown = true // the conversation's own: a line the manager writes, an Inbox item handed to it
+		case it.Kind == feedView:
+			// The conversation passed feedHiddenFromExtension and its feed snapshot already serves
+			// views, view_actions and view_blocks; keep non-health live view items aligned (#12216).
+			shown = it.Ref != "" && !extensionViewHidden(it.Ref)
 		}
 		if shown {
 			out = append(out, it)
@@ -157,4 +175,10 @@ func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map
 		return planItems[c.PlanID] // a task of a plan not started yet: only of a plan whose item is shown
 	}
 	return out, shownPlans, cardShown
+}
+
+// extensionViewHidden keeps health-prefixed live cards out of extension feed items, views and view_actions
+// even if one were ever stored against an otherwise visible conversation (#12216).
+func extensionViewHidden(id string) bool {
+	return strings.HasPrefix(id, healthhost.CardPrefix)
 }

@@ -76,7 +76,7 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 		ps := h.extensions
 		var p *extension.Extension
 		if ps != nil {
-			p = ps.reg.Get(r.PathValue("id"))
+			p = ps.reg.Snapshot(r.PathValue("id"))
 		}
 		if p == nil {
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
@@ -124,6 +124,17 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 				return
 			}
 		}
-		writeJSON(w, detailOut(r, ps.detail(r.Context(), ps.reg.Get(p.Record.ID))))
+		if point == "text_lookup" {
+			h.textLookupChanged()
+		}
+		if point == codeIntelPoint {
+			h.codeIntelChanged()
+		}
+		d, ok := ps.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such extension"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	})
 }

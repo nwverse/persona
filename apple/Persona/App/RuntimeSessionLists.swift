@@ -20,13 +20,17 @@ import Observation
     @ObservationIgnored private var countsReads: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var countsWindows: [String: HintWindow] = [:]
     @ObservationIgnored private var countsHints: [String: String?] = [:]
-    /// The Agents lists in sight now (`AgentsCoverWatch`): while any is, hints read as they come (`HintWindow`).
+    /// The Agents lists in sight now (`AgentsCoverWatch`): while any is, hints share the short in-sight window (`HintWindow`).
     @ObservationIgnored private var inSight = Set<UUID>()
     /// Hub-counted unread parent rows remembered per group's current `list.counts` snapshot (`countsGeneration` +
     /// `revision`) so a newer page update that already reflects a local seen mark does not drop the Unread adjustment
     /// before the separate counts request finishes (#13524).
     @ObservationIgnored private var unreadAtCounts: [String: (generation: UInt64, revision: String?, parents: [SessionKey: Session])] = [:]
-    private var hintWindowLength: Duration { inSight.isEmpty ? HintWindow.length : .zero }
+    private var hintWindowLength: Duration { inSight.isEmpty ? HintWindow.length : HintWindow.inSight }
+    /// Builds the hint windows of the lists, sections and counts here; a unit test builds them on a clock it moves.
+    @ObservationIgnored var makeHintWindow: @MainActor (_ length: @escaping @MainActor () -> Duration) -> HintWindow = { HintWindow(length: $0) }
+    /// A hint window whose length follows whether an Agents list is in sight.
+    func hintWindow() -> HintWindow { makeHintWindow { [weak self] in self?.hintWindowLength ?? .zero } }
 
     /// An Agents list came into sight or went out of it. Coming in, the reads waiting for their windows go at once: a
     /// page out of sight lands what came as soon as it is seen (docs/apple/ios-state.md "Timely").
@@ -95,18 +99,19 @@ import Observation
                 // A filtered root still needs every quick-filter count, not only the selected state's membership.
                 // Its separate counts read clears state below; an unfiltered root can use counts with the page.
                 api.sessionsPageCounts = api.sessionsPageCounts && query.state.isEmpty
+                // The Agents list draws its spaces in the hub's order (#19150); a section's pages need none.
+                api.sessionsSpaceOrder = link.features.contains(SpaceOrder.feature)
                 return try await api.sessionListPage(query, cursor: cursor, since: since)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 var query = query
                 query.state = "" // all quick-filter counts under the same machine/search scope
                 return try await link.api.sessionListCounts(query)
-            }, hintWindow: HintWindow(length: { [weak self] in self?.hintWindowLength ?? .zero }))
+            }, hintWindow: hintWindow())
         list.changed = { [weak model, weak list] rows in
             guard let model, let list else { return }
             if list.paged {
                 model.landSessionSummaries(rows, group: group)
-                model.keepSeen(in: list)
             } else {
                 // The query's manager filter (empty: every manager). A held other-manager chat is kept only when this
                 // landing filtered it out (#8748); an unfiltered landing still drops a missing row.
@@ -120,10 +125,6 @@ import Observation
             }
             // Whether the list is a window or the whole collection decides where the switcher's counts come from.
             if group == model.hub?.group { model.followNeedsYou() }
-        }
-        list.published = { [weak model, weak list] in
-            guard let model, let list else { return }
-            model.keepSeen(in: list)
         }
         list.outside = { [weak model] rows in model?.landSessionSummaries(rows, group: group) }
         lists[group] = list
@@ -156,14 +157,21 @@ import Observation
 
     func isPaged(_ group: String) -> Bool { lists[group]?.paged == true }
 
-    /// The current windows draw their own rows. An offline mark must reach them as well as the session index.
-    func markSeen(_ keys: [SessionKey], model: AppModel) {
-        guard !lists.isEmpty else { return }
-        for group in Set(keys.lazy.map(\.group)) {
-            guard let list = lists[group], list.paged else { continue }
-            model.keepSeen(in: list)
-            for (scope, page) in sections where scope.hub == group { model.keepSeen(in: page) }
+    /// The space order each hub's Agents list draws its spaces in (#19150): the last its list read, from a hub whose
+    /// hello has `SpaceOrder.feature` now. A hub without it (an older one, or one with an older manager) is not here, and
+    /// the list orders that hub's spaces itself (`SpaceGroup.build`).
+    var spaceOrders: [String: SpaceOrder] {
+        guard let model else { return [:] }
+        var orders: [String: SpaceOrder] = [:]
+        for (group, list) in lists {
+            if let order = list.spaceOrder, model.features(group).contains(SpaceOrder.feature) { orders[group] = order }
         }
+        return orders
+    }
+
+    func hasCompleteSessions(_ group: String) -> Bool {
+        guard let list = lists[group] else { return false }
+        return list.loaded && !list.paged
     }
 
     private var visibleLists: [SessionListModel<Session>] {
@@ -235,7 +243,7 @@ import Observation
                     }
                     var hubParents = snapshot?.parents ?? [:]
                     let currentHubRows = list.rows.compactMap { row -> Session? in
-                        guard !row.assistant, !SideFold.isSideRow(row), !list.seenAdjustedUnreadIDs.contains(row.id) else { return nil }
+                        guard !row.assistant, !SideFold.isSideRow(row) else { return nil }
                         var copy = row
                         if copy.state != .unread, model.seenMark(row.key)?.wasUnread == true { copy.state = .unread }
                         return copy
@@ -255,8 +263,10 @@ import Observation
                             cleared += 1
                         }
                     }
-                    if cleared > 0 {
-                        result[.unread] = max(0, (result[.unread] ?? 0) - cleared)
+                    let hiddenAgentUnread = model.hideAgentIntroducedUnreadGroups.contains(link.group) ? (counts.agentIntroducedUnread ?? 0) : 0
+                    let drop = cleared + hiddenAgentUnread
+                    if drop > 0 {
+                        result[.unread] = max(0, (result[.unread] ?? 0) - drop)
                     }
                 } else {
                     unreadAtCounts[link.group] = nil
@@ -264,8 +274,9 @@ import Observation
             } else {
                 let rows = legacyBase(link.group)
                 result[.all, default: 0] += rows.count
+                let hideAgentUnread = model.hideAgentIntroducedUnreadGroups.contains(link.group)
                 for filter in [AgentFilter.needsYou, .working, .unread] {
-                    result[filter, default: 0] += rows.filter { filter.matches($0, muted: model.isMuted($0)) }.count
+                    result[filter, default: 0] += rows.filter { filter.matches($0, muted: model.isMuted($0), hideAgentIntroducedUnread: hideAgentUnread) }.count
                 }
             }
         }
@@ -304,15 +315,10 @@ import Observation
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 return try await link.api.sessionListCounts(query)
-            }, hintWindow: HintWindow(length: { [weak self] in self?.hintWindowLength ?? .zero }))
+            }, hintWindow: hintWindow())
         page.changed = { [weak model, weak page] rows in
             guard let model, let page else { return }
             model.landSessionSummaries(rows, group: scope.hub)
-            model.keepSeen(in: page)
-        }
-        page.published = { [weak model, weak page] in
-            guard let model, let page else { return }
-            model.keepSeen(in: page)
         }
         page.outside = { [weak model] rows in model?.landSessionSummaries(rows, group: scope.hub) }
         sections[scope] = page
@@ -347,15 +353,19 @@ import Observation
         }
     }
 
-    /// A `sessions_list` hint: `revision` is the hub's list revision it carries; what already holds it reads nothing.
-    func invalidate(_ group: String, revision: String? = nil) {
-        lists[group]?.invalidate(revision: revision)
+    /// A `sessions_list` hint: `revision` is the hub's list revision it carries; what already holds it reads nothing,
+    /// but the Agents list when the hint says the space order changed (`spaceOrder`, #19150) and its hub sends the
+    /// order (one without the feature: the app orders the spaces, so there is nothing to read). The sections and the
+    /// counts read nothing for it: their rows did not change.
+    func invalidate(_ group: String, revision: String? = nil, spaceOrder: Bool = false) {
+        let reordered = spaceOrder && model?.features(group).contains(SpaceOrder.feature) == true
+        lists[group]?.invalidate(revision: revision, spaceOrder: reordered)
         for (scope, page) in sections where scope.hub == group { page.invalidate(revision: revision) }
         // A hint without a revision asks for every scope; one with a revision only for the counts not at it.
         if let held = countsHints[group] { countsHints[group] = held == nil || revision == nil ? .some(nil) : revision }
         else { countsHints[group] = .some(revision) }
         guard countsReads[group] == nil else { return }
-        let window = countsWindows[group] ?? HintWindow(length: { [weak self] in self?.hintWindowLength ?? .zero })
+        let window = countsWindows[group] ?? hintWindow()
         countsWindows[group] = window
         countsReads[group] = Task { [weak self] in
             do { try await window.enter() } catch { return }

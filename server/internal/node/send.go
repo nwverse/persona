@@ -21,30 +21,56 @@ func a2aBusy() error {
 	return refusal("a2a_session_busy", "A2A delivery is waiting for a live, idle session", nil)
 }
 
-func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
+func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh bool) error {
 	for _, sess := range n.sessionList(ctx, refresh) {
 		if sess.SessionID != id || sess.Archived || sess.Starting || len(sess.Queued) != 0 {
 			continue
 		}
 		if sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone {
-			return true
+			return nil
+		}
+		if !wake || sess.Status != proto.StatusOffline {
+			return a2aBusy()
 		}
 		caps := sess.Capabilities
-		return wake && sess.Status == proto.StatusOffline && sess.SourceKind == proto.SourceRuntime && caps != nil &&
-			caps.Send && caps.A2AWakeOnSend && (caps.StopCause == "" || caps.StopCause == proto.StopIdle || caps.StopCause == proto.StopRestart)
+		if n.isAssistantSession(id) {
+			if caps != nil && !caps.Send {
+				return a2aBusy()
+			}
+			cause := n.stopCause(id)
+			if caps != nil && caps.StopCause != "" {
+				cause = caps.StopCause
+			}
+			if cause != "" && cause != proto.StopIdle && cause != proto.StopRestart {
+				return n.stoppedRefusal(id)
+			}
+			return nil
+		}
+		if sess.SourceKind == proto.SourceRuntime && caps != nil &&
+			caps.Send && caps.A2AWakeOnSend && (caps.StopCause == "" || caps.StopCause == proto.StopIdle || caps.StopCause == proto.StopRestart) {
+			return nil
+		}
+		return a2aBusy()
 	}
-	return false
+	return a2aBusy()
+}
+
+func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
+	return n.a2aSessionReady(ctx, id, wake, refresh) == nil
 }
 
 func (n *Node) a2aSendReady(ctx context.Context, id string) error {
-	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a && !n.a2aIdleSession(ctx, id, wake, false) {
-		return a2aBusy()
+	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
+		return n.a2aSessionReady(ctx, id, wake, false)
 	}
 	return nil
 }
 
 // paneFor returns the pane hosting a live session, refreshing herdr state once if needed.
 func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteTerminal {
+		return n.paneForRoute(id, route)
+	}
 	if a, ok := n.agent(id); ok {
 		return a.PaneID, nil
 	}
@@ -52,6 +78,12 @@ func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
 		if a, ok := n.agent(id); ok {
 			return a.PaneID, nil
 		}
+	}
+	// A claude Persona drives still has the session open (its process names an enabled engine's pane) even when the
+	// live list lost the row: a socket blip, or a process read that missed. Type there. Do not resume.
+	if pane, ok := n.drivenClaudePane(id); ok {
+		log.Printf("session %s: not on the live list; its claude is in %s", id, pane)
+		return pane, nil
 	}
 	// A botmux session parked for too long to be listed is still botmux's: a reply goes to botmux, which resumes it,
 	// not to a claude --resume of ours.
@@ -68,6 +100,11 @@ func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
 }
 
 func (n *Node) send(ctx context.Context, id, text string, images []proto.Image, opts sendOpts) error {
+	// A new turn must not start while the previous turn's checkpoint is still reading the working tree: otherwise
+	// edits made by this turn would be attributed to the previous one (#12533).
+	if err := n.waitCheckpoint(ctx, id); err != nil {
+		return err
+	}
 	if exitCommand(text) {
 		release := n.recovery.lock(id)
 		defer release()
@@ -106,14 +143,19 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 		opts.ApplySwitch = true
 	}
+	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
+		return n.sendCodex(ctx, id, text, images)
+	}
 	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images); handled {
 		return err
 	}
-	if n.externalCodex(id) {
-		if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
-			return n.stoppedRefusal(id)
+	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
+		if n.externalCodex(id) {
+			if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+				return n.stoppedRefusal(id)
+			}
+			return n.sendCodex(ctx, id, text, images)
 		}
-		return n.sendCodex(ctx, id, text, images)
 	}
 	selected, err := n.sessionSelectedSkills(ctx, id, text)
 	if err != nil {
@@ -123,10 +165,13 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		return r
 	}
 	if _, live := n.agent(id); !live {
-		// A claude outside Persona's panes has it open (the desktop app, another terminal): its peer inbox, or a
+		// A claude in a pane Persona drives is typed into that pane below, not handed to an outside inbox and not
+		// resumed. One outside Persona's panes (the desktop app, another terminal) uses its peer inbox, or a
 		// refusal saying why not; never a second claude on the same transcript (claudebg.go).
-		if handled, err := n.sendOutside(ctx, id, text, images); handled {
-			return err
+		if _, driven := n.drivenClaudePane(id); !driven {
+			if handled, err := n.sendOutside(ctx, id, text, images); handled {
+				return err
+			}
 		}
 	}
 	n.dropSuggestion(id)
@@ -161,7 +206,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 				return err
 			}
 		}
-		if kind == "codex" && n.codexJoined(id) {
+		if route, ok := sessionRouteFrom(ctx); (!ok || route.Kind != proto.SessionRouteTerminal) && kind == "codex" && n.codexJoined(id) {
 			// On its app-server (codex_daemon.go): a turn or a steer, nothing typed — a draft in its box stays as it is.
 			return n.sendCodex(ctx, id, text, images)
 		}
@@ -173,35 +218,48 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			// best-effort read, this route may type only after a successful screen read (#5965).
 			opts.readBox = true
 		}
-		if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil { // sendsafe.go
+		if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil {
 			if opts.SwitchNow {
 				n.dropSwitchNow(id, err) // a draft or a dialog: nothing typed, and no switch left waiting for the user
 			}
 			return err
 		}
+		switched := false
 		if kind == "claude" && ps != nil && ps.Agent == "" { // one to the other engine waits, above
 			// The user's own message carries out the switch to another launcher they picked (launcher_switch.go): the
 			// agent is quit and resumed there, in the same terminal, and the message goes to it. While the agent is busy
 			// the message goes on the launcher it runs on and the switch waits; a failed switch is dropped with nothing
 			// typed. The assistant's (switch_now) is refused then instead, and dropped.
-			switched := false
 			if pane, switched, err = n.applySwitch(ctx, id, pane, *ps, opts.SwitchNow); err != nil {
 				return err
 			}
-			// The new claude came up behind a dialog of its own (start returns early then): the text would answer it.
-			if switched {
-				if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
-					return err
-				}
+		}
+		if kind == "claude" && !switched && !opts.SwitchNow {
+			if switched, err = n.refreshManagedLauncher(ctx, id, pane); err != nil {
+				return err
+			}
+		}
+		// A restarted Claude may have come up behind a dialog: the text would answer it.
+		if switched {
+			if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
+				return err
 			}
 		}
 	} else {
 		if opts.SwitchNow { // gone since switchNowReady: nothing below would carry the switch out
 			return n.switchNowDropped(id, refusal(proto.CodeSwitchUnsupported, fmt.Sprintf("session %s is not running in one of Persona's terminals: there is no agent to switch (%v)", id, err), nil))
 		}
+		// A transcript a session of the desktop app went on from: the message goes on in that session (#14394).
+		if cur := n.desktopWentOn(ctx, id); cur != "" {
+			return n.sendWentOn(ctx, id, cur, text, images, opts)
+		}
 		// A session of the desktop app's sidebar that nothing runs: the app opens it, and the message goes to its inbox,
 		// not to a claude --resume of ours (claudedesktop_open.go).
 		if handled, err := n.sendThroughDesktopApp(ctx, id, text, images); handled {
+			return err
+		}
+		ctx, err = n.forkTerminal(ctx, id)
+		if err != nil {
 			return err
 		}
 		// A session continuing in a runtime is taken over there (runtimecontrol.go).
@@ -230,7 +288,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.forkStarted(id)
 		pane = s.PaneID
 		// start returns early when Claude comes up blocked (a dialog of its own): the text would answer it.
-		if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
+		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
 			return err
 		}
 	}
@@ -283,13 +341,20 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		text = claudeMessageText(keepImagePaths(text))
 		watch = n.watchPrompt(id, text) // where the transcript ends before the typing: what comes after may be this (sendsafe_submit.go)
 	}
+	wasWorking := false
+	if current, ok := n.agent(id); ok {
+		wasWorking = current.AgentStatus == proto.StatusWorking
+	}
 	typedAt := time.Now()
 	err = n.prompt(ctx, pane, text)
 	if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
 		// herdr refuses to prompt a Codex with an async question open; its box (checked above) takes the message.
-		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || pastedRE.MatchString(draft) })
+		err = n.codexType(ctx, pane, text, func(draft string) bool { return stillPrompted(draft, text) || codexPasted(draft, text) })
 	}
-	if r := deliveryRefusal(err); r != nil { // the host refused it with nothing typed (herdr-core, Orca's front)
+	if errors.Is(err, errTerminalFinished) {
+		n.refreshFinishedHerdrPane(pane)
+	}
+	if r := deliveryRefusal(err); r != nil {
 		log.Printf("send %s: the host refused it, nothing typed: %v", id, err) // which check refused, in its words
 		return r
 	}
@@ -303,6 +368,16 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		if kind == "claude" {
 			confirmed, err := n.afterPrompt(ctx, id, pane, text, typedAt, watch) // sendsafe_submit.go
+			if err == nil && confirmed && wasWorking && strings.TrimSpace(text) != "" && len(images) == 0 && host.ParsePane(pane).Kind != host.Botmux {
+				if sendErr := n.sendQueuedNowAt(ctx, id, text); sendErr != nil {
+					if maybeDelivered(sendErr) {
+						return uncertain(sendErr)
+					}
+					if rpcCode(sendErr) != "nothing_queued" {
+						markSendQueued(ctx)
+					}
+				}
+			}
 			if owner := ownerDeliveryOf(ctx); owner != nil && host.ParsePane(pane).Kind == host.Tmux {
 				if err == nil && !confirmed {
 					err = uncertain(errors.New("消息已经打进电脑上的 tmux，但会话记录里没有看到它：先在电脑上看一眼再决定要不要重发。"))
@@ -318,6 +393,18 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		}
 	}
 	return uncertain(err)
+}
+
+func (n *Node) refreshFinishedHerdrPane(pane string) {
+	h, _ := n.hosts.Pane(pane)
+	if h, ok := h.(*herdrHost); ok {
+		n.evictHerdrPane(h, pane)
+		n.panesChanged()
+		n.notifySessionsSoon()
+		if n.events != nil {
+			n.events.poke(false)
+		}
+	}
 }
 
 // promptClaude is the Claude-only entry for queue re-entry and delivery retries.

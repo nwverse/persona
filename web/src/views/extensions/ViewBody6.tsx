@@ -4,18 +4,18 @@
 // multiline). The readings and the arithmetic are in lib/extension-ui-v6.ts; what a control's change does (shown at
 // once, put back when it fails) is settings/ExtensionView.tsx's.
 import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { rowIcon, type UIAction, type UIItem } from "../../lib/extension-ui";
+import { rowIcon } from "../../lib/extension-ui-slots";
+import type { UIAction, UIItem } from "../../lib/extension-ui";
 import {
   aspectRatio, colorOf, controlText, controlValue, hue, hueTint, imageSrc, isHubImage, multilineRows, multiText, multiValues, sliderStep, snap, sparkColor, sparkPoints,
   type UIGauge, type UIImageSource, type UIRowAction, type UIRowControl, type UISpark, type UITile,
 } from "../../lib/extension-ui-v6";
 import { t } from "../../i18n";
-import { cx, Dialog, Button, Menu, Spinner } from "../../ui/atoms";
+import { Button, cx, Dialog, Menu, Pill, Spinner, Switch } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import { contextMenuProps } from "../../ui/context-menu";
 import type { MenuAt, MenuItem } from "../../ui/menu-model";
-import { Pill, Switch } from "../settings/SettingsParts";
 import { Slider } from "../../ui/Slider";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { NEW_ICON_GLYPH } from "./icon-map";

@@ -182,8 +182,17 @@ describe("suggestions", () => {
     ]);
   });
 
-  it("writes the block of the lines picked", () => {
+  it("writes the block of the lines picked and widens the fence past inner code fences", () => {
     expect(suggestionBlock(["a", "b"])).toBe("```suggestion\na\nb\n```\n");
+    expect(suggestionBlock(["const s = `ok`;"])).toBe("```suggestion\nconst s = `ok`;\n```\n");
+    const fencedLines = ["```ts", "const x = 1;", "```"];
+    const block = suggestionBlock(fencedLines);
+    expect(block).toBe("````suggestion\n```ts\nconst x = 1;\n```\n````\n");
+    expect(splitSuggestions(`Before\n\n${block}After`)).toEqual([
+      { kind: "text", text: "Before\n\n" },
+      { kind: "suggestion", lines: fencedLines },
+      { kind: "text", text: "\nAfter" },
+    ]);
   });
 });
 
@@ -196,7 +205,18 @@ describe("picking lines and links", () => {
 
   it("fills a line link, https only", () => {
     expect(lineLink("https://example.com/a.go#L{start}-L{end}", 3, 7)).toBe("https://example.com/a.go#L3-L7");
-    expect(lineLink("javascript:alert({start})", 1)).toBeUndefined();
+    for (const bad of [
+      "javascript:alert({start})",
+      "http://example.com/a.go#L{start}",
+      "https:/admin#L{start}",
+      "https:admin#L{start}",
+      "https://user:pw@evil.example/a.go#L{start}",
+      "https://@evil.example/a.go#L{start}",
+      "https://good.example\\@evil.example/a.go#L{start}",
+      "https://example.com/a.go\t#L{start}",
+    ]) {
+      expect(lineLink(bad, 1), bad).toBeUndefined();
+    }
     expect(lineLink(undefined, 1)).toBeUndefined();
   });
 });

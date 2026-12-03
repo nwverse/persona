@@ -93,6 +93,7 @@ func (s *Service) larkAgentConversation(ctx context.Context, machine, sid string
 
 func (s *Service) larkAgentApplyCurrentModel(ctx context.Context, params map[string]any, binding ModelBinding, launcher string, lang i18n.Lang) error {
 	delete(params, "model_fingerprint")
+	delete(params, "proc_fingerprint")
 	delete(params, "model")
 	delete(params, "effort")
 	if err := s.applyModelBinding(ctx, purposeLarkAgent, params, false); err != nil {
@@ -167,7 +168,7 @@ func (s *Service) larkAgentStartSwitch(ctx context.Context, machine, sid string,
 			}
 		}
 	}
-	item := s.planConversationSwitchItem(ctx, state, st, machine, sid, target, nil, s.conversationSwitchResolver(machine))
+	item := s.planConversationSwitchItem(ctx, state, st, machine, sid, target, false, nil, s.conversationSwitchResolver(machine))
 	if item.Outcome == conversationSwitchRefused {
 		return fmt.Errorf("cannot move the existing Lark /agent conversation to %s: %s", target.Launcher, item.Reason)
 	}

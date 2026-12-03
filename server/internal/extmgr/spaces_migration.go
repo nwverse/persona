@@ -145,7 +145,7 @@ func (h *Manager) installSpacesOperation(ctx context.Context, op *extOp) error {
 		installErr = errors.New("the Spaces extension requires a verified official market")
 		return installErr
 	}
-	if _, err := extension.CheckEngines(entry.Parsed, h.build.Number); err != nil {
+	if err := entry.EngineProblem(h.build.Number); err != nil {
 		installErr = err
 		return installErr
 	}
@@ -166,7 +166,9 @@ func (h *Manager) installSpacesOperation(ctx context.Context, op *extOp) error {
 	}
 	h.opPreviewed(op, pv, nil)
 	h.installing(op, pv, pv.Digest)
+	h.extensions.packageMu.Lock()
 	p, err := h.extensions.reg.Install(ctx, pv.ID, pv.Digest, spacesMigrationActor)
+	h.extensions.packageMu.Unlock()
 	if err != nil {
 		installErr = err
 		return installErr

@@ -37,8 +37,9 @@ type fakePane struct {
 	state   int
 	keys    [][]string
 	// clearAfter: after this many reads the pane moves to the next screen by itself (the TUI catching up).
-	clearAfter int
-	reads      int
+	clearAfter   int
+	reads        int
+	readFailures int
 	// cutOver / plainCutOver: a colored / plain read of more lines than this gets herdr 0.9.4's cut answer (the start
 	// of it, no line end). With either set, a read is the screen's last `lines` rows, as herdr keeps the newest.
 	cutOver, plainCutOver int
@@ -87,6 +88,12 @@ func (f *fakePane) serve(t *testing.T) *herdr.Client {
 			var result any = map[string]any{}
 			switch req.Method {
 			case "pane.read":
+				if f.readFailures > 0 {
+					f.readFailures--
+					f.mu.Unlock()
+					c.Close()
+					continue
+				}
 				lines, _ := req.Params["lines"].(float64)
 				ansi := req.Params["format"] == "ansi"
 				f.readLines = append(f.readLines, map[bool]int{true: -int(lines), false: int(lines)}[ansi])
@@ -142,6 +149,30 @@ func refusalOf(t *testing.T, err error) (string, map[string]any) {
 	data := map[string]any{}
 	_ = json.Unmarshal(re.Data, &data)
 	return re.Code, data
+}
+
+type vanishedPaneReadHost struct{ bareHost }
+
+func (*vanishedPaneReadHost) Read(context.Context, host.PaneRef, host.ReadOpts) (string, error) {
+	return "", herdrPaneError(&herdr.Error{Code: "pane_not_found"})
+}
+
+func TestCheckPaneRefusesVanishedPane(t *testing.T) {
+	n := &Node{hosts: host.NewRegistry(&vanishedPaneReadHost{bareHost{kind: host.Herdr}})}
+	for _, tc := range []struct {
+		readBox bool
+		reason  string
+	}{
+		{reason: "terminal_finished"},
+		{readBox: true, reason: "screen_unreadable"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			err := n.checkPaneFor(t.Context(), "w1:p1", "claude", sendOpts{readBox: tc.readBox})
+			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != tc.reason || data["delivered"] != deliveredNone {
+				t.Fatalf("pane check = %v, data = %v, want %s", err, data, tc.reason)
+			}
+		})
+	}
 }
 
 func TestCheckPaneRefusesDraftAndClearsWhenAsked(t *testing.T) {

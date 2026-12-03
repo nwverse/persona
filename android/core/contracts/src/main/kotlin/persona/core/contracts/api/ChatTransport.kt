@@ -29,6 +29,9 @@ interface ChatTransport {
     /** The transport adds the hand-off or env feature header only for this explicit full-card approval. */
     suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean): ResolveOutcome =
         resolveOutcome(id, resolution)
+    /** Answers the exact displayed occurrence; older delegated transports retain their ID-only fallback. */
+    suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean = false): ResolveOutcome =
+        resolveOutcome(interaction.id, resolution, handoffCard)
     /** [secretRunEnv] selects the env feature instead of the hand-off feature, only when [handoffCard] is true. */
     suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean, secretRunEnv: Boolean): ResolveOutcome =
         resolveOutcome(id, resolution, handoffCard)
@@ -37,6 +40,12 @@ interface ChatTransport {
         throw UnsupportedOperationException("Exact owner replies unavailable")
     suspend fun image(session: SessionKey, itemId: String): ByteArray
     suspend fun fullItem(session: SessionKey, itemId: String): Item
+    /**
+     * Lazy read-only fetch of a historical conversation branch
+     * (`GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{branch_id}?fold_work=1&lazy_images=1`, #18238).
+     */
+    suspend fun branch(session: SessionKey, branchId: String): ConversationBranch =
+        throw UnsupportedOperationException("History branch unavailable")
     /**
      * Change Answer (POST /api/v1/interactions/{id}/reanswer `{answers}`, with the card's [manager]): the user's answers to a
      * question the assistant answered go to the Agent as a message. Not retried: the hub sends the same answer once.

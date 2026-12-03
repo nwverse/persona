@@ -48,6 +48,11 @@ type Item struct {
 	// Subagent marks a delegated subagent session. Under Options.Roots, subagents (including orphans whose parent is
 	// archived or not listed) are excluded from the main Agents list so they never leak as top-level rows.
 	Subagent bool
+	// Archived marks a manager-archived Agent session supplied outside the active index (SearchContext.ArchivedItems
+	// or exact archived lookup). Packed alongside the other bools without growing Item.
+	Archived bool
+	// AgentIntroduced: row was introduced by an Agent rather than opened directly by the user (#19545).
+	AgentIntroduced bool
 	// Fold is the item's optional per-row metadata: its place in the session hierarchy (#5120) and its open to-do
 	// (#6662). Nil for an item with neither, which shows its own State and BackgroundWaiting. It sits behind a pointer
 	// to keep Item in its allocation size class: an adapter builds a whole batch as one []Item, as the hub does on every
@@ -191,6 +196,8 @@ type Options struct {
 	NoPrivate bool
 	// IncludeHidden opts into directory-hidden rows without changing the stored rules.
 	IncludeHidden bool
+	// IncludeArchived opts into archived Agent rows on exact lookup and ranked search (include_archived=1).
+	IncludeArchived bool
 	// AgentsOnly excludes assistant and health-space conversations from the filtered view.
 	AgentsOnly bool
 	// Places (place=["<machine>","<project>"], repeatable) selects the items at any of these machine and project
@@ -213,6 +220,9 @@ type Options struct {
 	// Roots: idle), just_finished=0 the others: with state=idle, the web's Just finished and Seen sections (#9751). It
 	// binds a cursor as the other filters do.
 	JustFinished string
+	// AgentIntroduced (agent_introduced=0|1) selects items by Item.AgentIntroduced (#19545): agent_introduced=0 leaves
+	// out Agent-introduced rows (e.g. in Unread when quiet mode is on), and agent_introduced=1 selects only them.
+	AgentIntroduced string
 }
 
 // TodoNone is the todo value that selects the items on no to-do: no to-do id is spelled so ("todo_<hex>").
@@ -225,8 +235,9 @@ type Page struct {
 	SearchHits map[string]SearchHit `json:"search_hits,omitempty"`
 	Sessions   []any                `json:"sessions"`
 	Remove     []string             `json:"remove"`
-	// Added identifies rows created after a delta's baseline, not existing rows that only changed or entered its filter.
-	// It is always an array so a client can distinguish no creations from an older hub that omits the field (#11801).
+	// Added identifies rows created or newly entering the filter after a delta's baseline, not rows that already
+	// matched and only changed. It is always an array so a client can distinguish no additions from an older hub that
+	// omits the field (#11801, #16389).
 	Added      []string `json:"added"`
 	HasMore    bool     `json:"has_more"`
 	NextCursor string   `json:"next_cursor,omitempty"`
@@ -254,6 +265,9 @@ type Counts struct {
 	// JustFinished: how many of State["idle"] are Just finished (#9751): a client that shows them apart takes them out
 	// of its Seen count.
 	JustFinished int `json:"just_finished,omitempty"`
+	// AgentIntroducedUnread: how many of State["unread"] were introduced by an Agent (#19545): clients hiding them in
+	// Unread subtract this from State["unread"] and show the hidden count; when off, a non-zero count powers the hint.
+	AgentIntroducedUnread int `json:"agent_introduced_unread,omitempty"`
 	// HeldNeeds: how many of State["needs_you"] only wait on held non-interrupting cards (P1/P2) for push grading.
 	HeldNeeds int `json:"held_needs,omitempty"`
 	// SupervisorHeld: how many of State["needs_you"] only wait on cards their task's supervisor holds (a non-question
@@ -297,15 +311,16 @@ type journalEntry struct {
 }
 
 type filters struct {
-	ID, State, Machine, Project, Group, Source, Provider, Q, PaneSource, Manager, Under, UnderMachine, Todo, Waiting, ExcludePaneSource, JustFinished string
+	ID, State, Machine, Project, Group, Source, Provider, Q, PaneSource, Manager, Under, UnderMachine, Todo, Waiting, ExcludePaneSource, JustFinished, AgentIntroduced string
 	// Places and Spaces are Options' as placesKey spells them, Providers as
-	// providersKey spells the set: filters stay comparable.
-	Places, Spaces, Providers                                          string
-	Roots, CrossMachineHierarchy, NoPrivate, IncludeHidden, AgentsOnly bool
+	// providersKey spells the set, and AllowedMachines as allowedMachineKey
+	// spells the authorization allowlist: filters stay comparable.
+	Places, Spaces, Providers, AllowedMachines                                          string
+	Roots, CrossMachineHierarchy, NoPrivate, IncludeHidden, IncludeArchived, AgentsOnly bool
 }
 
 type binding struct {
-	Search, AllowedMachines string
+	Search string
 	filters
 	Summary bool
 	Since   string
@@ -320,7 +335,7 @@ type event struct {
 	id      string
 	updated time.Time
 	value   *record // nil means a removal
-	added   bool    // created after a delta's baseline; full pages and filter entrances leave this false
+	added   bool    // created or newly entering the filter after a delta's baseline; full pages leave this false
 }
 
 type result struct {
@@ -451,7 +466,7 @@ func (i *Index) ReplaceOwned(source, owner string, items []Item) {
 	for id, c := range changes {
 		if c.before != nil {
 			if !c.before.item.HiddenByDirectory {
-				addCount(&i.counts, c.before.item, false, false, -1)
+				addCount(&i.counts, c.before.item, filters{}, -1)
 			}
 			if c.before.searchDocument == nil {
 				i.undecoded--
@@ -459,7 +474,7 @@ func (i *Index) ReplaceOwned(source, owner string, items []Item) {
 		}
 		if c.after != nil {
 			if !c.after.item.HiddenByDirectory {
-				addCount(&i.counts, c.after.item, false, false, 1)
+				addCount(&i.counts, c.after.item, filters{}, 1)
 			}
 			i.undecoded++ // a new record: its document is decoded by the first search that reads it
 		}

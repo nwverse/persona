@@ -5,19 +5,23 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import persona.core.contracts.AgentState
+import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
 import persona.core.contracts.AssistantViewActionEvent
 import persona.core.contracts.AssistantViewBlockEvent
@@ -94,6 +98,9 @@ interface TodoCache {
 private val todayRecheck = Duration.ofMinutes(10)
 private const val maximumFeedPages = 64
 
+/** Default settle window for coalescing bursts of hub `TodosEvent` notifications into one reload. */
+private const val defaultTodoEventDebounceMillis = 250L
+
 class TasksStore(
     private val api: TasksApi,
     connection: HubConnection,
@@ -102,6 +109,8 @@ class TasksStore(
     private val clock: Clock = Clock.systemDefaultZone(),
     /** The phone's own delete for Undo on a calendar quick result; null: the cards offer no Undo. */
     private val quickResults: PhoneQuickResults? = null,
+    /** Short settle window for coalescing `TodosEvent` bursts; direct `reloadTodos()` still runs immediately. */
+    private val todoEventDebounceMillis: Long = defaultTodoEventDebounceMillis,
 ) : TodoDecisionsSource {
     /** Created calendar event id → its Undo state, for as long as this store lives (iOS `TasksStore.undone`). */
     private val _quickResultUndos = MutableStateFlow<Map<Long, QuickResultUndo>>(emptyMap())
@@ -120,6 +129,11 @@ class TasksStore(
     private val finishedTasks = mutableMapOf<String, Pair<TodoAsk, Todo>>()
     private val writing = Mutex()
     private val refreshingTodos = Mutex()
+    private val reloadLock = Any()
+    private var reloadWorkerActive = false
+    private var reloadDirty = false
+    private var reloadImmediate = false
+    private var reloadSettleWake: CompletableDeferred<Unit>? = null
     private val agentLookup = TaskAgentLookup(api, scope)
     val agentSessions = agentLookup.sessions
     val agentLookupFailures = agentLookup.failures
@@ -223,7 +237,7 @@ class TasksStore(
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             connection.events.collect { e ->
                 when (e) {
-                    is TodosEvent -> reloadTodos()
+                    is TodosEvent -> requestTodosReload(immediate = false)
                     is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
                     is AssistantFeedEvent -> { api.noteFeedOwner(e.item, e.manager); received(listOf(e.item)) }
                     is TaskPlanEvent -> _plans.update { it + (e.plan.id to e.plan) }
@@ -284,47 +298,120 @@ class TasksStore(
         }
     }
 
-    fun reloadTodos() {
+    fun reloadTodos() = requestTodosReload(immediate = true)
+
+    /**
+     * Single-flight to-do refresh with dirty coalescing:
+     * - Leading edge runs immediately so single updates and direct mutations add zero latency.
+     * - While a refresh is in flight, any number of concurrent `TodosEvent`s or reload calls
+     *   collapse into a single `dirty` flag instead of launching queued coroutines.
+     * - Trailing `TodosEvent`-only follow-ups settle briefly ([todoEventDebounceMillis]) to
+     *   coalesce burst tails; a direct `reloadTodos()` wakes the settle window immediately.
+     */
+    private fun requestTodosReload(immediate: Boolean) {
+        val launchWorker: Boolean
+        val wake: CompletableDeferred<Unit>?
+        synchronized(reloadLock) {
+            reloadDirty = true
+            if (immediate) reloadImmediate = true
+            wake = if (immediate) reloadSettleWake else null
+            if (reloadWorkerActive) {
+                launchWorker = false
+            } else {
+                reloadWorkerActive = true
+                launchWorker = true
+            }
+        }
+        wake?.complete(Unit)
+        if (!launchWorker) return
         scope.launch {
-            refreshingTodos.withLock {
-                try {
-                    val completionsBeforeRead = synchronized(todosLock) { finishedTasks.toMap() }
-                    val list = api.todos()
-                    _todosSupported.value = true
-                    todosLoaded = true
-                    synchronized(todosLock) {
-                        val shown = list.map { todo ->
-                            val completion = finishedTasks[todo.id]?.takeIf { it != completionsBeforeRead[todo.id] }
-                            when {
-                                completion != null && (todo.ask == null || todo.ask == completion.first) -> completion.second
-                                todo.ask?.askedAt?.let { (todo.id to it) in acceptedAsks } == true -> todo.copy(ask = null)
-                                else -> todo
-                            }
+            try {
+                var firstPass = true
+                while (true) {
+                    val waitBeforeFetch: Long
+                    val settleWake: CompletableDeferred<Unit>?
+                    synchronized(reloadLock) {
+                        if (!reloadDirty) {
+                            reloadWorkerActive = false
+                            reloadSettleWake = null
+                            return@launch
                         }
-                        finishedTasks.keys.retainAll(shown.map { it.id }.toSet())
-                        answered = shown
-                        // The list first, then the flag, in this block: a card must not see "the list is in" while it
-                        // still holds the previous one and call a just-dispatched task gone (#5110).
-                        _todos.value = shown
+                        if (firstPass || reloadImmediate || todoEventDebounceMillis <= 0L) {
+                            reloadDirty = false
+                            reloadImmediate = false
+                            reloadSettleWake = null
+                            waitBeforeFetch = 0L
+                            settleWake = null
+                        } else {
+                            val deferred = CompletableDeferred<Unit>()
+                            reloadSettleWake = deferred
+                            waitBeforeFetch = todoEventDebounceMillis
+                            settleWake = deferred
+                        }
+                    }
+                    firstPass = false
+                    if (waitBeforeFetch > 0L && settleWake != null) {
+                        withTimeoutOrNull(waitBeforeFetch) { settleWake.await() }
+                        synchronized(reloadLock) {
+                            reloadSettleWake = null
+                            if (!reloadDirty) {
+                                reloadWorkerActive = false
+                                return@launch
+                            }
+                            reloadDirty = false
+                            reloadImmediate = false
+                        }
+                    }
+                    executeTodosReload()
+                }
+            } finally {
+                synchronized(reloadLock) {
+                    reloadWorkerActive = false
+                    reloadSettleWake = null
+                }
+            }
+        }
+    }
+
+    private suspend fun executeTodosReload() {
+        refreshingTodos.withLock {
+            try {
+                val completionsBeforeRead = synchronized(todosLock) { finishedTasks.toMap() }
+                val list = api.todos()
+                _todosSupported.value = true
+                todosLoaded = true
+                synchronized(todosLock) {
+                    val shown = list.map { todo ->
+                        val completion = finishedTasks[todo.id]?.takeIf { it != completionsBeforeRead[todo.id] }
+                        when {
+                            completion != null && (todo.ask == null || todo.ask == completion.first) -> completion.second
+                            todo.ask?.askedAt?.let { (todo.id to it) in acceptedAsks } == true -> todo.copy(ask = null)
+                            else -> todo
+                        }
+                    }
+                    finishedTasks.keys.retainAll(shown.map { it.id }.toSet())
+                    answered = shown
+                    // The list first, then the flag, in this block: a card must not see "the list is in" while it
+                    // still holds the previous one and call a just-dispatched task gone (#5110).
+                    _todos.value = shown
+                    todosReady.value = true
+                }
+                dropStaleRoutes()
+                remember()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
+                if (status == 404 || error.message?.contains("404") == true) {
+                    _todosSupported.value = false
+                    synchronized(todosLock) {
+                        answered = emptyList()
+                        _todos.value = emptyList()
                         todosReady.value = true
                     }
-                    dropStaleRoutes()
                     remember()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
-                    if (status == 404 || error.message?.contains("404") == true) {
-                        _todosSupported.value = false
-                        synchronized(todosLock) {
-                            answered = emptyList()
-                            _todos.value = emptyList()
-                            todosReady.value = true
-                        }
-                        remember()
-                    }
-                    // Failed reads retain the last confirmed binding; a reconnect or open retries the read.
                 }
+                // Failed reads retain the last confirmed binding; a reconnect or open retries the read.
             }
         }
     }
@@ -351,31 +438,66 @@ class TasksStore(
     }
 
     suspend fun setTodoDone(todo: Todo, done: Boolean): Todo {
-        val before = _todos.value
+        val before = _todos.value.firstOrNull { it.id == todo.id } ?: todo
         val now = Instant.now().toString()
-        _todos.update { list -> list.map { if (it.id == todo.id) it.copy(doneAt = if (done) now else null, doneBy = if (done) "user" else null) else it } }
+        val moved = before.copy(doneAt = if (done) now else null, doneBy = if (done) "user" else null)
+        _todos.update { list -> list.map { if (it == before) moved else it } }
         return try {
             val updated = api.patchTodo(todo.id, done = done)
-            _todos.update { list -> list.map { if (it.id == updated.id) updated else it } }
+            _todos.update { list -> list.map { current ->
+                when {
+                    current.id != updated.id -> current
+                    current == moved || current == before -> updated
+                    current.doneAt == moved.doneAt && current.doneBy == moved.doneBy ->
+                        current.copy(doneAt = updated.doneAt, doneBy = updated.doneBy, startError = updated.startError)
+                    else -> current
+                }
+            } }
             updated
         } catch (t: Throwable) {
-            _todos.value = before
+            _todos.update { list -> list.map { current ->
+                if (current.id == todo.id && current.doneAt == moved.doneAt && current.doneBy == moved.doneBy)
+                    current.copy(doneAt = before.doneAt, doneBy = before.doneBy)
+                else current
+            } }
             throw t
         }
+    }
+
+    /** A swipe and its Undo can finish after the user leaves the list. Undo follows the first save in order. */
+    fun setTodoDoneWithUndo(todo: Todo, done: Boolean, onError: (Throwable, Boolean) -> Unit, offerUndo: (() -> Unit) -> Unit) {
+        suspend fun save(item: Todo, to: Boolean): Boolean = try {
+            setTodoDone(item, to)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onError(e, to)
+            false
+        }
+        val write = scope.async(start = CoroutineStart.LAZY) { save(todo, done) }
+        offerUndo {
+            scope.launch {
+                if (!write.await()) return@launch
+                val current = _todos.value.firstOrNull { it.id == todo.id } ?: return@launch
+                if ((current.doneAt != null) == done) save(current, !done)
+            }
+        }
+        write.start()
     }
 
     /** Got it / Undo (#5707): only seen_at changes, at once; [after] keeps a slow phone's mark after the finish it saw. */
     suspend fun setTodoSeen(id: String, seen: Boolean, after: Long = 0): Todo {
         val before = _todos.value.firstOrNull { it.id == id } ?: error("no to-do $id")
         val seenAt = if (seen) Instant.ofEpochMilli(maxOf(clock.millis(), after)).toString() else null
-        val moved = before.copy(seenAt = seenAt)
-        _todos.update { list -> list.map { if (it.id == id) moved else it } }
+        _todos.update { list -> list.map { if (it.id == id) it.copy(seenAt = seenAt) else it } }
         return try {
             val updated = api.setTodoSeen(id, seen)
-            _todos.update { list -> list.map { if (it.id == updated.id && it == moved) updated else it } }
+            // The reply can arrive while a separate completion write is pending. It only confirms the seen mark.
+            _todos.update { list -> list.map { if (it.id == updated.id && it.seenAt == seenAt) it.copy(seenAt = updated.seenAt) else it } }
             updated
         } catch (t: Throwable) {
-            _todos.update { list -> list.map { if (it.id == id && it == moved) before else it } }
+            _todos.update { list -> list.map { if (it.id == id && it.seenAt == seenAt) it.copy(seenAt = before.seenAt) else it } }
             throw t
         }
     }
@@ -540,12 +662,18 @@ class TasksStore(
             val page = reader.read(since, cursor)
             val heldCards = result.taskCards
             val pageCards = page.taskCards
-            result = page.copy(items = result.items + page.items, plans = result.plans + page.plans,
+            result = page.copy(
+                items = result.items + page.items,
+                plans = result.plans + page.plans,
+                views = result.views + page.views,
+                viewActions = result.viewActions + page.viewActions,
+                viewBlocks = if (page.viewBlocks.isEmpty()) result.viewBlocks else (result.viewBlocks + page.viewBlocks).distinct(),
                 taskCards = when {
                     heldCards == null -> pageCards
                     pageCards == null -> heldCards
                     else -> heldCards + pageCards
-                })
+                },
+            )
             val next = page.nextCursor
             if (next.isNullOrEmpty()) return result // Missing: an older hub; empty: explicit EOF, even on a full page.
             check(seen.add(next)) { "Repeated feed cursor" }
@@ -655,22 +783,30 @@ class TasksStore(
         }
     }
 
-    fun stateOf(todo: Todo, sessions: List<Session>): TaskState =
-        stateOfAgents(todo, agentsOf(todo, sessions))
+    fun stateOf(todo: Todo, sessions: List<Session>, pending: List<Interaction> = emptyList()): TaskState =
+        stateOfAgents(todo, agentsOf(todo, sessions), pending)
 
-    fun stateOfAgents(todo: Todo, agents: List<Session>): TaskState {
+    fun stateOfAgents(todo: Todo, agents: List<Session>, pending: List<Interaction> = emptyList()): TaskState {
+        val pendingCards = indexPendingCards(pending)
+        val states = agents.map { todoAgentState(it.key, it, pendingCards) }
+        val supervisorWork = pendingCards.isNotEmpty() && agents.any { cardOwner(it.key, pendingCards) == CardOwner.Supervisor }
         val waiting = agents.size > 1 && agents.any { it.waitsWithoutBackground() && Interruption.of(it)?.invalid != true }
         val interrupted = agents.any { it.interrupted && (agents.size == 1 || Interruption.of(it)?.invalid == true || !it.waitsWithoutBackground()) }
-        return TaskState.of(todo, agents.map { it.agentState }, interrupted, waiting)
+        return TaskState.of(todo, states, interrupted, waiting, supervisorWork = supervisorWork)
     }
 
     /** The agent to open first: the one waiting for the user, then one cut off (#1516), then working, then the latest. */
-    fun lead(todo: Todo, sessions: List<Session>): Session? =
-        leadOfAgents(agentsOf(todo, sessions))
+    fun lead(todo: Todo, sessions: List<Session>, pending: List<Interaction> = emptyList()): Session? =
+        leadOfAgents(agentsOf(todo, sessions), pending)
 
-    fun leadOfAgents(agents: List<Session>): Session? =
-        agents.minWithOrNull(compareBy<Session>({ it.agentState != AgentState.NeedsYou }, { !it.interrupted },
-            { it.agentState.priority }).thenByDescending { it.updatedAt.orEmpty() })
+    fun leadOfAgents(agents: List<Session>, pending: List<Interaction> = emptyList()): Session? {
+        val pendingCards = indexPendingCards(pending)
+        return agents.minWithOrNull(compareBy<Session>(
+            { todoAgentState(it.key, it, pendingCards) != AgentState.NeedsYou },
+            { !it.interrupted },
+            { todoAgentState(it.key, it, pendingCards).priority },
+        ).thenByDescending { it.updatedAt.orEmpty() })
+    }
 
     /** [edits] is "Edit": the plan's tasks as the user changed them, by index (null: as planned). */
     fun startPlan(plan: TaskPlan, remember: Boolean, onError: (Throwable) -> Unit, edits: List<PlanTask>? = null, manager: String? = null) = act(plan.id, onError) {

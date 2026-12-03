@@ -17,13 +17,25 @@ type SessionWork struct {
 	Work                 proto.WorkState
 	WakeAt               *time.Time
 	Retries, Wakes       int
-	InteractionID        string
-	UpdatedAt            time.Time
+	// RateLimitRetries counts consecutive continuations sent after rate limits on RateLimitLauncher.
+	RateLimitRetries  int
+	RateLimitLauncher string
+	InteractionID     string
+	UpdatedAt         time.Time
+}
+
+// sessionWorkJSON keeps manager-only retry metadata beside the existing flat work state.
+type sessionWorkJSON struct {
+	proto.WorkState
+	RateLimitRetries  int    `json:"rate_limit_retries,omitempty"`
+	RateLimitLauncher string `json:"rate_limit_launcher,omitempty"`
 }
 
 // PutSessionWork stores a session's work state, replacing what was there.
 func (d *DB) PutSessionWork(ctx context.Context, w SessionWork) error {
-	b, err := json.Marshal(w.Work)
+	b, err := json.Marshal(sessionWorkJSON{
+		WorkState: w.Work, RateLimitRetries: w.RateLimitRetries, RateLimitLauncher: w.RateLimitLauncher,
+	})
 	if err != nil {
 		return err
 	}
@@ -54,9 +66,11 @@ func (d *DB) SessionWorks(ctx context.Context, since time.Time) ([]SessionWork, 
 			&w.UpdatedAt); err != nil {
 			return nil, err
 		}
-		if json.Unmarshal(b, &w.Work) != nil {
+		var stored sessionWorkJSON
+		if json.Unmarshal(b, &stored) != nil {
 			continue
 		}
+		w.Work, w.RateLimitRetries, w.RateLimitLauncher = stored.WorkState, stored.RateLimitRetries, stored.RateLimitLauncher
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -89,9 +103,8 @@ func (d *DB) AddWorkEvent(ctx context.Context, e WorkEvent) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.pool.Exec(ctx, `INSERT INTO session_work_events (at, machine_id, session_id, kind, detail)
+	return d.execNonReplayableWrite(ctx, `INSERT INTO session_work_events (at, machine_id, session_id, kind, detail)
 		VALUES ($1, $2, $3, $4, $5)`, e.At, e.MachineID, e.SessionID, e.Kind, b)
-	return err
 }
 
 // WorkEvents are the events since since, oldest first.

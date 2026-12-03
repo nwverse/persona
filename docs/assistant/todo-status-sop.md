@@ -86,8 +86,8 @@ The Parked section and review badge use the same localized name.
 Apple (`apple/Shared/TodoTriage.swift`) and Android (`TodoTriage.kt` in `android/core/domain`) still need this
 parked rule and naming alignment; #5929 records the parity gap. This web fix does not claim native-client delivery.
 
-**A failed start whose work got done another way is not the owner's**: the hub closes a to-do whose agent never started
-(`done_at` with its `start_error`), and rule 1 keeps it in Waiting for you so the owner can retry or remove it. When the
+**A failed start** stays open with execution state `start_failed`. Rule 1 keeps it in Waiting for you so the owner can
+retry or remove it. The v1 API gives the failure time through `done_at` alongside `start_error`. When the
 same piece of work finished in a related to-do (the same plan, PR, issue or title: its row), there is nothing left to
 retry: rule 1a files it with that work and it counts as closed, on the page, the sidebar's badge and the assistant's
 entries alike (`supersededFailedStarts` in each copy). A failed start that still waits on the owner reads as one on every
@@ -412,12 +412,18 @@ redesign changes them:
   model failure while the hub's "Continue" is on its way, which rule 2 reads as cut off.
 - **Can wait**: a decision marked for the briefing (`can_wait`) and a run that ended on a plain-text question
   (`awaits_reply`) are listed under Needs you's fold, not counted in its number.
+- **Supervisor handling (Web, #17114)** is the Working row label when all of a task's pending cards are held by its
+  supervisor. A card the owner can answer, including one the supervisor passes up, takes priority. The label uses
+  the existing Working group and filter.
+- **Unfinished stops are not finished replies** (#9823): after more than one hour without supervisor follow-up,
+  they need the owner (`stopped_unfinished`), even when the legacy To-dos page reads an unread reply or pending
+  review as Just finished. The shadow names this decided difference; it does not change the page or its counts.
 - **Inactive is a mark, not a section**: the to-do keeps its section (To do) with the time activity stopped. A restore
   counts as activity: the view reads the hub's `restored_at` ("Restores and Someday" in `docs/assistant/todos.md`),
   not each device's own.
 - **Every ask says how risky answering it is** (#10465): `risk` `safe`, which a row, its card or a push may answer in
   place, or `open`, which the owner answers after a look, at its home, with `lockscreen` `open_only` so a push about it
-  offers nothing on the lock screen. A decision is `open` when it cannot be undone or other people will see it (the
+  offers nothing on the lock screen. A decision is `open` when it cannot be undone, other people will see it, or its recommendation requires the owner’s terminal (the
   manager's `askRisk`, also written on the list's `ask`, one rule for every place that answers it); a retry is
   `safe`; a run's ask is what its pending card asks (`question`, `plan`, `tool`, `form` or `secret`, the card's id as
   `interaction`; the session's own card before Persona's about its turn, then the oldest), `safe` only when a

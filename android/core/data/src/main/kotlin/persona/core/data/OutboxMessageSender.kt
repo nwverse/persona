@@ -131,6 +131,8 @@ class OutboxMessageSender(
     private val stalls = mutableMapOf<String, Stall>()
     /** The one retry of the stalled messages, due in [StallRetryMillis]. */
     private var stallRetry: Job? = null
+    /** Wakes [drain] once a queued message's reconnect or foreground connect grace window expires (#1574). */
+    private var sendGraceTimer: Job? = null
     @Volatile private var mainResolver: MainConversationResolver? = null
     /** Transcript items that already showed a message (observeTranscript): the same item never shows a second. */
     private val claimed = mutableSetOf<Pair<SessionKey, String>>()
@@ -152,7 +154,8 @@ class OutboxMessageSender(
 
     override val outbox = store.entries.map { entries ->
         entries.filter { it.state !in hidden }.map {
-            OutboxMessage(it.clientMessageId, it.session, it.text, it.state.delivery, it.error, it.mainTarget, it.createdAt, it.opId)
+            OutboxMessage(it.clientMessageId, it.session, it.text, it.state.delivery, it.error, it.mainTarget, it.createdAt, it.opId,
+                it.reason)
         }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
@@ -166,6 +169,9 @@ class OutboxMessageSender(
         }
         scope.launch {
             transport.readyToSend.collect { if (it) wake.trySend(Unit) else clearStalls() }
+        }
+        scope.launch {
+            transport.canHoldInSendGrace.collect { if (!it) wake.trySend(Unit) }
         }
         scope.launch {
             val deadlines = mutableMapOf<String, Job>()
@@ -241,10 +247,13 @@ class OutboxMessageSender(
             entry.copyForDelivery(agentHandOff = handOff)
         }
         store.enqueue(stored)
-        if (transport.readyToSend.value) receiptState.preparing(stored.session, stored.clientMessageId, false)
+        if (canPrepareSend(stored.createdAt)) receiptState.preparing(stored.session, stored.clientMessageId, false)
         wake.trySend(Unit)
         Unit
     }
+
+    private fun canPrepareSend(createdAt: Long): Boolean =
+        transport.readyToSend.value || transport.sendGraceRemainingMillis((now() - createdAt).coerceAtLeast(0L)) > 0L
 
     /** Not sent yet, or refused (by the computer, or confirmed as never delivered): nothing reached the agent. */
     override suspend fun cancel(clientMessageId: String): Boolean =
@@ -258,19 +267,98 @@ class OutboxMessageSender(
             else -> return
         }
         // The sender's own scope: the toast's Undo can come after the chat page that showed it has gone.
-        scope.launch { if (job.isActive) change(message.clientMessageId, setOf(OutboxState.Cancelled), to, message.error) }
+        scope.launch { if (job.isActive) change(message.clientMessageId, setOf(OutboxState.Cancelled), to, message.error, message.reason) }
     }
 
     override suspend fun discard(clientMessageId: String): Boolean =
         change(clientMessageId, undecided, OutboxState.Cancelled)
 
     override suspend fun retry(clientMessageId: String): Boolean {
+        val entries = store.entries.first()
+        val entry = entries.firstOrNull { it.clientMessageId == clientMessageId } ?: return false
         // Still on its way: the queue looks again now rather than at its next wake (iOS's Retry Now on a waiting message).
-        if (store.entries.first().any { it.clientMessageId == clientMessageId && it.state in dispatchable }) {
+        if (entry.state in dispatchable) {
             wake.trySend(Unit)
             return true
         }
-        return change(clientMessageId, setOf(OutboxState.Refused, OutboxState.NeedsConfirmation), OutboxState.Queued)
+        if (entry.state == OutboxState.NeedsConfirmation) {
+            return retryNeedsConfirmation(entry, entries)
+        }
+        return change(clientMessageId, setOf(OutboxState.Refused), OutboxState.Queued)
+    }
+
+    private suspend fun retryNeedsConfirmation(entry: OutboxEntry, entries: List<OutboxEntry>): Boolean {
+        check(job.isActive) { "Pairing scope is closed" }
+        val id = entry.clientMessageId
+        val evidence = if (transport.readyToSend.value) {
+            try {
+                withTimeoutOrNull(reconciliationTimeoutMillis) {
+                    transport.reconcile(
+                        request(entry),
+                        entry.createdAt,
+                        entries.count { it.session == entry.session && it.text == entry.text } == 1,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        return when (evidence) {
+            MessageEvidence.Shown -> {
+                val (moved, publish) = lifecycle.withLock {
+                    check(job.isActive) { "Pairing scope is closed" }
+                    val current = store.entries.first().firstOrNull { it.clientMessageId == id }
+                        ?: return@withLock (false to false)
+                    if (current.operationId != entry.operationId) return@withLock (false to false)
+                    val transitioned = store.transition(id, reconcilable, OutboxState.Shown)
+                    if (transitioned) wake.trySend(Unit)
+                    transitioned to (transitioned || current.state == OutboxState.Shown)
+                }
+                if (publish) publishAuthoritative(entry)
+                moved
+            }
+            is MessageEvidence.Receipt -> {
+                if (evidence.result.provesServerReceived()) {
+                    val settled = lifecycle.withLock {
+                        check(job.isActive) { "Pairing scope is closed" }
+                        settleLocked(entry, setOf(OutboxState.NeedsConfirmation), evidence.result)
+                    }
+                    if (settled.publish) publishAuthoritative(entry)
+                    if (settled.moved) wake.trySend(Unit)
+                    settled.moved
+                } else {
+                    // The hub finalized this opId as failed or unknown; re-POSTing it would replay 202 unknown forever.
+                    // The user explicitly confirmed resend, so rotate to a fresh opId and requeue.
+                    lifecycle.withLock {
+                        check(job.isActive) { "Pairing scope is closed" }
+                        val current = store.entries.first().firstOrNull { it.clientMessageId == id }
+                            ?: return@withLock false
+                        if (current.state != OutboxState.NeedsConfirmation || current.operationId != entry.operationId) {
+                            return@withLock false
+                        }
+                        store.transition(id, setOf(OutboxState.NeedsConfirmation), OutboxState.Queued, null, newOperationId()).also {
+                            if (it) wake.trySend(Unit)
+                        }
+                    }
+                }
+            }
+            null -> {
+                // 404, pending, or offline: keep the same opId so hub deduplication prevents duplicates.
+                lifecycle.withLock {
+                    check(job.isActive) { "Pairing scope is closed" }
+                    val current = store.entries.first().firstOrNull { it.clientMessageId == id }
+                        ?: return@withLock false
+                    if (current.state != OutboxState.NeedsConfirmation || current.operationId != entry.operationId) {
+                        return@withLock false
+                    }
+                    store.transition(id, setOf(OutboxState.NeedsConfirmation), OutboxState.Queued).also {
+                        if (it) wake.trySend(Unit)
+                    }
+                }
+            }
+        }
     }
 
     override suspend fun retryRefused(session: SessionKey, code: String): Int = lifecycle.withLock {
@@ -289,11 +377,19 @@ class OutboxMessageSender(
 
     override suspend fun confirm(clientMessageId: String, delivered: Boolean): Boolean = change(
         clientMessageId, undecided,
-        if (delivered) OutboxState.Sent else OutboxState.Refused)
+        if (delivered) OutboxState.Sent else OutboxState.Refused,
+        opId = if (delivered) null else newOperationId())
 
-    private suspend fun change(id: String, from: Set<OutboxState>, to: OutboxState, error: String? = null): Boolean = lifecycle.withLock {
+    /** [reason]: the hub's sentence for the refusal [error], which Undo puts back with it. */
+    private suspend fun change(
+        id: String, from: Set<OutboxState>, to: OutboxState, error: String? = null, reason: String? = null, opId: String? = null,
+    ): Boolean = lifecycle.withLock {
         check(job.isActive) { "Pairing scope is closed" }
-        store.transition(id, from, to, error).also {
+        when {
+            reason != null -> store.transition(id, from, to, error, opId, reason)
+            opId != null -> store.transition(id, from, to, error, opId)
+            else -> store.transition(id, from, to, error)
+        }.also {
             if (it) {
                 if (to == OutboxState.Cancelled) receiptState.discard(id)
                 wake.trySend(Unit)
@@ -364,12 +460,23 @@ class OutboxMessageSender(
         reconcilers += reconciler
     }
 
-    /** Install the resolver owned by this pairing before exposing the main sender to features. */
+    /**
+     * Install the resolver owned by this pairing before exposing the main sender to features. A connection generation
+     * builds its own resolver (its transport captures that generation's connection, and only it), so a later
+     * [disconnectMainConversation] followed by a fresh install — or, if the unbind was missed, the fresh install
+     * alone — replaces the previous one instead of refusing it.
+     */
     suspend fun connectMainConversation(resolver: MainConversationResolver) = lifecycle.withLock {
         check(job.isActive) { "Pairing scope is closed" }
-        check(mainResolver == null || mainResolver === resolver) { "Main resolver already connected" }
         mainResolver = resolver
         wake.trySend(Unit)
+        Unit
+    }
+
+    /** Releases the resolver installed by [connectMainConversation] when its hub is switched away from: the next switch
+     *  back to this pairing installs a fresh one. Harmless on a pairing already closed or with nothing installed. */
+    suspend fun disconnectMainConversation() = lifecycle.withLock {
+        mainResolver = null
         Unit
     }
 
@@ -485,8 +592,9 @@ class OutboxMessageSender(
         check(job.isActive) { "Pairing scope is closed" }
         require(draft.scope == hubScope && draft.text.isNotBlank() && clientMessageId.isNotBlank())
         require(session.machineId.isNotBlank() && session.sessionId.isNotBlank())
-        store.enqueueDraft(OutboxEntry(clientMessageId, session, draft.text, createdAt = now()), draft)
-        if (transport.readyToSend.value) receiptState.preparing(session, clientMessageId, false)
+        val createdAt = now()
+        store.enqueueDraft(OutboxEntry(clientMessageId, session, draft.text, createdAt = createdAt), draft)
+        if (canPrepareSend(createdAt)) receiptState.preparing(session, clientMessageId, false)
         wake.trySend(Unit)
         Unit
     }
@@ -498,9 +606,10 @@ class OutboxMessageSender(
         check(job.isActive) { "Pairing scope is closed" }
         require(text.isNotBlank() && clientMessageId.isNotBlank())
         require(draft == null || draft.scope == hubScope)
+        val createdAt = now()
         store.enqueueDraft(OutboxEntry(clientMessageId, PendingMainConversation, text,
-            createdAt = now(), mainTarget = true, via = via), draft)
-        if (transport.readyToSend.value) receiptState.preparing(PendingMainConversation, clientMessageId, true)
+            createdAt = createdAt, mainTarget = true, via = via), draft)
+        if (canPrepareSend(createdAt)) receiptState.preparing(PendingMainConversation, clientMessageId, true)
         wake.trySend(Unit)
         Unit
     }
@@ -554,7 +663,7 @@ class OutboxMessageSender(
         if (items.none(MessageEcho::candidate)) return
         lifecycle.withLock {
             check(job.isActive) { "Pairing scope is closed" }
-            val pending = store.entries.first().filter { it.session == session && it.state in catchUpStates }
+            val pending = store.entries.first().filter { it.session == session && needsCatchUp(it) }
                 // An untagged copy still belongs to the oldest unsettled message; Shown is only the fallback.
                 .sortedWith(compareBy<OutboxEntry> { it.state == OutboxState.Shown }.thenBy { it.createdAt })
                 .toMutableList()
@@ -578,13 +687,34 @@ class OutboxMessageSender(
 
     suspend fun close() = lifecycle.withLock { job.cancelAndJoin() }
 
+    /**
+     * An already [OutboxState.Shown] row only participates in catch-up when it still carries an uncommitted or
+     * undelivered [InboxAgentHandOff] (#8458); ordinary historical [OutboxState.Shown] rows are terminal.
+     */
+    private fun needsHandOffEvidence(entry: OutboxEntry): Boolean {
+        val handOff = entry.agentHandOff ?: return false
+        if (synchronized(publishedDeliveries) { entry.clientMessageId in publishedDeliveries }) return false
+        if (synchronized(interruptedDeliveries) { entry.clientMessageId in interruptedDeliveries }) return true
+        return !handOff.delivered && !handOff.recorded
+    }
+
+    private fun needsCatchUp(entry: OutboxEntry): Boolean = when (entry.state) {
+        in reconcilable -> true
+        OutboxState.Shown -> needsHandOffEvidence(entry)
+        else -> false
+    }
+
+    private fun needsReconcile(entry: OutboxEntry): Boolean =
+        entry.state != OutboxState.Sending && needsCatchUp(entry)
+
     private suspend fun reconcile() {
+        if (store.entries.first().none(::needsReconcile)) return
         // Bound the whole catch-up so unresolved entries cannot hold the sending gate forever.
         withTimeoutOrNull(reconciliationTimeoutMillis) {
             val entries = store.entries.first()
             // Startup and group adoption already turn interrupted sends into Unknown. A row still Sending
             // belongs to a live POST; another message or a reconnect can wake this drain while a composer retry runs.
-            for (entry in entries.filter { it.state in catchUpStates && it.state != OutboxState.Sending }) {
+            for (entry in entries.filter(::needsReconcile)) {
                 if (entry.state in reviewable) store.transition(entry.clientMessageId, reviewable, OutboxState.Verifying)
                 val evidence = try {
                     transport.reconcile(request(entry), entry.createdAt,
@@ -599,7 +729,7 @@ class OutboxMessageSender(
                     }
                     is MessageEvidence.Receipt -> {
                         // A late success can settle manual review; an unknown receipt must keep that choice visible.
-                        val from = if (evidence.result == MessageTransportResult.Accepted || evidence.result == MessageTransportResult.Held)
+                        val from = if (evidence.result.provesServerReceived())
                             reviewable + OutboxState.NeedsConfirmation else reviewable
                         settle(entry, from, evidence.result)
                     }
@@ -613,21 +743,39 @@ class OutboxMessageSender(
         }
     }
 
+    private suspend fun drainWhenNotReady() {
+        val currentNow = now()
+        var nextExpiryMillis: Long? = null
+        store.entries.first().filter { it.state == OutboxState.Queued }.forEach { entry ->
+            val remaining = transport.sendGraceRemainingMillis((currentNow - entry.createdAt).coerceAtLeast(0L))
+            if (remaining > 0L) {
+                receiptState.preparing(entry.session, entry.clientMessageId, entry.mainTarget, entry.operationId)
+                nextExpiryMillis = nextExpiryMillis?.let { minOf(it, remaining) } ?: remaining
+            } else {
+                receiptState.stopPreparing(entry.clientMessageId)
+                store.transition(entry.clientMessageId, setOf(OutboxState.Queued), OutboxState.WaitingForNetwork)
+            }
+        }
+        if (nextExpiryMillis != null) scheduleSendGrace(nextExpiryMillis!!) else clearSendGrace()
+    }
+
     private suspend fun drain() {
         if (!transport.readyToSend.value) {
-            store.entries.first().filter { it.state == OutboxState.Queued }.forEach {
-                receiptState.stopPreparing(it.clientMessageId)
-                store.transition(it.clientMessageId, setOf(OutboxState.Queued), OutboxState.WaitingForNetwork)
-            }
+            drainWhenNotReady()
             return
         }
-        store.entries.first().filter { it.state in dispatchable }.forEach {
+        clearSendGrace()
+        val initial = store.entries.first()
+        initial.filter { it.state in dispatchable }.forEach {
             receiptState.preparing(it.session, it.clientMessageId, it.mainTarget, it.operationId)
         }
-        reconcile()
+        if (initial.any(::needsReconcile)) reconcile()
         for (queued in store.entries.first()) {
             var entry = queued
-            if (!transport.readyToSend.value) return
+            if (!transport.readyToSend.value) {
+                drainWhenNotReady()
+                return
+            }
             // The composer owns its manual retry until the actual callback. An automatic catch-up/send must not
             // start another attempt under the visible id and overwrite that result (including cancellation/Unknown).
             if (composerActive(entry.clientMessageId)) continue
@@ -663,7 +811,8 @@ class OutboxMessageSender(
                 if (!transitionAutomatic(entry.clientMessageId, setOf(OutboxState.Unknown), OutboxState.Sending)) continue
                 result = attempt(entry)
             }
-            if (settle(entry, setOf(OutboxState.Sending), result) == OutboxState.WaitingForNetwork) return
+            val settled = settle(entry, setOf(OutboxState.Sending), result)
+            if (settled == OutboxState.WaitingForNetwork || settled == OutboxState.Queued) return
         }
     }
 
@@ -673,11 +822,14 @@ class OutboxMessageSender(
         if (!store.transition(id, from, to)) return@withLock false
         if (!composerActive(id)) return@withLock true
         // The manual claim is already visible but its durable start is queued behind this lock. An automatic
-        // Unknown settlement and the same attempt's immediate Unknown→Sending retry both belong to the old
-        // operation. Restore only an unsettled Sending row with its current operation, never a Sent/Shown result.
+        // Unknown settlement, the same attempt's immediate Unknown→Sending retry, and a review deadline moving
+        // Unknown/Verifying to NeedsConfirmation all belong to the old operation. Restore only an unsettled row
+        // written by that automatic transition with its current operation, never a Sent/Shown result.
         // In particular, a manual claim during the second write must not let the old operation replace its opId.
         val current = store.entries.first().firstOrNull { it.clientMessageId == id }
-        if (current?.state == OutboxState.Sending || current?.state == OutboxState.Unknown) {
+        if (current?.state == OutboxState.Sending || current?.state == OutboxState.Unknown ||
+            (to == OutboxState.NeedsConfirmation && current?.state == OutboxState.NeedsConfirmation)
+        ) {
             store.transition(id, setOf(current.state), OutboxState.Sending, current.error, current.operationId)
         }
         false
@@ -694,7 +846,7 @@ class OutboxMessageSender(
         return settled.state
     }
 
-    private data class Settlement(val state: OutboxState, val publish: Boolean)
+    private data class Settlement(val state: OutboxState, val publish: Boolean, val moved: Boolean = false)
 
     /** Under [lifecycle]: the operation check and its durable write cannot interleave with a composer or transcript. */
     private suspend fun settleLocked(entry: OutboxEntry, from: Set<OutboxState>, result: MessageTransportResult): Settlement {
@@ -705,8 +857,16 @@ class OutboxMessageSender(
             unstall(id)
             return Settlement(entry.state, publish = true)
         }
-        val state = classify(result)
-        val error = (result as? MessageTransportResult.HubError)?.let { it.code ?: it.error }
+        val rawState = classify(result)
+        val graceRemaining = if (rawState == OutboxState.WaitingForNetwork && result == MessageTransportResult.NotSent && !transport.readyToSend.value) {
+            transport.sendGraceRemainingMillis((now() - entry.createdAt).coerceAtLeast(0L))
+        } else 0L
+        val state = if (graceRemaining > 0L) OutboxState.Queued else rawState
+        val failure = result as? MessageTransportResult.HubError
+        val error = failure?.let { it.code ?: it.error }
+        // The hub's own sentence for a refusal, kept with its code: the chat shows it for a code it has no words for
+        // (agy open in a terminal, #16531), as iOS and the web do.
+        val reason = failure?.takeIf { state == OutboxState.Refused }?.hubWords()
         val current = store.entries.first().firstOrNull { it.clientMessageId == id } ?: return Settlement(state, publish = false)
         // The operation that started this attempt may have been superseded by the composer's fresh retry id.
         // Its late result must not write into the new attempt or change the visible message back to Sending.
@@ -721,14 +881,20 @@ class OutboxMessageSender(
             // that older attempt put an already settled visible message back into Sending.
             if (current.state in settled) return Settlement(current.state, publish = false)
         }
-        val moved = if ((result as? MessageTransportResult.HubError)?.delivered == "none") {
-            store.transition(id, from, state, error, newOperationId())
-        } else store.transition(id, from, state, error)
+        val moved = when {
+            failure?.notDelivered() != true -> store.transition(id, from, state, error)
+            reason != null -> store.transition(id, from, state, error, newOperationId(), reason)
+            else -> store.transition(id, from, state, error, newOperationId())
+        }
         val publish = result == MessageTransportResult.Accepted && (moved || store.entries.first().any {
             it.clientMessageId == id && it.state in settled
         })
+        if (moved && state == OutboxState.Queued && graceRemaining > 0L) {
+            receiptState.preparing(entry.session, id, entry.mainTarget, entry.operationId)
+            scheduleSendGrace(graceRemaining)
+        }
         if (moved && state == OutboxState.WaitingForNetwork) stall(id, error) else unstall(id)
-        return Settlement(state, publish)
+        return Settlement(state, publish, moved)
     }
 
     private suspend fun publishAuthoritative(entry: OutboxEntry) {
@@ -796,6 +962,19 @@ class OutboxMessageSender(
         stalls.clear()
         stallRetry?.cancel()
         stallRetry = null
+    }
+
+    private fun scheduleSendGrace(delayMillis: Long) {
+        sendGraceTimer?.cancel()
+        sendGraceTimer = scope.launch {
+            delay(delayMillis.coerceAtLeast(1L))
+            wake.trySend(Unit)
+        }
+    }
+
+    private fun clearSendGrace() {
+        sendGraceTimer?.cancel()
+        sendGraceTimer = null
     }
 
     private suspend fun giveUp(id: String) {
@@ -873,15 +1052,13 @@ class OutboxMessageSender(
 
     companion object {
         /** Refusals of the start that come back by themselves (docs/assistant/onboarding.md 4.6): nothing was created. */
-        private val RetryLaterCodes = setOf("node_unreachable", "assistant_offline")
+        private val RetryLaterCodes = setOf("node_unreachable", "node_reconnecting", "assistant_offline")
         private val reviewable = setOf(OutboxState.Unknown, OutboxState.Verifying)
         /** Delivery unknown, with or without the review deadline passed: the user decides (confirm or discard). */
         private val undecided = reviewable + OutboxState.NeedsConfirmation
         private val awaitingReceipt = undecided + OutboxState.Sending
         private val settled = setOf(OutboxState.Sent, OutboxState.Shown)
         private val reconcilable = awaitingReceipt + OutboxState.Sent + OutboxState.Held
-        /** Read-only catch-up may also find late evidence for an already shown message; transcript matching may not. */
-        private val catchUpStates = reconcilable + OutboxState.Shown
         private val dispatchable = setOf(OutboxState.Queued, OutboxState.WaitingForNetwork)
         private val hidden = setOf(OutboxState.Cancelled, OutboxState.Shown, OutboxState.Kept, OutboxState.Held)
         private val refusals = setOf("agent_stopped", "input_draft", "dialog_open", "codex_not_ready", "codex_first_text", "codex_waiting", "op_id_reused", "invalid", "stale_session")
@@ -892,6 +1069,22 @@ class OutboxMessageSender(
 
         /** The hub takes UUIDs only as operation ids. */
         fun newOperationId(): String = java.util.UUID.randomUUID().toString()
+
+        /**
+         * The hub's own sentence for a coded refusal (its `error`, in the request's `Accept-Language`): none without a
+         * code, for an `internal` failure's detail, the bare code, or the status the transport put in for a missing body.
+         */
+        private fun MessageTransportResult.HubError.hubWords(): String? = error?.trim()?.takeIf {
+            code != null && code != "internal" && it.isNotEmpty() && it != code && !it.startsWith("HTTP ")
+        }
+
+        /** True when the hub confirmed nothing reached the node, including older hubs omitting delivered on 503 assistant_offline. */
+        private fun MessageTransportResult.HubError.notDelivered(): Boolean =
+            delivered == "none" || (code == "assistant_offline" && delivered == null)
+
+        private fun MessageTransportResult.provesServerReceived(): Boolean =
+            this == MessageTransportResult.Accepted || this == MessageTransportResult.Kept ||
+                this == MessageTransportResult.Held || (this as? MessageTransportResult.HubError)?.delivered == "yes"
 
         fun classify(result: MessageTransportResult): OutboxState = when (result) {
             MessageTransportResult.Held -> OutboxState.Held
@@ -907,6 +1100,7 @@ class OutboxMessageSender(
                 result.code in refusals || result.code in SetupFailureCodes -> OutboxState.Refused
                 // The computer asleep: it would wait for a link that is already up; refused at once with Retry (iOS).
                 result.code == "node_unreachable" && result.delivered == "none" -> OutboxState.Refused
+                result.code == "assistant_offline" && result.notDelivered() -> OutboxState.WaitingForNetwork
                 result.delivered == "none" && result.retryable -> OutboxState.WaitingForNetwork
                 result.delivered == "none" -> OutboxState.Refused
                 else -> OutboxState.Unknown

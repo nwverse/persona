@@ -3,6 +3,7 @@
 // hidden between hunks and those shown of them, viewed marks kept in this browser, ```suggestion blocks in a comment,
 // a range of lines picked for a comment, and the keys of a page of diffs. Drawn by views/extensions/DiffReview.tsx.
 import { hunkRows, type DiffRow, type Hunk } from "./code-view";
+import { safeWebURL } from "./format";
 
 // ── words that changed ────────────────────────────────
 
@@ -420,7 +421,10 @@ export function splitSuggestions(body: string): BodyPart[] {
 
 /** The block a "Suggest a change" inserts: the lines picked, to edit into what they should be. */
 export function suggestionBlock(lines: readonly string[]): string {
-  return "```suggestion\n" + lines.join("\n") + "\n```\n";
+  const body = lines.join("\n");
+  const longest = Math.max(2, ...Array.from(body.matchAll(/`+/g), (m) => m[0].length));
+  const fence = "`".repeat(longest + 1);
+  return `${fence}suggestion\n${body}\n${fence}\n`;
 }
 
 // ── picking lines ─────────────────────────────────────
@@ -441,11 +445,7 @@ export function pickRange(anchor: Spot | null, to: Spot): { side: "old" | "new";
 export function lineLink(template: string | undefined, start: number, end = start): string | undefined {
   if (!template) return undefined;
   const url = template.replaceAll("{start}", String(start)).replaceAll("{end}", String(end));
-  try {
-    return new URL(url).protocol === "https:" ? url : undefined;
-  } catch {
-    return undefined;
-  }
+  return safeWebURL(url, true);
 }
 
 // ── keys ──────────────────────────────────────────────

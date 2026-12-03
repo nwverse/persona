@@ -134,6 +134,35 @@ func TestBackendEmptyWorkspaceChecksRootBeforeUse(t *testing.T) {
 	}
 }
 
+func TestBackendWorkspaceRemovedRootReportsDriftNotIdentityMismatch(t *testing.T) {
+	for _, layout := range []repository.Layout{repository.LayoutRoot, repository.LayoutContainer} {
+		t.Run(string(layout), func(t *testing.T) {
+			home := workspaceTemp(t)
+			n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+			req := taskworkspace.Request{
+				WorkspaceID: "ws_removed", OperationID: "op_removed", UseID: "launch_example",
+				Plan: workspacePlan(t, home, layout, workspaceRemote(t, "trunk")),
+			}
+			ready := workspaceCall(t, n, "prepare", req)
+			if ready.State != "ready" || len(ready.Repositories) != 1 {
+				t.Fatalf("prepare failed: %+v", ready)
+			}
+			target := req.Plan.RootPath
+			if layout == repository.LayoutContainer {
+				target = ready.Repositories[0].Path
+			}
+			if err := os.RemoveAll(target); err != nil {
+				t.Fatal(err)
+			}
+			for _, method := range []string{"inspect", "acquire"} {
+				if got := workspaceCall(t, n, method, req); got.Error == nil || got.Error.Code != "workspace_drift" {
+					t.Fatalf("%s on removed checkout: got %+v, want workspace_drift", method, got)
+				}
+			}
+		})
+	}
+}
+
 func TestBackendWorkspaceRealLayoutsAndRecovery(t *testing.T) {
 	for _, layout := range []repository.Layout{repository.LayoutRoot, repository.LayoutContainer} {
 		t.Run(string(layout), func(t *testing.T) {
@@ -471,6 +500,10 @@ func TestBackendWorkspaceRepeatedCorrectionsKeepPhysicalOperationIdentity(t *tes
 	first := workspaceCall(t, n, "prepare", req)
 	if first.State != "ready" {
 		t.Fatal(first)
+	}
+	// Work in the checkout keeps it from being replaced by a plan for another branch.
+	if err := os.WriteFile(filepath.Join(first.Repositories[0].Path, "notes.txt"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
 	}
 	workspaceCall(t, n, "cancel", req)
 	incompatible := req

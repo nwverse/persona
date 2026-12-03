@@ -74,36 +74,51 @@ func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
 
 // emitNeedsUserExternalInfo emits an idempotent, non-destructive wake to task t's supervisor when external
 // information arrives while t is in reviewNeedsUser. It never mutates the task's supervision state or ask card.
-func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string) bool {
+func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...unlinkedPane) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
-	source = clip(oneLine(strings.TrimSpace(source)), 160)
-	summary = clip(oneLine(strings.TrimSpace(summary)), 500)
-	signalKey = strings.TrimSpace(signalKey)
-	if summary == "" || signalKey == "" {
-		return false
+	g := superviseSignal{
+		Key:            strings.TrimSpace(signalKey),
+		Unlinked:       panes,
+		ExternalSource: clip(oneLine(strings.TrimSpace(source)), 160),
+		Detail:         clip(oneLine(strings.TrimSpace(summary)), 500),
 	}
-	to := ""
+	return s.enqueueNeedsUserExternalInfo(ctx, t, g, s.needsUserRoundKey(t))
+}
+
+func (s *Service) needsUserPRFeedbackSignal(ctx context.Context, t Todo, ev prRoutedEvent, round string) (superviseSignal, bool) {
+	return s.needsUserExternalInfoSignal(ctx, t, superviseSignal{
+		Key:            ev.supervisorKey(),
+		PRURL:          ev.PRURL,
+		PREventID:      ev.EventID,
+		Report:         ev.Kind,
+		ExternalSource: ev.EventURL,
+		Detail:         prEventNotice + "\nEvent: " + ev.Kind + "\n" + ev.feedbackContent(),
+	}, round)
+}
+
+func (s *Service) enqueueNeedsUserExternalInfo(ctx context.Context, t Todo, g superviseSignal, round string) bool {
+	g, ok := s.needsUserExternalInfoSignal(ctx, t, g, round)
+	return ok && s.signalReplacing(nil, g)
+}
+
+func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g superviseSignal, round string) (superviseSignal, bool) {
+	if g.Detail == "" || g.Key == "" {
+		return superviseSignal{}, false
+	}
 	if s.agentSupervised(t) {
 		// A coding task leader works without permission prompts and does not hold the owner's needs_user card;
 		// route external info to the supervising conversation above it.
 		up, _ := s.supervisorAboveTask(ctx, t)
 		if up == "" {
-			return false
+			return superviseSignal{}, false
 		}
-		to = up
+		g.To = up
 	}
-	key := signalKey + "@round:" + s.needsUserRoundKey(t)
-	s.signal(superviseSignal{
-		Todo:           t.ID,
-		Kind:           sigNeedsUserExternalInfo,
-		Key:            key,
-		ExternalSource: source,
-		Detail:         summary,
-		To:             to,
-	})
-	return true
+	g.Todo, g.Kind = t.ID, sigNeedsUserExternalInfo
+	g.Key += "@round:" + round
+	return g, true
 }
 
 // needsUserExternalInfoStillHolds revalidates a queued external-info wake right before delivery: the task must still
@@ -112,7 +127,16 @@ func (s *Service) needsUserExternalInfoStillHolds(t Todo, g superviseSignal) boo
 	if !needsUserWakeEligible(t) {
 		return false
 	}
-	return strings.HasSuffix(g.Key, "@round:"+s.needsUserRoundKey(t))
+	round := "@round:" + s.needsUserRoundKey(t)
+	if g.PREventID == "" {
+		return strings.HasSuffix(g.Key, round)
+	}
+	p := s.prFeedbackBinding(t, g.PRURL)
+	if p == nil {
+		return false
+	}
+	ev := prRoutedEvent{PRURL: p.URL, HeadSHA: p.HeadOID, Kind: g.Report, EventID: g.PREventID}
+	return g.Key == ev.supervisorKey()+round
 }
 
 // needsUserExternalInfoEntry builds the localized prompt payload for a needs_user_external_info supervision entry.
@@ -137,7 +161,7 @@ func (s *Service) hasOpenNeedsUserAsk(t Todo) bool {
 // idempotent wakes for meaningful external updates (merged, closed, approved, changes_requested, CI transitions,
 // conflicts) without touching the pending needs_user card. Returns true when a merged PR was owned by an open
 // needs_user ask card so applyPRStatus does not double-emit sigPRMerged for the same merge (#13100, #13112).
-func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *TodoPRStatus, status TodoPRStatus) bool {
+func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *TodoPRStatus, status TodoPRStatus, wake func(superviseSignal)) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
@@ -146,6 +170,13 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *Tod
 		return false
 	}
 	headPart := cmp.Or(strings.TrimSpace(status.HeadOID), "nohead")
+	round := s.needsUserRoundKey(t)
+	emit := func(summary, key string) {
+		g := superviseSignal{Key: key, Detail: clip(oneLine(summary), 500), ExternalSource: clip(status.URL, 160), PRURL: status.URL}
+		if g, ok := s.needsUserExternalInfoSignal(ctx, t, g, round); ok {
+			wake(g)
+		}
+	}
 
 	switch status.State {
 	case "merged":
@@ -154,13 +185,13 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *Tod
 		}
 		if prev == nil || prev.State != "merged" {
 			summary := fmt.Sprintf("PR %s was merged.", status.URL)
-			s.emitNeedsUserExternalInfo(ctx, t, status.URL, summary, "pr:"+normURL+":merged")
+			emit(summary, "pr:"+normURL+":merged")
 		}
 		return true
 	case "closed":
 		if prev == nil || prev.State != "closed" {
 			summary := fmt.Sprintf("PR %s was closed without merging.", status.URL)
-			s.emitNeedsUserExternalInfo(ctx, t, status.URL, summary, "pr:"+normURL+":closed")
+			emit(summary, "pr:"+normURL+":closed")
 		}
 		return false
 	}
@@ -180,7 +211,7 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *Tod
 				key += fmt.Sprintf(":rev:%d", status.submittedReview.ID)
 			}
 			summary := fmt.Sprintf("PR %s was approved (checks: %s).", status.URL, cmp.Or(status.Checks, "none"))
-			s.emitNeedsUserExternalInfo(ctx, t, status.URL, summary, key)
+			emit(summary, key)
 		}
 	}
 
@@ -207,18 +238,18 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *Tod
 			} else {
 				summary += "."
 			}
-			s.emitNeedsUserExternalInfo(ctx, t, status.URL, summary, key)
+			emit(summary, key)
 		}
 	}
 
 	if status.Conflicts && status.HeadOID != "" && (prev == nil || !prev.Conflicts || prev.HeadOID != status.HeadOID) {
 		summary := fmt.Sprintf("PR %s at head %s now has merge conflicts.", status.URL, shortSHA(status.HeadOID))
-		s.emitNeedsUserExternalInfo(ctx, t, status.URL, summary, "pr:"+normURL+":conflict@"+status.HeadOID)
+		emit(summary, "pr:"+normURL+":conflict@"+status.HeadOID)
 	}
 
 	if prev != nil && status.Checks != prev.Checks && (status.Checks == "success" || status.Checks == "failure") {
 		summary := fmt.Sprintf("PR %s CI checks changed from %s to %s.", status.URL, cmp.Or(prev.Checks, "none"), status.Checks)
-		s.emitNeedsUserExternalInfo(ctx, t, status.URL, summary, "pr:"+normURL+":checks:"+status.Checks+"@"+headPart)
+		emit(summary, "pr:"+normURL+":checks:"+status.Checks+"@"+headPart)
 	}
 	return false
 }
@@ -250,4 +281,33 @@ func formatInboxExternalInfo(in prompts.SuperviseInbox) (source, summary string)
 		summary = cmp.Or(in.Title, in.Item)
 	}
 	return source, summary
+}
+
+// needsUserAgentTurn wakes t's supervisor when one of t's agents ended a turn while t still waits on an open owner
+// decision (#14899): the agent may have gone on (the supervisor sent it more, or it went on by itself) and found what
+// answers or replaces the question. The turn that raised the decision is no news, nor is one its review came after.
+// Nothing is changed on the task or its card; the supervisor decides as for any external information (#13112).
+func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c taskDoneCheck, err error) {
+	e, ok := s.turnOf(ctx, t.ID)
+	if !ok || e.Session == "" || e.At.IsZero() {
+		return
+	}
+	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !e.At.After(r.At) {
+		return
+	}
+	summary := c.Reason
+	if err != nil && summary == "" {
+		summary = fmt.Sprintf("agent %s/%s ended a turn; it could not be judged: %s", e.Machine, short(e.Session), clip(err.Error(), 120))
+	}
+	if summary == "" {
+		summary = fmt.Sprintf("agent %s/%s ended a turn (%s)", e.Machine, short(e.Session), cmp.Or(c.Verdict, "unjudged"))
+	}
+	source := fmt.Sprintf("agent turn %s/%s", e.Machine, short(e.Session))
+	key := fmt.Sprintf("agent_turn:%s/%s@%s", e.Machine, e.Session, e.At.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano))
+	if len(c.unlinked) > 0 {
+		source = "agent turn"
+	}
+	if s.emitNeedsUserExternalInfo(ctx, t, source, summary, key, c.unlinked...) {
+		s.logf("task %s: agent turn while the owner decides: supervisor told", t.ID)
+	}
 }

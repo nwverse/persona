@@ -59,15 +59,26 @@ func serveConnectorExtensionForTest() {
 // extensionStore is a hub store that keeps plugins too (the database's tables, in memory).
 type extensionStore struct {
 	*keepStore
-	mu         sync.Mutex
-	rows       map[string]extension.Record
-	secrets    map[string]map[string]string
-	audit      []string
-	auditRows  []storeAudit // the same rows, with their details
-	markets    map[string]extension.MarketRecord
-	failDelete string // only this extension's delete fails
-	failPut    bool   // every PutExtension fails (a database that cannot be written)
-	failPutID  string // a selected member or main record fails before its write
+	mu          sync.Mutex
+	rows        map[string]extension.Record
+	secrets     map[string]map[string]string
+	audit       []string
+	auditRows   []storeAudit // the same rows, with their details
+	markets     map[string]extension.MarketRecord
+	failDelete  string // only this extension's delete fails
+	failPut     bool   // every PutExtension fails (a database that cannot be written)
+	failPutID   string // a selected member or main record fails before its write
+	failSetting string // PutSetting of this key fails (a database that cannot be written for a while)
+}
+
+func (s *extensionStore) PutSetting(ctx context.Context, key string, v any) error {
+	s.mu.Lock()
+	fail := s.failSetting != "" && s.failSetting == key
+	s.mu.Unlock()
+	if fail {
+		return errors.New("settings cannot be written")
+	}
+	return s.keepStore.PutSetting(ctx, key, v)
 }
 
 func (s *extensionStore) Extensions(context.Context) ([]extension.Record, error) {
@@ -259,11 +270,11 @@ func TestInstalledConnectorExtension(t *testing.T) {
 		t.Fatal("no connector before its key is filled in")
 	}
 
-	code, out = call(t, mux, "PUT", "/api/v1/plugins/example-notes/-/config", master, `{"config": {"folders": "work"}}`)
+	code, out = putTestExtensionConfig(t, mux, "/api/v1/plugins/example-notes/-/config", master, `{"config": {"folders": "work"}}`)
 	if code != 400 || out["field"] != "folders" {
 		t.Fatalf("held to the schema: %d %v", code, out)
 	}
-	if code, out = call(t, mux, "PUT", "/api/v1/plugins/example-notes/-/config", master, `{"config": {"folders": ["work"]}}`); code != 200 {
+	if code, out = putTestExtensionConfig(t, mux, "/api/v1/plugins/example-notes/-/config", master, `{"config": {"folders": ["work"]}}`); code != 200 {
 		t.Fatalf("%d %v", code, out)
 	}
 	code, out = call(t, mux, "PUT", "/api/v1/plugins/example-notes/-/secrets/api_key", master, `{"value": "k3y-from-the-app"}`)

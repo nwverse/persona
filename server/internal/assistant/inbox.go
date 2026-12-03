@@ -117,7 +117,8 @@ type InboxItem struct {
 	PreMergeTitle   string `json:"pre_merge_title,omitempty"`
 	PreMergeTitleBy string `json:"pre_merge_title_by,omitempty"`
 	MergeTitle      string `json:"merge_title,omitempty"`
-	// Parent is what the item grew out of: another item, a todo or an agent session (inbox_parent.go, #2128).
+	// Parent is what the item grew out of: another item, a todo, an Agent session or a personal Agent session
+	// (inbox_parent.go, #2128).
 	Parent *InboxParent `json:"parent,omitempty"`
 	// Folder is the "/"-separated folder path the item is filed under ("" none); FolderBy says who filed it, "model"
 	// or "user" (inbox_folders.go, #2463).
@@ -140,6 +141,9 @@ type InboxItem struct {
 	Related    []InboxRelated `json:"related,omitempty"`
 	// Handoffs are the latest conversations the event was handed to (inbox_handoff.go), oldest first.
 	Handoffs []InboxHandoff `json:"handoffs,omitempty"`
+	// InboxItemOffers are can_reply and can_draft, what the item offers now (inbox_offers.go, #19151): listed only,
+	// written by listed() from the item alone, so its kept list bytes stay right.
+	assistantwire.InboxItemOffers
 
 	// Bookkeeping: persisted, not listed (GET /api/v1/inbox/{id} returns Context).
 	Last      string `json:"last,omitempty"`       // newest message position / mail uid in the item
@@ -201,6 +205,8 @@ type InboxItem struct {
 	// ChainSeq numbers the chain's entries; SuggestSeq is the last suggestion's version (a new one is the next).
 	ChainSeq   int `json:"chain_seq,omitempty"`
 	SuggestSeq int `json:"suggest_seq,omitempty"`
+	// ReplyApproval is the overdue reminder's receipt, not another owner request.
+	ReplyApproval *inboxReplyApproval `json:"reply_approval,omitempty"`
 	// ReplyPolicy is the latest server-side reply-policy classification for this item (inbox_reply_policy.go).
 	// Persisted, never listed.
 	ReplyPolicy *InboxReplyPolicySnapshot `json:"reply_policy,omitempty"`
@@ -308,14 +314,24 @@ func (it *InboxItem) listed() InboxItem {
 	c.RejectedReplyDrafts = nil
 	c.ArrivedAt = time.Time{}
 	c.Meta, c.Group = nil, nil
+	if c.Connector != nil && c.Connector.OwnerPromise != nil {
+		connector := *c.Connector
+		connector.OwnerPromise = nil // scoped source receipt for server actions, not a client target
+		c.Connector = &connector
+	}
 	c.ExternalPath = slices.Clone(it.ExternalPath)
 	c.ExternalAsked, c.ExternalRouteOf, c.externalMoves, c.externalChecking = "", "", nil, false
 	c.ChainSeq, c.SuggestSeq = 0, 0
+	c.ReplyApproval = nil
 	c.ReplyPolicy = nil
 	c.ReplyContentSources, c.ReplyContextTruncated, c.MailBodyTruncated = nil, false, nil
 	c.ReplyInstruction, c.RejectedReplyDraft, c.RejectedReplyDrafts = nil, "", nil
 	c.Status = it.status()
 	c.Now, c.TitleBy = it.nowKey(), ""
+	if it.DoneBy == "replied" && it.DoneAt != nil && it.hasChainEventAt(ChainSelfReplied, *it.DoneAt) {
+		// Older clients treat "replied" as a sent receipt for every draft on the item.
+		c.done(*it.DoneAt, "source_replied")
+	}
 	c.PreMergeTitle, c.PreMergeTitleBy, c.MergeTitle = "", "", ""
 	if it.Follow != nil {
 		f := *it.Follow
@@ -330,7 +346,8 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if g := currentSuggestion(it); g != nil {
 		g := *g
-		g.Changes, g.Cwd = slices.Clone(g.Changes), ""
+		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && replySuggestionTargetChanged(it, &g)
+		g.Mentions, g.Changes, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction = nil, "", ""
 		g.ReplyPublicationFailed = false
@@ -338,12 +355,14 @@ func (it *InboxItem) listed() InboxItem {
 		g.ReplyPolicy = nil
 		g.OnDemand, g.ReplyPublicationPending, g.ReplyPublicationFailed = false, false, false
 		g.ReplyInstruction = ""
+		g.InboxSuggestionOffers = suggestionOffers(&g)
 		c.Suggestion = &g
 		if c.Handling == nil && g.Conversation == nil && it.Agent != nil { // an old draft: its conversation is done with this round
 			c.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingDone, MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 		}
 	}
 	c.Mutes = mutesOf(it)
+	c.InboxItemOffers = itemOffers(it)
 	c.Version = inboxVersion(it)
 	c.Conversation = conversationOf(it)
 	if it.Source == "lark" && it.Lark != nil {
@@ -351,6 +370,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if it.Agent != nil { // the copy is encoded after the lock is released
 		a := *it.Agent
+		a.TaskMatchOf, a.TaskMatchHigh = "", false
 		if g := currentSuggestion(it); g != nil && suggestionAttempt(it, g.Version) != nil {
 			// Old clients send the unversioned draft through /reply. Once a version has a confirmed attempt,
 			// only its versioned retry can preserve the frozen payload and original send identity.

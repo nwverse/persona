@@ -16,6 +16,7 @@ const (
 	ToolSearch   = "mail_search"
 	ToolRead     = "mail_read"
 	ToolSend     = "mail_send"
+	ToolMove     = "mail_move"
 	// ToolSaveAttachment writes a file on the machine the agent runs on, so that machine's node answers it
 	// (node/mailattachment.go) with the bytes FetchAttachment hands over its mail.attachment request; it is listed
 	// here with the others so that it comes and goes with mail.
@@ -26,6 +27,9 @@ const (
 // connection in one message (base64 in JSON, about 4/3 of it, under the connection's 64 MiB line), and 25 MB is the
 // most most providers let a mail carry.
 const MaxSavedAttachment = 25 << 20
+
+// MaxBatchMove bounds how many UIDs one batch move request may accept before deduplication.
+const MaxBatchMove = 500
 
 // ErrAccountExists: the address already has an account (HTTP 409). Changing its servers or password means deleting
 // it and adding it again, and the message says so.
@@ -38,6 +42,9 @@ var ErrNoAccount = errors.New("no such mail account")
 // it: the server may have taken it, so a caller that sends at most once treats the send as in doubt, not as not sent
 // (#9166).
 var ErrMaybeSent = errors.New("the server got the message but did not answer it, so it may have gone")
+
+// ErrLoginRefused marks a confirmed credential rejection on a mail read.
+var ErrLoginRefused = errors.New("mail login refused")
 
 // ErrTimedOut is an operation on an account that ran past networkTimeout (the inbox counts it as a timeout, not a
 // failure).
@@ -89,6 +96,27 @@ type Config struct {
 // module (persona_without_mail, persona_core_only) has none, and the manager runs without mail.
 type Factory func(Config) (Service, error)
 
+// MoveOutcome is the result of a prepared mail_move call: Single for uid or Batch for uids.
+type MoveOutcome struct {
+	Single *MoveResult
+	Batch  *BatchMoveResult
+}
+
+// MarshalJSON encodes whichever move result is populated, preserving the single-message and batch wire shapes.
+func (o MoveOutcome) MarshalJSON() ([]byte, error) {
+	switch {
+	case o.Single != nil && o.Batch == nil:
+		return json.Marshal(o.Single)
+	case o.Batch != nil && o.Single == nil:
+		return json.Marshal(o.Batch)
+	default:
+		return nil, errors.New("mailwire: move outcome must hold exactly one result")
+	}
+}
+
+// PreparedMove executes the single or batch move described by its approval summary.
+type PreparedMove func(context.Context) (MoveOutcome, error)
+
 // Service is the mail module as the extension manager uses it.
 type Service interface {
 	Handler() http.Handler
@@ -119,6 +147,9 @@ type Service interface {
 	PasswordGuide(lang, email string) string
 	// SendSummary is mail_send's arguments as the approval card says them, or why they are not mail_send's.
 	SendSummary(args json.RawMessage) (string, error)
+	// PrepareMove reads the target message(s) and resolves the destination for the approval card. Run the returned
+	// move only after the owner approves that card.
+	PrepareMove(ctx context.Context, args json.RawMessage) (summary string, move PreparedMove, err error)
 	// ReadableText is a message's HTML body as readable text (paragraphs kept); PlainText the same on one line.
 	ReadableText(html string) string
 	PlainText(html string) string

@@ -3,8 +3,10 @@ package briefing
 import (
 	"cmp"
 	"context"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -18,6 +20,7 @@ func (r *runner) Body(f *modapi.BriefSnapshot, title string) modapi.BriefBody {
 		return modapi.BriefBody{}
 	}
 	b := modapi.BriefBody{
+		Contributions:    f.Contributions,
 		Confirmations:    f.Confirmations,
 		Title:            title,
 		At:               f.At,
@@ -34,6 +37,7 @@ func (r *runner) Body(f *modapi.BriefSnapshot, title string) modapi.BriefBody {
 		Directions:       f.Directions,
 		DisabledRoutines: f.DisabledRoutines,
 	}
+	b.DeferredSupervision = f.DeferredSupervision
 	if b.Failed == nil {
 		b.Failed = []modapi.BriefFailure{}
 	}
@@ -128,13 +132,49 @@ func (r *runner) Body(f *modapi.BriefSnapshot, title string) modapi.BriefBody {
 }
 
 // writeFeed writes a run's facts into its conversation, with the time it was sent as its time: after the run's ⏰ message.
-func (r *runner) writeFeed(session, task, title string, f *modapi.BriefSnapshot) {
+func (r *runner) writeFeed(run modapi.BriefScheduleRun, title string, f *modapi.BriefSnapshot) {
 	if r.feed == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := r.feed.Append(ctx, session, modapi.FeedKindBrief, task, r.Body(f, title)); err != nil {
-		r.logf("brief: the feed item of %s: %v", task, err)
+	// Use the scheduled occurrence rather than the process-local start time: a
+	// redelivery after restart must resolve to the same chat entry.
+	id := "feed_brief_run_" + FallbackID(run.RefID, run.Due)
+	if err := r.feed.AppendOnce(ctx, id, run.SessionID, modapi.FeedKindBrief, run.RefID, r.Body(f, title)); err != nil {
+		r.logf("brief: the feed item of %s: %v", run.RefID, err)
+	} else {
+		r.supervisionBriefed(ctx, f)
 	}
+	r.writeSourceSync(ctx, run, f)
+}
+
+func sourceSyncText(f *modapi.BriefSnapshot) string {
+	return i18n.T(i18n.Lang(f.Lang), "source-sync.heading") + "\n" + strings.Join(f.SourceSync, "\n")
+}
+
+// Both the normal and fallback brief keep the same adjacent notice. The chat's
+// existing notice renderer also displays it on clients that predate this section.
+func (r *runner) writeSourceSync(ctx context.Context, run modapi.BriefScheduleRun, f *modapi.BriefSnapshot) {
+	if len(f.SourceSync) == 0 {
+		return
+	}
+	id := "feed_brief_source_sync_" + FallbackID(run.RefID, run.Due)
+	body := struct {
+		Text string `json:"text"`
+	}{Text: sourceSyncText(f)}
+	if err := r.feed.AppendOnce(ctx, id, run.SessionID, "notice", "", body); err != nil {
+		r.logf("brief: could not write source sync facts: %v", err)
+	}
+}
+
+func (r *runner) supervisionBriefed(ctx context.Context, f *modapi.BriefSnapshot) {
+	if r.todos == nil || f == nil || len(f.DeferredSupervision) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(f.DeferredSupervision))
+	for _, row := range f.DeferredSupervision {
+		ids = append(ids, string(row.ID))
+	}
+	r.todos.SupervisionBriefed(ctx, ids, f.At)
 }

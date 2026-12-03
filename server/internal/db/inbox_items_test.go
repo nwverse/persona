@@ -56,7 +56,7 @@ func TestInboxItemsStopsOnError(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop, calls := errors.New("stop"), 0
-	err = (&DB{pool: one}).InboxItems(ctx, time.Now().Add(-time.Hour), func([]byte) error { calls++; return stop })
+	err = (&DB{pool: wrapPool(one)}).InboxItems(ctx, time.Now().Add(-time.Hour), func([]byte) error { calls++; return stop })
 	if st := one.Stat(); st.AcquiredConns() != 0 || st.IdleConns() != 1 {
 		// one is left open: Close would wait for the connection still held.
 		t.Fatalf("after the read stopped: %d connections held, %d idle; want it back in the pool", st.AcquiredConns(), st.IdleConns())
@@ -73,24 +73,31 @@ func TestInboxItemsStopsOnError(t *testing.T) {
 	}
 }
 
-// InboxItems hands each row over from the driver's buffer, copying none: a read of 200 rows allocates no more than
-// the query itself (6 times; collecting the rows as [][]byte took 616).
-func TestInboxItemsAllocationBudget(t *testing.T) {
+// InboxItems closes pgx.Rows and returns its pool connection before invoking each (#18578),
+// so a callback that re-enters the same MaxConns=1 pool cannot deadlock.
+func TestInboxItemsReleasesConnectionBeforeCallback(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	now := time.Now()
-	if err := d.PutInboxItems(ctx, inboxRows(200, now)); err != nil {
+	if err := d.PutInboxItems(ctx, inboxRows(10, now)); err != nil {
 		t.Fatal(err)
 	}
-	var rows int
-	read := func() {
-		rows = 0
-		if err := d.InboxItems(ctx, now.Add(-time.Hour), func([]byte) error { rows++; return nil }); err != nil {
-			t.Fatal(err)
-		}
+	one, err := Open(ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"), AllSets, WithMaxConns(1), WithStrictReentrant())
+	if err != nil {
+		t.Fatal(err)
 	}
-	read() // the statement is prepared and cached on the first read
-	if n := testing.AllocsPerRun(20, read); n > 6 || rows != 200 {
-		t.Fatalf("a read of %d rows allocates %v times, want at most 6", rows, n)
+	defer one.Close()
+
+	seen := 0
+	err = one.InboxItems(ctx, now.Add(-time.Hour), func([]byte) error {
+		seen++
+		var ok int
+		if err := one.QueryRow(ctx, `SELECT 1`).Scan(&ok); err != nil || ok != 1 {
+			return fmt.Errorf("re-entrant query inside InboxItems callback failed: ok=%d err=%v", ok, err)
+		}
+		return nil
+	})
+	if err != nil || seen != 10 {
+		t.Fatalf("InboxItems = %v after %d rows, want nil and 10 rows", err, seen)
 	}
 }
 
@@ -145,6 +152,25 @@ func TestInboxItemWithNULRefused(t *testing.T) {
 	var n int
 	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM inbox_items`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d rows stored (%v), want none", n, err)
+	}
+}
+
+func TestStoredInboxSourcesIncludesHistoryOutsideTheLoadWindow(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	now := time.Now()
+	old := now.Add(-30 * 24 * time.Hour)
+	rows := []InboxRow{
+		{ID: "legacy", Data: []byte(`{"id":"legacy"}`), UpdatedAt: old, DoneAt: &old},
+		{ID: "lark:old", Data: []byte(`{"id":"lark:old","source":"lark"}`), UpdatedAt: old, DoneAt: &old},
+		{ID: "larkcli:open", Data: []byte(`{"id":"larkcli:open","source":"larkcli"}`), UpdatedAt: now},
+		{ID: "mail:old", Data: []byte(`{"id":"mail:old","source":"mail"}`), UpdatedAt: old, DoneAt: &old},
+	}
+	if err := d.PutInboxItems(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	sources, err := d.StoredInboxSources(ctx)
+	if err != nil || !slices.Equal(sources, []string{"lark", "larkcli", "mail"}) {
+		t.Fatalf("StoredInboxSources = %v, %v", sources, err)
 	}
 }
 

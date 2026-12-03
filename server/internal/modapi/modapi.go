@@ -1,9 +1,10 @@
 // Package modapi is the module contract of Persona Core (docs/architecture/core-and-modules.md): what a built-in
 // feature module declares about itself (Info, the manifest of schema/module.schema.json), what it is (Module), and the
-// one way it reaches the core (Host). It holds types, constants and the list of client-only module ids, imports nothing but the standard library and the
-// contract's ID types (internal/wireids),
-// and is a contract package (internal/archguard/testdata/contracts.txt): the core (internal/assistant/kernel serves
-// Host) and the modules (internal/modules/<id>) both import it, never each other.
+// one way it reaches the core (Host). It holds types, constants, the list of client-only module ids and the list of
+// modules installed extensions may supply, imports nothing but the standard library and other contract packages
+// (internal/wireids and internal/assistantwire), and is a contract package
+// (internal/archguard/testdata/contracts.txt): the core (internal/assistant/kernel serves Host) and the modules
+// (internal/modules/<id>) both import it, never each other.
 package modapi
 
 import (
@@ -11,6 +12,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // API is the version of this contract the host serves. A module whose Info.API differs is not loaded: a change that
@@ -26,6 +29,20 @@ const (
 	OriginExtension Origin = "extension"
 )
 
+// Default says whether a module is loaded when the modules setting names it in neither enabled nor disabled
+// (omitted means on).
+type Default string
+
+const (
+	DefaultOn  Default = "on"
+	DefaultOff Default = "off"
+)
+
+// Valid reports whether d is a valid manifest default value (omitted, DefaultOn, or DefaultOff).
+func (d Default) Valid() bool {
+	return d == "" || d == DefaultOn || d == DefaultOff
+}
+
 // Info is a module's manifest: the fields of schema/module.schema.json with the same names on every platform
 // (#13430, section 4). Each list names what the module adds through one kind of slot; a module adds nothing it does
 // not declare, and the host refuses a contribution that is not declared. Slots the server does not serve yet are
@@ -37,6 +54,9 @@ type Info struct {
 	// API is the contract version the module was written for (API).
 	API    int    `json:"api"`
 	Origin Origin `json:"origin"`
+	// Default says whether the module is loaded when the modules setting names it in neither enabled nor disabled
+	// (omitted means on).
+	Default Default `json:"default,omitempty"`
 	// Title is a short English label for logs and settings ("Daily briefing"); clients localize by id.
 	Title string `json:"title,omitempty"`
 	// Needs are module ids that must be loaded for this one to load (it may import them); Wants are ones it uses
@@ -63,6 +83,11 @@ type Info struct {
 	ChannelKinds    []string `json:"channel_kinds,omitempty"`    // channel kinds it adds
 	FrameHandlers   []string `json:"frame_handlers,omitempty"`   // hub frame / hello hooks
 	PushCategories  []string `json:"push_categories,omitempty"`  // notification categories
+}
+
+// DefaultOff reports whether the manifest declares the module opt-in ("default": "off").
+func (i Info) DefaultOff() bool {
+	return i.Default == DefaultOff
 }
 
 // Schedule names a Schedules entry the host knows.
@@ -107,6 +132,14 @@ type Host interface {
 	Delivery() DeliveryPort
 	DayRecap() DayRecapPort
 	Prompts() PromptPort
+	WeeklyReview() WeeklyReviewPort
+}
+
+// FullDeviceRequest reports whether the hub relayed a request with full device credentials. An omitted role is
+// allowed for in-process callers, as on the legacy to-do routes.
+func FullDeviceRequest(r *http.Request) bool {
+	role := r.Header.Get(assistantwire.RoleHeader)
+	return role == "" || role == "full"
 }
 
 // BackgroundJob is a module-owned loop. Run inherits Service.Run's cancellation; an off module never starts it.
@@ -153,17 +186,8 @@ type WaitRules interface {
 	// is the task's own expectation (0: none).
 	StalledAfter(expectMinutes int) time.Duration
 	SilentAfter(expectMinutes int) time.Duration
-	// Fold orders one direction's rows and bounds them: the indexes of rows to keep, in the order shown, and how
-	// many were left out.
-	Fold(rows []WaitRow) (keep []int, more int)
-}
-
-// WaitRow is what Fold reads of a row: its kind (needs_user, question, permission, private, review, parked, capacity,
-// orphaned, overdue, stalled), since when it waits, and a key that breaks ties.
-type WaitRow struct {
-	Kind  string
-	Since time.Time
-	Key   string
+	// FoldDirection orders the rows and counts those beyond the direction's display limit.
+	FoldDirection(*BriefDirection)
 }
 
 // ClientModules are the ids of the feature modules that live only in the clients (web, iOS, Android): the server has
@@ -174,4 +198,39 @@ type WaitRow struct {
 // (internal/modules/all checks that no built-in module is listed).
 func ClientModules() []string {
 	return []string{"glasses"}
+}
+
+// OptInModules are the ids of the built-in modules that are off until the owner turns them on: the modules setting
+// loads one only while its enabled list names it (docs/architecture/core-and-modules.md "The switch"). Every other
+// module is on until the setting's disabled list names it. Each id here matches a built-in manifest with
+// "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
+// here so core-only builds still know the opt-in ids. Only the host adds to this list.
+func OptInModules() []string {
+	return []string{"execution-pools", "personal-todos", "task-workspace"}
+}
+
+// TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.
+func TasksExperimentModules() []string { return []string{"personal-todos", "task-workspace"} }
+
+// ExtensionModule is a module an approved installed extension may supply (docs/architecture/core-and-modules.md
+// "Modules from extensions"): the extension of the same id, installed from the official market and signed by an
+// official key, announces module.<ID> while it is enabled, every one of Contributions ("<point>/<id>") is on and the
+// modules setting has not switched ID off. Where the built-in module of that id is loaded too, the installed one
+// decides the flag.
+type ExtensionModule struct {
+	ID            ModuleID
+	Contributions []string
+}
+
+// ModuleID is a module's id (Info.ID's form) where a contract names a module by it.
+type ModuleID string
+
+// ExtensionModules is the host-owned list of the modules installed extensions may supply (#16254). Only the host adds
+// to it: a package never names the module it claims, and one whose id is not here announces no module flag.
+func ExtensionModules() []ExtensionModule {
+	return []ExtensionModule{
+		{ID: "volc", Contributions: []string{"transcription/volc", "speech/volc"}},
+		// Only the call contribution: switching meeting transcription off (transcription/gpt-live) keeps voice calls.
+		{ID: "voice", Contributions: []string{"voice/voice"}},
+	}
 }

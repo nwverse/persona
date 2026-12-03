@@ -337,8 +337,8 @@ func TestExternalScopeUsesActualDeviceSessionClassification(t *testing.T) {
 	d.mu.Lock()
 	d.machines["server"].trust = "work"
 	d.mu.Unlock()
-	if s.externalMainScope(t.Context(), "server", "main") {
-		t.Fatal("a work computer acquired personal main-chat scope")
+	if !s.externalMainScope(t.Context(), "server", "main") {
+		t.Fatal("a legacy work computer lost main-chat scope")
 	}
 }
 
@@ -1153,7 +1153,7 @@ func TestExternalHotInventoryAndOrdinaryListsDoNotRefresh(t *testing.T) {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if calls != 4 {
+			if calls != 2 {
 				t.Fatalf("hot inventory or ordinary lists made extra calls: %d", calls)
 			}
 		})

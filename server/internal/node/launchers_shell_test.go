@@ -75,7 +75,7 @@ func TestConcurrentLaunchersShareFailedShellScan(t *testing.T) {
 	stale := []proto.Launcher{{Name: "stale"}}
 	launcherCache.Lock()
 	oldAt, oldList, oldCodex, oldSettings, oldScripts := launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts
-	launcherCache.at, launcherCache.list = time.Now().Add(-2*time.Minute), stale
+	launcherCache.at, launcherCache.list = time.Now().Add(-launcherListTTL-time.Minute), stale
 	launcherCache.Unlock()
 	t.Cleanup(func() {
 		launcherCache.Lock()
@@ -166,7 +166,7 @@ exit 1
 	}
 	writeFile(t, rc, recordStart+"alias retry_test='claude --model model-a'\n")
 	launcherCache.Lock()
-	launcherCache.at = time.Now().Add(-2 * time.Minute)
+	launcherCache.at = time.Now().Add(-launcherListTTL - time.Minute)
 	launcherCache.Unlock()
 	for range 2 {
 		list, err := n.launchers(t.Context())
@@ -267,15 +267,6 @@ func TestBashrcAliasLaunchers(t *testing.T) {
 	}
 }
 
-// No alias that starts claude in ~/.bashrc: plain claude, as with zsh.
-func TestBashrcWithoutLaunchers(t *testing.T) {
-	list, _, _, _ := mergeLaunchers(asBash(t, `alias ll="ls -l"`, launcherScript))
-	list = withoutInstalledWorkAgents(list)
-	if len(list) != 1 || list[0].Name != "claude" {
-		t.Fatalf("got %v", list)
-	}
-}
-
 // What the rc files print is not the script's: Ubuntu's /etc/bash.bashrc prints a sudo hint until the user has run
 // sudo once (#6310), other rc files a greeting, and an exit trap prints after the script. None of it is a launcher,
 // and the last PATH entry (where a wrapper script is) stays whole.
@@ -321,7 +312,7 @@ func TestLauncherOutputReadsOnlyBetweenMarkers(t *testing.T) {
 	}{
 		"framed":          {hint + launcherBegin + body + launcherEnd + "bye\n", []string{"kcc"}},
 		"no end marker":   {hint + launcherBegin + body, []string{"kcc"}},
-		"no begin marker": {hint + body, []string{"claude"}},
+		"no begin marker": {hint + body, nil},
 	} {
 		list, _, _, _ := mergeLaunchers(c.out)
 		var names []string

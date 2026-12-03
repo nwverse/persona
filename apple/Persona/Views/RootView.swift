@@ -121,7 +121,15 @@ struct RootView: View {
     /// checklist, an extension page in the app's place, the Mac, Apple Vision Pro).
     private var overlayToasts: Bool { model.extensionOpen != nil || !(shellShown || tabsToastWindow) }
 
-    var body: some View {
+    typealias Body = AnyView
+
+    var body: AnyView {
+        AnyView(content)
+    }
+
+    // Keep the shell choice in a computed child view. Body has a direct, small witness, avoiding the opaque conditional
+    // tree's View.Body resolution in the iOS 27 TestFlight crash after applying the template.
+    @ViewBuilder private var content: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("RootView")
         #endif
@@ -135,7 +143,13 @@ struct RootView: View {
                 #if os(visionOS)
                 RootTabs().visionShell()
                 #elseif os(iOS)
-                if usesSidebar { SidebarRoot().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
+                if NativeTemplateStore.shared.enabled {
+                    AgentConsoleRoot()
+                        .id("agent-console")
+                        .background { ToastWindowHook() }
+                        .modifier(BuiltTreeRoot())
+                }
+                else if usesSidebar { SidebarRoot().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
                 else if usesShell { ShellView().modifier(BuiltTreeRoot()) }
                 else { RootTabs().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
                 #endif
@@ -267,6 +281,7 @@ struct RootView: View {
         .htmlCardSample()
         .voiceOrbSample()
         .closeoutSample()
+        .botmuxSample()
         .modifier(ModuleDebugSamples())
         #endif
         .alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
@@ -284,8 +299,8 @@ struct RootView: View {
         // Add Computer / Confirm Computer from anywhere (the readiness card's add_computer / confirm_computer, the Agents list).
         .addComputerPresentation()
         .loadsChannels() // the names under a message that came in from a channel (「来自 微信」)
-        .onChange(of: LarkHomePreference.shared.shows) { _, enabled in
-            if !enabled, model.selectedTab == .feishu { model.selectedTab = .assistant }
+        .onChange(of: MessagesPreference.shared.shows) { _, enabled in
+            if !enabled, model.selectedTab == .messages { model.selectedTab = .assistant }
         }
     }
 }
@@ -314,7 +329,7 @@ struct RootView: View {
             AssistantRootTab()
             AgentsRootTab()
             #endif
-            if LarkHomePreference.shared.shows { FeishuRootTab() }
+            if MessagesPreference.shared.shows { MessagesRootTab() }
             #if !os(iOS)
             InboxRootTab()
             SettingsRootTab()
@@ -398,7 +413,7 @@ struct RootView: View {
         case .assistant where unified:
             front = t
             show(.conversation)
-        case .feishu where unified:
+        case .messages where unified:
             show(.messages)
             front = .assistant
             setTab(.assistant, in: model)
@@ -621,13 +636,12 @@ nonisolated struct ConnectionShown: Encodable, Equatable {
 }
 #endif
 
-@MainActor private struct FeishuRootTab: TabContent {
+@MainActor private struct MessagesRootTab: TabContent {
     var body: some TabContent<AppTab> {
-        Tab(String(localized: "Messages [Quote Views 4da199]"), systemImage: Theme.Icon.feishuChats, value: AppTab.feishu) {
+        Tab(String(localized: "Messages [Quote Views 4da199]"), systemImage: Theme.Icon.messages, value: AppTab.messages) {
             TabPage {
-                // No Assistant | Agents switch drawn on the pages: the system's tab bar switches the tabs, on the iPad and
-                // on the open iPhone Duo alike.
-                LarkConversationsView().modifier(TabActivityScope(tab: .feishu))
+                // First-class Messages surface alongside Persona and Agents (the system's tab bar switches tabs on iPad / open iPhone Duo).
+                MessagesView().modifier(TabActivityScope(tab: .messages))
             }
             .equatable()
         }

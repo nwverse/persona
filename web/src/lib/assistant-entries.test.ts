@@ -1,11 +1,100 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/entries/cases.json";
-import { assistantEntries, decisionLaterKey, needsYouBySupervisor, type NeedsYouItem } from "./assistant-entries";
-import { triageTodos } from "./todo-triage";
+import { assistantEntries, decisionLaterKey, needsYouBySupervisor, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem } from "./assistant-entries";
+import { backgroundSupervisorTitle } from "./background-supervisor";
+import { directUserWaiting } from "./direct-waiting";
+import { ownerBadge, triageTodos } from "./todo-triage";
 import { makeSessionLookup } from "./todos";
 import type { FeedItem, TaskPlan } from "./feed";
 import type { Todo } from "./todos";
 import type { Interaction, Session } from "./types";
+
+it("keeps a closed to-do with a stale Needs you view out of the tray", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const closed: Todo = {
+    id: "closed", title: "Finished task", origin: "main", created_at: at, updated_at: at, done_at: at, agents: [],
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  };
+  const got = assistantEntries({ conversation: "main", main: "main", todos: [closed], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  expect(got.needsYou).toEqual([]);
+  expect(got.verify).toEqual([]);
+  expect(got.running).toEqual([]);
+});
+
+it("keeps an actionable failed start in Needs you despite done_at", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const failed: Todo = {
+    id: "failed", title: "Start the worker", origin: "main", created_at: at, updated_at: at, done_at: at, agents: [],
+    start_error: "The computer is offline",
+    view: { phase: "needs_you", section: "needs_you", reason: "failed_start", rank: 0 },
+  };
+  const got = assistantEntries({ conversation: "main", main: "main", todos: [failed], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  expect(got.needsYou.map((item) => item.key)).toEqual(["task:failed"]);
+});
+
+describe("explicitly escalated cards at task history boundaries", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const session: Session = {
+    machine_id: "box", session_id: "agent", title: "Task Agent", cwd: "/work",
+    state: "working", status: "working", updated_at: at,
+  } as Session;
+  const ask: Interaction = {
+    id: "escalated-card", kind: "screen", machine_id: "box", session_id: "agent", created_at: at,
+    delegate: { reason: "Owner confirmation is required" },
+  };
+  const task = (patch: Partial<Todo> = {}): Todo => ({
+    id: "escalated", title: "Escalated task", origin: "main", created_at: at, updated_at: at,
+    agents: [{ machine_id: "box", session_id: "agent", linked_at: at }],
+    view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+    ...patch,
+  });
+  const run = (todo: Todo) => {
+    const got = assistantEntries({
+      conversation: "main", main: "main", todos: [todo], sessions: [session], interactions: [ask],
+      plans: {}, feed: [], now: Date.parse(at),
+    });
+    return { got, waiting: directUserWaiting(got.needsYou) };
+  };
+
+  it("keeps an escalated card on an open quiet task in Needs you and direct-user waiting", () => {
+    const { got, waiting } = run(task({ quiet: true }));
+    expect(got.needsYou.map((item) => item.key)).toEqual(["task:escalated"]);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ key: "task:escalated", asks: [ask] });
+  });
+
+  it("keeps an escalated card on an open task whose cached view still says working", () => {
+    const { got, waiting } = run(task({
+      view: { phase: "working", section: "working", reason: "persona_working", rank: 0 },
+    }));
+    expect(got.needsYou.map((item) => item.key)).toEqual(["task:escalated"]);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ key: "task:escalated", asks: [ask] });
+  });
+
+  it("keeps a closed task with a residual live ask out of Needs you and direct-user waiting", () => {
+    const { got, waiting } = run(task({ done_at: at }));
+    expect(got.needsYou).toEqual([]);
+    expect(waiting).toEqual([]);
+  });
+});
+
+it("does not let a closed parent's stale view hide its open child from the tray or badge", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const parent: Todo = {
+    id: "parent", title: "Closed parent", origin: "main", created_at: at, updated_at: at, done_at: at, agents: [],
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  };
+  const child: Todo = {
+    id: "child", title: "Open child", origin: "main", part_of: parent.id, created_at: at, updated_at: at, agents: [],
+    ask: { verdict: "Choose the next step", outcome: "decide", asked_at: at },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 1 },
+  };
+  const todos = [parent, child];
+  const got = assistantEntries({ conversation: "main", main: "main", todos, sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  expect(got.needsYou.map((item) => item.key)).toEqual(["task:child"]);
+  expect([...ownerBadge(todos, undefined, Date.parse(at))]).toEqual(["child"]);
+});
 
 it("keeps an Agent interaction on a verifying task under its original conversation in Main", () => {
   const at = "2026-11-10T08:00:00Z";
@@ -18,6 +107,180 @@ it("keeps an Agent interaction on a verifying task under its original conversati
   ]);
 });
 
+it("does not rehome a conversation request when a task agent shares its session id", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const todo: Todo = {
+    id: "task", title: "Task", origin: "conversation", created_at: at, updated_at: at,
+    agents: [{ machine_id: "hub", session_id: "shared", linked_at: at }],
+  };
+  const request: Interaction = {
+    id: "own", kind: "question", machine_id: "hub", session_id: "shared",
+    folded_under: "shared", folded_under_machine_id: "other", created_at: at,
+  };
+  const { asksOf } = taskRequestRouting([todo], [request], makeSessionLookup([]), "shared", "hub");
+  expect(asksOf.get("hub/shared")).toBeUndefined();
+  expect(asksOf.get("other/shared")).toEqual([request]);
+});
+
+describe("the background supervisor's own requests", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const backgroundSupervisor = "background-supervisor";
+  const supervisor: Session = {
+    machine_id: "hub", session_id: backgroundSupervisor, assistant: true, origin: "task",
+    title: "Claude Code", cwd: "/work", state: "working", status: "working",
+  };
+  const permission: Interaction = {
+    id: "approval", machine_id: "hub", session_id: backgroundSupervisor, kind: "permission",
+    tool_name: "ATS", created_at: at,
+  };
+  const held = { ...permission, id: "held", delegating: true };
+  const entries = (input: Partial<AssistantEntriesInput> = {}) => assistantEntries({
+    conversation: "main", main: "main", backgroundSupervisor, todos: [], sessions: [supervisor],
+    interactions: [permission], plans: {}, feed: [], now: Date.parse(at), ...input,
+  });
+
+  it("groups and orders the supervisor's own cards by machine even when a session row is missing", () => {
+    const later = { ...permission, id: "later", created_at: "2026-11-10T08:02:00Z" };
+    const elsewhere = { ...permission, id: "elsewhere", machine_id: "second-hub", manager: "manager-two", cwd: "/work/second", created_at: "2026-11-10T08:01:00Z" };
+    const child = { ...permission, id: "child-request", session_id: "child", folded_under: backgroundSupervisor };
+    const found = { ...supervisor, assistant: false, manager: "manager-one" };
+    const result = entries({ sessions: [found], interactions: [later, child, elsewhere, held, permission] });
+    expect(result.needsYou).toEqual([
+      { kind: "agent", key: `agent:hub/${backgroundSupervisor}`, session: { ...found, assistant: true }, asks: [permission, later] },
+      { kind: "agent", key: `agent:second-hub/${backgroundSupervisor}`, session: {
+        machine_id: "second-hub", session_id: backgroundSupervisor, manager: "manager-two", assistant: true,
+        title: backgroundSupervisorTitle(), cwd: elsewhere.cwd, state: "needs_you", status: "blocked",
+      }, asks: [elsewhere] },
+    ]);
+    expect(result.running).toEqual([]);
+  });
+
+  it.each([{ name: "no requests", interactions: [] }, { name: "only delegated requests", interactions: [held] }])(
+    "keeps a working supervisor out of both lists with $name", ({ interactions }) => {
+      expect(entries({ interactions })).toMatchObject({ needsYou: [], running: [] });
+    },
+  );
+
+  it.each(["direction", backgroundSupervisor])("does not add the supervisor's card to %s", (conversation) => {
+    expect(entries({ conversation }).needsYou).toEqual([]);
+  });
+
+  it("keeps a supervisor request already shown by a task in that one row", () => {
+    const todo: Todo = {
+      id: "task", title: "Review work", origin: "main", created_at: at, updated_at: at,
+      agents: [{ machine_id: supervisor.machine_id, session_id: supervisor.session_id, linked_at: at }],
+    };
+    expect(entries({ todos: [todo] }).needsYou).toMatchObject([{ key: "task:task", asks: [permission] }]);
+  });
+});
+
+describe("steps carried by an open request", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const view = { section: "needs_you" as const, phase: "needs_you" as const, rank: 0 };
+  const parent: Todo = {
+    id: "request", title: "Prepare the release", origin: "direction", created_at: at, updated_at: at, agents: [],
+    view: { ...view, reason: "verify", steps: { done: 0, total: 1 } },
+  };
+  const verifyingParent: Todo = {
+    ...parent, supervision: { state: "user_check", supervisor: "direction" },
+    ask: { verdict: "Please verify the request", asked_at: at },
+  };
+  const verification: Todo = {
+    ...parent, id: "verify", title: "Review the result", part_of: parent.id,
+    supervision: { state: "user_check", supervisor: "worker-supervisor" }, ask: { verdict: "Please verify", asked_at: at },
+    view: { ...view, reason: "verify" },
+  };
+  const interaction: Interaction = { id: "confirm", kind: "permission", machine_id: "box", session_id: "worker", created_at: at };
+  const confirmation: Todo = {
+    ...parent, id: "confirm", title: "Allow the change", part_of: parent.id,
+    agents: [{ machine_id: "box", session_id: "worker", linked_at: at }], view: { ...view, reason: "agent_asks" },
+  };
+  const entries = (todos: Todo[], interactions: Interaction[] = [], deferred?: Record<string, unknown>) => assistantEntries({
+    conversation: "direction", main: "main", todos, sessions: [], interactions, plans: {}, feed: [], now: Date.parse(at), deferred,
+  });
+
+  it("keeps a verification and a live confirmation under the same counted parent", () => {
+    const result = entries([{ ...parent, view: { ...view, reason: "verify", steps: { done: 0, total: 2 } } }, verification, confirmation], [interaction]);
+    expect(result.needsYou).toHaveLength(1);
+    expect(result.needsYou[0]).toMatchObject({
+      key: "task:request", countsOpen: true,
+      steps: [{ todo: { id: "confirm" }, asks: [interaction] }, { todo: { id: "verify" } }],
+    });
+    expect(result.running).toEqual([]);
+  });
+
+  it.each(["deferred", "dismissed"])("keeps a step independently actionable when the parent's verification is %s", (hiddenBy) => {
+    const visible = entries([verifyingParent, verification]);
+    expect(visible.needsYou).toMatchObject([{ key: "task:request", steps: [{ key: "task:verify" }] }]);
+    expect(visible.running).toEqual([]);
+
+    const request = hiddenBy === "dismissed" ?
+      { ...verifyingParent, decision_review: { review_at: at, dismissal_id: "dismissed" } } : verifyingParent;
+    const deferred = hiddenBy === "deferred" ? { [decisionLaterKey(request)]: true } : undefined;
+    const result = entries([request, verification], [], deferred);
+    expect(result.needsYou).toMatchObject([{ key: "task:verify", todo: { ask: verification.ask } }]);
+    expect(result.running).toEqual([]);
+  });
+
+  it("keeps a live permission independent of a quiet parent with a visible verification", () => {
+    const request = { ...verifyingParent, quiet: true };
+    const result = entries([request, confirmation], [interaction]);
+    expect(result.needsYou).toMatchObject([{ key: "task:confirm", asks: [interaction] }, { key: "task:request" }]);
+    expect(result.needsYou[1]).not.toHaveProperty("steps");
+    expect(result.running).toEqual([]);
+  });
+
+  it("keeps an owner-decision to-do independent of its open parent", () => {
+    const ownerDecision: Todo = {
+      ...verification, id: "todo_od_release", title: "Choose the release",
+      supervision: { state: "needs_user", supervisor: "direction" },
+      ask: { verdict: "Please choose", asked_at: at, outcome: "decide" },
+      view: { ...view, reason: "owner_decides" },
+    };
+    const result = entries([parent, verification, ownerDecision]);
+    expect(result.needsYou).toHaveLength(2);
+    expect(result.needsYou.find((item) => item.key === "task:request")).toMatchObject({ steps: [{ key: "task:verify" }] });
+    expect(result.needsYou.find((item) => item.key === "task:todo_od_release")).toMatchObject({ todo: { ask: ownerDecision.ask } });
+    expect(result.running).toEqual([]);
+  });
+
+  it("removes an empty parent row when all of its carried steps are hidden", () => {
+    expect(entries([parent, verification]).needsYou).toMatchObject([{ key: "task:request", steps: [{ key: "task:verify" }] }]);
+    const result = entries([parent, verification], [], { [decisionLaterKey(verification)]: true });
+    expect(result.needsYou).toEqual([]);
+    expect(result.running).toEqual([]);
+  });
+
+  it("keeps a carried verification visible in its supervisor's tray when its open parent belongs to another conversation", () => {
+    const otherParent: Todo = { ...parent, origin: "other-conversation" };
+    const step: Todo = {
+      ...verification, origin: "direction",
+      supervision: { state: "user_check", supervisor: "direction" },
+    };
+    const result = entries([otherParent, step]);
+    expect(result.needsYou).toMatchObject([{ key: "task:verify", todo: { ask: step.ask } }]);
+    expect(result.running).toEqual([]);
+  });
+
+  it("keeps a verification step visible when its open parent is quiet", () => {
+    const quietParent: Todo = { ...parent, quiet: true };
+    const result = entries([quietParent, verification]);
+    expect(result.needsYou).toMatchObject([{ key: "task:verify", todo: { ask: verification.ask } }]);
+    expect(result.running.map((item) => item.key)).toEqual(["task:request"]);
+  });
+
+  it("places a parent carrying a direction user_check step in Main's own Needs you group", () => {
+    const mainEntries = assistantEntries({
+      conversation: "main", main: "main", todos: [parent, verification],
+      sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at),
+    });
+    expect(mainEntries.needsYou).toMatchObject([{ key: "task:request", steps: [{ key: "task:verify" }] }]);
+    expect(needsYouBySupervisor(mainEntries.needsYou, "main", true)).toEqual([
+      { supervisor: "main", items: mainEntries.needsYou },
+    ]);
+  });
+});
+
 // Android reads the same fixture (AssistantEntriesFixtureTest): the two entries split the same input the same way.
 describe("the Assistant's Needs you and In progress entries (spec/fixtures/entries)", () => {
   for (const c of fixture.cases) {
@@ -28,8 +291,10 @@ describe("the Assistant's Needs you and In progress entries (spec/fixtures/entri
       // entries the other clients put it in: the rest of the split is theirs
       const review = (c.expected as { web_review?: string[] }).web_review ?? [];
       const parked = (c.expected as { web_parked?: string[] }).web_parked ?? [];
-      const shared = (keys: string[]) => keys.filter((key) => !review.includes(key) && !parked.includes(key));
+      const verify = (c.expected as { web_verify?: string[] }).web_verify ?? [];
+      const shared = (keys: string[]) => keys.filter((key) => !review.includes(key) && !parked.includes(key) && !verify.includes(key));
       expect(got.needsYou.map((item) => item.key)).toEqual(shared(c.expected.needs_you));
+      expect(got.verify.map((item) => item.key)).toEqual(verify);
       expect(got.running.map((item) => item.key)).toEqual(shared(c.expected.running));
       expect(got.shelved.map((item) => item.key)).toEqual(shared(c.expected.shelved));
       expect(got.review.map((item) => item.key)).toEqual(review);
@@ -48,7 +313,7 @@ describe("the Assistant's Needs you and In progress entries (spec/fixtures/entri
           ...(work.workflow?.phase ? { phase: work.workflow.phase, progress: `${work.workflow.agents_done}/${work.workflow.agents_started}+` } : {}) } : null).toEqual(expected);
       }
       // one entry each: nothing is in both, and no agent of a listed task shows on its own
-      const keys = [...got.needsYou, ...got.running, ...got.shelved, ...got.review, ...got.parked, ...got.finished].map((item) => item.key);
+      const keys = [...got.needsYou, ...got.verify, ...got.running, ...got.shelved, ...got.review, ...got.parked, ...got.finished].map((item) => item.key);
       expect(new Set(keys).size).toBe(keys.length);
       const taskAgents = new Set(input.todos.filter((todo) => !todo.done_at && keys.includes(`task:${todo.id}`))
         .flatMap((todo) => (todo.agents ?? []).filter((a) => !a.released_at).map((a) => `agent:${a.machine_id}/${a.session_id}`)));
@@ -357,6 +622,16 @@ describe("Finished in the Assistant's entries", () => {
     expect(run([task], "main", now - 1000).finished.map((i) => i.key)).toEqual(["task:day"]);
     expect(run([task]).finished).toEqual([]);
     expect(run([{ ...task, seen_at: "2026-11-09T10:00:00Z" }], "main", now - 1000).finished.map((i) => i.fresh)).toEqual([false]);
+  });
+
+  it("leaves out a row its × took off, until the task finishes again (#20873)", () => {
+    const task = done("cleared", "2026-11-10T08:30:00Z");
+    const ended = Date.parse("2026-11-10T08:30:00Z");
+    const runCleared = (todos: Todo[], clearedFinished: ReadonlyMap<string, number>) =>
+      assistantEntries({ conversation: "main", main: "main", todos, sessions: [], interactions: [], plans: {}, feed: [], now, clearedFinished });
+    expect(runCleared([task, done("kept", "2026-11-10T08:10:00Z")], new Map([["cleared", ended]])).finished.map((i) => i.key)).toEqual(["task:kept"]);
+    // reopened and finished again: the mark named the earlier completion
+    expect(runCleared([{ ...task, done_at: "2026-11-10T08:50:00Z", updated_at: "2026-11-10T08:50:00Z" }], new Map([["cleared", ended]])).finished.map((i) => i.key)).toEqual(["task:cleared"]);
   });
 
   it("leaves another conversation's finished work to it", () => {

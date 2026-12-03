@@ -36,9 +36,9 @@ func (m *brokenMail) ListAccounts() ([]mailwire.MailAccount, error) {
 	for _, a := range m.accounts {
 		a.Status = "ok"
 		switch {
-		case m.gone[a.ID] && m.tried[a.ID]:
+		case m.gone[a.ID.String()] && m.tried[a.ID.String()]:
 			continue
-		case m.refuse[a.ID] && m.tried[a.ID]:
+		case m.refuse[a.ID.String()] && m.tried[a.ID.String()]:
 			a.Status, a.Error = "error", "the server refused the login"
 		}
 		out = append(out, a)
@@ -47,12 +47,12 @@ func (m *brokenMail) ListAccounts() ([]mailwire.MailAccount, error) {
 }
 
 func (m *brokenMail) ListMessages(ctx context.Context, opts mailwire.ListOptions) (*mailwire.ListResult, error) {
-	if err := m.errs[opts.AccountID]; err != nil {
+	if err := m.errs[opts.AccountID.String()]; err != nil {
 		m.mu.Lock()
 		if m.tried == nil {
 			m.tried = map[string]bool{}
 		}
-		m.tried[opts.AccountID] = true
+		m.tried[opts.AccountID.String()] = true
 		m.mu.Unlock()
 		return nil, err
 	}
@@ -149,7 +149,8 @@ func TestMailRoundSaysWhichAccountCouldNotBeRead(t *testing.T) {
 // one whose accounts' status can't be listed again still names the account that failed, as "failed".
 func TestMailRoundWithoutFailuresIsUnchanged(t *testing.T) {
 	m := &brokenMail{slowMail: slowMail{accounts: []mailwire.MailAccount{{ID: "a", Email: "a@example.com"}}}}
-	raw, err := json.Marshal(newBrokenMailHub(t, m).readMail(context.Background()))
+	read, _ := newBrokenMailHub(t, m).readMail(context.Background())
+	raw, err := json.Marshal(read)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +160,7 @@ func TestMailRoundWithoutFailuresIsUnchanged(t *testing.T) {
 
 	h := newBrokenMailHub(t, &unlistedMail{brokenMail: brokenMail{slowMail: slowMail{accounts: []mailwire.MailAccount{{ID: "b", Email: "b@example.com"}}},
 		errs: map[string]error{"b": errors.New("broken pipe")}}})
-	r := h.readMail(context.Background())
+	r, _ := h.readMail(context.Background())
 	if r == nil || len(r.Failed) != 1 || r.Failed[0].ID != "b" || r.Failed[0].ReadError != assistantwire.ReadFailed {
 		t.Fatalf("the accounts' status could not be listed again: %+v", r)
 	}

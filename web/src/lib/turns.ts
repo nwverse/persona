@@ -1,19 +1,20 @@
-import { CONTEXT_RE, FILE_RE, PERSONA_SERVERS, canonicalTool } from "./compatibility";
+import { FILE_RE, PERSONA_SERVERS, canonicalTool, replaceContextBlocks } from "./compatibility";
+import { unescapeContextBody } from "./context-body";
 import { splitInlineTrailer } from "./inline-mentions";
 // Items → what the chat shows (docs/apple/ios.md "Information architecture"): every user message opens a segment; the segment shows
 // the message, one work row folding the tools / thoughts / notices / intermediate replies, and the agent's last
 // words before the next message as the answer.
 
 import { t } from "../i18n";
-import { errorSignature, isRetryText, parseAPIError, type APIErrorInfo } from "./api-errors";
-import { foldCompactions, isCompaction } from "./compaction";
+import { errorSignature, IMAGE_LIMIT_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
+import { foldCompactions, isCompaction, isCompactionCommand } from "./compaction";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { injectedOf } from "./injected";
 import { markModelChanges, type ModelChange } from "./model-change";
 import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
 import { attachedAgentNotices, taskCalls } from "./task-association";
 import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
-import type { Injected, Item, MessageSource, TokenUsage } from "./types";
+import type { Botmux, Injected, Item, MessageSource, Session, TokenUsage } from "./types";
 
 export type Step =
   | { kind: "tool"; id: string; use: Item; result?: Item; images: Item[] }
@@ -55,8 +56,14 @@ export interface UserMessage {
   promptHidden?: boolean;
   /** Inside an opened background round: drawn as its source block, not as the raw model input supervision shows. */
   sourceInTrace?: boolean;
+  /** What botmux wrapped, as the node read it (Item.botmux): drawn as written in Lark while the chip decodes (lib/botmux.ts). */
+  botmux?: Botmux;
   /** An explicitly promoted main-chat round keeps this conversation input behind its source disclosure by default. */
   promotedRelay?: boolean;
+  /** Earlier than the latest compaction boundary (Item.before_compact, #18238). */
+  beforeCompact?: boolean;
+  /** Belongs to a retired segment before an engine or machine switch (Item.retired_segment, #18238). */
+  retiredSegment?: boolean;
 }
 
 /** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
@@ -100,6 +107,8 @@ export interface Segment {
   cut?: boolean;
   /** A settled user turn without a visible response or an explicit closing notice. */
   emptyResponse?: boolean;
+  /** The transcript recorded an assistant reply consisting of whitespace. */
+  blankReply?: boolean;
   /** What its items used (#5426, lib/turn-usage.ts): every item counts, those it does not show too (a tool's result, a
    *  Codex turn's duration, a stopped turn's notice); each subagent counts once in the chat, in the exchange that
    *  launched it (chatLines' lineUsage). Absent when none of them carries tokens. */
@@ -113,8 +122,7 @@ function blockPart(id: string) {
 }
 
 function blockOrder(a: Pick<Item, "id" | "seq">, b: Pick<Item, "id" | "seq">) {
-  if (a.seq !== b.seq) return a.seq - b.seq;
-  return blockPart(a.id) - blockPart(b.id);
+  return a.seq - b.seq || (blockPart(a.id) || 0) - (blockPart(b.id) || 0);
 }
 
 /** Fold bounds are seq + numeric block, not seq alone: a final answer can share the fold's last line. */
@@ -134,6 +142,7 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
   for (const it of batch) {
     const old = byId.get(it.id);
     let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;
+    if (old?.branch_group && !next.branch_group) next = { ...next, branch_group: old.branch_group };
     if (old?.fold?.supervision_user && next.fold && old.fold.through_seq === next.fold.through_seq) next = { ...next, fold: { ...next.fold, supervision_user: true } };
     byId.set(it.id, next);
   }
@@ -242,10 +251,10 @@ export function parseUserText(raw: string): { text: string; inlineTrailer?: stri
   const contexts: Context[] = [];
   const files: AttachedFile[] = [];
   const photos: string[] = [];
-  let text = withoutViewErrors(raw).replace(CONTEXT_RE, (_, attrs: string, body: string) => {
-    const { kind, title, url, ...rest } = tagAttrs(attrs);
+  let text = replaceContextBlocks(withoutViewErrors(raw), (block) => {
+    const { kind, title, url, ...rest } = tagAttrs(block.attrs);
     if (kind === "skill-instructions" || isInterjectContext({ kind, title })) return "";
-    const words = body.trim();
+    const words = unescapeContextBody(block.body).trim();
     contexts.push({ kind: kind ?? "context", title, url, text: kind === "forward" ? splitInlineTrailer(words).text : words, ...(Object.keys(rest).length ? { attrs: rest } : {}) });
     return "";
   });
@@ -277,6 +286,17 @@ function isUserMessage(i: Item) {
   return i.role === "user" && (i.kind === "text" || (i.kind === "image" && !i.tool_use_id));
 }
 
+/** A runtime can replay one accepted input under a new transcript record. Keep its latest record for display,
+ *  without deleting the earlier work or treating equal words from distinct sends as the same input. All blocks
+ *  of a record stay together; a queued record may also contain separate sends with their own client IDs. */
+function withoutReplayedInputs(items: Item[]): Item[] {
+  const records = new Map<string, string>();
+  for (const it of items) {
+    if (isUserMessage(it) && it.client_msg_id && !injectedOf(it)) records.set(it.client_msg_id, it.id.split("#")[0]);
+  }
+  return items.filter((it) => !isUserMessage(it) || !it.client_msg_id || injectedOf(it) || records.get(it.client_msg_id) === it.id.split("#")[0]);
+}
+
 export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Segment[] {
   const attached = attachedAgentNotices(items);
   const out: Segment[] = [];
@@ -290,7 +310,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     return s;
   };
 
-  for (const it of items) {
+  for (const it of withoutReplayedInputs(items)) {
     if (attached.has(it.id)) continue; // what its subagent used: chatLines counts it where it was launched
     const entry = it.id.split("#")[0];
     if (viewFeedbackOnly(it)) continue;
@@ -319,8 +339,11 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       }
       lastUserEntry = entry;
       cur.user!.client_msg_id ??= it.client_msg_id || undefined;
+      if (it.before_compact) cur.user!.beforeCompact = true;
+      if (it.retired_segment) cur.user!.retiredSegment = true;
       if (it.kind === "image") cur.user!.images.push(it);
       else {
+        if (it.botmux) cur.user!.botmux ??= it.botmux;
         const p = parseUserText(it.text ?? "");
         if (p.text) {
           cur.user!.text = cur.user!.text ? `${cur.user!.text}\n${p.text}` : p.text;
@@ -376,6 +399,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
         break;
       case "text":
         if (it.text?.trim()) cur.steps.push({ kind: "text", id: it.id, item: it });
+        else if (it.role === "assistant" && it.text) cur.blankReply = true;
         break;
       case "notice":
         cur.steps.push({ kind: "notice", id: it.id, item: it });
@@ -716,6 +740,9 @@ const PERSONA_VERB_KEY: Record<string, string> = {
   computer_run: "persona_computer_run",
   browser_run: "persona_browser_run",
   browser_look: "persona_browser_look",
+  // the cloud servers computers run on (docs/design/machine-cloud-ops.md)
+  cloud_hosts: "persona_cloud_hosts",
+  cloud_host_action: "persona_cloud_host_action",
   // commands run on a computer with a password typed on the iPhone (#1137)
   secret_run: "persona_secret_run",
 };
@@ -917,14 +944,14 @@ export function buildBlocks(items: readonly Item[], background = false): Block[]
       blocks.push({ kind: "row", item: it });
       continue;
     }
-    if (it.kind === "recap") {
+    if (it.kind === "recap" || isCompactionCommand(it)) {
       close();
       blocks.push({ kind: "row", item: it });
       continue;
     }
-    if (it.kind === "notice" && it.model_refusal) {
-      // #2528: an upstream refusal (and the model Claude Code moved to) is a line of its own after the exchange, never
-      // folded into the work row where it would go unseen
+    if (it.kind === "notice" && (it.model_refusal || isTerminalAPIErrorNotice(it))) {
+      // #2528 & #18428: an upstream refusal or terminal API error notice is a line of its own after the exchange, never
+      // folded into the work row where it would go unseen or make the turn look empty.
       if (!cur) cur = newTurn(it.id);
       cur.trailing.push(it);
       continue;
@@ -954,6 +981,17 @@ export function isInterruptNotice(it: Item): boolean {
   return it.kind === "notice" && !it.task && (it.text === "已中断" || it.text === "Interrupted" || it.text === "中断しました"); // i18n-ignore: transcript markers
 }
 
+// i18n-ignore: transcript.APIRetrying stays in Chinese so clients recognize live retry notices
+const API_RETRYING_SUFFIX = "（正在重试）";
+
+/** A terminal model API error notice (not an in-flight retry attempt), promoted to its own line after the exchange. */
+export function isTerminalAPIErrorNotice(it: Item): boolean {
+  if (it.kind !== "notice" || it.task || it.wake) return false;
+  const text = it.text?.trimEnd() ?? "";
+  if (!text || text.endsWith(API_RETRYING_SUFFIX)) return false;
+  return parseAPIError(text) !== null;
+}
+
 export type ChatLine =
   /** A quiet supervision round, including all its segments and notices, never the next real input. `source`: a
    *  background round's (another conversation, a scheduled task, a follow-up); absent for supervision. */
@@ -962,7 +1000,7 @@ export type ChatLine =
     completedSilent?: boolean; start?: string; until?: string }
   /** A message (or none), one work row for what the agent did after it, the agent's last words. */
   | { kind: "segment"; id: string; seg: Segment; live: boolean }
-  /** A notice of its own line: a wake that opens new work, "Interrupted" after an exchange. */
+  /** A notice of its own line, such as a wake, an interruption or a /compact command. */
   | { kind: "notice"; id: string; item: Item }
   /** Where the context was compacted: a divider across the chat (lib/compaction.ts). */
   | { kind: "compact"; id: string; item: Item }
@@ -986,9 +1024,29 @@ export interface ChatLinesOptions {
   /** The items may predate what the transcript holds: a cached page shown before the hub's newest page landed, or after
    *  that read failed. A turn without an answer there may have one the page has not read, so none is called empty. */
   stale?: boolean;
+  /** The latest turn is paused waiting for the user (needs_you or an open interaction card on this session) and has not
+   *  finished yet, so it is not marked empty even while not actively working. */
+  needsYou?: boolean;
+  /** The session's live state is currently unknown (for example, a runtime summary lagging behind the transcript):
+   *  the latest turn may still be running or finalizing, so it is not marked empty until a definite settled state lands. */
+  statusUnknown?: boolean;
+  /** The latest unanswered turn is awaiting a confirming full-page transcript read before being marked empty. */
+  confirmingEmpty?: boolean;
 }
 
-function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, stale = false): ChatLine[] {
+const COMPACT_COMMAND_RE = /^\/compact(?:\s|$)/;
+const SLASH_COMMAND_RE = /^\/[a-zA-Z][\w:-]*(?:\s|$)/;
+
+/** Local slash commands (/compact with or without args, or another slash command answered only by non-error local
+ *  notices) never produce an assistant reply and must not be marked empty or offered for Retry. */
+function isLocalCommandTurn(user: UserMessage, steps: readonly Step[]): boolean {
+  const text = user.text.trim();
+  if (COMPACT_COMMAND_RE.test(text)) return true;
+  return !user.images.length && SLASH_COMMAND_RE.test(text) && steps.length > 0 &&
+    steps.every((step) => step.kind === "notice" && !step.item.task && !step.item.wake && !parseAPIError(step.item.text));
+}
+
+function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, stale = false, waiting = false): ChatLine[] {
   const out: ChatLine[] = [];
   let ordered = t.ordered;
   // work a background task woke the agent for opens with that notice, where a message would be (a subagent's report
@@ -1012,7 +1070,8 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
   const end = segs.at(-1), at = t.ordered.at(-1)?.seq ?? 0;
   if (end && !live && t.trailing.some((n) => isInterruptNotice(n) && (!end.answer || n.seq > at))) end.cut = true;
   const user = end?.user;
-  if (end && user && !live && !stale && !end.answer && !t.trailing.length && isOwnMessage(user) && !user.queued && !isLoopTick(user) &&
+  if (end && user && !live && !waiting && !stale && !end.answer && !t.trailing.length && isOwnMessage(user) && !user.queued && !isLoopTick(user) &&
+      !isLocalCommandTurn(user, end.steps) &&
       !end.steps.some((step) => step.kind === "visualization" || (step.kind === "image" && step.item.role === "assistant") ||
         (step.kind === "tool" && !step.result && supervisionTool(step.use.tool_name) === "supervision_finish" && step.use.tool_input?.visibility === "silent")) &&
       !supervisionVisibility(ordered, results, false).completedSilent) {
@@ -1033,14 +1092,18 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
 /** The chat as lines (iOS ChatLines.lines): exchanges, the notices that opened or closed them, recaps, API errors as cards. */
 export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[] {
   const attached = attachedAgentNotices(items);
-  const feed = items.filter((i) => !attached.has(i.id));
+  const feed = withoutReplayedInputs(items).filter((i) => !attached.has(i.id));
   const background = opts.background === true;
   const blocks = buildBlocks(foldCompactions(feed), background);
   const source = feed.at(-1);
   // The live exchange is the owner of the latest source item, not the last drawn block.
   const attentionReply = opts.latestReplyNeedsAttention && opts.foldRoutineRelayReplies ? feed.findLast(isAnswerText)?.id : undefined;
-  const active = opts.live && source ? blocks.find((b) => b.kind === "turn" && (b.turn.ordered.some((i) => i.id === source.id) || b.turn.trailing.some((i) => i.id === source.id))) : undefined;
-  const liveId = active && active.kind === "turn" ? active.turn.id : undefined;
+  const latestTurn = (opts.live || opts.needsYou || opts.statusUnknown || opts.confirmingEmpty) && source
+    ? blocks.find((b) => b.kind === "turn" && (b.turn.ordered.some((i) => i.id === source.id) || b.turn.trailing.some((i) => i.id === source.id)))
+    : undefined;
+  const latestTurnId = latestTurn && latestTurn.kind === "turn" ? latestTurn.turn.id : undefined;
+  const liveId = opts.live ? latestTurnId : undefined;
+  const waitingId = (opts.needsYou || opts.statusUnknown || opts.confirmingEmpty) ? latestTurnId : undefined;
   const out: ChatLine[] = [];
   // A result can land after another segment or user input; associate it with its original call, not its position.
   const results = new Map(items.filter((i) => i.kind === "tool_result" && i.tool_use_id).map((i) => [i.tool_use_id!, i]));
@@ -1082,10 +1145,18 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
       else if (source) round = { lines: [], ordered: [], live: false, source };
     }
     if (b.kind === "row") {
-      append([isCompaction(b.item) ? { kind: "compact", id: b.item.id, item: b.item } : { kind: "recaps", id: b.item.id, items: [b.item] }], [b.item], false);
+      const item = b.item;
+      if (isCompaction(item)) append([{ kind: "compact", id: item.id, item }], [item], false);
+      else if (item.kind === "recap") append([{ kind: "recaps", id: item.id, items: [item] }], [item], false);
+      else {
+        // The command starts its own activity, even after a folded background round.
+        flush(item.ts);
+        out.push({ kind: "notice", id: item.id, item });
+      }
     } else {
       const live = b.turn.id === liveId;
-      append(turnLines(b.turn, live, results, opts.stale), round ? [...b.turn.ordered, ...b.turn.trailing] : b.turn.ordered, live);
+      const waiting = b.turn.id === waitingId;
+      append(turnLines(b.turn, live, results, opts.stale, waiting), round ? [...b.turn.ordered, ...b.turn.trailing] : b.turn.ordered, live);
     }
   }
   // Working with nothing of this run yet (the last thing is a recap): retain the supervision round's visibility.
@@ -1099,7 +1170,7 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
     if (line.kind === "supervision") {
       groupSourceLabels(line.lines.filter((child): child is Extract<ChatLine, { kind: "segment" }> => child.kind === "segment").map((child) => child.seg));
     }
-    if (line.kind !== "segment" || !line.seg.user?.source) { previous = undefined; continue; }
+    if (line.kind !== "segment" || !line.seg.user?.source || line.seg.user.injected?.kind === "extension_event") { previous = undefined; continue; }
     const key = sourceKey(line.seg.user.source);
     line.seg.user.continuedSource = previous === key;
     previous = line.seg.steps.length || line.seg.answer ? undefined : key;
@@ -1203,6 +1274,47 @@ export function foldAPIErrors(lines: ChatLine[]): ChatLine[] {
     out.push({ kind: "apiError", id: `err-${e.item.id}`, item: e.item, info: e.info, count: 1 });
   }
   return out;
+}
+
+/** Appends a synthetic apiError line from session.turn_error when the transcript lacks a trailing error/interrupt line,
+ *  clearing emptyResponse on the preceding segment so a failed turn does not collapse into "No response returned". */
+export function withSessionTurnError(
+  lines: ChatLine[],
+  session?: Pick<Session, "turn_error" | "turn_error_kind" | "turn_error_code" | "updated_at" | "state_since">,
+): ChatLine[] {
+  if (!lines.length || !session) return lines;
+  const raw = session.turn_error?.trim();
+  if (!raw || session.turn_error_kind === "stopped") return lines;
+  const last = lines[lines.length - 1];
+  if (last.kind === "apiError" || (last.kind === "notice" && isInterruptNotice(last.item))) return lines;
+  const parsed = parseAPIError(raw) ?? parseRetryAPIError(raw);
+  if (!parsed) return lines;
+
+  const kind = session.turn_error_kind;
+  const code = session.turn_error_code;
+  let transient = parsed.transient;
+  if (kind === "unrecoverable" || kind === "user" || code === "compaction_sealed" || code === IMAGE_LIMIT_CODE) {
+    transient = false;
+  } else if (kind === "transient" || kind === "no_output") {
+    transient = true;
+  }
+  const reason = kind === "no_output" && parsed.reason === t("lib-api-errors.failed") ? raw : parsed.reason;
+  const id = `err-turn:${last.id}:${raw}`;
+  const seq = (last.kind === "segment" ? last.seg.user?.rawInput?.at(-1)?.seq : undefined) ?? 0;
+  const ts = session.state_since ?? session.updated_at;
+  const item: Item = { id, seq, role: "assistant", kind: "text", text: raw, is_error: true, ...(ts ? { ts } : {}) };
+  const errLine: ChatLine = { kind: "apiError", id, item, info: { ...parsed, reason, transient }, count: 1 };
+  const head = last.kind === "segment" && last.seg.emptyResponse
+    ? [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }]
+    : lines;
+  return [...head, errLine];
+}
+
+/** Clears emptyResponse on the trailing segment while a confirming full-page transcript read is in flight. */
+export function withoutTrailingEmptyResponse(lines: ChatLine[]): ChatLine[] {
+  const last = lines.at(-1);
+  if (!last || last.kind !== "segment" || !last.seg.emptyResponse) return lines;
+  return [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }];
 }
 
 /** Several recaps in a row (nothing else between) are one line, keeping the first one's id. */

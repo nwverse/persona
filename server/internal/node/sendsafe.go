@@ -136,9 +136,12 @@ type sendOpts struct {
 	// CompactIfFull: the assistant's agent_send (#11137): a Claude Code or Codex Agent whose context is nearly full when
 	// the message would go in is compacted with its own /compact first (compact_before_send.go).
 	CompactIfFull bool `json:"compact_if_full"`
-	// readBox: a screen that cannot be read refuses (unreadBoxMessage) instead of passing for an empty box. After a
+	// readBox: a screen that cannot be read refuses (unreadBoxRefusal) instead of passing for an empty box. After a
 	// command that may still sit in the box (ultracode.go), not knowing is not enough to type after it.
 	readBox bool
+	// boxByCaller: the caller reads Claude's box itself right after this check, to refuse in words of its own (an
+	// effort or speed change: claudeBox). On a plain screen the box is then left to it, not probed here as well.
+	boxByCaller bool
 }
 
 // resumeLauncher is the launcher an offline session is resumed with to take a message, and the model to run it
@@ -175,17 +178,52 @@ func refusal(code, message string, data map[string]any) error {
 	return &rpc.Error{Code: code, Message: message, Data: b}
 }
 
+// failure is a coded failure of something other than a message (a tab, a pane, a start's new tab): code and data for
+// the hub to word in the reader's language (apierr), message the default language's words. Unlike refusal it says
+// nothing about delivery.
+func failure(code, message string, data map[string]any) error {
+	e := &rpc.Error{Code: code, Message: message}
+	if len(data) > 0 {
+		e.Data, _ = json.Marshal(data)
+	}
+	return e
+}
+
+// hostFailure is the failure code (terminal_open_failed, tab_close_failed…) of something the engine would not do, err
+// its words, which the hub's words name (data detail, #17057). It still matches what err matches (errors.Is, As), and
+// a coded refusal err already is stays as it is: it says more.
+func hostFailure(ctx context.Context, code string, err error) error {
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code != "" {
+		return err
+	}
+	return host.Mark(failure(code, i18n.T(i18n.From(ctx), "rpc-errors."+code, i18n.Args{"detail": err.Error()}),
+		map[string]any{"detail": err.Error()}), err)
+}
+
 // checkPane refuses a send into a pane that is not ready for typed text, after clearing the draft the user agreed
 // to clear. kind is the agent ("claude", "codex", a compatible CLI).
 func (n *Node) checkPane(ctx context.Context, pane, kind, clearDraft string) error {
 	return n.checkPaneFor(ctx, pane, kind, sendOpts{ClearDraft: clearDraft})
 }
 
+// checkPaneFor checks that a pane is ready for input and reconciles a vanished pane before refusing.
+func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpts) error {
+	err := n.checkPaneReady(ctx, pane, kind, opts)
+	if !errors.Is(err, errTerminalFinished) {
+		return err
+	}
+	n.refreshFinishedHerdrPane(pane)
+	if opts.readBox {
+		return unreadBoxRefusal()
+	}
+	return deliveryRefusal(host.Mark(err, host.ErrNotDelivered))
+}
+
 // noticeTries is how many notices in a row a send closes at most (one may follow another).
 const noticeTries = 3
 
-// checkPaneFor is checkPane with the send's options: the draft to clear and whether to close a notice.
-func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpts) error {
+func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendOpts) error {
 	clearDraft := opts.ClearDraft
 	// Codex and compatible variants: their own screen (codexask.go) — a draft in the box, an approval or a question overlay refuses;
 	// the transcript pager and 0.163's question pane are only shown, and step aside.
@@ -196,11 +234,14 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 		return n.codexReady(ctx, pane, false)
 	}
 	// Claude in a host that reads screens without colors (host.PlainScreen: a draft and the grey placeholder look the
-	// same there), any other agent: only the numbered approvals and pickers.
+	// same there), any other agent: the numbered approvals and pickers; then Claude's box, probed (plainBoxRefusal).
 	if kind != "claude" || n.plainScreen(pane) {
 		text, err := n.readPane(ctx, pane, "visible", 60)
+		if errors.Is(err, errTerminalFinished) {
+			return err
+		}
 		if err != nil && opts.readBox {
-			return refusal(notDelivered, unreadBoxMessage, nil)
+			return unreadBoxRefusal()
 		}
 		if err == nil && opts.DismissNotice {
 			if text, err = n.closeNotices(ctx, pane, text, false); err != nil {
@@ -210,35 +251,45 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 		if err == nil && screen.Choosing(text) {
 			return dialogRefusal(text)
 		}
+		if err == nil && kind == "claude" && !opts.boxByCaller {
+			return n.plainBoxRefusal(ctx, pane, text, clearDraft)
+		}
 		return nil
 	}
 	unread := false  // the last read failed: it says nothing of the box
 	cut := false     // … because herdr cut its every answer (herdr.ErrTruncated): it is there, the screen is not
 	colored := false // the last read had colors: only they tell Claude's grey suggestion from a draft
 	partial := false // the last read is the screen's bottom rows only (bottomRead): a dialog's head may be above them
-	read := func() string {
+	read := func() (string, error) {
 		s, err := n.readPaneANSI(ctx, pane, "visible", 60) // a big one in two smaller reads (spliceRead, #6039)
 		colored = err == nil
-		if err != nil {
+		if err != nil && !errors.Is(err, errTerminalFinished) {
 			s, err = n.readPane(ctx, pane, "visible", 60) // no colors: any text in the box counts as a draft
+		}
+		if errors.Is(err, errTerminalFinished) {
+			return "", err
 		}
 		partial = false
 		if errors.Is(err, herdr.ErrTruncated) {
 			// Cut without colors too: the bottom rows, when they show the box or a dialog (bottomRead).
-			if b, c, ok := n.bottomRead(ctx, pane); ok {
+			if b, c, readErr := n.bottomRead(ctx, pane); b != "" {
 				s, err, colored, partial = b, nil, c, true
+			} else if errors.Is(readErr, errTerminalFinished) {
+				return "", readErr
 			}
 		}
 		unread, cut = err != nil, errors.Is(err, herdr.ErrTruncated)
-		return s
+		return s, nil
 	}
-	shown := read()
+	shown, err := read()
+	if err != nil {
+		return err
+	}
 	if unread && (opts.readBox || cut) {
-		return refusal(notDelivered, unreadBoxMessage, nil)
+		return unreadBoxRefusal()
 	}
 	// Only a whole screen tells a notice from a dialog whose head is above the bottom rows: Enter there would answer it.
 	if opts.DismissNotice && !partial {
-		var err error
 		if shown, err = n.closeNotices(ctx, pane, shown, true); err != nil {
 			return err
 		}
@@ -248,7 +299,9 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 	// own message a draft.
 	for wait := time.Now().Add(2 * time.Second); code == screen.InputDraft && n.typing.ours(pane, in.Text) && time.Now().Before(wait); {
 		time.Sleep(100 * time.Millisecond)
-		shown = read()
+		if shown, err = read(); err != nil {
+			return err
+		}
 		code, in = screen.CheckClaude(shown)
 	}
 	if code == screen.InputDraft && clearDraft != "" && in.Clearable == clearDraft {
@@ -256,11 +309,13 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 			return refusal(code, draftMessage(in.Text), map[string]any{"draft": in.Text})
 		}
 		time.Sleep(150 * time.Millisecond)
-		shown = read()
+		if shown, err = read(); err != nil {
+			return err
+		}
 		code, in = screen.CheckClaude(shown)
 	}
 	if unread && (opts.readBox || cut) {
-		return refusal(notDelivered, unreadBoxMessage, nil)
+		return unreadBoxRefusal()
 	}
 	switch code {
 	case screen.DialogOpen:
@@ -280,8 +335,69 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 	return nil
 }
 
-// errTerminalFinished marks a host refusal where the agent's terminal has already ended or disappeared (nothing typed;
-// retrying remotely cannot revive it).
+// plainBoxRefusal checks Claude's input box on a plain screen (host.PlainScreen: Orca) before a message or one of
+// Persona's commands goes in, shown being the screen as just read (#19340, #17042). An empty box, or the new-session
+// tip, takes it. Other text is a draft typed at the computer or Claude's grey suggestion, which look the same without
+// colors: the box probe tells them apart (boxprobe.go). The suggestion takes it (the paste replaces it); a draft
+// refuses it with its text (input_draft, as herdr's colored check does; clearable when it fills one row, which
+// ctrl+k ctrl+u empty), and is left as it was; a probe that cannot tell refuses it too (input_box_unclear). A send
+// whose user chose to clear that exact draft (clear_draft) has it cleared and the box confirmed free first
+// (clearClaudeBox). A host that cannot probe keeps the check from before the probe: only dialogs refuse.
+func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft string) error {
+	text, _ := tuiPromptText(shown)
+	if promptTextEmpty(text) {
+		return nil
+	}
+	if h, _, err := n.paneHost(pane); err != nil {
+		return nil // as before the probe: the send goes on to the host, which finds the pane or refuses
+	} else if _, ok := h.(boxProbeHost); !ok {
+		return nil
+	}
+	// What we typed a moment ago may still show while Claude takes it: wait for the box to empty rather than probe our
+	// own message and call it a draft (as herdr's check does).
+	for wait := time.Now().Add(2 * time.Second); n.typing.ours(pane, text) && time.Now().Before(wait); {
+		if !sleepCtx(ctx, 100*time.Millisecond) {
+			return unreadBoxRefusal()
+		}
+		s, err := n.readPane(ctx, pane, "visible", 60)
+		if errors.Is(err, errTerminalFinished) {
+			return err
+		}
+		if err != nil {
+			return unreadBoxRefusal()
+		}
+		if text, _ = tuiPromptText(s); promptTextEmpty(text) {
+			return nil
+		}
+	}
+	var box boxState
+	var err error
+	if clearDraft != "" && clearDraft == text && boxOneRow(text) {
+		box, err = n.clearClaudeBox(ctx, pane, text)
+	} else {
+		box, err = n.probedBox(ctx, pane, text)
+	}
+	switch {
+	case box.plain || !box.draft:
+		return nil
+	case err != nil:
+		if r := deliveryRefusal(err); r != nil {
+			return r // the terminal could not be pinned for the probe (a permission dialog, no agent in front)
+		}
+		return unclearBoxRefusal(box.text)
+	case box.unclear:
+		return unclearBoxRefusal(box.text)
+	}
+	// Never the draft's text in the log.
+	n.logf("send to %s refused: text typed in the box (box probe)", pane)
+	data := map[string]any{"draft": box.text}
+	if boxOneRow(box.text) {
+		data["clearable"] = box.text
+	}
+	return refusal(screen.InputDraft, draftMessage(box.text), data)
+}
+
+// errTerminalFinished marks a terminal that has ended or disappeared. ErrNotDelivered separately marks that no input was typed.
 var errTerminalFinished = errors.New("terminal finished")
 
 // Refusals of a host that takes input on its own terms (herdr-core): it refused the text with nothing typed, or it
@@ -289,10 +405,28 @@ var errTerminalFinished = errors.New("terminal finished")
 const (
 	notDelivered      = "not_delivered"
 	botmuxDownMessage = "这个会话在 botmux 里的机器人（%s）这次没有应答（%s），这条消息没有发出去：稍后再发。"
-	shellOnlyMessage  = "这个会话的 Agent 已经退出，终端回到了命令行，这条消息没有发出去（什么都没输入）：在电脑上重新打开它再发。"
 	cannotType        = "cannot_type"
 	cannotTypeMessage = "电脑上的这个终端只能整条发送（粘贴后回车），不能只输入文字，这次什么都没按：在电脑上回答，或者直接发消息。"
-	unreadBoxMessage  = "读不到电脑上终端的画面，不知道刚才输入的命令是不是还停在输入框里，这条消息没有发出去（什么都没输入）：稍后再发。"
+)
+
+// unreadBoxRefusal refuses a send whose screen could not be read, so a command typed a moment ago may still be in the
+// box: nothing typed. The hub words it by its reason (apierr's notDeliveredKeys, #17057).
+func unreadBoxRefusal() error {
+	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable"})
+}
+
+// shellOnlyRefusal refuses a send into a pane whose agent exited, its terminal back at the shell: nothing typed. The
+// hub words it by its reason (apierr's reasonKeys, #17057).
+func shellOnlyRefusal() error {
+	return refusal(notRunning, i18n.T(i18n.Default, "rpc-errors.not_running_agent_exited"), map[string]any{"reason": notRunningAgentExited})
+}
+
+// The reasons of a not_delivered refusal for botmux's 403 on a send as the owner (botmuxOwnerRefusedError), each worded
+// by rpc-errors.not_delivered_<reason>.
+const (
+	botmuxOwnerUnresolvedReason = "botmux_owner_unresolved"
+	botmuxOwnerMismatchReason   = "botmux_owner_mismatch"
+	botmuxOwnerRefusedReason    = "botmux_owner_refused"
 )
 
 // deliveryRefusal is the refusal for a host's error that typed nothing (host.ErrNotDelivered, host.ErrAgentBlocked),
@@ -308,7 +442,7 @@ func deliveryRefusal(err error) error {
 		return refusal(screen.DialogOpen, dialogMessage, nil)
 	}
 	if errors.Is(err, errShellOnly) {
-		return refusal(notRunning, shellOnlyMessage, nil)
+		return shellOnlyRefusal()
 	}
 	if errors.Is(err, errTerminalFinished) {
 		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"), map[string]any{"reason": "terminal_finished"})
@@ -316,6 +450,18 @@ func deliveryRefusal(err error) error {
 	var down *botmuxDownError
 	if errors.As(err, &down) {
 		return refusal(notDelivered, fmt.Sprintf(botmuxDownMessage, down.App, down.Why), nil)
+	}
+	var owner *botmuxOwnerRefusedError
+	if errors.As(err, &owner) {
+		// botmux's 403 for the owner: say which, so the hub words it (apierr notDeliveredKeys), not "try again shortly".
+		reason := botmuxOwnerRefusedReason
+		switch owner.Code {
+		case botmuxOwnerUnresolved:
+			reason = botmuxOwnerUnresolvedReason
+		case botmuxOwnerMismatch:
+			reason = botmuxOwnerMismatchReason
+		}
+		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_"+reason), map[string]any{"reason": reason})
 	}
 	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "terminal_refused"})
 }
@@ -542,25 +688,28 @@ func deliveredOf(e *rpc.Error) string {
 	return d.Delivered
 }
 
-// Herdr resumes offline sessions in a new pane, and so does Orca for a Claude session (#5548) once nothing has it
-// open: its last pane runs no agent (suspended, in the background) and start's openElsewhereRefusal finds no live
-// claude on it.
+// Herdr resumes offline sessions in a new pane, and so does Orca (all but Claude Code since #17044) once nothing has
+// the session open: a Claude session once its last pane runs no agent (suspended, in the background) and start's openElsewhereRefusal finds
+// no live claude on it; a Codex thread once no process holds its rollout (codex_resume.go); a TRAE CLI session once no
+// pane runs it.
 const (
-	notRunning    = "not_running"
-	notInFront    = "agent_not_in_front"
-	inFrontReason = "Claude 不在前台（可能被挂起），没有发送：在电脑上把它切回前台再发。"
+	notRunning = "not_running"
+	notInFront = "agent_not_in_front"
+)
+
+// Why a session is not running, beside proto.NotRunningEngine (not_running's data reason, apierr's reasonKeys, #17057):
+// its folder is gone, its resume in a new tab never came up, its agent exited back to the shell.
+const (
+	notRunningDirectoryGone = "directory_gone"
+	notRunningResumeTimeout = "resume_timeout"
+	notRunningAgentExited   = "agent_exited"
 )
 
 // notRunningRefusal refuses, with nothing typed, a send to a session that is not live when the machine's engine
 // cannot start sessions (no host.Launcher) or is Orca, instead of trying to resume it there: when the pane it was last
 // seen in is still there, its agent is not in front (suspended, in the background); otherwise it is gone. nil when the
-// engine can resume it: herdr, and Orca for a Claude session (its own <id>.jsonl; Codex, TRAE CLI and pi sessions are
-// not resumed in Orca).
-// orcaContinues: Orca can continue session id once its agent is gone — a Claude session (its own <id>.jsonl, not a
-// Codex or TRAE CLI rollout); Codex, TRAE CLI and pi sessions are not resumed in Orca (#5548). Send (notRunningRefusal) and
-// retire share it, so the task closer never closes an agent a message cannot bring back.
-func (n *Node) orcaContinues(id string) bool { return n.claudeTranscript(id, true) != "" }
-
+// engine can resume it: herdr, and Orca for a session it continues (orcaContinues). A resume (resumeOtherWith) checks
+// the engine with resumeEngineRefusal instead: it does not stop at the pane a stopped agent left its shell in.
 func (n *Node) notRunningRefusal(ctx context.Context, id string) error {
 	h := n.hosts.Get(n.startKind(ctx))
 	if h == nil {
@@ -576,7 +725,7 @@ func (n *Node) notRunningRefusal(ctx context.Context, id string) error {
 		if ph, ref := n.hosts.Pane(pane); ph != nil {
 			if _, err := ph.Agent(ctx, ref); err == nil {
 				log.Printf("send %s: not on the live list; its last pane %s is still open: refused as not in front", id, pane)
-				return refusal(notInFront, inFrontReason, nil)
+				return refusal(notInFront, i18n.T(i18n.From(ctx), "rpc-errors.agent_not_in_front"), nil)
 			}
 		}
 	}
@@ -585,6 +734,32 @@ func (n *Node) notRunningRefusal(ctx context.Context, id string) error {
 		return nil
 	}
 	log.Printf("send %s: not on the live list (last pane %q): refused as not running", id, pane)
-	name := proto.EngineNames[h.Kind()]
-	return refusal(notRunning, fmt.Sprintf("这个会话现在没有在运行（可能被挂起或已退出），%s 里的会话要在电脑上重新打开，这次没有发送。", name), nil)
+	return notRunningOn(ctx, proto.EngineNames[h.Kind()])
+}
+
+// orcaContinues: Orca can continue session id once its agent is gone, in a new terminal as herdr does: a Claude
+// session (its own <id>.jsonl), and since #17044 a Codex thread (its rollout) or a TRAE CLI session. A pi session is its
+// runtime's, resumed through the runtime's resume_argv (pi.go); an omp session is not resumed in Orca (ompresume.go).
+func (n *Node) orcaContinues(id string) bool {
+	return n.claudeTranscript(id, true) != "" || n.codexPath(id) != "" || n.traexPath(id) != ""
+}
+
+// notRunningOn is the refusal of a message to a session that is not live in engine (its name), which cannot bring it
+// back from here. The hub words it in the request's language by its reason (apierr, rpc-errors.not_running_engine).
+func notRunningOn(ctx context.Context, engine string) error {
+	return refusal(notRunning, i18n.T(i18n.From(ctx), "rpc-errors.not_running_engine", i18n.Args{"engine": engine}),
+		map[string]any{"reason": proto.NotRunningEngine, "engine": engine})
+}
+
+// resumeEngineRefusal is a resume's check of the start's engine (resumeOtherWith): one that opens terminals (herdr,
+// Orca, Tern) brings the session back in a new one, or in the shell its agent left (stopped.go). The pane the agent was
+// last seen in does not stop it as it stops a message on Orca (notRunningRefusal): a stopped agent leaves its shell
+// there (stopped.go), and a writer still holding the conversation (a Codex suspended there, holding its rollout) is kept out
+// by the conversation's own check before this one (codexHeldNow). An engine that cannot start sessions refuses as
+// notRunningRefusal does.
+func (n *Node) resumeEngineRefusal(ctx context.Context, id string) error {
+	if _, ok := n.hosts.Get(n.startKind(ctx)).(host.Launcher); ok {
+		return nil
+	}
+	return n.notRunningRefusal(ctx, id)
 }

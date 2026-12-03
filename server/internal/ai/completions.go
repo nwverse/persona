@@ -26,8 +26,12 @@ func (c *Client) chatCompletions(ctx context.Context, hc *http.Client, key strin
 	if r.MaxTokens > 0 {
 		body["max_tokens"] = r.MaxTokens
 	}
-	ApplyReasoningEffort(body, "chat", c.cfg.Model, c.cfg.ReasoningEffort)
-	droppedEffort := OmitChatEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, c.cfg.ReasoningEffort)
+	effort := effortForRequest(c.cfg.ReasoningEffort, r)
+	if c.cfg.ModelNoEffort {
+		effort = ""
+	}
+	ApplyReasoningEffort(body, "chat", c.cfg.Model, effort)
+	droppedEffort := OmitChatEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
 	if droppedEffort {
 		delete(body, "reasoning_effort")
 	}
@@ -61,8 +65,8 @@ func (c *Client) chatCompletions(ctx context.Context, hc *http.Client, key strin
 			// of the rejected one, so X-Should-Retry: false forbids neither the modified request nor learning from it.
 			// Arbitrary 400s, non-off effort values, policy ceilings and started streams must never be replayed.
 			fieldRejected := ChatRejectsReasoningEffort(raw)
-			offValueRejected := !fieldRejected && ChatNoThinking(c.cfg.ReasoningEffort) && ChatRejectsNoEffortValue(raw)
-			if !droppedEffort && c.cfg.ReasoningEffort != "" && resp.StatusCode == http.StatusBadRequest && (fieldRejected || offValueRejected) {
+			offValueRejected := !fieldRejected && ChatNoThinking(effort) && ChatRejectsNoEffortValue(raw)
+			if !droppedEffort && effort != "" && resp.StatusCode == http.StatusBadRequest && (fieldRejected || offValueRejected) {
 				RememberChatEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, offValueRejected)
 				droppedEffort = true
 				delete(body, "reasoning_effort")
@@ -82,7 +86,7 @@ func (c *Client) chatCompletions(ctx context.Context, hc *http.Client, key strin
 			}
 			return Reply{}, false, c.newHTTPError(resp, raw, key)
 		}
-		reply, err := readCompletions(resp.Body)
+		reply, err := readCompletionsTo(resp.Body, r.OnText)
 		resp.Body.Close()
 		var limit *streamLimit
 		return reply, !errors.As(err, &limit), err
@@ -379,7 +383,10 @@ func ChatRejectsStreamOptions(raw []byte) bool {
 }
 
 // readCompletions consumes SSE events, including usage-only events after the finish reason.
-func readCompletions(body io.Reader) (Reply, error) {
+func readCompletions(body io.Reader) (Reply, error) { return readCompletionsTo(body, nil) }
+
+// readCompletionsTo is readCompletions that tells onText (Request.OnText) each piece of content as it is read.
+func readCompletionsTo(body io.Reader, onText func(string)) (Reply, error) {
 	var reply Reply
 	var text strings.Builder
 	var data []string
@@ -436,6 +443,9 @@ func readCompletions(body io.Reader) (Reply, error) {
 				continue
 			}
 			text.WriteString(choice.Delta.Content)
+			if onText != nil && choice.Delta.Content != "" {
+				onText(choice.Delta.Content)
+			}
 			if choice.FinishReason == "content_filter" {
 				refusal = "content_filter"
 			} else if choice.Delta.Refusal != "" && refusal == "" {
@@ -464,7 +474,9 @@ func readCompletions(body io.Reader) (Reply, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return Reply{}, fmt.Errorf("ai: read stream: %w", err)
+		// reply already carries any usage/model chunks read before the cut: keep them for the usage hook rather than
+		// reporting the failed call as zero tokens. Its Text is still empty (assembled only after the scan).
+		return reply, fmt.Errorf("ai: read stream: %w", err)
 	}
 	if err := consume(); err != nil {
 		return Reply{}, err

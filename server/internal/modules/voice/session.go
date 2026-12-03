@@ -49,7 +49,11 @@ type conversation struct {
 	// the language the hub answers it in ("" when not said: the hub's own).
 	role string
 	lang i18n.Lang
-	runs *tracker
+	// device is the credential the call came in on (X-Persona-Device; "" for the hub's own token), and live the call's
+	// place among the calls going on now, for one bound to a conversation from a device (live_call.go; under mu).
+	device string
+	live   *liveCall
+	runs   *tracker
 	// version is the voice wire the app speaks: 1, or 2 when its start says so (docs/assistant/voice.md "Protocol changes"). target is
 	// the conversation a protocol 2 call is bound to, fixed before ready; prep its binding, taken while the upstream
 	// connects; resume the runs the app handed back (a call picked up again).
@@ -85,6 +89,29 @@ type conversation struct {
 	started    bool // the app got its ready
 	outRate    int
 	reconnects int
+	// wantTextOnly asks the upstream for text-only output (no output voice) when the dialect supports it and the
+	// provider has not refused it (set before connect when external TTS speaks the call; unset by default).
+	// textOnly records whether the current upstream session actually started with text-only output granted.
+	wantTextOnly bool
+	textOnly     bool
+	// tts is the per-call streaming TTS bridge when Config.HasTTS() is true on a speaking call (tts_call.go).
+	// ttsOutRate is the fixed output rate (16000 or 24000 Hz) announced in ready.output_rate for the whole call.
+	// ttsLastGen / ttsCancelGen gate bridge callbacks under mu; ttsCurGen/ttsCurReply/ttsCurStart/ttsFedText
+	// track the upstream reply currently feeding text; ttsDropText/ttsCutReply drop late deltas of a cut reply;
+	// ttsTurns tracks active and queued turns in FIFO order for reply boundaries and silent-reply detection.
+	tts             *ttsBridge
+	ttsOutRate      int
+	ttsLastGen      uint64
+	ttsCancelGen    uint64
+	ttsCurGen       uint64
+	ttsReplyHadTurn bool
+	ttsCurReply     string
+	ttsCurStart     time.Time
+	ttsFedText      string
+	ttsDropText     bool
+	ttsCutReply     string
+	ttsCutAt        time.Time
+	ttsTurns        []*ttsCallTurn
 	// down is the last session the service said it cannot serve (error upstream_unavailable, its model's backend is
 	// down) with its words, clipped: it closes that session right after (docs/lessons/voice.md "Errors"), so the
 	// session's loss is the service's, not the network's.
@@ -115,6 +142,10 @@ type conversation struct {
 	queue            []*sentWords          // what waits for the insertion gate
 	userAt           time.Time             // the user's open caption last grew
 	connectedAt      time.Time             // the upstream session came up
+	// kept is everything said in the call for its archive (archive.go, #13249), only with archive_machine set;
+	// keptDropped counts the lines past archiveLinesMost.
+	kept                   []keptLine
+	keptDropped, keptBytes int
 	// askCur is the card the tracker asks by voice (asks.go), askTold whether the model was told it: from then on what
 	// it hands over is the card's answer. askGen is the upstream session (gen) it was last told it in.
 	askCur  string
@@ -176,15 +207,17 @@ type outFrame struct {
 	done  bool // the conversation is over: stop after what was queued before
 }
 
-func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string, lang i18n.Lang) {
+func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string, lang i18n.Lang, device string) {
 	ctx, cancel := context.WithCancel(ctx)
-	c := &conversation{pl: pl, app: app, ctx: ctx, cancel: cancel, out: make(chan outFrame, 2048), role: role, lang: lang,
+	c := &conversation{pl: pl, app: app, ctx: ctx, cancel: cancel, out: make(chan outFrame, 2048), role: role, lang: lang, device: device,
 		delegations: map[string]int{}, pending: map[string]*time.Timer{}, unacked: map[string]*sentWords{}, version: 1,
 		wake: make(chan struct{}, 1)}
 	c.log.id, c.log.opened = pl.calls.Add(1), time.Now()
 	c.logf("conversation opened (role %q)", role)
 	pl.active.Add(1)
 	defer pl.active.Add(-1)
+	pl.open.Store(c, struct{}{})
+	defer pl.open.Delete(c)
 	writerDone, loopsDone := make(chan struct{}), make(chan struct{}, 2)
 	go c.writeApp(writerDone)
 	c.runs = newTracker(c, pl.link.listen())
@@ -231,6 +264,7 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 	if c.meeting != nil {
 		go c.feedSilence(silenceTick) // between Talk spans the upstream hears silence (meeting.go)
 	}
+	go c.reportLive() // the calls going on now (live_call.go): until ctx ends
 	c.readApp()
 }
 
@@ -326,6 +360,16 @@ func (c *conversation) begin() error {
 			return errNoLiveUpstream // dictation uses the existing live-dialect text-only negotiation, not another protocol
 		}
 	}
+	var ttsBridgeInst *ttsBridge
+	var ttsOutRate int
+	var resolvedVoice string
+	useTTS := !c.dictation && c.pl.cfg.HasTTS()
+	if useTTS {
+		tts := c.pl.cfg.TTS()
+		ttsOutRate = ttsCallOutputRate(tts)
+		resolvedVoice = c.resolveTTSVoice(c.ctx, start.Voice, tts)
+		ttsBridgeInst = c.newCallTTSBridge(tts, ttsOutRate)
+	}
 	c.mu.Lock()
 	c.p, c.w, c.model, c.modelID = p, w, model, p.ID+"/"+model
 	c.gate.echoes = start.EchoCancellation != nil && !*start.EchoCancellation
@@ -334,7 +378,12 @@ func (c *conversation) begin() error {
 	// so only what the owner just said in Talk (or typed) does, never anything kept for a later tap.
 	c.gate.off = start.SpeechGate != nil && !*start.SpeechGate && (c.role == "" || c.role == roleFull) && c.meeting == nil
 	c.sendsAnyway = start.SpeechGate != nil && c.meeting == nil
-	if voicePattern.MatchString(start.Voice) && !gone { // a voice of the other upstream's may not exist here
+	if useTTS {
+		c.wantTextOnly = true
+		c.tts = ttsBridgeInst
+		c.ttsOutRate = ttsOutRate
+		c.voice = resolvedVoice
+	} else if voicePattern.MatchString(start.Voice) && !gone { // a voice of the other upstream's may not exist here
 		c.voice = start.Voice
 	}
 	c.mu.Unlock()
@@ -391,6 +440,9 @@ func (c *conversation) negotiate(s *startFrame) error {
 	go func() { c.prep <- c.prepare(c.ctx, machine, session, recent, recording) }()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.device != "" { // a call on one of the owner's devices: reported among the calls going on now (live_call.go)
+		c.live = &liveCall{id: "voice-" + randomID(), device: c.device, machine: machine, session: session, started: c.log.opened}
+	}
 	for _, l := range historyOf(s.History) {
 		c.history = append(c.history, heardLine{VoiceLine: l})
 	}
@@ -507,6 +559,10 @@ func (c *conversation) shutdown() {
 		return
 	}
 	c.closed = true
+	tts := c.tts
+	if tts != nil {
+		c.cancelTTSLocked(false)
+	}
 	c.finishReplyAudio(true)
 	up, w := c.up, c.w
 	lines := callLines{user: c.userSeq, model: c.asstSeq, pauses: c.sus.pauses, holds: c.sus.holds, meeting: c.meeting.meetingLog()}
@@ -514,8 +570,15 @@ func (c *conversation) shutdown() {
 		t.Stop()
 		delete(c.pending, id)
 	}
+	archive := c.archive()
 	c.mu.Unlock()
+	if tts != nil {
+		tts.Close()
+	}
 	c.logf("conversation closed %s", c.summary(lines))
+	if archive != nil {
+		c.pl.startArchive(archive)
+	}
 	if up != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = writeJSON(ctx, up, w.close())

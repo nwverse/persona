@@ -1,10 +1,11 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
+  AUTH_GRACE_MS,
   BASE,
   CAPABILITIES,
+  COMPACTION_REPORT_TIMEOUT_MS,
   PERMISSION_BODY_MOST,
   PERMISSION_GRACE_MS,
-  PERMISSION_MAX_ERRORS,
   PERMISSION_MAX_WAIT_MS,
   PERMISSION_RECONNECT_MS,
   PERMISSION_RETRY_MS,
@@ -12,15 +13,23 @@ import {
   POLL_WAIT_MS,
   SUBMIT_QUEUE_SETTLE_MS,
   applyStepOverride,
+  buildCompactionPayload,
+  buildElicitationPayload,
   buildPermissionPayload,
   clearAgentPreTools,
+  createClassicHookObservation,
   createPreToolCache,
+  finishClassicTurn,
+  hasElicitationDecision,
   hasPermissionDecision,
   homeDir,
   isToolCompleted,
   markToolCompleted,
   mergeOverride,
   nextBackoff,
+  noteClassicPreToolUse,
+  noteTurnStepToolUses,
+  readElicitationAnswer,
   readPermissionAnswer,
   readPoll,
   recordPreTool,
@@ -29,26 +38,30 @@ import {
   toolCallKey,
   verdict,
   type ActiveTurn,
+  type CompactionTrigger,
   type InterruptRequest,
   type Message,
-  type PermissionAnswer,
   type PollAnswer,
   type PreToolCache,
   type SessionOverride,
   type SettingsUpdate,
 } from './bridge'
 
-// Persona's plugin (README.md): while this session lives it asks the local Persona node for the owner's own messages,
-// owner turn interrupts, session-scoped model / effort picks, and interactive permission / plan / question approvals
-// from the Persona apps. Messages go in as the person's words (`asUser`, immediately when idle or queued natively
-// while a turn runs), interrupts cancel the active main-loop turn (`$.turn.abort`), model / effort overrides apply to
-// main-loop `turn.step` requests without touching global settings files, and permission requests bridge over the local
-// node socket only when explicitly authorized on `/poll`. The plugin runs no command, reads no file but its own
-// manifest, and keeps quiet (the debug log only) when no node answers.
+// The plugin README documents the process-bound poll, owner delivery and permission authorization.
 
 type Engine = EngineInterface
 
-type PermissionAuth = { sock: string; session: string }
+type StepEffort = { at_ms: number; level?: string; reset?: boolean }
+
+type PermissionAuth = { sock: string; session: string; authorizedAt: number; elicitation?: true }
+type InteractiveRoute = 'permission' | 'elicitation'
+type ElicitationHandler = ($: Engine, e: unknown, next: (e: unknown) => Promise<unknown>) => Promise<unknown>
+type OnElicitation = (event: 'classic.Elicitation', handler: ElicitationHandler) => {
+  catch: (fallback: ElicitationHandler) => void
+}
+
+/** Time a main-loop tool call gets to reach classic.PreToolUse before the session counts as passed over. */
+const CLASSIC_HOOK_GRACE_MS = 2_000
 
 type ActivePerm = {
   reqId: string
@@ -69,14 +82,22 @@ export const register: Register = on => {
   // its environment. A /clear keeps the loop: each poll names the session open now.
   let loop = 0
   let activeTurn: ActiveTurn | undefined
+  let observed: { session: string; effort: StepEffort } | undefined
   let override: SessionOverride | undefined
   let permissionAuth: PermissionAuth | undefined
+  let classicHooks = createClassicHookObservation()
+  let classicTurn = 0
+  let wakePoll: (() => Promise<void>) | undefined
+  let compacting = false
+  let compactTrigger: CompactionTrigger = 'manual'
+  let compactionReport = Promise.resolve()
   const preToolCache = createPreToolCache()
   const activePerms = new Map<string, ActivePerm>()
   let permSeq = 0
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      classicTurn++
       const session = await $.session.id().catch(() => '')
       activeTurn = { session, turnId: e.turnId }
     }
@@ -86,6 +107,19 @@ export const register: Register = on => {
   on('turn.complete', ($, e, next) => {
     if (e.agentId === undefined && activeTurn?.turnId === e.turnId) {
       activeTurn = undefined
+    }
+    if (e.agentId === undefined) {
+      if (compacting) {
+        compacting = false
+        compactionReport = queueCompactionReport($, compactionReport, 'end', compactTrigger)
+      }
+      classicTurn++
+      const wasPassedOver = classicHooks.passedOver
+      classicHooks = finishClassicTurn(classicHooks)
+      if (!wasPassedOver && classicHooks.passedOver) {
+        permissionAuth = undefined
+        void wakePoll?.()
+      }
     }
     try {
       const agentId = e.agentId ?? ''
@@ -97,22 +131,50 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined && activeTurn?.turnId !== e.turnId) {
-      const session = await $.session.id().catch(() => '')
-      activeTurn = { session, turnId: e.turnId }
+  on('session.compact', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    compacting = true
+    compactTrigger = e.trigger
+    compactionReport = queueCompactionReport($, compactionReport, 'start', compactTrigger)
+    try {
+      return await next(e)
+    } finally {
+      compacting = false
+      compactionReport = queueCompactionReport($, compactionReport, 'end', compactTrigger)
     }
-    if (e.agentId !== undefined || override === undefined) return yield* next(e)
-    const session = await $.session.id().catch(() => '')
-    const sessionModel = override.model !== undefined ? await $.session.model().catch(() => undefined) : undefined
-    const applied = applyStepOverride(e, override, session, sessionModel)
-    override = applied.nextOverride
-    return yield* next(applied.step)
   })
 
-  on('classic.PreToolUse', (_$, e, next) => {
+  on('turn.step', async function* ($, e, next) {
+    let step = e
+    const observingTurn = classicTurn
+    if (e.agentId === undefined) {
+      const session = activeTurn?.turnId === e.turnId ? activeTurn.session : await $.session.id().catch(() => '')
+      if (session !== '') activeTurn = { session, turnId: e.turnId }
+      if (override !== undefined) {
+        const sessionModel = override.model !== undefined ? await $.session.model().catch(() => undefined) : undefined
+        const applied = applyStepOverride(e, override, session, sessionModel)
+        override = applied.nextOverride
+        step = applied.step
+      }
+      const at = await $.clock.now().catch(() => 0)
+      const level = override?.effort === 'auto' ? 'auto' : step.effort
+      if (at > 0 && session !== '') observed = { session, effort: { at_ms: at, ...(typeof level === 'string' ? { level } : {}) } }
+    }
+    const output = yield* next(step)
     try {
+      if (observingTurn === classicTurn) classicHooks = noteTurnStepToolUses(classicHooks, e.agentId, output)
+    } catch {
+      // Observation never changes the step.
+    }
+    return output
+  })
+
+  on('classic.PreToolUse', async (_$, e, next) => {
+    try {
+      const wasPassedOver = classicHooks.passedOver
+      classicHooks = noteClassicPreToolUse(classicHooks, e)
       recordPreTool(preToolCache, e)
+      if (wasPassedOver) await wakePoll?.()
       return next(e)
     } catch {
       return next(e)
@@ -137,27 +199,29 @@ export const register: Register = on => {
     }
   }).catch((_$, e, next) => next(e))
 
-  on('classic.PermissionRequest', async ($, e, next) => {
-    type CoreResult = Awaited<ReturnType<typeof next>>
+  async function bridgeInteractive(io: ReturnType<typeof interactiveIO>, e: unknown, next: () => Promise<unknown>, route: InteractiveRoute): Promise<unknown> {
+    const elicitation = route === 'elicitation'
     try {
       const rec = asRecord(e)
       const sessionId = typeof rec?.session_id === 'string' ? rec.session_id : ''
       const auth = permissionAuth
-      if (auth === undefined || sessionId === '' || auth.session !== sessionId) {
-        return next(e)
+      if (auth === undefined || sessionId === '' || auth.session !== sessionId || (elicitation && !auth.elicitation)) {
+        return next()
       }
+      const now = await io.now().catch(() => undefined)
+      if (now === undefined || now - auth.authorizedAt >= AUTH_GRACE_MS) return next()
       const toolName = typeof rec?.tool_name === 'string' ? rec.tool_name : ''
-      if (toolName === '') return next(e)
+      if (elicitation ? typeof rec?.mcp_server_name !== 'string' : toolName === '') return next()
       const agentId = typeof rec?.agent_id === 'string' ? rec.agent_id : ''
       const toolKey = toolCallKey(toolName, rec?.tool_input, toolName === 'AskUserQuestion', agentId)
-      const matchingActive = [...activePerms.values()].filter(
+      const matchingActive = elicitation ? [] : [...activePerms.values()].filter(
         p => p.sessionId === sessionId && p.toolKey === toolKey,
       )
       const hasActiveSameKey = matchingActive.length > 0
       const explicitToolUseId = typeof rec?.tool_use_id === 'string' ? rec.tool_use_id : ''
-      let toolUseId = explicitToolUseId
+      let toolUseId = elicitation ? '' : explicitToolUseId
       let ambiguous = false
-      if (toolUseId === '') {
+      if (!elicitation && toolUseId === '') {
         const paired = takePreTool(preToolCache, toolName, rec?.tool_input, agentId, hasActiveSameKey)
         toolUseId = paired.id
         ambiguous = paired.ambiguous
@@ -168,10 +232,9 @@ export const register: Register = on => {
         }
       }
       if (isToolCompleted(preToolCache, toolUseId)) {
-        return next(e)
+        return next()
       }
-      const now = await $.clock.now().catch(() => 0)
-      const reqId = `p_${now}_${++permSeq}`
+      const reqId = `${elicitation ? 'e' : 'p'}_${now}_${++permSeq}`
       let resolveCancel!: () => void
       const cancelPromise = new Promise<'cancelled'>(resolve => {
         resolveCancel = () => resolve('cancelled')
@@ -182,7 +245,7 @@ export const register: Register = on => {
         sessionId,
         toolUseId,
         toolName,
-        toolKey,
+        toolKey: elicitation ? '' : toolKey,
         agentId,
         ambiguous,
         cancelled: false,
@@ -198,18 +261,18 @@ export const register: Register = on => {
 
       // Start core (local command hooks) immediately and give fast local allow/deny hooks a brief grace window.
       let coreDone = false
-      let coreResult: CoreResult = {}
+      let coreResult: unknown = {}
       let coreHasDecision = false
       let resolveCoreDecision!: () => void
       const coreDecisionPromise = new Promise<'core'>(resolve => {
         resolveCoreDecision = () => resolve('core')
       })
-      const coreP: Promise<CoreResult> = Promise.resolve().then(() => next(e))
+      const coreP = Promise.resolve().then(next)
       const coreSettled = coreP.then(
         val => {
           coreDone = true
           coreResult = val
-          coreHasDecision = hasPermissionDecision(val)
+          coreHasDecision = elicitation ? hasElicitationDecision(val) : hasPermissionDecision(val)
           if (coreHasDecision) resolveCoreDecision()
           return 'core_settled' as const
         },
@@ -221,12 +284,12 @@ export const register: Register = on => {
         },
       )
 
-      const passthrough = (): CoreResult | Promise<CoreResult> => (coreDone ? coreResult : coreP)
+      const passthrough = () => (coreDone ? coreResult : coreP)
 
       try {
         // If core settles quickly with a decision (e.g. a local allow hook), return it with zero HTTP round trips.
         // If core settles quickly without a decision (the common case with no local hooks), open the card right away.
-        await Promise.race([coreSettled, sleep($, PERMISSION_GRACE_MS), cancelPromise])
+        await Promise.race([coreSettled, io.sleep(PERMISSION_GRACE_MS), cancelPromise])
         if (entry.cancelled || isToolCompleted(preToolCache, toolUseId)) {
           return passthrough()
         }
@@ -234,20 +297,24 @@ export const register: Register = on => {
           return coreResult
         }
 
-        const payload = buildPermissionPayload(sessionId, reqId, toolUseId, rec ?? {}, PERMISSION_WAIT_MS)
+        const payload = elicitation
+          ? buildElicitationPayload(sessionId, reqId, rec ?? {}, PERMISSION_WAIT_MS)
+          : buildPermissionPayload(sessionId, reqId, toolUseId, rec ?? {}, PERMISSION_WAIT_MS)
         const body = JSON.stringify(payload)
         if (body.length > PERMISSION_BODY_MOST) {
           return passthrough()
         }
 
-        const startedAt = await $.clock.now().catch(() => now)
-        let errors = 0
+        const startedAt = await io.now().catch(() => now)
         let connected = false
         let disconnectStartedAt: number | undefined
         while (!entry.cancelled) {
-          const currentNow = await $.clock.now().catch(() => startedAt)
+          const currentNow = await io.now().catch(() => startedAt)
+          if (!connected && (permissionAuth?.session !== sessionId ||
+            (elicitation && !permissionAuth.elicitation) ||
+            currentNow - permissionAuth.authorizedAt >= AUTH_GRACE_MS)) return passthrough()
           if (currentNow - startedAt >= PERMISSION_MAX_WAIT_MS) {
-            void notifyPermissionDone($, entry.sock, {
+            void io.done(entry.sock, {
               session_id: sessionId,
               req_id: reqId,
               ...(toolUseId !== '' ? { tool_use_id: toolUseId } : {}),
@@ -255,10 +322,10 @@ export const register: Register = on => {
             })
             return passthrough()
           }
-          const fetchP = fetchPermission($, entry.sock, body).then(answer => ({ kind: 'http' as const, answer }))
+          const fetchP = io.fetch(entry.sock, route, body).then(answer => ({ kind: 'http' as const, answer }))
           const winner = await Promise.race([fetchP, coreDecisionPromise, cancelPromise])
           if (winner === 'core') {
-            void notifyPermissionDone($, entry.sock, {
+            void io.done(entry.sock, {
               session_id: sessionId,
               req_id: reqId,
               ...(toolUseId !== '' ? { tool_use_id: toolUseId } : {}),
@@ -271,7 +338,7 @@ export const register: Register = on => {
           }
           const ans = winner.answer
           if (ans.action === 'decide') {
-            return { decision: ans.decision } as unknown as CoreResult
+            return elicitation ? ans.decision : { decision: ans.decision }
           }
           if (ans.action === 'passthrough') {
             return passthrough()
@@ -283,30 +350,18 @@ export const register: Register = on => {
           if (ans.action === 'renew') {
             connected = true
             disconnectStartedAt = undefined
-            errors = 0
             continue
           }
-          // Transient error (e.g. node restarting): an initial connection fails fast; a request that already reached
-          // the node keeps retrying across the 2-minute hub reclaim window (matching nodeclient.ResumeWait).
-          if (!connected) {
-            errors++
-            if (errors >= PERMISSION_MAX_ERRORS) {
-              return passthrough()
-            }
-          } else {
-            const failNow = await $.clock.now().catch(() => currentNow)
-            if (disconnectStartedAt === undefined) disconnectStartedAt = failNow
-            if (failNow - disconnectStartedAt >= PERMISSION_RECONNECT_MS) {
-              return passthrough()
-            }
-          }
+          const failNow = await io.now().catch(() => currentNow)
+          disconnectStartedAt ??= failNow
+          if (failNow - disconnectStartedAt >= PERMISSION_RECONNECT_MS) return passthrough()
           const retryWinner = await Promise.race([
-            sleep($, PERMISSION_RETRY_MS).then(() => 'retry' as const),
+            io.sleep(PERMISSION_RETRY_MS).then(() => 'retry' as const),
             coreDecisionPromise,
             cancelPromise,
           ])
           if (retryWinner === 'core') {
-            void notifyPermissionDone($, entry.sock, {
+            void io.done(entry.sock, {
               session_id: sessionId,
               req_id: reqId,
               ...(toolUseId !== '' ? { tool_use_id: toolUseId } : {}),
@@ -325,12 +380,26 @@ export const register: Register = on => {
         activePerms.delete(reqId)
       }
     } catch {
-      return next(e)
+      return next()
     }
+  }
+
+  on('classic.PermissionRequest', ($, e, next) => {
+    return bridgeInteractive(interactiveIO($), e, () => next(e), 'permission') as ReturnType<typeof next>
   }).catch((_$, e, next) => next(e))
+
+  // Claude Code 2.1.334's test dispatcher supports this event, but its module types omit it.
+  try {
+    (on as unknown as OnElicitation)('classic.Elicitation', ($, e, next) =>
+      bridgeInteractive(interactiveIO($), e, () => next(e), 'elicitation'),
+    ).catch((_$, e, next) => next(e))
+  } catch {
+    // This event is absent from older module APIs.
+  }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    observed = undefined
     const mine = ++loop
     void run(
       $,
@@ -339,12 +408,23 @@ export const register: Register = on => {
       turnId => {
         if (activeTurn?.turnId === turnId) activeTurn = undefined
       },
+      session => observed?.session === session ? observed.effort : undefined,
+      () => classicHooks.passedOver,
+      wake => {
+        wakePoll = wake
+      },
       async (session, update) => {
         const sessionModel = update.model !== undefined ? await $.session.model().catch(() => undefined) : undefined
         override = mergeOverride(override, session, update, sessionModel)
       },
-      auth => {
-        permissionAuth = auth
+      (sock, session, answer, now) => {
+        if (classicHooks.passedOver) return
+        if (answer.kind === 'messages' && answer.permissions) {
+          if (now !== undefined) permissionAuth = { sock, session, authorizedAt: now, elicitation: answer.elicitation }
+        } else if (answer.kind !== 'unavailable' || permissionAuth?.session !== session ||
+          (now !== undefined && now - permissionAuth.authorizedAt >= AUTH_GRACE_MS)) {
+          permissionAuth = undefined
+        }
       },
     )
     return started
@@ -445,8 +525,11 @@ async function run(
   current: () => boolean,
   getActiveTurn: () => ActiveTurn | undefined,
   clearActiveTurn: (turnId: string) => void,
+  observedEffort: (session: string) => StepEffort | undefined,
+  classicPassedOver: () => boolean,
+  setWakePoll: (wake: () => Promise<void>) => void,
   onSettings: (session: string, update: SettingsUpdate) => Promise<void>,
-  setPermissionAuth: (auth: PermissionAuth | undefined) => void,
+  updatePermissionAuth: (sock: string, session: string, answer: PollAnswer, now: number | undefined) => void,
 ): Promise<void> {
   const home = homeDir(await $.env.get('USERPROFILE'), await $.env.get('HOME'))
   const sock = socketPath(home, await $.env.get('PERSONA_HOME'))
@@ -458,8 +541,17 @@ async function run(
     .catch(() => '')
   let backoff = 0
   let reachable: boolean | undefined
-  while (current()) {
+  let wakeRevision = 0
+  let previousSession: string | undefined
+  let reset: StepEffort | undefined
+  const poll = async (waitMs: number): Promise<void> => {
     const session = await $.session.id()
+    if (previousSession !== session) {
+      previousSession = session
+      const at = await $.clock.now().catch(() => 0)
+      reset = at > 0 ? { at_ms: at, reset: true } : undefined
+    }
+    const revision = wakeRevision
     let answer: PollAnswer
     try {
       const res = await $.http.fetch(`${BASE}/poll`, post(sock, {
@@ -467,46 +559,64 @@ async function run(
         plugin_version: pluginVersion,
         engine_version: engineVersion,
         capabilities: CAPABILITIES,
-        wait_ms: POLL_WAIT_MS,
+        observed_effort: observedEffort(session) ?? reset,
+        ...(classicPassedOver() ? { classic_passed_over: true } : {}),
+        wait_ms: waitMs,
       }))
       answer = readPoll(res.status, res.text)
     } catch {
       answer = { kind: 'unavailable' }
     }
+    const receivedAt = await $.clock.now().catch(() => undefined)
     if (!current()) return
+    if (revision === wakeRevision) updatePermissionAuth(sock, session, answer, receivedAt)
     const now = answer.kind === 'messages'
     if (now !== reachable) {
       reachable = now
       $.ui.log(now ? 'Persona node reached' : `Persona node not reachable (${answer.kind})`, { to: 'debug' })
     }
     if (answer.kind !== 'messages') {
-      setPermissionAuth(undefined)
       backoff = answer.kind === 'refused' ? answer.retryMs : nextBackoff(backoff)
-      await sleep($, backoff)
-      continue
+      if (waitMs === POLL_WAIT_MS) await sleep($, backoff)
+      return
     }
     backoff = 0
-    setPermissionAuth(answer.permissions ? { sock, session } : undefined)
     if (answer.interrupt !== undefined) {
       await applyInterrupt($, sock, session, answer.interrupt, getActiveTurn, clearActiveTurn)
     }
     if (answer.settings !== undefined) await applySettings($, sock, session, answer.settings, onSettings)
     for (const m of answer.messages) await deliver($, sock, session, m)
-    if (answer.retryMs > 0) await sleep($, answer.retryMs)
+    if (waitMs === POLL_WAIT_MS && answer.retryMs > 0) await sleep($, answer.retryMs)
+  }
+  setWakePoll(() => {
+    // A response from the previous hook state can still carry messages, but its authorization is stale.
+    wakeRevision++
+    return poll(1).catch(() => {})
+  })
+  while (current()) await poll(POLL_WAIT_MS)
+}
+
+// Keep engine calls in a top-level helper so Claude Code's module analyzer can trace them.
+function interactiveIO($: Engine) {
+  return {
+    now: () => $.clock.now(),
+    sleep: (ms: number) => sleep($, ms),
+    fetch: (sock: string, route: InteractiveRoute, body: string) => fetchInteractive($, sock, route, body),
+    done: (sock: string, body: Record<string, unknown>) => notifyPermissionDone($, sock, body),
   }
 }
 
-async function fetchPermission($: Engine, sock: string, body: string): Promise<PermissionAnswer> {
+async function fetchInteractive($: Engine, sock: string, route: InteractiveRoute, body: string) {
   try {
-    const res = await $.http.fetch(`${BASE}/permission`, {
+    const res = await $.http.fetch(`${BASE}/${route}`, {
       method: 'POST',
       socketPath: sock,
       headers: { 'content-type': 'application/json' },
       body,
     })
-    return readPermissionAnswer(res.status, res.text)
+    return route === 'elicitation' ? readElicitationAnswer(res.status, res.text) : readPermissionAnswer(res.status, res.text)
   } catch {
-    return { action: 'unavailable' }
+    return { action: 'unavailable' as const }
   }
 }
 
@@ -516,6 +626,33 @@ async function notifyPermissionDone($: Engine, sock: string, body: Record<string
   } catch {
     // The node went away; its own watcher withdraws the card.
   }
+}
+
+async function reportCompaction($: Engine, phase: 'start' | 'end', trigger: CompactionTrigger): Promise<void> {
+  const sock = socketPath(
+    homeDir(await $.env.get('USERPROFILE'), await $.env.get('HOME')),
+    await $.env.get('PERSONA_HOME'),
+  )
+  const session = await $.session.id().catch(() => '')
+  if (sock === undefined || session === '') return
+  try {
+    await $.http.fetch(
+      `${BASE}/compact`,
+      post(sock, buildCompactionPayload(session, phase, trigger), COMPACTION_REPORT_TIMEOUT_MS),
+    )
+  } catch {
+    // The compaction itself neither waits for this report nor fails with it.
+  }
+}
+
+/** Orders start before end without making the compaction wait for either report. */
+function queueCompactionReport(
+  $: Engine,
+  previous: Promise<void>,
+  phase: 'start' | 'end',
+  trigger: CompactionTrigger,
+): Promise<void> {
+  return previous.then(() => reportCompaction($, phase, trigger)).catch(() => {})
 }
 
 async function applyInterrupt(
@@ -630,12 +767,13 @@ function asRecord(v: unknown): Record<string, unknown> | undefined {
   return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
 }
 
-function post(socket: string, body: Record<string, unknown>) {
+function post(socket: string, body: Record<string, unknown>, timeoutMs?: number) {
   return {
     method: 'POST',
     socketPath: socket,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   }
 }
 

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -281,7 +282,7 @@ func (m *containerWorkspaceMemStore) TaskWorkspace(_ context.Context, todo, op s
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, todo, op, manager string, replacing ...*taskworkspace.Record) (*taskworkspace.Record, error) {
 	if !workspacenaming.ValidOperationID(op) {
 		return nil, taskworkspace.Failure("invalid_input", "manager", op, "", "")
 	}
@@ -307,13 +308,23 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	if !matchesMemWorkspaceSnapshot(plan, set) {
 		return nil, taskworkspace.Failure("snapshot_stale", "manager", op, "", "")
 	}
-	if head := m.heads[todo]; head != "" {
-		if cur := m.workspaces[head]; cur != nil && cur.State != "cancelled" && cur.State != "removed" {
-			if cur.InputDigest == taskworkspace.InputKey(plan) {
-				return cloneWorkspaceRecord(cur), nil
-			}
+	current := m.workspaces[m.heads[todo]]
+	if len(replacing) > 0 {
+		prior := replacing[0]
+		if current == nil || current.OperationID != prior.OperationID || current.Revision != prior.Revision ||
+			(current.State != "failed" && current.State != "ready" && current.State != "cancelled") || current.Plan.Source.Manager != manager ||
+			current.Cleanup != nil || len(current.Uses) != 0 ||
+			(current.Plan.Source.MachineID == plan.Source.MachineID && current.Plan.RootPath == plan.RootPath) {
 			return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 		}
+		current.State, current.Revision = "cancelled", current.Revision+1
+		current = nil
+	}
+	if current != nil && current.State != "cancelled" && current.State != "removed" {
+		if current.InputDigest == taskworkspace.InputKey(plan) {
+			return cloneWorkspaceRecord(current), nil
+		}
+		return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 	}
 	r := &taskworkspace.Record{
 		SchemaVersion: 1,
@@ -325,6 +336,17 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 		Repositories:  []taskworkspace.Instance{},
 		Revision:      1,
 		Uses:          []string{},
+	}
+	// As repositorystore: a cancelled head hands its Node receipt to the new operation.
+	if current != nil && current.State == "cancelled" {
+		if current.Plan.Source.MachineID != plan.Source.MachineID || current.Cleanup != nil {
+			return nil, taskworkspace.Failure("resource_conflict", "manager", op, "", "")
+		}
+		if len(current.Uses) > 0 {
+			return nil, taskworkspace.Failure("worktree_in_use", "manager", op, "", "")
+		}
+		r.WorkspaceID = current.WorkspaceID
+		r.PreviousOperationID = cmp.Or(current.NodeOperationID, current.OperationID)
 	}
 	m.workspaces[op] = r
 	m.heads[todo] = op
@@ -393,6 +415,77 @@ func (m *containerWorkspaceMemStore) SaveTaskWorkspaceResult(_ context.Context, 
 	return cloneWorkspaceRecord(&cp), nil
 }
 
+func TestMemoryWorkspaceReplacesCrossMachineHeadAfterRelease(t *testing.T) {
+	ctx := t.Context()
+	store := newContainerWorkspaceMemStore()
+	const todo, manager = "todo_example", "assistant"
+	const oldOp, newOp, use = "operation_old", "operation_new", "launch_old"
+	if err := store.CreateTodo(ctx, db.TodoRow{ID: todo, Title: "Example"}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := repository.Snapshot(manager, todo, 0, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := workspacenaming.Source{Manager: manager, TodoID: todo, Title: "Example", PlannedAt: time.Now().UTC(), Timezone: "UTC",
+		Rules: workspacenaming.Defaults(), Layout: repository.LayoutContainer, Repositories: snapshot}
+	savePlan := func(op, machine string) *workspacenaming.Plan {
+		source.MachineID = machine
+		preview := workspacenaming.Resolve(source, workspacenaming.NodeContext{Home: "/home/example"})
+		if preview.Plan == nil {
+			t.Fatal(preview)
+		}
+		plan, err := store.SaveWorkspaceNamingPlan(ctx, todo, op, 0, *preview.Plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plan
+	}
+	oldPlan := savePlan(oldOp, "first-computer")
+	newPlan := savePlan(newOp, "second-computer")
+	if oldPlan.RootPath != newPlan.RootPath {
+		t.Fatalf("old and new paths differ: %q and %q", oldPlan.RootPath, newPlan.RootPath)
+	}
+	old, err := store.BeginTaskWorkspace(ctx, todo, oldOp, manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := *old
+	ready.State = "ready"
+	old, err = store.SaveTaskWorkspaceResult(ctx, todo, oldOp, old.Revision, ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := store.MutateTaskWorkspace(ctx, todo, oldOp, old.Revision, "acquire", use)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var problem *taskworkspace.Problem
+	if _, err := store.BeginTaskWorkspace(ctx, todo, newOp, manager, held); !errors.As(err, &problem) || problem.Code != "operation_conflict" {
+		t.Fatalf("replacing an in-use head returned %v", err)
+	}
+	released, err := store.MutateTaskWorkspace(ctx, todo, oldOp, held.Revision, "release", use)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BeginTaskWorkspace(ctx, todo, newOp, manager, old); !errors.As(err, &problem) || problem.Code != "operation_conflict" {
+		t.Fatalf("replacing with a stale revision returned %v", err)
+	}
+	next, err := store.BeginTaskWorkspace(ctx, todo, newOp, manager, released)
+	if err != nil || next == nil || next.WorkspaceID == old.WorkspaceID || next.Plan.Digest != newPlan.Digest || next.PreviousOperationID != "" {
+		t.Fatalf("replacement did not get an independent workspace: %+v, %v", next, err)
+	}
+	head, err := store.TaskWorkspace(ctx, todo, "")
+	if err != nil || head == nil || head.OperationID != newOp {
+		t.Fatalf("head = %+v, %v; want %q", head, err, newOp)
+	}
+	retired, err := store.TaskWorkspace(ctx, todo, oldOp)
+	if err != nil || retired == nil || retired.State != "cancelled" || retired.Revision != released.Revision+1 ||
+		retired.WorkspaceID != old.WorkspaceID || retired.Plan.Digest != oldPlan.Digest || retired.Cleanup != nil {
+		t.Fatalf("retired workspace lost its receipt: %+v, %v", retired, err)
+	}
+}
+
 func seedContainerCatalog(t *testing.T, st Store, repos ...struct{ id, url string }) {
 	t.Helper()
 	doc := repositoryDocument{Revision: 1}
@@ -456,6 +549,10 @@ func newWorkspaceTestHarness(t *testing.T, st workspaceFixtureStore) *containerT
 	f.devices = []Device{{ID: "box", Name: "box", Home: "/home/example", Reachable: true, ClaudeVersion: "2.1.0"}}
 	s := newServiceOn(t, f, st)
 	s.briefsOptional = true
+	return workspaceTestHarnessOn(st, s, f)
+}
+
+func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *containerTestHarness {
 	h := &containerTestHarness{
 		s:        s,
 		f:        f,
@@ -1080,7 +1177,7 @@ func TestTaskPlanContainerLegacyModesUnchanged(t *testing.T) {
 }
 
 func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
-	database, err := db.Open(t.Context(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}

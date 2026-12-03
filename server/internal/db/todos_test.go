@@ -21,7 +21,7 @@ func TestTodoEditRestartsAnOpenWorkRoundOnlyWhenRequested(t *testing.T) {
 		t.Fatalf("ordinary open edit started a new work round: %+v, %v", rowAgain, err)
 	}
 	restartedAt := at.Add(2 * time.Second)
-	rowAgain, err = d.EditTodo(ctx, row.ID, TodoEdit{Done: &notDone, RestartWork: true}, restartedAt)
+	rowAgain, err = d.EditTodo(ctx, row.ID, TodoEdit{Done: &notDone, RestartWorkAt: &restartedAt}, restartedAt)
 	if err != nil || rowAgain.DoneAt != nil || rowAgain.ReopenedAt == nil || !rowAgain.ReopenedAt.Equal(restartedAt) {
 		t.Fatalf("explicit work restart was not persisted: %+v, %v", rowAgain, err)
 	}
@@ -124,15 +124,15 @@ func TestTodos(t *testing.T) {
 	}
 	// RetryTodo (#1396): a failed start reopens to start again, once; a todo that is not failed is left alone.
 	retryTime := now.Add(4*time.Minute + 40*time.Second)
-	retried, ok, err := d.RetryTodo(ctx, "t1", retryTime)
-	if err != nil || !ok {
-		t.Fatalf("RetryTodo: %v %v", ok, err)
+	retried, run, err := d.RetryTodo(ctx, "t1", retryTime)
+	if err != nil || retried == nil || run == nil {
+		t.Fatalf("RetryTodo: row = %+v, run = %+v, error = %v", retried, run, err)
 	}
 	if retried.DoneAt != nil || retried.StartError != "" || retried.ReopenedAt == nil || !retried.ReopenedAt.Equal(retryTime) {
 		t.Fatalf("retried todo = %+v", retried)
 	}
-	if again, ok, err := d.RetryTodo(ctx, "t1", retryTime.Add(time.Second)); err != nil || ok || again != nil {
-		t.Fatalf("a second RetryTodo reopened it again: %+v %v %v", again, ok, err)
+	if again, run, err := d.RetryTodo(ctx, "t1", retryTime.Add(time.Second)); err != nil || run != nil || again != nil {
+		t.Fatalf("a second RetryTodo reopened it again: %+v %+v %v", again, run, err)
 	}
 	if _, _, err := d.RetryTodo(ctx, "nope", retryTime); err != ErrTodoNotFound {
 		t.Fatalf("RetryTodo on a missing todo: %v", err)
@@ -154,17 +154,17 @@ func TestTodos(t *testing.T) {
 		t.Fatalf("reopen not remembered: %+v", up)
 	}
 	autoTime := reopenTime.Add(time.Minute)
-	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(-time.Second)); err != nil || ok || row != nil {
+	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(-time.Second), nil); err != nil || ok || row != nil {
 		t.Fatalf("auto done over work from before the reopen: %+v %v %v", row, ok, err)
 	}
-	row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(time.Second))
+	row, ok, err := d.AutoDoneTodo(ctx, "t1", "已合并 PR", autoTime, reopenTime.Add(time.Second), nil)
 	if err != nil || !ok || row.DoneAt == nil || !row.DoneAt.Equal(autoTime) || row.DoneBy != DoneByAuto || row.DoneReason != "已合并 PR" {
 		t.Fatalf("auto done = %+v %v %v", row, ok, err)
 	}
-	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "again", autoTime.Add(time.Minute), autoTime); err != nil || ok || row != nil {
+	if row, ok, err := d.AutoDoneTodo(ctx, "t1", "again", autoTime.Add(time.Minute), autoTime, nil); err != nil || ok || row != nil {
 		t.Fatalf("auto done twice: %+v %v %v", row, ok, err)
 	}
-	if _, _, err := d.AutoDoneTodo(ctx, "nope", "x", autoTime, autoTime); err != ErrTodoNotFound {
+	if _, _, err := d.AutoDoneTodo(ctx, "nope", "x", autoTime, autoTime, nil); err != ErrTodoNotFound {
 		t.Fatalf("AutoDoneTodo on a missing todo: %v", err)
 	}
 	reopen2 := autoTime.Add(time.Minute)

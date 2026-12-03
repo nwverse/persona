@@ -44,17 +44,20 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		return map[string]any{"snapshots": h.connectorSnapshots(ctx, a.TZ)}, nil
 	case assistantwire.AppConnectors + " " + assistantwire.ConnectorsLarkReply:
 		return h.observeLarkReply(ctx, p.Params)
+	case assistantwire.AppConnectors + " " + assistantwire.ConnectorsLarkTopic:
+		return h.observeLarkTopic(ctx, p.Params)
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsAssistant:
-		return map[string]any{"instructions": h.extensions.extensionInstructions(ctx, a.BaseDigest), "skills": h.extensions.extensionSkillsFor(a.MachineID)}, nil
+		return map[string]any{"instructions": h.extensions.extensionInstructions(ctx, a.BaseDigest), "skills": h.extensions.extensionSkillsFor(a.MachineID, h.skillPlatform(a.MachineID))}, nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsProjectContext: // extension_prompt_context.go
 		return assistantwire.ExtensionContextResult{Blocks: h.extensions.projectContext(a.Projects)}, nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsInboxContext:
 		return h.extensions.inboxContext(), nil
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsSkillsNeed:
-		if v, ok := h.extensions.skillsSent.Load(a.MachineID); ok {
-			for _, n := range a.Names {
-				v.(*sync.Map).Delete(n)
-			}
+		// Marked rather than forgotten: a skill with programs sends its files only when marked (extensionSkillsFor),
+		// every other one whenever the digest kept is not its own.
+		v, _ := h.extensions.skillsSent.LoadOrStore(a.MachineID, &sync.Map{})
+		for _, n := range a.Names {
+			v.(*sync.Map).Store(n, skillNeeded{})
 		}
 		return map[string]any{}, nil
 	}

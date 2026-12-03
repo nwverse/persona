@@ -12,21 +12,27 @@ export interface HostWorkspace {
   head?: string; index?: number; branch?: string; online?: boolean; available?: boolean; last_seen?: string;
   /** An engine runtime's worktree that the runtime made and removes with it (Paseo's, #6297): the ones it deletes. */
   owned?: boolean;
-  /** The host's workspace pin, synchronized independently of Persona's own session and project pins. */
+  /** The host's workspace pin time (Paseo's), synchronized independently of Persona's own session and project pins. */
   pinned_at?: string;
+  /** A native pin's place among its computer's native pins, 1 first, as the server orders them (#19323): Paseo's pins
+   *  and Orca's, which keep no time, alike. */
+  pin_order?: number;
   /** Manager-owned visibility from hidden_agent_dirs rules; sidebars drop hidden empty workspaces. */
   hidden_by_directory?: boolean;
 }
 
-/** A valid host pin's time; an old hub or an unpinned workspace has no timestamp. */
-export function workspacePinTime(workspace?: Pick<HostWorkspace, "pinned_at">): number | undefined {
+/** Where a workspace's native pin sorts, larger first; undefined when the host has not pinned it. The server's order
+ *  (`pin_order`) when it gives one; an older hub gives only Paseo's pin time, newest first. */
+export function workspacePin(workspace?: Pick<HostWorkspace, "pinned_at" | "pin_order">): number | undefined {
+  const order = workspace?.pin_order;
+  if (typeof order === "number" && Number.isInteger(order) && order > 0) return -order;
   const time = Date.parse(workspace?.pinned_at ?? "");
   return Number.isFinite(time) ? time : undefined;
 }
 
-/** A workspace branch or repository follows its newest visible host pin before its ordinary sort order. */
-export const byWorkspacePin = (a: { latestPinTime?: number }, b: { latestPinTime?: number }) =>
-  (b.latestPinTime ?? -Infinity) - (a.latestPinTime ?? -Infinity);
+/** A workspace branch or repository follows its leading visible host pin before its ordinary sort order. */
+export const byWorkspacePin = (a: { leadingPin?: number }, b: { leadingPin?: number }) =>
+  (b.leadingPin ?? -Infinity) - (a.leadingPin ?? -Infinity);
 /** Discovered targets always carry their credential/manager partition and human label. */
 export interface WorkspaceTarget extends RuntimeWorkspaceTarget {
   owner: string;
@@ -42,8 +48,9 @@ export interface WorkspaceCatalogSnapshot extends WorkspaceCatalogOwner {
   workspaces: HostWorkspace[];
   /** Undefined until discovery answers, null for a failed request, otherwise the machines with partial results. */
   failedMachines?: string[] | null;
+  stale?: boolean;
 }
-export interface WorkspaceCatalogList { workspaces: HostWorkspace[]; errors?: { machine_id: string; source?: string; error: string }[] }
+export interface WorkspaceCatalogList { stale?: boolean; workspaces: HostWorkspace[]; errors?: { machine_id: string; source?: string; error: string }[] }
 
 export function workspaceCatalogOwner(): WorkspaceCatalogOwner {
   return { owner: credentialOwner(), manager: shownManager() };
@@ -58,7 +65,7 @@ export function workspaceTarget(w: HostWorkspace, owner: string, manager: string
   return { owner, manager, machineId: w.machine_id, host: w.source, workspaceId: w.source_id, cwd: w.cwd, label: w.title || w.branch || w.cwd };
 }
 
-type Transport = <T>(path: string, init?: RequestInit) => Promise<T>;
+type Transport = <T>(path: string, init?: RequestInit & { query?: Record<string, string> }) => Promise<T>;
 const sameOwner = (a: WorkspaceCatalogOwner, b: WorkspaceCatalogOwner) => a.owner === b.owner && a.manager === b.manager;
 
 /** Each credential/manager partition keeps its last successful inventory. Only the newest read can replace it. */
@@ -67,6 +74,7 @@ export class WorkspaceCatalog {
   private listeners = new Set<() => void>();
   private reads = 0;
   private controller?: AbortController;
+  private needsFresh = false;
   private watchers = 0;
   private stopPolling?: () => void;
   constructor(scope: WorkspaceCatalogOwner, private request: Transport = api, private currentOwner = workspaceCatalogOwner) {
@@ -75,8 +83,11 @@ export class WorkspaceCatalog {
   snapshot = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   cancel = () => { this.reads++; this.controller?.abort(); this.controller = undefined; };
-  async refresh(): Promise<void> {
+  async refresh(fresh = false): Promise<void> {
     if (!sameOwner(this.state, this.currentOwner())) return;
+    this.needsFresh ||= fresh;
+    if (this.needsFresh && typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const requireFresh = this.needsFresh;
     this.cancel();
     const read = this.reads;
     const controller = new AbortController();
@@ -84,11 +95,12 @@ export class WorkspaceCatalog {
     try {
       // Pin even the default manager: a roster switch while this request is in flight cannot redirect it.
       const [result, { reconcileInventory }] = await Promise.all([
-        this.request<WorkspaceCatalogList>("/workspaces", { signal: controller.signal, headers: { [MANAGER_HEADER]: this.state.manager } }),
+        this.request<WorkspaceCatalogList>("/workspaces", { signal: controller.signal, headers: { [MANAGER_HEADER]: this.state.manager }, ...(requireFresh ? { query: { fresh: "1" } } : {}) }),
         import("./workspace-inventory"),
       ]);
       if (controller.signal.aborted || read !== this.reads || !sameOwner(this.state, this.currentOwner())) return;
       if (!Array.isArray(result.workspaces)) throw new Error("Invalid workspace inventory");
+      if (requireFresh && !result.stale) this.needsFresh = false;
       const next = reconcileInventory(this.state, result);
       if (next === this.state) return;
       this.state = next;
@@ -151,8 +163,7 @@ onCredentialChange(() => catalogs.forEach((catalog) => catalog.cancel()));
 
 /** Refresh after an acknowledged mutation. Returning to a hidden page always refreshes before resuming polling. */
 export function refreshWorkspaceCatalog(): Promise<void> {
-  return typeof document !== "undefined" && document.visibilityState === "hidden"
-    ? Promise.resolve() : catalogFor(workspaceCatalogOwner()).refresh();
+  return catalogFor(workspaceCatalogOwner()).refresh(true);
 }
 export function useWorkspaceCatalog(enabled: boolean): WorkspaceCatalogSnapshot {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);

@@ -327,7 +327,8 @@ func TestStandingAuthorizationConcurrentTaskDecision(t *testing.T) {
 }
 
 func TestStandingAuthorizationAuditTransactionRollsBack(t *testing.T) {
-	dsn := newDatabase(t)
+	freshDatabases(t) // adds a trigger that refuses a write
+	dsn := newMigratedDatabase(t, db.ManagerSet)
 	database, err := db.Open(t.Context(), dsn, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,14 +48,9 @@ var (
 	larkCLIReadVerbs      = map[string]bool{"fetch": true, "agenda": true, "search": true, "list": true, "get": true, "mget": true}
 	larkCLILeadReadVerbs  = map[string]bool{"get": true, "list": true}
 	larkCLIMethodReadVerb = map[string]bool{"list": true, "get": true, "search": true, "mget": true, "batch_get": true}
-	// larkCLILocalDownloads save what a message carries (an image, a file) under the current directory and change
-	// nothing on Lark, though lark-cli rates them "Risk: write" (lark-cli 1.0.91): /read downloads a group's images
-	// and files with them (#11803). lark-cli overwrites an existing file and takes a dotfile name, and without --output
-	// the name is the sender's (Content-Disposition), so one is a read only when --output names a plain file in
-	// lark-im-resources/ (larkCLIDownloadOutput, the directory --download-resources uses), and only for an ordinary
-	// write rating: a high-risk one is not.
+	// larkCLILocalDownloads read message resources and save them to disk. The CLI rates the save a write.
 	larkCLILocalDownloads = map[string]bool{"im/+messages-resources-download": true}
-	larkCLIDownloadOutput = lazyre.New(`^lark-im-resources/[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$`)
+	larkCLIDownloadOutput = lazyre.New(`^(?:/tmp/)?lark-im-resources/[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$`)
 	larkCLIRead           = map[string]bool{"schema": true, "skills": true, "whoami": true, "doctor": true, "help": true, "completion": true}
 	larkCLIAuthRead       = map[string]bool{"status": true, "check": true, "scopes": true, "list": true}
 	larkCLIEventRead      = map[string]bool{"list": true, "schema": true, "status": true}
@@ -66,7 +62,11 @@ var (
 	larkCLINamed = lazyre.New(`(^|[^A-Za-z0-9_.-])lark-cli([^A-Za-z0-9_.-]|$)`)
 )
 
-func isLarkCLI(name string) bool { return name == "lark-cli" || filepath.Base(name) == "lark-cli" }
+// isLarkCLI sees through zsh's `=cmd` expansion (`=lark-cli …` runs the resolved path): the word still names lark-cli.
+func isLarkCLI(name string) bool {
+	name = strings.TrimPrefix(name, "=")
+	return name == "lark-cli" || filepath.Base(name) == "lark-cli"
+}
 
 // larkProfileEnvName is the variable lark-cli takes its profile from when no --profile is given (lark-cli 1.0.98): the
 // node sets it to lark.cli.profile in the assistant's environment (assistantLarkEnvNamed, #9123).
@@ -83,7 +83,7 @@ var larkProfileRead = lazyre.New(`\$LARKSUITE_CLI_PROFILE|\$\{LARKSUITE_CLI_PROF
 
 // parseLarkCLI reads `lark-cli <words…> [flags]`: the words name the command (`im +messages-send`, `api POST
 // /open-apis/…`), the flags are its input. ok is false when the gate cannot tell what the command is.
-func parseLarkCLI(args []string, risk larkRisk) (c larkCall, deny string, ok bool) {
+func parseLarkCLI(args []string, risk larkRisk, remote bool) (c larkCall, deny string, ok bool) {
 	c = larkCall{Gate: -1, CLI: true, Method: "CLI", Args: args}
 	var words, flags []string
 	for _, f := range args {
@@ -115,8 +115,8 @@ func parseLarkCLI(args []string, risk larkRisk) (c larkCall, deny string, ok boo
 		}
 		words = append(words, a)
 	}
-	if strings.Contains(strings.Join(words, " "), "$") {
-		return c, "", false // a variable names the command: its risk is unknown
+	if strings.Contains(strings.Join(words, " "), "$") || larkCLIDynamicFlagsUnsafe(flags) {
+		return c, "", false // a variable names the command, a sensitive flag, or a flag/positional slot: risk or actor is unknown
 	}
 	c.Path = "/" + strings.Join(words, "/")
 	switch {
@@ -163,8 +163,14 @@ func parseLarkCLI(args []string, risk larkRisk) (c larkCall, deny string, ok boo
 		if c.Risk == "" && (larkCLIKnownReads[strings.Join(words, "/")] || larkCLINamedRead(words)) {
 			c.Risk = "read"
 		}
-		if (c.Risk == "" || c.Risk == "write") && larkCLILocalDownloads[strings.Join(words, "/")] && larkCLISafeDownload(flags) {
-			c.Risk = "read"
+		if len(words) == 2 && c.isCLIResourceDownload() && (c.Risk == "" || c.Risk == "write" || c.Risk == "read") {
+			safe, local := larkCLISafeDownload(flags, remote)
+			c.downloadLocal = local && !remote
+			if safe {
+				c.Risk = "read"
+			} else if local || c.Risk == "read" {
+				c.Risk = "write"
+			}
 		}
 	}
 	return c, "", true
@@ -200,36 +206,65 @@ var larkCLIDownloadFlags = map[string]bool{
 	"--type": true, "--dry-run": false, "--json": false,
 }
 
-// larkCLISafeDownload: the download can only write a plain file in lark-im-resources/, nowhere else and no dotfile.
-// It has to be proved from the words alone, read in order: every one is a flag the command is known to have (no -o in
-// any spelling, no shorthand cluster, no "--", no stray argument), there is an --output, and every --output (not
-// only the last, which pflag keeps) names such a file.
-func larkCLISafeDownload(flags []string) bool {
-	outputs := 0
+func (c larkCall) isCLIResourceDownload() bool {
+	return c.CLI && c.Method == "CLI" && larkCLILocalDownloads[strings.TrimPrefix(c.Path, "/")]
+}
+
+// larkCLISafeDownload verifies the shortcut's flags before classifying its effect as local. To skip approval, it
+// also requires an explicit output and checks every occurrence (pflag uses the last). Without an output, the
+// CLI may use the attachment's name. Only plain filenames in the two resource directories may skip approval.
+func larkCLISafeDownload(flags []string, remote bool) (safe, local bool) {
+	hasOutput, safeOutputs := false, true
 	for i := 0; i < len(flags); i++ {
 		key, val, inline := strings.Cut(flags[i], "=")
 		takesValue, known := larkCLIDownloadFlags[key]
 		if !known {
-			return false
+			return false, false
 		}
 		if !takesValue {
 			continue
 		}
 		if !inline {
 			if i+1 == len(flags) {
-				return false
+				return false, false
 			}
 			i++
 			val = flags[i]
 		}
 		if key == "--output" {
-			if val == "" || strings.Contains(val, "..") || !larkCLIDownloadOutput.MatchString(val) {
-				return false
+			if name := strings.TrimSpace(val); strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`) {
+				return false, false
 			}
-			outputs++
+			hasOutput = true
+			safeOutputs = safeOutputs && !strings.Contains(val, "..") && larkCLIDownloadOutput.MatchString(val)
+			if safeOutputs && strings.HasPrefix(val, "/tmp/") {
+				safeOutputs = !remote && safeLarkCLITempOutput(val)
+			}
 		}
 	}
-	return outputs > 0
+	return hasOutput && safeOutputs, true
+}
+
+// /tmp can be a system symlink (macOS). The resource directory beneath it and an existing output must be direct
+// entries. lark-cli creates a missing directory privately and validates the final path again when saving.
+func safeLarkCLITempOutput(name string) bool {
+	if !filepath.IsAbs(name) {
+		return false
+	}
+	dir := filepath.Dir(name)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	owner := fileInfoSys(info, dir)
+	if !owner.ok || owner.uid != os.Geteuid() {
+		return false
+	}
+	info, err = os.Lstat(name)
+	return os.IsNotExist(err) || err == nil && info.Mode().IsRegular()
 }
 
 // cliRead: a lark-cli call that only reads (its own risk level, or a GET through `lark-cli api`).
@@ -238,40 +273,6 @@ func (c larkCall) cliRead() bool {
 		return larkCLIReads(c.Risk)
 	}
 	return c.Method == "GET" || c.Method == "HEAD"
-}
-
-// larkRiskNote marks the card when lark-cli calls a command high-risk, or could not say how risky it is.
-func larkRiskNote(c larkCall) string {
-	switch {
-	case c.Method != "CLI":
-		return ""
-	case c.Risk == "high-risk-write":
-		return "（lark-cli 标为高风险）"
-	case c.Risk == "":
-		return "（lark-cli 没给出风险等级）"
-	}
-	return ""
-}
-
-// larkCLIActor is who a lark-cli write acts as, for the card: the app's bot with --as bot, the user otherwise (the
-// app usually has no send_as_user scope, so the assistant sends messages as the bot).
-func larkCLIActor(args []string) string {
-	if flagValue(args, "--as") == "bot" {
-		return "以机器人身份"
-	}
-	return "以你的身份"
-}
-
-// shellJoin is the arguments as the user would type them, for the card: quoted only where a shell needs it.
-func shellJoin(args []string) string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		if a == "" || strings.ContainsAny(a, " \t\n'\"\\$`|&;<>()*?[]{}#~!") {
-			a = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-		}
-		out[i] = a
-	}
-	return strings.Join(out, " ")
 }
 
 // flagOn says a switch (--help, --dry-run…) is on. lark-cli's flags are pflag's: "--dry-run=false" turns it off,
@@ -316,6 +317,71 @@ func flagOn(flags []string, names ...string) bool {
 var larkCLIBoolFlags = map[string]bool{
 	"--help": true, "-h": true, "--version": true, "-v": true, "--dry-run": true,
 	"--reply-in-thread": true,
+}
+
+// larkCLIReadBoolFlags are read-side boolean flags that take no separate value argument.
+var larkCLIReadBoolFlags = map[string]bool{
+	"--no-reactions": true, "--page-all": true, "--is-at-me": true, "--json": true, "--download-resources": true,
+}
+
+// larkCLISensitiveFlags decide the actor, HTTP method, profile, or whether a write runs for real; an expansion in
+// their value keeps the call unclassifiable (#16755).
+var larkCLISensitiveFlags = map[string]bool{
+	"--as": true, "--method": true, "-X": true, "--request": true, "--profile": true,
+	"--dry-run": true, "--help": true, "-h": true, "--version": true, "-v": true,
+}
+
+// larkCLIDynamicFlagsUnsafe reports whether a variable or expansion appears outside an ordinary flag-value slot:
+// in a flag name, a bare positional word after flags, after "--", or as the value of a sensitive flag (--as,
+// --method, -X, --request, --profile, --dry-run, --help, --version).
+func larkCLIDynamicFlagsUnsafe(flags []string) bool {
+	if !slices.ContainsFunc(flags, func(f string) bool { return strings.Contains(f, "$") }) {
+		return false
+	}
+	afterDashDash := false
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if afterDashDash {
+			if strings.Contains(f, "$") {
+				return true
+			}
+			continue
+		}
+		if f == "--" {
+			afterDashDash = true
+			continue
+		}
+		if !strings.HasPrefix(f, "-") {
+			if strings.Contains(f, "$") {
+				return true
+			}
+			continue
+		}
+		key, val, inline := strings.Cut(f, "=")
+		if strings.Contains(key, "$") {
+			return true
+		}
+		if inline {
+			if larkCLISensitiveFlags[key] && strings.Contains(val, "$") {
+				return true
+			}
+			continue
+		}
+		if larkCLIBoolFlags[key] || larkCLIReadBoolFlags[key] {
+			continue
+		}
+		if i+1 < len(flags) && !strings.HasPrefix(flags[i+1], "-") {
+			i++
+			if larkCLISensitiveFlags[key] && strings.Contains(flags[i], "$") {
+				return true
+			}
+			continue
+		}
+		if larkCLISensitiveFlags[key] {
+			return true
+		}
+	}
+	return false
 }
 
 // flagValue follows pflag's last-value semantics, including --name=value. A value flag consumes
@@ -522,6 +588,21 @@ func (n *Node) larkLoginPATH() []string {
 	}
 	n.mu.Unlock()
 	return dirs
+}
+
+// larkTrustedPATH returns the login shell's PATH directories plus the directory of the configured or resolved
+// lark-cli binary, so explicit PATH prefixes pointing at lark-cli's bin directory stay trusted even when the login
+// shell defaults to another version or accesses HOME through a symlink.
+func (n *Node) larkTrustedPATH(cfg proto.AssistantLark) larkExtraPATH {
+	return func() []string {
+		dirs := append([]string(nil), n.larkLoginPATH()...)
+		if cfg.CLI != nil {
+			if bin := n.larkCLIBin(cfg.CLI); filepath.IsAbs(bin) {
+				dirs = append(dirs, filepath.Dir(bin))
+			}
+		}
+		return dirs
+	}
 }
 
 // parseLoginPATH reads the last marked line of a login shell's output: its PATH directories. Anything else the shell

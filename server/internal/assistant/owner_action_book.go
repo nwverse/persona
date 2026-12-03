@@ -83,6 +83,7 @@ type ownerActionItem struct {
 	Fingerprint   string     `json:"fingerprint"`
 	State         string     `json:"state"`
 	Display       string     `json:"display,omitempty"`
+	DisplayDigest string     `json:"display_digest,omitempty"`
 	Revision      *int64     `json:"revision,omitempty"`
 	Outcome       string     `json:"outcome,omitempty"`
 	DecisionEvent string     `json:"decision_event,omitempty"`
@@ -100,10 +101,11 @@ type ownerActionDecision struct {
 }
 
 type ownerActionDraft struct {
-	Tool     string
-	Input    json.RawMessage
-	Display  string
-	Revision *int64
+	Tool          string
+	Input         json.RawMessage
+	Display       string
+	DisplayDigest string
+	Revision      *int64
 }
 
 // ownerReplyProof contains only facts established independently by an
@@ -297,13 +299,14 @@ func (book *ownerActionBook) createPersistent(ctx context.Context, machine, sess
 			revision = &value
 		}
 		batch.Items = append(batch.Items, ownerActionItem{
-			ID:          "oai_" + randomHex(12),
-			Tool:        draft.Tool,
-			Canonical:   string(canonical),
-			Fingerprint: fingerprint,
-			State:       ownerActionPending,
-			Display:     draft.Display,
-			Revision:    revision,
+			ID:            "oai_" + randomHex(12),
+			Tool:          draft.Tool,
+			Canonical:     string(canonical),
+			Fingerprint:   fingerprint,
+			State:         ownerActionPending,
+			Display:       draft.Display,
+			DisplayDigest: draft.DisplayDigest,
+			Revision:      revision,
 		})
 	}
 	for attempt := 0; attempt < ownerActionCASRetries; attempt++ {
@@ -413,6 +416,43 @@ func (book *ownerActionBook) decide(ctx context.Context, proof ownerReplyProof, 
 	return result, errOwnerActionConflict
 }
 
+func (book *ownerActionBook) proposalOutcome(ctx context.Context, batchID, itemID string) (allow, settled bool, err error) {
+	doc, err := book.read(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	for _, batch := range doc.Batches {
+		if batch.ID != batchID {
+			continue
+		}
+		if itemID != "" {
+			for _, item := range batch.Items {
+				if item.ID != itemID {
+					continue
+				}
+				switch item.State {
+				case ownerActionPending:
+					return false, false, nil
+				case ownerActionGranted, ownerActionConsumed:
+					return true, true, nil
+				case ownerActionDenied, ownerActionCancelled:
+					return false, true, nil
+				default:
+					return false, false, fmt.Errorf("owner-action item %s has unknown state %q", item.ID, item.State)
+				}
+			}
+			return false, false, errOwnerActionProof
+		}
+		var result ownerActionDecisionResult
+		ownerActionFillResult(batch, &result)
+		if !result.Complete {
+			return false, false, nil
+		}
+		return result.Allow, true, nil
+	}
+	return false, false, errOwnerActionProof
+}
+
 func ownerActionFillResult(batch ownerActionBatch, result *ownerActionDecisionResult) {
 	result.BatchID = batch.ID
 	result.Complete = true
@@ -440,25 +480,37 @@ func (book *ownerActionBook) batch(ctx context.Context, id string) (ownerActionB
 	return ownerActionBatch{}, false, nil
 }
 
+type ownerActionTargetOrigin struct {
+	MachineID string
+	SessionID string
+	CreatedAt time.Time
+	Terminal  bool
+}
+
 // targetOrigin resolves a deterministic batch/item interaction ID back to its
-// durable origin. It lets an idempotent app retry finish after the original
-// pending card has already closed, without guessing from message text.
-func (book *ownerActionBook) targetOrigin(ctx context.Context, interactionID string) (string, string, bool, error) {
+// durable origin and decision state. An existing but still-pending proposal is
+// not an idempotent terminal reply: its card may be temporarily unrestored.
+func (book *ownerActionBook) targetOrigin(ctx context.Context, interactionID string) (ownerActionTargetOrigin, bool, error) {
 	doc, err := book.read(ctx)
 	if err != nil {
-		return "", "", false, err
+		return ownerActionTargetOrigin{}, false, err
 	}
 	for _, batch := range doc.Batches {
+		origin := ownerActionTargetOrigin{MachineID: batch.MachineID, SessionID: batch.SessionID, CreatedAt: batch.CreatedAt}
 		if ownerActionInteractionID(batch.ID, "") == interactionID {
-			return batch.MachineID, batch.SessionID, true, nil
+			var result ownerActionDecisionResult
+			ownerActionFillResult(batch, &result)
+			origin.Terminal = result.Complete
+			return origin, true, nil
 		}
 		for _, item := range batch.Items {
 			if ownerActionInteractionID(batch.ID, item.ID) == interactionID {
-				return batch.MachineID, batch.SessionID, true, nil
+				origin.Terminal = item.State != ownerActionPending
+				return origin, true, nil
 			}
 		}
 	}
-	return "", "", false, nil
+	return ownerActionTargetOrigin{}, false, nil
 }
 
 // cancelNonpersistentPending reconciles proposals whose original caller and

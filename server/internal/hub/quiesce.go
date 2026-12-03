@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -132,11 +133,16 @@ func isWriteRequest(r *http.Request) bool {
 // authentication (a stranger is not told about the hub's state).
 func (h *Hub) quiesceGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isWriteRequest(r) {
+		// Cancellation only registers intent in memory. The installer owns all writes.
+		if !isWriteRequest(r) || (r.Method == http.MethodPost && r.URL.Path == "/api/v1/hub/update/cancel") {
 			next.ServeHTTP(w, r)
 			return
 		}
 		if !h.quiesce.begin() {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/managers/"+assistantwire.AssistantID+"/restart" && h.cfg.Assistant.StartsBuiltin() {
+				writeManagerRestartPaused(w)
+				return
+			}
 			writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_quiesced"))
 			return
 		}
@@ -194,6 +200,27 @@ func (g *assistantGate) unregister() (paused bool) {
 	}
 	g.running, g.exit, g.cancel = false, nil, nil
 	return g.paused
+}
+
+// restartIfRunning signals the running child assistant process to stop gracefully so
+// superviseAssistant restarts it. Returns false when paused or not running (#18578 PR-3).
+func (g *assistantGate) restartIfRunning() bool {
+	cancel, _ := g.restartTarget()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+// restartTarget captures the current child so a delayed stop can never reach its replacement.
+func (g *assistantGate) restartTarget() (context.CancelFunc, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.paused {
+		return nil, true
+	}
+	return g.cancel, false
 }
 
 // pause stops the running child and keeps it stopped until resume.

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -58,6 +59,15 @@ func fakeSlot(name string) int {
 		s.Failed("cannot migrate")
 		return 1
 	}
+	if name == "slow-activate" {
+		if addr := os.Getenv("HUBEDGE_TEST_ACTIVATED_ADDR"); addr != "" {
+			if c, err := net.DialTimeout("tcp", addr, 2*time.Second); err == nil {
+				_ = c.Close()
+			}
+		}
+		<-s.Released()
+		return 0
+	}
 	ln, err := s.Listen("127.0.0.1:" + os.Getenv(envTestPort))
 	if err != nil {
 		s.Failed(err.Error())
@@ -76,8 +86,6 @@ func fakeSlot(name string) int {
 			err := s.Switch(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
 			fmt.Fprintf(w, "switch: %v", err)
 			return
-		case "/confirm":
-			s.Confirmed()
 		}
 		fmt.Fprintf(w, "%s %s %s %s", name, s.Name, r.RemoteAddr, r.Context().Value(localKey{}))
 	})
@@ -356,25 +364,142 @@ func TestUnconfirmedUpdateGoesBack(t *testing.T) {
 	te.waitFor("v1")
 }
 
-// A confirmed update stays.
-func TestConfirmedUpdateStays(t *testing.T) {
-	var calls atomic.Int32
-	var te *testEdge
-	te = startEdge(t, "v1", func(o *Options) {
-		o.ConfirmWait = 2 * time.Second
-		o.RestoreUpdate = func(int64, error) (string, bool, error) { calls.Add(1); return te.binary("v1"), true, nil }
+func TestControlledActivationSharesItsBudgetAcrossColdAndHotStarts(t *testing.T) {
+	te := startEdge(t, "v1", func(o *Options) {
+		o.ActivateWait = time.Nanosecond
+		o.AdmitStart = func(string) (bool, error) { return true, nil }
 	})
-	q := url.Values{"to": {te.binary("v2")}, "expect": {"2"}, "kind": {KindUpdate}}
-	go func() { _, _ = te.get("/switch?" + q.Encode()) }()
-	te.waitFor("v2")
-	if _, err := te.get("/confirm"); err != nil {
-		t.Fatal(err)
+	reply, err := call(te.control, Msg{T: MsgSwitch, Binary: te.binary("v2"), Kind: KindUpdate, Expect: 2, Controlled: true},
+		10*time.Second, nil)
+	if err != nil || !reply.OK || reply.Build != 2 {
+		t.Fatalf("controlled handoff = %+v, %v", reply, err)
 	}
-	time.Sleep(3 * time.Second)
 	te.waitFor("v2")
-	if calls.Load() != 0 {
-		t.Fatal("a confirmed update was undone")
+}
+
+func TestCommittedUpdateKeepsServingWhileItConfirms(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		active := &proc{hello: Msg{Build: 2}, msgs: make(chan Msg, 1), exited: make(chan struct{}), out: &lineWriter{w: io.Discard}}
+		restored := 0
+		e := &edge{ctx: ctx, active: active, gate: make(chan struct{}), confirmBuild: 2, confirmBy: time.NewTimer(time.Second),
+			o: Options{
+				Logf:        func(string, ...any) {},
+				ReleaseWait: defaultReleaseWait,
+				RestoreUpdate: func(build int64, cause error) (string, bool, error) {
+					restored++
+					if build != 2 || cause != nil {
+						t.Errorf("RestoreUpdate(%d, %v), want (2, nil)", build, cause)
+					}
+					return "", false, ErrUpdateCommitted
+				},
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- e.supervise() }()
+		defer func() {
+			cancel()
+			close(active.exited)
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		<-timer.C
+		synctest.Wait()
+		if restored != 1 || e.current() != active || active.released.Load() || e.confirmBy != nil {
+			t.Fatal("the Edge stopped serving after the committed candidate missed its confirmation deadline")
+		}
+		active.msgs <- Msg{T: MsgConfirmed}
+		synctest.Wait()
+		if e.current() != active || len(active.msgs) != 0 {
+			t.Fatal("the Edge did not accept the live candidate's late confirmation")
+		}
+	})
+}
+
+func TestActivationTimeoutKeepsCandidateAcrossTheCommitBoundary(t *testing.T) {
+	for _, ready := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			p := &proc{hello: Msg{Build: 2}, msgs: make(chan Msg, 1), exited: make(chan struct{})}
+			checked := make(chan struct{})
+			blocked := errors.New("rollback is prohibited by the install journal")
+			e := &edge{ctx: t.Context(), o: Options{
+				Logf: func(string, ...any) {}, ClaimActivationRollback: func(build int64, controlled bool) error {
+					if build != 2 || !controlled {
+						t.Errorf("wrong candidate: %d, controlled=%t", build, controlled)
+					}
+					close(checked)
+					return blocked
+				},
+			}}
+			done := make(chan error, 1)
+			go func() { done <- e.awaitActivation(p, true) }()
+			<-checked
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("Edge abandoned a live candidate: %v", err)
+			default:
+			}
+			if ready {
+				p.msgs <- Msg{T: MsgReady}
+			} else {
+				p.msgs <- Msg{T: MsgFailed, Reason: "commit outcome unknown"}
+			}
+			err := <-done
+			if ready && err != nil || !ready && !(errors.Is(err, errUpdateRecovery) && errors.Is(err, blocked)) {
+				t.Fatalf("late activation result (ready=%t): %v", ready, err)
+			}
+		})
 	}
+}
+
+// The slot's confirmation disarms the Edge watchdog past its original deadline.
+func TestConfirmedUpdateStays(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const confirmWait = 2 * time.Second
+		in, out := io.Pipe()
+		defer in.Close()
+		defer out.Close()
+		slot := &Slot{out: &lineWriter{w: out}}
+		active := &proc{msgs: make(chan Msg, 1), exited: make(chan struct{}), out: &lineWriter{w: io.Discard}}
+		go readMsgs(in, active.msgs)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		restored := false
+		e := &edge{ctx: ctx, active: active, confirmBuild: 2, confirmBy: time.NewTimer(confirmWait),
+			o: Options{
+				Logf:        func(string, ...any) {},
+				ReleaseWait: defaultReleaseWait,
+				RestoreUpdate: func(int64, error) (string, bool, error) {
+					restored = true
+					return "", false, nil
+				},
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- e.supervise() }()
+		defer func() {
+			cancel()
+			close(active.exited)
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+
+		slot.Confirmed()
+		synctest.Wait()
+		<-time.After(confirmWait + time.Nanosecond)
+		synctest.Wait()
+		if restored || e.current() != active {
+			t.Fatal("the confirmed slot did not stay active past its watchdog deadline")
+		}
+	})
 }
 
 // A slot that dies is started again. (A connection the dying slot had already taken is not replayed: it may have
@@ -589,4 +714,97 @@ func TestUpdateRestoreFailureStopsEdge(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Cancelling the edge context (graceful shutdown) while an update handover is waiting for the
+// new slot to become ready, or when an unconfirmed timer fires alongside shutdown, must not
+// invoke RestoreUpdate or spawn a rollback slot.
+func TestShutdownDuringUpdateHandoverDoesNotRestoreUpdate(t *testing.T) {
+	t.Run("cancel_during_activation_handover", func(t *testing.T) {
+		sigLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sigLn.Close() })
+		activated := make(chan struct{})
+		go func() {
+			if c, err := sigLn.Accept(); err == nil {
+				_ = c.Close()
+				close(activated)
+			}
+		}()
+		t.Setenv("HUBEDGE_TEST_ACTIVATED_ADDR", sigLn.Addr().String())
+
+		var restoreCalls atomic.Int32
+		te := startEdge(t, "v1", func(o *Options) {
+			o.RestoreUpdate = func(build int64, cause error) (string, bool, error) {
+				restoreCalls.Add(1)
+				return "", false, fmt.Errorf("unexpected restore during shutdown (build=%d cause=%v)", build, cause)
+			}
+		})
+
+		binary := te.binary("slow-activate")
+		switchDone := make(chan struct{})
+		go func() {
+			defer close(switchDone)
+			_, _ = call(te.control, Msg{T: MsgSwitch, Binary: binary, Kind: KindUpdate, Expect: 0}, 10*time.Second, nil)
+		}()
+
+		select {
+		case <-activated:
+		case <-time.After(10 * time.Second):
+			t.Fatal("slow-activate slot did not enter activation")
+		}
+
+		// Gracefully stop the edge while handover is awaiting MsgReady.
+		te.cancel()
+
+		select {
+		case err := <-te.done:
+			te.done <- err // retain for startEdge cleanup
+			if err != nil {
+				t.Fatalf("edge exited with error on graceful shutdown during handover: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("edge did not exit after cancellation during handover")
+		}
+		select {
+		case <-switchDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("control switch call did not finish")
+		}
+		if got := restoreCalls.Load(); got != 0 {
+			t.Fatalf("RestoreUpdate called %d times during graceful edge shutdown, want 0", got)
+		}
+		te.mu.Lock()
+		logText := te.logs.String()
+		te.mu.Unlock()
+		if strings.Contains(logText, "going back to") {
+			t.Fatalf("edge attempted rollback during graceful shutdown:\n%s", logText)
+		}
+	})
+
+	t.Run("unconfirmed_with_canceled_ctx", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var restoreCalls atomic.Int32
+		e := &edge{
+			ctx:          ctx,
+			confirmBuild: 42,
+			confirmBy:    time.NewTimer(time.Hour),
+			o: Options{
+				Logf: func(string, ...any) {},
+				RestoreUpdate: func(int64, error) (string, bool, error) {
+					restoreCalls.Add(1)
+					return "", false, errors.New("unexpected restore")
+				},
+			},
+		}
+		if err := e.unconfirmed(); err != nil {
+			t.Fatalf("unconfirmed with canceled ctx returned %v, want nil", err)
+		}
+		if got := restoreCalls.Load(); got != 0 {
+			t.Fatalf("RestoreUpdate called %d times when ctx already canceled, want 0", got)
+		}
+	})
 }

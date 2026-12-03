@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import { ApiError } from "../../lib/api";
+import { ApiError, setPairedToken } from "../../lib/api";
 import type { ChannelDetail, ChannelTestResult } from "../../lib/channels";
 
 type Asked = {
@@ -69,6 +69,7 @@ const byText = (text: string) =>
 const puts = () => hub.asked.filter((a) => a.kind === "put");
 
 beforeEach(async () => {
+  setPairedToken("");
   hub.asked = [];
   vi.mocked(toast).mockReset();
   onSettings = vi.fn<(url: string) => void>();
@@ -76,6 +77,7 @@ beforeEach(async () => {
   document.body.appendChild(host);
   root = createRoot(host);
   await act(async () => root.render(<ChannelPage id="demo" onBack={() => {}} onSettings={onSettings} />));
+  await act(async () => vi.dynamicImportSettled());
   await answer(hub.asked.shift(), detail(false, false));
   hub.asked = [];
 });
@@ -216,22 +218,18 @@ describe("ChannelPage saves", () => {
     expect(sw("Feature A").getAttribute("aria-checked")).toBe("true");
   });
 
-  it("reads again when a refresh was sent while a change was out", async () => {
+  it("waits for the write before reading a refresh requested during the change", async () => {
     await flip("Feature A");
     const change = hub.asked.shift();
-    // a refresh while the change is out: the hub serves its read before the change lands
     await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-channels.refresh")}"]`)!.click());
-    await settle();
-    const read = hub.asked.shift();
-    expect(read?.kind).toBe("get");
-    await answer(read, detail(false, true));
+    expect(hub.asked).toHaveLength(0);
     await answer(change, detail(true, false));
-    // the change's answer is older than the read, so it is not shown; the page asks again
-    expect(sw("Feature B").getAttribute("aria-checked")).toBe("true");
+    expect(sw("Feature A").getAttribute("aria-checked")).toBe("true");
     const again = hub.asked.shift();
     expect(again?.kind).toBe("get");
     await answer(again, detail(true, true));
     expect(sw("Feature A").getAttribute("aria-checked")).toBe("true");
+    expect(sw("Feature B").getAttribute("aria-checked")).toBe("true");
     expect(sw("Feature A").disabled).toBe(false);
     expect(hub.asked).toHaveLength(0);
   });
@@ -300,5 +298,42 @@ describe("ChannelPage saves", () => {
     await act(async () => root.render(<ChannelPage id="demo" onBack={() => {}} onSettings={onSettings} />));
     await answer(hub.asked.shift(), detail(false, false));
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("sends expected_revision on save, shows inline conflict banner with one-click Refresh on 409 settings_moved, and keeps saved target distinct from target_override", async () => {
+    const refreshBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-channels.refresh")}"]`)!;
+    await act(async () => refreshBtn.click());
+    await answer(hub.asked.shift(), {
+      ...detail(false, false),
+      revision: "rev-demo-1",
+      target: { kind: "main" },
+      target_override: { mode: "groups_and_topics" },
+    });
+
+    // Saved destination ("Main chat") and active target_override hint are both clearly rendered without confusion.
+    expect(host.querySelector('[data-channel-saved-target="main"]')?.textContent).toBe(t("lib-channels.target_main"));
+    expect(host.querySelector('[data-target-override="groups_and_topics"]')?.textContent)
+      .toContain(t("settings-channels.target_override_groups_and_topics"));
+
+    // Flipping a feature sends expected_revision: "rev-demo-1".
+    await flip("Feature A");
+    const put = hub.asked.shift()!;
+    expect(put).toMatchObject({ kind: "put", body: { features: { a: true }, expected_revision: "rev-demo-1" } });
+
+    // Server returns 409 settings_moved -> inline conflict banner appears with plain-language copy and Refresh button.
+    await fail(put, new ApiError(409, "Settings moved", { code: "settings_moved", error: "Settings moved" }, true));
+    const conflictBanner = host.querySelector("[data-channel-conflict]");
+    expect(conflictBanner).not.toBeNull();
+    expect(conflictBanner?.textContent).toContain(t("settings-channels.settings_moved"));
+    expect(conflictBanner?.textContent).not.toMatch(/409|revision|settings_moved/i);
+
+    // One-click Refresh reloads the latest server state & revision and clears the banner.
+    const conflictRefresh = host.querySelector<HTMLButtonElement>("[data-channel-conflict-refresh]")!;
+    await act(async () => conflictRefresh.click());
+    const reload = hub.asked.shift()!;
+    expect(reload.kind).toBe("get");
+    await answer(reload, { ...detail(true, false), revision: "rev-demo-2" });
+    expect(host.querySelector("[data-channel-conflict]")).toBeNull();
+    expect(sw("Feature A").getAttribute("aria-checked")).toBe("true");
   });
 });

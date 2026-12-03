@@ -1,6 +1,9 @@
 package prompts
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 func RenderAgentSessionName() string { return render("agents/session_name", nil) }
 
@@ -119,6 +122,18 @@ func RenderAgentWake(w AgentWake) string {
 // reset and its CLI did not say it goes on by itself (agents/limit_continue, docs/assistant/agent-work.md "Usage limits").
 func RenderAgentLimitContinue(language string) string {
 	return render("agents/limit_continue", struct{ Language string }{language})
+}
+
+// RenderRuntimeStepDesyncContinue is what the manager sends a conversation whose runtime cancelled the turn's own queued
+// tool steps (proto.TurnErrorRuntimeStepDesync, docs/assistant/agent-work.md "Runtime step desync"), once per input:
+// tools are the names of the steps that did not run, never their arguments. collision is a desync where a step may
+// have run twice or out of order (two runtime processes on one conversation): no tools are named, and the model checks
+// what already happened before repeating anything.
+func RenderRuntimeStepDesyncContinue(language string, tools []string, collision bool) string {
+	return render("agents/runtime_step_desync_continue", struct {
+		Language, Tools string
+		Collision       bool
+	}{language, strings.Join(tools, ", "), collision})
 }
 
 // LimitFallbackMarker starts agents/limit_fallback_continue in every language: ParseInjected knows it by this line.
@@ -244,6 +259,7 @@ type AgentReview struct {
 	Scope    string   // what the diff is compared with, one line
 	Diff     string   // the capped diff text
 	Omitted  int      // files left out of the diff once the budget ran out
+	Focus    string   // owner-approved focus for automatic review
 }
 
 func RenderAgentReview(r AgentReview) string { return render("agents/review", r) }
@@ -358,4 +374,14 @@ type AgentCloseoutBrief struct {
 
 func RenderAgentCloseoutBrief(c AgentCloseoutBrief) string {
 	return render("agents/closeout_brief", c)
+}
+
+// AgentWaitUnscheduled retains the Agent's report and asks its supervisor to own an unbound wait.
+type AgentWaitUnscheduled struct {
+	Lang string
+	Text string
+}
+
+func RenderAgentWaitUnscheduled(w AgentWaitUnscheduled) string {
+	return render("agents/wait_unscheduled", w)
 }

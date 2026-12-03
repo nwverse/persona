@@ -1,11 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 // the feature modules (the health page is one: docs/web/web.md "Modules")
 import { MODULES } from "../modules";
-import { parse, showsSession } from "./router";
+import { clearAtQuery } from "./chat-scroll-fsm";
+import { parse, showsSession, subscribeRoute, syncRouteAfterReplace } from "./router";
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
 const HEALTH = MODULES.some((m) => m.id === "health");
-// and the lark module's Messages page (#13404)
-const LARK = MODULES.some((m) => m.id === "lark");
 
 describe("showsSession", () => {
   it("knows an agent's chat by its own address and by its tab's (#3405)", () => {
@@ -31,6 +30,31 @@ describe("a Persona chat opened at a message (#6283)", () => {
     expect(href(r)).toBe("/persona/c1?machine=server&at=i1%230");
     expect(parse("/persona/c1", "")).toEqual({ name: "persona", sid: "c1" });
   });
+
+  it("notifies subscribeRoute listeners when clearAtQuery runs with syncRouteAfterReplace", () => {
+    let url = "https://example.test/persona/c1?at=u1%230";
+    const fakeWin = {
+      location: { get href() { return url; } } as Location,
+      history: {
+        state: null,
+        replaceState(_s: unknown, _t: string, next: string) {
+          url = new URL(next, "https://example.test").href;
+        },
+      } as unknown as History,
+    };
+    const listener = vi.fn();
+    const unsub = subscribeRoute(listener);
+    try {
+      expect(clearAtQuery(fakeWin, "other#0", syncRouteAfterReplace)).toBe(false);
+      expect(listener).not.toHaveBeenCalled();
+
+      expect(clearAtQuery(fakeWin, "u1#0", syncRouteAfterReplace)).toBe(true);
+      expect(url).toBe("https://example.test/persona/c1");
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsub();
+    }
+  });
 });
 
 describe("an address that is no page (web usability audit item 42)", () => {
@@ -47,7 +71,7 @@ describe("an address that is no page (web usability audit item 42)", () => {
   it("leaves every page's own address alone", () => {
     expect(parse("/")).toEqual({ name: "persona" });
     expect(parse("/overview")).toEqual({ name: "home" });
-    for (const path of ["/inbox", "/inbox/nope", "/kb", "/kb/x/y", "/todos", "/settings", "/machines", "/machines/nope", "/a", "/a/nope", "/agents", "/agents/archived", "/history", ...(HEALTH ? ["/health"] : []), "/routines", ...(LARK ? ["/messages", "/messages/oc_1"] : []), "/assistant", "/terminal", "/subscriptions", "/workspace-board", "/plugin/x/y", "/persona/new"]) {
+    for (const path of ["/inbox", "/inbox/nope", "/messages", "/messages/oc_1", "/kb", "/kb/x/y", "/todos", "/settings", "/machines", "/machines/nope", "/a", "/a/nope", "/agents", "/agents/archived", "/history", ...(HEALTH ? ["/health"] : []), "/routines", "/assistant", "/terminal", "/subscriptions", "/workspace-board", "/plugin/x/y", "/persona/new"]) {
       expect(parse(path).name, path).not.toBe("not-found");
     }
   });

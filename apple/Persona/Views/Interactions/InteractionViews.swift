@@ -6,10 +6,10 @@ import PersonaWire
 extension InteractionKind {
     var title: String {
         switch self {
-        case .question: String(localized: "Claude Has a Question")
+        case .question: String(localized: "Persona Has a Question")
         case .plan: String(localized: "Plan Awaiting Approval")
         case .permission: String(localized: "Waiting for Your Approval")
-        case .screen: String(localized: "Terminal Needs You")
+        case .screen: String(localized: "Needs Your Answer")
         case .elicitation: String(localized: "MCP Request")
         }
     }
@@ -35,6 +35,11 @@ extension Interaction {
     func title(session: Session?) -> String {
         if toolName == "ask_user" { return String(localized: "Persona Has a Question") }
         if isSecretRun { return secretRunTitle }
+        if isSecretHandoff {
+            let request = SecretHandoffRequest(toolInput)
+            if request.isAppFill { return String(localized: "Fill Passwords Into an App?") }
+            if request.isFill { return String(localized: "Fill Passwords Into a Website?") }
+        }
         if kind == .elicitation {
             return elicitation?.isURL == true ? String(localized: "MCP Link Needs You") : String(localized: "MCP Form Needs You")
         }
@@ -45,6 +50,7 @@ extension Interaction {
             default: break
             }
         }
+        if kind == .question, agent == "claude" { return String(localized: "Claude Has a Question") }
         return kind.title
     }
 
@@ -70,8 +76,8 @@ extension Interaction {
     /// Describe the actual remembered rule, not just the command or file in this request.
     var alwaysScopeDetail: String? {
         if let alwaysLabel, !alwaysLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return alwaysLabel }
-        guard agentName == nil else { return nil }
         let keys = alwaysKeys ?? []
+        guard agentName == nil || !keys.isEmpty else { return nil }
         if !keys.isEmpty, keys.allSatisfy({ $0.hasPrefix("tool:Read(") && $0.hasSuffix("/**)") }) {
             return String(localized: "All reads in this directory in this conversation")
         }
@@ -164,7 +170,10 @@ struct InteractionPreviewCard: View {
                     .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
                     .modifier(UnderTitle())
             }
-            quickActions
+            quickActions.disabled(interaction.answerDeliveryState?.blocksAnswer == true)
+            if let delivery = interaction.answerDeliveryState {
+                AnswerDeliveryRow(delivery: delivery)
+            }
         }
         .modifier(PreviewChrome(on: !inCell))
         .contentShape(.rect)
@@ -391,6 +400,7 @@ struct InteractionPanel: View {
     @State private var formPosition = ScrollPosition(edge: .top)
     /// The suggested rule's line under the form (#5802) while it is drawn: what of the card the form may not have.
     @State private var suggestionHeight: CGFloat = 0
+    @State private var deliveryHeight: CGFloat = 0
     /// The questions not answered yet in a question card of several (`QuestionsLeft`): the folded line says how many.
     @State private var questionsLeft: Int?
     /// The message the card is about, where the chat can find it (#9392): View in Chat goes there.
@@ -402,14 +412,18 @@ struct InteractionPanel: View {
     /// The card is the assistant's pager's (#12831): its fold and View in Chat collapse the pager.
     @Environment(\.cardDock) private var dock
 
+    private var delivery: AnswerDelivery? { interaction.answerDeliveryState }
+    private var answerLocked: Bool { delivery?.blocksAnswer == true }
+
     /// The form's cap while the keyboard is up (`cardFits`): the area less the card's header and margins; at least a tap
     /// target, so a sliver of a form never shows (a small iPhone with the shell's composer leaves the cards little more).
     private func cap(for available: CGFloat) -> CGFloat {
         guard available > 0, headerHeight > 0 else { return .infinity }
         let row = headerAway ? 0 : headerHeight + Theme.Space.m // the row and the gap under it
         let line = suggestionHeight > 0 ? suggestionHeight + Theme.Space.m : 0 // a suggested rule's line and its gap
+        let deliveryLine = delivery != nil ? deliveryHeight + Theme.Space.m : 0
         let top = grabber == nil ? Theme.Space.m : Theme.Space.l // the top margin, or the grabber's strip in its place
-        return max(available - row - line - top - Theme.Space.l, Theme.Size.tapTarget) // and the margins
+        return max(available - row - line - deliveryLine - top - Theme.Space.l, Theme.Size.tapTarget) // and the margins
     }
 
     private var fitsCap: CGFloat { cap(for: fits) }
@@ -479,6 +493,10 @@ struct InteractionPanel: View {
                     // no more than lets the whole card fit the cards' area: a card taller than it scrolled there too (#6605).
                     .frame(height: room > 0 ? min(formHeight == 0 ? room : formHeight, formCap) : nil)
                     .transition(.opacity)
+                }
+                if let delivery {
+                    AnswerDeliveryRow(delivery: delivery)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { deliveryHeight = $0 }
                 }
                 // A standing rule the hub suggests on a question a supervisor passed up (#5802); nothing otherwise.
                 RuleSuggestionLine(suggestion: interaction.suggestion,
@@ -550,13 +568,7 @@ struct InteractionPanel: View {
                     if skip.skipping { SendingMark() }
                     QuestionSkipButton(inHeader: true) { skip.action() }
                         .fixedSize()
-                        .disabled(skip.sending)
-                } else if !collapsed, noSkip != nil {
-                    // In the pager a card that can't be skipped says so: Skip greyed, the reason under the title (#12831).
-                    QuestionSkipButton(inHeader: true) {}
-                        .fixedSize()
-                        .disabled(true)
-                        .accessibilityIdentifier("question-skip-unavailable")
+                        .disabled(skip.sending || answerLocked)
                 }
                 if interaction.kind == .plan && !collapsed {
                     Button { showFullPlan = true } label: {
@@ -569,7 +581,7 @@ struct InteractionPanel: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("View plan full screen")
                 }
-                if interaction.toolName != "ask_user" {
+                if interaction.toolName != "ask_user" && interaction.noHandBack != true {
                     Menu {
                         Button { Task { await model.resolve(interaction, .dismissed) } } label: {
                             Label("Handle in Terminal on Computer", systemImage: Theme.Icon.machine)
@@ -582,6 +594,7 @@ struct InteractionPanel: View {
                             .contentShape(.rect)
                     }
                     .labelOnlyMenu() // just the ⋯, next to the fold ⌄
+                    .disabled(answerLocked)
                     .accessibilityIdentifier("interaction-menu")
                 }
                 // The fold, a button of its own (the whole row folds the card too): in a circle, so it reads as one.
@@ -635,9 +648,9 @@ struct InteractionPanel: View {
 
     static func noSkipReason(_ reason: QuestionDockLogic.NoSkip) -> String {
         switch reason {
-        case .terminal: String(localized: "This question was read off the terminal and can't be skipped yet. To leave it, tap Reply in Chat Instead.")
-        case .permission: String(localized: "This is a permission request and can't be skipped. To stop it running, tap Deny.")
-        case .plan: String(localized: "This is a plan approval and can't be skipped. To not go ahead, send it back.")
+        case .terminal: String(localized: "This request can't be skipped here. Choose Reply in Chat to answer it.")
+        case .permission: String(localized: "This request can't be skipped. Choose Deny to stop it.")
+        case .plan: String(localized: "This is a plan approval. Send it back to stop it from going ahead.")
         }
     }
 
@@ -653,7 +666,7 @@ struct InteractionPanel: View {
         if !interaction.answerableHere {
             SupervisorHeldNote()
         } else {
-            answerForm
+            answerForm.disabled(answerLocked)
         }
     }
 
@@ -764,8 +777,9 @@ struct QuestionForm: View {
     private var questions: [Question] { interaction.questions ?? [] }
     private var stepped: Bool { QuestionSteps.enabled(questions) }
     /// Its answer is on the way (#6279): this form sent it a moment ago, or the model says so (the card was drawn again).
-    private var isSending: Bool { sending || model.answerProgress(interaction.uid) == .sending }
-    private var failure: String? { model.answerFailure(interaction.uid) }
+    private var isSending: Bool { !answerLocked && (sending || model.answerProgress(interaction.uid) == .sending) }
+    private var answerLocked: Bool { interaction.answerDeliveryState?.blocksAnswer == true }
+    private var failure: String? { answerLocked ? nil : model.answerFailure(interaction.uid) }
     /// Skip cancels the question: nothing a stopped Agent's work card sends (`cardLocalOnly`).
     private var canSkip: Bool { interaction.canCancel == true && !localOnly }
     @Environment(\.cardHeaderTakesSkip) private var headerTakesSkip
@@ -812,6 +826,12 @@ struct QuestionForm: View {
             }
         }
         .deliberateTap($dragged)
+        .onChange(of: answerLocked) { _, locked in
+            if locked {
+                pendingStep?.cancel()
+                otherFocused = false
+            }
+        }
         .preference(key: QuestionsLeft.self, value: questions.filter { answer($0) == nil }.count)
         .preference(key: HeaderSkipKey.self,
                     value: skipInHeader ? HeaderSkip(id: interaction.uid, sending: isSending, skipping: skipping) { skip() } : nil)
@@ -969,7 +989,7 @@ struct QuestionForm: View {
         .padding(.vertical, Theme.Space.m)
         .contentShape(.rect)
         .onTapGesture {
-            guard !writing else { return }
+            guard !writing, !answerLocked else { return }
             withAnimation(Theme.Motion.standard) { writing = true }
             otherFocused = true
         }
@@ -1103,7 +1123,7 @@ struct QuestionForm: View {
     }
 
     private func send() {
-        guard !isSending else { return } // a second tap sends nothing
+        guard !isSending, !answerLocked else { return } // a second tap sends nothing
         var answers: [String: String] = [:]
         for q in questions { answers[q.question] = answer(q) }
         let resolution = Resolution(answers: answers)
@@ -1122,7 +1142,7 @@ struct QuestionForm: View {
 
     /// Close only the question. Its options and typed answers stay here if the request fails.
     private func skip() {
-        guard canSkip, !isSending else { return }
+        guard canSkip, !isSending, !answerLocked else { return }
         sending = true
         skipping = true
         otherFocused = false
@@ -1152,6 +1172,28 @@ struct SendingMark: View {
             Text("Sending…").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// What the hub says about delivery while it still holds the question (#18270).
+private struct AnswerDeliveryRow: View {
+    var delivery: AnswerDelivery
+
+    var body: some View {
+        Text(message)
+            .font(Theme.Font.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("answer-delivery")
+    }
+
+    private var message: LocalizedStringKey {
+        switch delivery {
+        case .queued: "The answer is queued. It will be delivered when the Agent is idle."
+        case .unconfirmed: "Codex did not confirm the answer. Check the conversation or terminal before trying again."
+        case .inputDraft: "The terminal has a draft. Send or clear it there, then submit your answer again."
+        case .dialogOpen: "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
+        }
     }
 }
 
@@ -1203,8 +1245,9 @@ struct PlanForm: View {
 
     @ViewBuilder private var answers: some View {
         if rejecting {
-            // The card's own agent: a runtime's plan (DSH…) names it, as AgentPermissionForm does; nil is Claude Code.
-            TextField(String(localized: "Tell \(agentName ?? "Claude") what to change…"), text: $feedback, axis: .vertical)
+            // The card's own agent: a runtime's plan (DSH…) names it, as AgentPermissionForm does; the default is nil.
+            TextField(agentName.map { String(localized: "Tell \($0) what to change…") }
+                      ?? String(localized: "Tell the agent what to change…"), text: $feedback, axis: .vertical)
                 .lineLimit(2...6)
                 .padding(Theme.Space.m)
                 .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
@@ -1419,8 +1462,8 @@ struct AgentPermissionForm: View {
             Button {
                 Task { await model.resolve(interaction, Resolution(allow: true, always: true)) }
             } label: {
-                if let always = interaction.alwaysLabel, !always.isEmpty {
-                    Text("Always Approve · \(always)").lineLimit(1).minimumScaleFactor(0.8)
+                if let always = interaction.alwaysLabel, !always.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("Always Approve · \(always)").lineLimit(2).minimumScaleFactor(0.8)
                 } else {
                     Text("Always Approve").lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -1428,6 +1471,13 @@ struct AgentPermissionForm: View {
             .font(Theme.Font.caption)
             .frame(maxWidth: .infinity)
             .accessibilityIdentifier("codex-always")
+            if (interaction.alwaysLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let scope = interaction.alwaysScopeDetail {
+                Text(scope)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         reasonRow
     }
@@ -1473,6 +1523,101 @@ struct AgentPermissionForm: View {
     }
 }
 
+/// Shared resolution builder, bottom links, and raw-terminal fallback shared by `ScreenForm` and `BUIScreenForm`.
+private enum ScreenDialogResolution {
+    static func answer(_ opt: ScreenParser.Dialog.Option, hasDialog: Bool, text: String? = nil) -> Resolution {
+        if hasDialog { return Resolution(text: text, option: opt.key) }
+        if let text { return Resolution(keys: ["enter"], text: text, preKeys: [opt.key]) }
+        return Resolution(keys: [opt.key])
+    }
+}
+
+private struct ScreenOtherWaysBar: View {
+    var dialog: ScreenParser.Dialog
+    var stepping: Bool
+    var showCancel: Bool
+    @Binding var showTerminal: Bool
+    var sendOption: (ScreenParser.Dialog.Option) -> Void
+
+    var body: some View {
+        // A row; at the largest text sizes, where it has no room, one under another, each still on one line.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Space.l) {
+                otherWays
+                Spacer(minLength: 0)
+                viewTerminal
+            }
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                otherWays
+                viewTerminal
+            }
+        }
+        .font(Theme.Font.captionMedium)
+        .buttonStyle(.plain)
+        .foregroundStyle(Theme.accent)
+    }
+
+    @ViewBuilder private var otherWays: some View {
+        if let chat = dialog.options.first(where: { $0.kind == .chat }) {
+            Button { sendOption(chat) } label: {
+                Label("Reply in Chat Instead", systemImage: "bubble.left").lineLimit(1).minimumScaleFactor(0.8)
+                    .tapTargetOutset() // hit like a finger-sized row, laid out as a line (#5392)
+            }
+        }
+        if stepping, dialog.review, showCancel, let cancel = dialog.options.dropFirst().first {
+            Button { sendOption(cancel) } label: {
+                Text("Cancel").lineLimit(1).minimumScaleFactor(0.8).tapTargetOutset()
+            }
+            .accessibilityIdentifier("screen-review-cancel")
+        }
+    }
+
+    private var viewTerminal: some View {
+        Button { Haptics.tap(); showTerminal = true } label: {
+            Label("View Terminal", systemImage: Theme.Icon.terminal).lineLimit(1).minimumScaleFactor(0.8)
+                .tapTargetOutset()
+        }
+        .accessibilityIdentifier("screen-card-terminal")
+    }
+}
+
+/// The raw screen, its keys, and a single-line input for prompts the dialog parser did not recognize.
+private struct ScreenTerminalFallback: View {
+    @Environment(AppModel.self) private var model
+    var interaction: Interaction
+    var screen: String
+    @State private var text = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            TerminalText(text: screen, maxLines: 18)
+                .frame(maxHeight: 220)
+            TerminalKeyBar { keys in Task { await model.resolve(interaction, Resolution(keys: keys)) } }
+            HStack {
+                Group {
+                    if interaction.secret == true {
+                        // A password the terminal asks for (sudo, ssh): typed once, never offered to the system's passwords.
+                        SecretField(String(localized: "Enter password (not saved)"), filled: String(localized: "Filled in, tap Send"), text: $text, identifier: "terminal.secret")
+                    } else {
+                        TextField(String(localized: "Type text to send to the terminal"), text: $text)
+                    }
+                }
+                .textFieldStyle(.plain)
+                .padding(Theme.Space.m)
+                .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+                Button {
+                    let t = text
+                    text = ""
+                    Task { await model.resolve(interaction, Resolution(keys: ["enter"], text: t)) }
+                } label: { ThemedIcon(Theme.Icon.enter) }
+                    .themedButton(prominent: true)
+                    .disabled(text.isEmpty)
+                    .accessibilityIdentifier("terminal.send")
+            }
+        }
+    }
+}
+
 /// The terminal waiting on a choice (AskUserQuestion that bypassed the hook, a permission prompt…). The dialog is read
 /// off the screen and laid out like a question: header, question, numbered options with their descriptions, "Other answer…"
 /// for "Type something." The raw terminal and its keys stay one tap away; a screen with no dialog shows them directly.
@@ -1501,7 +1646,7 @@ struct ScreenForm: View {
         if let d = interaction.screenDialog {
             dialog(d, screen: screen)
         } else {
-            VStack(alignment: .leading, spacing: Theme.Space.m) { terminal(screen) }
+            ScreenTerminalFallback(interaction: interaction, screen: screen)
         }
     }
 
@@ -1529,21 +1674,9 @@ struct ScreenForm: View {
                 if pinned { choices(d, step: step) }
                 footer(d, stepping: stepping, step: step, moving: moving)
             }
-            // A row; at the largest text sizes, where it has no room, one under another, each still on one line.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Theme.Space.l) {
-                    otherWays(d, stepping: stepping)
-                    Spacer(minLength: 0)
-                    viewTerminal
-                }
-                VStack(alignment: .leading, spacing: Theme.Space.s) {
-                    otherWays(d, stepping: stepping)
-                    viewTerminal
-                }
+            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, showTerminal: $showTerminal) { opt in
+                send(opt.key, answer(opt))
             }
-            .font(Theme.Font.captionMedium)
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.accent)
         }
     }
 
@@ -1553,31 +1686,6 @@ struct ScreenForm: View {
         if d.allowDeny != nil { return true }
         let choices = d.options.filter { $0.kind != .chat }
         return !d.multi && choices.count <= 4 && choices.allSatisfy { $0.detail == nil }
-    }
-
-    /// Answering some other way: in the chat, or (on the review) Cancel.
-    @ViewBuilder private func otherWays(_ d: ScreenParser.Dialog, stepping: Bool) -> some View {
-        if let chat = d.options.first(where: { $0.kind == .chat }) {
-            Button { send(chat.key, answer(chat)) } label: {
-                Label("Reply in Chat Instead", systemImage: "bubble.left").lineLimit(1).minimumScaleFactor(0.8)
-                    .tapTargetOutset() // hit like a finger-sized row, laid out as a line (#5392)
-            }
-        }
-        if stepping, d.review, holding == nil, let cancel = d.options.dropFirst().first {
-            Button { send(cancel.key, answer(cancel)) } label: {
-                Text("Cancel").lineLimit(1).minimumScaleFactor(0.8).tapTargetOutset()
-            }
-                .accessibilityIdentifier("screen-review-cancel")
-        }
-    }
-
-    /// The whole live terminal of that session, the one Terminal opens in its chat (#563): its keys, its scrolling.
-    private var viewTerminal: some View {
-        Button { Haptics.tap(); showTerminal = true } label: {
-            Label("View Terminal", systemImage: Theme.Icon.terminal).lineLimit(1).minimumScaleFactor(0.8)
-                .tapTargetOutset()
-        }
-        .accessibilityIdentifier("screen-card-terminal")
     }
 
     /// The question. A command's permission prompt (#5266) says what is asked in plain words; a terminal's words under
@@ -1920,39 +2028,9 @@ struct ScreenForm: View {
         }
     }
 
-    /// The raw screen, its keys and a line of text: for anything the dialog reading did not catch.
-    @ViewBuilder private func terminal(_ screen: String) -> some View {
-        TerminalText(text: screen, maxLines: 18)
-            .frame(maxHeight: 220)
-        TerminalKeyBar { keys in Task { await model.resolve(interaction, Resolution(keys: keys)) } }
-        HStack {
-            Group {
-                if interaction.secret == true {
-                    // A password the terminal asks for (sudo, ssh): typed once, never offered to the system's passwords.
-                    SecretField(String(localized: "Enter password (not saved)"), filled: String(localized: "Filled in, tap Send"), text: $text, identifier: "terminal.secret")
-                } else {
-                    TextField(String(localized: "Type text to send to the terminal"), text: $text)
-                }
-            }
-            .textFieldStyle(.plain)
-            .padding(Theme.Space.m)
-            .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-            Button {
-                let t = text
-                text = ""
-                Task { await model.resolve(interaction, Resolution(keys: ["enter"], text: t)) }
-            } label: { ThemedIcon(Theme.Icon.enter) }
-                .themedButton(prominent: true)
-                .disabled(text.isEmpty)
-                .accessibilityIdentifier("terminal.send")
-        }
-    }
-
     /// The answer for an option: by its key when the hub read the dialog (it checks the screen first), else the keys.
     private func answer(_ opt: ScreenParser.Dialog.Option, text: String? = nil) -> Resolution {
-        if interaction.dialog != nil { return Resolution(text: text, option: opt.key) }
-        if let text { return Resolution(keys: ["enter"], text: text, preKeys: [opt.key]) }
-        return Resolution(keys: [opt.key])
+        ScreenDialogResolution.answer(opt, hasDialog: interaction.dialog != nil, text: text)
     }
 
     private func send(_ key: String, _ r: Resolution) {
@@ -2185,8 +2263,14 @@ struct BUIQuestionForm: View {
 
     private var questions: [Question] { interaction.questions ?? [] }
     /// Its answer is on the way (#6279): sent from this form, or the model says so.
-    private var isSending: Bool { sending || model.answerProgress(interaction.uid) == .sending }
-    private var failure: String? { model.answerFailure(interaction.uid) }
+    private var isSending: Bool { !answerLocked && (sending || model.answerProgress(interaction.uid) == .sending) }
+    private var answerLocked: Bool { interaction.answerDeliveryState?.blocksAnswer == true }
+    private var failure: String? { answerLocked ? nil : model.answerFailure(interaction.uid) }
+    private var cardOptions: ApprovalCardOptions {
+        var options = ApprovalCardOptions.panel(sending: isSending, maxHeight: cardCap, rejectsDraggedPicks: true)
+        options.keepsQuestions = interaction.canQueueAnswer == true || interaction.answerDeliveryState != nil
+        return options
+    }
     /// Skip cancels the question: nothing a stopped Agent's work card sends (`cardLocalOnly`).
     private var canSkip: Bool { interaction.canCancel == true && !localOnly }
     private var skipCard: ((ApprovalAnswers) -> Void)? {
@@ -2251,6 +2335,7 @@ struct BUIQuestionForm: View {
         } else {
             let picks = Delegated.recommendedLabels(questions, interaction.delegate?.recommend)
             let submit: (ApprovalAnswers) -> Void = { answers in
+                guard !answerLocked else { return }
                 Haptics.tap()
                 if QuestionSteps.enabled(questions) { // the review first
                     withAnimation(Theme.Motion.standard) { held = answers; kept = answers }
@@ -2266,7 +2351,7 @@ struct BUIQuestionForm: View {
                              continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
                              customPlaceholder: String(localized: "Other answer…"),
                              sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
-                             options: .panel(sending: isSending, maxHeight: cardCap, rejectsDraggedPicks: true),
+                             options: cardOptions,
                              onSubmit: submit) { qIndex in
                     if questions.indices.contains(qIndex) {
                         InteractionMarkdown(text: questions[qIndex].question)
@@ -2280,7 +2365,7 @@ struct BUIQuestionForm: View {
                              continueLabel: String(localized: "Next [Interaction Views f82c68]"), sendLabel: isSending ? String(localized: "Sending…") : String(localized: "Submit"),
                              customPlaceholder: String(localized: "Other answer…"),
                              sentMessage: isSending ? String(localized: "Sending…") : String(localized: "Sent"),
-                             options: .panel(sending: isSending, maxHeight: cardCap, rejectsDraggedPicks: true),
+                             options: cardOptions,
                              onSkip: skipCard, onSubmit: submit)
                 .id(round)
             }
@@ -2295,7 +2380,7 @@ struct BUIQuestionForm: View {
     }
 
     private func send(_ answers: ApprovalAnswers) {
-        guard !isSending else { return } // a second tap sends nothing
+        guard !isSending, !answerLocked else { return } // a second tap sends nothing
         let resolution = Resolution(answers: Self.answers(answers, questions))
         // Answers held for the review while the Agent could answer, sent after it stopped: only put-off answers go
         // (#6839); back to the questions, whose other choices are now off.
@@ -2313,7 +2398,7 @@ struct BUIQuestionForm: View {
 
     /// Keep the card's current answers for a rebuild if closing it fails.
     private func skip(_ answers: ApprovalAnswers) {
-        guard canSkip, !isSending else { return }
+        guard canSkip, !isSending, !answerLocked else { return }
         kept = answers
         sending = true
         Task {
@@ -2441,8 +2526,7 @@ struct BUIPermissionForm: View {
         if interaction.agentName != nil {
             var c = [ApprovalQuestion.Choice(String(localized: "Approve [Interaction Views 905819]"))]
             if interaction.offersAlways {
-                let always = interaction.alwaysLabel.flatMap { $0.isEmpty ? nil : $0 }
-                c.append(ApprovalQuestion.Choice(String(localized: "Always Approve"), detail: always))
+                c.append(ApprovalQuestion.Choice(String(localized: "Always Approve"), detail: interaction.alwaysScopeDetail))
             }
             c.append(ApprovalQuestion.Choice(String(localized: "Deny")))
             return c
@@ -2537,7 +2621,6 @@ extension View {
 struct BUIScreenForm: View {
     @Environment(AppModel.self) private var model
     var interaction: Interaction
-    @State private var text = ""
     @State private var sending: String?
     @State private var showTerminal = false
     /// The last multi-select answer of several questions, held for the review shown before it goes (#2970).
@@ -2548,7 +2631,7 @@ struct BUIScreenForm: View {
         if let d = interaction.screenDialog {
             dialog(d, screen: screen).terminalCover($showTerminal, for: interaction)
         } else {
-            VStack(alignment: .leading, spacing: Theme.Space.m) { terminal(screen) }
+            ScreenTerminalFallback(interaction: interaction, screen: screen)
         }
     }
 
@@ -2578,7 +2661,9 @@ struct BUIScreenForm: View {
                     steps(d, step)
                 }
             }
-            bottomRow(d, stepping: stepping)
+            ScreenOtherWaysBar(dialog: d, stepping: stepping, showCancel: holding == nil, showTerminal: $showTerminal) { opt in
+                send(opt.key, answer(opt))
+            }
         }
     }
 
@@ -2689,82 +2774,9 @@ struct BUIScreenForm: View {
         }
     }
 
-    private func bottomRow(_ d: ScreenParser.Dialog, stepping: Bool) -> some View {
-            // A row; at the largest text sizes, where it has no room, one under another, each still on one line.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Theme.Space.l) {
-                    otherWays(d, stepping: stepping)
-                    Spacer(minLength: 0)
-                    viewTerminal
-                }
-                VStack(alignment: .leading, spacing: Theme.Space.s) {
-                    otherWays(d, stepping: stepping)
-                    viewTerminal
-                }
-            }
-            .font(Theme.Font.captionMedium)
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.accent)
-    }
-
-    /// Answering some other way: in the chat, or (on the review) Cancel.
-    @ViewBuilder private func otherWays(_ d: ScreenParser.Dialog, stepping: Bool) -> some View {
-        if let chat = d.options.first(where: { $0.kind == .chat }) {
-            Button { send(chat.key, answer(chat)) } label: {
-                Label("Reply in Chat Instead", systemImage: "bubble.left").lineLimit(1).minimumScaleFactor(0.8)
-                    .tapTargetOutset() // hit like a finger-sized row, laid out as a line (#5392)
-            }
-        }
-        if stepping, d.review, holding == nil, let cancel = d.options.dropFirst().first {
-            Button { send(cancel.key, answer(cancel)) } label: {
-                Text("Cancel").lineLimit(1).minimumScaleFactor(0.8).tapTargetOutset()
-            }
-                .accessibilityIdentifier("screen-review-cancel")
-        }
-    }
-
-    /// The whole live terminal of that session, the one Terminal opens in its chat (#563): its keys, its scrolling.
-    private var viewTerminal: some View {
-        Button { Haptics.tap(); showTerminal = true } label: {
-            Label("View Terminal", systemImage: Theme.Icon.terminal).lineLimit(1).minimumScaleFactor(0.8)
-                .tapTargetOutset()
-        }
-        .accessibilityIdentifier("screen-card-terminal")
-    }
-
-    /// The raw screen, its keys and a line of text: for anything the dialog reading did not catch.
-    @ViewBuilder private func terminal(_ screen: String) -> some View {
-        TerminalText(text: screen, maxLines: 18)
-            .frame(maxHeight: 220)
-        TerminalKeyBar { keys in Task { await model.resolve(interaction, Resolution(keys: keys)) } }
-        HStack {
-            Group {
-                if interaction.secret == true {
-                    // A password the terminal asks for (sudo, ssh): typed once, never offered to the system's passwords.
-                    SecretField(String(localized: "Enter password (not saved)"), filled: String(localized: "Filled in, tap Send"), text: $text, identifier: "terminal.secret")
-                } else {
-                    TextField(String(localized: "Type text to send to the terminal"), text: $text)
-                }
-            }
-            .textFieldStyle(.plain)
-            .padding(Theme.Space.m)
-            .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-            Button {
-                let t = text
-                text = ""
-                Task { await model.resolve(interaction, Resolution(keys: ["enter"], text: t)) }
-            } label: { ThemedIcon(Theme.Icon.enter) }
-                .themedButton(prominent: true)
-                .disabled(text.isEmpty)
-                .accessibilityIdentifier("terminal.send")
-        }
-    }
-
     /// The answer for an option: by its key when the hub read the dialog (it checks the screen first), else the keys.
     private func answer(_ opt: ScreenParser.Dialog.Option, text: String? = nil) -> Resolution {
-        if interaction.dialog != nil { return Resolution(text: text, option: opt.key) }
-        if let text { return Resolution(keys: ["enter"], text: text, preKeys: [opt.key]) }
-        return Resolution(keys: [opt.key])
+        ScreenDialogResolution.answer(opt, hasDialog: interaction.dialog != nil, text: text)
     }
 
     private func send(_ key: String, _ r: Resolution) {

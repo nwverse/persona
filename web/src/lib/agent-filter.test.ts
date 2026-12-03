@@ -22,7 +22,7 @@ describe("快速筛选（iOS AgentFilter）", () => {
   it("屏蔽的需要你仍算，屏蔽的未读 / 工作中不算", () => {
     const all = [session("needs", "needs_you"), session("muted-needs", "needs_you"), session("unread", "unread"), session("muted-unread", "unread"),
       session("working", "working"), session("muted-working", "working"), session("space-muted", "working", { space_name: "安静" }), session("idle", "idle")];
-    expect(filterCounts(all, muted)).toEqual({ needs: 2, unread: 1, working: 1, bg_waiting: 0, feishu: 0, terminal: 0 });
+    expect(filterCounts(all, muted)).toEqual({ needs: 2, unread: 1, working: 1, bg_waiting: 0, feishu: 0, terminal: 0, agent_introduced_unread: 0 });
     expect(all.filter((s) => matchesFilter(s, "all", muted))).toHaveLength(all.length);
     expect(ids(all.filter((s) => matchesFilter(s, "working", muted)))).toEqual(["working"]);
   });
@@ -31,13 +31,16 @@ describe("快速筛选（iOS AgentFilter）", () => {
     expect(shownFilters("all", { needs: 0, unread: 2, working: 0, bg_waiting: 0, feishu: 0, terminal: 0 })).toEqual(["all", "unread"]);
     expect(shownFilters("needs", { needs: 0, unread: 0, working: 1, bg_waiting: 0, feishu: 0, terminal: 0 })).toEqual(["all", "needs", "working"]);
     expect(shownFilters("all", { needs: 0, unread: 0, working: 0, bg_waiting: 0, feishu: 0, terminal: 0 })).toEqual(["all"]);
+    // In a tab is not offered however many Agents run in tabs; one chosen before stays while chosen
+    expect(shownFilters("all", { needs: 1, unread: 0, working: 0, bg_waiting: 0, feishu: 0, terminal: 96 })).toEqual(["all", "needs"]);
+    expect(shownFilters("terminal", { needs: 1, unread: 0, working: 0, bg_waiting: 0, feishu: 0, terminal: 96 })).toEqual(["all", "needs", "terminal"]);
   });
 
   it("waiting in the background has its own chip and leaves Working (#6045)", () => {
     const all = [session("busy", "working"), session("sleeping", "working", { background_waiting: true }), session("muted-sleeping", "working", { background_waiting: true }),
       session("idle-flag", "idle", { background_waiting: true })];
     const mutes: AgentMutes = { ...muted, sessions: [...muted.sessions, "m/muted-sleeping"] };
-    expect(filterCounts(all, mutes)).toEqual({ needs: 0, unread: 0, working: 1, bg_waiting: 1, feishu: 0, terminal: 0 });
+    expect(filterCounts(all, mutes)).toEqual({ needs: 0, unread: 0, working: 1, bg_waiting: 1, feishu: 0, terminal: 0, agent_introduced_unread: 0 });
     expect(ids(all.filter((s) => matchesFilter(s, "working", mutes)))).toEqual(["busy"]);
     expect(ids(all.filter((s) => matchesFilter(s, "bg_waiting", mutes)))).toEqual(["sleeping"]);
     expect(shownFilters("all", filterCounts(all, mutes))).toEqual(["all", "working", "bg_waiting"]);
@@ -52,6 +55,24 @@ describe("快速筛选（iOS AgentFilter）", () => {
     expect(ids(applyFilter(after, "unread", none, new Set()))).toEqual(["b", "d"]);
     expect(applyFilter(after, "all", none, new Set())).toBe(after);
     expect(matchingKeys(after, "all", none).size).toBe(0);
+  });
+
+  it("counts exactly the Agents listed by In a tab when tab associations change", () => {
+    const herdr = session("herdr", "idle", { pane_id: "w1:p1" });
+    const orca = session("orca", "working", { pane_id: "orca:w2:p1" });
+    const desktop = session("desktop", "idle", { space_kind: "codex_app", pane_id: "w1:p2" });
+    const lark = session("lark", "idle", { pane_id: "botmux:group/topic" });
+    const unbound = session("unbound", "working");
+    const before = [herdr, orca, desktop, lark, unbound];
+    const kept = matchingKeys(before, "terminal", none);
+    expect(ids(applyFilter(before, "terminal", none, kept))).toEqual(["herdr", "orca"]);
+    expect(filterCounts(before, none).terminal).toBe(2);
+
+    const after = [{ ...herdr, pane_id: undefined }, { ...orca, state: "offline" as const }, desktop, lark, unbound,
+      session("new", "needs_you", { pane_id: "w1:p3" })];
+    const shown = applyFilter(after, "terminal", none, kept);
+    expect(ids(shown)).toEqual(["new"]);
+    expect(filterCounts(after, none).terminal).toBe(shown.length);
   });
 
   it("全部标为已读只标完成未看的", () => {

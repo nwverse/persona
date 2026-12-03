@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 // The row above the assistant's composer on iPhone, iPad and Mac (#3393, docs/assistant/unified-entry.md "Needs you and In
@@ -100,12 +101,13 @@ nonisolated enum AssistantEntries {
         var finished: [Finished] = []
         /// To-do IDs with no Agent up whose dispatch is still in flight (#7552). Their status and open rank stay notStarted.
         var starting: Set<String> = []
+        var placementWaits: [String: String] = [:]
     }
 
     /// A task's status, failed too when only its plan says the start failed (a hub from before #1077): the web's
     /// `entryStatus` over `todoStatus`.
-    static func status(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, plans: [String: TaskPlan]) -> Status {
-        let st = todoStatus(todo, lookup: lookup)
+    static func status(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, plans: [String: TaskPlan], view: TodoSummary? = nil) -> Status {
+        let st = todoStatus(todo, lookup: lookup, view: view)
         guard st == .notStarted, todo.agents.isEmpty, let plan = todo.planID.flatMap({ plans[$0] }),
               let error = plan.tasks.first(where: { $0.todoID == todo.id })?.error, !error.isEmpty else { return st }
         return .failed
@@ -122,26 +124,41 @@ nonisolated enum AssistantEntries {
         }
     }
 
-    static func todoStatus(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?) -> Status {
+    static func todoStatus(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, view: TodoSummary? = nil) -> Status {
         if todo.failedToStart { return .failed }
         if todo.doneAt != nil { return .done }
         let active = todo.activeAgents
-        if active.isEmpty { return .notStarted }
+        if active.isEmpty {
+            if !todo.isCancelled, let step = view?.activeStepTaskState {
+                return step == .working ? .working : .waiting
+            }
+            return .notStarted
+        }
         var interrupted = false, limit = false, unread = false, working = false, waiting = false
         for a in active {
             if let e = a.startError, !e.isEmpty { continue } // a failed start counts as stopped
-            let s = lookup?(a.machineID, a.sessionID)
-            let st = s?.state ?? .offline
-            if st == .needsYou { return .needsYou }
-            let stopped = st == .unread || st == .idle
-            let error = !(s?.turnError ?? "").isEmpty
-            if error, s?.turnErrorKind == "usage_limit", stopped { limit = true }
-            else if error, stopped, TurnErrorReason.invalid(s) { interrupted = true }
-            else if active.count > 1, st != .working, s?.waitsToBeWoken == true { waiting = true }
-            else if error, stopped { interrupted = true }
-            else if st == .unread { unread = true }
-            else if s?.waitsToBeWoken == true { waiting = true }
-            else if st == .working || s?.starting == true { working = true }
+            // Where each Agent stands is its five-phase view (`Session.agentView`): an error stops the task, a usage
+            // limit says so, a finished turn nobody saw is unread.
+            guard let s = lookup?(a.machineID, a.sessionID) else { continue }
+            let view = s.agentView
+            switch view.phase {
+            case .needsYou: return .needsYou
+            case .error:
+                // A usage limit says so; an invalid turn stops the task; a replacement of several that will be woken
+                // again only waits (a transient error).
+                if case .usageLimit = view.reason { limit = true }
+                else if TurnErrorReason.invalid(s) { interrupted = true }
+                else if active.count > 1, s.waitsToBeWoken { waiting = true }
+                else { interrupted = true }
+            case .working:
+                if s.waitsToBeWoken { waiting = true } else { working = true }
+            case .done:
+                if active.count > 1, s.waitsToBeWoken { waiting = true }
+                else if view.isUnseen { unread = true }
+                else if s.waitsToBeWoken { waiting = true }
+            case .idle, .unknown:
+                if s.waitsToBeWoken { waiting = true } else if s.starting == true { working = true }
+            }
         }
         if interrupted, !working, !waiting, todo.supervision?.state != "parked" { return .interrupted }
         if limit { return .usageLimit }
@@ -247,6 +264,7 @@ nonisolated enum AssistantEntries {
     @MainActor static func split(conversation: String, main: String?, group: String = "", todos: [TodoItem], sessions: [Session],
                                  interactions: [Interaction], plans: [String: TaskPlan], feed: [FeedItem], now: Date = .now,
                                  restored: [String: Date] = [:], going: [DockAgent]? = nil,
+                                 views: [String: TodoSummary] = [:],
                                  messageWaits: (FeedItem) -> Bool = AssistantEntries.messageWaits,
                                  decisionHidden: (TodoItem) -> Bool = { _ in false }, directUserOnly: Bool = false) -> Result {
         let lookup = TodosLogic.makeSessionLookup(sessions)
@@ -292,6 +310,14 @@ nonisolated enum AssistantEntries {
             }
         }
 
+        var placementWaits: [String: String] = [:]
+        for plan in plans.values where plan.state == .started {
+            for task in plan.tasks {
+                guard let id = task.todoID, let todo = byID[id], todo.doneAt == nil, todo.planID == nil || todo.planID == plan.id,
+                      let reason = task.placementWait, !reason.isEmpty else { continue }
+                placementWaits[id] = reason
+            }
+        }
         typealias Ranked = (row: Row, rank: Double, at: Date)
         /// The agents of the tasks listed as rows: folded into them, never rows of their own, whoever made the to-do.
         var folded = Set<String>()
@@ -300,15 +326,20 @@ nonisolated enum AssistantEntries {
         var starting: Set<String> = []
         // failed starts whose work finished in a related to-do: closed, as the To-dos page has them (#3713)
         let superseded = TodoTriageLogic.supersededFailedStarts(todos)
+        let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
         for todo in todos {
             guard let when = at[todo.id] else { continue }
             let active = todo.doneAt != nil ? [] : todo.activeAgents
             let own = active.filter { home[pair($0.machineID, $0.sessionID)] == todo.id }
-            let all = Self.status(todo, lookup: lookup, plans: plans)
+            let all = Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
             // what the task waits on the user for is its own Agents' (an Agent another task holds asks there)
             var mine = todo
             mine.agents = own
-            let status = own.count < active.count ? withNeeds(all, own: todoStatus(mine, lookup: lookup)) : all
+            let liveStatus = own.count < active.count ? withNeeds(all, own: todoStatus(mine, lookup: lookup, view: views[todo.id])) : all
+            var status: Status = liveStatus == .notStarted && placementWaits[todo.id] != nil ? .waiting : liveStatus
+            if status == .notStarted, !todo.isDone, !todo.isCancelled, let rolled = activeSubtasks[todo.id] {
+                status = rolled == .working ? .working : .waiting
+            }
             if status == .notStarted && Self.startInFlight(todo, plans: plans) { starting.insert(todo.id) }
             // a card the task's supervising conversation holds (delegating) is that conversation's until it passes it up
             let routed = own.flatMap { asksOf[pair($0.machineID, $0.sessionID)] ?? [] }
@@ -320,7 +351,7 @@ nonisolated enum AssistantEntries {
             let row = Row.task(id: todo.id, status: status, agents: active.count)
             let listed = { folded.formUnion(active.map { pair($0.machineID, $0.sessionID) }) }
             let triage = TodoTriageLogic.triage(todo, lookup: lookup, now: now, restoredAt: restored[todo.id],
-                                                superseded: superseded.contains(todo.id))
+                                                superseded: superseded.contains(todo.id), view: views[todo.id])
             let bucket = TodoTriageLogic.bucket(todo, triage)
             // First keep the legacy slot. Direct-user filtering removes rows from Needs You only; it never moves an
             // excluded permission, retry, failed start or supervisor review into In Progress.
@@ -344,7 +375,7 @@ nonisolated enum AssistantEntries {
                 listed()
             }
             // its supervisor's review is under way (not the owner's yet): in progress, whatever the To-dos page files it under
-            else if bucket == .open || supervisorReviewing(todo, now: now) { open.append((row, rank(todo, status), when)); listed() }
+            else if bucket == .open || supervisorReviewing(todo, now: now) || (!todo.isDone && !todo.isCancelled && activeSubtasks[todo.id] != nil) { open.append((row, rank(todo, status), when)); listed() }
             else if bucket == .shelved { shelved.append((row, rank(todo, status), when)); listed() }
             // finished work handed out by a conversation, for a day after it finished, seen or not (#10922); a failed start
             // that a related to-do finished is history, not news
@@ -396,7 +427,7 @@ nonisolated enum AssistantEntries {
                       shelved: stable(shelved, newest).map(\.row),
                       // newest finished first; the same moment by id, so every client lists them in one order (the web's)
                       finished: finished.sorted { a, b in a.at != b.at ? a.at > b.at : a.row.id < b.row.id },
-                      starting: starting)
+                      starting: starting, placementWaits: placementWaits)
     }
 }
 
@@ -434,6 +465,7 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     var running: [Row] = []
     /// The not-started to-dos whose dispatch is still in flight; computed with the split, not again in each row's body.
     var starting: Set<String> = []
+    var placementWaits: [String: String] = [:]
     /// Folded under In Progress, not counted.
     var shelved: [AssistantEntries.Row] = []
     /// The Finished tray's rows, newest finished first (`AssistantEntries.Result.finished`).
@@ -448,6 +480,7 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         needsYou = asks.map(Row.ask) + entries.needsYou.map(Row.entry)
         running = entries.running.map(Row.entry)
         starting = entries.starting
+        placementWaits = entries.placementWaits
         shelved = entries.shelved
         finished = entries.finished
     }
@@ -687,8 +720,9 @@ struct AssistantActionBar: View {
         let entries = AssistantEntries.split(
             conversation: conversation, main: model.assistantMain?.sessionID, group: model.hub?.group ?? "", todos: todos,
             sessions: todos.filter { $0.doneAt == nil || $0.failedToStart }.flatMap { store.sessions($0) },
-            interactions: model.pendingInteractions, plans: store.plans,
+            interactions: model.aggregatePendingInteractions, plans: store.plans,
             feed: store.feed(conversation), restored: TodoRestores.load(), going: model.goingAgents,
+            views: TodoStore.shared.views,
             // the hub's fields, the inbox's word on the item, and Later
             messageWaits: { item in
                 guard item.kind == .message, let id = item.ref, !store.isLater(item) else { return false }
@@ -806,12 +840,12 @@ struct AssistantActionBar: View {
                                         .accessibilityAddTraits(.isHeader)
                                         .accessibilityIdentifier("action-tray.group")
                                 }
-                                ForEach(group.rows) { row($0, starting: content.starting) }
+                                ForEach(group.rows) { row($0, starting: content.starting, placementWaits: content.placementWaits) }
                             }
                         } else if tray == .finished {
                             ForEach(content.finished) { finishedRow($0) }
                         } else {
-                            ForEach(rows) { row($0, starting: content.starting) }
+                            ForEach(rows) { row($0, starting: content.starting, placementWaits: content.placementWaits) }
                         }
                         if tray == .running, !content.shelved.isEmpty { shelvedLine(content.shelved.count) }
                     }
@@ -846,7 +880,7 @@ struct AssistantActionBar: View {
         .accessibilityIdentifier("action-tray.\(tray.rawValue)")
     }
 
-    @ViewBuilder private func row(_ row: ActionTrayContent.Row, starting: Set<String>) -> some View {
+    @ViewBuilder private func row(_ row: ActionTrayContent.Row, starting: Set<String>, placementWaits: [String: String]) -> some View {
         switch row {
         case .ask(let ask):
             // The card itself is right below the bar: the row closes the tray to show it.
@@ -863,7 +897,7 @@ struct AssistantActionBar: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("action-tray.ask")
         case .entry(let entry):
-            self.entry(entry, starting: starting)
+            self.entry(entry, starting: starting, placementWaits: placementWaits)
         }
     }
 
@@ -926,7 +960,7 @@ struct AssistantActionBar: View {
         .id(id)
     }
 
-    @ViewBuilder private func entry(_ row: AssistantEntries.Row, starting: Set<String>) -> some View {
+    @ViewBuilder private func entry(_ row: AssistantEntries.Row, starting: Set<String>, placementWaits: [String: String]) -> some View {
         switch row {
         case .task(let id, let status, let agents):
             if let todo = store.todos[id] {
@@ -951,7 +985,7 @@ struct AssistantActionBar: View {
                         } label: {
                             line(title: todo.title,
                                  detail: activity.isActive && status == .waiting ? StateName.working.text : detail(todo, status: status, agents: agents, starting: isStarting),
-                                 tint: tint(status), subtitle: subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting),
+                                 tint: tint(status), subtitle: placementWaits[id] ?? subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting),
                                  subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
                                  subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
                                  trail: .open, activity: activity) {

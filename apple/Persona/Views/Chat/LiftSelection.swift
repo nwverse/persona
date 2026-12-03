@@ -895,11 +895,19 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
 
     func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
         let picked = ReplyText.copyText(attributedText.attributedSubstring(from: range)).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !picked.isEmpty, let quote else { return UIMenu(children: suggestedActions) }
-        let ours = UIMenu(options: .displayInline, children: [
-            UIAction(title: String(localized: "Quote"), image: UIImage(systemName: Theme.Icon.quote)) { _ in quote(picked) },
-        ])
-        return UIMenu(children: [ours] + suggestedActions)
+        var items: [UIMenuElement] = []
+        if !picked.isEmpty, let quote {
+            items.append(UIAction(title: String(localized: "Quote"), image: UIImage(systemName: Theme.Icon.quote)) { _ in quote(picked) })
+        }
+        // One word picked, while a text_lookup extension answers: Look Up in <provider> (#10977), the way to it that
+        // needs no tap on the word (VoiceOver, a selection).
+        #if os(iOS)
+        if let lookup = TextLookupMenu.action(for: picked, in: self, range: range, source: "chat") {
+            items.append(lookup)
+        }
+        #endif
+        guard !items.isEmpty else { return UIMenu(children: suggestedActions) }
+        return UIMenu(children: [UIMenu(options: .displayInline, children: items)] + suggestedActions)
     }
 
     /// The words as the chat shows them; a table in it as its Markdown.
@@ -1042,17 +1050,6 @@ nonisolated final class ReplyLayout: NSLayoutManager {
             if let i = out.firstIndex(where: { $0.0 === block }) { out[i].1 = out[i].1.union(lines) } else { out.append((block, lines)) }
         }
         return out
-    }
-}
-
-/// What is behind the words' blocks (a code block's background, a quote's bar, a rule), under the text view's
-/// selection highlight (`LiftUITextView.behind`).
-final class ReplyBlocksView: UIView {
-    weak var layout: ReplyLayout?
-
-    override func draw(_ rect: CGRect) {
-        guard let layout, let container = layout.textContainers.first else { return }
-        for (block, lines) in layout.blocks() { block.draw(lines: lines, x: 0, width: container.size.width) }
     }
 }
 
@@ -1715,25 +1712,24 @@ enum ReplyText {
         guard width > 0 else { return nil }
         let fontSize = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits).pointSize * ReplyMetrics.table
         let m = MarkdownTableText.measure(source, fontSize: fontSize)
-        let n = CGFloat(m.natural.count)
-        let plan = TablePlan.fit(natural: m.natural, minimum: m.minimum,
-                                 available: width - n * (FittedTable.cellPadding + FittedTable.border) - FittedTable.border * 3)
+        let plan = TablePlan.fit(natural: m.natural, minimum: m.minimum, whole: m.whole, available: width - TablePlan.chrome(columns: m.natural.count))
         // The table's style inside the theme: the nearer one wins, and the theme's own table scrolls (a renderer draws no
         // scroll views at all).
         let table = Markdown(source)
             .markdownBlockStyle(\.table) { config in
                 FittedTable.drawn(config.label)
-                    .environment(\.tableColumnWidths, plan.widths)
+                    .environment(\.tableColumns, plan)
                     .environment(\.tableColumnAlignments, m.alignments)
             }
             .markdownTheme(.persona)
-            // At the columns' planned widths: no clear space beside a narrow table (it would be selected as part of it);
-            // one wider than the words is scaled down to them where it is attached.
-            .fixedSize()
+            // Offered the words' width, its Grid shares it between the columns as the chat's does, and is no wider than they
+            // are: no clear space beside a narrow table (it would be selected as part of it). One that scrolls in the chat
+            // is drawn whole, wider than the words, and scaled down to them where it is attached.
+            .fixedSize(horizontal: false, vertical: true)
             .environment(\.colorScheme, traits.userInterfaceStyle == .dark ? .dark : .light)
             .environment(\.dynamicTypeSize, DynamicTypeSize(traits.preferredContentSizeCategory) ?? .large)
         let r = ImageRenderer(content: table)
-        r.proposedSize = .unspecified
+        r.proposedSize = ProposedViewSize(width: width, height: nil)
         r.scale = traits.displayScale > 0 ? traits.displayScale : 3
         return r.uiImage
     }

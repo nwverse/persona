@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { describe, it } from 'node:test'
@@ -24,6 +24,7 @@ function fakeClient(t, mode, options = {}) {
   const pids = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number) : [])
   const cwds = () => (existsSync(`${pidFile}.cwds`) ? readFileSync(`${pidFile}.cwds`, 'utf8').split('\n').filter(Boolean) : [])
   const configDirs = () => (existsSync(`${pidFile}.config-dirs`) ? readFileSync(`${pidFile}.config-dirs`, 'utf8').split('\n').filter(Boolean) : [])
+  const fileStores = () => (existsSync(`${pidFile}.file-stores`) ? readFileSync(`${pidFile}.file-stores`, 'utf8').split('\n') : []).slice(0, -1)
   t.after(() => {
     const left = new Set([...pids(), client.proc?.pid].filter(Boolean))
     client.stop()
@@ -34,7 +35,7 @@ function fakeClient(t, mode, options = {}) {
     }
     rmSync(dir, { recursive: true, force: true })
   })
-  return { client, logs, pids, cwds, configDirs }
+  return { client, logs, pids, cwds, configDirs, fileStores }
 }
 
 function alive(pid) {
@@ -110,6 +111,23 @@ describe('agy acp process lifecycle', () => {
     })
     await client.ensureStarted()
     assert.deepEqual(configDirs(), [join(process.cwd(), 'state/config')])
+  })
+
+  it('keeps agy on the token file its config directory holds (#19904)', TIMEOUT, async (t) => {
+    const config = mkdtempSync(join(tmpdir(), 'agy-config-'))
+    t.after(() => rmSync(config, { recursive: true, force: true }))
+    writeFileSync(join(config, 'antigravity-oauth-token'), '{}')
+    const { client, fileStores } = fakeClient(t, 'echo', { env: { ANTIGRAVITY_CLI_CONFIG_DIR: config }, unsetEnv: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] })
+    await client.ensureStarted()
+    assert.deepEqual(fileStores(), ['1'])
+  })
+
+  it('leaves the sign-in store to agy when there is no token file', TIMEOUT, async (t) => {
+    const config = mkdtempSync(join(tmpdir(), 'agy-config-'))
+    t.after(() => rmSync(config, { recursive: true, force: true }))
+    const { client, fileStores } = fakeClient(t, 'echo', { env: { ANTIGRAVITY_CLI_CONFIG_DIR: config }, unsetEnv: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] })
+    await client.ensureStarted()
+    assert.deepEqual(fileStores(), [''])
   })
 
   it('passes an absolute native log path when TMPDIR is relative', TIMEOUT, async (t) => {
@@ -243,6 +261,16 @@ describe('agy acp process lifecycle', () => {
 })
 
 describe('ACP session recovery', () => {
+  it('retains advertised auth method IDs without eagerly signing in and clears them when the process ends', TIMEOUT, async t => {
+    const { client } = fakeClient(t, 'auth-methods', { channelSpec: { id: 'native', authMode: 'oauth', keyMode: false } })
+    await client.ensureStarted()
+    assert.deepEqual(client.authMethods, [{ id: 'oauth-personal' }, { id: 'gemini-api-key' }])
+    assert.equal(client._canRefreshAuth(), true)
+    await client.recycle('test', true)
+    assert.deepEqual(client.authMethods, [])
+    assert.equal(client._canRefreshAuth(), false)
+  })
+
   it('ignores every event from a replaced process', () => {
     const client = new AgyAcpClient()
     const old = {}
@@ -305,7 +333,8 @@ describe('ACP session recovery', () => {
     assert.deepEqual(requests[1].params.additionalDirectories, [process.cwd() + '/../shared'])
   })
 
-  for (const message of ['Session not found', 'Invalid session', 'session_not_found', 'invalid_session']) {
+  // agy 1.5.x says this when its process no longer has the session loaded (after a model service error, for example).
+  for (const message of ['Session not found', 'Invalid session', 'session_not_found', 'invalid_session', 'Failed to read session da824ba1-9904-4416-9917-491d8bcc8fd1; retry, or load it with session/load']) {
     it(`evicts cached sessions after ${message}`, async () => {
       const client = new AgyAcpClient()
       client.ensureStarted = async () => {}
@@ -333,4 +362,87 @@ describe('ACP session recovery', () => {
     await assert.rejects(client.prompt('s1', []), /quota exhausted/)
     assert.equal(client.loadedSessions.has('s1'), true)
   })
+
+  it('ignores JSON null, primitive, and array stdout frames without crashing the companion', TIMEOUT, async (t) => {
+    const unhandled = watchUnhandled(t)
+    const { client } = fakeClient(t, 'null-frame')
+    await client.ensureStarted()
+    const sessions = await client.listSessions()
+    assert.deepEqual(sessions, [])
+    assert.deepEqual(unhandled, [])
+  })
+
+  it('rejects stale _start() without sending authenticate or clobbering state if stopped or replaced after initialize', TIMEOUT, async (t) => {
+    // Case A: stop() races after initialize resolves while authMethod is set.
+    const { client: c1 } = fakeClient(t, 'ok', { authMethod: 'gemini-api-key' })
+    const rawCalls1 = []
+    const origRaw1 = c1._rawCall.bind(c1)
+    c1._rawCall = async (method, params, timeoutMs) => {
+      rawCalls1.push(method)
+      if (method === 'initialize') {
+        const res = await origRaw1(method, params, timeoutMs)
+        c1.stop()
+        return { ...res, authMethods: [{ id: 'gemini-api-key' }] }
+      }
+      return origRaw1(method, params, timeoutMs)
+    }
+    await assert.rejects(c1.ensureStarted(), /stopped/)
+    assert.deepEqual(rawCalls1, ['initialize'])
+    assert.equal(c1.agentVersion, '')
+
+    // Case B: proc is replaced after initialize resolves; stale _start must not send authenticate to the replacement proc.
+    const { client: c2 } = fakeClient(t, 'ok', { authMethod: 'gemini-api-key' })
+    const rawCalls2 = []
+    const origRaw2 = c2._rawCall.bind(c2)
+    const replacementProc = { pid: 999999, stdin: { writable: true, write() {} } }
+    c2._rawCall = async (method, params, timeoutMs) => {
+      rawCalls2.push(method)
+      if (method === 'initialize') {
+        const res = await origRaw2(method, params, timeoutMs)
+        const old = c2.proc
+        c2._forget(old, new Error('replaced'))
+        c2._kill(old)
+        c2.proc = replacementProc
+        c2.agentVersion = 'replacement-version'
+        return { ...res, authMethods: [{ id: 'gemini-api-key' }] }
+      }
+      return origRaw2(method, params, timeoutMs)
+    }
+    await assert.rejects(c2.ensureStarted(), /process changed during startup/)
+    assert.deepEqual(rawCalls2, ['initialize'])
+    assert.equal(c2.proc, replacementProc)
+    assert.equal(c2.agentVersion, 'replacement-version')
+    c2.proc = null
+  })
+})
+
+it('cold-start gate is single flight and stop cancels it without spawning', TIMEOUT, async (t) => {
+  const { waitForColdStart } = await import('../lib/start-gate.js')
+  let entered = 0
+  const { client, pids } = fakeClient(t, 'normal', {
+    beforeStart: signal => {
+      entered++
+      return waitForColdStart({ busy: () => true, signal, maxMs: 1000, pollMs: 20 })
+    },
+  })
+  const first = client.ensureStarted()
+  const second = client.ensureStarted()
+  const settled = Promise.allSettled([first, second])
+  await waitFor(() => entered === 1, 500, 'single gate')
+  assert.deepEqual(pids(), [])
+  await client.stop()
+  assert.ok((await settled).every(r => r.status === 'rejected'))
+  assert.deepEqual(pids(), [])
+  assert.equal(client.startFlight, null)
+})
+
+it('a failed gate can retry without leaking a startup flight', TIMEOUT, async (t) => {
+  let fail = true
+  const { client } = fakeClient(t, 'normal', { beforeStart: async () => {
+    if (fail) throw new Error('gate failed')
+  } })
+  await assert.rejects(client.ensureStarted(), /gate failed/)
+  fail = false
+  await client.ensureStarted()
+  assert.ok(client.proc?.pid)
 })

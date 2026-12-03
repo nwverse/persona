@@ -20,7 +20,7 @@ Each call goes to one of them (`callPhoneWithWait` in `server/internal/hub/hub.g
   before a simulator, then the one that sent a message last. With none connected, the hub wakes the iOS device that
   registered the tool most recently (silent push, at most one per device every 30 seconds) and waits up to 20 seconds
   for a phone that offers it.
-- **A primary device** (#12019): the owner picks one in Settings › Devices on iPhone or iPad (`PUT /api/v1/phone/primary`,
+- **A primary device** (#12019): the owner picks one in Settings › Advanced › Devices & Pairing › Devices on iPhone or iPad (`PUT /api/v1/phone/primary`,
   `docs/protocol/protocol.md` "Authentication"). The hub keeps it in its own settings (`phone.primary`), one value for
   every client. While the primary device offers the tool (connected: what its app offers now; away: its latest
   registration):
@@ -43,8 +43,25 @@ Each call goes to one of them (`callPhoneWithWait` in `server/internal/hub/hub.g
   answer came from, a location above all. A result that is one JSON object gets the note as its `device_note` field,
   because the map and quick-result cards read that object from the result's text blocks joined into one; any other
   result gets the note as a text block of its own.
-- Revoking the primary device's credential ends the choice: Settings › Devices shows Automatic again, and calls follow
+- Revoking the primary device's credential ends the choice: Settings › Advanced › Devices & Pairing › Devices shows Automatic again, and calls follow
   the automatic order.
+- **Connected without the tool** (#18121): when a phone is connected but its app does not offer the tool called (the
+  data source is off or not allowed there, for instance Apple Health never turned on since a reinstall), the hub
+  answers at once that the phone is connected and the source is off (`tools/phone_tool_not_offered.md`), never that
+  it is not connected. A connected device is not woken: its app is already there. A device's newer registration
+  replaces the older ones under the same credential (a reinstall keeps the credential and starts a new push id), so
+  tools no app offers any more are not listed to the model or woken for (`dropReplacedPhoneToolsLocked`,
+  `ReplacePhoneTools`).
+- **Health and workout tools prefer iOS and skip iPadOS**: HealthKit tools (`phone_health_*`, `phone_workouts_*`,
+  `phone_workout_*`) skip `iPadOS` devices (identified from `client_hello.os.name`, saved `hub.client_apps`, or push
+  device kind) and prefer `iOS` (iPhone) devices for both live routing and silent-push wake (`phone_health_route.go`).
+  When a paired iPhone is offline or fails to wake while an iPad stays connected, the hub reports the iPhone's
+  offline/wake failure instead of falling back to the connected iPad's `tools/phone_tool_not_offered.md`. When only an
+  iPad is connected and no paired HealthKit-capable phone exists, the hub returns `tools/phone_health_no_ios_device.md`.
+  Non-health tools (`phone_device_info`, calendar, location, etc.) keep their normal routing so an iPad still serves
+  them when it is the only device online. On Apple clients, `HealthAccess` returns `PhoneAuthStatus.unavailable`
+  (`isUsable == false`) when `HKHealthStore.isHealthDataAvailable()` is false, so unsupported iPads never announce
+  Health tools in `register_phone`.
 
 The health AI write tool's per-sample confirmation and no-deletion rule apply to `phone_health_write_sample` only.
 It never writes water or protein. Separately, explicit opt-in intake sync in Settings › Health writes and removes
@@ -65,6 +82,11 @@ no longer appear in `enabledSpecs()`, so the model cannot see their tools, and c
 The iPhone integrations act outside Persona, so they start **off** (`PhoneDataSource.iPhoneOnly`): the user turns each one on; the older sources start on.
 A source that is on but refused is not offered either. One that iOS hasn't asked about yet is offered when its first use asks
 (see "Permissions"), so the switch in Settings shows it on: the switch always says what the hub is offered.
+Health is the exception: iOS never says whether read access was given, so Persona remembers that it asked (the
+`phoneAuth.health.asked` flag) and offers the Health tools only then. That flag lives in UserDefaults, which a reinstall
+or a restore can empty; with it missing, `HealthAccess.cachedStatus` asks HealthKit whether the user answered Persona's
+Health sheet (any write type's status is no longer `.notDetermined`), restores the flag and offers the tools again, so a
+lost flag no longer drops them silently (#18121).
 
 The table above is for iOS (Mac uses the same code). **Android** uses `PhoneToolRegistry.kt` in `android/platform/phonetools/`, also with `all`, `enabledSpecs()`, and `call(…)`; all calls pass through this single gate:
 

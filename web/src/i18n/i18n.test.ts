@@ -3,6 +3,12 @@ import { currentLanguage, formatList, formatLocale, hasKey, i18nRest, LANG_MATCH
 import { flatten } from "./locales/flatten";
 import startupNamespaces from "./startup-namespaces.json";
 import { startupMatcher } from "./startup-keys";
+import enAgentFilter from "./locales/en/lib-agent-filter.json";
+import jaAgentFilter from "./locales/ja/lib-agent-filter.json";
+import zhAgentFilter from "./locales/zh-Hans/lib-agent-filter.json";
+import enAssistantSettings from "./locales/en/settings-assistantsettings.json";
+import jaAssistantSettings from "./locales/ja/settings-assistantsettings.json";
+import zhAssistantSettings from "./locales/zh-Hans/settings-assistantsettings.json";
 
 // First in the file: en's rest is not loaded yet here (the setup loads zh-Hans), so it is still on its way when
 // startI18n resolves.
@@ -24,6 +30,8 @@ describe("startI18n", { timeout: 30_000 }, () => {
     const rest = i18nRest();
     expect(rest).toBeInstanceOf(Promise);
     expect(t("common.cancel")).toBe("Cancel");
+    expect(t("agents-archives.restore")).toBe("Restore");
+    expect(startupNamespaces).not.toContain("agents-archives");
     for (const name of ["stopped", "busy", "load_failed", "no_progress", "page_cap", "not_found", "origin_changed", "return", "menu"]) {
       const primary = `chat-chatview.search_${name}`;
       expect(hasKey(primary)).toBe(true);
@@ -142,5 +150,21 @@ describe("resource-driven languages", () => {
     await initI18n("xx");
     expect(currentLanguage()).toBe("en");
     expect(t("common.cancel")).toBe("Cancel");
+  });
+});
+
+describe("plain Agents filter and terminal-only copy (#18027)", () => {
+  const copies = [
+    ["en", enAgentFilter, enAssistantSettings, "Agent tool", "only its terminal-backed tab"],
+    ["zh-Hans", zhAgentFilter, zhAssistantSettings, "Agent 工具", "仅关闭承接该 Agent 的终端标签页"],
+    ["ja", jaAgentFilter, jaAssistantSettings, "Agent ツール", "ターミナルタブだけ"],
+  ] as const;
+
+  it.each(copies)("%s names the Agent tool without Harness jargon", (_lang, filters, _settings, label) => {
+    expect(filters.filter_harness).toBe(label);
+  });
+
+  it.each(copies)("%s limits close_ended_terminals to terminal tabs", (_lang, _filters, settings, _label, terminalOnly) => {
+    expect(settings.close_ended_terminals_hint).toContain(terminalOnly);
   });
 });

@@ -198,7 +198,7 @@ func tasksOf(rows ...string) string { return strings.Join(append([]string{tasksH
 
 const (
 	rowLogin  = "  - 修登录（todo_1）：在做，server session_id=aaaaaaaa：在跑测试"
-	rowDocs   = "  - 写文档（todo_2，链接 http://hub.example.com/todos?id=todo_2）：停着：等评审"
+	rowDocs   = "  - 写文档（todo_2，链接 http://hub.example.com/todos?id=todo_2，来源对话：「发布（准备（第一轮））：文档」（agy-origin），链接 http://hub.example.com/s/server/agy-origin）：停着：等评审"
 	rowDeploy = "  - 部署：灰度（先 10%）（todo_3）：做完了（用户还没看）"
 )
 
@@ -266,6 +266,83 @@ func TestContextDeltaAgentRowsByLabel(t *testing.T) {
 	}
 }
 
+// Finished agents and the ordinary unread chats are a count with where to look (#16606), rendered here by the real
+// template: their rows are told by label as the rows they replaced were. A block of changes carries the row whose
+// count changed and none of the rows that stand (the agents that need the user, the chats that @ the user, the
+// profile line), a row that left is named, and the blocks read one after another still add up to each snapshot.
+func TestContextDeltaTellsTheCountRows(t *testing.T) {
+	asks := strings.Repeat("等你定先合并还是先补测试", 8)
+	finished := func(n int) []prompts.SnapshotAgent {
+		out := make([]prompts.SnapshotAgent, n)
+		for i := range out {
+			out[i] = prompts.SnapshotAgent{Label: fmt.Sprintf("做完的任务 %d", i), Machine: "server", Session: fmt.Sprintf("f%07d", i), Line: "测试通过"}
+		}
+		return out
+	}
+	chats := func(other int) *prompts.SnapshotChats {
+		c := &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "发布群", Unread: 3, Preview: strings.Repeat("@你：今天能发吗", 8)}}}
+		for i := range other {
+			c.Other = append(c.Other, prompts.SnapshotChat{Name: fmt.Sprintf("闲聊群 %d", i), Unread: 2})
+		}
+		return c
+	}
+	snap := func(minute int, unread []prompts.SnapshotAgent, other int) string {
+		return prompts.RenderSnapshot(prompts.Snapshot{Now: time.Date(2026, 11, 1, 15, minute, 0, 0, time.UTC), Zone: "UTC",
+			ModelProfile: &prompts.SnapshotProfile{ID: "p", Name: "Default", Lookup: "model_profiles_list", Tiers: []prompts.SnapshotTier{{Name: "dev"}, {Name: "review"}}},
+			Needs: []prompts.SnapshotAgent{
+				{Label: "修登录", Machine: "server", Session: "aaaaaaaa", Line: asks},
+				{Label: "查日志", Machine: "server", Session: "bbbbbbbb", Line: asks}},
+			Unread: unread, Chats: chats(other)})
+	}
+	var seen, view map[string]string
+	read := func(snapshot string) string {
+		t.Helper()
+		var block string
+		block, seen = contextDelta(seen, snapshot)
+		view = readBlock(t, view, block)
+		sameAsSnapshot(t, view, snapshot, block)
+		return block
+	}
+	standing := []string{"修登录", "查日志", asks, "@我：", "模型档位", "做完的任务", "闲聊群"}
+	check := func(what, block string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(block, w) {
+				t.Errorf("%s: missing %q:\n%s", what, w, block)
+			}
+		}
+		for _, w := range standing {
+			if strings.Contains(block, w) {
+				t.Errorf("%s: %q stands, or is left to a tool, and was sent again:\n%s", what, w, block)
+			}
+		}
+	}
+
+	first := read(snap(0, finished(2), 3))
+	for _, w := range []string{"  - 完成未看：2 个，agents_list state=unread 查\n", "  - 其他：3 个会话，lark_chats 查\n", "  - 需要你：修登录", "  - @我：发布群",
+		"：dev、review（各预设的用途和配置没列在这里，挑预设前先用 model_profiles_list 查）"} {
+		if !strings.Contains(first, w) {
+			t.Fatalf("the whole snapshot: missing %q:\n%s", w, first)
+		}
+	}
+
+	check("one more finished agent", read(snap(1, finished(3), 3)),
+		"- Agents：需要你 2 个，完成未看 3 个，工作中 0 个（详情用 agents_list）\n  - "+rowsMark+"\n  - 完成未看：3 个，agents_list state=unread 查\n")
+
+	check("two more unread chats", read(snap(2, finished(3), 5)),
+		"- 飞书未读会话 6 个（免打扰的不算；用 lark_chats / lark_messages 看）\n  - "+rowsMark+"\n  - 其他：5 个会话，lark_chats 查\n")
+
+	// One of the finished ones turns out to wait for the user's decision: its row comes with the count.
+	stopped := finished(3)
+	stopped[1] = prompts.SnapshotAgent{Label: "停在选型上的重构", Machine: "server", Session: "cccccccc", Line: "等你定：先拆表还是先迁数据", AsksUser: true}
+	check("an unread agent that waits for the user", read(snap(3, stopped, 5)),
+		"  - 完成未看：3 个，agents_list state=unread 查；其中停在等用户决定的：停在选型上的重构（server，session_id=cccccccc）：等你定：先拆表还是先迁数据\n")
+
+	// Everything finished was looked at and the ordinary chats were read: both rows are named gone.
+	check("the count rows gone", read(snap(4, nil, 0)),
+		"完成未看 0 个", rowsRemoved+"完成未看）", "- 飞书未读会话 1 个", rowsRemoved+"其他）")
+}
+
 // Working agents render only the heading count (#11261): when only that count changes, the new heading still reaches
 // the conversation and reconstructs the snapshot cleanly, whether Agents has rows under it or not.
 func TestContextDeltaWorkingCountChangesWithoutRows(t *testing.T) {
@@ -310,9 +387,10 @@ func TestContextDeltaSendsWholeSections(t *testing.T) {
 	now := "- 现在：2026-11-01 周日 15:04（Asia/Shanghai）"
 	kb := "- 知识库（kb_get 看详情）：\n  重点项目（知识库 projects/）：\n  - 登录改版 [P1 相关高] 在灰度（projects/login）\n  - 文档站 [P2 相关中] 在写（projects/docs）"
 	following := "- 在跟的事（2 件）：\n  - 「合同」；在哪：邮件；等谁：法务；下一步：催；再看：11-02 10:00\n  - 「报销」；在哪：没写；等谁：没写；下一步：没写；再看：没定时间"
+	withoutID := "  - 没有编号的一行：在做\n    参见另一项（todo_4）：等回复"
 	for name, c := range map[string]struct{ before, after string }{
 		"two rows with one id":              {tasksOf(rowLogin, rowDocs, rowDeploy, rowLogin+"（重复）"), tasksOf(rowLogin+"！", rowDocs, rowDeploy, rowLogin+"（重复）")},
-		"a row without an id":               {tasksOf(rowLogin, rowDocs, "  - 没有编号的一行：在做"), tasksOf(rowLogin+"！", rowDocs, "  - 没有编号的一行：在做")},
+		"a row without an id":               {tasksOf(rowLogin, rowDocs, withoutID), tasksOf(rowLogin+"！", rowDocs, withoutID)},
 		"the knowledge digest":              {kb, strings.Replace(kb, "在灰度", "全量了", 1)},
 		"inbox follow-ups":                  {following, strings.Replace(following, "下一步：催", "下一步：等回信", 1)},
 		"every row and the heading changed": {"- Agents：需要你 1 个，完成未看 1 个，工作中 1 个\n  - 需要你：修登录\n  - 完成未看：写文档", "- Agents：需要你 2 个，完成未看 2 个，工作中 2 个\n  - 需要你：修登录；查日志\n  - 完成未看：写文档；跑回归"},
@@ -357,8 +435,10 @@ func TestSnapshotRowIDs(t *testing.T) {
 		Done: []prompts.SnapshotAgent{agent("查日志", "eeeeeeee")}, Muted: []prompts.SnapshotAgent{agent("清分支", "ffffffff")},
 		Working: []prompts.SnapshotAgent{agent("升级依赖", "11111111")},
 		Tasks: []prompts.SnapshotTask{
-			{ID: "todo_0123456789abcdef", Title: "调研：登录（iOS）；方案", State: "在做", Link: "http://hub.example.com/todos?id=todo_0123456789abcdef", Last: "读完了（todo_ffff）：在写"},
-			{ID: "todo_2", Title: "写文档", State: "停着", Health: "正常", Machine: "server", Session: "bbbbbbbb"},
+			{ID: "todo_0123456789abcdef", Title: "调研：登录（iOS）；方案", State: "在做", Link: "http://hub.example.com/todos?id=todo_0123456789abcdef", Last: "读完了（todo_ffff）：在写",
+				OriginID: "agy-source", OriginTitle: "发布（准备（第一轮））：评审", OriginLink: "http://hub.example.com/s/server/agy-source", SupervisedElsewhere: true},
+			{ID: "todo_2", Title: "写文档", State: "停着", Health: "正常", Machine: "server", Session: "bbbbbbbb",
+				OriginID: "agy-offline", OriginTitle: "文档（草稿）"},
 		},
 		OpenTodosLoaded: true, OpenTodosTotal: 2,
 		Chats:            &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "示例群", Unread: 2, Preview: "看下：这个"}}, Other: []prompts.SnapshotChat{{Name: "闲聊群", Unread: 1}}},

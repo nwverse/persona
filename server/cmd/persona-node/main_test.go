@@ -54,6 +54,9 @@ func TestPersonaNodeDoesNotLinkTheHubOrTheManager(t *testing.T) {
 				t.Errorf("persona-node (%s) links the manager's modules (%s): a node-side module goes into "+
 					"internal/modules/all/node (docs/architecture/core-and-modules.md \"The node's modules\")", target, dep)
 			}
+			if rel == "internal/modules/lark/larkgate" { // node-side gate rules leaf (internal/modules/all/node/lark.go)
+				continue
+			}
 			for _, f := range forbidden {
 				if rel == f || strings.HasPrefix(rel, f+"/") {
 					t.Errorf("persona-node (%s) depends on %s: the device's program reaches the manager only over the node "+
@@ -146,6 +149,11 @@ func TestPersonaNodeCommandLine(t *testing.T) {
 	if out, code := run("node-update-check"); code != 0 || !strings.Contains(out, `"version":"dev"`) ||
 		!strings.Contains(out, `"program":"persona-node"`) {
 		t.Fatalf("node-update-check: %d %q", code, out)
+	}
+	// Runner hosting spawns os.Executable() with "runner": persona-node must dispatch it through nodecmd.Run.
+	if out, code := run("runner"); code != 1 || !strings.Contains(out, "runner requires data-dir and log-dir") ||
+		strings.Contains(out, "has no") {
+		t.Fatalf("runner: %d %q", code, out)
 	}
 }
 
@@ -275,4 +283,49 @@ func isolatedEnv(t *testing.T, home string) []string {
 		env = append(env, kv)
 	}
 	return append(env, "PATH=/usr/bin:/bin", "ZDOTDIR="+home, "SHELL=/bin/sh")
+}
+
+func TestPersonaNodeVersionArgs(t *testing.T) {
+	home := t.TempDir()
+	runSplit := func(args ...string) (stdout, stderr string, code int) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPersonaNodeCommandLine$")
+		cmd.Env = append(isolatedEnv(t, home), "PERSONA_NODE_TEST_ARGS="+strings.Join(args, "\x1f"), "HOME="+home,
+			"PERSONA_HOME="+filepath.Join(home, ".persona"))
+		var outBuf, errBuf strings.Builder
+		cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+		err := cmd.Run()
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return outBuf.String(), errBuf.String(), code
+	}
+
+	for _, flagArg := range []string{"--version", "-v"} {
+		out, errOut, code := runSplit(flagArg)
+		if code != 0 || !strings.HasPrefix(out, "dev") || errOut != "" {
+			t.Errorf("%s: exit %d, stdout=%q, stderr=%q", flagArg, code, out, errOut)
+		}
+	}
+	for _, helpArg := range []string{"-h", "--help", "-help", "help"} {
+		out, errOut, code := runSplit("version", helpArg)
+		if code != 0 || out != "usage: persona-node version [-v]\n" || errOut != "" {
+			t.Errorf("version %s: exit %d, stdout=%q, stderr=%q", helpArg, code, out, errOut)
+		}
+	}
+	for _, bad := range [][]string{
+		{"version", "--bogus"},
+		{"version", "extra"},
+		{"version", "-v", "extra"},
+		{"--version", "extra"},
+		{"--version", "-v"},
+		{"-v", "extra"},
+	} {
+		out, errOut, code := runSplit(bad...)
+		if code != 2 || strings.TrimSpace(errOut) != "usage: persona-node version [-v]" || out != "" {
+			t.Errorf("%q: exit %d, stdout=%q, stderr=%q; want exit 2 with usage on stderr", bad, code, out, errOut)
+		}
+	}
 }

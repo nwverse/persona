@@ -126,11 +126,6 @@
       "main" : 1
     }
   },
-  "apple/Persona/Views/Session/CompareView.swift" : {
-    "image-decode" : {
-      "main" : 1
-    }
-  },
   "apple/Persona/Views/Session/SessionPanes.swift" : {
     "image-decode" : {
       "main" : 1
@@ -168,9 +163,6 @@
     }
   },
   "apple/Shared/ChatStore.swift" : {
-    "directory-listing" : {
-      "main" : 1
-    },
     "file-read" : {
       "main" : 1
     }

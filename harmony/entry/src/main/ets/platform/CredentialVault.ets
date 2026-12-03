@@ -2,6 +2,7 @@ import { HubAccess } from '../core/HubAccess';
 import { common } from '@kit.AbilityKit';
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
+import { ScreenCredentialStore } from './ScreenCredentialStore';
 
 const PREFIX: string = 'persona.harmony.device-token.v1:';
 
@@ -23,8 +24,8 @@ function assetErrorCode(error: Error): number {
 }
 
 export class CredentialVault {
-  private readonly context: common.UIAbilityContext;
-  constructor(context: common.UIAbilityContext) { this.context = context; }
+  private readonly context: common.Context;
+  constructor(context: common.Context) { this.context = context; }
 
   async get(hubId: string, receiveAccess?: (access: HubAccess | undefined) => void): Promise<string | null> {
     let values: Array<asset.AssetMap>;
@@ -61,10 +62,11 @@ export class CredentialVault {
     }
   }
 
-  async remove(hubId: string): Promise<void> {
+  async remove(hubId: string, forgetScreenLogins: boolean = false): Promise<void> {
     try { await asset.remove(assetAlias(hubId)); }
     catch (error) {
       if (assetErrorCode(error as Error) !== 24000002) throw new Error('storage_unavailable');
     }
+    finally { if (forgetScreenLogins) await ScreenCredentialStore.forgetProfile(hubId); }
   }
 }

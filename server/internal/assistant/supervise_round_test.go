@@ -347,7 +347,7 @@ func TestBackgroundSwitchOnAfterARoundAsksForEveryTool(t *testing.T) {
 // its turn held as any supervision message's.
 func TestBackgroundQueuedWakeAfterManagerRestart(t *testing.T) {
 	// The queue now rechecks the task ledger after restart, so persist both in a real database.
-	database, err := db.Open(context.Background(), newDatabase(t), db.AllSets)
+	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.AllSets), db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +551,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 			i18n.Args{"before": i18n.T(i18n.Default, "assistant-settings_tool.off"), "after": i18n.T(i18n.Default, "assistant-settings_tool.on")})
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
 				return
 			}

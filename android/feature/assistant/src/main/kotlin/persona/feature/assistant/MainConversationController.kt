@@ -2,7 +2,11 @@ package persona.feature.assistant
 
 import android.content.res.Resources
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -23,9 +27,11 @@ import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.MainConversationSender
 import persona.core.designsystem.AppFeedback
+import persona.core.designsystem.FeedbackAction
 import persona.core.designsystem.FeedbackNotice
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.JToastState
+import persona.core.designsystem.UndoToastMillis
 import persona.core.designsystem.operationFeedback
 
 /** Compact the selected Assistant conversation; replace and clear only the manager's main conversation. */
@@ -82,6 +88,10 @@ internal class MainConversationController(
         compaction = compaction.observe(run)
     }
 
+    fun expireAskedCompaction(key: SessionKey?, current: SessionCompaction?) {
+        if (compactionKey == key) compaction = compaction.expireAsked(current)
+    }
+
     fun compact(active: SessionKey?, snapshot: AssistantSnapshot, shownCompaction: SessionCompaction?) {
         val key = active ?: return
         val api = management ?: return
@@ -92,6 +102,8 @@ internal class MainConversationController(
         scope.launch {
             try {
                 api.compactConversation(key)
+                // Summary rows omit `compaction`; pull complete assistant rows immediately so running/done converges.
+                assistantAttempt { repository.refresh() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -141,10 +153,11 @@ internal class MainConversationController(
         clearedMain.value = previous
         scope.launch {
             try {
-                api.clearMainConversation(previous.sessionId)
+                val archived = api.clearMainConversation(previous.sessionId)
                 replaced(previous)
-                val now = main()
                 if (this@MainConversationController.active.value == previous) onCleared()
+                val archivedKey = previous.copy(sessionId = archived.ifBlank { previous.sessionId })
+                toast.show(clearSuccessNotice(resources, archivedKey, onOpen))
             } catch (cancelled: CancellationException) {
                 clearedMain.value = null
                 throw cancelled
@@ -166,6 +179,15 @@ internal class MainConversationController(
     }
 }
 
+/** The post-clear toast keeps its archive action reachable for at least eight seconds. */
+internal fun clearSuccessNotice(resources: Resources, archived: SessionKey, onOpen: (SessionKey) -> Unit): FeedbackNotice =
+    FeedbackNotice(
+        message = resources.getString(R.string.assistant_context_cleared),
+        style = FeedbackStyle.Success,
+        action = FeedbackAction(resources.getString(R.string.assistant_proactive_open_chat)) { onOpen(archived) },
+        durationMillis = UndoToastMillis,
+    )
+
 /** Value-returning set-up keeps these state reads and effects in AssistantScreen's recomposition scope. */
 @Composable
 internal fun rememberMainConversationController(
@@ -184,7 +206,27 @@ internal fun rememberMainConversationController(
     val controller = remember(management, repository, sender, resources, feedback, toast, owner, active) {
         MainConversationController(management, repository, sender, scope, resources, feedback, toast, owner, active)
     }
+    val currentCompaction by rememberUpdatedState(shownCompaction)
     LaunchedEffect(active.value, shownCompaction) { controller.observeCompaction(active.value, shownCompaction) }
+    LaunchedEffect(controller.compaction.awaitingConfirmation, active.value) {
+        val key = active.value ?: return@LaunchedEffect
+        if (!controller.compaction.awaitingConfirmation) return@LaunchedEffect
+        delay(CompactionRequestPollMillis)
+        assistantAttempt { repository.refresh() }
+        delay((CompactionRequestGraceMillis - CompactionRequestPollMillis).coerceAtLeast(0L))
+        assistantAttempt { repository.refresh() }
+        controller.expireAskedCompaction(key, currentCompaction)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, repository) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && currentCompaction?.running == true) {
+                scope.launch { assistantAttempt { repository.refresh() } }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(controller.compaction.line) {
         if (controller.compaction.line == CompactionLine.Done) {
             delay(CompactionDoneMillis)

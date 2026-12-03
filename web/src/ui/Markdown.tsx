@@ -1,4 +1,4 @@
-import { cloneElement, isValidElement, memo, startTransition, Suspense, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { cloneElement, createContext, isValidElement, memo, startTransition, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "./remark-gfm-parse";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
@@ -13,7 +13,7 @@ import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv, writeTableClipboard } from "./tableCopy";
 import { t } from "../i18n";
 import { Icon } from "./icons";
-import { MermaidBlock } from "./Mermaid";
+import { lazyPage } from "../lib/lazy-page";
 import { ExternalImage } from "./ExternalImage";
 import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
@@ -343,14 +343,37 @@ export function markdownUrl(url: string): string {
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
 
-// A link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
+export const MarkdownFileLinks = createContext<((ref: string) => void) | null>(null);
+
+// A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
 function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; readOnly?: boolean }) {
+  const openFile = useContext(MarkdownFileLinks);
+  const manager = useLinkManager();
+  if (!mid && openFile && href && isMachineRef(href)) {
+    // Machine paths have no browser destination. Keep the link focusable and activate it in the viewer.
+    return (
+      <a
+        role="link"
+        tabIndex={0}
+        className="cursor-pointer"
+        onClick={(e) => {
+          if (!e.defaultPrevented && e.button === 0) openFile(href);
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.defaultPrevented || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.currentTarget.click();
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   const title = textOf(children).trim();
   const path = mid && href && isMachineRef(href) ? resolveRef(cwd ?? "", href) : "";
   const targetLine = line ?? (path && href ? linkLine(href) : undefined);
-  const manager = useLinkManager();
   return (
     <a
       href={path && mid ? fileDownloadURL(mid, path, cwd, { inline: true }) : href ? linkHref(href) : undefined}
@@ -370,6 +393,33 @@ function Link({ href, children, mid, cwd, line, title: hover, readOnly }: { href
   );
 }
 
+// A ```mermaid block's component (Mermaid.tsx, with lib/mermaid.ts and the words only they read) loads with the first
+// block drawn, not with every first screen that can draw a reply. Until it is in, the block shows its source dimmed, as
+// the component itself does until the diagram is drawn; once in, every block after draws at once.
+export const MermaidDiagram = lazyPage(() => import("./Mermaid").then((m) => m.MermaidBlock));
+
+/** A diagram's source while its component loads: MermaidBlock's own look before its drawing. */
+function MermaidPending({ code }: { code: string }) {
+  return (
+    <div className="group/code relative my-3" data-mermaid="">
+      <pre className="opacity-60">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+/** Draws a fenced ```mermaid <pre> via the lazy MermaidBlock chunk, leaving other blocks as plain <pre>. */
+export function MermaidPre({ children }: { children?: React.ReactNode }) {
+  if (codeLanguage(children) !== "mermaid") return <pre>{children}</pre>;
+  const source = textOf(children).replace(/\n$/, "");
+  return (
+    <Suspense fallback={<MermaidPending code={source} />}>
+      <MermaidDiagram code={source} />
+    </Suspense>
+  );
+}
+
 // A formula KaTeX has not drawn yet (it loads when a reply first has one, ui/stream/math.ts): remark-math leaves it as a
 // <code class="math-inline"> / <pre><code class="math-display">, shown as the TeX it was written in. Once KaTeX is in,
 // rehype-katex turns those into formulas before they get here.
@@ -379,7 +429,7 @@ function renderPre(children: React.ReactNode) {
   const code = () => textOf(children).replace(/\n$/, "");
   if (hasClass(codeClass(children), "math-display")) return <div className="whitespace-pre-wrap" data-math-pending="display">{`$$\n${code()}\n$$`}</div>;
   const lang = codeLanguage(children);
-  if (lang === "mermaid") return <MermaidBlock code={code()} />;
+  if (lang === "mermaid") return <MermaidPre>{children}</MermaidPre>;
   // the assistant's cards (#1850): drawn with the extensions' components; a block that does not read stays code
   if (CARD_LANGUAGES.includes(lang)) return <AssistantCard lang={lang} code={textOf(children)} fallback={<CodeBlock lang={lang}>{children}</CodeBlock>} />;
   return <CodeBlock lang={lang}>{children}</CodeBlock>;
@@ -421,7 +471,7 @@ export const markdownComponents: Components = {
 // doesn't wrap and needs no minimum width, so a column of numbers or names is as narrow as they are (audit item 77).
 // A wide character (CJK, full-width, emoji: from U+2E80 on) counts 1em, any other about half; a line break or a picture
 // never fits.
-type HastNode = { type: string; value?: string; tagName?: string; children?: HastNode[] };
+type HastNode = { type: string; value?: string; tagName?: string; properties?: Record<string, unknown>; children?: HastNode[] };
 
 export function cellFits(node: unknown): boolean {
   let em = 0;
@@ -433,6 +483,21 @@ export function cellFits(node: unknown): boolean {
     return n.tagName !== "br" && n.tagName !== "img" && (n.children ?? []).every(walk);
   };
   return Boolean(node) && walk(node as HastNode);
+}
+
+// Convert only parsed break tags in cells before ReactMarkdown escapes its remaining raw nodes.
+function rehypeTableBreaks() {
+  const walk = (node: HastNode, inCell: boolean) => {
+    const cell = inCell || node.tagName === "td" || node.tagName === "th";
+    node.children?.forEach((child, i, children) => {
+      if (cell && child.type === "raw" && /^<br(?: ?\/)?>$/.test(child.value ?? "")) {
+        children[i] = { type: "element", tagName: "br", properties: {}, children: [] };
+      } else {
+        walk(child, cell);
+      }
+    });
+  };
+  return (tree: HastNode) => walk(tree, false);
 }
 
 function handleInlineCodeCopy(e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) {
@@ -651,10 +716,23 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
-export const Markdown = memo(function Markdown({ text: raw, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean }) {
+/**
+ * Another text for the Markdown inside it that would draw `source` (a reply's Bilingual translation,
+ * views/chat/ReplyTranslationView.tsx): drawn the same way, with `rehype` after the usual plugins and `components` over
+ * the usual ones; `key` names them for the tree cache. Any other Markdown inside draws its own text.
+ */
+export const MarkdownOverride = createContext<{ source: string; text: string; rehype: PluggableList; components: Components; key: string } | null>(null);
+
+export const Markdown = memo(function Markdown({ text: own, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string }) {
+  const override = useContext(MarkdownOverride);
+  const over = override?.source === own ? override : null;
+  const raw = over ? over.text : own;
   const inheritedReadOnly = useReadOnlyFile();
   const ro = Boolean(readOnly || inheritedReadOnly);
-  const components = useMemo<Components>(() => (mid ? componentsFor(mid, cwd, ro) : markdownComponents), [mid, cwd, ro]);
+  const components = useMemo<Components>(() => {
+    const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
+    return over ? { ...base, ...over.components } : base;
+  }, [mid, cwd, ro, over]);
   const text = useThrottledText(raw, Boolean(streaming));
   const motion = useReplyMotion();
   const wordFade = useWordFade(Boolean(streaming) && motion, Boolean(fade && !streaming) && motion, text);
@@ -676,11 +754,11 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
   // The step that lifts block pictures into runs, once the text names a web or (with `mid`) local picture (#9475, #12288).
   const wantsReplyImages = useMemo(() => (mid ? /!\[[^\]\n]*\]\(/.test(text) : /!\[[^\]\n]*\]\(\s*<?https?:/i.test(text)), [text, mid]);
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
-  const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd }), [text, askImages, mid, cwd]);
+  const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd, replyItem }), [text, askImages, mid, cwd, replyItem]);
   const rehypePlugins = useMemo<PluggableList>(
-    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeLinkedCode],
+    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, highlight, katex, images, Boolean(mid)],
+    [key, highlight, katex, images, Boolean(mid), over],
   );
   // Keep the first parser (and its paragraph/selection) mounted when a stream settles. Parse the
   // finished text as a whole document so cross-block references and footnotes still resolve.
@@ -693,7 +771,7 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
     () =>
       chunks || !markdownCache.on
         ? null
-        : cachedMarkdown(markdownKey(md, `${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${mid && ro ? "ro" : ""}|${key}`, mid, cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform: markdownUrl }),
+        : cachedMarkdown(markdownKey(md, `${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`, mid, cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform: markdownUrl }),
     [chunks, md, katex, highlight, images, ro, key, mid, cwd, remarkPlugins, rehypePlugins, components],
   );
   return (

@@ -4,6 +4,18 @@ When a machine connects to the hub actively through Persona Link (`kind: link`),
 
 This updates the executable used by the resident node; it does not update the connector persona-link or its independent Mac helper package. Implementation: `server/internal/devices/deploy_rpc.go`, `server/internal/node/update.go`, `server/internal/nodeupdate/`. The old SSH / tailcat deploy entry points stay.
 
+
+### Runner nodes and Hub self-update
+
+During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
+that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
+including when automatic node updates are enabled. A deploying computer still blocks. Local
+nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
+This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
+There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
+keep the conservative behavior for older nodes.
+
+
 ## Usage
 
 The manager selects the program the resident node reports in `node.info` ([link.md](link.md) "The device's program"). A `persona-node` resident requires a `persona-node` package. A `personad` resident, or an older node that omits its program, gets `personad`. The executable path may differ from the program name. For example, a device file named `persona-node` that still runs `personad` receives a `personad` update in place.
@@ -13,6 +25,16 @@ Use `persona-link node switch` on the computer to change which program the servi
 Both `deploy.sh` and the old SSH deploy run the staged `.new` file's `version` command before renaming it over the installed program, over direct and nested SSH alike. A failed check removes the staged file and leaves both the current binary and the resident node process untouched. The old SSH deploy never replaces an installed file that is a script (it starts with `#!`): a `remote_bin` that is a wrapper, setting the node's environment such as `PERSONA_HOME` and then running personad, would otherwise become the plain binary, and the node would start on another data directory and machine uid. It removes the staged file, exits 5, and **Redeploy** says which file is a script; update the personad the wrapper runs by hand. Before it replaces a binary it keeps the old one as `<remote_bin>.prev`. Uploading `personad-<os>-<arch>` and `persona-node-<os>-<arch>` into the hub's node binary directory likewise uses a temporary file and an atomic rename, so a reader never receives a partially written executable.
 
 ## Node packages
+
+Hub self-update and `deploy.sh` publish platform packages of `personad`, `persona-node`, `persona-manager` and
+`persona-link` by atomic rename. The publisher refreshes the legacy daemon name with a relative symlink, including
+replacing prior publisher-owned copies. A node package directory supplied by a release publisher stays under that
+publisher's control.
+
+Resident nodes that support in-place updates use the same idle handover on local, SSH, tailcat and Persona Link
+connections. A local stdio node takes its manager's build when it starts. The legacy SSH installer signals the main
+process of the resident service using the executable it replaced. Nodes that cannot reload through their supervisor
+can still be updated through their supported installer.
 
 ### Confirmed Web development builds
 
@@ -46,21 +68,28 @@ the assistant obtained the update. The installed version comes from the computer
 For a release source, the manager looks up the computer's OS, architecture and kind of
 program in the following order (`server/internal/devices/packages.go`).
 
-1. **The hub's own builds on its machine**: the node binary dir (`~/.persona/bin/nodes`, `PERSONA_NODE_BINARIES`: what `deploy.sh` puts there, what a self-updating hub's release brings, what an air-gapped hub's owner drops in) and the bundled dir (`PERSONA_NODE_BUNDLED`: the Docker image's own platform), checked in that order. A local candidate's Go build info must match the requested OS, architecture and program; a mismatched or non-Go file is ignored rather than sent, so the release lookup can supply the right build. `personad-<os>-<arch>` is what `<name>.version` beside it says, or else the hub's version, but only when the hub's version string occurs in the file: a node's self-check compares the version the build was linked with, so a file without it is an older build left in place (a platform the hub's update did not replace, a build a later step of a deploy has not replaced yet) and is skipped for the release (#12958). Finding the string proves nothing (a short version can occur in any build), so this never skips a build that would pass. A Windows build is `personad-windows-<arch>.exe`; one named without `.exe` (put there before Windows builds kept it) is still taken under the same check. A lookup is looked up again as soon as one of these files or its `.version` changes, not ten minutes later; `persona-node-<os>-<arch>` counts only when its `.version` says the hub's (`scripts/deploy/deploy.sh` and [private Hub publication](hub-update.md#node-upgrade-policy) put both programs there with their version sidecars).
+1. **The hub's own builds on its machine**: the node binary dir (`~/.persona/bin/nodes`, `PERSONA_NODE_BINARIES`: what `deploy.sh` puts there, what a self-updating hub's release brings, what an air-gapped hub's owner drops in) and the bundled dir (`PERSONA_NODE_BUNDLED`: the Docker image's own platform), checked in that order. A local candidate's Go build info must match the requested OS, architecture and program; a mismatched or non-Go file is ignored rather than sent, so the release lookup can supply the right build. `personad-<os>-<arch>` is what `<name>.version` beside it says, or else the hub's version, but only when the hub's version string occurs in the file: a node's self-check compares the version the build was linked with, so a file without it is an older build left in place (a platform the hub's update did not replace, a build a later step of a deploy has not replaced yet) and is skipped for the release (#12958). Finding the string proves nothing (a short version can occur in any build), so this never skips a build that would pass. A Windows build is `personad-windows-<arch>.exe`; one named without `.exe` (put there before Windows builds kept it) is still taken under the same check. A lookup is looked up again as soon as one of these files or its `.version` changes, not ten minutes later; in the mutable node binary dir `persona-node-<os>-<arch>` counts only when its `.version` says the hub's (`scripts/deploy/deploy.sh` and [private Hub publication](hub-update.md#node-upgrade-policy) put both programs there with their version sidecars), while in the bundled dir (`PERSONA_NODE_BUNDLED`) a `persona-node-<os>-<arch>` without a `.version` sidecar is also taken when it carries the hub's version string (matching bundled `personad-*`, while an explicit mismatched `.version` is still rejected).
 2. **The release of the hub's version**, from the hub's `node_packages.url` (`docs/operations/config.md`; default: the hub's update source, `hub.json`'s `update.url` or the build's update URL, the publisher's `dl/`, fetched through `update.proxy` when it has one: `docs/operations/hub-update.md` ("Update source")): `dl/<version>/manifest.json`, which `scripts/release/publish.sh` keeps for every release with its node builds (and under `X.Y.Z` too when the release is the tag `vX.Y.Z`, a Docker image's version). A persona-node device gets the release's persona-node (`latest.json` and the release manifest list it under `nodes`).
    **A source without `dl/<version>/`** (a GitHub repository's `releases/latest/download`, the official update source) answers 404 there, so the manager reads its `latest.json`: when that release is the hub's own version it is the release of the hub's version (2. above, not a fallback, so automatic node updates send it), else the fallback below. A build listed in `latest.json` is downloaded from `dl/<version>/` first and, when that answers 404, from where hub self-update fetches it: on GitHub the release's own tag (`releases/download/v<version>/`), elsewhere beside `latest.json` (`docs/operations/hub-update.md` ("Update source")); it is checked against the same manifest either way. A release published between the lookup and the download therefore cannot replace a GitHub build; from another such source the download fails saying a newer release was published (the source's `latest.json` is read once more to tell), not that the build did not check out, and the next **Redeploy** looks the build up afresh. Through v0.5.3 the manager asked `dl/<version>/` only, so on a GitHub source every lookup failed with "not found".
 3. **The fallback, on by default**: with no build of the hub's version anywhere (an `edge`, dev or pull request image), the newest release (`dl/latest.json`) when it has a package for the running program that this manager can drive. The manager checks the manifest's `node_protocol`, `node_protocol_min` and `node_capabilities`, judged like a connected node's handshake (`docs/protocol/protocol.md` ("Node handshake")). Such a node runs another build than the hub, and that is up to date: the machine shows the build it runs, and no update is offered while it runs it. A fallback build is never sent by itself (on connect or after the hub's update): it is offered on the machine's card and sent only on **Redeploy**, as nobody chose to run another version than the hub's. Builds of the hub's own version, its own or its release's, go out by themselves as before when automatic node updates are on (`auto_update_nodes`, below).
 4. **Nothing**: **Redeploy** is not offered (`can_deploy` false) and `deploy_reason` says why and what to do, in the app's language.
 
+**Editions** ([core-install.md](core-install.md), "Updates stay core-only"): a node says in `node.info` whether it is
+the core edition (`edition: "core"`; a full build and every older node say nothing). The manager reads only its own
+edition's manifests (`core-manifest.json`, `core-latest.json` for a core-only hub) and sends a node only a build of
+the node's edition: a build in the node binary dir is checked by the build tag its Go build info records, and a node
+of the other edition than the hub gets no release build (`deploy_reason` says so). The node checks the staged file
+the same way before it replaces its program.
+
 The Persona Link connector a switch from SSH sends ([link.md](link.md) "Switching from SSH") is found the same way, of the hub's version only: `persona-link-<os>-<arch>` in the node binary dir when its `.version` says the hub's (`scripts/deploy/deploy.sh` puts it there beside the node builds), else the release's (`dl/<version>/`, listed under `links` in its manifest), with the same checks and cache. There is no fallback to another release; without one the switch is not offered for that platform (`no_package`).
 
-A fetched build is used only after it checks out, the way hub self-update checks its own (nothing is signed, `docs/operations/hub-update.md` ("Security: no signing")): size and sha256 of the archive and sha256 of the unpacked binary, from the manifest over HTTPS; its Go build info says that OS, architecture and kind of program; on the manager's own platform it runs and its `version -v` says the release's version and build. Other platforms' builds cannot run on the hub. Downloads go through `node_packages.proxy` (an `http://` proxy, `internal/netproxy`; the environment's proxies are not used) with a timeout, are staged and checked beside the cache, and land in `<data dir>/cache/nodes/<version>/` with a record of what they are only then (nothing half written is ever used); the cache serves them again, also while the site does not answer. Lookups are remembered for ten minutes, a site that does not answer for one; the machine list never waits for one: it is looked up in the background, the build found before standing meanwhile, and **Redeploy** looks it up afresh. While the site does not answer, the build found or fetched before stands (after a restart, the newest cached fallback this manager drives); a queued update waits, and a node already running what it was sent is confirmed. A mirror must answer 404 for a file it does not have: any other error counts as the site being away.
+A fetched build is used only after it checks out, the way hub self-update checks its own (nothing is signed, `docs/operations/hub-update.md` ("Security: no signing")): size and sha256 of the archive and sha256 of the unpacked binary, from the manifest over HTTPS; its Go build info says that OS, architecture and kind of program; on the manager's own platform it runs and its `version -v` says the release's version and build. Other platforms' builds cannot run on the hub. Downloads go through `node_packages.proxy` (an `http://` proxy, `internal/netproxy`; the environment's proxies are not used) with an inactivity timeout (reset on header arrival and each chunk read, so slow links that keep transferring bytes are not cut off by a short total deadline), are staged and checked beside the cache, and land in `<data dir>/cache/nodes/<version>/` with a record of what they are only then (nothing half written is ever used); the cache serves them again, also while the site does not answer. Lookups are remembered for ten minutes, a site that does not answer for one; the machine list never waits for one: it is looked up in the background, the build found before standing meanwhile, and **Redeploy** looks it up afresh. While the site does not answer, the build found or fetched before stands (after a restart, the newest cached fallback this manager drives); a queued update waits, and a node already running what it was sent is confirmed. A mirror must answer 404 for a file it does not have: any other error counts as the site being away.
 
 Windows release downloads keep `.exe` before `.gz` (`personad-windows-amd64.exe.gz`, `persona-node-windows-amd64.exe.gz`), and their unpacked cache files retain `.exe`; only the `.gz` suffix is removed. They are node packages, never a native hub self-update selection. Releases up to v0.9.1 list no Windows `personad` in their manifest (the downloads were added to the GitHub release afterwards), so a hub's own update installs a Windows build into `bin/nodes` only from the next release on; `scripts/deploy/deploy.sh` puts the Windows builds there itself.
 
 ### Redeploy and automatic updates
 
-When the web Machines page or machine detail shows a version mismatch, click **Redeploy**. The page then shows **Waiting for idle**, **Transferring**, **Restarting**, **Confirming** in turn. Finishing the file transfer does not mean success: the machine must reconnect and actually run the target version before the hub confirms the update is complete.
+When the web Machines page or machine detail shows a version mismatch, click **Redeploy**. The page then shows **Waiting for idle**, **Transferring**, **Waiting to restart**, **Restarting**, **Confirming** in turn. Finishing the file transfer does not mean success: a fresh redeploy never short-circuits before installing, and the hub confirms completion only after a replacement node process comes up and reports the exact non-empty target version (requiring a new `node_instance_v1` `instance.id` whenever the previous process reported one, and rejecting pre-deploy connections or unreplaced residents on both RPC and SSH / tailcat deploys). Over slow links, `node.update.begin` and each `node.update.chunk` carry a per-step progress timeout rather than a short total transfer deadline, `node.update.commit` keeps its full `nodeupdate.CommitWait` budget independently, and SSH / tailcat uploads are bounded by byte-transfer inactivity rather than a fixed wall-clock cutoff.
 
 The assistant's `machine_redeploy` tool starts this same operation for one machine and waits for its confirmed success or failure. Its wait is separate from the job: canceling the tool call does not cancel the deployment, and the machine card keeps the same phases and result as a button-started update. The tool refuses to target the machine running its own conversation, since that conversation would keep the node busy while waiting for the result; use a conversation on another machine.
 
@@ -84,11 +113,11 @@ A new protocol cannot make an old node that does not know it update itself. When
 
 Reinstalling the independent Persona Link helpers on Mac does not replace an installed resident node automatically; upgrading the connector does not count as doing this step. The first migration should use a node artifact that includes this capability.
 
-Updates are offered only for resident nodes with a supported way to recover the process: systemd or launchd, recognized by the environment they set (`INVOCATION_ID`, `XPC_SERVICE_NAME`), or another supervisor that starts the node again whenever it exits and says so by running it as `node --attach --supervised` (a container's entry script, supervisord, runit, s6 on Linux and macOS, [link.md](link.md) "Without systemd"; persona-link's scheduled-task supervisor on Windows, [windows.md](windows.md) "Updates through the hub"). A stdio node run directly, or a resident process started by hand with nothing to restart it (nohup, cron `@reboot`), shows why it cannot be updated remotely. An old hub lacks the new orchestration logic and must also first be upgraded through its original channel.
+Updates are offered only for resident nodes with a supported way to recover the process: systemd or launchd, recognized by the environment they set (`INVOCATION_ID`, `XPC_SERVICE_NAME`), or another supervisor that starts the node again whenever it exits and says so by running it as `node --attach --supervised` (a container's entry script, supervisord, runit, s6 on Linux and macOS, [link.md](link.md) "Without systemd"; persona-link's scheduled-task supervisor on Windows, [windows.md](windows.md) "Updates through the hub"). A stdio node run directly, or a resident process started by hand with nothing to restart it (nohup, cron `@reboot`), shows why it cannot be updated remotely. On macOS under launchd, in-place single-binary updates are refused when the executable runs inside a `.app` bundle (which would break the bundle code seal). Instead, `Persona Link.app`-bundled nodes advertise `mac_bundle_update_v1` and `update_managed_by: "persona_link_app"`, skip automatic Hub single-binary redeploys, and support `node.update.trigger_bundle`, which opens `persona://check-updates` on `Persona Link.app`; Sparkle 2 then performs an atomic bundle update (automatic by default with a menu opt-out, using rolling stable/beta repository appcast feeds) coordinated with `node.sock` `bundle_update.prepare` (60 s park TTL, bounded idle retries) / `bundle_update.commit_exit` (with busy retry/re-park recovery and bundled `persona-node version` check) / `bundle_update.cancel` (`server/internal/node/bundle_update.go`). An old hub lacks the new orchestration logic and must also first be upgraded through its original channel.
 
 ## Protocol and install boundaries
 
-`node.info` gains the optional `node_update` and `node_update_reason`. Old nodes do not report them and are treated as unsupported. The existing `POST /api/v1/machines/{mid}/deploy` is unchanged; the machine model gains `can_deploy`, `deploy_reason` and `deploy_phase`, and old clients that ignore the new fields still work.
+`node.info` gains the optional `node_update`, `node_update_reason`, `update_draining` (present with `{id, target}` while a resident node is draining active work for an accepted update), and `edition` (above). Nodes that report draining advertise `node_update_drain_v1` in `capabilities`. Old nodes do not report these fields and are treated as unsupported or legacy-confirming. The existing `POST /api/v1/machines/{mid}/deploy` is unchanged; the machine model gains `can_deploy`, `deploy_reason` and `deploy_phase` (`waiting_idle`, `transferring`, `draining`, `restarting`, `confirming`), and old clients that ignore the new fields still work.
 
 node RPC:
 
@@ -124,13 +153,25 @@ content (#12528), so the first run of a file the process has not seen pass gets 
 later runs get the short limit again (5 s for this preflight, 20 s for the update's own staging and signing checks,
 which follow the same rule). Each check is one run, so 60 s is the most it waits, and a replacement that never answers
 still fails. A check that ran out of time says `node-update-check timed out after …`, which tells it apart from a
-version, platform or program mismatch. If preflight fails, the resident keeps serving and
-logs the exact error along with the replacement's reported version, OS, architecture, program and listener handover
-support when it could read them. For an RPC deployment, the node sends `node.update.preflight_failed` with the
-transaction `id` and `error`. The hub ends the matching deploy job with that error, and the local watchdog still
-handles recovery. Retrying the same commit while recovery is pending returns the same error. When no failure
-notification arrives, including from older nodes, the hub keeps the two-minute confirmation timeout. Older hubs
-ignore the notification.
+version, platform or program mismatch. `node.update.commit` answers only after the upload's checks, and with a signer those of up to
+two signed copies, each a new file. The hub's deploy and its relay therefore wait for that answer for
+`nodeupdate.CommitWait` (three first runs, two signings with their checks of the signature, and a margin: 4 min 40 s) and 10 s more, instead of taking a slow scan for a lost
+answer and showing a failed check as the two-minute `not_confirmed`. The relay's one client, `scripts/release/promote_node_release.py`, reads
+that commit for `COMMIT_WAIT` (300 s), and a hub test keeps it at least the relay's wait. If preflight, handover preparation, or handover announcement (`node.restarting`) fails before `exec`, the resident rolls back the staged executable immediately via `RollbackKeepCurrent`, removes the transaction marker so the watchdog exits without sending `SIGKILL`, keeps serving on the current version, and logs the exact error along with the replacement's reported version, OS, architecture, program and listener handover support when it could read them. For an RPC deployment, the node sends `node.update.preflight_failed` with the transaction `id` and `error` (including when `Announce` fails). The hub ends the matching deploy job with that error, and retrying the same commit ID returns the same error while a new upload can begin immediately. When no failure notification arrives, including from older nodes, the hub keeps the two-minute confirmation timeout. Older hubs ignore the notification.
+
+Once `node.update.commit` succeeds and its reply is written on a `node_update_drain_v1` resident node, the node enters
+the `draining` phase (`node.update.draining` event and `node.info.update_draining`) and holds the local rollback
+watchdog in draining mode while active work finishes, rather than starting the post-restart confirmation deadline
+before handover (#16517). The resident keeps the marker's `draining` flag set and slides its deadline while alive (so
+an older backup watchdog from disk drift also stays alive without falsely rolling back a live drain); for an adopted
+external binary (#15708) it refreshes only the adoption deadline without ever creating a backup or watchdog. Once
+draining finishes, the resident emits `node.restarting` (carrying `{id, target}`) and arms the fresh post-`exec`
+rollback deadline right before `exec`. On the hub, the two-minute post-restart confirmation timer (`not_confirmed`)
+starts only at that handover (or after a sustained disconnect during `draining`), not on the commit reply. During
+`draining`, the hub tolerates brief connection flaps that reconnect with a matching `update_draining` state, resumes
+tracking across a hub restart without misclassifying an online draining old-version node as `rolled_back`, and caps
+draining at a bounded maximum wait (`devices-deploy.drain_timeout`). Older nodes without `node_update_drain_v1` keep
+the legacy post-commit confirmation timer.
 
 An independent recovery process from the old version stays next to the executable; it restores the backup if the new version crashes, fails to start or times out before confirmation. Under systemd it is a separate transient user service, so it does not exit when the node's cgroup is cleaned up; under launchd, and under a supervisor declared with `--supervised`, it is a process detached in a session of its own, outside the node's process group. Replacement is allowed only after the recovery process is ready. The switch itself is the same on Linux and macOS: the node runs the new executable in place (exec, same process id), and the supervisor only matters when the node exits: a crash, or the recovery process stopping a new version that never confirmed, after which the supervisor's restart runs the restored old file. Windows has no exec and will not replace a running program's file: the node moves its file aside, puts the new one in place and exits with `nodeproto.RestartExitCode`, which persona-link's supervisor answers by starting it again at once; the recovery process there is detached and reports itself ready through the transaction marker, and rolls back the same way ([windows.md](windows.md) "Updates through the hub"). The recovery process distinguishes the node from a process that later reused its id by its exact start time, with `ps -o lstart=` as the portable fallback; with a declared supervisor the node checks at startup that `ps` can report it (BusyBox's cannot) and otherwise says why it cannot be updated. Recovery does not depend on the new node starting successfully, nor on the hub being online at the time. The necessary local recovery transaction marker is stored next to the binary, for the same reason as the hub's self-update: recovery must work when the database and remote connections are unavailable; the hub's business state and update tasks are not written to local JSON.
 
@@ -146,7 +187,20 @@ Markers written by binaries without the exact identity still work through their 
 
 On Linux, a killed or exited process that has not yet been reaped (state `Z` or `X` in procfs) has no live identity. The node treats such a watchdog as gone and starts a replacement, even if `ps` still reports its old start time. An authoritative missing-process or zombie result never falls back to `ps`; the fallback remains for unavailable exact readings and older transaction markers without an exact start time, after checking that the process is not known to be gone.
 
-After reconnecting, the hub first confirms the node can read sessions normally, then confirms the target version; confirmation can complete even if the original update task vanished because the hub restarted. Until it is confirmed online, the client keeps the failed or confirming state and does not treat a successful file transfer as a finished update. A failed update of one node does not trigger a rollback of the whole hub.
+After reconnecting, the hub first confirms the node can read sessions normally, then confirms the target version; confirmation can complete even if the original update task vanished because the hub restarted. If a previous deployment record in Postgres (`node.deploy.<machine id>`) had already been marked `failed` (for example after a late confirmation), confirming the matching target version on reconnect updates that persisted record to `succeeded` and clears the stored error so stale `not_confirmed` failures never resurface across later disconnects or hub restarts—provided the reconnected node is not the same unreplaced `previous_instance` from the failed attempt. Until a replacement process is confirmed online, the client keeps the failed or confirming state and does not treat a successful file transfer as a finished update. A failed update of one node does not trigger a rollback of the whole hub.
+
+## Hot update
+
+A node with `PERSONA_NODE_RUNNER_HOST=1` updates without waiting for its headless Claude conversations to go idle: they run in runner processes outside the node's process tree, the node's control plane switches by the in-place exec above, and the new image takes the runners over ("Runner adoption" below). Without the switch nothing of this applies and deploys follow the drain described above.
+
+- Every node reports its process instance in `node.info` (`instance: {id, pid, started_at}`, capability `node_instance_v1`; [protocol.md](../protocol/protocol.md) "Node handshake"), and the machine shows it as `node_instance`. A new `id` after a deploy is evidence that the node process really restarted, even though an exec keeps the pid.
+- `node_runner_v1` (headless conversations hosted by runners) and `node_hot_update_v1` (switching without waiting for them) are defined in `server/internal/nodeproto` and never in its static `Announced` list. A resident node adds `node_runner_v1` while the switch is on, and `node_hot_update_v1` too where it can take updates and execs in place (Linux, macOS); Windows, whose supervisor starts a new process, does not announce it until runner survival there is verified natively.
+## Socket handover
+
+Hooks, `personad mcp` and runtimes reach the node on `node.sock` and `runtime.sock`, not on the attach socket. A resident node keeps each of them as one listening socket for its whole life (`server/internal/node/sockkeep.go`): standby, a connection's Node and the runtime host serve views of it in turn, so a connection that arrives between two owners waits in the socket's backlog instead of being refused, and the socket file at the path never changes.
+
+- **Unix (in-place exec).** When the replacement's `node-update-check` reports `socket_handover`, the exec hands both listeners over as well, in `PERSONA_NODE_HANDOVER_SOCKETS=<pid>:<node.sock fd>:<runtime.sock fd>` beside the existing three-field `PERSONA_NODE_HANDOVER` ticket (which keeps its exact format, so an older image still reads it). Right before the exec the node stops accepting on them; a hook or MCP call that dials during the exec sits in the backlog and the new image, which adopts the same sockets, answers it. A first dial no longer meets "no node" during an update, and a call is never cut after it was sent. A replacement without `socket_handover` (an older build, a downgrade) gets only the old ticket and binds both paths anew, as before; a socket ticket that does not check out (another pid, a descriptor that is not a socket on that path) is dropped and the path is bound anew, never a reason not to start.
+- **Windows (and any restart without exec).** The node exits and its supervisor starts the new program as a new process, so the sockets cannot be handed over. Just before it exits for the restart the node writes `node-restarting` beside `node.sock`; the next node removes it as soon as it listens. A hook whose first dial finds no node while a mark younger than 30 s is there retries every 250 ms for up to 5 s (`nodeclient/restartmark.go`) instead of handing its dialog straight back to the terminal; without a mark, or with an older one, one dial decides as before. `personad mcp` already retries a call that was never sent for 15 s.
 
 ## Verification
 
@@ -168,3 +222,130 @@ The publisher config uses the existing Hub `remote_root`, `credentials_command`,
 The Hub must support `POST /api/v1/machines/{mid}/node-update/{action}`. This full-credentials-only relay accepts only `info`, `sessions`, `begin`, `chunk`, `commit`, `abort`, and `confirm`. Each call checks the explicit owner and fresh node UID, executable and platform. It forwards through the existing `devices.call` contract, so the carrying manager needs no new package-selection code. The old node must already advertise `node_update` and enable transactional updates; lacking that capability is an explicit unsupported bootstrap boundary. After replacement, the publisher requires the requested version and `manager_update_inventory_v1` before confirming. A new invocation finding the version already installed fails closed rather than manufacturing native hash transfer proof; retain the original transaction receipt. Node confirmation does not prove a manager is idle or permission defaults have taken effect; obtain fresh manager inventory separately.
 
 An older Hub without this relay fails closed. Upgrade that Hub through its original release service first; upgrading an independent manager first would create a circular prerequisite. The fixed node artifact remains unchanged. Normal Redeploy keeps its existing package ordering, and automatic fleet updates remain disabled throughout this explicit single-target operation.
+
+### Internal runner foundation
+
+Audience: maintainers implementing headless process hosting. This foundation does not change Assistant or Agents
+interfaces. The reserved node configuration key `node.runner_host` is a boolean, defaults to `false`, and is represented
+by `runnerproto.Config.RunnerHost`. The opt-in `Start` helper refuses launch when it is false. No production conversation
+spawn path calls it; production uses `Prepare`/`Launch`. The capabilities are announced only behind the switch ("Runner adoption").
+
+The pure `internal/noderunner/runnerproto` contract is listed in the architecture guard inventory; the host declares
+the application layer and keeps launch options private.
+
+The hidden `personad runner --data-dir <directory> --log-dir <directory> --conv <id> -- <program> [arguments]` command
+owns the child's stdin, stdout and stderr. `internal/noderunner` provides the host and client for `runner_v1` over the
+local AF_UNIX endpoint `<DataDir>/run/runners/<id>.sock`. IDs contain only ASCII letters, digits, underscores and hyphens
+(up to 64 characters). The directory is private (0700); sockets, metadata and output files use 0600. Windows explicitly protects the runtime directory DACL and diagnostic files, granting full access only to the
+current account and SYSTEM; descendants inherit that private ACL.
+Metadata `<id>.json` contains only `conv`, `pid`, `start_time`, `runner_protocol`, `binary_version` and `socket`, never
+conversation business state. An existing socket or metadata is not removed to make a duplicate runner start.
+
+Each connection sends a newline-delimited JSON handshake with `conv`, `pid`, `start_time`, `protocol` and `last_seq`.
+The host checks its own exact `osproc.ProcIdentity` (the same identity primitive used by the update watchdog) and replies
+`ready` or `error`. A new valid controller replaces the previous connection. Output events have `type: output`, a shared
+monotonically increasing `seq`, `stream` (`stdout` or `stderr`) and `data` (JSON base64 bytes, excluding the line delimiter).
+The client supplies its last applied sequence when reconnecting. The host replays strictly greater sequences and joins
+live output under the journal lock. Application-level durable acknowledgement and adoption are later phases.
+
+The memory ring retains at most 256 records and 1 MiB of line data. The private `<id>.events` spill directory holds
+JSONL segments of approximately 1 MiB, totaling at most 64 MiB. Oldest complete segments are removed automatically.
+A cursor older than retention, or ahead of the host, returns an explicit replay-gap error; bounded retention cannot
+promise lossless replay for an indefinitely absent controller. CLI lines above 1 MiB fail closed by stopping the child.
+Disk errors also stop the child instead of continuing with unrecorded output. Spill files are removed when the host exits.
+
+Control requests are `input` (base64 `data`), `signal` (`term` or `kill`), `heartbeat`, `idle` (boolean `idle`) and `exit_idle`.
+The controller sends heartbeats within 90 seconds; the host answers `heartbeat`. `exit_idle` rejects busy children.
+An orphan timeout hook (24 hours by default) stops only an explicitly idle child. The initial state is busy. Shutdown
+closes stdin, requests group termination, then forces termination after five seconds. A connected client receives final
+output followed by `exit`; process exit status is also the runner command's status. Version retirement policy, proxies,
+headless migration and node adoption are deliberately outside this foundation.
+
+Detached startup uses a separate Linux user scope when a working user systemd manager is available, otherwise a new
+session; macOS uses a new session. Windows requests job breakaway and detached/no-console creation, and the Link
+supervisor job permits explicit breakaway while keeping kill-on-close for its ordinary children. Platform survival under
+service-manager restarts still requires native integration testing. Runner diagnostics use `runner-<id>.log` and one
+rotated backup, each bounded to 4 MiB; child stderr is an output stream and never joins node stderr.
+
+A node that ends cleanly and not for a hot update stops the runners it owns before it exits or execs; one that ends
+without that (a crash, `SIGKILL`, the update recovery process stopping a version that never
+confirmed) leaves them behind, never marked idle, so the orphan hook never stops them, and their names (socket,
+metadata, spill directory, bootstrap rendezvous, gate socket) would refuse every later launch of the conversation.
+`noderunner.Reclaim` frees them for a node process that does not own them: it stops a live runner through
+`runner_v1` (cache `close`, then `term`), kills it by its exact process identity if it has not ended within 8 seconds,
+stops a CLI left running by a runner that died, and removes a name only once nobody accepts on it, the socket last.
+A pid reused by another process is never signalled, and a listener that still answers is left with
+`ErrEndpointInUse`. The node calls it for one conversation before each runner launch, unless this process still owns
+that conversation's runner, and the resident node runs `noderunner.ReclaimAllExcept` once at startup, before it serves,
+bounded to 15 seconds and whether or not `PERSONA_NODE_RUNNER_HOST` is on now, so turning the switch off and
+restarting also clears what it left. With the switch on, the runners named by a valid handover record are left out of
+the sweep and adopted instead ("Runner adoption").
+
+### Runner adoption
+
+Audience: maintainers operating nodes with `PERSONA_NODE_RUNNER_HOST=1`; nothing here runs with the switch off
+(`server/internal/node/runner_handover.go`, `server/internal/noderunner/adopt.go`).
+
+- **Applied cursor.** The node reads a runner's output through `runnerStreams`: each event is handed whole to its line
+  reader, and it counts as applied only once that reader comes back for more, so the cursor never passes a line that has
+  not been acted on (both streams share one lock).
+- **Handover records.** Each runner-hosted conversation the node owns has a record,
+  `<DataDir>/run/runner-handover/<conv>.json` (directory 0700, file 0600, written atomically), refreshed at most once a
+  second while it changes: the runner's exact pid and start time, the applied cursor, the conversation's process state
+  (launcher, directory, mode, effort, model fingerprint, busy flag, background tasks, context size, the answer being
+  generated) and its gate addresses (keys of local proxy addresses the CLI already holds; no credentials). It is removed
+  when the runner ends in this process. A node killed outright (a crash, the watchdog rolling back an image that never
+  confirmed) therefore leaves records a restarted image adopts, re-reading at most about a second of output.
+- **Hot exit.** `Prepare` and the commit check count a handover-capable runner-hosted Claude conversation (CLI running,
+  runner read by this process, registered, not a warm spare) neither as busy nor as something to stop. When the
+  handover is acknowledged the resident arms it (`ArmRunnerHandover`), and the keeper's `stopAll` hands those runners
+  over before anything else: it closes the control connection, lets the line readers finish what they hold (3 s bound),
+  writes the final record, and stops nothing; the gate socket's listener goes with the process. Codex, external
+  adapters, direct spawning and every other process keep the existing `node_update_busy` / stop behavior, as does any
+  exit that is not armed.
+- **Startup.** `AdoptOrReclaimRunners` keeps each record whose runner still runs and answers (`noderunner.Locate`),
+  drops the others, and reclaims every other runner name. The first connection's Node then re-dials each kept runner with
+  its cursor (`noderunner.Adopt`; the runner replays strictly later events, including those produced while no node read),
+  removes the dead gate socket name and listens on it again at the same path (the runner's forwarder retries dialing for
+  15 s), restores the gate addresses under the same keys, rebuilds the conversation's process and puts it in the keeper
+  before `keeper.adopt`. A runner that cannot be re-dialed (replay gap, identity mismatch) is reclaimed.
+- **Transaction binding.** With `node_hot_update_v1`, `node.update.commit` first waits up to 30 s for launches still
+  starting and up to 10 s for other admitted RPCs, refusing with `node_update_busy` past either, then records the
+  committed update's runner inventory in `<DataDir>/run/runner-handover/update.json`. The hot exit adds what became of
+  each (`handed_over`, `finished` before the exit, `stopped`). The image the update targeted reports
+  `runners_before` (every runner counted) and `runners_reattached` (taken over by it, or finished before the exit) in
+  `node.info` and refuses `node.update.confirm` until the takeover ran and both are equal; a successful confirm drops the
+  file. Another version (a rollback, a later update) discards it at startup.
+
+### Capability-gated Runner handover
+
+All additions are optional and leave the node protocol floor unchanged. Old nodes keep
+`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
+A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
+30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
+if either cannot safely finish. The hub skips its idle polling only for that capability.
+It transfers the package, commits, and displays `deploy_phase: switching` through confirmation.
+
+`node.info.runners` optionally lists `{session, runner_version, protocol, since}`; `since` is
+UTC. A node advertising the capability supplies complete inventory and associates handover
+evidence with its pending update transaction. It also refuses `node.update.confirm` until that
+transaction's Runner handover is complete, so an older hub cannot confirm it prematurely.
+The node reports optional integer `runners_before` and `runners_reattached` after handover,
+including explicit zeroes for an empty inventory. These count the committed transaction's
+Runner inventory, not just processes found by a later scan. A node must retain both counts
+until that update is confirmed or rolled back. Runners that finish during handover must still
+be accounted for as successfully reattached before their idle retirement. The new instance must
+have a different `instance.id`; missing counters, negative counts or unequal counts never
+confirm. The hub persists its pre-transfer count and instance with the deployment and requires
+the handover inventory to cover that count. It withholds `node.update.confirm` on incomplete
+evidence, reports `not_confirmed`, and leaves the existing node watchdog to restore the old binary.
+An eager reconnect must never bypass this check. While reattachment is incomplete, the hub
+refreshes `node.info` within the existing confirmation deadline so progress after the first
+handshake can be confirmed. No new rollback RPC is introduced.
+
+Machine snapshots optionally carry `legacy_runners`, the number of distinct conversations in
+reported Runners whose nonempty version differs from the current node version. Offline inventory
+is hidden. Machines explains that these conversations continue on the previous version and
+switch after finishing; it does not imply that the node update is still waiting for them.
+Old clients ignore added fields and unknown phases; new clients keep their generic deployment
+fallback for unknown phases. Capability production and Runner retirement are separate node work.

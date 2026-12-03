@@ -8,35 +8,16 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// Card is a message card (card JSON 2.0: Markdown with headings, tables and code blocks; Feishu 7.20 and later).
-// Buttons carry a value that comes back in the card.action.trigger callback (CardAction.Action.Value); buttons inside
-// a form submit it too (CardAction.Action.FormValue). 2.0 rejects unknown fields, so only documented ones are written.
-type Card struct {
-	Schema string         `json:"schema"`
-	Config map[string]any `json:"config"`
-	Header *cardHeader    `json:"header,omitempty"`
-	Body   cardBody       `json:"body"`
-}
-
-type cardHeader struct {
-	Title       plain  `json:"title"`
-	Subtitle    *plain `json:"subtitle,omitempty"` // who or where, under the title
-	Template    string `json:"template,omitempty"`
-	TextTagList []any  `json:"text_tag_list,omitempty"` // tags on the right of the title
-}
-
-type cardBody struct {
-	Elements []any `json:"elements"`
-}
-
-type plain struct {
-	Tag     string `json:"tag"`
-	Content string `json:"content"`
-}
+// Card builds the neutral card wire value in place.
+type Card assistantwire.BotCard
+type cardHeader = assistantwire.BotCardHeader
+type cardBody = assistantwire.BotCardBody
+type plain = assistantwire.BotCardText
 
 func text(s string) plain { return plain{Tag: "plain_text", Content: s} }
 
@@ -57,9 +38,9 @@ const (
 // NewCard starts a card; an empty title leaves the header out. summary is what the chat list shows for it (an
 // assistant card in it as its title or fallback, never its JSON).
 func NewCard(title, template, summary string) *Card {
-	cfg := map[string]any{"update_multi": true}
+	cfg := &assistantwire.BotCardConfig{UpdateMulti: true}
 	if s := strings.TrimSpace(wire.AssistantCardText(summary)); s != "" {
-		cfg["summary"] = map[string]any{"content": clipRunes(oneLine(s), 60)}
+		cfg.Summary = &assistantwire.BotCardSummary{Content: clipRunes(oneLine(s), 60)}
 	}
 	c := &Card{Schema: "2.0", Config: cfg, Body: cardBody{Elements: []any{}}}
 	if title != "" {
@@ -87,15 +68,9 @@ func (c *Card) Note(s string) *Card {
 	return c
 }
 
-// Collapsible adds a folded panel: title on its header, md inside.
+// Collapsible adds a folded panel with a border and expand arrow: title on its header, md inside.
 func (c *Card) Collapsible(title, md string) *Card {
-	if strings.TrimSpace(md) == "" {
-		return c
-	}
-	c.Body.Elements = append(c.Body.Elements, map[string]any{"tag": "collapsible_panel", "expanded": false,
-		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": title}},
-		"elements": []any{map[string]any{"tag": "markdown", "content": md}}})
-	return c
+	return c.Panel(title, false, md)
 }
 
 func (c *Card) HR() *Card {
@@ -184,23 +159,29 @@ func (c *Card) AppendToLinks(b Button) *Card {
 	return c.Buttons(b)
 }
 
-// linkRowMost is how many links a row shows as buttons; past that it shows one less and a "more" menu with the rest.
-const linkRowMost = 3
-
 // linkItem is one link of a row of links: what it says, where it goes, and where it goes on the desktop (pc).
 type linkItem struct{ label, url, pc string }
 
-// Link adds a link to the card's row of links, the last element when it is one, else a new one at the end: at most
-// linkRowMost buttons, the rest in the row's "more" menu, each address once. A link a card cannot open is left out.
+// Link adds a link to the card's row of links, the last element when it is one, else a new one at the end: every link
+// renders as a real open_url button in a flowing column_set, each address once. A link a card cannot open is left out.
 func (c *Card) Link(label, u string) *Card { return c.addLink(linkItem{label, u, u}) }
 
 // PageLink is Link for a page of Persona's web app, opened in Feishu's sidebar on the desktop (PageBtn).
 func (c *Card) PageLink(label, u string) *Card { return c.addLink(linkItem{label, u, SidebarURL(u)}) }
 
 func (c *Card) addLink(it linkItem) *Card {
-	if it.label = strings.TrimSpace(it.label); it.label == "" || !linkOK(it.url) {
+	norm, ok := normalizeOpenURL(it.url)
+	if it.label = strings.TrimSpace(it.label); it.label == "" || !ok {
 		return c
 	}
+	if it.pc == "" || it.pc == it.url {
+		it.pc = norm
+	} else if normPC, okPC := normalizeOpenURL(it.pc); okPC {
+		it.pc = normPC
+	} else {
+		it.pc = norm
+	}
+	it.url = norm
 	if i := c.linkRowAt(); i >= 0 {
 		items, _ := linkRowItems(c.Body.Elements[i])
 		for _, x := range items {
@@ -245,33 +226,22 @@ func smallPrint(el any) bool {
 	return false
 }
 
-// linkRow lays links out as a row: all as buttons up to linkRowMost, else one less and a "more" menu.
+// linkRow lays links out as a flowing row of open_url buttons (column_set flex_mode="flow" wraps across lines on
+// narrow screens). Links are never placed inside an overflow menu because Feishu Card JSON 2.0 ignores option-level
+// multi_url when an overflow carries callback behaviors; LinkBtn open_url opens reliably on desktop and mobile.
 func linkRow(items []linkItem) map[string]any {
-	shown := items
-	var rest []linkItem
-	if len(items) > linkRowMost {
-		shown, rest = items[:linkRowMost-1], items[linkRowMost-1:]
-	}
-	var bs []Button
-	for _, it := range shown {
+	bs := make([]Button, 0, len(items))
+	for _, it := range items {
 		b := LinkBtn(it.label, it.url)
 		if it.pc != "" {
 			b["behaviors"].([]any)[0].(map[string]any)["pc_url"] = it.pc
 		}
 		bs = append(bs, b)
 	}
-	if len(rest) > 0 {
-		var menu []MenuItem
-		for _, it := range rest {
-			menu = append(menu, MenuItem{Label: it.label, URL: it.url, PC: it.pc})
-		}
-		bs = append(bs, Overflow(map[string]any{"a": "nop"}, menu...))
-	}
 	return buttonRow(bs)
 }
 
-// linkRowItems are the links of a row of links (link buttons, then a "more" menu of links); ok is false for any
-// other element.
+// linkRowItems are the links of a row of links (all open_url link buttons); ok is false for any other element.
 func linkRowItems(el any) (items []linkItem, ok bool) {
 	row, isMap := el.(map[string]any)
 	if !isMap || row["tag"] != "column_set" || row["flex_mode"] != "flow" {
@@ -300,15 +270,11 @@ func linkRowItems(el any) (items []linkItem, ok bool) {
 			default:
 				return nil, false
 			}
-			if it, isLink := linkButton(b); isLink {
-				items = append(items, it)
-				continue
-			}
-			menu, isMenu := linkMenu(b)
-			if !isMenu {
+			it, isLink := linkButton(b)
+			if !isLink {
 				return nil, false
 			}
-			items = append(items, menu...)
+			items = append(items, it)
 		}
 	}
 	return items, true
@@ -344,29 +310,6 @@ func plainContent(v any) string {
 		return s
 	}
 	return ""
-}
-
-// linkMenu is the links of b when it is a "more" menu of links only.
-func linkMenu(b Button) ([]linkItem, bool) {
-	if b["tag"] != "overflow" {
-		return nil, false
-	}
-	opts, _ := b["options"].([]any)
-	var items []linkItem
-	for _, raw := range opts {
-		o, isMap := raw.(map[string]any)
-		if !isMap {
-			return nil, false
-		}
-		mu, _ := o["multi_url"].(map[string]any)
-		u, _ := mu["url"].(string)
-		if u == "" {
-			return nil, false
-		}
-		pc, _ := mu["pc_url"].(string)
-		items = append(items, linkItem{plainContent(o["text"]), u, pc})
-	}
-	return items, len(items) > 0
 }
 
 // Form adds a form: its fields (Input, Select, MarkdownBlock) and the submit buttons under them.
@@ -419,6 +362,114 @@ func (c *Card) JSON() string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// StripLinkButtons removes open_url link buttons (and any column / column_set left empty by their removal) from a
+// rendered Card JSON 2.0 payload while preserving prose Markdown, tables, panels, headers, notes, and callback
+// buttons. It returns (cardJSON, false) when the card contains no open_url buttons or cannot be parsed.
+func StripLinkButtons(cardJSON string) (string, bool) {
+	var root map[string]any
+	if err := json.Unmarshal([]byte(cardJSON), &root); err != nil {
+		return cardJSON, false
+	}
+	body, ok := root["body"].(map[string]any)
+	if !ok {
+		return cardJSON, false
+	}
+	els, ok := body["elements"].([]any)
+	if !ok || len(els) == 0 {
+		return cardJSON, false
+	}
+	next, changed := stripLinkButtonsInElements(els)
+	if !changed {
+		return cardJSON, false
+	}
+	body["elements"] = next
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(root); err != nil {
+		return cardJSON, false
+	}
+	return strings.TrimSuffix(b.String(), "\n"), true
+}
+
+func stripLinkButtonsInElements(els []any) ([]any, bool) {
+	changed := false
+	out := make([]any, 0, len(els))
+	for _, raw := range els {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			out = append(out, raw)
+			continue
+		}
+		if isOpenURLButton(m) {
+			changed = true
+			continue
+		}
+		switch m["tag"] {
+		case "column_set":
+			cols, _ := m["columns"].([]any)
+			keptCols := make([]any, 0, len(cols))
+			setChanged := false
+			for _, rawCol := range cols {
+				col, ok := rawCol.(map[string]any)
+				if !ok {
+					keptCols = append(keptCols, rawCol)
+					continue
+				}
+				colEls, _ := col["elements"].([]any)
+				keptEls, colChanged := stripLinkButtonsInElements(colEls)
+				if colChanged {
+					setChanged = true
+				}
+				if len(keptEls) == 0 && len(colEls) > 0 {
+					setChanged = true
+					continue
+				}
+				if colChanged {
+					col["elements"] = keptEls
+				}
+				keptCols = append(keptCols, col)
+			}
+			if setChanged {
+				changed = true
+				if len(keptCols) == 0 {
+					continue
+				}
+				m["columns"] = keptCols
+			}
+		case "collapsible_panel", "form":
+			if sub, ok := m["elements"].([]any); ok {
+				keptSub, subChanged := stripLinkButtonsInElements(sub)
+				if subChanged {
+					changed = true
+					m["elements"] = keptSub
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	return out, changed
+}
+
+func isOpenURLButton(m map[string]any) bool {
+	if m["tag"] != "button" {
+		return false
+	}
+	if _, ok := m["multi_url"]; ok {
+		return true
+	}
+	if _, ok := m["url"]; ok {
+		return true
+	}
+	behs, _ := m["behaviors"].([]any)
+	for _, raw := range behs {
+		if b, ok := raw.(map[string]any); ok && b["type"] == "open_url" {
+			return true
+		}
+	}
+	return false
+}
+
 // Raw is the card as a callback's new card (CardResponse.Card).
 func (c *Card) Raw() *CardPayload { return &CardPayload{Type: "raw", Data: c} }
 
@@ -429,14 +480,18 @@ var (
 	inlineRe = lazyre.New("`[^`\n]+`")
 	// A list item's line: its indentation, its marker ("- ", "* ", "+ ", "1. ", "1) ") and what follows it.
 	listItemRe = lazyre.New(`^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+\S`)
+	// A GitHub Flavored Alert blockquote marker (Feishu CardKit renders [!NOTE] verbatim unless rewritten).
+	// CommonMark blockquotes allow at most 3 leading spaces; 4+ spaces or leading tabs start an indented code block.
+	alertLineRe = lazyre.New(`(?i)^( {0,3}>[ \t]*)\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+(.*))?$`)
 )
 
 // CardMarkdown turns GitHub Markdown (a model's answer) into what a card shows as written: outside code, "<" is
 // escaped, since cards read <at>, <font>, <link>… as their own tags (and drop what they do not know); an autolink
-// (<https://…>, <mailto:…>) becomes a card link first; and a list is nested the way cards nest it (listIndent). The
-// assistant's persona-card charts are written as numbers first (PersonaCards).
+// (<https://…>, <mailto:…>) becomes a card link first; GitHub blockquote alerts become bold labels; and a list is
+// nested the way cards nest it (listIndent). The assistant's persona-card charts are written as numbers first
+// (PersonaCards).
 func CardMarkdown(s string) string {
-	s = listIndent(PersonaCards(s))
+	s = listIndent(rewriteAlerts(PersonaCards(s)))
 	var b strings.Builder
 	last := 0
 	for _, loc := range fenceRe.FindAllStringIndex(s, -1) {
@@ -499,6 +554,54 @@ func listIndent(s string) string {
 			levels = append(levels, w)
 		}
 		lines[i] = strings.Repeat("    ", len(levels)-1) + rest
+	}
+	return strings.Join(lines, "\n")
+}
+
+func alertTitle(kind string) string {
+	switch strings.ToUpper(kind) {
+	case "NOTE":
+		return "Note"
+	case "TIP":
+		return "Tip"
+	case "IMPORTANT":
+		return "Important"
+	case "WARNING":
+		return "Warning"
+	case "CAUTION":
+		return "Caution"
+	default:
+		return kind
+	}
+}
+
+// rewriteAlerts converts GitHub Flavored Alert blockquote markers outside fenced code blocks into bold labels
+// that Feishu CardKit Markdown renders cleanly instead of showing raw `[!WARNING]` tokens.
+func rewriteAlerts(s string) string {
+	lines := strings.Split(s, "\n")
+	fence := ""
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if f := fenceMarker(t); f != "" {
+			fence = f
+			continue
+		}
+		m := alertLineRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		label := m[1] + "**" + alertTitle(m[2]) + ":**"
+		if rest := strings.TrimSpace(m[3]); rest != "" {
+			lines[i] = label + " " + rest
+		} else {
+			lines[i] = label
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -609,4 +712,11 @@ func clipRunes(s string, n int) string {
 		return s
 	}
 	return string(r[:n-1]) + "…"
+}
+
+// MarkdownLinkOK reports whether u is an http(s) address with a host that a Markdown link can hold (card links are documented for
+// http(s) only, as safeLinkButton checks).
+func MarkdownLinkOK(u string) bool {
+	p, err := url.Parse(u)
+	return err == nil && u != "" && (p.Scheme == "http" || p.Scheme == "https") && p.Host != "" && !strings.ContainsAny(u, "() \t\r\n")
 }

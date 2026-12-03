@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -42,21 +42,26 @@ const callsFile = dir + '/calls.jsonl'
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
 
 const server = createServer(async (req, res) => {
+  const method = req.method === 'POST' && req.url.split('/').at(-1)
+  if (method !== 'GetCascadeTrajectorySteps' && method !== 'GetCascadeTrajectory') {
+    res.writeHead(404).end(JSON.stringify({ message: 'Unknown method' }))
+    return
+  }
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const params = JSON.parse(Buffer.concat(chunks).toString())
-  const method = req.url.split('/').at(-1)
   appendFileSync(callsFile, JSON.stringify({ worker: process.pid, method, params }) + '\\n')
   const state = JSON.parse(readFileSync(dir + '/trajectory.json', 'utf8'))
-  if (method === 'GetCascadeTrajectory') {
-    if (state.failTrajectory) {
-      res.writeHead(500).end(JSON.stringify({ message: 'Transient trajectory error' }))
-      return
-    }
-    res.end(JSON.stringify(state))
+  if (method === 'GetCascadeTrajectorySteps') {
+    const offset = params.stepOffset ?? 0
+    res.end(JSON.stringify({ steps: state.trajectory.steps.slice(offset, offset + 8) }))
     return
   }
-  res.writeHead(404).end(JSON.stringify({ message: 'Unknown method' }))
+  if (state.failTrajectory) {
+    res.writeHead(500).end(JSON.stringify({ message: 'Transient trajectory error' }))
+    return
+  }
+  res.end(JSON.stringify(state))
 })
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -162,15 +167,18 @@ async function makeFixture(t, {
   const refreshList = async (title) => {
     const before = node.all('runtime.sessions').length
     await node.peer.call('session.rename', { session_id: SESSION, title })
-    await until('inventory updated', () => node.all('runtime.sessions').length > before)
-    return node.last('runtime.sessions').sessions.find((s) => s.session_id === SESSION)
+    // A push already in flight when rename was sent can still arrive first.
+    return until('inventory updated for the rename', () => {
+      const row = node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+      return node.all('runtime.sessions').length > before && row?.title === title && row
+    })
   }
   const setNative = (patch) => {
     const cur = JSON.parse(readFileSync(nativeFile, 'utf8'))
     writeFileSync(nativeFile, JSON.stringify({ ...cur, ...patch }))
   }
 
-  return { home, transcript, db, upsertSummary, node, runtime, calls, trajectoryCalls, refreshList, setNative }
+  return { home, transcript, conversationDb: join(config, 'conversations', `${RAW}.db`), db, upsertSummary, node, runtime, calls, trajectoryCalls, refreshList, setNative }
 }
 
 const textItems = (page) => page.items.filter((i) => i.kind === 'text')
@@ -243,6 +251,70 @@ test('running sessions skip GetCascadeTrajectory under both nativeWorking and ha
   await node.peer.call('session.items', { session_id: SESSION })
   assert.equal(trajectoryCalls(), 1, 'repeat read hits negative cache after turn ends')
   await node.peer.call('session.unwatch', { session_id: SESSION })
+})
+
+test('settled Persona turns keep native reconciliation when their files are recent', async (t) => {
+  const { node, conversationDb, trajectoryCalls } = await makeFixture(t, {
+    summary: { status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, step_count: 1, last_modified_time: '2026-01-01T00:00:10Z' },
+    extraState: { promptReply: 'Owned reply' },
+  })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run an owned turn' })
+  await until('owned turn settled', () => node.last('runtime.sessions')?.sessions[0]?.status !== 'working')
+
+  mkdirSync(join(conversationDb, '..'), { recursive: true })
+  writeFileSync(conversationDb, 'owned native store')
+  await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 1, 'recent files must not disable reconciliation for a Persona-owned turn')
+})
+
+test('external sessions with an unspecified summary defer native cut reads until idle', async (t) => {
+  const { node, calls, trajectoryCalls, upsertSummary } = await makeFixture(t, {
+    summary: { status: '', not_fully_idle: 0, step_count: 2, last_modified_time: '2026-01-01T00:00:10Z' },
+  })
+
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(textItems(page).length, 4)
+  assert.equal(trajectoryCalls(), 0, 'an unverified external session must not be loaded for a passive cut check')
+  assert.equal(calls().filter((call) => call.method === 'session/resume').length, 0)
+
+  upsertSummary({ status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, step_count: 2, last_modified_time: '2026-01-01T00:00:11Z' })
+  await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 1, 'an explicitly idle session keeps the existing reconciliation path')
+})
+
+test('external sessions with an unspecified summary defer native tail reads until idle', async (t) => {
+  const { node, calls, upsertSummary } = await makeFixture(t, {
+    steps: baseRecords.slice(0, 2),
+    nativeSteps: baseRecords.map(toNative),
+    summary: { status: '', not_fully_idle: 0, step_count: 4, last_modified_time: '2026-01-01T00:00:10Z' },
+  })
+  const tailCalls = () => calls().filter((call) => call.method === 'GetCascadeTrajectorySteps').length
+
+  await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(tailCalls(), 0, 'an unverified external session must not be loaded for passive tail backfill')
+  assert.equal(calls().filter((call) => call.method === 'session/resume').length, 0)
+
+  upsertSummary({ status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, step_count: 4, last_modified_time: '2026-01-01T00:00:11Z' })
+  await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(tailCalls(), 1, 'an explicitly idle session keeps the existing tail backfill path')
+})
+
+test('recent external trajectory writes defer native cut reads until the files are quiet', async (t) => {
+  const { node, calls, conversationDb, transcript, trajectoryCalls } = await makeFixture(t, {
+    summary: { status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, step_count: 2, last_modified_time: '2026-01-01T00:00:10Z' },
+  })
+  mkdirSync(join(conversationDb, '..'), { recursive: true })
+  writeFileSync(conversationDb, 'active native store')
+
+  await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 0, 'recent external trajectory writes must suppress passive native loading')
+  assert.equal(calls().filter((call) => call.method === 'session/resume').length, 0)
+
+  const quiet = new Date(Date.now() - 120_000)
+  utimesSync(conversationDb, quiet, quiet)
+  utimesSync(transcript, quiet, quiet)
+  await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 1, 'quiet files restore the existing idle-session reconciliation')
 })
 
 test('real rewind after negative-cached summary_behind invalidates cache and truncates accurately', async (t) => {
@@ -464,4 +536,115 @@ test('summarizeTranscript reuses prefix cache across active synthetic turns, pen
   assert.equal(exportedRow.last_text, 'Active turn final reply')
   assert.equal(exportedRow.context_tokens, 15000)
   assert.equal(exportedRow.output_tokens, 16045)
+})
+
+test('authoritative GetCascadeTrajectory idle verification resolves summary_behind to done/idle and invalidates on any transcript or summary change', async (t) => {
+  const { node, transcript, upsertSummary, trajectoryCalls, refreshList, setNative } = await makeFixture(t, {
+    summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2, last_modified_time: '2026-01-01T00:00:10Z' },
+  })
+  const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
+
+  // Before session.items, listSessions must stay fail-closed unknown and never call GetCascadeTrajectory.
+  assert.equal(row().status, 'unknown')
+  assert.equal(trajectoryCalls(), 0)
+
+  // Watching from seq 4 has no turn_duration yet; once session.items verifies the idle native trajectory,
+  // cutChecks is cleared before syncTranscriptAppend so the live watch stream receives turn_duration immediately.
+  await node.peer.call('session.watch', { session_id: SESSION, since_seq: 4 })
+  const watchedBefore = node.all('session.items').length
+
+  // Reading session.items verifies the native trajectory once; matching idle trajectory resolves status to done and emits turn_duration.
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 1)
+  assert.equal(page.items.at(-1).kind, 'turn_duration')
+  assert.equal(page.items.at(-1).seq, 4)
+  await until('watched stream receives live turn_duration on verified summary_behind', () =>
+    node.all('session.items').slice(watchedBefore).some((batch) =>
+      batch.session_id === SESSION && batch.items?.some((it) => it.kind === 'turn_duration' && it.seq === 4)),
+  )
+  await node.peer.call('session.unwatch', { session_id: SESSION })
+  await until('inventory updates to done after native trajectory verification', () => row()?.status === 'done')
+  assert.equal((await refreshList('Verified done cached')).status, 'done')
+  assert.equal(trajectoryCalls(), 1, 'subsequent refreshes reuse cached verification without extra RPCs')
+
+  // Changing only last_modified_time (same step_count) invalidates both verifiedNoCutSteps and listedTranscriptCache.
+  upsertSummary({ status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2, last_modified_time: '2026-01-01T00:00:15Z' })
+  assert.equal((await refreshList('Timestamp changed only')).status, 'unknown')
+
+  // Appending a new unverified step invalidates verifiedNoCutSteps immediately and drops back to unknown.
+  const nextUser = { step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-01-01T00:00:20Z', content: 'Third question' }
+  appendFileSync(transcript, JSON.stringify(nextUser) + '\n')
+  assert.equal((await refreshList('Unverified append')).status, 'unknown')
+
+  // When GetCascadeTrajectory reports RUNNING (not IDLE), summary_behind stays unknown without turn_duration.
+  setNative({ status: 'CASCADE_RUN_STATUS_RUNNING', trajectory: { cascadeId: RAW, steps: [...baseRecords, nextUser].map(toNative) } })
+  const runningPage = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 2)
+  assert.notEqual(runningPage.items.at(-1).kind, 'turn_duration')
+  assert.equal((await refreshList('Still running natively')).status, 'unknown')
+
+  // Once native trajectory is IDLE at the USER_INPUT tail (not a completed reply), verified status resolves to idle (no turn_duration).
+  setNative({ status: 'CASCADE_RUN_STATUS_IDLE' })
+  upsertSummary({ status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2, last_modified_time: '2026-01-01T00:00:25Z' })
+  const idlePage = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 3)
+  assert.notEqual(idlePage.items.at(-1).kind, 'turn_duration')
+  await until('inventory updates to idle for verified non-reply tail', () => row()?.status === 'idle')
+})
+
+test('refreshing a listed native cut still checks a later summary change', async (t) => {
+  const { node, upsertSummary, trajectoryCalls, refreshList, setNative } = await makeFixture(t, {
+    nativeSteps: baseRecords.slice(0, 2).map(toNative),
+  })
+  const first = await node.peer.call('session.items', { session_id: SESSION })
+  assert.match(first.history, /:cut:2$/)
+  assert.equal((await refreshList('First cut')).rev, 2)
+  assert.equal(trajectoryCalls(), 1)
+
+  setNative({ trajectory: { cascadeId: RAW, steps: baseRecords.slice(0, 1).map(toNative) } })
+  upsertSummary({ step_count: 1, last_modified_time: '2026-01-01T00:02:00Z' })
+  await refreshList('Second cut')
+  await until('list refresh rechecks the installed cut', () => trajectoryCalls() === 2)
+  const updated = await until('inventory reflects the reconciled cut', () => {
+    const row = node.last('runtime.sessions')?.sessions.find((entry) => entry.session_id === SESSION)
+    return row?.rev === 1 && row
+  })
+  assert.equal(updated.last_text, '')
+  const checked = await node.peer.call('session.items', { session_id: SESSION })
+  assert.match(checked.history, /:cut:1$/)
+  assert.deepEqual(textItems(checked).map((item) => item.text), ['First question'])
+})
+
+test('cold history cannot retain a page mapped before the native cut check finishes', { timeout: 20_000 }, async (t) => {
+  const now = Date.now
+  Date.now = () => now() + 2_000
+  t.after(() => { Date.now = now })
+  const steps = [baseRecords[0], ...Array.from({ length: 512 }, (_, i) => ({
+    ...baseRecords[1], step_index: i + 1, content: 'Answer ' + 'x'.repeat(20 * 1024),
+  }))]
+  const { node } = await makeFixture(t, {
+    steps, nativeSteps: steps.map(toNative), runtimeOptions: { cutWaitMs: 0 },
+  })
+  const immediate = globalThis.setImmediate
+  let paused = false
+  globalThis.setImmediate = (callback, ...args) => {
+    if (!paused && new Error().stack.includes('stepsToItemsAsync')) {
+      paused = true
+      return immediate(async () => {
+        await until('native cut check verifies the exported reply', () =>
+          node.last('runtime.sessions')?.sessions.some((row) => row.session_id === SESSION && row.status === 'done'),
+        10_000)
+        callback(...args)
+      })
+    }
+    return immediate(callback, ...args)
+  }
+  t.after(() => { globalThis.setImmediate = immediate })
+  const latest = () => node.peer.call('session.items', { session_id: SESSION, limit: 1 })
+  const before = await latest()
+  assert.ok(paused, 'the first page had to yield while its native cut check was outstanding')
+  assert.ok(before.items.every((item) => item.kind !== 'turn_duration'))
+  const after = await latest()
+  assert.equal(after.history, before.history)
+  assert.equal(after.items.at(-1).kind, 'turn_duration')
 })

@@ -29,14 +29,31 @@ export interface MachineAlert {
   count?: number;
   /** mismatch: a redeploy is under way. */
   busy?: boolean;
+  /** mismatch: the new build is installed and waiting for active work to drain before restarting. */
+  draining?: boolean;
 }
 
-/** A launcher health record (GET /api/v1/launchers/health, docs/server/launcher-health.md "API for the board"). */
+/** Per-protocol endpoint health on a multi-protocol managed channel. */
+export interface EndpointHealthRecord {
+  protocol: string;
+  runtime?: string;
+  launcher?: string;
+  state: string;
+  kind?: string;
+  error?: string;
+  model?: string;
+  millis?: number;
+  checked_at?: string;
+}
+
+/** A channel × computer health record (GET /api/v1/execution/health or GET /api/v1/launchers/health). */
 export interface LauncherHealthRecord {
   machine: string;
   launcher: string;
+  channel?: string;
+  channel_kind?: "native" | "managed" | "external_shell" | string;
   agent?: string;
-  /** ok | failing | repairing | blocked */
+  /** ok | not_logged_in | failing | repairing | blocked */
   state: string;
   kind?: string;
   error?: string;
@@ -45,10 +62,18 @@ export interface LauncherHealthRecord {
   resets_at?: string;
   blocked_reason?: string;
   source?: string;
+  endpoints?: EndpointHealthRecord[];
 }
 
-/** A record that says the launcher does not work on its computer now. */
+/** A record that says the launcher/channel has an active fault on its computer now (strictly excludes not_logged_in). */
 export const launcherFailing = (r: Pick<LauncherHealthRecord, "state">): boolean => r.state === "failing" || r.state === "blocked";
+
+/** A record for a native sign-in channel that is simply not signed in on this computer (neutral state, never an alert). */
+export const launcherNotLoggedIn = (r: Pick<LauncherHealthRecord, "state">): boolean => r.state === "not_logged_in";
+
+/** Stable key for deduplicating channel × computer health records. */
+export const healthRecordKey = (r: Pick<LauncherHealthRecord, "machine" | "channel" | "launcher">): string =>
+  `${r.machine}\u0000${r.channel || r.launcher}`;
 
 /** A record's error text without terminal escapes or shell startup noise around it (an older hub keeps them). */
 export const launcherErrorText = (r: Pick<LauncherHealthRecord, "error">): string => stripAnsi(r.error ?? "").trim();
@@ -124,7 +149,7 @@ export function machineAlerts({ machine: m, metrics, launchers = 0, managerOffli
     push("load", r.load, 1, 2);
   }
   if (launchers > 0) out.push({ kind: "launcher", severity: "warning", count: launchers });
-  if ((m.node_mismatch || busy) && !m.deploy_error) out.push({ kind: "mismatch", severity: "info", ...(busy ? { busy: true } : {}) });
+  if ((m.node_mismatch || busy) && !m.deploy_error) out.push({ kind: "mismatch", severity: "info", ...(busy ? { busy: true } : {}), ...(m.deploy_phase === "draining" ? { draining: true } : {}) });
   return out.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || KIND_RANK[a.kind] - KIND_RANK[b.kind]);
 }
 
@@ -141,7 +166,7 @@ export function alertLabel(a: MachineAlert, card = false): string {
 }
 
 /** The alert's name alone ("Memory used"). */
-export function alertTitle(a: Pick<MachineAlert, "kind" | "busy">): string {
+export function alertTitle(a: Pick<MachineAlert, "kind" | "busy" | "draining">): string {
   switch (a.kind) {
     case "offline":
       return t("lib-machine-alerts.offline");
@@ -158,7 +183,7 @@ export function alertTitle(a: Pick<MachineAlert, "kind" | "busy">): string {
     case "launcher":
       return t("lib-machine-alerts.launcher");
     case "mismatch":
-      return a.busy ? t("lib-machine-alerts.updating") : t("lib-machine-alerts.mismatch");
+      return a.draining ? t("lib-machine-alerts.waiting_restart") : a.busy ? t("lib-machine-alerts.updating") : t("lib-machine-alerts.mismatch");
   }
 }
 

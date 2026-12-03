@@ -23,7 +23,8 @@ import (
 // extwire.Routes (internal/extmgr: an extension's token is judged by their patterns there, extensions.authorize).
 func routePatterns(t *testing.T) []string {
 	seen := map[string]bool{}
-	for _, dir := range []string{".", filepath.Join("..", "extmgr")} {
+	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes) since they moved to the module (#16357).
+	for _, dir := range []string{".", filepath.Join("..", "extmgr"), filepath.Join("..", "modules", "lark", "larksync")} {
 		fset := token.NewFileSet()
 		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
 		for _, name := range files {
@@ -93,6 +94,23 @@ func patternOf(e ast.Expr) (string, bool) {
 // Every route and the scope an extension's token needs for it (extwire.RouteScopes, the manager's to check).
 func TestRouteScopes(t *testing.T) {
 	patterns := routePatterns(t)
+	t.Run("dictation_requires_full_credentials", func(t *testing.T) {
+		if !slices.Contains(patterns, assistantwire.DictationSocket) {
+			t.Fatal("missing dictation socket")
+		}
+		if scope := extwire.RouteScopes[assistantwire.DictationSocket]; scope != "" {
+			t.Fatalf("dictation socket must require full credentials, got scope %q", scope)
+		}
+	})
+	t.Run("input_resolution_requires_full_credentials", func(t *testing.T) {
+		const pattern = "POST /api/v1/assistant/conversations/{id}/inputs/resolve"
+		if !slices.Contains(patterns, pattern) {
+			t.Fatalf("missing input resolution route: %s", pattern)
+		}
+		if scope := extwire.RouteScopes[pattern]; scope != "" {
+			t.Fatalf("an extension token must not authorize input settlement or replay: %s has scope %s", pattern, scope)
+		}
+	})
 	for p := range extwire.RouteScopes {
 		if !slices.Contains(patterns, p) {
 			t.Errorf("RouteScopes names %q, which neither the hub nor the manager registers", p)
@@ -136,15 +154,17 @@ func TestRouteScopes(t *testing.T) {
 	}
 }
 
-func TestCodexTakeoverRequiresFullCredentials(t *testing.T) {
+func TestTakeoverRequiresFullCredentials(t *testing.T) {
 	patterns := routePatterns(t)
-	for _, method := range []string{"GET", "POST"} {
-		pattern := method + " /api/v1/machines/{mid}/codex/{sid}/takeover"
-		if !slices.Contains(patterns, pattern) {
-			t.Fatalf("missing takeover route: %s", pattern)
-		}
-		if scope := extwire.RouteScopes[pattern]; scope != "" {
-			t.Fatalf("an extension token must not authorize takeover: %s has scope %s", pattern, scope)
+	for _, agent := range []string{"codex", "claude"} {
+		for _, method := range []string{"GET", "POST"} {
+			pattern := method + " /api/v1/machines/{mid}/" + agent + "/{sid}/takeover"
+			if !slices.Contains(patterns, pattern) {
+				t.Fatalf("missing takeover route: %s", pattern)
+			}
+			if scope := extwire.RouteScopes[pattern]; scope != "" {
+				t.Fatalf("an extension token must not authorize takeover: %s has scope %s", pattern, scope)
+			}
 		}
 	}
 }
@@ -197,5 +217,24 @@ func TestTodoHandoffRequiresFullCredentials(t *testing.T) {
 		if scope := extwire.RouteScopes[pattern]; scope != "" {
 			t.Errorf("todo handoff route %s grants extension scope %s", pattern, scope)
 		}
+	}
+}
+
+func TestModelRefreshRequiresFullCredentials(t *testing.T) {
+	const pattern = "POST /api/v1/execution/channels/{name}/refresh-models"
+	if !slices.Contains(routePatterns(t), pattern) {
+		t.Fatalf("missing refresh relay: %s", pattern)
+	}
+	if scope := extwire.RouteScopes[pattern]; scope != "" {
+		t.Fatalf("refresh must not grant extension tokens: %s", scope)
+	}
+}
+
+func TestOutboundToneAdaptRequiresFullCredentials(t *testing.T) {
+	if !slices.Contains(routePatterns(t), assistantwire.RouteOutboundAdaptTone) {
+		t.Fatalf("missing outbound tone adapt route: %s", assistantwire.RouteOutboundAdaptTone)
+	}
+	if scope := extwire.RouteScopes[assistantwire.RouteOutboundAdaptTone]; scope != "" {
+		t.Fatalf("outbound tone adapt must not grant extension tokens: %s", scope)
 	}
 }

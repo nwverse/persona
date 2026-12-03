@@ -1,0 +1,12 @@
+[en]
+All blockers on this to-do cleared. Check what can move forward. Related upstream PRs include https://github.com/example/app/pull/17.
+All blockers on this to-do cleared. Check what can move forward.
+The declared write scope overlaps with Update build settings (todo_peer) at ci/build, ci/test. Coordinate the work so the overlapping changes run in sequence.
+[zh-Hans]
+此待办的阻塞已全部解除。请确认接下来可以推进哪些工作。 相关上游 PR 有 https://github.com/example/app/pull/17。
+此待办的阻塞已全部解除。请确认接下来可以推进哪些工作。
+声明的写入范围与「Update build settings」（todo_peer）在 ci/build、ci/test 重叠。请协调相关修改按顺序进行。
+[ja]
+このタスクのブロッカーはすべて解消しました。次に進められる作業を確認してください。 関連する上流の PR は https://github.com/example/app/pull/17 です。
+このタスクのブロッカーはすべて解消しました。次に進められる作業を確認してください。
+宣言された書き込み範囲が Update build settings（todo_peer）と ci/build、ci/test で重複しています。重複する変更を順番に進められるよう調整してください。

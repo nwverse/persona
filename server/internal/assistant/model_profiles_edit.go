@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strconv"
@@ -14,6 +15,11 @@ import (
 )
 
 // ---- checking a profile ----
+
+type modelProfileBadInputError struct{ err error }
+
+func (e modelProfileBadInputError) Error() string { return e.err.Error() }
+func (e modelProfileBadInputError) Unwrap() error { return e.err }
 
 func validProfileValue(v string) bool {
 	return v == strings.TrimSpace(v) && !strings.ContainsAny(v, "\r\n\t\x00") && len(v) <= modelProfileValue
@@ -54,9 +60,39 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 				break
 			}
 		}
-		if b.Effort != "" && !slices.Contains(effortLevelsForKind(kind), b.Effort) {
+		if b.Effort != "" && (proto.IsOrchestratorModelID(b.Model) || !slices.Contains(effortLevelsForKind(kind), b.Effort)) {
 			return profileEffortErr(id, b.Effort, effortLevelsForKind(kind))
 		}
+		if err := b.Orchestrator.Validate(); err != nil {
+			return modelProfileBadInputError{err}
+		}
+		b.Orchestrator = b.Orchestrator.Value()
+		if !(&b.Orchestrator).Empty() {
+			if b.Model != "" && !proto.IsOrchestratorModelID(b.Model) {
+				return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Orchestrator model")}
+			}
+			name, ok := strings.CutPrefix(b.Provider, "launcher.")
+			if !ok || name == "" {
+				return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+			}
+			agent := ""
+			for _, l := range stored {
+				if l.Name == name {
+					if l.Kind != "" && l.Kind != "launcher" {
+						return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+					}
+					agent = l.AgentType()
+					break
+				}
+			}
+			if agent == "" && slices.Contains([]string{"claude", "codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
+				agent = name
+			}
+			if agent != "" && agent != "agy" {
+				return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+			}
+		}
+		p.Purposes[id] = b
 		if b.PermissionMode != "" {
 			if kind != "launcher" {
 				return i18n.Err("assistant-models.err_permission_mode_launcher_only")
@@ -75,7 +111,7 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 				if agent == "" && slices.Contains([]string{"codex", "traex", "agy", "omp", "pi", "cursor"}, name) {
 					agent = name
 				}
-				if !permissionModeSupported(agent, 0, b.PermissionMode) {
+				if !permissionModeSupportedForPurpose(id, agent, 0, b.PermissionMode) {
 					return i18n.Err("assistant-models.err_permission_mode_unsupported")
 				}
 			}
@@ -113,7 +149,7 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 			delete(p.Launchers, name)
 		}
 	}
-	if err := checkModelTiers(p.Tiers); err != nil {
+	if err := checkModelTiers(p.Tiers, stored); err != nil {
 		return err
 	}
 	if len(p.Purposes) == 0 {
@@ -132,7 +168,7 @@ func checkModelProfile(p *ModelProfile, stored []storedLauncher) error {
 // a launcher per candidate, model ids, effort levels, speeds, permission modes, one-line descriptions, and aliases
 // that are tier names no other tier has or answers to. Whether a launcher exists is the editor's to check
 // (settings_tiers.go): a ~/.zshrc one is known only to its computers.
-func checkModelTiers(tiers map[string]ModelTier) error {
+func checkModelTiers(tiers map[string]ModelTier, stored ...[]storedLauncher) error {
 	if len(tiers) > maxModelTiers {
 		return i18n.Err("assistant-model_profiles.err_tiers", i18n.Args{"max": maxModelTiers})
 	}
@@ -144,8 +180,14 @@ func checkModelTiers(tiers map[string]ModelTier) error {
 			return i18n.Err("assistant-model_profiles.err_tier_candidates", i18n.Args{"tier": name, "max": maxTierCandidates})
 		}
 		t.normalize()
+		if _, ok := canonicalCandidatePolicy(t.CandidatePolicy); !ok {
+			return i18n.Err("assistant-model_profiles.err_tier_candidate_policy", i18n.Args{"tier": name, "policy": t.CandidatePolicy})
+		}
+		if checkStartHostName(t.startHost()) != nil {
+			return i18n.Err("assistant-model_profiles.err_value", i18n.Args{"where": name, "field": "host"})
+		}
 		for i, c := range t.list() {
-			if err := checkTierCandidate(candidateWhere(name, i), c); err != nil {
+			if err := checkTierCandidate(candidateWhere(name, i), c, stored...); err != nil {
 				return err
 			}
 		}
@@ -184,7 +226,7 @@ func candidateWhere(name string, i int) string {
 
 // checkTierCandidate is what one candidate of a tier needs: a launcher Persona can start an Agent on, and the form of
 // its model, effort, speed and permission mode.
-func checkTierCandidate(where string, c TierCandidate) error {
+func checkTierCandidate(where string, c TierCandidate, stored ...[]storedLauncher) error {
 	if proto.IsExternalLauncher(c.Launcher) {
 		return i18n.Err("external-adapter.purpose_unsupported")
 	}
@@ -196,8 +238,36 @@ func checkTierCandidate(where string, c TierCandidate) error {
 			return i18n.Err("assistant-model_profiles.err_value", i18n.Args{"where": where, "field": field})
 		}
 	}
-	if c.Effort != "" && !slices.Contains(proto.EffortLevels, c.Effort) {
+	if c.Effort != "" && (proto.IsOrchestratorModelID(c.Model) || !slices.Contains(proto.EffortLevels, c.Effort)) {
 		return profileEffortErr(where, c.Effort, proto.EffortLevels)
+	}
+	if err := c.Orchestrator.Validate(); err != nil {
+		return modelProfileBadInputError{err}
+	}
+	if !(&c.Orchestrator).Empty() {
+		if c.Model != "" && !proto.IsOrchestratorModelID(c.Model) {
+			return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Orchestrator model")}
+		}
+		var list []storedLauncher
+		if len(stored) > 0 {
+			list = stored[0]
+		}
+		agent := ""
+		for _, l := range list {
+			if l.Name == c.Launcher {
+				if l.Kind != "" && l.Kind != "launcher" {
+					return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+				}
+				agent = l.AgentType()
+				break
+			}
+		}
+		if agent == "" && slices.Contains([]string{"claude", "codex", "traex", "agy", "omp", "pi", "cursor"}, c.Launcher) {
+			agent = c.Launcher
+		}
+		if agent != "" && agent != "agy" {
+			return modelProfileBadInputError{errors.New("orchestrator planner and executor settings require an Antigravity launcher")}
+		}
 	}
 	if !proto.ValidSpeed(c.Speed) {
 		return i18n.Err("assistant-model_profiles.err_tier_speed", i18n.Args{"tier": where, "speed": c.Speed})
@@ -260,7 +330,8 @@ func (s *Service) checkProfilePermissionModes(ctx context.Context, p ModelProfil
 		if id == "assistant" {
 			machine = s.settings(ctx).MachineID
 		}
-		if !slices.Contains(s.permissionModesForLauncher(ctx, machine, name, nil), b.PermissionMode) {
+		agent, listed := s.launcherPermissionModeDetails(ctx, machine, name, nil)
+		if !permissionModeSupportedForPurpose(id, agent, listed, b.PermissionMode) {
 			return i18n.Err("assistant-models.err_permission_mode_unsupported")
 		}
 	}
@@ -285,6 +356,9 @@ func (s *Service) checkModelProfileForSave(ctx context.Context, p *ModelProfile,
 		return err
 	}
 	ctx = withManagedSnapshot(ctx, stored)
+	if err := s.projectTiers(ctx, p.Tiers); err != nil {
+		return err
+	}
 	if p.Purposes, err = s.normalizeProfilePurposes(ctx, p.Purposes, map[string]modelRecord{}, stored); err != nil {
 		return err
 	}
@@ -322,7 +396,7 @@ func (s *Service) saveModelProfile(ctx context.Context, revision *int64, id stri
 }
 
 func (s *Service) saveModelProfileLocked(ctx context.Context, revision *int64, id string, by ProfileActor, edit func(p *ModelProfile, exists bool) error) (ModelProfile, string, error) {
-	ps, seeded, err := s.modelProfilesLocked(ctx)
+	ps, err := s.modelProfilesLocked(ctx)
 	if err != nil {
 		return ModelProfile{}, "", err
 	}
@@ -358,9 +432,6 @@ func (s *Service) saveModelProfileLocked(ctx context.Context, revision *int64, i
 	if err != nil {
 		return p, "", err
 	}
-	if seeded {
-		state.seed()
-	}
 	state.record(ModelProfileEvent{At: now, Action: "save", To: id, By: by, Changed: changed})
 	if err := s.putModelProfileSettings(ctx, map[string]any{modelProfilesKey: ps, modelProfileStateKey: state}); err != nil {
 		return p, "", err
@@ -369,7 +440,7 @@ func (s *Service) saveModelProfileLocked(ctx context.Context, revision *int64, i
 	return p, state.Active, nil
 }
 
-// deleteModelProfile removes profile id; not the one in use.
+// deleteModelProfile removes a saved profile and clears its active designation if in use.
 func (s *Service) deleteModelProfile(ctx context.Context, revision *int64, id string, by ProfileActor) error {
 	s.models.mu.Lock()
 	active, err := s.deleteModelProfileLocked(ctx, revision, id, by)
@@ -381,7 +452,7 @@ func (s *Service) deleteModelProfile(ctx context.Context, revision *int64, id st
 }
 
 func (s *Service) deleteModelProfileLocked(ctx context.Context, revision *int64, id string, by ProfileActor) (string, error) {
-	ps, seeded, err := s.modelProfilesLocked(ctx)
+	ps, err := s.modelProfilesLocked(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -396,11 +467,8 @@ func (s *Service) deleteModelProfileLocked(ctx context.Context, revision *int64,
 	if err != nil {
 		return "", err
 	}
-	if seeded {
-		state.seed()
-	}
 	if state.Active == id {
-		return "", i18n.Err("assistant-model_profiles.err_active", i18n.Args{"name": ps.Profiles[i].Name})
+		state.clearActive()
 	}
 	ps.Profiles = slices.Delete(ps.Profiles, i, i+1)
 	ps.Revision++
@@ -410,4 +478,58 @@ func (s *Service) deleteModelProfileLocked(ctx context.Context, revision *int64,
 	}
 	s.ProfileChanged(ctx)
 	return state.Active, nil
+}
+
+func (s *Service) deactivateModelProfile(ctx context.Context, by ProfileActor) error {
+	s.models.mu.Lock()
+	changed, err := s.deactivateModelProfileLocked(ctx, by)
+	s.models.mu.Unlock()
+	if err == nil && changed {
+		s.ProfileChanged(ctx)
+		s.profileEvent(ctx, "")
+	}
+	return err
+}
+
+func (s *Service) deactivateModelProfileLocked(ctx context.Context, by ProfileActor) (bool, error) {
+	state, err := s.readModelProfileState(ctx)
+	if err != nil || state.Active == "" {
+		return false, err
+	}
+	state.record(ModelProfileEvent{At: time.Now().UTC(), Action: "deactivate", From: state.Active, By: by})
+	state.clearActive()
+	if err := s.putModelProfileSettings(ctx, map[string]any{modelProfileStateKey: state}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Service) clearModelProfiles(ctx context.Context, revision *int64, by ProfileActor) error {
+	s.models.mu.Lock()
+	err := s.clearModelProfilesLocked(ctx, revision, by)
+	s.models.mu.Unlock()
+	if err == nil {
+		s.ProfileChanged(ctx)
+		s.profileEvent(ctx, "")
+	}
+	return err
+}
+
+func (s *Service) clearModelProfilesLocked(ctx context.Context, revision *int64, by ProfileActor) error {
+	ps, err := s.modelProfilesLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if revision != nil && *revision != ps.Revision {
+		return errModelProfileConflict
+	}
+	state, err := s.readModelProfileState(ctx)
+	if err != nil {
+		return err
+	}
+	state.record(ModelProfileEvent{At: time.Now().UTC(), Action: "clear", From: state.Active, By: by})
+	state.clearActive()
+	state.setRollbacks(nil)
+	catalog := modelProfiles{Revision: ps.Revision + 1, Profiles: []ModelProfile{}}
+	return s.putModelProfileSettings(ctx, map[string]any{modelProfilesKey: catalog, modelProfileStateKey: state})
 }

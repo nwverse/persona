@@ -16,23 +16,25 @@ const repoMirrorColumns = `machine_id, repo_id, enabled, auto_sync, sync_interva
 
 func scanRepoMirror(row pgx.Row) (repository.RepoMirrorRecord, error) {
 	var r repository.RepoMirrorRecord
+	var lastSyncedAt, nextSyncAt *time.Time
 	err := row.Scan(
 		&r.MachineID, &r.RepoID, &r.Enabled, &r.AutoSync, &r.SyncIntervalMinutes,
-		&r.LastSyncedAt, &r.LastHeadCommit, &r.LastDefaultRef, &r.LastError, &r.DiskBytes,
-		&r.ConsecutiveFailures, &r.NextSyncAt, &r.UpdatedAt,
+		&lastSyncedAt, &r.LastHeadCommit, &r.LastDefaultRef, &r.LastError, &r.DiskBytes,
+		&r.ConsecutiveFailures, &nextSyncAt, &r.UpdatedAt,
 	)
+	if lastSyncedAt != nil {
+		r.LastSyncedAt = *lastSyncedAt
+	}
+	if nextSyncAt != nil {
+		r.NextSyncAt = *nextSyncAt
+	}
 	return r, err
 }
 
 // RepoMirror reads the mirror configuration and sync status for one (machine, repo_id) pair.
-// Returns (nil, nil) when no row exists (implicitly enabled=false, auto_sync=false).
+// Returns (nil, nil) when the pair has no saved settings.
 func (d *Store) RepoMirror(ctx context.Context, machineID, repoID string) (*repository.RepoMirrorRecord, error) {
-	var rec repository.RepoMirrorRecord
-	err := d.QueryRow(ctx, `SELECT `+repoMirrorColumns+` FROM repo_mirrors WHERE machine_id=$1 AND repo_id=$2`, machineID, repoID).Scan(
-		&rec.MachineID, &rec.RepoID, &rec.Enabled, &rec.AutoSync, &rec.SyncIntervalMinutes,
-		&rec.LastSyncedAt, &rec.LastHeadCommit, &rec.LastDefaultRef, &rec.LastError, &rec.DiskBytes,
-		&rec.ConsecutiveFailures, &rec.NextSyncAt, &rec.UpdatedAt,
-	)
+	rec, err := scanRepoMirror(d.QueryRow(ctx, `SELECT `+repoMirrorColumns+` FROM repo_mirrors WHERE machine_id=$1 AND repo_id=$2`, machineID, repoID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -78,31 +80,23 @@ func (d *Store) ListRepoMirrors(ctx context.Context, machineID, repoID string) (
 	return out, err
 }
 
-// ListEnabledRepoMirrors returns enabled mirrors for the given machine and repository IDs.
-func (d *Store) ListEnabledRepoMirrors(ctx context.Context, machineID string, repoIDs []string) ([]repository.RepoMirrorRecord, error) {
-	out := []repository.RepoMirrorRecord{}
-	if machineID == "" || len(repoIDs) == 0 {
-		return out, nil
+// CreateOnDemandRepoMirror enrolls an unconfigured pair and returns its saved settings.
+// An explicit configuration or another enrollment can win the insert race.
+func (d *Store) CreateOnDemandRepoMirror(ctx context.Context, machineID, repoID string, now time.Time) (*repository.RepoMirrorRecord, error) {
+	if !repository.ValidateMirrorMachineID(machineID) || !repository.ValidateMirrorRepoID(repoID) {
+		return nil, repository.Problem("invalid")
 	}
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+repoMirrorColumns+`
-			FROM repo_mirrors
-			WHERE machine_id=$1 AND repo_id = ANY($2) AND enabled = TRUE
-			ORDER BY repo_id ASC`, machineID, repoIDs)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			r, err := scanRepoMirror(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, r)
-		}
-		return rows.Err()
+		_, err := tx.Exec(ctx, `INSERT INTO repo_mirrors
+			(machine_id, repo_id, enabled, auto_sync, sync_interval_minutes, updated_at)
+			VALUES ($1,$2,TRUE,FALSE,$3,$4)
+			ON CONFLICT (machine_id, repo_id) DO NOTHING`, machineID, repoID, repository.DefaultMirrorSyncIntervalMinutes, now.UTC())
+		return err
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return d.RepoMirror(ctx, machineID, repoID)
 }
 
 // ListDueAutoSyncRepoMirrors returns enabled auto-sync mirrors whose next_sync_at is unset or at/before now.
@@ -131,7 +125,7 @@ func (d *Store) ListDueAutoSyncRepoMirrors(ctx context.Context, now time.Time) (
 
 // UpsertRepoMirrorConfig saves per-(machine, repo_id) mirror preferences while preserving prior sync observations.
 func (d *Store) UpsertRepoMirrorConfig(ctx context.Context, cfg repository.RepoMirrorRecord) (repository.RepoMirrorRecord, error) {
-	if !repository.ValidateMirrorMachineID(cfg.MachineID) || !repository.ValidateMirrorRepoID(cfg.RepoID) {
+	if !repository.ValidateMirrorMachineID(cfg.MachineID.String()) || !repository.ValidateMirrorRepoID(string(cfg.RepoID)) {
 		return repository.RepoMirrorRecord{}, repository.Problem("invalid")
 	}
 	if cfg.AutoSync && !cfg.Enabled {
@@ -158,7 +152,7 @@ func (d *Store) UpsertRepoMirrorConfig(ctx context.Context, cfg repository.RepoM
 				consecutive_failures = CASE WHEN EXCLUDED.auto_sync = FALSE OR EXCLUDED.enabled = FALSE THEN 0 ELSE repo_mirrors.consecutive_failures END,
 				updated_at = EXCLUDED.updated_at
 			RETURNING `+repoMirrorColumns,
-			cfg.MachineID, cfg.RepoID, cfg.Enabled, cfg.AutoSync, interval, cfg.NextSyncAt, now)
+			cfg.MachineID, cfg.RepoID, cfg.Enabled, cfg.AutoSync, interval, nullableRepoMirrorTime(cfg.NextSyncAt), now)
 		var scanErr error
 		out, scanErr = scanRepoMirror(row)
 		return scanErr
@@ -195,6 +189,13 @@ func (d *Store) DeleteRepoMirror(ctx context.Context, machineID, repoID string) 
 		_, err := tx.Exec(ctx, `DELETE FROM repo_mirrors WHERE machine_id=$1 AND repo_id=$2`, machineID, repoID)
 		return err
 	})
+}
+
+func nullableRepoMirrorTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
 }
 
 func itoa(n int) string {

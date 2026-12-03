@@ -45,7 +45,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 		Recent  []prompts.HandoffTurn `json:"recent"`
 	}
 	if err := m.call(ctx, assistantwire.DeviceAssistantHandoff, map[string]string{"session_id": sid}, &old); err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	old.Summary = strings.TrimSpace(strings.Map(handoffCharacter, old.Summary))
@@ -61,7 +61,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 		h.startSessionWith(w, r, sessionStartRequest{
 			MachineID: m.cfg.ID, Cwd: source.Cwd, Launcher: source.Launcher,
 			AgentType: source.Agent, Host: source.SpaceKind, Prompt: prompt, TabName: source.Title,
-		}, true)
+		}, true, true)
 		return
 	}
 	// Use the same conversation start on the source's manager, with generated context excluded from human input.

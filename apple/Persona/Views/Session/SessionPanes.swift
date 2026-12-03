@@ -19,104 +19,10 @@ enum SessionPane: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .chat: Theme.Icon.agentChat
-        case .terminal: "terminal"
+        case .terminal: Theme.Icon.terminal
         case .git: Theme.Icon.gitBranch
-        case .files: "folder"
+        case .files: Theme.Icon.folder
         }
-    }
-}
-
-/// The Mac's Terminal | Chat (#3183, the web's #2445): the chat and the agent's terminal take turns in the middle of the
-/// page. The terminal is mounted the first time it shows and stays mounted (subscribed, same size) while the chat
-/// shows, so coming back to it does not connect again.
-nonisolated struct TerminalChatSwitch: Equatable {
-    private(set) var mounted = false
-
-    /// The pane to show for a pick of the switch (or ⇧⌘J's flip), from `pane`; nil when nothing changes.
-    mutating func pick(_ p: SessionPane, from pane: SessionPane, canTerminal: Bool) -> SessionPane? {
-        guard p != pane, p == .chat || p == .terminal else { return nil }
-        if p == .terminal {
-            guard canTerminal else { return nil }
-            mounted = true
-        }
-        return p
-    }
-
-    /// ⇧⌘J: the terminal from the chat, Files or Git; the chat from the terminal.
-    mutating func toggle(from pane: SessionPane, canTerminal: Bool) -> SessionPane? {
-        pick(pane == .terminal ? .chat : .terminal, from: pane, canTerminal: canTerminal)
-    }
-
-    /// The pane changed some other way (a link, a launch argument): the terminal mounts once it shows.
-    mutating func shown(_ pane: SessionPane) { if pane == .terminal { mounted = true } }
-
-    /// The page switched to another agent of the space: its terminal connects only once it shows, and one that has
-    /// none shows its chat. Returns the pane to show.
-    mutating func switchedAgent(pane: SessionPane, canTerminal: Bool) -> SessionPane {
-        let next = pane == .terminal && !canTerminal ? SessionPane.chat : pane
-        if next != .terminal { mounted = false }
-        return next
-    }
-}
-
-/// One row of equal segments under the navigation bar; labels never wrap.
-struct SessionPaneBar: View {
-    @Binding var pane: SessionPane
-    var panes: [SessionPane]
-    var badges: [SessionPane: String] = [:]
-    /// Terminal comes up from the bottom over the page instead of taking its place (TerminalCover).
-    var openTerminal: (() -> Void)?
-    @Namespace private var ns
-
-    var body: some View {
-        HStack(spacing: Theme.Space.xs) {
-            ForEach(panes) { p in
-                Button {
-                    if p == .terminal, let openTerminal { Haptics.tap(); openTerminal(); return }
-                    guard p != pane else { return }
-                    Haptics.tap()
-                    withAnimation(Theme.Motion.state) { pane = p }
-                } label: {
-                    PaneSegment(pane: p, on: p == pane, badge: badges[p], ns: ns)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(p.title)
-                .accessibilityAddTraits(p == pane ? .isSelected : [])
-            }
-        }
-        .padding(Theme.Space.xs)
-        .background(Theme.Fill.well, in: .capsule)
-        .padding(.horizontal, Theme.Space.l)
-        .padding(.vertical, Theme.Space.sm)
-    }
-}
-
-private struct PaneSegment: View {
-    var pane: SessionPane
-    var on: Bool
-    var badge: String?
-    var ns: Namespace.ID
-
-    var body: some View {
-        HStack(spacing: Theme.Space.sm) {
-            ThemedIcon(pane.symbol).font(Theme.Font.labelStrong)
-            Text(pane.title).lineLimit(1).minimumScaleFactor(0.8)
-            if let badge { badgeView(badge) }
-        }
-        .font(on ? Theme.Font.captionStrong : Theme.Font.captionMedium)
-        .foregroundStyle(on ? Theme.accent : Color.secondary)
-        .frame(maxWidth: .infinity)
-        .scaledFrame(height: Theme.Size.wellS)
-        .background { if on { Capsule().fill(Theme.accent.opacity(0.13)).matchedGeometryEffect(id: "pane", in: ns) } }
-        .contentShape(.capsule)
-    }
-
-    private func badgeView(_ text: String) -> some View {
-        Text(text)
-            .font(Theme.Font.labelHeavy.monospacedDigit())
-            .padding(.horizontal, Theme.Space.sm)
-            .padding(.vertical, 1)
-            .background(on ? Theme.accent.opacity(0.18) : Theme.Fill.chip, in: .capsule)
     }
 }
 

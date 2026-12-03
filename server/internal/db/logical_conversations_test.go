@@ -32,7 +32,7 @@ func prepareLogicalSwitch(t *testing.T, d *DB) ConversationSwitch {
 	if err := d.PutConversationHandoff(ctx, "root-machine", "root-chat", op.OperationID, json.RawMessage(`{"summary":"fake compaction result"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", op.OperationID, conversationlog.Segment{ID: "second", MachineID: "target-machine", SessionID: "target-chat", Engine: "codex", SourceHistory: "source-two"}, 100); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", op.OperationID, conversationlog.Segment{ID: "second", MachineID: "target-machine", SessionID: "target-chat", Engine: "codex", SourceHistory: "source-two"}, SegmentRoute{}, 100); err != nil {
 		t.Fatal(err)
 	}
 	return op
@@ -84,8 +84,8 @@ func TestLogicalConversationActivationCASAcrossDatabaseConnections(t *testing.T)
 	if c.Segments[0].ClosePending {
 		t.Fatal("source closed before the first accepted turn")
 	}
-	if err := d.WithConversationEpoch(t.Context(), c.MachineID, c.SessionID, 1, func(*LogicalConversation) error { t.Fatal("stale writer executed"); return nil }); !(errors.Is(err, ErrConversationEpoch) || errors.Is(err, ErrConversationSwitchBusy)) {
-		t.Fatal(err)
+	if l, _, err := d.AcquireConversationLease(t.Context(), ConversationLeaseRequest{Machine: c.MachineID, Session: c.SessionID, Epoch: 1, Kind: LeaseSend, Holder: "test", TTL: time.Minute}); l != nil || !(errors.Is(err, ErrConversationEpoch) || errors.Is(err, ErrConversationSwitchBusy)) {
+		t.Fatalf("stale writer got a lease: %+v %v", l, err)
 	}
 	if err := d.ResolveConversationSwitch(t.Context(), c.MachineID, c.SessionID, op.OperationID, "accepted", ""); err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestLogicalConversationFirstTurnRejectionRestoresSourceAtNewEpoch(t *testin
 	if err := d.BeginConversationSwitch(ctx, c.MachineID, c.SessionID, op); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, c.MachineID, c.SessionID, op.OperationID, conversationlog.Segment{ID: "third", MachineID: "target-machine", SessionID: "next-chat", Engine: "agy"}, 110); err != nil {
+	if err := d.PrepareConversationSegment(ctx, c.MachineID, c.SessionID, op.OperationID, conversationlog.Segment{ID: "third", MachineID: "target-machine", SessionID: "next-chat", Engine: "agy"}, SegmentRoute{}, 110); err != nil {
 		t.Fatal(err)
 	}
 	c, err = d.LogicalConversation(ctx, c.MachineID, c.SessionID)
@@ -204,7 +204,7 @@ func TestLogicalConversationIdleAcceptanceKeepsHandoffForNextInput(t *testing.T)
 	if err := d.PutConversationHandoff(ctx, "root-machine", "root-chat", next.OperationID, json.RawMessage(`{"summary":"second summary"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", next.OperationID, conversationlog.Segment{ID: "third", MachineID: "target-machine", SessionID: "third-chat", Engine: "claude"}, 120); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", next.OperationID, conversationlog.Segment{ID: "third", MachineID: "target-machine", SessionID: "third-chat", Engine: "claude"}, SegmentRoute{}, 120); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "root-machine", "root-chat", next.OperationID, 2); err != nil {
@@ -223,7 +223,7 @@ func TestLogicalConversationIdleAcceptanceKeepsHandoffForNextInput(t *testing.T)
 	if err := d.PutConversationHandoff(ctx, "root-machine", "root-chat", last.OperationID, json.RawMessage(`{"summary":"third summary"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", last.OperationID, conversationlog.Segment{ID: "fourth", MachineID: "target-machine", SessionID: "fourth-chat", Engine: "codex"}, 130); err != nil {
+	if err := d.PrepareConversationSegment(ctx, "root-machine", "root-chat", last.OperationID, conversationlog.Segment{ID: "fourth", MachineID: "target-machine", SessionID: "fourth-chat", Engine: "codex"}, SegmentRoute{}, 130); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ActivateConversationSegment(ctx, "root-machine", "root-chat", last.OperationID, 3); err != nil {
@@ -351,7 +351,7 @@ func TestLogicalConversationOverflowAndInteractionFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := conversationlog.Segment{ID: "two", MachineID: "m2", SessionID: "s2", Engine: "pi"}
-	if err := d.PrepareConversationSegment(ctx, "m", "s", "op", target, conversationlog.MaxLogicalSeq); !errors.Is(err, conversationlog.ErrSequenceOverflow) {
+	if err := d.PrepareConversationSegment(ctx, "m", "s", "op", target, SegmentRoute{}, conversationlog.MaxLogicalSeq); !errors.Is(err, conversationlog.ErrSequenceOverflow) {
 		t.Fatalf("overflow accepted: %v", err)
 	}
 	c, err := d.LogicalConversation(ctx, "m", "s")
@@ -402,9 +402,10 @@ func TestLogicalInteractionReservationSurvivesRestartWithoutBlockingForever(t *t
 		t.Fatal(err)
 	}
 	ix := proto.Interaction{ID: "reserved-card", MachineID: "physical", SessionID: "private", Kind: "permission", CreatedAt: time.Now(), Summary: "raw title", NoExpiry: true}
-	if err := d.WithConversationEpoch(ctx, "m", "s", 1, func(*LogicalConversation) error {
-		return d.ReserveConversationInteraction(ctx, ix, "m", "s", "m", "s", 1)
-	}); err != nil {
+	if _, err := d.CheckConversationEpoch(ctx, "m", "s", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReserveConversationInteraction(ctx, ix, "m", "s", "m", "s", 1); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := d.InteractionRecord(ctx, ix.ID)
@@ -731,5 +732,96 @@ func TestMarkConversationSegmentDispatchedPersistsWithoutInputs(t *testing.T) {
 	}
 	if dispatched, err := d.ConversationSegmentDispatched(ctx, "root-machine", "root-chat", "missing-seg"); err != nil || !dispatched {
 		t.Fatalf("unknown segment should fail closed: dispatched=%v err=%v", dispatched, err)
+	}
+}
+
+func TestClaimConversationInputSkipsLockWithoutPendingInput(t *testing.T) {
+	d, url := historyDB(t)
+	ctx := t.Context()
+	op := prepareLogicalSwitch(t, d)
+	if err := d.ActivateConversationSegment(ctx, "root-machine", "root-chat", op.OperationID, 1); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(ctx, url, ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	// Active switch with 0 pending inputs: ClaimConversationInput must not take FOR UPDATE NOWAIT.
+	tx, err := other.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var epoch int64
+	if err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id='root-machine' AND session_id='root-chat' FOR UPDATE`).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := d.ClaimConversationInput(ctx, "root-machine", "root-chat", 2); err != nil || row != nil {
+		t.Fatalf("active idle claim collided with row lock: row=%+v err=%v", row, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Post-acceptance close_pending=true with 0 pending inputs: ClaimConversationInput must not collide
+	// with BeginConversationSwitch's FOR UPDATE NOWAIT, while BeginConversationSwitch preserves its NOWAIT fence.
+	accepted, err := d.AcceptIdleConversationSwitch(ctx, "root-machine", "root-chat", op.OperationID, 1)
+	if err != nil || !accepted {
+		t.Fatalf("AcceptIdleConversationSwitch: accepted=%v err=%v", accepted, err)
+	}
+	c, err := d.LogicalConversation(ctx, "root-machine", "root-chat")
+	if err != nil || c == nil || c.Switch != nil || !c.Segments[0].ClosePending {
+		t.Fatalf("expected retired source with close_pending=true: %+v %v", c, err)
+	}
+	tx, err = other.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id='root-machine' AND session_id='root-chat' FOR SHARE`).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := d.ClaimConversationInput(ctx, "root-machine", "root-chat", 2); err != nil || row != nil {
+		t.Fatalf("close_pending idle claim collided with FOR SHARE: row=%+v err=%v", row, err)
+	}
+	if err := d.BeginConversationSwitch(ctx, "root-machine", "root-chat", ConversationSwitch{
+		OperationID: "blocked-by-share", ExpectedEpoch: 2, SourceSegment: "second", Request: json.RawMessage(`{"launcher":"other"}`),
+	}); !errors.Is(err, ErrConversationSwitchBusy) {
+		t.Fatalf("BeginConversationSwitch lost NOWAIT fence under FOR SHARE: %v", err)
+	}
+	active, ok := c.Active()
+	if !ok {
+		t.Fatal("missing active segment")
+	}
+	if err := d.ObserveConversationRevision(ctx, active.MachineID, active.SessionID, active.SourceRevision); err != nil {
+		t.Fatalf("unchanged revision took NOWAIT under FOR SHARE: %v", err)
+	}
+	if err := d.ObserveConversationRevision(ctx, active.MachineID, active.SessionID, active.SourceRevision+1); !errors.Is(err, ErrConversationSwitchBusy) {
+		t.Fatalf("changed revision lost NOWAIT under FOR SHARE: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// With a pending input, ClaimConversationInput still acquires FOR UPDATE NOWAIT and succeeds once unlocked.
+	if err := d.EnqueueConversationInput(ctx, "root-machine", "root-chat", "queued-1", 2, json.RawMessage(`{"text":"hello"}`)); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = other.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT epoch FROM logical_conversations WHERE machine_id='root-machine' AND session_id='root-chat' FOR SHARE`).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimConversationInput(ctx, "root-machine", "root-chat", 2); !errors.Is(err, ErrConversationSwitchBusy) {
+		t.Fatalf("pending claim lost NOWAIT under FOR SHARE: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	row, err := d.ClaimConversationInput(ctx, "root-machine", "root-chat", 2)
+	if err != nil || row == nil || row.ClientMsgID != "queued-1" {
+		t.Fatalf("claim after lock release: row=%+v err=%v", row, err)
 	}
 }

@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Just me and the follow-up (#3862, docs/assistant/meeting-minutes.md "Just me", "After the meeting: the follow-up").
@@ -224,6 +225,7 @@ func TestMeetingFollowupAnyRecording(t *testing.T) {
 // a meeting trimmed with its minutes still gets one.
 func TestMeetingFollowupTrimmed(t *testing.T) {
 	d := newDayFixture(t)
+	setSettings(t, d.s, func(v *Settings) { days := 14; v.RecordingTextDays = &days }) // the text is kept forever by default
 	d.putDay(dayRec, 100, d.owner, nil)
 	d.do("POST", segmentsPath(dayRec), "", dayLines(100, 101), http.StatusOK)
 	d.do("POST", "/api/v1/recordings/"+dayRec+"/minutes", "", nil, http.StatusAccepted)
@@ -236,6 +238,7 @@ func TestMeetingFollowupTrimmed(t *testing.T) {
 		http.StatusConflict), codeNoMaterial)
 
 	r := newRoomFixture(t)
+	setSettings(t, r.s, func(v *Settings) { days := 14; v.RecordingTextDays = &days })
 	r.upload(meetingRec, 1, map[string]any{"complete": true, "ended_at": time.Now().UTC().Format(time.RFC3339),
 		"segments": []map[string]any{{"start": 0, "end": 9, "text": "We keep the cap."}}})
 	r.minutesFor(meetingRec, `{"title":"Design review","decisions":[{"text":"Keep the cap","line":1}]}`)
@@ -285,7 +288,7 @@ func TestMeetingFollowupPending(t *testing.T) {
 	want := meetingSessionID(meetingRec, partFollowup)
 	pending := func() {
 		if _, err := recW(r.engine()).MeetingUpdate(meetingRec, func(m *kb.Meeting, _ kb.Recording) error {
-			m.Followup = &recordingwire.MeetingFollowup{MachineID: "server", SessionID: want, Pending: true, OpID: callOne}
+			m.Followup = &recordingwire.MeetingFollowup{MachineID: "server", SessionID: wireids.SessionID(want), Pending: true, OpID: callOne}
 			return nil
 		}); err != nil {
 			t.Fatal(err)

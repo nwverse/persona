@@ -17,8 +17,10 @@ import { handoffFrom } from "../../lib/handoff";
 import { applyCompleteSessions, getState, refreshTodos, reset } from "../../lib/store";
 import { TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
-import { loadFeed, type TaskPlan } from "../../lib/feed";
+import { later, loadFeed, type TaskPlan } from "../../lib/feed";
+import { decisionLaterKey } from "../../lib/assistant-entries";
 import { SidePanel } from "../SidePanel";
+import { Toasts } from "../../ui/atoms";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const at = "2026-11-10T08:00:00Z";
@@ -35,18 +37,27 @@ let root: Root;
 let newWindow: MockInstance<typeof window.open>;
 const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
-// SidePanel loads the task and Agent panels on first use: loaded here once, so each test's lazy panel resolves at once
+// SidePanel loads the task and Agent panels on first use, and a single Agent's ⋯ its layout (views/AgentMenus.tsx
+// agentMenuLayout, #18057): loaded here once, so each test's lazy panel and menu resolve at once
 beforeAll(async () => {
   await import("./TaskPanel");
+  await (await import("../AgentMenus")).agentMenuLayout.load();
 }, 60_000);
 
 beforeEach(() => {
   servedPlans = {};
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(
-    String(url).includes("/todos") ? { todos: [servedTodo] }
-      : String(url).includes("/feed") ? { items: [], plans: servedPlans }
-        : String(url).includes("/items") ? { items: [], to_seq: 0 } : {},
-  ), { headers: { "Content-Type": "application/json" } })));
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "PATCH" && String(url).endsWith(`/todos/${servedTodo.id}`)) {
+      const patch = JSON.parse(String(init.body)) as { done?: boolean };
+      servedTodo = { ...servedTodo, done_at: patch.done ? at : null };
+      return new Response(JSON.stringify({ todo: servedTodo }), { headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify(
+      String(url).includes("/todos") ? { todos: [servedTodo] }
+        : String(url).includes("/feed") ? { items: [], plans: servedPlans }
+          : String(url).includes("/items") ? { items: [], to_seq: 0 } : {},
+    ), { headers: { "Content-Type": "application/json" } });
+  }));
   newWindow = vi.spyOn(window, "open").mockReturnValue(null);
   host = document.createElement("div");
   document.body.append(host);
@@ -71,7 +82,7 @@ async function open(panel: Panel, todo = task(), sessions = [first], plans?: Rec
   });
   act(() => {
     openPanel(panel);
-    root.render(<StrictMode><SidePanel /></StrictMode>);
+    root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
   });
   // the task and Agent panels load with the first one opened (SidePanel's lazy chunk): React.lazy suspends once on its first
   // render even when the module is in, as long as the machine is slow. Each poll runs in act so React's retry can flush.
@@ -97,10 +108,37 @@ async function clickMenu(label: string) {
 }
 async function expectSessionWindow(s = first) {
   await clickMore();
+  expect(document.querySelector('[role="menuitem"]')?.textContent).toBe(t("assistant-taskpanel.open_in_new_window"));
   await clickMenu(t("assistant-taskpanel.open_in_new_window"));
   expect(newWindow).toHaveBeenLastCalledWith(href({ name: "session", mid: s.machine_id, sid: s.session_id }), "_blank", "noopener");
   expect(newWindow.mock.calls.at(-1)?.[0]).not.toContain("/todos");
 }
+
+it("answers a rolled-up step's decision from its task panel", async () => {
+  const step: Todo = {
+    ...task(), part_of: "example-parent",
+    supervision: { state: "needs_user", supervisor: "example-conversation" },
+    ask: {
+      asked_at: at, outcome: "decide", verdict: "Choose a release", question: "Which release should go out?",
+      recommend: "Preview", options: [{ label: "Preview", leads_to: "" }, { label: "Stable", leads_to: "" }],
+    },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  };
+  await open({ kind: "task", todo: step.id }, step);
+  await expect.poll(() => host.querySelector("aside [data-decision-question]")?.textContent).toBe(step.ask?.question);
+  const laterButton = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((button) => button.textContent === t("assistant-task-actions.later"));
+  expect(laterButton).toBeDefined();
+  await act(async () => laterButton!.click());
+  expect(host.querySelector("aside [data-decision-question]")).toBeNull();
+  await act(async () => later(decisionLaterKey(step), false));
+  const option = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((button) => button.textContent === "Stable");
+  expect(option).toBeDefined();
+  await act(async () => option!.click());
+  const writes = vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith("/accept") && init?.method === "POST");
+  expect(writes.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+    [`/api/v1/todos/${step.id}/accept`, { asked_at: at, option: "Stable" }],
+  ]);
+});
 
 describe("Agent panel new-window destination", () => {
   it("opens the verification report first and restores it after inspecting a released worker", async () => {
@@ -131,6 +169,18 @@ describe("Agent panel new-window destination", () => {
     await expectSessionWindow();
   });
 
+  it("keeps a single-Agent panel's window command first, with only one destructive action on top", async () => {
+    const session: Session = { ...first, status: "idle", state: "idle" };
+    await open({ kind: "agent", mid: session.machine_id, sid: session.session_id }, task(), [session]);
+    await clickMore();
+    const labels = () => [...document.querySelectorAll('[role="menuitem"]')].map((row) => row.querySelector("span")?.textContent);
+    const top = [t("assistant-taskpanel.open_in_new_window"), t("chat-chatview.rename"), t("chat-chatview.pin"), t("sidebar.more"), t("agentmenus.close")];
+    expect(labels()).toEqual(top);
+    await clickMenu(t("sidebar.more"));
+    expect(labels().slice(top.length)).toContain(t("chat-chatview.delete_chat"));
+    expect(new Set(labels()).size).toBe(labels().length);
+  });
+
   it("follows the Agent selected in a multi-Agent task, including its machine", async () => {
     await open({ kind: "task", todo: "example-task" }, task([first, second]), [first, second]);
     await expectSessionWindow();
@@ -140,8 +190,10 @@ describe("Agent panel new-window destination", () => {
     await expectSessionWindow(second);
   });
 
-  it("uses linked Agent identity before the session list arrives", async () => {
+  it("keeps Open in new window first before and after the linked Agent loads", async () => {
     await open({ kind: "task", todo: "example-task" }, task(), []);
+    await expectSessionWindow();
+    act(() => applyCompleteSessions([first]));
     await expectSessionWindow();
   });
 
@@ -163,6 +215,55 @@ describe("Agent panel new-window destination", () => {
     } finally {
       history.replaceState({}, "", before);
     }
+  });
+});
+
+describe("verification report without a review round", () => {
+  const stoppedTask = (patch: Partial<Todo> = {}): Todo => ({
+    ...task(),
+    supervision: { supervisor: "owner", state: "user_check" },
+    ...patch,
+  });
+
+  it("opens the existing to-do detail from the report header", async () => {
+    const before = location.href;
+    const todo = stoppedTask();
+    await open({ kind: "task", todo: todo.id }, todo);
+    try {
+      await clickMore();
+      await clickMenu(t("chat-chatview.todo_label", { title: todo.title }));
+      expect(location.pathname + location.search).toBe("/todos?id=example-task");
+    } finally {
+      history.replaceState({}, "", before);
+    }
+  });
+
+  it("completes directly and offers the same Undo as the to-do detail", async () => {
+    const todo = stoppedTask();
+    await open({ kind: "task", todo: todo.id }, todo);
+    const done = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((button) => button.textContent === t("todos.complete"));
+    expect(done).toBeDefined();
+    await act(async () => done!.click());
+    await vi.waitFor(() => {
+      const writes = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "PATCH");
+      expect(writes.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+        [`/api/v1/todos/${todo.id}`, { done: true }],
+      ]);
+    });
+    const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === t("lib-agents.undo"));
+    expect(undo).toBeDefined();
+    await act(async () => undo!.click());
+    await vi.waitFor(() => {
+      expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "PATCH").map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+        { done: true }, { done: false },
+      ]);
+    });
+  });
+
+  it("does not offer direct completion for an unreported concern", async () => {
+    const todo = stoppedTask({ kind: "concern" });
+    await open({ kind: "task", todo: todo.id }, todo);
+    expect([...host.querySelectorAll<HTMLButtonElement>("aside button")].some((button) => button.textContent === t("todos.complete"))).toBe(false);
   });
 });
 

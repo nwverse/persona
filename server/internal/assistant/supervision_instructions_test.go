@@ -21,6 +21,23 @@ func TestGoldenSupervisionInstructions(t *testing.T) {
 	golden(t, "supervision_instructions", prompts.RenderSupervisionInstructions())
 }
 
+func TestSupervisionPolicyGatesUserCheckOnTasksKernel(t *testing.T) {
+	const legacyRule = "Pass deployed work yourself; use `user_check` for visual checks or active-work close confirmation."
+	const kernelRule = "Close independently verified, merged engineering PRs (including Web/UI) directly with `task_review(verdict=\"accepted\")`. " +
+		"Use `user_check: true` only for deliverables the owner must directly consume or confirm (for example, research or analysis reports, design evaluations, and explicit owner-requested review) or for active-work close confirmation."
+	role := supervisionrole.RoleMain()
+	disabled := Settings{TasksKernel: tasksKernelSetting{state: tasksKernelDisabled}}
+	legacy := disabled.supervisionPolicyFor(role)
+	if legacy != supervisionPolicy(role) || !strings.Contains(legacy, legacyRule) {
+		t.Fatal("explicit opt-out must preserve the default supervision policy and its user_check rule")
+	}
+
+	enabled := Settings{TasksKernel: tasksKernelSetting{state: tasksKernelEnabled}}
+	if got, want := enabled.supervisionPolicyFor(role), strings.Replace(legacy, legacyRule, kernelRule, 1); got != want {
+		t.Error("Task Kernel must replace only the legacy user_check rule with the tightened rule")
+	}
+}
+
 // A bullet must start on its own line. A dropped newline ("...rule.- `next`: ...") renders two rules as one bullet,
 // and the size ratchet/golden do not catch it because they are regenerated from the glued text (#12648 review).
 func TestSupervisionInstructionsBulletsAreSeparateLines(t *testing.T) {
@@ -493,5 +510,63 @@ func TestSupervisionPolicySizeBudget(t *testing.T) {
 	t.Logf("instruction budget: %d -> %d bytes including the static fragment", verdict.baselineTotal, verdict.currentTotal)
 	if !verdict.accept {
 		t.Fatal("moving the policy raised the total instruction budget")
+	}
+}
+
+func TestSupervisionPolicyFiltersSignalsByRole(t *testing.T) {
+	mainPolicy := supervisionPolicy(supervisionrole.RoleMain())
+	leaderPolicy := supervisionPolicy(supervisionrole.RoleLeader())
+	bgPolicy := supervisionPolicy(supervisionrole.RoleBackground())
+	sidePolicy := supervisionPolicy(supervisionrole.RoleSide())
+
+	if !strings.Contains(mainPolicy, "- `escalated`:") {
+		t.Error("main policy missing - `escalated`:")
+	}
+	for name, policy := range map[string]string{"leader": leaderPolicy, "background": bgPolicy, "side": sidePolicy} {
+		if strings.Contains(policy, "- `escalated`:") {
+			t.Errorf("%s policy leaked main-only signal - `escalated`:", name)
+		}
+	}
+	for name, policy := range map[string]string{"main": mainPolicy, "leader": leaderPolicy} {
+		if !strings.Contains(policy, "- `leader_stuck`:") {
+			t.Errorf("%s policy missing - `leader_stuck`:", name)
+		}
+	}
+	for name, policy := range map[string]string{"background": bgPolicy, "side": sidePolicy} {
+		if strings.Contains(policy, "- `leader_stuck`:") {
+			t.Errorf("%s policy leaked main/leader signal - `leader_stuck`:", name)
+		}
+	}
+	for _, sig := range []string{"- `failed`:", "- `started`:"} {
+		if strings.Contains(bgPolicy, sig) {
+			t.Errorf("background policy leaked start-remedy signal %s", sig)
+		}
+		for name, policy := range map[string]string{"main": mainPolicy, "leader": leaderPolicy, "side": sidePolicy} {
+			if !strings.Contains(policy, sig) {
+				t.Errorf("%s policy missing start-remedy signal %s", name, sig)
+			}
+		}
+	}
+	for name, policy := range map[string]string{"main": mainPolicy, "leader": leaderPolicy, "background": bgPolicy, "side": sidePolicy} {
+		if !strings.Contains(policy, "- `decide`:") {
+			t.Errorf("%s policy missing shared signal decide", name)
+		}
+	}
+}
+
+func TestLeaderStuckTargetHasItsPolicy(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
+	s.todos.mu.Lock()
+	s.todos.todos[todo.ID].Supervision.Supervisor = "lead1"
+	s.todos.todos[todo.ID].Supervision.SupervisorSource = "plan"
+	s.todos.mu.Unlock()
+	cfg := s.settings(context.Background())
+	to := s.digestTo(context.Background(), cfg, superviseSignal{Todo: todo.ID, Kind: sigLeaderStuck})
+	if to != "lead1" {
+		t.Fatalf("digestTo(leader_stuck) = %q, want lead1", to)
+	}
+	if !strings.Contains(supervisionPolicy(supervisionrole.RoleLeader()), "- `leader_stuck`:") {
+		t.Fatalf("leader_stuck goes to %q (a leader), whose policy has no leader_stuck rule", to)
 	}
 }

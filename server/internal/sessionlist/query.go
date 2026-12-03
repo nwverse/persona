@@ -16,8 +16,13 @@ func (i *Index) Query(options Options) (Page, error) {
 		return Page{}, err
 	}
 	var decoded map[*record]decodedDocument
+	var archived []*record
 	if o.Search != "" && o.Cursor == "" {
 		decoded = i.decodeSearchDocuments(o) // before the lock: see decodeSearchDocuments
+		archived, err = decodeArchivedSearchDocuments(o)
+		if err != nil {
+			return Page{}, err
+		}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -39,7 +44,7 @@ func (i *Index) Query(options Options) (Page, error) {
 			}
 		}
 		if o.Search != "" {
-			r, err = i.searchResult(o, decoded)
+			r, err = i.searchResult(o, decoded, archived)
 			if err != nil {
 				return Page{}, err
 			}
@@ -172,27 +177,41 @@ func copyCounts(c Counts) Counts {
 	return c
 }
 
+// MatchesExact reports whether an out-of-index item (such as an archived session during exact lookup)
+// satisfies all filters of o.
+func (o Options) MatchesExact(item Item, owner string) bool {
+	valid, err := validate(o)
+	if err != nil {
+		return false
+	}
+	item.UpdatedAt = item.UpdatedAt.Round(0).UTC()
+	return valid.filters().matches(&record{item: item, search: normalizeQ(item.SearchText), owner: owner})
+}
+
 func (f filters) matches(r *record) bool {
 	if r == nil {
 		return false
 	}
 	v := r.item
 	todo := v.todo()
+	paneSource := f.paneSource(v)
 	return (f.ID != "" || f.IncludeHidden || !v.HiddenByDirectory) && (f.ID == "" || f.ID == v.ID) && (!f.NoPrivate || !v.Private) &&
 		(!f.AgentsOnly || (!v.Assistant && !v.Private)) &&
 		(!f.Roots || !v.hiddenByRoots(f.CrossMachineHierarchy)) &&
 		(f.Under == "" || v.matchesUnder(f.UnderMachine, f.Under)) &&
 		(f.State == "" || f.State == stateOf(v, f.Roots, f.CrossMachineHierarchy)) &&
 		(f.Machine == "" || f.Machine == v.Machine) &&
+		(f.AllowedMachines == "" || inAllowedMachines(f.AllowedMachines, v.Machine)) &&
 		(f.Project == "" || f.Project == v.Project) &&
 		(f.Places == "" || inPlaces(f.Places, v.Machine, v.Project)) &&
 		(f.Spaces == "" || inPlaces(f.Spaces, v.Machine, v.Group)) &&
 		(f.Group == "" || f.Group == v.Group) &&
 		(f.Source == "" || f.Source == v.Source) &&
-		(f.PaneSource == "" || f.PaneSource == v.PaneSource) &&
-		(f.ExcludePaneSource == "" || f.ExcludePaneSource != v.PaneSource) &&
+		(f.PaneSource == "" || f.PaneSource == paneSource) &&
+		(f.ExcludePaneSource == "" || f.ExcludePaneSource != paneSource) &&
 		(f.Waiting == "" || (f.Waiting == "1") == waitingOf(v, f.Roots, f.CrossMachineHierarchy)) &&
 		(f.JustFinished == "" || (f.JustFinished == "1") == justFinishedOf(v, f.Roots, f.CrossMachineHierarchy)) &&
+		(f.AgentIntroduced == "" || (f.AgentIntroduced == "1") == v.AgentIntroduced) &&
 		(f.Manager == "" || f.Manager == r.owner) &&
 		(f.Provider == "" || f.Provider == v.Provider) &&
 		(f.Providers == "" || inProviders(f.Providers, v.Provider)) &&
@@ -276,26 +295,38 @@ func justFinishedOf(v Item, roots, crossMachine bool) bool {
 	return v.JustFinished && stateOf(v, roots, crossMachine) == "idle"
 }
 
-func addCount(c *Counts, v Item, roots, crossMachine bool, delta int) {
+// The Agents tab filter uses current membership. A saved reference on an offline
+// session still describes its origin in general session queries.
+func (f filters) paneSource(v Item) string {
+	if f.AgentsOnly && v.PaneSource == "terminal" && stateOf(v, f.Roots, f.CrossMachineHierarchy) == "offline" {
+		return ""
+	}
+	return v.PaneSource
+}
+
+func addCount(c *Counts, v Item, f filters, delta int) {
 	c.Total += delta
-	state := stateOf(v, roots, crossMachine)
-	if roots && !v.Assistant && state != "offline" {
+	state := stateOf(v, f.Roots, f.CrossMachineHierarchy)
+	if f.Roots && !v.Assistant && state != "offline" {
 		c.ActiveAgentsByMachine[v.Machine] += delta
 		if c.ActiveAgentsByMachine[v.Machine] == 0 {
 			delete(c.ActiveAgentsByMachine, v.Machine)
 		}
 	}
-	if v.PaneSource != "" {
-		c.PaneSource[v.PaneSource] += delta
-		if c.PaneSource[v.PaneSource] == 0 {
-			delete(c.PaneSource, v.PaneSource)
+	if source := f.paneSource(v); source != "" {
+		c.PaneSource[source] += delta
+		if c.PaneSource[source] == 0 {
+			delete(c.PaneSource, source)
 		}
 	}
-	if waitingOf(v, roots, crossMachine) {
+	if waitingOf(v, f.Roots, f.CrossMachineHierarchy) {
 		c.BackgroundWaiting += delta
 	}
-	if justFinishedOf(v, roots, crossMachine) {
+	if justFinishedOf(v, f.Roots, f.CrossMachineHierarchy) {
 		c.JustFinished += delta
+	}
+	if state == "unread" && v.AgentIntroduced {
+		c.AgentIntroducedUnread += delta
 	}
 	for _, pair := range []struct {
 		m   map[string]int
@@ -315,7 +346,7 @@ func addCount(c *Counts, v Item, roots, crossMachine bool, delta int) {
 func (i *Index) exactResult(f filters) *result {
 	r := &result{counts: emptyCounts(i.revisionToken(), f.Roots), ordered: true}
 	if item := i.items[f.ID]; f.matches(item) {
-		addCount(&r.counts, item.item, f.Roots, f.CrossMachineHierarchy, 1)
+		addCount(&r.counts, item.item, f, 1)
 		r.events = []event{{id: f.ID, updated: item.item.UpdatedAt, value: item}}
 	}
 	return r
@@ -339,7 +370,7 @@ func (i *Index) countsResult(f filters) *result {
 		counts = emptyCounts(i.revisionToken(), f.Roots)
 		for _, item := range i.items {
 			if f.matches(item) {
-				addCount(&counts, item.item, f.Roots, f.CrossMachineHierarchy, 1)
+				addCount(&counts, item.item, f, 1)
 			}
 		}
 	}
@@ -396,7 +427,7 @@ func (i *Index) queryResult(o Options) *result {
 			if before && reflect.DeepEqual(c.before.item, c.after.item) {
 				continue
 			}
-			r.events = append(r.events, event{id: id, updated: c.after.item.UpdatedAt, value: c.after, added: c.before == nil})
+			r.events = append(r.events, event{id: id, updated: c.after.item.UpdatedAt, value: c.after, added: !before})
 		} else if before {
 			updated := c.before.item.UpdatedAt
 			if c.after != nil {

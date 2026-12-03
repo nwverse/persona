@@ -106,7 +106,7 @@ describe("todo rows on a sessions push", () => {
     } }));
     api.mockImplementation(async (path) => path === "/todos" ? { todos: list } : {});
     await act(async () => { await refreshTodos(); });
-    const row = () => [...host.querySelectorAll<HTMLElement>("[role=button]")].find((el) => el.textContent?.includes("修登录页"))!;
+    const row = () => [...host.querySelectorAll<HTMLElement>("[data-todo]")].find((el) => el.textContent?.includes("修登录页"))!;
     expect(row().querySelector('[data-testid="review-badge"]')?.textContent).toContain("0/2");
     const updated = list.map((td) => td.id !== "tb" ? td : { ...td, supervision: { ...td.supervision, criteria: [
       { criterion: "Tests pass", state: "met" as const, evidence: "go test: PASS", at: now, by: "agent:m1/s2" },
@@ -118,7 +118,7 @@ describe("todo rows on a sessions push", () => {
     expect(row().querySelector('[data-testid="criteria-summary"], details, summary, time')).toBeNull();
     expect(row().textContent).not.toContain("go test: PASS");
     expect(row().textContent).not.toContain("Agent · m1/s2");
-    expect(host.querySelector('[aria-current="true"]')?.textContent).toContain("整理发布清单");
+    expect(host.querySelector('[data-testid="todo-row-open"][aria-current="true"]')?.getAttribute("aria-label")).toContain("整理发布清单");
     // The existing task navigation opens the existing review checklist; the row adds no criterion UI.
     await act(async () => { row().click(); });
     const detail = host.querySelector('[data-testid="review-checklist"]')!;
@@ -189,12 +189,16 @@ describe("todo rows on a sessions push", () => {
       t("assistant-tasks.evidence_author_reviewer"),
     ]);
   });
-  it("keeps the selected Needs you detail neutral while working retains its orange tint", async () => {
+  it("keeps the selected Needs you detail neutral while working retains its orange", async () => {
     const { TODO_STATUS_INFO } = await import("../lib/todos");
-    expect(host.querySelector(".bg-orange-tint.text-orange")?.textContent).toContain(TODO_STATUS_INFO.working.label);
+    // the state under the page's title, in its tone's color (D-6)
+    const state = () => host.querySelector("[data-testid=todo-detail-status]");
+    expect(state()?.textContent).toBe(TODO_STATUS_INFO.working.label);
+    expect(state()?.parentElement?.className).toContain("text-orange");
     await act(async () => upsertSession(session("s1", { state: "needs_you", status: "blocked" })));
-    expect([...host.querySelectorAll(".bg-field.text-attention")].some((el) => el.textContent?.includes(TODO_STATUS_INFO.needs_you.label))).toBe(true);
-    expect([...host.querySelectorAll(".bg-orange-tint")].some((el) => el.textContent?.includes(TODO_STATUS_INFO.needs_you.label))).toBe(false);
+    expect(state()?.textContent).toBe(TODO_STATUS_INFO.needs_you.label);
+    expect(state()?.parentElement?.className).toContain("text-attention");
+    expect(state()?.parentElement?.className).not.toContain("orange");
   });
 
   it("re-render only the row whose agent changed", async () => {
@@ -213,7 +217,7 @@ describe("todo rows on a sessions push", () => {
     await act(async () => upsertSession(session("s2", { state: "needs_you", status: "blocked" })));
     expect(renders.get("tb")).toBe(1);
     expect(renders.get("ta")).toBeUndefined();
-    const titles = [...host.querySelectorAll("[role=button] .truncate.font-semibold")].map((el) => el.textContent);
+    const titles = [...host.querySelectorAll("[data-todo] [data-testid=todo-title]")].map((el) => el.textContent);
     expect(titles).toEqual(["修登录页", "整理发布清单"]);
   });
 
@@ -231,6 +235,9 @@ describe("todo rows on a sessions push", () => {
     expect(tag("tc")?.textContent).toBe(t("todos.concern"));
     expect(tag("td")?.textContent).toBe(t("todos.concern"));
     expect(tag("tb")).toBeNull();
+    const openConcernLine = host.querySelector('[data-todo="td"] [data-testid="todo-status-line"]')?.textContent ?? "";
+    expect(openConcernLine).toContain(t("todos.status_tracking"));
+    expect(openConcernLine).not.toContain(t("todos.not_handed"));
   });
 
   it("keeps a fresh reported concern in Just finished and reserves awaiting review for live delivery", async () => {
@@ -246,7 +253,7 @@ describe("todo rows on a sessions push", () => {
     await load([reported]);
     expect(title()).toContain("刚做完");
     await load([live]);
-    expect(title()).toContain("已交付·待看");
+    expect(title()).toContain("已交付 · 待看");
     await load([reported, live]);
     expect(title()).toContain("刚做完");
   });

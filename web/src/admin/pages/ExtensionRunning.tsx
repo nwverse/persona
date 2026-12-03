@@ -5,6 +5,7 @@ import { formatNumber, t } from "../../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ExtensionChart } from "../../views/extensions/ExtensionChart";
 import { Button, cx, toast } from "../../ui/atoms";
+import { useAdminExtensionAssistant } from "../extension-scope";
 import { AdminError, errorText, followExtensionLogs, getExtensionLogs, getExtensionMetrics } from "../api";
 import { AdminIcon } from "../icons";
 import { dateTime, logText, mergeLines, metricsCharts, msText, rateText, rateTone } from "../logic";
@@ -45,23 +46,24 @@ function Column({ label, className, children }: { label: string; className?: str
 
 /** "Activity" and "Logs", in an extension's details. */
 export function ExtensionRunning({ id }: { id: string }) {
+  const assistantId = useAdminExtensionAssistant();
   const [win, setWin] = useState<MetricsWindow>("24h");
-  // Each answer is kept with the extension and window it is for, so a switch never shows the last one's figures as this one's.
-  const [got, setGot] = useState<{ id: string; win: MetricsWindow; m: ExtensionMetrics } | null>(null);
-  const [failed, setFailed] = useState<{ id: string; win: MetricsWindow; e: unknown } | null>(null);
-  const [absent, setAbsent] = useState<string | null>(null); // the id a hub from before #1857 answered 404 for
+  // Each answer is kept with the assistant, extension and window it is for, so a switch never shows the last one's figures as this one's.
+  const [got, setGot] = useState<{ assistantId: string | undefined; id: string; win: MetricsWindow; m: ExtensionMetrics } | null>(null);
+  const [failed, setFailed] = useState<{ assistantId: string | undefined; id: string; win: MetricsWindow; e: unknown } | null>(null);
+  const [absent, setAbsent] = useState<{ assistantId: string | undefined; id: string } | null>(null); // the assistant+id a hub from before #1857 answered 404 for
   useEffect(() => {
     const request = latestRequest<ExtensionMetrics>(
       (m) => {
-        setGot({ id, win, m });
+        setGot({ assistantId, id, win, m });
         setFailed(null);
       },
       (e) => {
-        if (e instanceof AdminError && e.status === 404) setAbsent(id);
-        else setFailed({ id, win, e });
+        if (e instanceof AdminError && e.status === 404) setAbsent({ assistantId, id });
+        else setFailed({ assistantId, id, win, e });
       },
     );
-    const stop = visiblePoll(() => void request.run(() => getExtensionMetrics(id, win)), 30_000, {
+    const stop = visiblePoll(() => void request.run(() => getExtensionMetrics(id, win, assistantId)), 30_000, {
       visible: () => document.visibilityState !== "hidden",
       subscribe: (fn) => {
         document.addEventListener("visibilitychange", fn);
@@ -72,10 +74,10 @@ export function ExtensionRunning({ id }: { id: string }) {
       request.dispose();
       stop();
     };
-  }, [id, win]);
-  if (absent === id) return null; // a hub from before #1857
-  const m = got?.id === id && got.win === win ? got.m : null;
-  const error = failed?.id === id && failed.win === win ? failed.e : null;
+  }, [assistantId, id, win]);
+  if (absent && absent.assistantId === assistantId && absent.id === id) return null; // a hub from before #1857
+  const m = got && got.assistantId === assistantId && got.id === id && got.win === win ? got.m : null;
+  const error = failed && failed.assistantId === assistantId && failed.id === id && failed.win === win ? failed.e : null;
   return (
     <>
       <section className="grid min-w-0 gap-2">
@@ -190,11 +192,12 @@ function Figure({ label, className, children }: { label: string; className?: str
 
 /** The extension's log: the kept lines, searched on the hub; following adds each new line as it comes. */
 function ExtensionLogs({ id }: { id: string }) {
+  const assistantId = useAdminExtensionAssistant();
   const [q, setQ] = useState("");
   const query = q.trim();
-  // Each answer is kept with the extension and search it is for, so a new search never shows the last one's lines as its own.
-  const [got, setGot] = useState<{ id: string; q: string; lines: LogLine[]; next: number } | null>(null);
-  const [failed, setFailed] = useState<{ id: string; q: string; e: unknown } | null>(null);
+  // Each answer is kept with the assistant, extension and search it is for, so a switch never shows the last one's lines as its own.
+  const [got, setGot] = useState<{ assistantId: string | undefined; id: string; q: string; lines: LogLine[]; next: number } | null>(null);
+  const [failed, setFailed] = useState<{ assistantId: string | undefined; id: string; q: string; e: unknown } | null>(null);
   const [following, setFollowing] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
@@ -203,41 +206,53 @@ function ExtensionLogs({ id }: { id: string }) {
   useEffect(() => {
     let live = true;
     const timer = setTimeout(() => {
-      getExtensionLogs(id, query).then(
-        (r) => live && (setGot({ id, q: query, lines: r.lines, next: r.next }), setFailed(null)),
-        (e) => live && setFailed({ id, q: query, e }),
+      getExtensionLogs(id, query, undefined, assistantId).then(
+        (r) => live && (setGot({ assistantId, id, q: query, lines: r.lines, next: r.next }), setFailed(null)),
+        (e) => live && setFailed({ assistantId, id, q: query, e }),
       );
     }, 300);
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, [id, query]);
-  const answer = got?.id === id && got.q === query ? got : null;
+  }, [assistantId, id, query]);
+  const answer = got && got.assistantId === assistantId && got.id === id && got.q === query ? got : null;
   const lines = answer?.lines ?? null;
-  const error = failed?.id === id && failed.q === query ? failed.e : null;
+  const error = failed && failed.assistantId === assistantId && failed.id === id && failed.q === query ? failed.e : null;
 
   // Following: the new lines from the stream, filtered here as the hub filters the kept ones. It starts from the end of the
   // current search's answer, so a new search stops it until its own answer is in.
   const answered = answer !== null;
   useEffect(() => {
     if (!following || !answer) return;
+    let active = true;
     const needle = query.toLowerCase();
-    return followExtensionLogs(
+    const stop = followExtensionLogs(
       id,
       answer.next - 1,
       (l) => {
+        if (!active) return;
         if (needle && !l.text.toLowerCase().includes(needle) && !l.source.includes(needle)) return;
-        setGot((have) => (have && have.id === id && have.q === query ? { ...have, lines: mergeLines(have.lines, [l]) } : have));
+        setGot((have) =>
+          have && have.assistantId === assistantId && have.id === id && have.q === query
+            ? { ...have, lines: mergeLines(have.lines, [l]) }
+            : have,
+        );
       },
       () => {
+        if (!active) return;
         setFollowing(false);
         toast(t("admin-pages-extensionrunning.follow_broke"), "error");
       },
+      assistantId,
     );
+    return () => {
+      active = false;
+      stop();
+    };
     // the answer's next only matters when following starts
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [following, id, query, answered]);
+  }, [assistantId, following, id, query, answered]);
 
   // Stay at the end while the reader is there.
   useEffect(() => {

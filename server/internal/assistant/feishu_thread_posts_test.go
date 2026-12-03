@@ -103,7 +103,7 @@ func newPostEnv(t *testing.T) *postEnv {
 	e := &postEnv{threadEnv: newThreadEnv(t, database), database: database, clk: newFakeClock(), chats: []string{"oc_private", testChat}}
 	e.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0), Features: e.features,
-			PublicURL: testWeb, Chats: e.chats}, nil
+			PublicURL: testWeb, Chats: e.chats, TopicTodoModes: e.topicModes}, nil
 	})
 	e.clk.install(e.s)
 	return e
@@ -161,6 +161,26 @@ func TestThreadPostsANewDecision(t *testing.T) {
 	mustContain(t, "line", text, "新决策", "先发安卓", testWeb+"/todos/"+id)
 	if strings.Contains(text, "\n") {
 		t.Fatalf("not one line: %q", text)
+	}
+}
+
+func TestThreadPostsRecordsDeliveredPromise(t *testing.T) {
+	needsLarkLayer(t)
+	e := newPostEnv(t)
+	id := e.bound("Release", testThread)
+	e.decide(id, "I'll share the results in 2 hours.")
+	e.clk.advance(threadPostSettle)
+
+	post := e.onlyPost(t)
+	receipts := outwardReceipts(t, e.s.store())
+	if len(receipts) != 1 {
+		t.Fatalf("commitment receipts = %+v", receipts)
+	}
+	receipt := receipts[0]
+	if receipt.SentAt.IsZero() || receipt.Reply.TodoID != id || receipt.Reply.ID != post["uuid"] ||
+		receipt.Reply.Topic != "lark-bot/"+testChat+"/"+testThread ||
+		receipt.DueAt.Sub(receipt.SentAt) != 2*time.Hour {
+		t.Fatalf("topic line's delivery receipt = %+v", receipt)
 	}
 }
 
@@ -314,7 +334,7 @@ func (p *fleetPost) askKind(t *testing.T, id, kind, summary string) {
 	t.Helper()
 	decided := make(chan struct{}, 4)
 	p.ft.s.tposts.asked = func() { decided <- struct{}{} }
-	ix := proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: kind, Summary: summary, SessionTitle: "修登录"}
+	ix := proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: kind, OutwardWrite: kind == proto.IxPermission, Summary: summary, SessionTitle: "修登录"}
 	go func() { _, _ = p.ft.s.waitInteraction(context.Background(), ix) }()
 	p.ft.waitPending(1)
 	select {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -185,16 +186,14 @@ type TriageConfig struct {
 	// TransientRetry: the initial value of the transient_retry switch (unset: on): "Continue" after a transient model
 	// error, as a rule, whether or not the triage itself is on.
 	TransientRetry *bool `json:"transient_retry,omitempty"`
-	// MaxRetries is retained for rolling compatibility; temporary model retries have no attempt limit.
+	// MaxRetries bounds consecutive automatic continuations after transient failures. Default 4.
 	MaxRetries int `json:"max_retries,omitempty"`
 	// RetryBaseSeconds: the first "Continue" after a transient error waits this long, each next one twice as long as
 	// the one before (a rate limit four times as long). Default 15.
 	RetryBaseSeconds int `json:"retry_base_seconds,omitempty"`
-	// AccountExhaustionMaxRetries bounds automatic continuations for coding Agents, including task-leader Agents,
-	// when the provider says no upstream account is available. All Assistant conversations keep their existing
-	// recovery: main, leader and background-supervision chats, side chats, scheduled-task and health chats, and
-	// meeting rooms. Zero (the default) disables these continuations; a positive value compares the shared consecutive
-	// transient retry count with that bound. Ordinary transient failures are not limited by this setting.
+	// AccountExhaustionMaxRetries adds a bound for all Agent and Assistant conversations when the provider says
+	// no upstream account is available. Zero (the default) disables these continuations. A positive value applies
+	// to the same consecutive retry count as MaxRetries.
 	AccountExhaustionMaxRetries int `json:"account_exhaustion_max_retries,omitempty"`
 	// MaxWakes: wakes for one wait before asking the user. Default 6.
 	MaxWakes int `json:"max_wakes,omitempty"`
@@ -261,6 +260,19 @@ const (
 	EventSessionSeen = "session.seen"
 )
 
+// AgentTabNameMethod asks the manager for an Agent tab name.
+var AgentTabNameMethod = buswire.Method[AgentTabNameParams, AgentTabNameResult]{Name: MethodAgentTabName}
+
+// AgentTabNameParams carries the prompt used to name the tab.
+type AgentTabNameParams struct {
+	Prompt string `json:"prompt"`
+}
+
+// AgentTabNameResult carries the tab name, which can be empty.
+type AgentTabNameResult struct {
+	Name string `json:"name"`
+}
+
 // AgentStartParams is agents.start_params's params: Params are POST /api/v1/sessions's (the node's session.start);
 // NameFrom is what the tab is named from now ("": not now: it has a name, resumes a session, or is named later). Lang
 // is the app's language, the one a refusal is said in ("": the user's; an older hub sends none).
@@ -309,6 +321,7 @@ type SessionSeen struct {
 var agentRoutes = []string{
 	"GET /api/v1/agents/display-settings",
 	"PUT /api/v1/agents/display-settings",
+	"GET /api/v1/agents/botmux-owner-candidates",
 	"GET /api/v1/agents/triage",
 	"PUT /api/v1/agents/triage",
 	"GET /api/v1/agents/work/stats",

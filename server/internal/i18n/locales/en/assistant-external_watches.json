@@ -1,0 +1,7 @@
+{
+  "source_mail": "Mail",
+  "source_lark": "Lark",
+  "source_github": "GitHub",
+  "source_subscription": "Subscription",
+  "from": "From: {sender}"
+}

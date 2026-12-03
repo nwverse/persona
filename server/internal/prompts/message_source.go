@@ -5,12 +5,14 @@ import (
 	"html"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var messageContextRe = lazyre.New(`(?s)^\s*<persona-context\b([^>]*)>(.*?)</persona-context>\s*`)
 var sourceKindRe = lazyre.New(`\bkind="message-source"`)
+var sideConversationContextRe = lazyre.New(`<persona-context\b[^>]*\bkind\s*=\s*["']side-conversation["'][^>]*>`)
+var sideConversationMarkerRe = lazyre.New(`<persona-side-conversation\s*/>`)
 var relayTitleRe = lazyre.New(`\btitle="来自对话「(.*?)」"`)
 var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 Persona 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`)
 
@@ -70,20 +72,17 @@ func sourceMetadata(text string) (source *proto.MessageSource, found bool) {
 }
 
 func readSourceMetadata(text string) (messageSourceMetadata, bool) {
-	for {
-		m := messageContextRe.FindStringSubmatch(text)
-		if m == nil {
-			return messageSourceMetadata{}, false
-		}
-		if sourceKindRe.MatchString(m[1]) {
+	blocks, _ := compat.FindLeadingContextBlocks(text)
+	for _, b := range blocks {
+		if sourceKindRe.MatchString(b.Attrs()) {
 			var meta messageSourceMetadata
-			if json.Unmarshal([]byte(strings.TrimSpace(m[2])), &meta) != nil {
+			if json.Unmarshal([]byte(strings.TrimSpace(text[b.OpenEnd():b.CloseAt()])), &meta) != nil {
 				return messageSourceMetadata{}, true // malformed explicit metadata must not become a guessed source
 			}
 			return meta, true
 		}
-		text = text[len(m[0]):]
 	}
+	return messageSourceMetadata{}, false
 }
 
 // ProtectUserMessage retains the user's words verbatim but marks suspicious pasted
@@ -101,21 +100,27 @@ func ProtectUserMessage(text string) string {
 	return text
 }
 
+// IsSideConversation reports whether text carries the wrapping of RenderSideConversation
+// (prompts/assistant/side_conversation.md): a separate agent_send request to a tasked
+// Agent, which must never be treated as the owner answering that task's pending decision.
+// Both the typed persona-context block and the standalone marker are accepted, matching
+// the template and the legacy envelope kept in done tests.
+func IsSideConversation(text string) bool {
+	return sideConversationContextRe.MatchString(text) || sideConversationMarkerRe.MatchString(text)
+}
+
 // ParseRelaySource recognizes only the complete canonical relay context. A title,
 // an emoji, or ordinary words alone never establish conversation provenance.
 func ParseRelaySource(text string) *proto.MessageSource {
-	for {
-		m := messageContextRe.FindStringSubmatch(text)
-		if m == nil {
-			return nil
-		}
-		title := relayTitleRe.FindStringSubmatch(m[1])
-		body := relayBodyRe.FindStringSubmatch(strings.TrimSpace(m[2]))
-		if title != nil && strings.Contains(m[1], `kind="context"`) && body != nil && body[1] == body[5] {
+	blocks, _ := compat.FindLeadingContextBlocks(text)
+	for _, b := range blocks {
+		title := relayTitleRe.FindStringSubmatch(b.Attrs())
+		body := relayBodyRe.FindStringSubmatch(strings.TrimSpace(text[b.OpenEnd():b.CloseAt()]))
+		if title != nil && strings.Contains(b.Attrs(), `kind="context"`) && body != nil && body[1] == body[5] {
 			return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: body[1], Title: html.UnescapeString(title[1])}
 		}
-		text = text[len(m[0]):]
 	}
+	return nil
 }
 
 var relayQuoteRe = lazyre.New(`^\s*kind="owner-request"\s+message_id="([^"]*)"\s*$`)
@@ -124,26 +129,23 @@ var relayQuoteRe = lazyre.New(`^\s*kind="owner-request"\s+message_id="([^"]*)"\s
 // block that directly follows the canonical relay context counts, so words the sending model wrote into its text
 // can't pass for one. "" when there is none.
 func ParseRelayQuoteID(text string) string {
+	blocks, _ := compat.FindLeadingContextBlocks(text)
 	relay := false
-	for {
-		m := messageContextRe.FindStringSubmatch(text)
-		if m == nil {
-			return ""
-		}
+	for _, b := range blocks {
 		if relay {
-			if q := relayQuoteRe.FindStringSubmatch(m[1]); q != nil {
+			if q := relayQuoteRe.FindStringSubmatch(b.Attrs()); q != nil {
 				return html.UnescapeString(q[1])
 			}
 			return ""
 		}
-		relay = ParseRelaySource(m[0]) != nil
-		text = text[len(m[0]):]
+		relay = ParseRelaySource(text[b.Start():b.End()]) != nil
 	}
+	return ""
 }
 
 // ItemSource prefers explicit fields, then persisted provenance, then existing
 // injected metadata and exact legacy templates. App messages with IDs accept
-// only provenance from an A2A envelope bound to that ID. Item.From is a name.
+// only provenance from a manager-assigned delivery. Item.From is a name.
 func ItemSource(it proto.Item) *proto.MessageSource {
 	if it.Source != nil && it.Source.Kind != "" {
 		return it.Source
@@ -153,6 +155,12 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 		// A2A's envelope binds the persisted source to the delivery ID. The
 		// owner-authored sentinel blocks a pasted envelope from qualifying.
 		if source, found := sourceMetadata(it.Text); found && source != nil && source.Kind == proto.SourceConversation {
+			return source
+		}
+	}
+	if it.Role == "user" && it.Kind == proto.KindText && it.From == "" && strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-") {
+		// A logical segment can keep the delivery ID and the on-disk provenance even when the runtime does not echo Source.
+		if source, _ := sourceMetadata(it.Text); source != nil && source.Kind == proto.SourceSupervision {
 			return source
 		}
 	}
@@ -169,6 +177,9 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	}
 	if source := ParseRelaySource(it.Text); source != nil {
 		return source
+	}
+	if extName, _, ok := parseExtensionEventFromItem(it.Text); ok {
+		return &proto.MessageSource{Kind: proto.SourceExtension, Title: extName}
 	}
 	return proto.SourceFromInjected(ParseInjected(it.Text))
 }

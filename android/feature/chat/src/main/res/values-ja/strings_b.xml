@@ -66,13 +66,13 @@
     <string name="chat_chrome_delete_chat">チャットを削除</string>
     <string name="chat_chrome_notice_verify">確認</string>
     <string name="chat_chrome_notice_dismiss">閉じる</string>
-    <string name="chat_chrome_rename_text">タブ名はherdrに同期されます。セッション名はClaudeの/renameを使うので、Macのclaude --resumeでも表示されます。</string>
+    <string name="chat_chrome_rename_text">タブ名は%1$sに同期されます。セッション名はClaudeの/renameを使うので、Macのclaude --resumeでも表示されます。</string>
     <string name="chat_chrome_rename_text_tern">タブ名はTernに同期されます。セッション名はClaudeの/renameを使うので、Macのclaude --resumeでも表示されます。</string>
     <string name="chat_chrome_rename_text_rex">タブ名はRexに同期されます。セッション名はClaudeの/renameを使うので、Macのclaude --resumeでも表示されます。</string>
-    <string name="chat_chrome_rename_text_unified">herdr のタブ名を変更します。CLI がセッション名の変更に対応している場合は、そちらも変更します。</string>
+    <string name="chat_chrome_rename_text_unified">%1$s のタブ名を変更します。CLI がセッション名の変更に対応している場合は、そちらも変更します。</string>
     <string name="chat_chrome_save">保存</string>
     <string name="chat_chrome_name">名前</string>
-    <string name="chat_chrome_tab_name">タブ名（herdr tab）</string>
+    <string name="chat_chrome_tab_name">タブ名（%1$s tab）</string>
     <string name="chat_chrome_tab_name_tern">タブ名（Tern tab）</string>
     <string name="chat_chrome_tab_name_rex">タブ名（Rex tab）</string>
     <string name="chat_chrome_session_name">セッション名</string>
@@ -215,6 +215,15 @@
     <string name="chat_link_port_failed">ポート:%1$dを開けません</string>
     <string name="chat_link_back">戻る</string>
     <string name="chat_link_page">Webページ</string>
+    <string name="chat_link_video">動画</string>
+    <string name="chat_link_video_play">再生</string>
+    <string name="chat_link_video_pause">一時停止</string>
+    <string name="chat_link_video_mute">ミュート</string>
+    <string name="chat_link_video_unmute">ミュート解除</string>
+    <string name="chat_link_video_fullscreen">全画面</string>
+    <string name="chat_link_video_exit_fullscreen">全画面を終了</string>
+    <string name="chat_link_video_error">この動画を再生できませんでした</string>
+    <string name="chat_link_download">ダウンロード</string>
     <string name="chat_link_lark_doc">Larkドキュメント</string>
     <string name="chat_link_moments">Moments</string>
     <string name="chat_link_context_doc">このドキュメントをコンテキストに追加</string>
@@ -263,6 +272,7 @@
     <string name="chat_menu_share">共有</string>
     <string name="chat_menu_context">コンテキストにする</string>
     <string name="chat_menu_edit">編集</string>
+    <string name="chat_menu_more_actions">メッセージのその他の操作</string>
     <string name="chat_menu_context_title">%1$s · メッセージ</string>
     <string name="chat_draft_read_failed">下書きを読み込めませんでした。入力内容はこのページに一時的に残ります</string>
     <string name="chat_draft_save_failed">下書きを保存できませんでした。入力内容はこのページに残っています。アプリを終了しないでください</string>
@@ -278,6 +288,7 @@
     <string name="chat_source_patrol">定期チェック</string>
     <string name="chat_source_followup">フォローアップ</string>
     <string name="chat_source_scheduled_task">定期タスクから送信</string>
+    <string name="chat_source_extension">拡張機能</string>
     <string name="chat_source_supervision">進捗確認</string>
     <string name="chat_source_unknown">送信元</string>
     <string name="chat_source_expand">もっと見る</string>
@@ -289,6 +300,8 @@
     <string name="chat_card_height_taller">カードを高くする</string>
     <string name="chat_card_height_shorter">カードを低くする</string>
     <string name="chat_injected_open_task">タスクを開く</string>
+    <string name="chat_extension_event_view_details">イベントの詳細を見る</string>
+    <string name="chat_extension_event_fallback">拡張機能イベント</string>
     <string name="chat_injected_view_request">タスクの依頼内容を見る</string>
     <string name="chat_read_only_history">過去のセッションは閲覧のみです。先にこのセッションを再開してください</string>
     <string name="chat_modes_default">デフォルト権限</string>
@@ -334,6 +347,9 @@
     <string name="chat_modes_launcher_default">ランチャーに従う</string>
     <string name="chat_modes_launcher_default_detail">何を確認するかは自身の承認設定で決まります。すでにすべて許可している場合もあります</string>
     <string name="chat_modes_bypass_listed_detail">確認なしですべて許可します。チャットで元に戻せます</string>
+    <string name="chat_modes_auto_degraded_bypass">このエージェントでは自動レビューを利用できないため、フルアクセスに切り替えました。</string>
+    <string name="chat_modes_auto_unavailable">このエージェントでは自動レビューを利用できないため、非表示になっています。</string>
+    <string name="chat_modes_auto_degraded_dismiss">自動レビューの通知を閉じる</string>
     <string name="chat_modes_effort_hint">思考：%1$s</string>
     <string name="chat_modes_hint_separator">、</string>
     <string name="chat_modes_button_bypass">モード：フルアクセス</string>
@@ -485,6 +501,11 @@
     <string name="chat_web_pick_edit">AIで修正</string>
     <string name="chat_web_pick_context">コンテキストにする</string>
     <string name="chat_web_pick_hand">Personaに任せる</string>
+    <string name="chat_web_download_started">%1$s をダウンロードしています</string>
+    <string name="chat_web_download_opened_browser">ブラウザでダウンロードを開きました</string>
+    <string name="chat_web_download_loopback_unsupported">ポート転送されたローカルファイルはここではダウンロードできません</string>
+    <string name="chat_web_download_too_large">ファイルが %1$d MB のダウンロード上限を超えています</string>
+    <string name="chat_web_download_failed">ダウンロードを開始できませんでした</string>
     <string name="chat_file_video">動画</string>
     <string name="chat_file_audio">録音</string>
     <string name="chat_file_file">ファイル</string>
@@ -513,4 +534,7 @@
     <string name="chat_turn_fix_tool_search_unsupported_detail">再試行してください。</string>
     <string name="chat_turn_fix_action">直す</string>
     <string name="chat_slash_saved_prompts">保存済みプロンプト</string>
+    <string name="chat_empty_response_no_response">応答がありませんでした</string>
+    <string name="chat_empty_response_recover_failed">元のメッセージを復元できませんでした</string>
+    <string name="chat_empty_response_retry">再試行</string>
 </resources>

@@ -13,14 +13,15 @@ export interface LocalAttachment {
   url?: string;
 }
 
-/** `file` as an attachment, refused over MAX_IMAGE for a picture (`imageLimit`: New Agent scales them down, lib/image-scale.ts)
- *  or MAX_FILE for anything else. */
+/** Pictures use the caller's image limit, which defaults to MAX_IMAGE. GIFs can use the full file limit to preserve animation. */
 export function pickAttachment(file: File, imageLimit = MAX_IMAGE): LocalAttachment {
   const image = file.type.startsWith("image/");
-  if (file.size > (image ? imageLimit : MAX_FILE)) {
-    throw new Error(t(image ? "lib-attachments.too_big_image" : "lib-attachments.too_big_file", { name: file.name }));
+  const useImageLimit = image && file.type !== "image/gif";
+  if (file.size > (useImageLimit ? imageLimit : MAX_FILE)) {
+    throw new Error(t(useImageLimit ? "lib-attachments.too_big_image" : "lib-attachments.too_big_file", { name: file.name }));
   }
-  return { id: uuid(), name: file.name || "image.png", mime: file.type || "application/octet-stream", file, url: image ? URL.createObjectURL(file) : undefined };
+  return { id: uuid(), name: file.name || "image.png", mime: file.type || "application/octet-stream", file,
+    url: image && file.size <= imageLimit ? URL.createObjectURL(file) : undefined };
 }
 
 /** A picture held as base64 (a forwarded or a draft one, lib/drafts.ts DraftImage) as a file, to send as a file. */
@@ -59,9 +60,10 @@ export function quotePath(path: string) {
 
 /** Frees the pictures' object URLs, an edited one's source too (lib/image-edit.ts EditedImage): the composer made
  *  every `blob:` source it holds (a picture in the chat edited from the viewer keeps its own URL, never a blob). */
-export function releaseAttachments(attachments: { url?: string; edited?: { source: string } }[]) {
-  attachments.forEach((a) => {
-    if (a.url) URL.revokeObjectURL(a.url);
-    if (a.edited?.source.startsWith("blob:") && a.edited.source !== a.url) URL.revokeObjectURL(a.edited.source);
-  });
+export function releaseAttachments(attachments: { url?: string; edited?: { source: string } }[], keep?: ReadonlySet<string>) {
+  for (const { url, edited } of attachments) {
+    if (url && !keep?.has(url)) URL.revokeObjectURL(url);
+    const source = edited?.source;
+    if (source?.startsWith("blob:") && source !== url && !keep?.has(source)) URL.revokeObjectURL(source);
+  }
 }

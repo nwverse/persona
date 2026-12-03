@@ -68,6 +68,7 @@ type spaceBackfill struct {
 	mu       sync.Mutex
 	scanned  bool                 // the to-dos were read for their conversations
 	scanning bool                 // that read is on (spaceBackfillScanSoon)
+	scanDone chan struct{}        // closed when the current scan goroutine finishes
 	scanAt   time.Time            // when that was last tried
 	queue    []string             // waiting for the batch, in order; one no longer waiting is skipped
 	state    map[string]fillState // every conversation taken up
@@ -160,15 +161,16 @@ func (b *spaceBackfill) machinesLocked(base []string, id string) []string {
 	return base
 }
 
-// originMachines are the computers the origins book places conversations ids on (originSet: the one it was started on;
-// backfillOrigins: the one that listed it), by id: none for one it has no record of, or while it cannot be read.
+// originMachines are the computers the origins book places conversations ids on (originSet: the one it was started on),
+// by id: none for one it has no start record of, or while it cannot be read. Backfilled origins from arbitrary
+// computers' session lists are excluded so another computer cannot claim a never-noted conversation (#12216).
 func (s *Service) originMachines(ctx context.Context, ids []string) map[string]string {
 	out := map[string]string{}
 	b := &s.origins
 	b.mu.Lock()
 	if s.originsLocked(ctx) {
 		for _, id := range ids {
-			if o := b.m[id]; o != nil && o.MachineID != "" {
+			if o := b.m[id]; o != nil && o.By == originByStart && o.MachineID != "" {
 				out[id] = o.MachineID
 			}
 		}
@@ -253,15 +255,36 @@ func (s *Service) spaceBackfillScanSoon(v Settings) {
 		return
 	}
 	b.scanning, b.scanAt = true, b.now()
+	done := make(chan struct{})
+	b.scanDone = done
 	b.mu.Unlock()
 	go func() {
+		defer func() {
+			b.mu.Lock()
+			b.scanning = false
+			b.scanDone = nil
+			b.mu.Unlock()
+			close(done)
+		}()
 		if s.spaceBackfillScan(s.runCtx(), v) {
 			s.publishSoon() // the profile's keep
 		}
-		b.mu.Lock()
-		b.scanning = false
-		b.mu.Unlock()
 	}()
+}
+
+// waitSpaceBackfillScan blocks until any in-flight backfill scan completes. It waits on a channel rather than sleeping
+// so tests inside testing/synctest bubbles do not stall waiting on a frozen fake clock.
+func (s *Service) waitSpaceBackfillScan() {
+	b := &s.spaceFill
+	for {
+		b.mu.Lock()
+		done := b.scanDone
+		b.mu.Unlock()
+		if done == nil {
+			return
+		}
+		<-done
+	}
 }
 
 // spaceBackfillScanIdle says whether no read of the to-dos for the backfill is on, nor the publish it asked for when the

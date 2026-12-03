@@ -8,6 +8,8 @@ CI's ten-minute step (#5328, #5594, #7644). CI's shards (scripts/ci/server-shard
 drift. Each partition is a whole `go test` process with an exact `-run '^(A|B|…)$'` list: every listed test runs in
 exactly one of them, and subtests follow their parent.
 """
+import math
+import os
 import re
 import subprocess
 
@@ -23,9 +25,10 @@ import subprocess
 # tests, 145 s) were the other shard's longest packages once the database stopped syncing; three each took 106 s and
 # 59 s. internal/hub (about 2,000 tests) took 283 s in one process beside the other managers' partitions; three took
 # 112 s. internal/voice, now internal/modules/voice (about 300 tests, many playing audio in real time) then held the managers shard: 314 s in one
-# process for under ten seconds of CPU; four took 97 s.
-PACKAGES = {"./internal/node": 6, "./internal/assistant": 8, "./internal/hub": 3, "./internal/devices": 3,
-            "./internal/extmgr": 3, "./internal/modules/voice": 4}
+# process for under ten seconds of CPU; four took 97 s. internal/db (about 440 tests, isolated per process via
+# dbtest.Main) took 175 s serially in core-other; four partitions bring it in line with devices and extmgr.
+PACKAGES = {"./internal/node": 6, "./internal/assistant": 8, "./internal/hub": 3, "./internal/devices": 4,
+            "./internal/extmgr": 3, "./internal/modules/voice": 4, "./internal/db": 4}
 # The PACKAGES whose plain `go test` (no -run) splits itself: internal/node's TestMain lists its tests and runs them in
 # concurrent processes of its own binary, half the CPUs but at least three and at most six
 # (server/internal/node/partition_test.go, #5734). go_test_partitioned.py leaves them to that split when it expands a
@@ -56,16 +59,42 @@ def patterns(test_names, partitions=2, package="the package"):
     return result
 
 
-def list_patterns(cwd, package, env=None, prefix=(), flags=()):
+# Under -race each test runs ~3-5x slower while Go still enforces -timeout=10m per process. Scale partitions by test
+# count up to the host's CPU count (capped at RACE_MAX_PARTITIONS) so large packages like internal/assistant (~9,000
+# tests) split into ~32 partitions on high-core hosts instead of hitting the 10-minute per-process timeout.
+RACE_TESTS_PER_PARTITION = 280
+RACE_MAX_PARTITIONS = 32
+
+
+def has_race_flag(flags):
+    return any(flag in ("-race", "--race") for flag in flags)
+
+
+def partition_count(package, test_count, *, race=False, cpus=None):
+    """Number of -run partitions for package. Non-race runs keep PACKAGES[package]; -race runs scale with test_count
+    and available CPUs so no single process runs more than ~RACE_TESTS_PER_PARTITION serial tests under -race."""
+    base = PACKAGES[package]
+    if not race:
+        return base
+    avail = cpus if cpus is not None else (os.cpu_count() or 1)
+    cap = max(base, min(RACE_MAX_PARTITIONS, avail))
+    needed = max(base, math.ceil(test_count / RACE_TESTS_PER_PARTITION))
+    return min(needed, cap)
+
+
+def list_patterns(cwd, package, env=None, prefix=(), flags=(), partitions=None):
     """List one partitioned package's tests in the server module at cwd and split them.
 
     prefix prepends a wrapper command (such as scripts/test/server_test_env.py) and flags forwards build-affecting
     go test flags (such as -tags, -race, -trimpath) so listing warms GOCACHE with the exact same build action ID
-    as the partition runs that follow.
+    as the partition runs that follow. When -race is among flags (and partitions is not overridden), the partition
+    count scales automatically by test count and host CPU count.
     """
     listing = subprocess.check_output([*prefix, "go", "test", *flags, "-list", ".*", package], cwd=cwd, env=env,
                                       text=True, timeout=600)
-    return patterns(names(listing), PACKAGES[package], package)
+    test_names = names(listing)
+    count = partitions if partitions is not None else partition_count(package, len(test_names), race=has_race_flag(flags))
+    return patterns(test_names, count, package)
 
 
 def partitioned(package):

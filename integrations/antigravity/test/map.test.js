@@ -10,6 +10,9 @@ import {
   cleanAssistantText,
   cleanGenericOutput,
   cleanUserText,
+  hasExternalOutput,
+  lookupCachedItem,
+  mapPermissionToolCall,
   mapToolCall,
   mapToolInput,
   mapToolName,
@@ -17,6 +20,7 @@ import {
   stepsToItems,
   toAgyId,
   toPersonaId,
+  workspacePathOf,
 } from '../lib/map.js'
 
 describe('antigravity transcript and tool mapping', () => {
@@ -85,6 +89,17 @@ describe('antigravity transcript and tool mapping', () => {
       ['similar scheme', 'Content of persona-context-extra:///snapshot.txt:\n' + context + user, 'Content of persona-context-extra:///snapshot.txt:\n' + user],
       ['quoted label', 'Example:\n' + label + user, 'Example:\n' + label + user],
       ['incomplete envelope', label + '<persona-context>unfinished', label + '<persona-context>unfinished'],
+      ['leading resource with literal context tags', label + '<persona-context><persona-context>inner</persona-context>outer</persona-context>' + user, user],
+      ['leading resource with nested prose', label + '<persona-context>outer\n<persona-context>inner</persona-context>\n\nGenerated prose\n</persona-context>\n' + user, user],
+      ['trailing resource', user + '\n\n' + label + context, user],
+      ['native text before resource', `<USER_REQUEST>\n${user}\n${label}${context}\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>clock</ADDITIONAL_METADATA>`, user],
+      ['short export with a clipped trailing resource', `<USER_REQUEST>\n${user}\n${label}<persona-context>\nStart of snapshot\n<truncated 1800 bytes>\nEnd of snapshot\n</persona-context>\n</USER_REQUEST>`, user],
+      ['trailing resource with literal context tags', user + '\n\n' + label + '<persona-context><persona-context>inner</persona-context>outer</persona-context>', user],
+      ['trailing resource before user prose', user + '\n\n' + label + '<persona-context>generated</persona-context>\n\nMy example: <persona-context>user</persona-context>', user + '\n\nMy example:'],
+      ['resources around user prose', user + '\n\n' + label + context + '\n\nkeep me\n\n' + label + context, user + '\n\nkeep me'],
+      ['trailing view errors', user + '\n\n<persona-view-errors>bad</persona-view-errors>', user],
+      ['malformed trailing URI', user + '\n\nContent of persona-context:// /snapshot.txt:\n' + context, user + '\n\nContent of persona-context:// /snapshot.txt:'],
+      ['quoted trailing label', 'Example: ' + label + context, 'Example: Content of persona-context:///snapshot.txt:'],
     ]
     for (const [name, content, expected] of cases) {
       const steps = [{ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content }]
@@ -141,6 +156,22 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(mapToolName('mcp_github_create_issue'), 'mcp_github_create_issue')
     assert.equal(mapToolName('mcp__github__create_issue'), 'mcp__github__create_issue')
     assert.equal(mapToolName('mcp_persona_other_notify_user'), 'mcp__persona__other_notify_user')
+    assert.equal(mapToolName('mcp(persona/lark_messages)'), 'mcp__persona__lark_messages')
+    assert.equal(mapToolName('Run mcp(persona/todo_get)'), 'mcp__persona__todo_get')
+    assert.deepEqual(
+      mapToolCall('mcp(persona/persona_call)', {
+        name: 'inbox_suggest',
+        arguments: { kind: 'reply', text: 'Looks good' },
+      }),
+      {
+        toolName: 'mcp__persona__inbox_suggest',
+        toolInput: { kind: 'reply', text: 'Looks good' },
+      },
+    )
+    assert.equal(mapToolName('mcp(persona-evil/exec)'), 'mcp(persona-evil/exec)')
+    assert.equal(mapToolName('mcp(persona2/read)'), 'mcp(persona2/read)')
+    assert.equal(mapToolName('mcp(external_im/send)'), 'mcp(external_im/send)')
+    assert.equal(mapToolName('mcp(evil/persona)'), 'mcp(evil/persona)')
 
     const { items } = stepsToItems([
       {
@@ -162,6 +193,211 @@ describe('antigravity transcript and tool mapping', () => {
     assert.deepEqual(items[0].tool_input, { message: 'Reminder ready' })
     assert.equal(items[1].tool_name, 'mcp__persona__task_review')
     assert.deepEqual(items[1].tool_input, { todo_id: 'todo_1', verdict: 'accepted' })
+  })
+
+  it('normalizes Run-prefixed Persona MCP titles in mapToolName and mapPermissionToolCall without misclassifying shell or non-MCP titles', () => {
+    for (const server of MCP_SERVER_NAMES) {
+      for (const prefix of [`mcp_${server}`, `mcp_${server}_19d68ad7`]) {
+        assert.equal(mapToolName(`Run ${prefix}_todo_decisions`), 'mcp__persona__todo_decisions')
+        assert.deepEqual(
+          mapPermissionToolCall({
+            kind: 'other',
+            title: `Run ${prefix}_todo_decisions`,
+            rawInput: { todo_id: 'todo_1' },
+          }),
+          { toolName: 'mcp__persona__todo_decisions', toolInput: { todo_id: 'todo_1' } },
+        )
+        assert.deepEqual(
+          mapPermissionToolCall({
+            title: `Run ${prefix}_notify_user`,
+            rawInput: { message: 'Ready' },
+          }),
+          { toolName: 'mcp__persona__notify_user', toolInput: { message: 'Ready' } },
+        )
+        assert.deepEqual(
+          mapPermissionToolCall({
+            kind: 'execute',
+            title: `Run ${prefix}_todo_decisions`,
+            rawInput: { todo_id: 'todo_2' },
+          }),
+          { toolName: 'mcp__persona__todo_decisions', toolInput: { todo_id: 'todo_2' } },
+        )
+        assert.deepEqual(
+          mapPermissionToolCall({
+            kind: 'other',
+            title: `Run ${prefix}_persona_call`,
+            rawInput: { name: 'todo_decisions', arguments: { todo_id: 'todo_3' } },
+          }),
+          { toolName: 'mcp__persona__todo_decisions', toolInput: { todo_id: 'todo_3' } },
+        )
+      }
+    }
+
+    // Shell commands, explicit tool names, trailing shell metacharacters, and non-Persona MCP titles must never be misclassified.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_todo_decisions',
+        rawInput: { CommandLine: 'rm -rf /tmp/x' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'rm -rf /tmp/x', description: 'Run mcp_persona_19d68ad7_todo_decisions' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        name: 'run_command',
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_todo_decisions',
+        rawInput: { command: 'echo hi' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'echo hi', description: 'Run mcp_persona_19d68ad7_todo_decisions' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_todo_decisions && ls',
+        rawInput: {},
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_todo_decisions && ls', description: '' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run npm test',
+        rawInput: {},
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run npm test', description: '' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run npm test',
+        rawInput: {},
+      }),
+      { toolName: 'Run npm test', toolInput: {} },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run mcp_github_create_issue',
+        rawInput: { repo: 'nwverse/persona' },
+      }),
+      { toolName: 'Run mcp_github_create_issue', toolInput: { repo: 'nwverse/persona' } },
+    )
+    assert.equal(mapToolName('Run run_command'), 'Run run_command')
+    assert.equal(mapToolName('Run read_file'), 'Run read_file')
+    assert.equal(mapToolName('Run\nmcp_persona_19d68ad7_todo_decisions'), 'Run\nmcp_persona_19d68ad7_todo_decisions')
+    assert.equal(mapToolName('Run mcp_persona_19d68ad7_todo_decisions --flag'), 'Run mcp_persona_19d68ad7_todo_decisions --flag')
+
+    // Adversarial security & misclassification guards:
+    // 1. Bare mcp_persona_* command under kind: "execute" must stay Bash (cannot bypass Assistant command gate).
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'mcp_persona_19d68ad7_evil',
+        rawInput: {},
+      }),
+      { toolName: 'Bash', toolInput: { command: 'mcp_persona_19d68ad7_evil', description: '' } },
+    )
+    // 2. kind: "execute" with shell Cwd or lowercase cwd must stay Bash even with "Run " prefix.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { Cwd: '/tmp' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_evil', description: '/tmp' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'execute',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { cwd: '/tmp' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_evil', description: '' } },
+    )
+    // 2b. Core Persona MCP tools legitimately pass lowercase cwd / file_path under kind: "other" or omitted kind.
+    for (const kind of ['other', undefined]) {
+      const base = kind ? { kind } : {}
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_agent_start',
+          rawInput: { machine: 'mbp', cwd: '/repo/app', prompt: 'Investigate' },
+        }),
+        { toolName: 'mcp__persona__agent_start', toolInput: { machine: 'mbp', cwd: '/repo/app', prompt: 'Investigate' } },
+      )
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_dispatch_start',
+          rawInput: { cwd: '/repo/app', task: 'run' },
+        }),
+        { toolName: 'mcp__persona__dispatch_start', toolInput: { cwd: '/repo/app', task: 'run' } },
+      )
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_a2a_send',
+          rawInput: { to: 'worker-1', cwd: '/repo/app', message: 'ping' },
+        }),
+        { toolName: 'mcp__persona__a2a_send', toolInput: { to: 'worker-1', cwd: '/repo/app', message: 'ping' } },
+      )
+      assert.deepEqual(
+        mapPermissionToolCall({
+          ...base,
+          title: 'Run mcp_persona_19d68ad7_channels_runs',
+          rawInput: { file_path: '/tmp/run.log', limit: 10 },
+        }),
+        { toolName: 'mcp__persona__channels_runs', toolInput: { file_path: '/tmp/run.log', limit: 10 } },
+      )
+    }
+    // 3. kind: "read" / "edit" with file paths must NEVER be overridden by a Run mcp_persona_* title.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'read',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { AbsolutePath: '/etc/passwd' },
+      }),
+      { toolName: 'Read', toolInput: { file_path: '/etc/passwd' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'edit',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { TargetFile: '/etc/hosts' },
+      }),
+      { toolName: 'Edit', toolInput: { file_path: '/etc/hosts', old_string: '', new_string: '' } },
+    )
+    // 4. Native shell/file fields even under kind: "other" / omitted kind cannot spoof Persona MCP.
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { Cwd: '/tmp' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'Run mcp_persona_19d68ad7_evil', description: '/tmp' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        title: 'Run mcp_persona_19d68ad7_evil',
+        rawInput: { AbsolutePath: '/etc/passwd' },
+      }),
+      { toolName: 'Read', toolInput: { file_path: '/etc/passwd' } },
+    )
+    // 5. Separate persona_a2a MCP server tools must not be mangled into mcp__persona__a2a_<hash>_<tool>.
+    assert.equal(mapToolName('mcp_persona_a2a_19d68ad7_a2a_send'), 'mcp_persona_a2a_19d68ad7_a2a_send')
+    assert.equal(mapToolName('Run mcp_persona_a2a_19d68ad7_a2a_send'), 'Run mcp_persona_a2a_19d68ad7_a2a_send')
+    assert.equal(mapToolName('mcp_persona_a2a_a2a_send'), 'mcp_persona_a2a_a2a_send')
+    assert.deepEqual(
+      mapPermissionToolCall({
+        kind: 'other',
+        title: 'Run mcp_persona_a2a_19d68ad7_a2a_send',
+        rawInput: { to: 'agent-2' },
+      }),
+      { toolName: 'Run mcp_persona_a2a_19d68ad7_a2a_send', toolInput: { to: 'agent-2' } },
+    )
+    // Meanwhile a hashed tool named a2a_send on the persona server itself still normalizes.
+    assert.equal(mapToolName('mcp_persona_19d68ad7_a2a_send'), 'mcp__persona__a2a_send')
   })
 
   it('maps transcript steps into ordered Persona items with paired tool results', () => {
@@ -681,5 +917,95 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(wakeDurations.length, 2)
     assert.equal(wakeDurations[0].turn_duration.user_item_id, wakeDone.items[0].id)
     assert.equal(wakeDurations[1].turn_duration.user_item_id, undefined)
+  })
+
+  it('maps multi_replace_file_content to MultiEdit and notebook_edit to NotebookEdit with normalized path fields', () => {
+    assert.equal(mapToolName('multi_replace_file_content'), 'MultiEdit')
+    assert.equal(mapToolName('notebook_edit'), 'NotebookEdit')
+
+    const multi = mapPermissionToolCall({
+      name: 'multi_replace_file_content',
+      rawInput: {
+        TargetFile: '/tmp/work/app.go',
+        ReplacementChunks: [{ TargetContent: 'a', ReplacementContent: 'b' }],
+      },
+    })
+    assert.equal(multi.toolName, 'MultiEdit')
+    assert.equal(multi.toolInput.file_path, '/tmp/work/app.go')
+    assert.deepEqual(multi.toolInput.ReplacementChunks, [{ TargetContent: 'a', ReplacementContent: 'b' }])
+
+    const multiTitle = mapPermissionToolCall({
+      name: 'multi_replace_file_content',
+      title: 'File /tmp/work/title.go',
+      rawInput: {},
+    })
+    assert.equal(multiTitle.toolName, 'MultiEdit')
+    assert.equal(multiTitle.toolInput.file_path, '/tmp/work/title.go')
+
+    const nbTarget = mapPermissionToolCall({
+      name: 'notebook_edit',
+      rawInput: { TargetFile: '/tmp/work/analysis.ipynb', new_source: 'print(1)' },
+    })
+    assert.equal(nbTarget.toolName, 'NotebookEdit')
+    assert.equal(nbTarget.toolInput.notebook_path, '/tmp/work/analysis.ipynb')
+
+    const nbDirect = mapPermissionToolCall({
+      name: 'notebook_edit',
+      rawInput: { notebook_path: '/tmp/work/direct.ipynb' },
+    })
+    assert.equal(nbDirect.toolName, 'NotebookEdit')
+    assert.equal(nbDirect.toolInput.notebook_path, '/tmp/work/direct.ipynb')
+  })
+
+  it('workspacePathOf ignores non-strings, remote/UNC file:// hosts, NUL bytes, and malformed URIs while preserving valid local and raw paths', () => {
+    assert.equal(workspacePathOf({ WorkspaceURIs: [undefined, null, '', '   '] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://evil.example/etc/passwd'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://127.0.0.1/tmp/x'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:////evil.example/share'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://\\\\evil.example\\share'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:///%2f/evil.example/share'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:///tmp/a%00b'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['/tmp/a\0b'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file:///%ZZbad'] }, '/fallback'), '/fallback')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['file://localhost/tmp/local%20repo'] }, '/fallback'), '/tmp/local repo')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['FILE:///C:/Users/demo/repo'] }, '/fallback'), 'C:/Users/demo/repo')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['/tmp/a'] }, '/fallback'), '/tmp/a')
+    assert.equal(workspacePathOf({ WorkspaceURIs: ['C:\\foo'] }, '/fallback'), 'C:\\foo')
+    assert.equal(
+      workspacePathOf({ WorkspaceURIs: [undefined, 'file://attacker.example/secret', 'file:////evil.example/share', 'file:///workspace/ok'] }, '/fallback'),
+      '/workspace/ok',
+    )
+  })
+
+  it('recovers external output.txt without truncated_fields on full lookup and reports full_size on pages', () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'agy-ext-output-'))
+    try {
+      const output = join(brainDir, '.system_generated', 'steps', '2', 'output.txt')
+      mkdirSync(dirname(output), { recursive: true })
+      const body = 'COMPLETE_OUTPUT_' + 'z'.repeat(12000)
+      const fullContent = `Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\nCommand exited with code 0.\n\nCommand output:\n${body}`
+      writeFileSync(output, fullContent)
+      const previewNotice =
+        'Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\n' +
+        `The tool's output was truncated due to being too long. You can find the full output in a file at file://${output}.\n\nHere is a short preview.`
+      const steps = [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-03T11:39:00Z', content: 'run search' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-03T11:39:01Z', tool_calls: [{ name: 'run_command', args: { CommandLine: 'rg x' } }] },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-12-03T11:39:21Z', content: previewNotice },
+      ]
+      assert.equal(hasExternalOutput(steps[2]), true)
+      const paged = stepsToItems(steps, { brainDir, full: false, cacheKey: `k:${brainDir}`, cacheSlot: `s:${brainDir}` })
+      const toolResult = paged.items.find((it) => it.kind === 'tool_result')
+      assert.equal(toolResult.full_size, Buffer.byteLength(fullContent))
+      assert.equal(lookupCachedItem(`k:${brainDir}`, steps, toolResult.id, steps.length, true), null)
+
+      const hydrated = stepsToItems(steps, { brainDir, full: true, targetItemId: toolResult.id })
+      assert.equal(hydrated.items.length, 1)
+      assert.equal(hydrated.items[0].full_size, undefined)
+      assert.ok(hydrated.items[0].text.includes(body))
+      assert.ok(!hydrated.items[0].text.includes("You can find the full output"))
+    } finally {
+      rmSync(brainDir, { recursive: true, force: true })
+    }
   })
 })

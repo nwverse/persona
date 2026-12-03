@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -47,6 +48,9 @@ func (s *Service) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.Ca
 	var a botcard.CardAction
 	if err := json.Unmarshal(p.Event, &a); err != nil {
 		return nil, badRequest(err)
+	}
+	if p.VerifiedOwnerButton && a.Str("a") == "accept" && a.Context.MessageID != "" {
+		ctx = withOwnerFindingDrop(ctx)
 	}
 	resp := s.larkModule().Action(ctx, &a, p.Action)
 	if resp != nil && resp.Card != nil {
@@ -133,6 +137,7 @@ func (s *Service) nudgeLoop(ctx context.Context) {
 			cctx, cancel := context.WithTimeout(ctx, time.Minute)
 			s.larkModule().NudgeTick(cctx)
 			s.larkModule().HandoffTick(cctx)
+			s.larkModule().GuestTick(cctx)
 			cancel()
 		}
 	}
@@ -183,6 +188,14 @@ func (h larkHost) RecallRun(messageID string) {
 func (h larkHost) ResolveTarget(ctx context.Context, t botTarget) (assistantwire.ChatResolved, error) {
 	rt, err := h.s.resolveBotTarget(ctx, t)
 	return chatResolved(rt), err
+}
+
+func (h larkHost) SessionExists(ctx context.Context, machine, session string) bool {
+	if machine == "" {
+		machine = h.s.settings(ctx).MachineID
+	}
+	_, ok := h.s.session(ctx, machine, session)
+	return ok
 }
 
 // chatResolved is a resolved target as the module names it.
@@ -238,6 +251,10 @@ func (h larkHost) ApproveOwnerAction(ctx context.Context, ev botcard.MessageEven
 	return h.s.botApproveOwnerAction(ctx, ev, text, action)
 }
 
+func (h larkHost) ProjectReviewOwnerInput(ctx context.Context, ref, machine, session string) error {
+	return h.s.projectReviewFeishuInput(ctx, ref, SessionRef{MachineID: machine, SessionID: session})
+}
+
 // ---- the commands ----
 
 func (h larkHost) InterruptConversation(ctx context.Context, rt assistantwire.ChatResolved) (string, string) {
@@ -247,11 +264,6 @@ func (h larkHost) InterruptConversation(ctx context.Context, rt assistantwire.Ch
 }
 
 func (h larkHost) TurnPending(machine, session string) bool { return h.s.turnPending(machine, session) }
-
-func (h larkHost) StopProgressCard(ctx context.Context, f FeishuFeatures, t botTarget, messageID string) (string, string) {
-	out := h.s.stopProgressCard(ctx, f, t, messageID)
-	return out.kind, out.message
-}
 
 func (h larkHost) Conversations(ctx context.Context) ([]proto.Session, string) {
 	return h.s.conversations(ctx, false, "")
@@ -349,12 +361,33 @@ func (h larkHost) AskSensitive(ctx context.Context, ix proto.Interaction) bool {
 	return h.s.ixSensitive(ctx, ix)
 }
 
+func (h larkHost) AskDirect(ctx context.Context, ix proto.Interaction) bool {
+	return h.s.nonMainAssistantPermission(ctx, ix)
+}
+
 func (h larkHost) AskState(id string) (ended, pending bool) { return h.s.ixState(id) }
+
+func (h larkHost) AskStateFor(ix proto.Interaction) (ended, pending bool) {
+	_, pending = h.s.ixState(ix.ID)
+	return h.s.interactionEndedFor(ix), pending
+}
+
+// AskPostHook is the existing test-only race hook; the module calls it through
+// an optional interface after the first occurrence check, before claiming a card.
+func (h larkHost) AskPostHook(ix proto.Interaction) {
+	if h.s.postCardHook != nil {
+		h.s.postCardHook(ix)
+	}
+}
 
 func (h larkHost) AskPending(id string) (proto.Interaction, bool) { return h.s.pendingIx(id) }
 
 func (h larkHost) ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error) {
 	return h.s.resolveInteraction(ctx, channel.Feishu, id, r, action)
+}
+
+func (h larkHost) ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error) {
+	return h.s.resolveInteractionAt(ctx, channel.Feishu, id, r, action, expected)
 }
 
 func (h larkHost) ValidateClarifyQuestion(text string) error { return validateClarifyQuestion(text) }
@@ -363,38 +396,54 @@ func (h larkHost) ClarifyInteraction(ctx context.Context, id, question, clientMs
 	return h.s.clarifyInteraction(ctx, channel.Feishu, id, question, clientMsgID, action, chatID, messageID)
 }
 
+func (h larkHost) ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error) {
+	return h.s.clarifyInteractionAt(ctx, channel.Feishu, id, question, clientMsgID, action, chatID, messageID, expected)
+}
+
 // AcceptAction answers a press of a "Please verify" or decision card's button ({a: accept}): the toast's kind and
-// text. The hub checked the owner pressed it; marking a task verified approves nothing.
+// text. The trusted bot RPC and companion HTTP route both use this handler.
 func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (string, string) {
 	s := h.s
 	l := s.botLang(ctx)
 	var result acceptResult
 	var err error
-	ask, _ := s.askCopy(a.Str("id"))
+	id := a.Str("id")
+	ask, hasAsk := s.askCopy(id)
+	// An individual card identifies the current round by its posted message. Carry the round through the
+	// action lock so a replacement between the message check and settlement does not inherit the press.
+	cardRound := ""
+	if hasAsk {
+		cardRound = ask.AskedAt.UTC().Format(timeKeyLayout)
+	}
+	card := a.Context.MessageID
+	currentCard := hasAsk && (card == "" || card == ask.MessageID || slices.Contains(ask.Messages, card))
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
-		if s.askCardNow(a.Str("id"), a.Context.MessageID) {
-			result.taken, err = s.ownerCannotAnswer(ctx, a.Str("id"), "", resp)
+		if currentCard {
+			result.taken, err = s.ownerCannotAnswer(ctx, id, cardRound, resp)
 		}
 		ask.Response = resp
 	} else if opt := a.Str("opt"); opt != "" { // an option of the decision other than the recommended one
-		if s.askCardNow(a.Str("id"), a.Context.MessageID) {
-			result, err = s.chooseOption(ctx, a.Str("id"), "", opt)
+		if currentCard {
+			result, err = s.chooseOption(ctx, id, cardRound, opt)
 		}
 		ask.Chosen = opt
-		ask.OptionTaken = result.taken && err == nil // this successful click, not an ambiguous legacy choice
+		ask.OptionTaken = result.taken && err == nil && !result.supervisorHandled // this successful click, not an ambiguous legacy choice
 		if opt == ask.Recommend {
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
 	} else if at := a.Str("asked_at"); at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
-		result, err = s.acceptTryFromBrief(ctx, a.Str("id"), at)
+		result, err = s.acceptReviewRound(withoutCompositeOneShot(ctx), id, at)
 	} else {
-		result, err = s.acceptTry(ctx, a.Str("id"), a.Context.MessageID)
+		result, err = s.acceptTry(ctx, id, card)
 	}
 	if errors.Is(err, errAcceptStore) { // the asks could not be read or saved: not accepted, the button works again
 		return "error", i18n.T(l, "http-status.unavailable")
 	}
 	if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before pressing again
 		return "error", note
+	}
+	if errors.Is(err, errFindingDropOwnerRequired) {
+		return "error", i18n.Localize(err, l)
 	}
 	if err != nil { // another delivery failure: not taken, nothing recorded, the button works again
 		return "error", i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)})
@@ -403,10 +452,21 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 		why := clip(oneLine(i18n.Localize(result.undelivered, l)), 120)
 		return "success", i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why})
 	}
+	if result.supervisorHandled {
+		if cur, ok := s.askCopy(id); ok {
+			ask = cur
+		}
+		return "success", acceptedNote(l, &ask)
+	}
 	if result.taken {
 		return "success", acceptedNote(l, &ask) // "verified", "got it", or the recommendation taken (conclusion.go)
 	}
 	return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
+}
+
+// BatchDecisionAction answers a press of a grouped batch decision card's confirm button ({a: batch_decide}).
+func (h larkHost) BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
+	return h.s.batchDecisionAction(ctx, a)
 }
 
 func (h larkHost) LaterHandled(ctx context.Context, id string) (bool, error) {
@@ -474,20 +534,13 @@ func (h larkHost) TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo,
 	return out, true
 }
 
-func (h larkHost) ThreadNoReply(ctx context.Context, ev botcard.MessageEvent, todoID, chatID, threadID string) {
+// ThreadNoReply records the owner's choice to stop reporting back, then replies in the to-do's topic.
+func (h larkHost) ThreadNoReply(ctx context.Context, messageID, todoID string, to assistantwire.ChannelTarget) {
 	t, ok := h.s.todoNow(todoID)
 	if !ok {
 		t = Todo{ID: todoID}
 	}
-	h.s.threadNoReply(ctx, ev, t, &feishuTopic{Chat: chatID, Thread: threadID})
-}
-
-func (h larkHost) ThreadRoutes(ctx context.Context, todoID string, f FeishuFeatures) ([]botTarget, error) {
-	t, ok := h.s.todoNow(todoID)
-	if !ok {
-		t = Todo{ID: todoID}
-	}
-	return h.s.threadRoutes(ctx, t, f)
+	h.s.stopReportOf(ctx, messageID, t, to, "thread_question", db.DecisionThread)
 }
 
 // TopicDecision notes text, said in a topic as message messageID, as a decision of todo todoID (asked as question).
@@ -532,10 +585,6 @@ func (h larkHost) SettleAskClaim(ctx context.Context, todoID string, ok bool) {
 
 func (h larkHost) CloseAskTodo(ctx context.Context, todoID string) { h.s.closeAskTodo(ctx, todoID) }
 
-func (h larkHost) OpenTarget(ctx context.Context, st FeishuStatus) (botTarget, string, string) {
-	return h.s.openTarget(ctx, st)
-}
-
 func (h larkHost) TodoTitle(ctx context.Context, words string, l i18n.Lang, linkLabel bool) (string, bool) {
 	var title string
 	retitle := true
@@ -567,7 +616,7 @@ func (h larkHost) OpenTodo(ctx context.Context, o assistantwire.ChatOpenTodo) (s
 		}
 	}
 	if err == nil && o.Source != nil {
-		src := TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, Anchor: o.Source.Anchor,
+		src := TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, ThreadID: string(o.Source.ThreadID), Anchor: o.Source.Anchor,
 			Handoff: o.Source.Handoff}
 		if err = s.setTodoSource(ctx, todo.ID, src); err == nil {
 			s.todosChanged(ctx)
@@ -610,4 +659,14 @@ func (h larkHost) RaiseHandoffDecision(ctx context.Context, handoff string, req 
 // WithdrawHandoffDecision takes back a confirmation nobody answered.
 func (h larkHost) WithdrawHandoffDecision(ctx context.Context, id string) {
 	h.s.WithdrawHandoffDecision(ctx, id)
+}
+
+// StartGroupGuest starts the guest that answers one chat and thread (bot_guest.go).
+func (h larkHost) StartGroupGuest(ctx context.Context, group, text, launcher string, tools []string) (string, string, error) {
+	return h.s.StartGroupGuest(ctx, group, text, launcher, tools)
+}
+
+// SendGroupGuest sends a later question into the conversation that already answers the group.
+func (h larkHost) SendGroupGuest(ctx context.Context, machine, session, turn, text string) error {
+	return h.s.SendGroupGuest(ctx, machine, session, turn, text)
 }

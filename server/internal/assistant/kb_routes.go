@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,10 +46,15 @@ func (s *Service) kbRoutes() {
 	s.taskLessonRoutes(engine)
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
+	s.kbStatsRoutes(engine)
 	s.handle("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		kind := r.PathValue("kind")
 		if e == nil {
+			return
+		}
+		if kind == kb.KindAgentProjects { // which projects each placed Agent session works for (kb/agent_projects.go)
+			apierr.WriteJSON(w, map[string]any{"items": e.AgentPlacements()})
 			return
 		}
 		if !kinds[kind] {
@@ -62,8 +68,21 @@ func (s *Service) kbRoutes() {
 		if tag := r.URL.Query().Get("tag"); tag != "" {
 			list = e.List(kind, tag)
 		}
+		if kind == kb.KindDoc && r.Header.Get(RoleHeader) == roleExtension {
+			grant := s.extensionGrantOf(r.Context(), r.Header.Get(ExtensionHeader))
+			all = slices.DeleteFunc(slices.Clone(all), func(en kb.Entry) bool {
+				return kbDocHiddenForGrant(grant, en.Sensitive, en.Category)
+			})
+			list = slices.DeleteFunc(slices.Clone(list), func(en kb.Entry) bool {
+				return kbDocHiddenForGrant(grant, en.Sensitive, en.Category)
+			})
+		}
 		if list == nil {
 			list = []kb.Entry{}
+		}
+		if kind == kb.KindProject { // each with the parent it shows under and its milestones (#12927)
+			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list), "tags": kb.KindTags(all, 30)})
+			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
 	})
@@ -85,6 +104,14 @@ func (s *Service) kbRoutes() {
 		if e == nil {
 			return
 		}
+		if r.PathValue("kind") == kb.KindDoc && r.Header.Get(RoleHeader) == roleExtension {
+			if it, ok := e.Store.Item(kb.KindDoc, r.PathValue("id")); ok && kbDocSensitive(it.Sensitive, it.Category) {
+				if kbDocHiddenForGrant(s.extensionGrantOf(r.Context(), r.Header.Get(ExtensionHeader)), it.Sensitive, it.Category) {
+					apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+					return
+				}
+			}
+		}
 		d, err := e.Get(r.PathValue("kind"), r.PathValue("id"), 20000)
 		if errors.Is(err, kb.ErrNotFound) {
 			apierr.Write(w, http.StatusNotFound, err)
@@ -105,9 +132,15 @@ func (s *Service) kbRoutes() {
 			}
 			out["matches"] = m
 		}
+		// A project's place in the project tree: parent, the way down to it, children, milestones (#12927).
+		if d.Kind == kb.KindProject {
+			if t, ok := e.ProjectTreeOf(d.ID); ok {
+				out["tree"] = t
+			}
+		}
 		// A project's Agents: the live sessions working in its code directories.
 		if d.Kind == kb.KindProject {
-			if p, ok := e.Store.Project(d.ID); ok && len(p.Dirs) > 0 {
+			if p, ok := e.Store.Project(d.ID); ok && (len(p.Dirs) > 0 || e.HasAgentPlacements(p.Slug)) {
 				var agents []any
 				for _, m := range s.devices(r.Context()) {
 					list, _ := s.sessions(r.Context(), m.ID)
@@ -115,7 +148,7 @@ func (s *Service) kbRoutes() {
 						if sess.Assistant || sess.Status == proto.StatusOffline {
 							continue
 						}
-						for _, pp := range e.ProjectsForDir(m.ID, sess.Cwd) {
+						for _, pp := range e.ProjectsForAgent(m.ID, sess.SessionID, sess.Cwd) {
 							if pp.Slug == p.Slug {
 								agents = append(agents, sess)
 								break
@@ -124,6 +157,14 @@ func (s *Service) kbRoutes() {
 					}
 				}
 				out["agents"] = agents
+			}
+		}
+		// A chat's Inbox items (kb_inbox.go), for the user's own apps: none, nothing said.
+		if d.Kind == kb.KindChat && fullRole(r) {
+			if c, ok := e.Store.Chat(d.ID); ok {
+				if items := s.kbChatInbox(r.Context(), c, d.Recent, e.Store.ChatZone(c.ID)); len(items) > 0 {
+					out["inbox"] = items
+				}
 			}
 		}
 		apierr.WriteJSON(w, out)
@@ -165,6 +206,14 @@ func (s *Service) kbRoutes() {
 		if e == nil {
 			return
 		}
+		if r.PathValue("kind") == kb.KindDoc && r.Header.Get(RoleHeader) == roleExtension {
+			if it, ok := e.Store.Item(kb.KindDoc, r.PathValue("id")); ok && kbDocSensitive(it.Sensitive, it.Category) {
+				if kbDocHiddenForGrant(s.extensionGrantOf(r.Context(), r.Header.Get(ExtensionHeader)), it.Sensitive, it.Category) {
+					apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+					return
+				}
+			}
+		}
 		var u kb.UserUpdate
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 		decoder.DisallowUnknownFields()
@@ -172,12 +221,41 @@ func (s *Service) kbRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if r.PathValue("kind") == kb.KindAgentProjects { // place one Agent session: {"projects": [...]}, none removes it
+			machine, session, ok := kb.SplitAgentPlacementID(r.PathValue("id"))
+			if !ok {
+				apierr.Write(w, http.StatusBadRequest, errors.New("id is <machine>~<session>"))
+				return
+			}
+			slugs, err := e.PlaceAgent(machine, session, u.Projects)
+			if errors.Is(err, kb.ErrNotFound) {
+				apierr.Write(w, http.StatusNotFound, err)
+				return
+			} else if err != nil {
+				apierr.Write(w, http.StatusBadRequest, err)
+				return
+			}
+			if slugs == nil {
+				slugs = []string{}
+			}
+			apierr.WriteJSON(w, map[string]any{"id": kb.AgentPlacementID(machine, session), "projects": slugs})
+			return
+		}
 		if (u.ProjectMode != nil || u.SourceURLs != nil) && !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}
 		ignored := kb.UserUnsupported(r.PathValue("kind"), u) // not applied: said, not dropped silently
+		var undo *kb.UserUpdate
+		if r.PathValue("kind") == kb.KindProject {
+			undo = e.TreeUndo(r.PathValue("id"), u)
+		}
 		id, err := e.ApplyUser(r.PathValue("kind"), r.PathValue("id"), u)
+		var treeErr *kb.TreeError
+		if errors.As(err, &treeErr) {
+			apierr.WriteCode(w, http.StatusBadRequest, treeErr.Code, i18n.Err("assistant-kb_routes."+treeErr.Code))
+			return
+		}
 		if errors.Is(err, kb.ErrNotFound) {
 			apierr.Write(w, http.StatusNotFound, err)
 			return
@@ -192,7 +270,67 @@ func (s *Service) kbRoutes() {
 		if len(ignored) > 0 {
 			out["ignored"] = ignored
 		}
+		if undo != nil { // what puts the parent or milestones back (the app's Undo)
+			out["undo"] = undo
+		}
+		if r.PathValue("kind") == kb.KindProject && (u.Parent != nil || u.Milestones != nil || u.Milestone != nil) {
+			if t, ok := e.ProjectTreeOf(id); ok {
+				out["tree"] = t
+			}
+		}
 		apierr.WriteJSON(w, out)
+	})
+	// Controlled, idempotent periodic summary document write (kb.put_doc HTTP entry).
+	s.handle("PUT /api/v1/kb/docs/{id}/content", func(w http.ResponseWriter, r *http.Request) {
+		e := engine(w, r)
+		if e == nil {
+			return
+		}
+		isFull := fullRole(r)
+		extID := ""
+		if !isFull {
+			if r.Header.Get(RoleHeader) != roleExtension {
+				apierr.Write(w, http.StatusForbidden, errors.New("forbidden"))
+				return
+			}
+			extID = strings.TrimSpace(r.Header.Get(ExtensionHeader))
+			if extID == "" {
+				apierr.Write(w, http.StatusForbidden, errors.New("extension identity required"))
+				return
+			}
+		}
+		var body kbwire.DocWrite
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		pathID := r.PathValue("id")
+		if body.ID != "" && string(body.ID) != pathID {
+			apierr.Write(w, http.StatusBadRequest, errors.New("body id does not match path id"))
+			return
+		}
+		body.ID = kbwire.DocID(pathID)
+		var res kbwire.DocWriteResult
+		var err error
+		if isFull {
+			res, err = e.PutUserDoc(body, time.Now())
+		} else {
+			res, err = e.PutExtensionDoc(body, extID, time.Now())
+		}
+		switch {
+		case err == nil:
+			apierr.WriteJSON(w, res)
+		case errors.Is(err, kb.ErrNotDocWriter):
+			apierr.Write(w, http.StatusForbidden, err)
+		case errors.Is(err, kb.ErrDocConflict):
+			apierr.Write(w, http.StatusConflict, err)
+		case errors.Is(err, kb.ErrBadDoc):
+			apierr.Write(w, http.StatusBadRequest, err)
+		default:
+			apierr.Write(w, http.StatusInternalServerError, err)
+		}
 	})
 	// A project's soft delete and its Undo (#4412, docs/assistant/knowledge.md "Deleting a project").
 	s.handle("DELETE /api/v1/kb/projects/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -246,12 +384,25 @@ func (s *Service) kbRoutes() {
 			return
 		}
 		// results=1: entries ranked, a few lines each (the app since 2026-10-31); otherwise the lines as found.
+		isExt := r.Header.Get(RoleHeader) == roleExtension
+		var extGrant extensionGrant
+		if isExt {
+			extGrant = s.extensionGrantOf(r.Context(), r.Header.Get(ExtensionHeader))
+		}
 		if r.URL.Query().Get("results") == "1" {
 			var res []kb.Result
-			if kind == "" {
+			if kind == "" && !isExt {
 				res = e.Find(q, 80)
-			} else { // ranked over every kind (Find's order does not depend on its limit), then only this one's
-				res = slices.DeleteFunc(e.Find(q, math.MaxInt), func(x kb.Result) bool { return x.Entry.Kind != kind })
+			} else { // ranked over every kind (Find's order does not depend on its limit), then filtered
+				res = e.Find(q, math.MaxInt)
+				if kind != "" {
+					res = slices.DeleteFunc(res, func(x kb.Result) bool { return x.Entry.Kind != kind })
+				}
+				if isExt {
+					res = slices.DeleteFunc(res, func(x kb.Result) bool {
+						return x.Entry.Kind == kb.KindDoc && kbDocHiddenForGrant(extGrant, x.Entry.Sensitive, x.Entry.Category)
+					})
+				}
 				res = res[:min(len(res), 80)]
 			}
 			if res == nil {
@@ -261,15 +412,38 @@ func (s *Service) kbRoutes() {
 			return
 		}
 		messages := r.URL.Query().Get("messages") != "0"
+		var skipPath func(rel string) bool
+		if isExt {
+			skipPath = kbDocSkipPath(e, func(sensitive bool, category string) bool {
+				return kbDocHiddenForGrant(extGrant, sensitive, category)
+			})
+		}
 		var hits []kb.Hit
 		if kind == "" {
-			hits = e.Search(q, messages, 60)
+			hits = e.SearchFiltered(q, messages, 60, skipPath)
 		} else {
-			hits = e.SearchKind(q, kind, messages, 60)
+			hits = e.SearchKindFiltered(q, kind, messages, 60, skipPath)
 		}
 		if hits == nil {
 			hits = []kb.Hit{}
 		}
 		apierr.WriteJSON(w, map[string]any{"hits": hits})
 	})
+}
+
+// kbProjectItem is a project row of GET /api/v1/kb/projects: the entry, the parent it shows under (a merged parent
+// followed to the project kept; none at the top level) and its milestones.
+type kbProjectItem struct {
+	kb.Entry
+	Parent     string         `json:"parent,omitempty"`
+	Milestones []kb.Milestone `json:"milestones,omitempty"`
+}
+
+func projectItems(e *kb.Engine, list []kb.Entry) []kbProjectItem {
+	parents, milestones := e.ProjectTreeIndex()
+	out := make([]kbProjectItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbProjectItem{Entry: x, Parent: parents[x.ID], Milestones: milestones[x.ID]})
+	}
+	return out
 }

@@ -32,7 +32,22 @@ type handoffSpan struct {
 // The note (buildHandoff, engine_handoff_build.go) names the transcript files of the spans with items in them, for
 // the details it leaves out. A span whose transcript cannot be read is left out; an error only when none can be.
 func (n *Node) engineHandoff(spans []handoffSpan, from, to string, delta bool) (string, error) {
-	note := handoffNote{From: from, To: to, Delta: delta}
+	return n.handoffText(spans, handoffNote{From: from, To: to, Delta: delta})
+}
+
+// handoffText is the note for spans, oldest first, framed as note says (an engine switch, or a side chat's record of
+// the session it was opened from, fork_side.go); note's items and transcripts are filled in here.
+func (n *Node) handoffText(spans []handoffSpan, note handoffNote) (string, error) {
+	note, err := n.handoffNoteFor(spans, note)
+	if err != nil {
+		return "", err
+	}
+	return buildHandoff(note), nil
+}
+
+// handoffNoteFor is note with spans' items and transcript files filled in. A span whose transcript cannot be read is
+// left out; an error only when none can be.
+func (n *Node) handoffNoteFor(spans []handoffSpan, note handoffNote) (handoffNote, error) {
 	var failed error
 	read := 0
 	for _, sp := range spans {
@@ -73,9 +88,9 @@ func (n *Node) engineHandoff(spans []handoffSpan, from, to string, delta bool) (
 		}
 	}
 	if read == 0 && failed != nil {
-		return "", failed
+		return note, failed
 	}
-	return buildHandoff(note), nil
+	return note, nil
 }
 
 // agyHandoffConversation resolves the native Antigravity conversation UUID for a live pane session ID or a durable
@@ -95,7 +110,7 @@ func (n *Node) agyTranscriptFilePath(conv string) string {
 	if !uuidRe.MatchString(conv) {
 		return ""
 	}
-	dir := n.agyDataRoot()
+	dir := n.agyRootFor(conv)
 	for _, rel := range []string{agyTranscriptPath, agyFullTranscriptPath} {
 		p := filepath.Join(dir, "brain", conv, rel)
 		if fileExists(p) {
@@ -111,7 +126,7 @@ func (n *Node) agyHandoffItems(conv string, after, until time.Time) ([]proto.Ite
 	if conv == "" {
 		return nil, nil
 	}
-	dir := n.agyDataRoot()
+	dir := n.agyRootFor(conv)
 	root, err := agyBrain(dir, conv)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

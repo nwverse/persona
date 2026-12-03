@@ -16,9 +16,10 @@ import (
 )
 
 type storeFileField struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	File string `json:"file"`
+	Name   string `json:"name"`
+	Type   string `json:"type,omitempty"`
+	File   string `json:"file,omitempty"`
+	Delete bool   `json:"delete,omitempty"`
 }
 type storeFileManifest struct {
 	Operation string           `json:"operation"`
@@ -58,12 +59,23 @@ func storeManifest(raw []byte) (storeFileManifest, wire.SecretStoreTarget, error
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if d.Decode(&m) != nil || d.Decode(new(any)) != io.EOF {
-		return m, wire.SecretStoreTarget{}, errors.New("invalid secret storage file manifest; fields accept name, type and file only")
+		return m, wire.SecretStoreTarget{}, errors.New("invalid secret storage file manifest; fields accept name, type, file and delete only")
 	}
 	t := wire.SecretStoreTarget{Operation: m.Operation, Vault: m.Vault, Item: m.Item, Title: m.Title, Category: m.Category}
 	for _, f := range m.Fields {
+		if f.Delete {
+			if m.Operation != "edit" || f.File != "" || f.Type != "" {
+				return m, t, errors.New("delete fields are allowed only on edit without type or file")
+			}
+			t.Fields = append(t.Fields, wire.SecretStoreField{Name: f.Name, Delete: true})
+			continue
+		}
 		if f.File == "" {
-			return m, t, errors.New("every secret field requires a local file")
+			if m.Operation != "edit" || f.Type == "" {
+				return m, t, errors.New("every secret field requires a local file, or on edit an explicit type to update in place")
+			}
+			t.Fields = append(t.Fields, wire.SecretStoreField{Name: f.Name, Type: f.Type, KeepValue: true})
+			continue
 		}
 		typ := f.Type
 		if typ == "" {
@@ -73,7 +85,27 @@ func storeManifest(raw []byte) (storeFileManifest, wire.SecretStoreTarget, error
 	}
 	return m, t, t.Validate()
 }
+
+const secretStoreUsage = `personad tool secret_store --from-file <private metadata manifest | ->
+Create or edit a 1Password item through the configured resident 1Password computer after phone approval.
+Manifest and every field file must be private regular files (0600, no symlinks). Values are read only after approval and HPKE-encrypted to the resident computer.
+
+Create example:
+  {"operation":"create","vault":"Personal","title":"Service key","category":"API_CREDENTIAL","fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/key"}]}
+
+Edit example:
+  {"operation":"edit","vault":"<vault-id>","item":"<item-id>","fields":[{"name":"credential","type":"CONCEALED","file":"/private/path/key"}]}
+
+Read-only metadata tools (never prompt or return secret values):
+  personad tool onepassword_vaults '{}'
+  personad tool onepassword_search '{"vault":"<vault-id>","query":"<title>"}'
+  personad tool onepassword_item '{"vault":"<vault-id>","item":"<item-id>"}'`
+
 func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Fprintln(stdout, secretStoreUsage)
+		return exitOK
+	}
 	fail := failer{name: "personad tool secret_store", stderr: stderr}
 	var raw []byte
 	var err error
@@ -113,7 +145,8 @@ func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return fail.fail(code, firstText(res), retry)
 	}
 	var key wire.SecretStoreResult
-	if json.Unmarshal([]byte(firstText(res)), &key) != nil || key.KeyID == "" || key.Key == "" || key.Target.Validate() != nil {
+	if json.Unmarshal([]byte(firstText(res)), &key) != nil || key.KeyID == "" || key.Key == "" ||
+		key.Target.Operation != target.Operation || key.Target.Validate() != nil {
 		return fail.fail(exitFailed, "invalid secret storage preparation", 0)
 	}
 	// Only the metadata may have been canonicalized; fields must be exactly those whose files were named.
@@ -129,6 +162,9 @@ func secretStore(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		}
 	}()
 	for _, f := range m.Fields {
+		if f.Delete || f.File == "" {
+			continue
+		}
 		b, e := readPrivateFile(f.File, wire.SecretStoreValueMost)
 		if e != nil || len(b) == 0 || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
 			clear(b)

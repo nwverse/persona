@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,65 +45,51 @@ var slashCommandRe = lazyre.New(`^/[A-Za-z][\w:-]*(\s[^\n]*)?$`)
 
 // conversationsRequest answers assistant.conversations and assistant.messages; false for any other method.
 func (s *Service) conversationsRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
+	decode := func(out any) error { return strictParams(method, params, out) }
 	switch method {
 	case assistantwire.MethodExtensionTrustForget: // an extension was removed (extension_trust.go)
-		var p assistantwire.ExtensionTrustForget
-		if err := strictParams(method, params, &p); err != nil {
-			return nil, true, err
-		}
-		return map[string]any{}, true, s.forgetExtensionTrust(ctx, p.Extension)
+		return handleAssistantRequest(ctx, assistantwire.ExtensionTrustForgetMethod, decode, func(ctx context.Context, p assistantwire.ExtensionTrustForget) (buswire.None, error) {
+			return buswire.None{}, s.forgetExtensionTrust(ctx, p.Extension)
+		})
 	case assistantwire.MethodAssistantExtensionRead: // one of them for an extension the extension manager names
-		var e assistantwire.AssistantExtensionRead
-		if err := strictParams(method, params, &e); err != nil {
-			return nil, true, err
-		}
-		switch e.Method {
-		case assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages, assistantwire.MethodAssistantMemory:
-		default:
-			return nil, true, conversationsInvalid(method, "method must be an assistant read")
-		}
-		if len(e.Params) == 0 {
-			e.Params = json.RawMessage("{}")
-		}
-		out, _, err := s.conversationsRequest(s.withExtensionReader(ctx, e.Extension), e.Method, e.Params)
-		return out, true, err
+		return handleAssistantRequest(ctx, assistantwire.AssistantExtensionReadMethod, decode, s.extensionRead)
 	case assistantwire.MethodAssistantConversations:
-		var p assistantwire.AssistantConversationsParams
-		if err := strictParams(method, params, &p); err != nil {
-			return nil, true, err
-		}
-		out, err := s.extensionConversations(ctx, p)
-		return out, true, err
+		return handleAssistantRequest(ctx, assistantwire.AssistantConversationsMethod, decode, s.extensionConversations)
 	case assistantwire.MethodAssistantMessages:
-		var p assistantwire.AssistantMessagesParams
-		if err := strictParams(method, params, &p); err != nil {
-			return nil, true, err
-		}
-		out, err := s.extensionMessages(ctx, p)
-		return out, true, err
+		return handleAssistantRequest(ctx, assistantwire.AssistantMessagesMethod, decode, s.extensionMessages)
 	case assistantwire.MethodAssistantEntriesList:
-		var p assistantwire.AssistantEntriesParams
-		if err := strictParams(method, params, &p); err != nil {
-			return nil, true, err
-		}
-		personal, err := s.extensionEntriesPersonal(ctx)
-		if err != nil {
-			return nil, true, err
-		}
-		if extID := assistantwire.EntriesReader(ctx); extID != "" {
-			ctx = s.withExtensionReader(ctx, extID)
-		}
-		out, err := s.listEntriesForExtension(ctx, p, personal)
-		return out, true, err
+		return handleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.extensionEntries)
 	case assistantwire.MethodAssistantMemory:
-		var p assistantwire.AssistantMemoryParams
-		if err := strictParams(method, params, &p); err != nil {
-			return nil, true, err
-		}
-		out, err := s.extensionMemory(ctx, p)
-		return out, true, err
+		return handleAssistantRequest(ctx, assistantwire.AssistantMemoryMethod, decode, s.extensionMemory)
 	}
 	return nil, false, nil
+}
+
+func (s *Service) extensionRead(ctx context.Context, p assistantwire.AssistantExtensionRead) (json.RawMessage, error) {
+	switch p.Method {
+	case assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages, assistantwire.MethodAssistantMemory:
+	default:
+		return nil, conversationsInvalid(assistantwire.MethodAssistantExtensionRead, "method must be an assistant read")
+	}
+	if len(p.Params) == 0 {
+		p.Params = json.RawMessage("{}")
+	}
+	out, _, err := s.conversationsRequest(s.withExtensionReader(ctx, p.Extension), p.Method, p.Params)
+	if err != nil {
+		return nil, err
+	}
+	return rpc.Marshal(out)
+}
+
+func (s *Service) extensionEntries(ctx context.Context, p assistantwire.AssistantEntriesParams) (assistantwire.AssistantEntriesResult, error) {
+	personal, err := s.extensionEntriesPersonal(ctx)
+	if err != nil {
+		return assistantwire.AssistantEntriesResult{}, err
+	}
+	if extID := assistantwire.EntriesReader(ctx); extID != "" {
+		ctx = s.withExtensionReader(ctx, extID)
+	}
+	return s.listEntriesForExtension(ctx, p, personal)
 }
 
 func strictParams(method string, raw json.RawMessage, out any) error {
@@ -146,13 +134,34 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 	if err != nil {
 		return nil, "", conversationsCallError(err)
 	}
+	seen := map[[2]string]bool{}
 	var out []proto.Session
-	for _, c := range all {
-		if !c.Assistant || c.IsDeleted() || c.Archived && !archived || s.isGuest(ctx, c.MachineID, c.SessionID) ||
-			s.extensionHidesConversation(ctx, c) {
+	addList := func(machine string, list []proto.Session) {
+		for _, c := range list {
+			mid := cmp.Or(c.MachineID, machine)
+			key := [2]string{s.canonical(mid), c.SessionID}
+			if seen[key] {
+				continue
+			}
+			if !c.Assistant || c.IsDeleted() || c.Archived && !archived || s.isGuest(ctx, mid, c.SessionID) ||
+				s.extensionHidesConversation(ctx, c) {
+				continue
+			}
+			c.MachineID = mid
+			seen[key] = true
+			out = append(out, c)
+		}
+	}
+	addList(here.MachineID, all)
+	primaryCanon := s.canonical(here.MachineID)
+	for _, mid := range s.assistantMachines(ctx, here) {
+		canon := s.canonical(mid)
+		if canon == "" || canon == primaryCanon {
 			continue
 		}
-		out = append(out, c)
+		if extra, err := s.sessions(ctx, mid); err == nil {
+			addList(mid, extra)
+		}
 	}
 	return out, here.Main, nil
 }
@@ -236,7 +245,7 @@ func ownTitle(c proto.Session) string {
 func (s *Service) extensionMessages(ctx context.Context, p assistantwire.AssistantMessagesParams) (assistantwire.AssistantMessagesResult, error) {
 	m := assistantwire.MethodAssistantMessages
 	out := assistantwire.AssistantMessagesResult{Messages: []assistantwire.AssistantMessage{}}
-	if row, ok, err := s.deletedConversation(ctx, s.settings(ctx).MachineID, p.ID); err != nil {
+	if row, ok, err := s.deletedConversation(ctx, s.directionMachine(ctx, s.settings(ctx), p.ID), p.ID); err != nil {
 		return out, err
 	} else if ok && row.Space == "" {
 		return out, s.conversationAvailable(ctx, row.Machine, row.ID)

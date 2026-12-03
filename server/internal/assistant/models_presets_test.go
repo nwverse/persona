@@ -371,6 +371,328 @@ func TestBuiltinPresetsMatchLaunchersOnlyByID(t *testing.T) {
 	}
 }
 
+func TestManagedCodexPresetModels(t *testing.T) {
+	s, f, _ := modelService(t)
+	const name, gateway = "codex-relay", "https://gw.example.com"
+	f.presets = []LauncherPreset{{
+		ID: "team/gw", Extension: "team", Kind: "launcher", BaseURL: gateway,
+		Models: []extension.ProviderModel{{ID: "claude-preset-model"}},
+	}}
+	putLaunchers(t, s, storedLauncher{
+		Preset: "team/gw", DisplayName: "Relay",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: name, Agent: "codex", BaseURL: gateway,
+			Models: []proto.ProviderModel{
+				{ID: "cli-model"},
+				{ID: "hub-model", Name: "Hub model", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+			},
+		},
+	})
+	f.agentModels = map[string][]proto.AgentModel{name: {{ID: "cli-model", Name: "CLI model"}}}
+
+	res, err := s.askLauncherModels(t.Context(), "server", name, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range res.Models {
+		ids = append(ids, m.ID)
+	}
+	if res.Agent != "codex" || !slices.Equal(ids, []string{"cli-model", "hub-model"}) {
+		t.Fatalf("%s models = %v, want the CLI and Hub models in order", res.Agent, ids)
+	}
+	if m := res.Models[0]; m.Name != "CLI model" {
+		t.Fatalf("CLI model metadata = %+v", m)
+	}
+	if m := res.Models[1]; m.Name != "Hub model" || m.Description != "Relay" || m.DefaultEffort != "high" || !slices.Equal(m.Efforts, []string{"low", "high"}) {
+		t.Fatalf("Hub model metadata = %+v", m)
+	}
+}
+
+func TestConversationPickerListsSavedMessagesModels(t *testing.T) {
+	for _, tc := range []struct {
+		name, api, launcher string
+		wantSaved           bool
+	}{
+		{name: "Messages", api: "messages", launcher: "relay", wantSaved: true},
+		{name: "legacy Messages", launcher: "relay", wantSaved: true},
+		{name: "Responses", api: "responses", launcher: "relay"},
+		{name: "Chat Completions", api: "chat", launcher: "relay"},
+		{name: "another runtime", api: "messages", launcher: "codex-relay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := modelService(t)
+			const gateway = "https://gateway.example.com"
+			f.presets = []LauncherPreset{{ID: "team/gateway", Extension: "team", Kind: "launcher", BaseURL: gateway,
+				Models: []extension.ProviderModel{{ID: "preset-only"}}}}
+			putLaunchers(t, s, storedLauncher{DisplayName: "Relay", ManagedLauncher: proto.ManagedLauncher{
+				Name: tc.launcher, Kind: "api", API: tc.api, BaseURL: gateway, Model: "relay-default",
+				Models: []proto.ProviderModel{
+					{ID: "relay-default", Name: "Relay Default", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
+					{ID: "relay-large", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+					{ID: "relay-small", Name: "Relay Small", Efforts: []string{"low"}, DefaultEffort: "low"},
+				},
+			}})
+			f.agentModels = map[string][]proto.AgentModel{tc.launcher: {
+				{ID: "default", Name: "Default", Default: true, Resolved: "relay-default"},
+				{ID: "opus", Name: "Opus", Resolved: "relay-large"},
+			}}
+			r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+tc.launcher+"/models?purpose=assistant", "")
+			var got proto.LauncherModels
+			if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+				t.Fatalf("model list: %d %s", r.Code, r.Body.String())
+			}
+			wantIDs := []string{"default", "opus"}
+			if tc.wantSaved {
+				wantIDs = append(wantIDs, "relay-default", "relay-small")
+			}
+			var ids []string
+			for _, row := range got.Models {
+				ids = append(ids, row.ID)
+			}
+			if !slices.Equal(ids, wantIDs) {
+				t.Fatalf("model IDs = %v, want %v", ids, wantIDs)
+			}
+			if row := got.Models[0]; !row.Default || row.Resolved != "relay-default" || len(row.Efforts) != 0 || row.DefaultEffort != "" {
+				t.Errorf("Default row changed: %+v", row)
+			}
+			alias := got.Models[1]
+			if !tc.wantSaved {
+				if len(alias.Efforts) != 0 || alias.DefaultEffort != "" {
+					t.Errorf("model metadata was merged for %s: %+v", tc.name, alias)
+				}
+				return
+			}
+			if alias.Name != "Opus" || alias.Resolved != "relay-large" || !slices.Equal(alias.Efforts, []string{"low", "high"}) || alias.DefaultEffort != "high" {
+				t.Errorf("alias metadata: %+v", alias)
+			}
+			if row := got.Models[2]; row.Default || row.DefaultEffort != "medium" || !slices.Equal(row.Efforts, []string{"low", "medium"}) {
+				t.Errorf("explicit model behind Default: %+v", row)
+			}
+			if row := got.Models[3]; row.Name != "Relay Small" || row.Description != "Relay" || row.DefaultEffort != "low" || !slices.Equal(row.Efforts, []string{"low"}) {
+				t.Errorf("appended saved model: %+v", row)
+			}
+			if id, ok := s.resolveLauncherModel(t.Context(), "server", tc.launcher, "relay-small"); !ok || id != "relay-small" {
+				t.Errorf("resolveLauncherModel for the saved pick = %q, %v", id, ok)
+			}
+		})
+	}
+}
+
+func TestProviderModelEffortBackfill(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		row        proto.AgentModel
+		models     []proto.ProviderModel
+		wantLevels []string
+		wantEffort string
+	}{
+		{name: "exact ID", row: proto.AgentModel{ID: "model"},
+			wantLevels: []string{"low", "high"}, wantEffort: "high"},
+		{name: "marked ID", row: proto.AgentModel{ID: "model[1m]"},
+			wantLevels: []string{"low", "high"}, wantEffort: "high"},
+		{name: "marked resolved ID", row: proto.AgentModel{ID: "opus[1m]", Resolved: "model[1m]"},
+			wantLevels: []string{"low", "high"}, wantEffort: "high"},
+		{name: "exact marked capability wins", row: proto.AgentModel{ID: "model[1m]"},
+			models:     []proto.ProviderModel{{ID: "model[1m]", Efforts: []string{"medium"}, DefaultEffort: "medium"}},
+			wantLevels: []string{"medium"}, wantEffort: "medium"},
+		{name: "exact marked no effort wins", row: proto.AgentModel{ID: "opus[1m]", Resolved: "model[1m]"},
+			models: []proto.ProviderModel{{ID: "model[1m]", NoEffort: true}}},
+		{name: "base no effort", row: proto.AgentModel{ID: "flat[1m]"},
+			models: []proto.ProviderModel{{ID: "flat", NoEffort: true}}},
+		{name: "existing capability wins", row: proto.AgentModel{ID: "model", Efforts: []string{"medium"}, DefaultEffort: "medium"},
+			wantLevels: []string{"medium"}, wantEffort: "medium"},
+		{name: "compatible missing default", row: proto.AgentModel{ID: "model", Efforts: []string{"medium", "high"}},
+			wantLevels: []string{"medium", "high"}, wantEffort: "high"},
+		{name: "incompatible missing default", row: proto.AgentModel{ID: "model", Efforts: []string{"medium"}},
+			wantLevels: []string{"medium"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := proto.ProviderModel{ID: "model", Efforts: []string{"low", "high"}, DefaultEffort: "high"}
+			l := storedLauncher{ManagedLauncher: proto.ManagedLauncher{Models: append([]proto.ProviderModel{base}, tc.models...)}}
+			res := withProviderModels(proto.LauncherModels{Agent: "claude", Models: []proto.AgentModel{tc.row}}, l)
+			row := res.Models[0]
+			if row.ID != tc.row.ID || row.Resolved != tc.row.Resolved || !slices.Equal(row.Efforts, tc.wantLevels) || row.DefaultEffort != tc.wantEffort {
+				t.Fatalf("row = %+v, want effort levels %v and default %q", row, tc.wantLevels, tc.wantEffort)
+			}
+			if strings.HasSuffix(row.ID, "[1m]") && (len(res.Models) < 2 || res.Models[1].ID != base.ID) {
+				t.Errorf("base model disappeared from %v", res.Models)
+			}
+		})
+	}
+}
+
+// A Claude Code row no one gave levels (a Claude Code that does not know the model yet, a gateway's /v1/models row) on
+// a provider set up only through its env takes the catalog's for its model, whatever its spelling; levels Claude Code
+// gave stay, and a model the catalog knows none for, another family's and another agent's rows get none. The
+// catalog's verdicts read the rows the list cached, so the provider's Opus 5.5 is offered at every level there too.
+func TestClaudeCodeRowsWithoutLevelsTakeTheCatalogs(t *testing.T) {
+	s, f, _ := modelService(t)
+	putLaunchers(t, s, storedLauncher{DisplayName: "Gateway", ManagedLauncher: proto.ManagedLauncher{Name: "gw"}})
+	f.agentModels = map[string][]proto.AgentModel{
+		"gw": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5[1m]"},
+			{ID: "vendor/claude-opus-5-5", Name: "Opus 5.5 (vendor)", Description: "From gateway"},
+			{ID: "claude-opus-5-5-20261101", Description: "From gateway"},
+			{ID: "claude-sonnet-5", Efforts: []string{"low", "high"}},
+			{ID: "claude-haiku-4-5"},
+			{ID: "glm-5.2", Description: "From gateway"},
+		},
+		"codex-gw": {{ID: "claude-opus-5-5"}},
+	}
+	levels := func(launcher string) map[string][]string {
+		t.Helper()
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+launcher+"/models?purpose=assistant", "")
+		var got proto.LauncherModels
+		if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+			t.Fatalf("%s model list: %d %s", launcher, r.Code, r.Body.String())
+		}
+		out := map[string][]string{}
+		for _, m := range got.Models {
+			out[m.ID] = m.Efforts
+		}
+		return out
+	}
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	rows := levels("gw")
+	for id, want := range map[string][]string{
+		"default":                  all,
+		"vendor/claude-opus-5-5":   all,
+		"claude-opus-5-5-20261101": all,
+		"claude-sonnet-5":          {"low", "high"},
+		"claude-haiku-4-5":         nil,
+		"glm-5.2":                  nil,
+	} {
+		if !slices.Equal(rows[id], want) {
+			t.Errorf("gw %s: levels %v, want %v", id, rows[id], want)
+		}
+	}
+	if got := levels("codex-gw")["claude-opus-5-5"]; len(got) != 0 {
+		t.Errorf("a Codex row took the catalog's Claude levels: %v", got)
+	}
+
+	code, body := launcherCall(t, s, "GET", "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil || code != http.StatusOK {
+		t.Fatalf("catalog: %d %s", code, body)
+	}
+	var efforts []string
+	for _, v := range cat.Verdicts {
+		if v.Spec.Channel == "gw" && v.Spec.Model == "claude-opus-5-5[1m]" {
+			efforts = append(efforts, v.Spec.Effort)
+		}
+	}
+	if !slices.Equal(efforts, all) {
+		t.Errorf("catalog verdicts for the provider's default model: efforts %q, want %q", efforts, all)
+	}
+}
+
+// A Claude provider model explicitly declared without thinking levels (ProviderModel.NoEffort or a channel model's
+// EffortWire{Via: EffortNone}) keeps empty Efforts in the launcher model list and a single empty-effort verdict in the
+// execution catalog, instead of being overwritten by the built-in catalog's levels.
+func TestClaudeCodeRowsHonorSavedNoEffort(t *testing.T) {
+	s, f, _ := modelService(t)
+	putLaunchers(t, s, storedLauncher{
+		DisplayName: "NoEffort Gateway",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "gw",
+			BaseURL: "https://gw.example.com",
+			Model:   "claude-opus-5-5",
+			Models: []proto.ProviderModel{
+				{ID: "claude-opus-5-5", NoEffort: true},
+				{ID: "claude-sonnet-5[1m]", NoEffort: true},
+				{ID: "claude-sonnet-5", Efforts: []string{"low", "high"}},
+				{ID: "claude-opus-5"},
+				{ID: "vendor/claude-opus-5-5", NoEffort: true},
+			},
+		},
+	})
+	chanBody := `{"base_url":"https://ch.example.com","api_key":"` + fakeKey + `",
+		"endpoints":["anthropic_messages"],
+		"models":[{"canonical":"claude-opus-5-5","effort_wire":{"via":"none"}}],
+		"bindings":[{"runtime":"claude","alias":"ch-claude"}]}`
+	if code, raw := launcherCall(t, s, http.MethodPut, "/api/v1/execution/channels/ch", chanBody); code != http.StatusOK {
+		t.Fatalf("PUT channel: %d %s", code, raw)
+	}
+	f.agentModels = map[string][]proto.AgentModel{
+		"gw": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5[1m]"},
+			{ID: "claude-opus-5-5", Description: "From gateway"},
+			{ID: "claude-opus-5-5[1m]", Description: "From gateway"},
+			{ID: "claude-sonnet-5[1m]", Description: "From gateway"},
+			{ID: "claude-sonnet-5", Description: "From gateway"},
+			{ID: "claude-opus-5", Description: "From gateway"},
+		},
+		"ch-claude": {
+			{ID: "default", Name: "Default", Default: true, Resolved: "claude-opus-5-5"},
+			{ID: "claude-opus-5-5", Description: "From channel"},
+		},
+	}
+
+	levels := func(launcher string) map[string][]string {
+		t.Helper()
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/"+launcher+"/models?purpose=assistant", "")
+		var got proto.LauncherModels
+		if err := json.Unmarshal(r.Body.Bytes(), &got); err != nil || r.Code != http.StatusOK {
+			t.Fatalf("%s model list: %d %s", launcher, r.Code, r.Body.String())
+		}
+		out := map[string][]string{}
+		for _, m := range got.Models {
+			out[m.ID] = m.Efforts
+		}
+		return out
+	}
+
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	gwRows := levels("gw")
+	for id, want := range map[string][]string{
+		"default":                nil,
+		"claude-opus-5-5":        nil,
+		"claude-opus-5-5[1m]":    nil,
+		"claude-sonnet-5[1m]":    nil,
+		"vendor/claude-opus-5-5": nil,
+		"claude-sonnet-5":        {"low", "high"},
+		"claude-opus-5":          all,
+	} {
+		if !slices.Equal(gwRows[id], want) {
+			t.Errorf("gw %s: levels %v, want %v", id, gwRows[id], want)
+		}
+	}
+
+	chRows := levels("ch-claude")
+	for id, want := range map[string][]string{
+		"default":         nil,
+		"claude-opus-5-5": nil,
+	} {
+		if !slices.Equal(chRows[id], want) {
+			t.Errorf("ch-claude %s: levels %v, want %v", id, chRows[id], want)
+		}
+	}
+
+	code, body := launcherCall(t, s, http.MethodGet, "/api/v1/execution/catalog?machine=server&purpose=assistant", "")
+	var cat proto.ExecutionCatalog
+	if err := json.Unmarshal([]byte(body), &cat); err != nil || code != http.StatusOK {
+		t.Fatalf("catalog: %d %s", code, body)
+	}
+	verdictEfforts := map[string][]string{}
+	for _, v := range cat.Verdicts {
+		key := v.Spec.Channel + " " + v.Spec.Model
+		verdictEfforts[key] = append(verdictEfforts[key], v.Spec.Effort)
+	}
+	for key, want := range map[string][]string{
+		"gw claude-opus-5-5":        {""},
+		"gw claude-sonnet-5[1m]":    {""},
+		"gw vendor/claude-opus-5-5": {""},
+		"gw claude-sonnet-5":        {"low", "high"},
+		"gw claude-opus-5":          all,
+		"ch claude-opus-5-5":        {""},
+	} {
+		if !slices.Equal(verdictEfforts[key], want) {
+			t.Errorf("catalog verdict %s: efforts %q, want %q", key, verdictEfforts[key], want)
+		}
+	}
+}
+
 func keptOf(t *testing.T, out map[string]json.RawMessage) ([]string, []keptPurpose) {
 	t.Helper()
 	var assigned []string

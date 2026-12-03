@@ -2,7 +2,9 @@ package proto
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestPlainAllowWithEditedText(t *testing.T) {
@@ -14,6 +16,8 @@ func TestPlainAllowWithEditedText(t *testing.T) {
 		want bool
 	}{
 		{"allow and text", Resolution{Allow: &yes, EditedText: "edited"}, true},
+		{"allow text and selected sender", Resolution{Allow: &yes, EditedText: "edited", SelectedSender: "larkcli:bot"}, true},
+		{"allow text selected sender and always", Resolution{Allow: &yes, EditedText: "edited", SelectedSender: "larkcli:bot", Always: true}, false},
 		{"no text", Resolution{Allow: &yes}, false},
 		{"deny with text", Resolution{Allow: &no, EditedText: "edited"}, false},
 		{"message", Resolution{Allow: &yes, EditedText: "edited", Message: "why"}, false},
@@ -27,6 +31,7 @@ func TestPlainAllowWithEditedText(t *testing.T) {
 		{"remembered", Resolution{Allow: &yes, EditedText: "edited", Remembered: true}, false},
 		{"action", Resolution{Allow: &yes, EditedText: "edited", Action: "go"}, false},
 		{"content", Resolution{Allow: &yes, EditedText: "edited", Content: map[string]any{"x": 1}}, false},
+		{"edited from", Resolution{Allow: &yes, EditedText: "edited", EditedFrom: "original"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.r.PlainAllowWithEditedText(); got != tc.want {
@@ -42,5 +47,33 @@ func TestPlainAllowWithEditedText(t *testing.T) {
 	answerJSON, _ := json.Marshal(Resolution{Allow: &yes, EditedText: "edited"})
 	if string(answerJSON) != `{"allow":true,"edited_text":"edited"}` {
 		t.Fatalf("answer JSON: %s", answerJSON)
+	}
+}
+
+func TestEditedExecutionErrorNotice(t *testing.T) {
+	if got := EditedExecutionErrorNotice(""); got != "" {
+		t.Fatalf("empty = %q, want empty", got)
+	}
+	if got := EditedExecutionErrorNotice("   \t\r\n\x00  "); got != "" {
+		t.Fatalf("blank = %q, want empty", got)
+	}
+
+	multi := "Line 1\r\nLine 2\x00 with 中文"
+	got := EditedExecutionErrorNotice(multi)
+	if !strings.Contains(got, "MUST reuse the owner's edited text") || !strings.Contains(got, "Line 1\nLine 2 with 中文") || strings.Contains(got, "\x00") || strings.Contains(got, "\r") {
+		t.Fatalf("notice = %q", got)
+	}
+	if strings.Contains(got, "(truncated)") {
+		t.Fatalf("normal message unexpectedly truncated: %q", got)
+	}
+
+	// Oversized multi-byte UTF-8 input truncates cleanly on a rune boundary.
+	huge := strings.Repeat("中", maxEditedExecutionErrorBytes/3+100)
+	truncated := EditedExecutionErrorNotice(huge)
+	if !utf8.ValidString(truncated) {
+		t.Fatal("truncated notice is not valid UTF-8")
+	}
+	if !strings.Contains(truncated, "…(truncated)") {
+		t.Fatalf("oversized notice did not mark truncation (len=%d)", len(truncated))
 	}
 }

@@ -32,12 +32,17 @@ type Connector struct {
 	docs    *documentInbox
 	now     func() time.Time
 	profile string
+	// ownBotAppID reads the app id of the bot Persona's channel config sends as (cliwire.Config.OwnBotAppID); nil in
+	// embedders that have none.
+	ownBotAppID func(context.Context) string
 
-	inboxMu       sync.Mutex
-	inboxThings   map[string]connectorwire.InboxThing
-	inboxSeen     map[string]struct{}
-	inboxTopics   map[string]struct{}
-	inboxAllChats map[string]struct{}
+	inboxMu            sync.Mutex
+	inboxThings        map[string]connectorwire.InboxThing
+	inboxSeen          map[string]struct{}
+	inboxTopics        map[string]struct{}
+	inboxAllChats      map[string]struct{}
+	ownerPromiseGroups map[string]struct{}
+	ownerPromiseModel  bool
 	// Private-chat visibility controls are opt-in and apply to collection, model tools and retained source things.
 	inboxExcludeChats       map[string]struct{}
 	inboxExcludeDirectChats bool
@@ -57,6 +62,8 @@ type Connector struct {
 	inboxPoll         time.Duration
 	inboxPageLimit    int
 	inboxDirectOffset int
+	inboxBotAppID     string
+	inboxBotOpenID    string
 
 	// chatRecords are the chats' own records a conversation page read (threads.go conversationChat), by chat id.
 	recordsMu   sync.Mutex
@@ -68,7 +75,7 @@ type Connector struct {
 
 // New creates the built-in connector from the configured CLI runner.
 func New(cfg adapter.Config) *Connector {
-	c := &Connector{runner: adapter.New(cfg), docs: newDocumentInbox(), profile: cfg.Profile, inboxPoll: cfg.InboxPoll, inboxPageLimit: cfg.InboxPageLimit}
+	c := &Connector{runner: adapter.New(cfg), docs: newDocumentInbox(), profile: cfg.Profile, ownBotAppID: cfg.OwnBotAppID, inboxPoll: cfg.InboxPoll, inboxPageLimit: cfg.InboxPageLimit}
 	if c.inboxPoll <= 0 {
 		c.inboxPoll = inboxPollDefault
 	}
@@ -113,7 +120,7 @@ func (c *Connector) Profile() string {
 }
 
 func (c *Connector) Manifest() connectorwire.Manifest {
-	return connectorwire.Manifest{Capabilities: []connectorwire.Capability{connectorwire.CapStatus, connectorwire.CapTools, connectorwire.CapEvents, connectorwire.CapInbox, connectorwire.CapOptions, connectorwire.CapLogin, connectorwire.CapThreads, connectorwire.CapInboxVisibility}, Kinds: []string{"dm", "bot", "mention", "group", "doc"}}
+	return connectorwire.Manifest{Capabilities: []connectorwire.Capability{connectorwire.CapStatus, connectorwire.CapTools, connectorwire.CapEvents, connectorwire.CapInbox, connectorwire.CapOptions, connectorwire.CapLogin, connectorwire.CapThreads, connectorwire.CapInboxVisibility, connectorwire.CapOutboundSend}, Kinds: []string{"dm", "bot", "mention", "group", "doc", "bot_handoff", connectorwire.OwnerPromiseKind}}
 }
 
 func (c *Connector) Tools() []proto.Tool {

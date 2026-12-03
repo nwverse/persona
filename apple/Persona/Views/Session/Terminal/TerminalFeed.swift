@@ -57,6 +57,8 @@ final class TerminalFeed {
     @ObservationIgnored private var epoch: String?
     @ObservationIgnored private var seq = 0
     @ObservationIgnored private var subscribed = false
+    /// Hub page presence survives an unsupported stream until this page leaves.
+    @ObservationIgnored private var viewing = false
     /// Stream unavailable for this session (old node / herdr): stay on polling.
     @ObservationIgnored private var unsupported = false
     @ObservationIgnored private var takeover = false
@@ -104,6 +106,7 @@ final class TerminalFeed {
         case .stream:
             guard model.isLive(key.group) else {
                 subscribed = false // the connection's hello subscribes again
+                viewing = false
                 if failure == nil { failure = Self.linkDown }
                 // The hub no longer knows who drives it: taking it over again, no keys until it says so (as the web).
                 if control == .active { control = .starting }
@@ -126,13 +129,21 @@ final class TerminalFeed {
                 lastOK = now()
             }
         case .poll:
+            if !model.isLive(key.group) {
+                subscribed = false
+                viewing = false
+            } else if !viewing, now() >= nextTry {
+                subscribe(model, continuing: false)
+            }
             if !paused, now() >= nextTry { await refresh(model) }
         }
     }
 
     func stop(_ model: AppModel) {
-        if mode == .stream { model.terminalUnsubscribe(key) }
+        model.terminalUnsubscribe(key)
         subscribed = false
+        viewing = false
+        unsupported = false // a retained page registers again when it becomes visible
         waitingSince = nil // back on screen it asks afresh, with a wait of its own
     }
 
@@ -161,6 +172,15 @@ final class TerminalFeed {
         epoch = nil
     }
 
+    /// The engine the terminal is in, by name: its session's (`Session.engineName`), else a plain terminal's pane address
+    /// (`pane:<pane id>`), else herdr.
+    static func engineName(_ key: SessionKey, _ model: AppModel) -> String {
+        if let s = model.latest(key) { return s.engineName }
+        let address = key.sessionID
+        let pane = address.hasPrefix("pane:") ? String(address.dropFirst("pane:".count)) : ""
+        return Session.engineName(host: Session.hostKind(pane: pane), spaceKind: nil)
+    }
+
     /// Why the terminal hasn't come: its computer is offline, or isn't answering.
     static func notAnswering(_ machine: Machine?) -> String {
         guard let machine else { return String(localized: "This computer hasn't answered yet.") }
@@ -172,21 +192,24 @@ final class TerminalFeed {
     }
 
     private func subscribe(_ model: AppModel, continuing: Bool) {
-        let drive = willDrive(model)
+        let stream = !unsupported && model.canStreamTerminal(key.group)
+        if !stream, viewing { return }
+        let drive = stream && willDrive(model)
         if drive, control == .off { control = .starting }
         // Answered for sure: a stream from its whole frame, and taking it over (terminal_control). One continuing from
         // the frame it has may hear nothing of an idle pane, which is no failure.
         let fresh = !continuing || epoch == nil
-        if waitingSince == nil, fresh || control == .starting { waitingSince = now() }
+        if stream, waitingSince == nil, fresh || control == .starting { waitingSince = now() }
         framed = !fresh
-        let sent = model.terminalSubscribe(key, epoch: continuing ? epoch : nil, after: seq, grid: drive ? phoneGrid : nil, takeover: takeover) {
+        let sent = model.terminalSubscribe(key, epoch: continuing ? epoch : nil, after: seq, grid: drive ? phoneGrid : nil, takeover: drive && takeover) {
             [weak self, weak model] event in
             guard let self, let model else { return }
             self.receive(event, model)
         }
         subscribed = sent
+        viewing = sent
         if !sent { // nothing went out (no socket yet, the session's row not in yet): again in a moment, still bounded
-            if waitingSince == nil { waitingSince = now() }
+            if stream, waitingSince == nil { waitingSince = now() }
             nextTry = now().addingTimeInterval(1)
             return
         }
@@ -299,14 +322,17 @@ final class TerminalFeed {
             }
             offline = why.contains("not running")
             let machine = model.machine(key.machineRef)
-            // An offline computer in the app's words, whatever the hub's error says (it may name the machine by id).
-            failed(offline ? String(localized: "The session isn't running in herdr") : machine?.online == false ? Self.notAnswering(machine) : why)
+            // An offline computer in the app's words, whatever the hub's error says (it may name the machine by id). A
+            // session that isn't running is named in its own engine ("Orca", "herdr", #17056).
+            failed(offline ? String(localized: "The session isn't running in \(Self.engineName(key, model))") : machine?.online == false ? Self.notAnswering(machine) : why)
             loaded = true
             // Nothing runs it: nothing to take over. Otherwise it still takes the terminal over, and the size chip says so
             // until the next try is answered (with "Wrap" between tries, it read as a mirror that had given up, #6327).
             if offline, control == .active || control == .starting { control = .off } else if control == .active { control = .starting }
         case .reconnected:
-            if mode == .stream { subscribe(model, continuing: true) }
+            subscribed = false
+            viewing = false
+            subscribe(model, continuing: true)
         case .control(let state, _, _, let why):
             controlChanged(state, why: why)
         }

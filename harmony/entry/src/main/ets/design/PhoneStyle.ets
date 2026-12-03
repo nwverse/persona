@@ -1,6 +1,9 @@
 import { Colors } from './Colors';
+import { Motion } from './Motion';
+import { MotionTokens } from '../core/MotionTokens';
 import { PhoneOutlineIcon } from './PhoneOutlineIcon';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { Haptics } from '../platform/Haptics';
 import { Tokens } from './Tokens';
 
 // Compact iPhone's inset lists share their margins, hierarchy and grouped surfaces with the phone shell.
@@ -10,6 +13,29 @@ export class PhoneStyle {
     if (Colors.styleID === 'island') return {radius:20,color:Colors.styleShadow,offsetY:10};
     if (Colors.styleID === 'lark') return {radius:0,color:Color.Transparent};
     return fallback;
+  }
+  static cardElevation(_dark: boolean): ShadowOptions {
+    return PhoneStyle.surfaceShadow({ radius: 0, color: Color.Transparent });
+  }
+  static floatingElevation(dark: boolean): ShadowOptions {
+    return PhoneStyle.surfaceShadow({
+      radius: dark ? 14 : 12,
+      color: $r('app.color.persona_floating_shadow'),
+      offsetY: dark ? 4 : 3
+    });
+  }
+  static heroElevation(dark: boolean): ShadowOptions {
+    return PhoneStyle.surfaceShadow({
+      radius: dark ? 18 : 16,
+      color: $r('app.color.persona_hero_shadow'),
+      offsetY: dark ? 6 : 4
+    });
+  }
+  static cardBorder(_dark: boolean): ResourceColor {
+    return Colors.styleEdge || Color.Transparent;
+  }
+  static floatingBorder(dark: boolean): ResourceColor {
+    return Colors.styleEdge || (dark ? Colors.glassRim : Colors.hairlineGlass);
   }
   static surfaceEdgeWidth(fallback: number): number {
     return Colors.styleID === 'clay' ? 1 : Colors.styleID === 'island' ? 0 : fallback;
@@ -33,6 +59,12 @@ export class PhoneStyle {
   static formSize(regular: number, largest: number, scale: number): number {
     const progress = Math.max(0, Math.min(1, (scale - 1) / (Tokens.interfaceFontMaxScale - 1)));
     return regular + (largest - regular) * progress;
+  }
+  static scaledMetric(regular: number, largest: number, scale: number): number {
+    if (scale < 1) {
+      return regular * Math.max(0.88, scale);
+    }
+    return PhoneStyle.formSize(regular, largest, scale);
   }
   // The example form uses the native body and footnote line boxes while preserving the chosen text size.
   static settingsExampleLineHeight(regular: number, largest: number, scale: number): string {
@@ -76,6 +108,8 @@ export struct PhoneIconButton {
   @Param tint: ResourceColor = Colors.ink;
   @Param active: boolean = true;
   @Event action: () => void = () => {};
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private pressed: boolean = false;
   build() {
     Button({ type: ButtonType.Circle }) {
       if (typeof this.symbol === 'string') {
@@ -83,10 +117,18 @@ export struct PhoneIconButton {
       } else {
         SymbolGlyph(this.symbol).fontSize(String(19 * this.controlDiameter / PhoneStyle.bar) + 'vp').fontColor([this.tint])
       }
-    }.width(this.controlDiameter).height(this.controlDiameter).padding(0).backgroundColor(Colors.surface)
-      .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: Colors.styleEdge || Colors.divider, radius: this.controlDiameter / 2 })
-      .shadow(PhoneStyle.surfaceShadow({radius:0,color:Color.Transparent}))
-      .accessibilityText(this.label).bindTips(this.label).enabled(this.active).onClick(() => this.action()).id(this.identity)
+    }.width(this.controlDiameter).height(this.controlDiameter).padding(0)
+      .backgroundColor(Colors.styleID === 'glass' ? Colors.elevatedGlass : Colors.surface)
+      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(.5), color: PhoneStyle.floatingBorder(this.env.dark), radius: this.controlDiameter / 2 })
+      .shadow(PhoneStyle.floatingElevation(this.env.dark))
+      .scale({ x: this.pressed ? MotionTokens.pressScale : 1, y: this.pressed ? MotionTokens.pressScale : 1 })
+      .animation(Motion.release(this.env.reduceMotion))
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down) this.pressed = true;
+        else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressed = false;
+      })
+      .accessibilityText(this.label).bindTips(this.label).enabled(this.active).onClick(() => { Haptics.tap(); this.action(); }).id(this.identity)
   }
 }
 
@@ -94,11 +136,17 @@ export struct PhoneIconButton {
 export struct PhoneSectionTitle {
   @Require @Param text: string;
   @Param trailing: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
   build() {
-    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
-      Text(this.text).fontSize(15).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(FontWeight.Medium)
+    Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+      Text(this.text)
+        .fontSize(Tokens.typeSize('sectionHeader', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('sectionHeader'))
+        .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+        .lineHeight(Tokens.typeLineHeightVp('sectionHeader', this.env.fontScale, this.env.isCompactSlab))
+        .fontWeight(600)
         .fontColor(Colors.secondary).flexGrow(1).margin({right:6})
-      if (this.trailing) Text(this.trailing).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary)
+      if (this.trailing) Text(this.trailing).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
     }.width('100%').padding({ left: 6, right: 6, top: 14, bottom: 7 })
   }
 }
@@ -115,10 +163,12 @@ export struct PhoneSettingsRow {
   @Param detail: string = '';
   @Param last: boolean = false;
   @Event action: () => void = () => {};
-  @Computed get symbolScale():number { return Math.min(nativeEnvironment.fontScale,Tokens.interfaceFontMaxScale); }
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private pressed: boolean = false;
+  @Computed get symbolScale():number { return Math.min(this.env.fontScale,Tokens.interfaceFontMaxScale); }
   build() {
     Column() {
-      Row({ space: PhoneStyle.formSize(8,5,nativeEnvironment.fontScale) }) {
+      Row({ space: PhoneStyle.formSize(8,5,this.env.fontScale) }) {
         if (this.artwork) {
           Image(this.artwork).supportSvg2(true).colorFilter(this.tint)
             .width(40*this.symbolScale).height(28*this.symbolScale).objectFit(ImageFit.Contain).accessibilityLevel('no')
@@ -126,20 +176,32 @@ export struct PhoneSettingsRow {
           SymbolGlyph(this.symbol).fontSize(String(24*this.symbolScale)+'vp').fontColor([this.tint])
             .width(40*this.symbolScale).height(28*this.symbolScale).accessibilityLevel('no')
         }
-        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
-          Text(this.label).fontSize(Tokens.body).maxFontScale(Tokens.interfaceFontMaxScale).fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
+        Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center}) {
+          Text(this.label)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(this.insetGrouped ? PhoneStyle.settingsLabel : Colors.ink)
             .flexGrow(1).margin({right:4})
-          if (this.detail) Text(this.detail).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary)
+          if (this.detail) Text(this.detail).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
         }.layoutWeight(1)
         if (this.insetGrouped) {
           PhoneOutlineIcon({name:'forward',color:Colors.tertiary})
             .scale({x:this.symbolScale,y:this.symbolScale}).accessibilityLevel('no')
         } else SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
-      }.width('100%').constraintSize({ minHeight: PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale) })
-        .padding({ left: PhoneStyle.formSize(12,9,nativeEnvironment.fontScale), right: this.insetGrouped ? 22 : 14, top: 5, bottom: 5 })
+      }.width('100%').constraintSize({ minHeight: PhoneStyle.groupedRowHeight(this.env.fontScale) })
+        .padding({ left: PhoneStyle.formSize(12,9,this.env.fontScale), right: this.insetGrouped ? 22 : 14, top: 5, bottom: 5 })
       if (!this.last) Divider().color(this.insetGrouped ? PhoneStyle.settingsSeparator : Colors.divider).strokeWidth(0.5)
-        .margin({ left: PhoneStyle.formSize(60,68,nativeEnvironment.fontScale),right:this.insetGrouped ? 20 : 0 })
-    }.width('100%').backgroundColor(Colors.card(this.elevated)).accessibilityGroup(true)
-      .accessibilityText(this.label + (this.detail ? ' · ' + this.detail : '')).onClick(() => this.action()).id(this.identity)
+        .margin({ left: PhoneStyle.formSize(60,68,this.env.fontScale),right:this.insetGrouped ? 20 : 0 })
+    }.width('100%')
+      .backgroundColor(this.pressed ? Colors.pressOverlay : Colors.card(this.elevated))
+      .animation(Motion.press(this.env.reduceMotion))
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down) this.pressed = true;
+        else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressed = false;
+      })
+      .accessibilityGroup(true)
+      .accessibilityText(this.label + (this.detail ? ' · ' + this.detail : ''))
+      .onClick(() => { Haptics.tap(); this.action(); }).id(this.identity)
   }
 }

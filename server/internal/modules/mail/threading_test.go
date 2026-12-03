@@ -26,6 +26,8 @@ func TestParseMessageThreadingHeaders(t *testing.T) {
 			"m.example", "", []string{"p0.example", "p1@example.com", "p2@example.com"}},
 		{"quoted local part", "In-Reply-To: <\"p 1\"@example.com> <\"p2\"@example.com>\r\nReferences: <p1@example.com> <\"p2\"@example.com>\r\n",
 			"", `"p2"@example.com`, []string{"p1@example.com", `"p2"@example.com`}},
+		{"quoted local part with space", "In-Reply-To: <\"p 1\"@example.com>\r\nReferences: <\"p 1\"@example.com> <p2@example.com>\r\n",
+			"", `"p 1"@example.com`, []string{`"p 1"@example.com`, "p2@example.com"}},
 		{"empty, unclosed and control groups", "References: <> < p1@example.com > <p2@example.com <p3@example.com> <p\x01@example.com> <p4\r\n",
 			"", "", []string{"p1@example.com", "p3@example.com"}},
 	} {
@@ -33,7 +35,7 @@ func TestParseMessageThreadingHeaders(t *testing.T) {
 			raw := "From: a@example.com\r\nSubject: s\r\n" + tc.headers + "\r\nbody\r\n"
 			msg := &MailMessage{References: []string{}}
 			parseMessage([]byte(raw), msg)
-			if msg.MessageID != tc.messageID || msg.InReplyTo != tc.inReplyTo || !slices.Equal(msg.References, tc.references) {
+			if msg.MessageID.String() != tc.messageID || msg.InReplyTo != tc.inReplyTo || !slices.Equal(msg.References, tc.references) {
 				t.Fatalf("Message-ID %q, In-Reply-To %q, References %q; want %q, %q, %q",
 					msg.MessageID, msg.InReplyTo, msg.References, tc.messageID, tc.inReplyTo, tc.references)
 			}

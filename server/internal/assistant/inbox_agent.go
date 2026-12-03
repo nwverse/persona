@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -100,9 +101,11 @@ type InboxAgent struct {
 	InterruptedByDisable bool `json:"interrupted_by_disable,omitempty"`
 	// TodoID: the user's task the item is about (model 2's task_id, docs/assistant/unified-entry.md): the draft tells its
 	// progress, and the task's conversation gets a card for it.
-	TodoID    string     `json:"todo_id,omitempty"`
-	StartedAt *time.Time `json:"started_at,omitempty"`
-	DraftedAt *time.Time `json:"drafted_at,omitempty"`
+	TodoID        string     `json:"todo_id,omitempty"`
+	TaskMatchOf   string     `json:"task_match_of,omitempty"`
+	TaskMatchHigh bool       `json:"task_match_high,omitempty"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	DraftedAt     *time.Time `json:"drafted_at,omitempty"`
 	// Attempts is how many starts were made; RetryAfter keeps a queued agent whose last start's result was unknown
 	// out of the next rounds until the backoff passed.
 	Attempts   int        `json:"attempts,omitempty"`
@@ -259,7 +262,7 @@ func (s *Service) handPass(ctx context.Context) {
 		for _, w := range taskWrites {
 			b.mu.Lock()
 			a, todo := w.it.Agent, ""
-			fresh := a != nil && a.SessionID == "" && a.TodoID == ""
+			fresh := a != nil && (a.SessionID == "" && a.TodoID == "" || a.TaskMatchOf != "" && a.TaskMatchOf != w.it.Last)
 			if a != nil {
 				todo = a.TodoID
 			}
@@ -277,6 +280,9 @@ func (s *Service) handPass(ctx context.Context) {
 	}
 	// A failed row gives the event back its old state: the next pass escalates it again.
 	s.saveWrites(ctx, escalated, "its escalation")
+	if len(linked) > 0 {
+		s.forwardInboxToTodos(ctx) // newly judged input uses the same destination and receipt as an exact link
+	}
 	items := make([]*InboxItem, 0, len(taskWrites))
 	for _, w := range taskWrites {
 		items = append(items, w.it)
@@ -340,7 +346,7 @@ func inboxAgentReleaseState(it *InboxItem) (active, pending bool) {
 // startInboxAgents starts a processing conversation for the queued events that have none (newest first, while fewer
 // than the configured number are looking): one the event's id finds (a start the manager restarted during) is taken
 // back instead; one that comes after a lost conversation carries the recap and the chain.
-func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig) {
+func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, only ...inboxMove) {
 	b := &s.inbox
 	linked := map[string]*prompts.InboxTask{} // read before the inbox lock (todos and sessions)
 	for _, t := range s.activeTasks(ctx) {
@@ -380,6 +386,9 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig) {
 		case inboxConversationRunning(it):
 			running++
 		case it.Agent.State == AgentQueued && it.Agent.SessionID == "" && it.open() && !it.Agent.savingRetry:
+			if len(only) > 0 && !slices.Contains(only, inboxMove{it.ID, it.Last}) {
+				continue
+			}
 			// Recheck before backoff, capacity or adoption: a saved rule also covers work already queued.
 			if b.policyTwin(it) == TwinNever || replyPolicyQueueBlocked(it, replyPolicy) {
 				if w := b.releaseInboxAgent(it, HandlingDone, i18n.T(b.userLang(), "assistant-inbox_agent.never"), now, false); w != nil {
@@ -642,9 +651,6 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	if _, ok := s.device(ctx, machine); !ok || machine == "" {
 		return "", "", errNoInboxMachine
 	}
-	if s.isWorkMachine(machine) {
-		return "", "", errWorkAssistant
-	}
 	// Device/KB preparation may block. Reauthorize the live row after it and before Start creates an outward session:
 	// content, processing turn and policy revision must still be exactly those used to build the prompt.
 	freshCfg, configErr := s.inboxConfigFresh(ctx)
@@ -681,21 +687,29 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 
 // definiteStartError says a start refusal means nothing began on the node and a retry cannot help: no computer
 // (before the call or the hub's no_device answer), a computer still pending confirmation, Claude Code or the
-// launcher missing, or a node that must be updated first. Anything else (a timeout, a dropped RPC, an offline or
-// waking machine, an unknown error) leaves the result unknown and is retried.
+// launcher missing, an incompatible launcher for origin:inbox, or a node that must be updated first. Anything else
+// (a timeout, a dropped RPC, an offline or waking machine, an unknown error) leaves the result unknown and is retried.
 func definiteStartError(err error) bool {
-	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, errWorkAssistant) {
+	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, errInboxLauncherIncompatible) {
 		return true
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		switch re.Code {
 		case proto.CodeNoMachine, proto.CodeMachinePending, proto.CodeClaudeMissing,
-			proto.CodeLauncherMissing, proto.CodeNodeOutdated:
+			proto.CodeLauncherMissing, proto.CodeLauncherIncompatible, proto.CodeNodeOutdated:
 			return true
 		}
 	}
 	return false
+}
+
+func isLauncherIncompatibleError(err error) bool {
+	if errors.Is(err, errInboxLauncherIncompatible) {
+		return true
+	}
+	var re *rpc.Error
+	return errors.As(err, &re) && re.Code == proto.CodeLauncherIncompatible
 }
 
 // requeueAgentStart settles an agent whose start answered without a conversation. A definite refusal fails it at
@@ -713,7 +727,9 @@ func (s *Service) requeueAgentStart(ctx context.Context, a *InboxAgent, err erro
 	}
 	a.RetryAfter = nil
 	a.State = AgentFailed
-	if !definite && canRetry { // retried until the attempts were spent
+	if isLauncherIncompatibleError(err) {
+		a.Error = i18n.T(s.lang(ctx), "assistant-inbox_agent.launcher_incompatible")
+	} else if !definite && canRetry { // retried until the attempts were spent
 		a.Error = i18n.T(s.lang(ctx), "assistant-inbox_agent.start_gave_up")
 	} else {
 		a.Error = i18n.T(s.lang(ctx), "assistant-inbox_agent.start_failed")
@@ -769,8 +785,6 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 		reason := ""
 		returnToWaiting := false
 		switch {
-		case s.isWorkMachine(a.MachineID):
-			reason = i18n.T(s.lang(ctx), "assistant-start.work_machine")
 		case state == HandlingAgent:
 			if link != nil {
 				sess, found, reachable := s.inboxAgentSession(ctx, link.MachineID, link.SessionID)
@@ -924,37 +938,58 @@ func messageCardOf(it *InboxItem) *MessageCard {
 		Text: clip(strings.TrimSpace(it.Preview), 400), Draft: it.Agent.Draft, MessageVersion: it.Last}
 }
 
-// inboxRepliedAt is when those of the inbox items ids the user replied to were replied to (the message cards say
-// sent by it).
-func (s *Service) inboxRepliedAt(ctx context.Context, ids []string) map[string]time.Time {
-	b := &s.inbox
-	out := map[string]time.Time{}
-	if s.inboxReady(ctx) != nil {
-		return out
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, id := range ids {
-		if it := b.items[id]; it != nil && it.DoneBy == "replied" && it.DoneAt != nil {
-			out[id] = *it.DoneAt
-		}
-	}
-	return out
+// inboxSentAt finds completed replies Persona recorded as sent. The filing reason alone also covers replies made in the source.
+func (s *Service) inboxSentAt(ctx context.Context, ids []string) map[string]time.Time {
+	return s.inboxCardDoneAt(ctx, ids, true)
 }
 
-// inboxFiledAt is when those of the inbox items ids that were filed were filed. An unfinished merged member has no
-// filing time of its own, although open is false for it.
+// inboxFiledAt finds each item's own filing time. An unfinished merged member has none, even when it is not open.
 func (s *Service) inboxFiledAt(ctx context.Context, ids []string) map[string]time.Time {
+	return s.inboxCardDoneAt(ctx, ids, false)
+}
+
+// inboxCardDoneAt keeps closed drafts filed for as long as their history is stored, including after memory eviction.
+func (s *Service) inboxCardDoneAt(ctx context.Context, ids []string, sentOnly bool) map[string]time.Time {
 	b := &s.inbox
-	out := map[string]time.Time{}
+	out := make(map[string]time.Time, len(ids))
 	if s.inboxReady(ctx) != nil {
 		return out
 	}
+	record := func(it *InboxItem) {
+		if it.DoneAt != nil && (!sentOnly || it.DoneBy == "replied" && it.hasChainEventAt(ChainSent, *it.DoneAt)) {
+			out[it.ID] = *it.DoneAt
+		}
+	}
+	var missing []string
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for _, id := range ids {
-		if it := b.items[id]; it != nil && it.DoneAt != nil {
-			out[id] = *it.DoneAt
+		if it := b.items[id]; it != nil {
+			record(it)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	b.mu.Unlock()
+
+	if st := s.inboxDB(); len(missing) > 0 && st != nil {
+		rows, err := st.DoneInboxItemsByID(ctx, missing)
+		if err != nil {
+			s.logf("inbox: read card history: %v", err)
+			return out
+		}
+		for _, raw := range rows {
+			var it InboxItem
+			if json.Unmarshal(raw, &it) != nil || it.ID == "" {
+				continue
+			}
+			b.mu.Lock()
+			// A reopen or a new message may have brought the item back during the query.
+			if live := b.items[it.ID]; live != nil {
+				record(live)
+			} else {
+				record(&it)
+			}
+			b.mu.Unlock()
 		}
 	}
 	return out

@@ -19,7 +19,7 @@ func (ps *extensions) extensionAssistantCall(ctx context.Context, id, method str
 	switch method {
 	case assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages:
 		scope = extension.ScopeAssistantRead
-	case assistantwire.MethodAssistantEntriesList:
+	case assistantwire.MethodAssistantEntriesList, assistantwire.MethodAssistantRulebooksList:
 		scope = extension.ScopeAssistantEntriesRead
 	case assistantwire.MethodAssistantMemory:
 		scope = extension.ScopeAssistantMemoryRead
@@ -33,9 +33,9 @@ func (ps *extensions) extensionAssistantCall(ctx context.Context, id, method str
 	if ps.h == nil {
 		return nil, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()}
 	}
-	var out json.RawMessage
-	if method == assistantwire.MethodAssistantEntriesList {
-		// The entries ledger names its reader itself (#13106).
+	if method == assistantwire.MethodAssistantEntriesList || method == assistantwire.MethodAssistantRulebooksList {
+		// The entries ledger names its reader itself (#13106). Forward both wire bodies as raw JSON.
+		var out json.RawMessage
 		if err := ps.h.kbAsk(assistantwire.WithEntriesReader(ctx, id), method, params, &out); err != nil {
 			return nil, err
 		}
@@ -43,8 +43,8 @@ func (ps *extensions) extensionAssistantCall(ctx context.Context, id, method str
 	}
 	// Say which extension reads (#13246): what it is shown follows its trust and grants. An assistant from before that
 	// answers the plain method, as a third party's read with no grant.
-	err := ps.h.kbAsk(ctx, assistantwire.MethodAssistantExtensionRead,
-		assistantwire.AssistantExtensionRead{Extension: id, Method: method, Params: params}, &out)
+	out, err := callAssistantRaw(ctx, ps.h.kbAsk, assistantwire.AssistantExtensionReadMethod,
+		assistantwire.AssistantExtensionRead{Extension: id, Method: method, Params: params})
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == extension.CodeUnknownMethod {
 		err = ps.h.kbAsk(ctx, method, params, &out) // kbAsk: the manager's answer, assistant_offline coded

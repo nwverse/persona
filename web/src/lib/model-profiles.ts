@@ -1,6 +1,7 @@
 import { MANAGER_HEADER } from "./manager-choice";
 import { api, ApiError, enc } from "./api";
-import type { ModelBinding } from "./model-config";
+import type { OrchestratorConfig } from "./launcher-models";
+import type { ModelBinding, ResolvedBinding } from "./model-config";
 
 /** The six model categories a profile can bind (server/internal/assistant/models.go modelCategoryIDs). */
 export const PROFILE_CATEGORY_IDS = ["assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", "translate"] as const;
@@ -29,12 +30,14 @@ export const LAUNCHER_EXTRA_MODEL_FIELDS = [
   "fable_model",
 ] as const;
 
+export const MAX_MODEL_PROFILES = 20;
 export const MAX_MODEL_TIERS = 12;
 export const MAX_TIER_CANDIDATES = 6;
 export const MAX_PROFILE_NAME = 40;
 export const MAX_PROFILE_DESCRIPTION = 300;
 export const MAX_TIER_DESCRIPTION = 100;
 export const MAX_PROFILE_VALUE = 200;
+export const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const TIER_NAME_RE = /^[a-z][a-z0-9_-]{0,23}$/;
 export const TIER_SPEEDS = ["", "fast", "ultrafast"] as const;
 
@@ -42,16 +45,23 @@ export type ModelProfileLauncherModels = Partial<Record<LauncherModelField, stri
 
 export interface ModelProfileTierCandidate {
   launcher: string;
+  /** The four dimensions' runtime and channel (lib/execution.ts): given without a launcher, the hub fills in the alias. */
+  runtime?: string;
+  channel?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   speed?: string;
 }
 
 export interface ModelProfileTier {
   launcher: string;
+  runtime?: string;
+  channel?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   speed?: string;
   description?: string;
@@ -99,17 +109,29 @@ export interface ModelProfile {
   launchers?: Record<string, ModelProfileLauncherModels>;
   /** The Agent presets (#2225): what agent_start / task_plan's tier and "New agent"'s presets run on, and when to use each. */
   tiers?: Record<string, ModelProfileTier>;
+  /** Concrete resolved defaults for purpose/tier display without rewriting empty bindings. */
+  purposes_resolved?: Record<string, ResolvedBinding>;
+  tiers_resolved?: Record<string, ResolvedBinding>;
   /** Dry-run summary for an inactive profile (absent on older hubs and on the active profile). */
   trial?: ModelProfileTrial;
   active?: boolean;
   changes: string[];
 }
 
+export interface ModelProfileRollback {
+  id?: string;
+  to?: string;
+  at?: string;
+  changes: string[];
+  redo?: boolean;
+}
+
 export interface ModelProfiles {
   revision?: number;
   active?: string;
   profiles: ModelProfile[];
-  rollback?: { to?: string; changes: string[] };
+  rollback?: ModelProfileRollback;
+  rollbacks?: ModelProfileRollback[];
 }
 
 export interface ModelProfileSaveInput {
@@ -120,9 +142,10 @@ export interface ModelProfileSaveInput {
   launchers?: Record<string, ModelProfileLauncherModels>;
   tiers?: Record<string, ModelProfileTier>;
   capture?: boolean;
+  pin_resolved?: boolean;
 }
 
-/** Builds a PUT /api/v1/model-profiles/{id} body that captures the live model configuration while preserving name, description, and existing tiers. */
+/** Builds a PUT /api/v1/model-profiles/{id} body that captures the live model configuration while pinning resolved defaults and preserving name, description, and existing tiers. */
 export function captureProfileInput(
   profile: Pick<ModelProfile, "name" | "description">,
   revision: number,
@@ -131,6 +154,7 @@ export function captureProfileInput(
     revision,
     name: profile.name,
     capture: true,
+    pin_resolved: true,
   };
   if (profile.description) input.description = profile.description;
   return input;
@@ -198,6 +222,27 @@ export const saveModelProfile = (id: string, input: ModelProfileSaveInput, manag
 
 export const switchModelProfile = (id: string, manager?: string, context?: RequestContext) =>
   api<ModelProfiles>(`/model-profiles/${enc(id)}/apply`, { ...context, method: "POST", headers: manager ? { [MANAGER_HEADER]: manager } : undefined });
+
+export const deactivateModelProfile = (manager?: string, context?: RequestContext) =>
+  api<ModelProfiles>("/model-profiles/deactivate", { ...context, method: "POST", headers: manager ? { [MANAGER_HEADER]: manager } : undefined });
+
+export const deleteModelProfile = (id: string, revision?: number, manager?: string, context?: RequestContext) => {
+  const query = revision === undefined ? "" : `?revision=${enc(String(revision))}`;
+  return api<ModelProfiles>(`/model-profiles/${enc(id)}${query}`, {
+    ...context,
+    method: "DELETE",
+    headers: manager ? { [MANAGER_HEADER]: manager } : undefined,
+  });
+};
+
+export const clearModelProfiles = (revision?: number, manager?: string, context?: RequestContext) => {
+  const query = revision === undefined ? "" : `?revision=${enc(String(revision))}`;
+  return api<ModelProfiles>(`/model-profiles${query}`, {
+    ...context,
+    method: "DELETE",
+    headers: manager ? { [MANAGER_HEADER]: manager } : undefined,
+  });
+};
 
 export const rollbackModelProfile = (manager?: string, context?: RequestContext) =>
   api<ModelProfiles>("/model-profiles/rollback", { ...context, method: "POST", headers: manager ? { [MANAGER_HEADER]: manager } : undefined });

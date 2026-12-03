@@ -10,28 +10,48 @@ import (
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// defaultTrueBool decodes an optional JSON boolean that defaults to true when omitted or null.
+type defaultTrueBool struct {
+	set bool
+	val bool
+}
+
+func (b *defaultTrueBool) UnmarshalJSON(data []byte) error {
+	if strings.TrimSpace(string(data)) == "null" {
+		b.set, b.val = false, false
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	b.set, b.val = true, v
+	return nil
+}
 
 // ownConfig is what the manager's manager.json says that the hub's hello used to (docs/operations/config.md "manager.json"):
 // whose assistant it is, where it runs by default, the Agents business's limits, the knowledge base, the models and how
 // long a card waits. A section manager.json has replaces the hello's; one it has not keeps it (an older hub still
 // sends them).
 type ownConfig struct {
-	Assistant *struct {
-		Owner                         *string `json:"owner"`
-		Notes                         *string `json:"notes"`
-		Machine                       *string `json:"machine"`
-		Launcher                      *string `json:"launcher"`
-		MemoryDreaming                bool    `json:"memory_dreaming"`
-		CompleteAgentlessTodos        bool    `json:"complete_agentless_todos"`
-		AutoApproveReversibleSettings bool    `json:"auto_approve_reversible_settings"`
-		SupervisionBatchMinutes       *int    `json:"supervision_batch_minutes"`
-		TaskExecutionWaitSeconds      *int    `json:"task_execution_wait_seconds"`
-		TaskExecutionLegacyFallback   *bool   `json:"task_execution_legacy_fallback"`
-		NodeUpdateHandoffGraceSeconds *int    `json:"node_update_handoff_grace_seconds"`
+	ProjectReview projectReviewConfig `json:"project_review"`
+	Assistant     *struct {
+		Owner                         *string         `json:"owner"`
+		Notes                         *string         `json:"notes"`
+		Machine                       *string         `json:"machine"`
+		Launcher                      *string         `json:"launcher"`
+		MemoryDreaming                bool            `json:"memory_dreaming"`
+		CompleteAgentlessTodos        bool            `json:"complete_agentless_todos"`
+		AutoApproveReversibleSettings bool            `json:"auto_approve_reversible_settings"`
+		SupervisionBatchMinutes       *int            `json:"supervision_batch_minutes"`
+		TaskExecutionWaitSeconds      *int            `json:"task_execution_wait_seconds"`
+		TaskExecutionLegacyFallback   *bool           `json:"task_execution_legacy_fallback"`
+		NodeUpdateHandoffGraceSeconds *int            `json:"node_update_handoff_grace_seconds"`
+		AssistantRewindEnabled        defaultTrueBool `json:"assistant_rewind_enabled"`
 	} `json:"assistant"`
 	Agents *assistantwire.AgentsConfig `json:"agents"`
 	KB     *struct {
@@ -45,7 +65,13 @@ type ownConfig struct {
 		// AttachmentDaysBySource: attachment_days per source, e.g. years for a chat source whose history is imported.
 		AttachmentDaysBySource map[string]int `json:"attachment_days_by_source"`
 		// History: the history import (docs/assistant/knowledge.md "History import"); missing or not enabled: off.
-		History *assistantwire.KBHistory `json:"history"`
+		History        *assistantwire.KBHistory        `json:"history"`
+		ImportProvider *assistantwire.KBImportProvider `json:"import_provider"`
+		// LarkMinutes: importing Lark minutes and document titles through lark-cli; missing or not enabled: off.
+		LarkMinutes *assistantwire.KBLarkMinutes `json:"lark_minutes"`
+		// SpeakerTurnsImport: debug-only switch enabling PUT /api/v1/recordings/{id}/speakers/turns (#17674); off by
+		// default, read once at manager start, and never changeable from an app or PUT /api/v1/assistant.
+		SpeakerTurnsImport bool `json:"speaker_turns_import"`
 	} `json:"kb"`
 	AI *aiwire.Config `json:"ai"`
 	// Inbox: of it the hello carried the models and the AI twin's machine, each replaced only when it is there (the
@@ -67,7 +93,7 @@ func readOwnConfig(file string) (ownConfig, error) {
 	if file == "" {
 		return c, nil
 	}
-	b, err := managerconf.Sections(file)
+	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return c, nil
@@ -90,15 +116,7 @@ func readOwnConfig(file string) (ownConfig, error) {
 			return c, fmt.Errorf("assistant.node_update_handoff_grace_seconds must be between 0 and %d", proto.MaxNodeUpdateHandoffGraceSeconds)
 		}
 	}
-	return c, nil
-}
-
-// validatePlacement rejects a configured assistant machine that the hub classifies as work.
-func (c ownConfig) validatePlacement(h Hello) error {
-	if a := c.Assistant; a != nil && a.Machine != nil && slices.Contains(h.Assistant.WorkMachines, *a.Machine) {
-		return i18n.Err("machine-trust.assistant_machine", i18n.Args{"machine": *a.Machine})
-	}
-	return nil
+	return c, c.ProjectReview.validate()
 }
 
 // over is h with c's sections in place of the hello's.
@@ -121,13 +139,16 @@ func (c ownConfig) over(h Hello) Hello {
 		if a.NodeUpdateHandoffGraceSeconds != nil {
 			h.Assistant.NodeUpdateHandoffGraceSeconds = a.NodeUpdateHandoffGraceSeconds
 		}
+		if a.AssistantRewindEnabled.set {
+			h.Assistant.AssistantRewindOff = !a.AssistantRewindEnabled.val
+		}
 		if a.Owner != nil {
 			h.Owner = strings.TrimSpace(*a.Owner)
 		}
 		if a.Notes != nil {
 			h.OwnerNotes = strings.TrimSpace(*a.Notes)
 		}
-		if a.Machine != nil && slices.Contains(h.Assistant.Machines, *a.Machine) && !slices.Contains(h.Assistant.WorkMachines, *a.Machine) {
+		if a.Machine != nil && slices.Contains(h.Assistant.Machines, *a.Machine) {
 			h.Assistant.MachineID = *a.Machine
 		}
 		if a.Launcher != nil {
@@ -139,7 +160,8 @@ func (c ownConfig) over(h Hello) Hello {
 	}
 	if k := c.KB; k != nil {
 		h.KB = &assistantwire.KBSettings{Off: k.Enabled != nil && !*k.Enabled, ReadOnly: k.ReadOnly, TextDays: k.TextDays,
-			AttachmentDays: k.AttachmentDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History}
+			AttachmentDays: k.AttachmentDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History,
+			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider}
 		h.Models.KBAI = k.AI
 	}
 	if c.AI != nil {
@@ -166,9 +188,7 @@ func (c ownConfig) over(h Hello) Hello {
 		}
 		h.Notify.HookTimeoutMS = (time.Duration(minutes) * time.Minute).Milliseconds()
 	}
-	if slices.Contains(h.Assistant.WorkMachines, h.Assistant.MachineID) {
-		h.Assistant.MachineID = ""
-	}
+	h.Assistant.WorkMachines = nil
 	if h.KB == nil { // no kb section anywhere: the knowledge base with its defaults (the hub always said so)
 		h.KB = &assistantwire.KBSettings{}
 	}

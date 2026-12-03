@@ -15,7 +15,7 @@ import (
 // Tools returns the MCP tool definitions for mail (descriptions and schemas in prompts/mcp/mail).
 func (s *Service) Tools() []proto.Tool {
 	var out []proto.Tool
-	for _, n := range []string{ToolAccounts, ToolSearch, ToolRead, ToolSaveAttachment, ToolSend} {
+	for _, n := range []string{ToolAccounts, ToolSearch, ToolRead, ToolSaveAttachment, ToolSend, ToolMove} {
 		t := prompts.Tool(n)
 		out = append(out, proto.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
@@ -68,6 +68,9 @@ func (s *Service) Call(ctx context.Context, name string, args json.RawMessage, a
 				"matched yet (search one account with account_id to continue).\n")
 		default:
 			b.WriteString("No messages matched.\n")
+		}
+		if res.UIDValidity != 0 {
+			fmt.Fprintf(&b, "uid_validity=%d\n", res.UIDValidity)
 		}
 		if res.HeadersOnly {
 			b.WriteString("(The server's search found nothing for this query (some servers, such as NetEase 163, do not search " +
@@ -122,6 +125,8 @@ func (s *Service) Call(ctx context.Context, name string, args json.RawMessage, a
 		// Only a caller with no node of its own gets here (the node on the agent's machine answers it otherwise).
 		return proto.TextResult(ToolSaveAttachment+" saves files on the computer the agent runs on and is not available here.", true)
 
+	case ToolMove:
+		return s.callMove(ctx, args, approve)
 	case ToolSend:
 		res, _ := s.callSend(ctx, args, approve)
 		return res
@@ -162,7 +167,7 @@ func (s *Service) search(ctx context.Context, args json.RawMessage) (*ListResult
 		req.Limit = 20
 	}
 	return s.ListMessages(ctx, ListOptions{
-		AccountID: req.AccountID, Mailbox: req.Mailbox, Query: req.Query, Limit: req.Limit, BeforeUID: req.BeforeUID,
+		AccountID: MailAccountID(req.AccountID), Mailbox: req.Mailbox, Query: req.Query, Limit: req.Limit, BeforeUID: req.BeforeUID,
 	})
 }
 
@@ -192,7 +197,7 @@ func (s *Service) callSend(ctx context.Context, args json.RawMessage, approve fu
 	if err != nil {
 		return proto.TextResult(err.Error(), true), ""
 	}
-	return proto.TextResult("Mail sent to "+formatAddresses(req.To)+".", false), messageID
+	return proto.TextResult("Mail sent to "+formatSendRecipients(req)+".", false), messageID
 }
 
 // SendSummary is mail_send's arguments as the approval card says them, or why they are not mail_send's.
@@ -201,7 +206,24 @@ func SendSummary(args json.RawMessage) (string, error) {
 	if err := json.Unmarshal(args, &req); err != nil {
 		return "", errors.New("invalid arguments: " + err.Error())
 	}
-	return fmt.Sprintf("Send mail to %s: %s", formatAddresses(req.To), req.Subject), nil
+	if len(req.To) == 0 && len(req.Cc) == 0 && len(req.Bcc) == 0 {
+		return "", errors.New("mail: no recipients")
+	}
+	return fmt.Sprintf("Send mail to %s: %s", formatSendRecipients(req), req.Subject), nil
+}
+
+func formatSendRecipients(req SendRequest) string {
+	var parts []string
+	if len(req.To) > 0 {
+		parts = append(parts, formatAddresses(req.To))
+	}
+	if len(req.Cc) > 0 {
+		parts = append(parts, "cc: "+formatAddresses(req.Cc))
+	}
+	if len(req.Bcc) > 0 {
+		parts = append(parts, "bcc: "+formatAddresses(req.Bcc))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func formatAddresses(addrs []Address) string {

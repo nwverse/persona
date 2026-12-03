@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,10 +18,85 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The To-dos view across managers (todo_view.go, #10226): the hub adds the managers' counts up and joins their places,
 // lists the features only while every manager whose to-dos it merges names them, and never computes a view itself.
+
+func TestTodoReadContractAcrossManagers(t *testing.T) {
+	const group = `"project_groups":[{"key":"release","todo_ids":[%q],"counts":{"total":1,"open":1,"needs_you":0}}]`
+	answer := func(manager, todo, settings, count string) listAnswer {
+		body := fmt.Sprintf(`{"todos":[{"id":%q}],"settings_revision":%q,"count_revision":%q,
+			"todo_contract":{"version":1,"project_groups":true,"pending_decisions":true},
+			"board":{"status_groups":[],"direction_groups":[],"sidebar_tree":[],%s,"pending_decisions":[{"todo_id":%q}]}}`,
+			todo, settings, count, fmt.Sprintf(group, todo), todo)
+		return listOf(manager, http.StatusOK, body)
+	}
+	first := answer("assistant", "todo_first", "first-settings", "first-counts")
+	second := answer("m-example", "todo_second", "second-settings", "second-counts")
+	type result struct {
+		assistantwire.TodoReadMetadata
+		CountRevision              string            `json:"count_revision"`
+		CountRevisionsByManager    map[string]string `json:"count_revisions_by_manager"`
+		SettingsRevisionsByManager map[string]string `json:"settings_revisions_by_manager"`
+		Board                      struct {
+			ProjectGroups []struct {
+				TodoIds []wireids.TodoID    `json:"todo_ids"`
+				Counts  struct{ Total int } `json:"counts"`
+			} `json:"project_groups"`
+			PendingDecisions []struct {
+				TodoID wireids.TodoID `json:"todo_id"`
+			} `json:"pending_decisions"`
+		}
+	}
+	read := func(answers []listAnswer) result {
+		t.Helper()
+		w := httptest.NewRecorder()
+		writeMergedSet(w, "todos", answers, todoListSums(answers))
+		var out result
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	got := read([]listAnswer{first, second})
+	if got.TodoContract == nil || !got.TodoContract.ProjectGroups || got.SettingsRevision != "first-settings" ||
+		got.SettingsRevisionsByManager["m-example"] != "second-settings" || got.CountRevision != "" ||
+		got.CountRevisionsByManager["m-example"] != "second-counts" {
+		t.Fatalf("incorrect metadata: %+v", got)
+	}
+	if len(got.Board.ProjectGroups) != 1 || got.Board.ProjectGroups[0].Counts.Total != 2 ||
+		!slices.Equal(got.Board.ProjectGroups[0].TodoIds, []wireids.TodoID{"todo_first", "todo_second"}) ||
+		len(got.Board.PendingDecisions) != 2 {
+		t.Fatalf("incorrect board merge: %+v", got.Board)
+	}
+	older := listOf("m-older", http.StatusOK, `{"todos":[],"board":{"status_groups":[],"direction_groups":[],"sidebar_tree":[]}}`)
+	mixed := read([]listAnswer{first, older})
+	if mixed.TodoContract != nil || mixed.Board.ProjectGroups != nil || mixed.Board.PendingDecisions != nil {
+		t.Fatalf("mixed fleet advertised a partial contract: %+v", mixed)
+	}
+}
+
+func TestMergeSharedTodoBlockersKeepsResolvedTarget(t *testing.T) {
+	available := json.RawMessage(`[{"key":"todo:todo_release","kind":"todo","label":"Write release notes",
+		"target_todo_id":"todo_release","target_status":"done","todo_ids":["todo_a","todo_b"],"count":2}]`)
+	unavailable := json.RawMessage(`[{"key":"todo:todo_release","kind":"todo","label":"Related to-do",
+		"todo_ids":["todo_c","todo_d"],"count":2}]`)
+	for _, input := range [][]json.RawMessage{{available, unavailable}, {unavailable, available}} {
+		raw, ok := mergeSharedBlockers(input)
+		var groups []assistantwire.TodoSharedBlocker
+		if !ok || json.Unmarshal(raw, &groups) != nil || len(groups) != 1 {
+			t.Fatalf("expected one merged blocker: %s", raw)
+		}
+		group := groups[0]
+		if group.Kind != assistantwire.TodoSharedBlockerKindTodo || group.Label != "Write release notes" || group.TargetTodoID != "todo_release" ||
+			group.TargetStatus != assistantwire.TodoBlockerTargetStatusDone ||
+			group.Count != 4 || !slices.Equal(group.TodoIds, []wireids.TodoID{"todo_a", "todo_b", "todo_c", "todo_d"}) {
+			t.Fatalf("resolved prerequisite metadata was lost: %+v", group)
+		}
+	}
+}
 
 // todoReplies is what a test manager answers GET /api/v1/todos and GET /api/v1/todos/places with, and any other path
 // it is given a body for (items).
@@ -131,9 +207,9 @@ func todoViewGet(t *testing.T, h *Hub, srv *httptest.Server, path string, header
 
 // todoCountsJSON is counts with every section, n in the ones named.
 func todoCountsJSON(open, needsYou, inProgress int, sections map[string]int) string {
-	c := assistantwire.TodoCounts{Open: open, NeedsYou: needsYou, InProgress: inProgress, Sections: map[string]int{}}
+	c := assistantwire.TodoCounts{Open: open, NeedsYou: needsYou, InProgress: inProgress}
 	for _, s := range assistantwire.TodoListSections {
-		c.Sections[s] = sections[s]
+		c.Sections.Add(s, sections[string(s)])
 	}
 	b, _ := json.Marshal(c)
 	return string(b)
@@ -248,11 +324,8 @@ func TestTodosListCountsAddedUp(t *testing.T) {
 		return resp, body, out.Counts, out.Todos
 	}
 	resp, body, counts, todos := read()
-	want := assistantwire.TodoCounts{Open: 5, NeedsYou: 2, InProgress: 3, Sections: map[string]int{}}
-	for _, s := range assistantwire.TodoListSections {
-		want.Sections[s] = 0
-	}
-	want.Sections["needs_you"], want.Sections["working"], want.Sections["waiting"], want.Sections["todo"], want.Sections["done"] = 3, 1, 2, 1, 3
+	want := assistantwire.TodoCounts{Open: 5, NeedsYou: 2, InProgress: 3,
+		Sections: assistantwire.TodoCountsSections{NeedsYou: 3, Working: 1, Waiting: 2, Todo: 1, Done: 3}}
 	if counts == nil || !reflect.DeepEqual(*counts, want) {
 		t.Fatalf("counts %+v, want %+v", counts, want)
 	}
@@ -277,19 +350,63 @@ func TestTodosListCountsAddedUp(t *testing.T) {
 
 	// An older m-0c0c0c sends no counts: the default's alone, though its list still merges.
 	rb.set(`{"todos":[{"id":"todo_b1","title":"Book the ferry"}]}`, "", 0)
-	if _, _, counts, todos := read(); counts == nil || counts.Open != 3 || counts.Sections["done"] != 2 || len(todos) != 2 {
+	if _, _, counts, todos := read(); counts == nil || counts.Open != 3 || counts.Sections.Done != 2 || len(todos) != 2 {
 		t.Fatalf("with an older manager: %+v, %d rows", counts, len(todos))
 	}
 	// An older default and a newer m-0c0c0c: its counts, though the rest of the answer is the default's.
 	ra.set(`{"todos":[{"id":"todo_a1","title":"Water the roses"}],"as_of":"t"}`, "", 0)
 	rb.set(`{"counts":`+cb+`,"todos":[{"id":"todo_b1","title":"Book the ferry"}],"as_of":"u"}`, "", 0)
-	if _, body, counts, _ := read(); counts == nil || counts.Open != 2 || counts.Sections["waiting"] != 2 {
+	if _, body, counts, _ := read(); counts == nil || counts.Open != 2 || counts.Sections.Waiting != 2 {
 		t.Fatalf("with an older default: %s", body)
 	}
 	// Nobody sends counts: the list has none.
 	rb.set(`{"todos":[{"id":"todo_b1","title":"Book the ferry"}]}`, "", 0)
 	if _, body, counts, _ := read(); counts != nil {
 		t.Fatalf("counts from nowhere: %s", body)
+	}
+}
+
+func TestTodosCompleteListKeepsAllRowsAndItsETag(t *testing.T) {
+	h, srv, _, _, ra, rb := todoViewHub(t)
+	rows := make([]string, 60)
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"id":"todo_complete_%02d","title":"Done %d","created_at":"2026-10-01T09:%02d:00Z","updated_at":"2026-10-01T10:00:00Z","done_at":"2026-10-01T10:00:00Z"}`, i, i, i)
+	}
+	board := `{"status_groups":[],"direction_groups":[],"sidebar_tree":[],"counts":{"needs_you":0,"in_progress":0,"pending_review":0,"waiting":0,"someday":0,"done":60,"open_total":0}}`
+	ra.set(`{"todos":[`+strings.Join(rows, ",")+`],"counts":`+todoCountsJSON(0, 0, 0, map[string]int{"done": 60})+`,"board":`+board+`}`, "", 0)
+	rb.set(`{"todos":[]}`, "", 0)
+
+	resp, body := todoViewGet(t, h, srv, "/api/v1/todos", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("complete list: %d %s", resp.StatusCode, body)
+	}
+	var out struct {
+		Todos []map[string]any `json:"todos"`
+		Board *struct {
+			Counts struct {
+				Done int `json:"done"`
+			} `json:"counts"`
+		} `json:"board"`
+		ClosedNextCursor string         `json:"closed_next_cursor"`
+		ClosedHasMore    bool           `json:"closed_has_more"`
+		ClosedCursors    map[string]any `json:"closed_cursors"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Todos) != 60 || out.Board == nil || out.Board.Counts.Done != 60 {
+		t.Fatalf("complete response: %d rows, board %+v", len(out.Todos), out.Board)
+	}
+	if out.ClosedNextCursor != "" || out.ClosedHasMore || len(out.ClosedCursors) != 0 {
+		t.Fatalf("complete response has closed pagination fields: %+v", out)
+	}
+	tag := resp.Header.Get("ETag")
+	if tag == "" {
+		t.Fatal("complete response has no ETag")
+	}
+	again, againBody := todoViewGet(t, h, srv, "/api/v1/todos", map[string]string{"If-None-Match": tag})
+	if again.StatusCode != http.StatusNotModified || len(againBody) != 0 {
+		t.Fatalf("same complete response: %d %s, want 304 with no body", again.StatusCode, againBody)
 	}
 }
 
@@ -342,6 +459,14 @@ func TestTodoCountsMergeMatchesDecoding(t *testing.T) {
 		listOf("m-b", 200, `{"todos":[],"counts":{"open":2,"sections":{"later":1,"todo":2},"assistant_needs":4,"note":"b","x":1}}`)})
 	if got, want := string(sums["counts"]), `{"open":3,"needs_you":1,"in_progress":0,"sections":{"needs_you":1,"later":3,"todo":2},"assistant_needs":7,"note":"a","x":1}`; !sameJSONValue(got, want) {
 		t.Fatalf("two newer managers' %s, want %s", got, want)
+	}
+	sums = todoListSums([]listAnswer{
+		listOf("assistant", 200, `{"todos":[],"closed_next_cursor":"ca","closed_has_more":true}`),
+		listOf("m-b", 200, `{"todos":[],"closed_next_cursor":"cb","closed_has_more":true}`),
+		listOf("m-c", 200, `{"todos":[]}`),
+	})
+	if got, want := string(sums["closed_cursors"]), `{"assistant":{"next_cursor":"ca","has_more":true},"m-b":{"next_cursor":"cb","has_more":true}}`; !sameJSONValue(got, want) {
+		t.Fatalf("closed cursors %s, want %s", got, want)
 	}
 }
 
@@ -473,15 +598,15 @@ func TestTodoItemRelayedToItsManager(t *testing.T) {
 	if resp, body := todoViewGet(t, h, srv, "/api/v1/todos", nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("list: %d %s", resp.StatusCode, body)
 	}
-	for _, path := range []string{"/api/v1/todos/todo_b1", "/api/v1/todos/todo_b1/timeline?before=r%3Afeed%3Af1&limit=5"} {
+	for _, path := range []string{"/api/v1/todos/todo_b1", "/api/v1/todos/todo_b1/timeline?before=r%3Afeed%3Af1&limit=5", "/api/v1/todos/todo_b1/deliverables"} {
 		resp, body := todoViewGet(t, h, srv, path, nil)
 		calls := archiveHTTPCalls(t, b)
 		last := calls[len(calls)-1]
 		if want, query, _ := strings.Cut(path, "?"); last.Method != http.MethodGet || last.Path != want || last.Query != query {
 			t.Fatalf("m-0c0c0c got %+v for %s", last, path) // the page asked for (before, limit) reaches the manager
 		}
-		if strings.Contains(path, "/timeline") && (resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "Not Found")) {
-			t.Fatalf("an older manager's timeline: %d %s", resp.StatusCode, body)
+		if (strings.Contains(path, "/timeline") || strings.Contains(path, "/deliverables")) && (resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "Not Found")) {
+			t.Fatalf("an older manager's optional task read: %d %s", resp.StatusCode, body)
 		}
 	}
 	for path, want := range map[string]string{"/api/v1/todos/todo_b1": older, "/api/v1/todos/todo_b2": newer} {
@@ -580,6 +705,61 @@ func TestTodoRevisionMergedWithoutFullReads(t *testing.T) {
 	mixed, _ := todoViewGet(t, h, srv, "/api/v1/todos", nil)
 	if got := mixed.Header.Get("X-Persona-Todos-Revision"); got != "" {
 		t.Fatalf("mixed full list passed off the base manager's token as hub-wide: %q", got)
+	}
+}
+
+// Unchanged merged /api/v1/todos answers 304 with no body and the refreshed hub revision even after an unrelated
+// manager write bumps X-Persona-Todos-Revision, while multi-manager ?limit=200 still fails closed with
+// todos_pagination_manager_required so clients fall back to the hub-tagged conditional list (#9590).
+func TestTodosMergedETag304RefreshesRevisionAfterUnrelatedWrite(t *testing.T) {
+	h, srv, _, _, ra, rb := todoViewHub(t)
+	ra.set(`{"todos":[{"id":"todo_a1","title":"Alpha"}]}`, "", 0)
+	rb.set(`{"todos":[{"id":"todo_b1","title":"Beta"}]}`, "", 0)
+	ra.setRevision(`W/"manager-a1"`)
+	rb.setRevision(`W/"manager-b1"`)
+
+	// Multi-manager paginated read fails closed so Android falls back to unpaginated /api/v1/todos.
+	paged, pagedBody := todoViewGet(t, h, srv, "/api/v1/todos?limit=200", nil)
+	if paged.StatusCode != http.StatusBadRequest || !strings.Contains(string(pagedBody), "todos_pagination_manager_required") {
+		t.Fatalf("multi-manager paged read: %d %s", paged.StatusCode, pagedBody)
+	}
+
+	first, body := todoViewGet(t, h, srv, "/api/v1/todos", nil)
+	etag := first.Header.Get("ETag")
+	rev1 := first.Header.Get(assistantwire.TodoRevisionHeader)
+	if first.StatusCode != http.StatusOK || !strings.HasPrefix(etag, `W/"t1-`) || rev1 == "" {
+		t.Fatalf("first unpaginated read: %d etag=%q rev=%q body=%s", first.StatusCode, etag, rev1, body)
+	}
+
+	// An unrelated write bumps manager B's revision token without changing the merged JSON payload.
+	rb.setRevision(`W/"manager-b2"`)
+	revResp, _ := todoViewGet(t, h, srv, "/api/v1/todos/revision", map[string]string{"If-None-Match": rev1})
+	rev2 := revResp.Header.Get(assistantwire.TodoRevisionHeader)
+	if revResp.StatusCode != http.StatusOK || rev2 == "" || rev2 == rev1 {
+		t.Fatalf("revision after unrelated write: %d rev=%q prev=%q", revResp.StatusCode, rev2, rev1)
+	}
+
+	// Conditional GET /api/v1/todos with the cached hub ETag returns 304 (0 bytes) plus the refreshed revision header.
+	notMod, notModBody := todoViewGet(t, h, srv, "/api/v1/todos", map[string]string{"If-None-Match": etag})
+	if notMod.StatusCode != http.StatusNotModified || len(notModBody) != 0 ||
+		notMod.Header.Get("ETag") != etag || notMod.Header.Get(assistantwire.TodoRevisionHeader) != rev2 {
+		t.Fatalf("conditional unchanged read: %d len=%d etag=%q rev=%q wantRev=%q",
+			notMod.StatusCode, len(notModBody), notMod.Header.Get("ETag"), notMod.Header.Get(assistantwire.TodoRevisionHeader), rev2)
+	}
+
+	// Client caches rev2 from the 304 header, so the next lightweight /todos/revision check short-circuits with 304.
+	recheck, recheckBody := todoViewGet(t, h, srv, "/api/v1/todos/revision", map[string]string{"If-None-Match": rev2})
+	if recheck.StatusCode != http.StatusNotModified || len(recheckBody) != 0 {
+		t.Fatalf("recheck with refreshed revision: %d len=%d", recheck.StatusCode, len(recheckBody))
+	}
+
+	// Once a visible row changes, the stale ETag gets 200 with a new ETag and updated payload.
+	rb.set(`{"todos":[{"id":"todo_b1","title":"Beta updated"}]}`, "", 0)
+	rb.setRevision(`W/"manager-b3"`)
+	updated, updatedBody := todoViewGet(t, h, srv, "/api/v1/todos", map[string]string{"If-None-Match": etag})
+	if updated.StatusCode != http.StatusOK || updated.Header.Get("ETag") == "" || updated.Header.Get("ETag") == etag ||
+		!strings.Contains(string(updatedBody), "Beta updated") {
+		t.Fatalf("changed payload: %d etag=%q body=%s", updated.StatusCode, updated.Header.Get("ETag"), updatedBody)
 	}
 }
 

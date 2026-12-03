@@ -16,7 +16,7 @@ is read or touched. Then, for every module id in --modules:
   answers like a removed page), and none of its chunks is requested. The exception is data the user already has
   (#13430), which stays listed and readable: a WEB entry with an `off` block is such data, and off it asserts the
   opposite of "gone" (below);
-- back on: the row is deleted and the hub restarted: everything returns;
+- back on: the row switches nothing off (opt-in modules enabled) and the hub restarted: everything returns;
 - what the user already has stays (#13430: a module that is off must not hide or change it), for a module with a
   `kept` row in SERVER. Recording: two recordings a hub with the module wrote (one with its transcript and minutes,
   one whose minutes were still to be written; scripts/ci/core-only-smoke.py seed_recordings) are in the knowledge base
@@ -95,7 +95,9 @@ SERVER = {
     # way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
     "knowledge-ui": {},
     "recording": {
-        "routes": ["/api/v1/recordings"],
+        "features": ["meeting_speakers"],
+        "routes": ["/api/v1/recordings",
+                   ["POST", f"/api/v1/recordings/{smoke.KEPT_SPEAKERS}/speakers", {"rev": 999, "ops": []}]],
         "kept": "recordings",
         # started an hour ago: an upload older than recording_days (14) is refused as expired
         "seed": [["PUT", f"/api/v1/recordings/{RECORDING_ID}", {
@@ -114,6 +116,8 @@ SERVER = {
     "mail": {"routes": ["/api/v1/mail/accounts"]},
     # its sessions run on the computers (internal/modules/all/node): nothing on the manager but its flag
     "screen-share": {},
+    # opt-in (modapi.OptInModules): the on phase writes the enabled list first; off, the pool routes answer 404
+    "execution-pools": {"routes": ["/api/v1/execution/pools"]},
     # Briefing, Office and iPhone control have no HTTP surface of their own on a hub with no computer: the briefing's
     # setting (`assistant.briefing_waits`) is hidden from persona_settings while the module is off and omitted while it is
     # on until it is set, and its other parts are a scheduled job and the brief feed item; Office and iPhone control are
@@ -123,6 +127,10 @@ SERVER = {
     "briefing": {},
     "office": {},
     "phone-extra": {},
+    "engines-extra": {},
+    # The weekly review's list and settings answer on the test hub (an empty list, the defaults); POST would start a
+    # review, which the gate leaves alone.
+    "weekly-review": {"routes": ["/api/v1/weekly-reviews", "/api/v1/weekly-review/settings"]},
 }
 
 # What the web app shows of a module (web/e2e/module-gate.mjs). An entry:
@@ -140,7 +148,7 @@ WEB = {
     "voice": {
         "entries": [
             {"name": "Settings › Extensions row", "hubs": ["test"], "page": "/settings?tab=extensions",
-             "ready": {"selector": "[data-extension-row]"}, "selector": "[data-extension-row='voice']",
+             "ready": {"text": r"Integrations & Extensions|^Extensions$"}, "selector": "[data-extension-row='voice'], [data-integration-id='voice']",
              "opens": {"url": r"voice"}},
             {"name": "composer voice button", "hubs": ["mock"], "page": "/", "ready": {"selector": "textarea"},
              "selector": "[data-testid='composer-voice']"},
@@ -154,7 +162,7 @@ WEB = {
             # archive (#13430), so existing conversations, reports and memory stay readable and none of the module's
             # write entries is on it. The same page a core-only build shows.
             {"name": "sidebar entry", "hubs": ["test", "mock"], "page": "/", "ready": {"selector": "a[href='/inbox']"},
-             "selector": "a[href='/health']", "opens": {"url": r"/health"},
+             "selector": "a[href='/health']", "sidebar": True, "opens": {"url": r"/health"},
              "off_stays": {"path": "/health",
                            "shows": [{"name": "the read-only line", "selector": "[data-testid='health-readonly-note']"},
                                      {"name": "reports", "selector": "[data-testid='health-readonly-reports']"},
@@ -167,14 +175,14 @@ WEB = {
     "github": {
         "entries": [
             {"name": "Settings › Connectors row", "hubs": ["test"], "page": "/settings?tab=connectors",
-             "ready": {"text": r"^Connectors$"}, "selector": "[data-connector-row='github']", "opens": {"url": r"github"}},
+             "ready": {"text": r"Integrations & Extensions|^Connectors$"}, "selector": "[data-connector-row='github'], [data-integration-id='github']", "opens": {"url": r"github"}},
         ],
         "chunks": [],
     },
     "imessage": {
         "entries": [
             {"name": "Settings › Extensions row", "hubs": ["test"], "page": "/settings?tab=extensions",
-             "ready": {"selector": "[data-extension-row]"}, "selector": "[data-extension-row='imessage']",
+             "ready": {"text": r"Integrations & Extensions|^Extensions$"}, "selector": "[data-extension-row='imessage'], [data-integration-id='imessage']",
              "opens": {"url": r"imessage"}},
         ],
         "chunks": [],
@@ -182,7 +190,7 @@ WEB = {
     "mail": {
         "entries": [
             {"name": "Settings › Connectors Mail group", "hubs": ["test"], "page": "/settings?tab=connectors",
-             "ready": {"text": r"^Connectors$"}, "selector": "[data-settings-group='mail']"},
+             "ready": {"text": r"Integrations & Extensions|^Connectors$"}, "selector": "[data-settings-group='mail'], [data-integration-id='mail']"},
             # A mail the hub already delivered (the mock hub's inbox). On, it opens the whole message with its replies.
             # Off, it stays (#13430, #15995): the Inbox's own route still answers with the text the hub stored, so the
             # page shows that and one line saying mail is off, and none of the controls that need the mail routes
@@ -201,7 +209,8 @@ WEB = {
                            {"name": "error where the mail should be", "text": r"HTTP 404|not set up"}],
              }},
         ],
-        "chunks": [],
+        "chunks": [r"/assets/(mail-code|FullMailBody|ComposeDialog|MailSettings)-[\w-]+\.js", r"/src/modules/mail/"],
+        "chunk_when_on": ["test", "mock"],
     },
     "screen-share": {
         "entries": [
@@ -217,13 +226,12 @@ WEB = {
     },
     "lark": {
         "entries": [
-            # the "Show messages on home" row in the Lark section (a hub with feature `lark`: the mock hub); the Messages
-            # page's own address answers like a removed page while off
+            # the Settings › Connectors › Lark shortcut row pointing to Settings › Messages (Messages itself is a
+            # first-class surface independent of module.lark)
             {"name": "Settings › Connectors › Lark row", "hubs": ["mock"], "page": "/settings?tab=connectors",
-             "ready": {"selector": "main"}, "text": r"^Show messages on home$",
-             "off_page": {"path": "/messages", "text": NOT_FOUND}},
+             "ready": {"selector": "main"}, "text": r"^Messages tab settings$"},
         ],
-        "chunks": [r"/assets/(lark-code|Messages|LarkHomeSwitch|lark-chats)-[\w-]+\.js", r"/src/modules/lark/"],
+        "chunks": [r"/assets/(lark-code|LarkHomeSwitch)-[\w-]+\.js", r"/src/modules/lark/"],
         "chunk_when_on": ["mock"],  # the row is the module's code, loaded when the section draws
     },
     "recording": {
@@ -231,9 +239,10 @@ WEB = {
             {"name": "Knowledge › Meetings recording", "hubs": ["test"], "page": "/kb/meetings",
              "ready": {"text": r"^Meetings$"}, "text": r"Module gate sample recording",
              "opens": {"selector": "main :text('A made-up sample line')"},
-             # Off, both stay (#13430, #15530): the default panel's read-only detail (RecordingReadOnlyDetail.tsx) shows
-             # what is stored and no control of the module's. The second is core-only-smoke's seeded meeting
-             # (KEPT_RECORDING: "Kept recording", with minutes). The controls are the module's English labels
+             # Off, all stored recordings stay (#13430, #15530, #15214): the default panel's read-only detail
+             # (RecordingReadOnlyDetail.tsx) shows what is stored and no control of the module's. The seeded meetings
+             # are core-only-smoke's KEPT_RECORDING ("Kept recording", with minutes and a photo) and KEPT_PENDING
+             # ("Kept recording, minutes pending", paused with module_off). The controls are the module's English labels
              # (web/src/i18n/locales/en: recording.rename, recording.minutes_make, recording.minutes_regenerate,
              # recording-handoff.title, recording.private_label, recording.asks_title).
              "off": {
@@ -243,20 +252,27 @@ WEB = {
                       "shows": [{"name": "its transcript", "selector": "main :text('A made-up sample line')"}]},
                      {"name": "a stored meeting with minutes", "text": r"^Kept recording$",
                       "shows": [{"name": "its minutes", "selector": "main :text('wombat checklist')"},
-                                {"name": "its transcript", "selector": "main :text('quokka transcript')"}]},
+                                {"name": "its transcript", "selector": "main :text('quokka transcript')"},
+                                {"name": "its photo caption", "selector": "main :text('Plan')"}]},
+                     {"name": "a stored meeting paused while off", "text": r"^Kept recording, minutes pending$",
+                      "shows": [{"name": "its transcript", "selector": "main :text('Its minutes were never written')"},
+                                {"name": "the paused note", "selector": "main [data-recording-paused='module_off']"}]},
                  ],
                  "hides": [{"name": "rename", "selector": "main button:has-text('Rename')"},
                            {"name": "make minutes", "selector": "main button:has-text('Make minutes')"},
                            {"name": "regenerate", "selector": "main button:has-text('Regenerate')"},
                            {"name": "hand to an Agent", "selector": "main button:has-text('Hand to Agent')"},
                            {"name": "private mark", "selector": "main :text('Private meeting')"},
-                           {"name": "questions asked in the meeting", "selector": "main :text('Questions in the meeting')"}],
+                           {"name": "questions asked in the meeting", "selector": "main :text('Questions in the meeting')"},
+                           {"name": "error retry", "selector": "main button:has-text('Retry')"}],
              }},
         ],
         "chunks": [r"/assets/RecordingDetail-[\w-]+\.js", r"/src/modules/recording/"],
         "chunk_when_on": ["test"],
     },
-    # briefing, phone-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
+    # briefing, phone-extra, engines-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
+    # execution-pools has none either: the web app shows pools on the execution_pools capability the manager announces
+    # only while the module is loaded, not on its module flag.
     # briefing and knowledge-ui change what the hub returns (a scheduled job, the knowledge history import); phone-extra
     # runs on the computers; volc is a hub-side speech extension. The gate prints a NOTE for each (a missing WEB row is
     # not a failure). A browser assertion would have nothing of the module to look at (#16243).
@@ -432,7 +448,9 @@ def core_only_phase(rep, ids, dist, shots, work, schemes):
         rows, _detail = smoke.kept_recordings(hub.base, hub.token, False, home)
         for what, ok, text in rows:
             rep.add(phase, "recording", what, ok, text)
-        seen = browser(rep, phase, hub.base, token, "test", ids, on, shots, work, schemes, phases=(phase,))
+        seen = browser(rep, phase, hub.base, token, "test", ids, on, shots, work, schemes, phases=(phase,),
+                       viewports=[{"name": "desktop", "width": 1440, "height": 900},
+                                  {"name": "mobile", "width": 390, "height": 844}])
     finally:
         if hub.proc is not None and hub.proc.poll() is None:
             try:
@@ -497,7 +515,7 @@ def kept_checks(rep, phase, hub, ids, on, kept, home):
                 json.dumps(detail)[:300])
 
 
-def browser(rep, phase, base, token, hub_kind, ids, on, shots, work, schemes, phases=("on", "off", "back-on")):
+def browser(rep, phase, base, token, hub_kind, ids, on, shots, work, schemes, phases=("on", "off", "back-on"), viewports=None):
     """phases: which phases this run has, so a kept item only the `on` phase makes (needs_on) is skipped in a run
     without one (the core-only gate has no `on` phase)."""
     modules = {id: WEB[id] for id in ids if id in WEB}
@@ -507,6 +525,7 @@ def browser(rep, phase, base, token, hub_kind, ids, on, shots, work, schemes, ph
     spec = {"base": base, "token": token, "phase": phase, "hub": hub_kind, "expect": {id: on[id] for id in modules},
             "modules": modules, "shots": str(shots), "out": str(work / f"browser-{phase}.json"), "schemes": schemes,
             "ignore_console": IGNORE_CONSOLE[hub_kind], "strict_before_hello": STRICT_BEFORE_HELLO[0],
+            "viewports": viewports,
             "mask_text": socket.gethostname(), "phases": list(phases)}
     path = work / f"spec-{phase}.json"
     path.write_text(json.dumps(spec))
@@ -552,6 +571,12 @@ def mock_phase(rep, phase, ids, flags, dist, shots, work, schemes, procs):
                 except subprocess.TimeoutExpired:
                     os.killpg(p.pid, signal.SIGKILL)
                     p.wait(5)
+
+
+def set_modules(container, disabled):
+    """Write the modules settings row that switches off exactly disabled ([]: every module on, opt-in ones included)."""
+    psql(container, "INSERT INTO settings (key, value) VALUES ('modules', '%s'::jsonb) ON CONFLICT (key) DO UPDATE "
+                    "SET value = EXCLUDED.value, updated_at = now()" % json.dumps(smoke.modules_row(disabled)))
 
 
 def main():
@@ -653,12 +678,13 @@ def main():
                         changed = smoke.files_changed(kept["files"], files)
                         rep.add("off", "recording", f"every file under recordings/ is unchanged after the off phase ({len(files)} files)",
                                 not changed, str(changed))
-                if disabled:
-                    psql(container, "INSERT INTO settings (key, value) VALUES ('modules', '%s'::jsonb) ON CONFLICT (key) DO UPDATE "
-                                    "SET value = EXCLUDED.value, updated_at = now()" % json.dumps({"disabled": disabled}))
-                else:
-                    psql(container, "DELETE FROM settings WHERE key = 'modules'")
+                set_modules(container, disabled)
             loaded = hub.start()
+            if phase == "on" and any(i in smoke.opt_in_ids() for i in ids):
+                # an opt-in module is off on a new hub: the enabled list turns it on (modapi.OptInModules)
+                hub.stop()
+                set_modules(container, [])
+                loaded = hub.start()
             row = psql(container, "SELECT value::text FROM settings WHERE key = 'modules'")
             print(f"{phase}: settings row modules = {row or '(none)'}; manager: modules: loaded {loaded}", flush=True)
             on = {id: not disabled for id in ids}

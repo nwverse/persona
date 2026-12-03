@@ -1,17 +1,18 @@
 {
+  "by_highlights": "推荐",
   "by_machine": "按机器",
   "by_repo": "按仓库",
   "by_project": "按项目",
   "by_state": "按状态",
   "by_todo": "按待办",
+  "seg_highlights": "推荐",
   "seg_todo": "待办",
   "seg_machine": "机器",
   "seg_repo": "仓库",
   "seg_project": "项目",
   "seg_state": "状态",
-  "state_muted": "已屏蔽",
   "source_feishu": "飞书群",
-  "source_terminal": "终端",
+  "source_terminal": "在标签页中",
   "source_desktop": "桌面端",
-  "open_feishu_topic": "在飞书里打开这个话题"
+  "open_feishu_topic": "在飞书中打开该话题"
 }

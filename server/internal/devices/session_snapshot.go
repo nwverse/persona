@@ -22,16 +22,18 @@ func (m *Machine) sessionsRevision() uint64 {
 // Only install its snapshot if neither the connection nor the list advanced.
 func (m *Machine) setInitialSessions(peer *rpc.Peer, revision uint64, list []proto.Session) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.peer != peer || m.sessionRevision != revision {
+		m.mu.Unlock()
 		return false
 	}
-	for i := range list {
-		list[i].MachineID = m.cfg.ID
-	}
+	m.takeRows(list)
+	_, fences := m.reconcileRouteLeasesLocked(list)
 	m.sessions = list
 	m.sessionsListed = true
 	m.lastSeen = time.Now().UTC()
+	m.mu.Unlock()
+	m.lanes.observeSessions(list)
+	m.sendRouteFences(fences)
 	return true
 }
 

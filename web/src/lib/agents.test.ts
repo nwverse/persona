@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { accountGroup, addSection, agentPath, arrangeSessions, assignSection, blockView, dateBucket, emptyPrefs, isDefaultView, mergeMessages, normalizePrefs, pendingOutgoing, providerLabel, providerMarkAgent, removeSection, resetView, setView, setupHints, toggleProvider, togglePin, totalUnread, viewOf, type AgentMessage, type AgentSession, type AgentSourceStatus, type Outgoing } from "./agents";
+import { accountAvatar, accountGroup, addSection, agentPath, arrangeSessions, assignSection, blockView, dateBucket, emptyPrefs, isDefaultView, mergeMessages, normalizePrefs, pendingOutgoing, providerLabel, providerMarkAgent, removeSection, resetView, setView, setupHints, toggleProvider, togglePin, totalUnread, viewOf, type AgentMessage, type AgentSession, type AgentSourceStatus, type Outgoing } from "./agents";
 import { agentLetter, markId } from "./agent-kind";
 
 const s = (id: string, provider: string, rank: number, unread = 0, title = id): AgentSession => ({ id, source: "lark-bridge", sessionKey: id, provider, title, canSend: true, unreadCount: unread, rankTimeMs: rank });
@@ -194,10 +194,25 @@ describe("account groups (#16248)", () => {
 
   it("draws a provider with its product's bundled mark, else its label's letter, never Claude Code's for an unknown one", () => {
     const mark = (p: string) => markId(providerMarkAgent(p));
-    expect(["grok_bot", "dots", "claude_duet", "gemini_tasks"].map(mark)).toEqual(["grok", "codex", "claude", "gemini"]);
-    for (const [p, letter] of [["muse", "M"], ["muse2api", "M"], ["cue", "C"], ["groq", "G"], ["some_new_bot", "S"]]) {
+    expect(["claude_duet", "gemini_tasks"].map(mark)).toEqual(["claude", "gemini"]);
+    for (const [p, letter] of [["grok_bot", "G"], ["dots", "D"], ["muse", "M"], ["muse2api", "M"], ["cue", "C"], ["groq", "G"], ["some_new_bot", "S"]]) {
       expect(mark(p)).not.toMatch(/^(claude|codex|opencode|pi|gemini|cursor|trae|grok|agy|dsh|kimi|copilot)$/);
       expect(agentLetter(providerMarkAgent(p))).toBe(letter);
     }
+  });
+
+  it("picks an account's hub-proxied avatar, falling back to a loaded session's avatar (main first)", () => {
+    const withAvatar: AgentSourceStatus[] = [
+      { source: "pac", enabled: true, accounts: [{ accountId: "acct-grok", provider: "grok_bot", displayName: "Grok Bot · example", hasAvatar: true, avatarVersion: "v1" }] },
+      { source: "pac", enabled: true, accounts: [{ accountId: "acct-legacy", provider: "grok_bot", displayName: "Grok Bot" }] },
+    ];
+    const sessions = [
+      { id: "pac:side", accountId: "acct-legacy", kind: "side", hasAvatar: true, avatarVersion: "s1" },
+      { id: "pac:main", accountId: "acct-legacy", kind: "main", hasAvatar: true, avatarVersion: "m1" },
+      { id: "pac:plain", accountId: "acct-none", kind: "main", hasAvatar: false },
+    ];
+    expect(accountAvatar("acct-grok", withAvatar, sessions)).toEqual({ kind: "account", source: "pac", accountId: "acct-grok", avatarVersion: "v1" });
+    expect(accountAvatar("acct-legacy", withAvatar, sessions)).toEqual({ kind: "session", id: "pac:main", avatarVersion: "m1" });
+    expect(accountAvatar("acct-none", withAvatar, sessions)).toBeNull();
   });
 });

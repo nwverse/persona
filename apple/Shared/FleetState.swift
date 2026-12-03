@@ -76,6 +76,8 @@ nonisolated struct FleetState: Codable, Hashable, Sendable {
         var detail = ""
         /// The interaction Allow / Deny / Approve resolve.
         var interaction: String?
+        /// The exact interaction occurrence those buttons drew; absent from an older hub.
+        var interactionCreatedAt: String?
         var since: Double?
         /// A working item whose turn ended while its background work runs (#2935): `detail` says what runs
         /// ("parity-audit · Verify · 169/185"), and `since` is when its workflow started (#3433). Absent from older hubs.
@@ -114,14 +116,15 @@ nonisolated struct FleetState: Codable, Hashable, Sendable {
             }
         }
 
-        init(id: String, title: String, place: String = "", kind: Kind, detail: String = "", interaction: String? = nil, since: Double? = nil,
-             background: Bool = false, progress: Progress? = nil) {
+        init(id: String, title: String, place: String = "", kind: Kind, detail: String = "", interaction: String? = nil,
+             interactionCreatedAt: String? = nil, since: Double? = nil, background: Bool = false, progress: Progress? = nil) {
             self.id = id
             self.title = title
             self.place = place
             self.kind = kind
             self.detail = detail
             self.interaction = interaction
+            self.interactionCreatedAt = interactionCreatedAt
             self.since = since
             self.background = background
             self.progress = progress
@@ -135,6 +138,7 @@ nonisolated struct FleetState: Codable, Hashable, Sendable {
             kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .screen
             detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
             interaction = try c.decodeIfPresent(String.self, forKey: .interaction)
+            interactionCreatedAt = try c.decodeIfPresent(String.self, forKey: .interactionCreatedAt)
             since = try c.decodeIfPresent(Double.self, forKey: .since)
             background = (try? c.decodeIfPresent(Bool.self, forKey: .background)) ?? false
             // A bar this app cannot read (a newer hub's shape) drops only the bar.
@@ -197,7 +201,10 @@ nonisolated struct FleetState: Codable, Hashable, Sendable {
         if !details {
             // Without names a request reads "A permission request is waiting": no Allow / Deny for something nobody can
             // tell apart, only a tap into the app (#12982, as the hub's forDevice).
-            for i in s.items.indices where s.items[i].kind == .permission || s.items[i].kind == .plan { s.items[i].interaction = nil }
+            for i in s.items.indices where s.items[i].kind == .permission || s.items[i].kind == .plan {
+                s.items[i].interaction = nil
+                s.items[i].interactionCreatedAt = nil
+            }
         }
         if let look { s.look = look }
         (s.left, s.right) = island.sides
@@ -287,7 +294,7 @@ nonisolated enum FleetText {
 
     static func more(_ n: Int) -> String { interfaceText("+\(n) [Fleet State 9ec1cc]") }
 
-    /// 980 / 1.2k / 12k / 4.2M / 42M: numbers that fit beside the camera.
+    /// 980 / 1.2k / 12k / 4.2M / 42M: request counts that fit beside the camera (token counts are `TokenFormat.count`).
     static func short(_ n: Int) -> String {
         func scaled(_ v: Double, _ unit: String) -> String {
             v < 10 ? String(format: "%.1f", v).replacingOccurrences(of: ".0", with: "") + unit : "\(Int(v.rounded()))" + unit
@@ -307,8 +314,8 @@ nonisolated enum FleetText {
     /// The words for a number on the expanded island / lock screen.
     static func stat(_ cell: IslandCell) -> String? {
         switch cell {
-        case let .tpm(n): interfaceText(LocalizedStringResource("\(short(n))/min", comment: "Tokens per minute"))
-        case let .tokens(n): interfaceText(LocalizedStringResource("\(short(n)) today", comment: "Tokens today"))
+        case let .tpm(n): interfaceText(LocalizedStringResource("\(TokenFormat.count(n))/min", comment: "Tokens per minute"))
+        case let .tokens(n): interfaceText(LocalizedStringResource("\(TokenFormat.count(n)) today", comment: "Tokens today"))
         case let .requests(n): interfaceText(LocalizedStringResource("\(short(n)) reqs today", comment: "Requests today"))
         case let .assistant(on): on ? interfaceText("Assistant replying") : interfaceText("Assistant idle")
         // Load per core, as Machines writes it ("Load 1.4 per core"); a chosen machine's name stands for "Load".

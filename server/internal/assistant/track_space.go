@@ -58,11 +58,12 @@ func (s *Service) trackSpaceNode(machine string) bool {
 }
 
 // spaceClaudeMD is the baseline of track e's instructions on machine here (prompts/assistant/space_claude_md.md); the
-// node follows it with the track's SPACE.md.
-func (s *Service) spaceClaudeMD(ctx context.Context, here string, e trackEntry) string {
+// node follows it with the track's SPACE.md. workGuide: the form that points to the native persona-work skill, which
+// the node uses once that skill is in the track's directory (prepareSpaceIf's work_guide_md).
+func (s *Service) spaceClaudeMD(ctx context.Context, here string, e trackEntry, workGuide bool) string {
 	hello := s.hello(ctx)
 	d := prompts.AssistantSpaceClaudeMD{Owner: strings.TrimSpace(hello.Owner), Title: oneLine(e.Title), DirName: e.DirName,
-		Notes: s.notes(ctx), Language: answerLanguage(hello.Locale)}
+		Notes: s.notes(ctx), Language: answerLanguage(hello.Locale), WorkGuide: workGuide}
 	if d.Title == "" {
 		d.Title = e.Slug
 	}
@@ -89,7 +90,7 @@ func (s *Service) initialSpaceMD(ctx context.Context, e trackEntry) string {
 func (s *Service) prepareTrackSoon(slug string) {
 	ctx := s.runCtx()
 	machine := s.settings(ctx).MachineID
-	if machine == "" || s.isWorkMachine(machine) || !s.trackSpaceNode(machine) {
+	if machine == "" || !s.trackSpaceNode(machine) {
 		return
 	}
 	if _, ok := s.spaceTrack(ctx, slug); !ok {

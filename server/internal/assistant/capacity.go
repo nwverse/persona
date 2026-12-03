@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,17 +31,67 @@ func (s *Service) capacitySnapshot(ctx context.Context) proto.CapacitySnapshot {
 
 // launcherProvider maps a launcher on a machine to the upstream provider id its pooled accounts are listed under
 // (proto.ProviderCapacity.Provider, the "claude" / "codex" vocabulary). The health record already names the agent
-// the check ran there, and a Persona-managed launcher names its agent too; "" when unknown.
+// the check ran there, a Persona-managed launcher names its agent (and a non-API channel alias or managed launcher
+// carrying a BaseURL defaults via ManagedLauncher.AgentType to "claude", while an opaque entry with neither Agent nor
+// BaseURL stays unknown), and so does the machine's rc-file or companion launcher as the hub last saw it (no node is
+// asked; #17011: the built-in agy launcher is only there). A launcher that names no agent but is called after one
+// (codex, agy, claude…) or carries a custom ANTHROPIC_BASE_URL in launchers.zshrc (BaseURL) runs that agent. "" when unknown.
 func (s *Service) launcherProvider(ctx context.Context, machine, launcher string) string {
 	if r, ok := s.launcherHealth(ctx, machine, launcher); ok && r.Agent != "" {
 		return r.Agent
 	}
 	for _, l := range s.storedLaunchers(ctx) {
-		if l.Name == launcher && l.Agent != "" {
+		if l.Name != launcher {
+			continue
+		}
+		if l.Agent != "" {
 			return l.Agent
+		}
+		if l.Kind != "api" && (l.channelAlias != "" || strings.TrimSpace(l.BaseURL) != "") {
+			return l.AgentType()
+		}
+	}
+	seen, _ := s.zshrcLaunchersLastSeen(ctx)
+	if l, ok := launcherInSnapshot(seen, machine, launcher); ok {
+		if agent := namedAgent(l.Name, l.Agent); agent != "" {
+			return agent
+		}
+		if l.Name == "claude" || strings.TrimSpace(l.BaseURL) != "" {
+			return "claude"
 		}
 	}
 	return ""
+}
+
+// launcherBaseURL returns the launcher's configured gateway address from managed launchers or the machine's
+// last-seen rc-file/PATH launchers (where ANTHROPIC_BASE_URL populates BaseURL), or "" when none is set.
+func (s *Service) launcherBaseURL(ctx context.Context, machine, launcher string) string {
+	for _, l := range s.storedLaunchers(ctx) {
+		if l.Name == launcher {
+			if u := strings.TrimSpace(l.BaseURL); u != "" {
+				return u
+			}
+			break
+		}
+	}
+	seen, _ := s.zshrcLaunchersLastSeen(ctx)
+	if l, ok := launcherInSnapshot(seen, machine, launcher); ok {
+		if u := strings.TrimSpace(l.BaseURL); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+// normalGatewayEndpoint normalizes a gateway base URL for matching across managed launchers, execution channels,
+// launchers.zshrc ANTHROPIC_BASE_URL entries, and usage gateway sources.
+func normalGatewayEndpoint(u string) string {
+	return strings.ToLower(proto.MessagesBaseURL(proto.APIBaseURL(u, "responses")))
+}
+
+// namedAgent is the agent a launcher runs: its own agent field, else the agent it is named after.
+func namedAgent(name, agent string) string {
+	return viewAgent(LauncherView{Name: name, Agent: agent})
 }
 
 // capacityNote is a sentence about the provider's pool when it is freshly known to be saturated: "" with no data,

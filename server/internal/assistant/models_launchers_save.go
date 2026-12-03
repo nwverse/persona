@@ -63,7 +63,9 @@ type launcherInput struct {
 	TimeoutMS     *int                   `json:"timeout_ms"`
 	CompactWindow *int                   `json:"compact_window"`
 	MaxContext    *int                   `json:"max_context"`
-	Effort        *string                `json:"effort"`
+	// DisableOneMillionSuffix opts out of the node's automatic "[1m]" marker for a relay whose catalog uses bare IDs.
+	DisableOneMillionSuffix *bool   `json:"disable_one_million_suffix"`
+	Effort                  *string `json:"effort"`
 	// ViaMachine (kind api): the computer that sends its requests (models_via.go); nil keeps it, "" this manager.
 	ViaMachine *string `json:"via_machine"`
 
@@ -282,6 +284,9 @@ func (in launcherInput) applyProvider(s *storedLauncher) {
 	num(&s.TimeoutMS, in.TimeoutMS)
 	num(&s.CompactWindow, in.CompactWindow)
 	num(&s.MaxContext, in.MaxContext)
+	if in.DisableOneMillionSuffix != nil {
+		s.DisableOneMillionSuffix = *in.DisableOneMillionSuffix
+	}
 	if in.SubagentForce != nil {
 		s.SubagentForce = *in.SubagentForce
 	}
@@ -454,6 +459,9 @@ func (s *Service) saveLauncher(ctx context.Context, in launcherInput, old *store
 			return storedLauncher{}, i18n.Err("assistant-models_launchers.err_not_managed")
 		}
 		old = &list[i]
+		if old.channelAlias != "" {
+			return storedLauncher{}, errChannelAlias(*old)
+		}
 		if old.API == "chat" && in.API != "chat" {
 			return storedLauncher{}, errChatProtocolChange
 		}
@@ -650,7 +658,7 @@ func (s *Service) storeManagedWithKeys(ctx context.Context, list []storedLaunche
 			return errNoSettingsBatch
 		}
 		writes := maps.Clone(more)
-		writes[launchersManagedKey] = list
+		writes[launchersManagedKey] = persistedLaunchers(list)
 		if !slices.Equal(old, keys) {
 			writes[launchersMachineKeysKey] = keys
 		}
@@ -663,10 +671,12 @@ func (s *Service) storeManagedWithKeys(ctx context.Context, list []storedLaunche
 				return err
 			}
 		}
-		if err := s.putSetting(ctx, launchersManagedKey, list); err != nil {
+		if err := s.putSetting(ctx, launchersManagedKey, persistedLaunchers(list)); err != nil {
 			return err
 		}
 	}
+	s.invalidateLauncherListCache("")
+	s.retainLauncherSecrets(ctx, list, keys) // a key that changed or went is not kept any more (launcher_secrets.go)
 	if publicationErr != nil {
 		s.logf("launchers: saved providers; node publication deferred: %v", publicationErr)
 		return nil

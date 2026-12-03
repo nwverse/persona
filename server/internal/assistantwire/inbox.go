@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The inbox (docs/assistant/inbox.md) is the manager's: the items and their state (admission, triage, events, mutes, done,
@@ -25,6 +26,7 @@ var InboxRoutes = []string{
 	"GET /api/v1/inbox/done",
 	"GET /api/v1/inbox/done/days",
 	"GET /api/v1/inbox/{id}",
+	"GET /api/v1/inbox/{id}/senders",
 	"POST /api/v1/inbox/{id}/done",
 	"POST /api/v1/inbox/{id}/draft",
 	"POST /api/v1/inbox/{id}/reply",
@@ -94,13 +96,28 @@ const (
 
 // The manager asks the extension manager about the inbox's sources (AppInbox).
 const (
-	// InboxCollect: {round} → {}: collect now (a pull to refresh): the extension manager reads the sources and hands
-	// them over (MethodInboxCollected) before it answers.
+	// InboxCollect: InboxCollectRequest → {}: collect now (a pull to refresh), or replay only explicit Lark messages.
+	// The extension manager hands the result over (MethodInboxCollected) before it answers.
 	InboxCollect = "inbox.collect"
 	// InboxKick: {} → {}: a round soon (the triage got through a round with more to sort).
 	InboxKick = "inbox.kick"
 	// InboxConfigMethod: {} → InboxConfig.
 	InboxConfigMethod = "inbox.config"
+	// InboxMessagePolicy: {} → {sender_identity: true}. Preflight before using a
+	// sender override, so an older extension manager cannot silently ignore it.
+	InboxMessagePolicy = "inbox.message_policy"
+	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
+	// of a chat's display name for outbound approval cards.
+	InboxChatTitle = "inbox.chat_title"
+	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
+	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
+	InboxThreadPage = "inbox.thread_page"
+	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
+	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
+	InboxOutboundPrepare = "inbox.outbound_prepare"
+	// InboxOutboundSend: InboxOutboundSendParams → InboxOutboundSendResult:
+	// dispatch an approved outbound send to a single explicitly chosen connector and option.
+	InboxOutboundSend = "inbox.outbound_send"
 	// InboxMailBody: InboxMailRef → InboxMailMessage: a mail read in full (peeked: it stays unread).
 	InboxMailBody = "inbox.mail_body"
 	// InboxMailFlags: InboxMailFlagsAsk → InboxMailFlags: which of a mailbox's mails are still there, read or not (a mail
@@ -124,6 +141,28 @@ const (
 	InboxGroupAppend = "inbox.group_append"
 )
 
+// InboxCollectRequest keeps an explicit Lark recovery separate from a full
+// refresh: a malformed or failed replay must never fall back to reading history.
+type InboxCollectRequest struct {
+	Round      string           `json:"round,omitempty"`
+	LarkReplay *InboxLarkReplay `json:"lark_replay,omitempty"`
+}
+
+// InboxReplayChatID identifies the source chat selected for recovery.
+type InboxReplayChatID string
+
+// InboxReplayMessageIDs holds the exact source messages selected for recovery.
+type InboxReplayMessageIDs []string
+
+// InboxLarkReplay selects source records, not client-supplied message bodies.
+// Search is bounded to one chat, one hour and ten exact message IDs.
+type InboxLarkReplay struct {
+	ChatID     InboxReplayChatID     `json:"chat_id"`
+	Start      string                `json:"start"`
+	End        string                `json:"end"`
+	MessageIDs InboxReplayMessageIDs `json:"message_ids"`
+}
+
 // TranslateLanguages are the languages translated into (BCP 47, as the apps' language detection names them; a
 // device's translation targets are among them), with their names for the model.
 var TranslateLanguages = map[string]string{
@@ -135,7 +174,109 @@ var TranslateLanguages = map[string]string{
 // lost, the bus dropping or the manager restarting): nothing was sent again. The extension manager keeps the send ids
 // (sent_messages) for good.
 type InboxSent struct {
-	Already bool `json:"already,omitempty"`
+	Already    bool   `json:"already,omitempty"`
+	MessageRef string `json:"message_ref,omitempty"`
+}
+
+// InboxChatTitleParams requests a connector's read-only display name for Target.
+type InboxChatTitleParams struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+// InboxChatTitleResult carries the resolved display name, or empty when unknown.
+type InboxChatTitleResult struct {
+	Title string `json:"title,omitempty"`
+}
+
+// InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
+// key them. Limit is at most connectorwire.ThreadMost; 0 asks for that many.
+type InboxThreadPageParams struct {
+	Source string `json:"source"`
+	Thread string `json:"thread"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// InboxOutboundPrepareParams asks the extension manager to prepare outbound
+// sender options across enabled CapOutboundSend connectors before showing an
+// outbound approval card or sender picker.
+type InboxOutboundPrepareParams struct {
+	Connector       string                          `json:"connector,omitempty"`
+	Channel         string                          `json:"channel"`
+	Target          string                          `json:"target"`
+	Text            string                          `json:"text"`
+	Mentions        []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	DefaultIdentity connectorwire.OutboundIdentity  `json:"default_identity,omitempty"`
+	ReplyTo         string                          `json:"reply_to,omitempty"`
+	ReplyInThread   bool                            `json:"reply_in_thread,omitempty"`
+	SourceAccount   string                          `json:"source_account,omitempty"`
+}
+
+// InboxOutboundOption is one connector-qualified, sanitized sender option
+// returned by InboxOutboundPrepare. DispatchTarget is server-internal metadata
+// binding the option to the exact target that prepared it (either the original
+// target or a phase-2 canonical_target) and must never be trusted from clients.
+type InboxOutboundOption struct {
+	Key               proto.SenderKey                 `json:"key"`
+	Connector         string                          `json:"connector"`
+	OptionKey         string                          `json:"option_key"`
+	Label             string                          `json:"label"`
+	Detail            string                          `json:"detail,omitempty"`
+	Identity          connectorwire.OutboundIdentity  `json:"identity"`
+	ChatScope         connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
+	DispatchTarget    string                          `json:"dispatch_target,omitempty"`
+	ResolvedTarget    string                          `json:"resolved_target,omitempty"`
+	ResolvedName      string                          `json:"resolved_name,omitempty"`
+	Disabled          bool                            `json:"disabled,omitempty"`
+	UnavailableReason string                          `json:"unavailable_reason,omitempty"`
+	Hint              string                          `json:"hint,omitempty"`
+}
+
+// InboxOutboundPrepareResult is the deterministically ordered list of sender
+// options aggregated across enabled CapOutboundSend connectors, plus an
+// optional sanitized preview of the replied-to message verified in phase 1,
+// all phase-1 sanitized canonical target aliases (so visibility checks remain
+// fail-closed even when phase 2 is skipped or fails), and whether any enabled
+// connector declared CapOutboundSend for the prepare request.
+type InboxOutboundPrepareResult struct {
+	Options            []InboxOutboundOption `json:"options,omitempty"`
+	ReplyPreview       string                `json:"reply_preview,omitempty"`
+	CanonicalTargets   []string              `json:"canonical_targets,omitempty"`
+	HasCapOutboundSend bool                  `json:"has_cap_outbound_send,omitempty"`
+}
+
+// InboxSendersResponse is the strongly-typed response for
+// GET /api/v1/inbox/{id}/senders: the sanitized outbound sender choices for an
+// IM inbox item (empty for non-IM or non-replyable items) and the server-chosen
+// default sender key, if any.
+type InboxSendersResponse struct {
+	Options       []proto.SenderOption `json:"options"`
+	DefaultSender proto.SenderKey      `json:"default_sender,omitempty"`
+}
+
+// InboxOutboundSendParams dispatches an owner-approved outbound message to a
+// single connector and sender option.
+type InboxOutboundSendParams struct {
+	Connector      string                          `json:"connector"`
+	OptionKey      string                          `json:"option_key"`
+	RequestKey     string                          `json:"request_key"`
+	Channel        string                          `json:"channel"`
+	Target         string                          `json:"target"`
+	ResolvedTarget string                          `json:"resolved_target,omitempty"`
+	Text           string                          `json:"text"`
+	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	ReplyTo        string                          `json:"reply_to,omitempty"`
+	ReplyInThread  bool                            `json:"reply_in_thread,omitempty"`
+}
+
+// InboxOutboundSendResult carries the single-channel delivery outcome and
+// recall settlement metadata returned by the chosen connector.
+type InboxOutboundSendResult struct {
+	Outcome      connectorwire.OutboundOutcome `json:"outcome"`
+	MessageRef   string                        `json:"message_ref,omitempty"`
+	RecallAction string                        `json:"recall_action,omitempty"`
+	Target       map[string]string             `json:"target,omitempty"`
+	Reason       string                        `json:"reason,omitempty"`
 }
 
 // Error codes of the inbox on the bus.
@@ -166,7 +307,8 @@ const (
 	CodeInboxSourceSignedOut = "inbox_source_signed_out"
 	// CodeInboxSendDenied: the source refused the send: a missing permission, or the chat or message is gone or closed
 	// to the sender.
-	CodeInboxSendDenied = "inbox_send_denied"
+	CodeInboxSendDenied   = "inbox_send_denied"
+	CodeInboxBotNotInChat = "inbox_bot_not_in_chat"
 	// CodeInboxSendRateLimited: the source is rate limited; data.retry_after is how many seconds, when it said.
 	CodeInboxSendRateLimited = "inbox_send_rate_limited"
 	// CodeInboxSendFailed: the source answered with another error.
@@ -198,6 +340,9 @@ const (
 // comes with the next round that goes, merged in (a thread, an event, a mail as last read; what left a source's window
 // meanwhile stays, within bounds).
 type InboxRound struct {
+	// Replay is an exact-message recovery, not a full source inventory or a
+	// request to sweep unrelated Inbox state and background work.
+	Replay bool `json:"replay,omitempty"`
 	// Epoch names the extension manager's run and Seq orders its rounds in it: one older than a round applied is not
 	// applied.
 	Epoch   string        `json:"epoch,omitempty"`
@@ -206,6 +351,8 @@ type InboxRound struct {
 	Sources []InboxSource `json:"sources"`
 	// Mail is the mail accounts read (nil: mail was not read this round, or the accounts could not be listed).
 	Mail *InboxMailRead `json:"mail,omitempty"`
+	// MailReadError is a failed account inventory, independent of any held pages.
+	MailReadError connectorwire.SyncReadCode `json:"mail_read_error,omitempty"`
 	// Names are the connectors the extension manager has now, by id (a source that is gone keeps no held-back count;
 	// mutes are listed with these names).
 	Names map[string]string `json:"names,omitempty"`
@@ -270,7 +417,17 @@ type InboxMailFailed struct {
 	ID        string `json:"id"`
 	Email     string `json:"email"`
 	ReadError string `json:"read_error"`
+	// Notice is the durable grace-round result. Absent when sent by an older manager.
+	Notice MailReadNotice `json:"notice,omitempty"`
 }
+
+// MailReadNotice is whether a failed account has passed the Inbox read-error grace rounds.
+type MailReadNotice string
+
+const (
+	MailReadPending MailReadNotice = "pending"
+	MailReadVisible MailReadNotice = "visible"
+)
 
 // InboxMailAccount is one mail account and its latest messages.
 type InboxMailAccount struct {

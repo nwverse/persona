@@ -92,10 +92,21 @@ describe("seen to-dos (#5707)", () => {
     await render(["todo_seen"]);
     const gotIt = section("just_done")!.querySelector<HTMLButtonElement>("[data-testid=todo-seen]")!;
     expect(gotIt.textContent).toBe(t("todos.seen"));
+    const finish = api.getMockImplementation()!;
+    let release!: () => void;
+    const held = new Promise<void>((done) => { release = done; });
+    api.mockImplementation(async (path, init) => {
+      if (path.endsWith("/seen")) await held;
+      return finish(path, init);
+    });
+    const said = () => (document.body.textContent ?? "").split(t("todos.seen_moved")).length;
+    const beforeClick = said();
     await act(async () => gotIt.click());
+    expect(said()).toBe(beforeClick);
     // moved before the hub's answer is in
     expect(section("just_done")).toBeNull();
     expect(section("done")?.getAttribute("data-todos")).toBe("1");
+    await act(async () => release());
     await flush();
     expect(seenCalls("PUT")).toHaveLength(1);
     expect(getState().todos.find((x) => x.id === "notes")?.seen_at).toBeTruthy();
@@ -109,17 +120,17 @@ describe("seen to-dos (#5707)", () => {
     expect(section("just_done")?.querySelector("[data-testid=todo-triage-row][data-id=notes]")).not.toBeNull();
   });
 
-  it("draws Got it at the end of the status line, adding no line, and its press never opens the to-do (#6578)", async () => {
-    const row = () => section("just_done")?.querySelector<HTMLElement>("[data-testid=todo-triage-row][data-id=notes] > [role=button]");
-    const lines = () => row()!.querySelector("[data-testid=todo-status-line]")!.parentElement!.children.length;
+  it("draws Got it at the end of the row's second line, adding no line, and its press never opens the to-do (#6578)", async () => {
+    const row = () => section("just_done")?.querySelector<HTMLElement>("[data-testid=todo-triage-row][data-id=notes] > [data-todo]");
+    const lines = () => row()!.querySelector("[data-testid=todo-row-line2]")!.parentElement!.children.length;
     await render(["locale"]);
     const without = lines();
     await act(async () => root.unmount());
     root = createRoot(host);
     await render(["todo_seen"]);
     const gotIt = row()!.querySelector<HTMLButtonElement>("[data-testid=todo-seen]")!;
-    const line = row()!.querySelector("[data-testid=todo-status-line]")!;
-    expect(gotIt.closest("[data-testid=todo-status-line]")).toBe(line);
+    const line = row()!.querySelector("[data-testid=todo-row-line2]")!;
+    expect(gotIt.closest("[data-testid=todo-row-line2]")).toBe(line);
     expect(line.lastElementChild?.contains(gotIt)).toBe(true);
     expect(line.textContent).toContain(t("todos.seen"));
     expect(lines()).toBe(without);
@@ -132,7 +143,7 @@ describe("seen to-dos (#5707)", () => {
     expect(location.search).toBe("");
     expect(section("done")?.getAttribute("data-todos")).toBe("1");
     // the row under it does open a to-do on a click
-    await act(async () => section("other")!.querySelector<HTMLElement>("[data-id=nas] > [role=button]")!.click());
+    await act(async () => section("other")!.querySelector<HTMLElement>("[data-id=nas] [data-testid=todo-row-open]")!.click());
     expect(location.search).toBe("?id=nas");
     history.replaceState(null, "", "/");
   });
@@ -143,10 +154,13 @@ describe("seen to-dos (#5707)", () => {
       return {};
     });
     await render(["todo_seen"]);
+    const confirmations = () => (document.body.textContent ?? "").split(t("todos.seen_moved")).length;
+    const beforeClick = confirmations();
     await act(async () => section("just_done")!.querySelector<HTMLButtonElement>("[data-testid=todo-seen]")!.click());
     await flush();
     expect(section("just_done")?.querySelector("[data-id=notes]")).not.toBeNull();
     expect(document.body.textContent).toContain("hub unavailable");
+    expect(confirmations()).toBe(beforeClick);
   });
 
   it("opening a Just finished to-do and leaving it marks it seen, quietly", async () => {

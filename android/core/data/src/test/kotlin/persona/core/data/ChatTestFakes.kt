@@ -52,6 +52,7 @@ internal class FakeChatTransport : ChatTransport {
     var outcome = ResolveOutcome()
     var goneStatus: String? = null
     var fullItemId: String? = null
+    var branchFetch: (suspend (SessionKey, String) -> ConversationBranch)? = null
     override suspend fun machines() = machineList
     override suspend fun sessions() = listFetch?.invoke() ?: list
     override suspend fun items(session: SessionKey, query: ItemsQuery) = fetch(query)
@@ -73,6 +74,8 @@ internal class FakeChatTransport : ChatTransport {
         fullItemId = itemId
         return Item(itemId)
     }
+    override suspend fun branch(session: SessionKey, branchId: String): ConversationBranch =
+        branchFetch?.invoke(session, branchId) ?: ConversationBranch(branchId = branchId)
 }
 
 /** The outbox's disk, in memory: it outlives the sender, as the app's database outlives a relaunch. */
@@ -101,17 +104,30 @@ internal class MemoryOutboxStore : OutboxStore {
     val transitions = mutableListOf<Pair<OutboxState, OutboxState>>()
     fun state(id: String) = entries.value.single { it.clientMessageId == id }.state
     override suspend fun enqueue(entry: OutboxEntry) { entries.value += entry }
+    override suspend fun persistAgentHandOffDelivery(entry: OutboxEntry): OutboxEntry {
+        val delivered = super.persistAgentHandOffDelivery(entry)
+        entries.value = entries.value.map {
+            if (it.clientMessageId == entry.clientMessageId) it.copyForDelivery(agentHandOff = delivered.agentHandOff) else it
+        }
+        return delivered
+    }
     override suspend fun transition(id: String, from: Set<OutboxState>, to: OutboxState, error: String?): Boolean {
         val old = entries.value.single { it.clientMessageId == id }
         if (old.state !in from) return false
         transitions += old.state to to
-        entries.value = entries.value.map { if (it == old) it.copyForDelivery(state = to, error = error) else it }
+        // As the database: every transition but the one that records a refusal's words clears them.
+        entries.value = entries.value.map { if (it == old) it.copyForDelivery(state = to, error = error, reason = null) else it }
         return true
     }
     override suspend fun transition(id: String, from: Set<OutboxState>, to: OutboxState, error: String?, opId: String): Boolean =
         transition(id, from, to, error).also { moved ->
             if (moved) entries.value = entries.value.map { if (it.clientMessageId == id) it.copyForDelivery(opId = opId) else it }
         }
+    override suspend fun transition(
+        id: String, from: Set<OutboxState>, to: OutboxState, error: String?, opId: String?, reason: String?,
+    ): Boolean = (if (opId == null) transition(id, from, to, error) else transition(id, from, to, error, opId)).also { moved ->
+        if (moved) entries.value = entries.value.map { if (it.clientMessageId == id) it.copyForDelivery(reason = reason) else it }
+    }
     override suspend fun recoverInterrupted() {
         entries.value = entries.value.map { if (it.state == OutboxState.Sending) it.copyForDelivery(state = OutboxState.Unknown) else it }
     }

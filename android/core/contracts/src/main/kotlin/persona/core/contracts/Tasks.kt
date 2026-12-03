@@ -15,6 +15,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import persona.core.contracts.generated.TodoDecisionOption
+import persona.core.contracts.generated.TodoCounts
+import persona.core.contracts.generated.TodoSummary
+import persona.core.contracts.generated.TodoWait
 
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"): the plans the
 // assistant hands the user, the todos that are tasks, and the items the hub inserts into a conversation (its feed).
@@ -42,10 +46,15 @@ data class PlanTask(
     val tier: String? = null,
     /** The hub-owned brief Start confirms; decoded for the card, never sent back by PlanTaskSerializer. */
     val brief: TaskBrief? = null,
+    val queue: TaskStartQueue? = null,
 ) {
+    val placementWait get() = queue?.takeIf { it.key == "pending_placement" }?.reason?.takeIf(String::isNotBlank)
     /** The directory's last part: how the user names a project. */
-    val project get() = cwd.trimEnd('/').substringAfterLast('/')
+    val project get() = compactFolderName(cwd)
 }
+
+@Serializable
+data class TaskStartQueue(val key: String? = null, val reason: String = "")
 
 @KeepGeneratedSerializer
 @Serializable(with = TaskPlanSerializer::class)
@@ -73,10 +82,12 @@ data class FeedItem(
     val id: String,
     val conversation: String = "",
     @WireTime val at: String? = null,
-    @WireEnum("plan", "task", "answered", "receipt", "review", "report", "routed", "today", "brief", "message", "view", "notice", "unknown")
+    @WireEnum("plan", "task", "answered", "receipt", "review", "report", "routed", "today", "brief", "message", "view", "notice", "conclusion", "unknown")
     val kind: String = "unknown",
     val ref: String? = null,
     val body: JsonElement? = null,
+    /** Anchor transcript item id when projected alongside branch history (#18238); absent on older hubs. */
+    @SerialName("after_item_id") val afterItemId: String? = null,
 ) {
     /** A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced. */
     val plan: TaskPlan? get() = ((body as? JsonObject)?.get("plan"))?.let { runCatching { Json.decodeFromJsonElement<TaskPlan>(it) }.getOrNull() }
@@ -87,9 +98,9 @@ data class FeedItem(
 
     /**
      * `message`: the reply went out — from this card or from the inbox, on any device (the hub records it on the
-     * card, #1519): when, and what it said (a card sent before the hub recorded it: its draft). Null while not sent.
+     * card, #1519): when, and the recorded text if available. Null while not sent.
      */
-    val sent: SentReply? get() = field("sent_at")?.let { SentReply(it, field("sent")?.takeIf(String::isNotEmpty) ?: field("draft").orEmpty()) }
+    val sent: SentReply? get() = field("sent_at")?.let { SentReply(it, field("sent").orEmpty()) }
 
     /**
      * `message`: the thing the card is about was dealt with elsewhere and nothing went out from this card (#4797):
@@ -117,6 +128,30 @@ data class FeedItem(
         val line = AnsweredItem(field("question").orEmpty(), field("answer").orEmpty())
         return if (line.question.isEmpty() && line.answer.isEmpty()) emptyList() else listOf(line)
     }
+
+    /**
+     * `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
+     * reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact
+     * expandable capsule like `answered`, never as a right-aligned user bubble.
+     */
+    val relayedAnswer: Boolean get() = kind == "routed" && field("from") != "assistant" && field("relay") == "answer"
+
+    /**
+     * Concise single-line label for a relayed answer (`routed` with `relay == "answer"`): uses the server's structured
+     * `answer` field when present, and falls back in a language-agnostic way for historical records that only carry the
+     * third-person prompt `text` (whose first non-empty line ends with `:` or full-width U+FF1A followed by the chosen
+     * option or reply).
+     */
+    fun relayedAnswerSummary(): String? {
+        field("answer")?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+        val text = field("text") ?: return null
+        val lines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).take(2).toList()
+        if (lines.isEmpty()) return null
+        return if (lines.size >= 2 && (lines[0].endsWith(':') || lines[0].endsWith('\uFF1A'))) lines[1] else lines[0]
+    }
+
+    /** Full relayed prompt text shown when a relayed-answer capsule expands; null when absent or blank. */
+    fun relayedAnswerDetail(): String? = if (relayedAnswer) field("text")?.trim()?.takeIf(String::isNotEmpty) else null
 }
 
 /** One question of an answered card and what the user answered ([FeedItem.answeredItems]). */
@@ -230,8 +265,22 @@ data class Todo(
     /** Nobody is working on it (#3618): every agent of this open to-do is gone and nothing brings one back; null otherwise
      *  and from an older hub. */
     val orphaned: TodoOrphaned? = null,
+    /** The hub-computed reason this task waits (#16168): render it directly; null when it is not waiting or from an older hub. */
+    @SerialName("wait") val wait: TodoWait? = null,
     /** Empty for an ordinary to-do or task; "concern" for one of the owner's concerns. Unknown values stay ordinary. */
     val kind: String = "",
+    /** The parent to-do id this task is a piece of (`part_of` on the wire); null or blank when top-level. */
+    @SerialName("part_of") val partOf: String? = null,
+    /** Prerequisite piece ids this task waits for (`after` on the wire); empty when none. */
+    val after: List<String> = emptyList(),
+    /** Unmet prerequisite piece ids for a strict piece (`prerequisite_blockers` on the wire); null when absent. */
+    @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<String>? = null,
+    /** When the owner last restored this to-do from Inactive on the hub (`restored_at`); null on older hubs. */
+    @WireTime @SerialName("restored_at") val restoredAt: String? = null,
+    /** Until when the owner deferred this to-do into Someday (`someday_until`); null otherwise or on older hubs. */
+    @WireTime @SerialName("someday_until") val somedayUntil: String? = null,
+    /** Server-computed view summary (`view` on GET /api/v1/todos); null from older hubs or without `todo_view`. */
+    val view: TodoSummary? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -310,7 +359,7 @@ data class TodoAsk(
     @WireTime @SerialName("asked_at") val askedAt: String = "",
     val question: String? = null,
     @SerialName("why_owner") val whyOwner: String? = null,
-    val options: List<AskOption>? = null,
+    val options: List<TodoDecisionOption>? = null,
     @SerialName("cost_of_waiting") val costOfWaiting: String? = null,
     val background: String? = null,
     @WireTime val deadline: String? = null,
@@ -319,11 +368,9 @@ data class TodoAsk(
     val response: String? = null,
     @SerialName("for_briefing") val forBriefing: Boolean = false,
     val suggestion: RuleSuggestion? = null,
+    val summary: String? = null,
+    val link: String? = null,
 )
-
-/** One option of a decision: its [label], which is the answer, and what choosing it leads to. */
-@Serializable
-data class AskOption(val label: String = "", @SerialName("leads_to") val leadsTo: String? = null)
 
 /** Fresh observed facts for one PR of a task (#7935); older hubs omit them. */
 @KeepGeneratedSerializer
@@ -441,13 +488,24 @@ enum class TodoState(val title: CoreText, val rank: Int) {
     NotStarted(CoreText.of(CoreText.Key.TodoNotStarted), 5);
 }
 
+/** True when this open parent to-do's server view rolls up actively working or waiting subtasks. */
+fun Todo.hasActiveStepView(): Boolean {
+    if (isDone) return false
+    val summary = view ?: return false
+    if ((summary.steps?.total ?: 0) <= 0) return false
+    return summary.phase == persona.core.contracts.generated.TodoPhase.Working ||
+        summary.section == persona.core.contracts.generated.TodoListSection.Working ||
+        summary.phase == persona.core.contracts.generated.TodoPhase.Waiting ||
+        summary.section == persona.core.contracts.generated.TodoListSection.Waiting
+}
+
 /**
  * Calculates a todo's state from its current active agents and their session states.
  */
 fun Todo.state(sessionLookup: (SessionKey) -> Session?): TodoState {
     if (isDone) return TodoState.Done
     val cur = currentAgents
-    if (cur.isEmpty()) return TodoState.NotStarted
+    if (cur.isEmpty()) return if (hasActiveStepView()) TodoState.Working else TodoState.NotStarted
     val sessions = cur.map { a -> sessionLookup(a.key) }
     val states = sessions.map { it?.agentState ?: AgentState.Idle }
     val isStarting = sessions.any { it?.starting == true }
@@ -510,6 +568,22 @@ fun todoHandOffPrompt(title: String, notes: String, instruction: String): String
 @Serializable(with = TodosResponseSerializer::class)
 data class TodosResponse(val todos: List<Todo> = emptyList())
 
+/**
+ * Streaming wire envelope for `GET /api/v1/todos` (complete or paginated with `?limit`/`?cursor`).
+ * Uses the generated serializer so the whole payload is never materialized into a `JsonObject` DOM;
+ * each [Todo] element still decodes through [TodoSerializer].
+ */
+/** Hub hello capability announcing every manager attaches server-authoritative `view` and `counts` to to-do reads. */
+const val TODO_VIEW_FEATURE = "todo_view"
+
+@Serializable
+data class TodosPageResponse(
+    val todos: List<Todo> = emptyList(),
+    val counts: TodoCounts? = null,
+    @SerialName("next_cursor") val nextCursor: String? = null,
+    @SerialName("has_more") val hasMore: Boolean? = null,
+)
+
 /** A lifecycle card's stable identity; incremental feeds upsert these without replacing the held set. */
 @Serializable
 data class AssistantTaskCard(
@@ -542,7 +616,15 @@ data class FeedResponse(
     @SerialName("task_cards") val taskCards: List<AssistantTaskCard>? = null,
     /** Stable pagination: null on older hubs, empty at EOF, otherwise an opaque continuation cursor. */
     @SerialName("next_cursor") val nextCursor: String? = null,
-)
+) {
+    companion object {
+        /**
+         * Generated serializer for streaming `InputStream` decoding without materializing a whole-response
+         * `JsonObject` DOM; nested [FeedItem] and [TaskPlan] entries still decode through their [WireSerializer]s.
+         */
+        fun streamingSerializer(): kotlinx.serialization.KSerializer<FeedResponse> = generatedSerializer()
+    }
+}
 
 /** The todos changed: pull them again. */
 @KeepGeneratedSerializer
@@ -573,7 +655,7 @@ data class AssistantViewActionEvent(val conversation: String = "", val action: J
 data class AssistantViewBlockEvent(val conversation: String = "", val key: String = "") : ServerEvent
 
 object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerializer()) {
-    override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null))
+    override fun serialize(encoder: Encoder, value: PlanTask) = super.serialize(encoder, value.copy(brief = null, queue = null))
 }
 object TaskPlanSerializer : WireSerializer<TaskPlan>(TaskPlan.generatedSerializer())
 object FeedItemSerializer : WireSerializer<FeedItem>(FeedItem.generatedSerializer())

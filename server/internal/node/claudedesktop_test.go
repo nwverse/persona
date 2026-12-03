@@ -394,6 +394,51 @@ func TestDesktopSessionsHaveACountOfTheirOwn(t *testing.T) {
 	}
 }
 
+// A session the index gives a parent (a side session, a fork, an earlier run of a scheduled task) is drawn under another
+// row, so it is counted apart from the top-level ones (#15279): the newest maxDesktopFolded of them are listed beside
+// the newest maxDesktopOffline top-level sessions, however much newer the folded ones are. Before, they were one count,
+// and a daily scheduled task's runs pushed the top-level sessions out.
+func TestDesktopFoldedSessionsDoNotTakeTheTopLevelPlaces(t *testing.T) {
+	n, home := testNode(t)
+	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	dir := filepath.Join(home, ".claude", "projects", "-src-app")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, third := useDesktopDirs(t)
+	top := func(i int) string { return fmt.Sprintf("dddddddd-0000-4000-8000-%012d", i) }
+	side := func(i int) string { return fmt.Sprintf("ffffffff-0000-4000-8000-%012d", i) }
+	for i := 0; i < maxDesktopOffline+5; i++ { // older than every folded one
+		writeEntrypointTranscript(t, dir, top(i), "claude-desktop-3p", time.Duration(1000+i)*time.Minute)
+		writeDesktopEntry(t, third, top(i), top(i), false, nil, "")
+	}
+	from := `,"spawnedFrom":{"sessionId":"local_` + top(0) + `","taskId":"task_1","sideSession":true}`
+	for i := 0; i < maxDesktopFolded+5; i++ {
+		writeEntrypointTranscript(t, dir, side(i), "claude-desktop-3p", time.Duration(i+1)*time.Minute)
+		writeDesktopEntry(t, third, side(i), side(i), false, nil, from)
+	}
+	tops, sides := 0, 0
+	listed := map[string]bool{}
+	for _, s := range n.scanOffline() {
+		listed[s.SessionID] = true
+		switch {
+		case strings.HasPrefix(s.SessionID, "dddddddd"):
+			tops++
+		case strings.HasPrefix(s.SessionID, "ffffffff"):
+			sides++
+		}
+	}
+	if tops != maxDesktopOffline || sides != maxDesktopFolded {
+		t.Fatalf("top-level sessions %d, folded %d; want %d and %d", tops, sides, maxDesktopOffline, maxDesktopFolded)
+	}
+	if !listed[top(0)] || listed[top(maxDesktopOffline)] {
+		t.Fatal("not the newest of the top-level sessions")
+	}
+	if !listed[side(0)] || listed[side(maxDesktopFolded)] {
+		t.Fatal("not the newest of the folded sessions")
+	}
+}
+
 // A sidebar of a couple of hundred sessions, quiet for more than the usual 7 days, is listed whole (#15522): with the old
 // bound of 100 the older ones were cut while the app still showed them.
 func TestDesktopSidebarOfHundredsIsListedWhole(t *testing.T) {
@@ -486,4 +531,32 @@ func TestDesktopSessionDeletedInTheAppLeavesAtOnce(t *testing.T) {
 			t.Errorf("%s listed=%v, want %v", id, got[id], want)
 		}
 	}
+}
+
+func TestOfflineClaudeKeepsReadableSubtasks(t *testing.T) {
+	const parent = "dddddddd-0000-4000-8000-000000000001"
+	n, home := testNode(t)
+	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	dir := filepath.Join(home, ".claude", "projects", "-src-app")
+	subs := filepath.Join(dir, parent, "subagents")
+	if err := os.MkdirAll(subs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeEntrypointTranscript(t, dir, parent, "claude-desktop-3p", time.Minute)
+	first, _ := useDesktopDirs(t)
+	writeDesktopEntry(t, first, "main", parent, false, nil, "")
+	for name, data := range map[string]string{
+		"agent-review.meta.json": `{"agentType":"Explore","finished":true}`,
+		"agent-review.jsonl":     `{"type":"user","isSidechain":true}` + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(subs, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range n.scanOffline() {
+		if s.SessionID == parent && len(s.Subagents) == 1 && s.Subagents[0].SessionID == parent+"@review" && !s.Subagents[0].Running {
+			return
+		}
+	}
+	t.Fatal("offline Claude session lost its subtask transcript")
 }

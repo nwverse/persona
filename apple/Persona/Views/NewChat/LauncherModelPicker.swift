@@ -16,16 +16,16 @@ nonisolated struct LauncherModelChoice: Equatable {
     var presetDefault = false
     /// The launcher New Agent will actually start. A shared settings picker leaves this nil.
     var startLauncher: Launcher? = nil
-    var startsInHerdr = false
+    var startsInOmpModelHost = false
 
     private var supportsTyping: Bool {
         if let launcher = startLauncher, launcher.startsOmp || launcher.runtimeAgent == "omp" { return launcher.startsOmp }
         return LauncherModels.takesTypedModel(agent: list.agent)
     }
-    /// Only the native launcher in herdr can apply an omp start model, even when a different host's catalog has rows.
+    /// Only the native launcher in herdr or Orca can apply an omp start model, even when a different host's catalog has rows.
     var startAllowsModel: Bool {
         guard startLauncher?.startsOmp == true else { return true } // other runtimes keep their advertised lists
-        return startsInHerdr && list.supportsStartModel == true && list.locked == nil
+        return startsInOmpModelHost && list.supportsStartModel == true && list.locked == nil
     }
     private var offersModels: Bool { startAllowsModel && (!list.models.isEmpty || supportsTyping) }
     /// A pick can reach the agent even when the list is empty if the launcher accepts a typed ID.
@@ -40,7 +40,7 @@ nonisolated struct LauncherModelChoice: Equatable {
     /// or typed, even when the list is empty.
     var showsLocked: Bool {
         guard list.locked != nil else { return false }
-        return startLauncher?.startsOmp == true ? startsInHerdr : offersModels
+        return startLauncher?.startsOmp == true ? startsInOmpModelHost : offersModels
     }
     /// The model the agent runs when it is given none.
     var defaultModel: AgentModel? { list.models.first(where: \.isDefault) }
@@ -105,6 +105,12 @@ nonisolated struct LauncherModelChoice: Equatable {
         let id = ModelID.cleaned(query)
         guard !id.isEmpty, listed(id) == nil else { return nil }
         return ModelID.problem(id)?.text
+    }
+
+    /// Suggests a valid model slug when `query` looks like a display name or has outer whitespace.
+    func suggestedCustomID(_ query: String) -> String? {
+        guard customProblem(query) != nil else { return nil }
+        return ModelID.suggestedSlug(for: query, candidates: list.models.map { ($0.id, $0.displayName) })
     }
 
     /// The picked id when the list does not have it (Model Settings' from before, or one typed in); nil: none.
@@ -220,6 +226,17 @@ struct LauncherModelPicker: View {
                     Label(problem, systemImage: Theme.Icon.error)
                         .font(Theme.Font.secondary).foregroundStyle(Theme.cautionText)
                         .accessibilityIdentifier("newChat.model.problem")
+                    if let suggestion = choice.suggestedCustomID(query) {
+                        Button {
+                            picked = suggestion
+                            Haptics.tap()
+                            dismiss()
+                        } label: {
+                            Label(String(localized: "Use “\(suggestion)”"), systemImage: Theme.Icon.done)
+                                .lineLimit(1)
+                        }
+                        .accessibilityIdentifier("newChat.model.suggestion")
+                    }
                 }
             } else if shown.isEmpty && !query.isEmpty {
                 ContentUnavailableView.search(text: query)
@@ -353,6 +370,19 @@ struct TypedModelSheet: View {
                     } else {
                         Text([ModelID.rule, note].compactMap { $0 }.joined(separator: "\n"))
                             .accessibilityIdentifier("typedModel.rule")
+                    }
+                }
+                if problem != nil,
+                   let suggestion = ModelID.suggestedSlug(for: text, candidates: (models.list?.models ?? []).map { ($0.id, $0.displayName) }) {
+                    Section {
+                        Button {
+                            text = suggestion
+                            Haptics.tap()
+                        } label: {
+                            Label(String(localized: "Use “\(suggestion)”"), systemImage: Theme.Icon.done)
+                                .lineLimit(1)
+                        }
+                        .accessibilityIdentifier("typedModel.suggestion")
                     }
                 }
                 if let locked = models.list?.locked {

@@ -10,6 +10,7 @@ import { HubUnreachableError, isNetworkFailure, isProgramError } from "./network
 import type { Item } from "./types";
 import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
+import { clientInstance } from "./device-id";
 
 let ownerToken: string | undefined;
 let ownerEpoch: string | undefined;
@@ -63,12 +64,71 @@ export function subscribeCredentialOwner(listener: () => void): () => void {
   return () => { stop(); window.removeEventListener("storage", storage); };
 }
 
+const VIEW_TOKEN_KEY = "persona.viewToken";
+let memoryViewToken = "";
+
+/** Short-lived read-only view links issued for owner DM cards use the `jv_` prefix and never persist to localStorage. */
+export function isViewLinkToken(token: string): boolean {
+  return token.trim().startsWith("jv_");
+}
+
+export function getTemporaryViewToken(): string {
+  if (memoryViewToken) return memoryViewToken;
+  try {
+    const stored = typeof sessionStorage === "undefined" ? "" : (sessionStorage.getItem(VIEW_TOKEN_KEY) ?? "");
+    if (stored && isViewLinkToken(stored)) {
+      memoryViewToken = stored;
+      return stored;
+    }
+  } catch {
+    // blocked sessionStorage falls back to in-memory only
+  }
+  return "";
+}
+
+export function setTemporaryViewToken(token: string) {
+  const next = token.trim();
+  if (!next || !isViewLinkToken(next)) {
+    clearTemporaryViewToken();
+    return;
+  }
+  if (next !== getTemporaryViewToken()) clearFeedCache();
+  memoryViewToken = next;
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorage.setItem(VIEW_TOKEN_KEY, next);
+  } catch {
+    // blocked sessionStorage keeps the token in memory for the current view only
+  }
+  credentialOwner();
+}
+
+export function clearTemporaryViewToken() {
+  const had = Boolean(memoryViewToken);
+  memoryViewToken = "";
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(VIEW_TOKEN_KEY);
+  } catch {
+    // ignore blocked storage
+  }
+  if (had) {
+    clearFeedCache();
+    credentialOwner();
+  }
+}
+
+/** A persisted sign-in still wins over a view link. The tab's view link is checked first, so a page without one reads no
+ *  persisted credentials: the store asks this when it is imported, also where no localStorage exists (tests under Node). */
+export function isTemporaryViewSession(): boolean {
+  return Boolean(getTemporaryViewToken()) && !storedCredentials().token;
+}
+
 export function getToken(): string {
-  return storedCredentials().token;
+  return storedCredentials().token || getTemporaryViewToken();
 }
 
 export function setToken(token: string, tokenId?: string) {
   if (token !== getToken() || !token) clearFeedCache();
+  if (!token) clearTemporaryViewToken();
   storeCredentials(token, tokenId);
   credentialOwner();
 }
@@ -76,6 +136,7 @@ export function setToken(token: string, tokenId?: string) {
 /** A successful sign-in is a new owner even if the hub returned the same token. */
 export function setPairedToken(token: string, tokenId?: string) {
   credentialOwner();
+  clearTemporaryViewToken();
   storeCredentials(token, tokenId);
   const shared = renewCredentialEpoch();
   clearFeedCache();
@@ -93,12 +154,15 @@ export class ApiError extends Error {
   isJson: boolean;
   /** The hub logs a failed request under this id (X-Request-Id): for a report, not for the message itself. */
   requestId?: string;
-  constructor(status: number, message: string, body: Record<string, unknown>, isJson = true, requestId?: string, readonly requestPath?: string) {
+  /** The seconds the answer's Retry-After asks to wait before asking again (a busy model, #20110); none without one. */
+  retryAfter?: number;
+  constructor(status: number, message: string, body: Record<string, unknown>, isJson = true, requestId?: string, readonly requestPath?: string, retryAfter?: number) {
     super(message);
     this.status = status;
     this.body = body;
     this.isJson = isJson;
     this.requestId = requestId;
+    this.retryAfter = retryAfter;
   }
   get code(): string | undefined {
     const code = typeof this.body.code === "string" ? this.body.code : undefined;
@@ -127,10 +191,16 @@ export function handleUnauthorized(fn: () => void): () => void {
   return before;
 }
 
+/** Trigger the registered unauthorized handler (e.g., when a temporary read-only WebSocket closes with 4001). */
+export function notifyUnauthorized(): void {
+  onUnauthorized();
+}
+
 /**
  * Who this page is to the hub: the platform and version its socket's client_hello names, and every request's
- * X-Persona-Client. The hub answers a request with what this page's socket declared (MCP forms and links: only to a
- * request whose platform and version match a connection that declared them, docs/protocol/protocol.md "MCP elicitation").
+ * X-Persona-Client and X-Persona-Features. X-Persona-Client-Instance names this tab and matches client_hello.instance,
+ * so approval_mirrors cannot be borrowed from another tab. MCP forms and links are answered only to a request whose
+ * platform and version match a connection that declared them (docs/protocol/protocol.md "MCP elicitation").
  */
 export const CLIENT_PLATFORM = "web";
 export const CLIENT_VERSION = "1";
@@ -146,7 +216,8 @@ export const CLIENT_VERSION = "1";
  * limit, so a dead link is still dropped. Only the timeout is asked for: the 20 s interval stays the hub's.
  */
 export const CLIENT_PONG_TIMEOUT = 45;
-export const CLIENT_FEATURES = ["elicitation", "extension_operations", "extension_auth", "managers", "extension_ui_stream_v1", "persona_contracts_v1", "persona_card_ring", "closeout.markdown.v1", "agent_message_hold", "tool_views"];
+// Keep the socket replay features at 4–6 so the store can reuse them without repeating their strings.
+export const CLIENT_FEATURES = ["elicitation", "extension_operations", "extension_auth", "managers", "extension_ui_stream_v1", "persona_contracts_v1", "approval_mirrors", "persona_card_ring", "closeout.markdown.v1", "agent_message_hold", "tool_views", "counts_view", "urgent_call_ring"];
 
 // A read the hub has not answered by then fails instead of loading forever (#4492): a restarting hub, a stuck node or a
 // half-dead network. Longer than the hub's own cut-offs for asking a computer (30–40 s), so when the hub has an error
@@ -169,7 +240,7 @@ export class HubTimeoutError extends Error {
   }
 }
 
-type ApiOptions = RequestInit & { json?: unknown; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean };
+type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
 
 /** Detach in-flight GET entries so subsequent reads issue a fresh request (writes, store mutations, resets). */
 export function invalidateInFlightGets(prefix?: string): void {
@@ -194,12 +265,15 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   // the hub writes its error and status text in the interface language (docs/protocol/i18n.md "Protocol")
   if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLanguage());
   CLIENT_HEADERS.forEach(name => headers.set(name, `${CLIENT_PLATFORM}/${CLIENT_VERSION}`));
+  headers.set(CLIENT_HEADERS[0] + "-Instance", clientInstance);
   if (!headers.has("X-Persona-Features")) headers.set("X-Persona-Features", CLIENT_FEATURES.join(","));
   const op = OP_HEADERS.map(name => headers.get(name)).find(Boolean);
   if (op) OP_HEADERS.forEach(name => headers.set(name, op));
   // the manager the assistant page shows, on the assistant's requests (lib/manager-choice.ts); none for the default
-  const manager = managerHeaderFor(path);
-  if (manager && !headers.has(MANAGER_HEADER)) headers.set(MANAGER_HEADER, manager);
+  if (!init.skipManagerSelection && !headers.has(MANAGER_HEADER)) {
+    const manager = managerHeaderFor(path);
+    if (manager) headers.set(MANAGER_HEADER, manager);
+  }
   return headers;
 }
 
@@ -208,8 +282,14 @@ function dedupeKey(path: string, owner: string | undefined, init: ApiOptions, he
   return JSON.stringify([path, owner ?? "", init.token ?? "", init.allowHtmlResponse ? 1 : 0, init.credentials ?? "", init.cache ?? "", entries]);
 }
 
+function withQuery(path: string, query?: Record<string, string>): string {
+  const q = new URLSearchParams(query);
+  return q.size ? `${path}${path.includes("?") ? "&" : "?"}${q}` : path;
+}
+
 /** `tokenOwner`: explicit credentials opt into 401 recovery only while both the token and credential generation are current.
  *  `isAuthContextCurrent`: an optional additional lifetime fence for a request scoped to a view or manager.
+ *  `skipManagerSelection`: omit the browser's implicit manager for an explicitly verified legacy request.
  *  `timeout`: ms before a read gives up with HubTimeoutError (default READ_TIMEOUT_MS for GET, none otherwise; 0: none).
  *  `dedupe`: coalesce identical in-flight GET requests (default true; pass false for reads that must bypass an older in-flight GET). */
 export function api<T>(path: string, init: ApiOptions & { timeout?: number } = {}): Promise<T> {
@@ -224,15 +304,16 @@ export function apiBlob(path: string, init: ApiOptions & { timeout?: number } = 
 }
 
 async function call<T>(path: string, init: ApiOptions & { timeout?: number }, binary: boolean): Promise<T> {
-  const { timeout, dedupe, ...rest } = init;
+  const { timeout, dedupe, query, ...rest } = init;
+  const requestPath = withQuery(path, query);
   const read = (init.method ?? "GET").toUpperCase() === "GET";
   if (!read) inFlightGets.clear();
   const limit = timeout ?? (read ? READ_TIMEOUT_MS : 0);
   const canDedupe = !binary && read && dedupe !== false && init.body === undefined && init.json === undefined && !init.isAuthContextCurrent;
-  if (canDedupe) return callSharedGet<T>(path, rest, limit);
+  if (canDedupe) return callSharedGet<T>(requestPath, rest, limit);
   if (!limit) {
     try {
-      return await request<T>(path, rest, binary);
+      return await request<T>(requestPath, rest, binary);
     } finally {
       if (!read) inFlightGets.clear();
     }
@@ -251,7 +332,7 @@ async function call<T>(path: string, init: ApiOptions & { timeout?: number }, bi
   try {
     for (let tries = 0; ; tries++) {
       try {
-        return await request<T>(path, { ...rest, signal: controller.signal }, binary);
+        return await request<T>(requestPath, { ...rest, signal: controller.signal }, binary);
       } catch (e) {
         // asking again is safe for a read: a gap gets a couple more tries, all inside the read's own time limit
         if (!read || tries >= readRetryMs().length || !isTransient(e)) throw e;
@@ -343,7 +424,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function runSharedGet(key: string, entry: InFlightGet, path: string, init: ApiOptions, owner: string | undefined, headers: Headers): Promise<SharedGetResult> {
-  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, ...fetchOptions } = init;
+  const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const method = init.method ?? "GET";
   try {
     for (let tries = 0; ; tries++) {
@@ -380,7 +461,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
             onUnauthorized();
           }
           const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path);
+          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers));
         }
         return { data: compatibleEnvelope(data), rawText: text, isJson, headers: res.headers, status: res.status };
       } catch (e) {
@@ -394,7 +475,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
 }
 
 async function request<T>(path: string, init: ApiOptions, binary = false): Promise<T> {
-  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, ...fetchOptions } = init;
+  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const owner = init.token === undefined ? credentialOwner() : init.tokenOwner;
   const headers = buildHeaders(path, init);
   let body = init.body;
@@ -447,10 +528,16 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     if (res.status === 401 && owner !== undefined && owner === credentialOwner() && (init.token === undefined || init.token === getToken())
       && (isAuthContextCurrent?.() ?? true)) onUnauthorized();
     const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path);
+    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers));
   }
   onResponse?.(res.headers, res.status);
   return compatibleEnvelope(data) as T;
+}
+
+/** Retry-After in whole seconds, as the hub writes it; an absent or other form (an HTTP date) is none. */
+function retryAfterOf(headers: Headers | undefined): number | undefined {
+  const value = headers?.get("Retry-After")?.trim();
+  return value && /^\d+$/.test(value) ? Number(value) : undefined;
 }
 
 export const enc = encodeURIComponent;
@@ -543,8 +630,19 @@ async function bodyText(res: Response): Promise<string> {
   }
 }
 
+/** The hub itself answered with a sentence for the reader: a to-do write's refusal (it says what reached the Agent,
+ *  `delivered`) with its own error and a business code. Other coded 5xx bodies keep the generic line. */
+function hubWorded(e: ApiError): boolean {
+  return e.isJson && typeof e.body.error === "string" && e.body.error.trim() !== "" && !!e.code && e.code !== "internal"
+    && typeof e.body.delivered === "string";
+}
+
 export function errorText(e: unknown): string {
   if (e instanceof ApiError) {
+    // Prefer the hub's localized, computer-named explanation when provided (5xx computer calls & mode refusals),
+    // keeping HTTP status and X-Request-Id as secondary detail on 5xx.
+    const um = typeof e.body.user_message === "string" ? e.body.user_message.trim() : "";
+    if (um) return e.status >= 500 && e.status < 600 ? `${um} (HTTP ${e.status}${e.requestId ? `, ${e.requestId}` : ""})` : um;
     const business = businessFailureText(e);
     if (business) return business;
     // Keep both the status and the original reason for diagnostics and existing error-specific explanations.
@@ -554,7 +652,12 @@ export function errorText(e: unknown): string {
     if (e.status === 404 || e.code === "not_found" || /^not[ _]found$/i.test(e.message.trim())) {
       return t("lib-api.not_found", { detail });
     }
-    if (e.status === 502 || e.status === 503 || e.status === 504) return t("lib-api.hub_unavailable", { detail });
+    // The hub's own answer says why in the reader's language (an accept its Agent did not take, #17431): that, not
+    // "the service couldn't complete this request". The generic line is for what stands in front of the hub (an empty
+    // or non-JSON gateway page) and for an internal error, whose words are not for the reader.
+    if (e.status === 502 || e.status === 503 || e.status === 504) {
+      return hubWorded(e) ? e.message : t("lib-api.hub_unavailable", { detail });
+    }
     if (e.status >= 500 && e.status < 600) return t("lib-api.server_error", { detail });
     return e.message;
   }

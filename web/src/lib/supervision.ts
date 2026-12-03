@@ -1,4 +1,7 @@
+import type { TodoWaitWatch, TodoWaitWatchObservation } from "./todo-wait-wire";
+import type { CriterionArtifact, CriterionReview } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
+import { isLegacyCodexRouteNotice } from "./compatibility";
 import type { Todo } from "./todos";
 import type { Interaction } from "./types";
 
@@ -10,6 +13,8 @@ export type ReviewState = "" | "pending_review" | "user_check" | "rework" | "nee
 /** What a parked task waits for (#3804, docs/assistant/todos.md "Parked tasks"): the reason in one sentence, until when,
  *  what kind of thing it waits on, and how many times in a row it was parked with no agent turn in between. */
 export interface Parked {
+  /** Persisted by the hub for the current parked review. */
+  watch_stopped?: boolean;
   reason: string;
   until: string;
   waiting_on: "owner_priority" | "someone_else" | "external_event" | "date" | "todo_handoff";
@@ -29,7 +34,8 @@ export interface ParkContact {
 }
 
 export interface ParkEvidence {
-  kind: "person_reply" | "merge_review" | "external_event" | "date";
+  kind: "person_reply" | "merge_review" | "external_event" | "date" | "watch";
+  watch?: TodoWaitWatch;
   target: string;
   url?: string;
   wake: string;
@@ -70,12 +76,14 @@ export function withoutParkInteraction(todo: Todo): Todo {
 }
 
 export interface ReviewCheck {
+  artifacts?: CriterionArtifact[];
   criterion: string;
   met: boolean;
   evidence?: string;
 }
 
 export interface TaskReview {
+  watch_observation?: TodoWaitWatchObservation;
   at: string;
   verdict: "accepted" | "rework" | "needs_user" | "parked" | "cancelled";
   /** "reviewer": a rework the independent reviewer's findings started (#2173); absent: the supervisor's. */
@@ -107,16 +115,23 @@ export interface Supervision {
   /** When the task entered `pending_review`; absent in every other state, and from an older hub. The web lists every
    *  review alike (Persona reviewing, #8678); Android and Apple read it to tell an overdue one. */
   pending_since?: string;
+  /** Confirmed supervisor task_review / agent_send, not the ledger's automatic updates. */
+  followed_up_at?: string;
   /** What its agent last reported to Persona (report_to_supervisor); kept by the hub while it runs. */
   progress?: TaskProgress;
   /** The latest independent review of its change (#2173); absent when none ran (or on an older hub). */
   auto_review?: AutoReview;
 }
 
+export type { CriterionArtifact } from "./criterion-evidence-wire";
 export interface CriterionStatus {
+  evidence_at?: string;
+  return_reason?: string;
+  review?: CriterionReview;
   criterion: string;
   state: "pending" | "met" | "not_met";
   evidence?: string;
+  artifacts?: CriterionArtifact[];
   at?: string;
   /** agent:<machine>/<session>, supervisor:<conversation>, or judge. */
   by?: string;
@@ -232,12 +247,15 @@ export function reviewBadge(todo: Pick<Todo, "done_at" | "decision_review"> & { 
   return { label: t("assistant-tasks.review_ongoing"), tone: "muted" };
 }
 
-export type CheckMark = "met" | "missing" | "open" | "unchecked";
+export type CheckMark = "met" | "missing" | "open" | "unchecked" | "stale";
 
 export interface ChecklistEntry {
+  return_reason?: string;
+  review?: CriterionReview;
   criterion: string;
   mark: CheckMark;
   evidence?: string;
+  artifacts?: CriterionArtifact[];
   at?: string;
   by?: string;
 }
@@ -255,8 +273,11 @@ export function checklist(sup: Supervision | undefined): ChecklistEntry[] {
   for (const c of current ?? sup.reviews?.flatMap((r) => r.checks ?? []) ?? []) {
     latest.set(c.criterion, {
       criterion: c.criterion,
-      mark: "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
+      mark: "state" in c && c.state !== "not_met" && c.artifacts?.some((a) => a.stale) ? "stale" : "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
       evidence: c.evidence || undefined,
+      artifacts: c.artifacts,
+      review: "state" in c ? c.review : undefined,
+      return_reason: "state" in c ? c.return_reason : undefined,
       ...("state" in c ? { at: c.at, by: c.by } : {}),
     });
   }
@@ -281,19 +302,25 @@ export function checkCount(sup: Supervision | undefined): string {
   return `${list.filter((c) => c.mark === "met").length}/${list.length}`;
 }
 
+function isLegacyStartupProgress(p: TaskProgress | undefined): boolean {
+  return p?.kind === "progress" && isLegacyCodexRouteNotice(p.text);
+}
+
 /** "Step 3/5 · …", "Asked Persona: …": the agent's latest report in a line for a card, in the hub's paraphrase when it
  *  has one (#3181), else in the agent's words; undefined when it has none. */
 export function progressLine(sup: Supervision | undefined): string | undefined {
   const p = sup?.progress;
-  const text = p?.line?.trim() || p?.text;
-  if (!p || !text) return undefined;
+  if (!p || isLegacyStartupProgress(p)) return undefined;
+  const text = p.line?.trim() || p.text;
+  if (!text) return undefined;
   return reportLine(p.kind, text, p.step, p.steps);
 }
 
 /** The agent's latest report as it wrote it, for the task's details (Markdown); undefined when it has none. */
 export function reportText(sup: Supervision | undefined): string | undefined {
   const p = sup?.progress;
-  return p?.detail?.trim() || p?.text?.trim() || undefined;
+  if (!p || isLegacyStartupProgress(p)) return undefined;
+  return p.detail?.trim() || p.text?.trim() || undefined;
 }
 
 /** A report (on a card, or a feed item of kind "report") in a line. */

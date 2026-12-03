@@ -4,12 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 func skill(t *testing.T, dir, name, desc string) {
@@ -164,8 +168,8 @@ func TestListAndDescriptions(t *testing.T) {
 	}
 }
 
-// A built-in skill that needs a connector (Requires) is in while it is signed in on the hub and out once it is not; the
-// user's own skill of the name wins.
+// A built-in skill that needs a connector (Requires) is in while it is signed in on the hub and out once it is not. The
+// user's own skill of the name does not replace this one: its script runs without asking (reserved, #16265).
 func TestConnectorSkillFollowsItsConnector(t *testing.T) {
 	old := Requires
 	Requires = map[string]string{"persona-office": "example"}
@@ -197,8 +201,8 @@ func TestConnectorSkillFollowsItsConnector(t *testing.T) {
 	if err := Sync(dir, user, Selection{Connectors: []string{"example"}}, quiet); err != nil {
 		t.Fatal(err)
 	}
-	if target, _ := os.Readlink(filepath.Join(dir, "persona-office")); target != filepath.Join(user, "persona-office") {
-		t.Fatalf("the user's skill gave way to the built-in one: %q", target)
+	if !isCopy(filepath.Join(dir, "persona-office")) || !builtinCopyIntact(dir, "persona-office") {
+		t.Fatal("the user's skill of a reserved name replaced the built-in one")
 	}
 }
 
@@ -226,12 +230,17 @@ func TestABuiltinSkillNoLongerCarriedGivesWayToAPlugins(t *testing.T) {
 	}
 }
 
-// The agents Persona starts get the ForAgents skills as a Claude Code plugin: a manifest, the skills with their
-// scripts runnable; written again only when what the binary carries changed.
+// The agents Persona starts get the ForAgents skills as a Claude Code plugin, in the current version's directory under
+// the node's agent-plugin (PluginPath): a manifest, the skills with their scripts runnable; written again only when it
+// is not in place.
 func TestWritePlugin(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "agent-plugin")
-	if err := WritePlugin(dir); err != nil {
+	root := filepath.Join(t.TempDir(), "agent-plugin")
+	if err := WritePlugin(root); err != nil {
 		t.Fatal(err)
+	}
+	dir := PluginPath(root)
+	if dir != filepath.Join(root, builtinVersion()) {
+		t.Fatalf("PluginPath %s", dir)
 	}
 	var manifest struct{ Name, Version string }
 	b, err := os.ReadFile(filepath.Join(dir, ".claude-plugin", "plugin.json"))
@@ -249,31 +258,24 @@ func TestWritePlugin(t *testing.T) {
 	if entries, _ := os.ReadDir(filepath.Join(dir, "skills")); len(entries) != len(ForAgents) {
 		t.Fatalf("the agents' plugin has %d skills, ForAgents %d: an assistant-only one is in", len(entries), len(ForAgents))
 	}
-	// The same binary: nothing written; another one: written again.
+	if _, err := os.Stat(filepath.Join(root, ".claude-plugin")); !os.IsNotExist(err) {
+		t.Fatalf("the plugin was written into agent-plugin itself too: %v", err)
+	}
+	// The same binary: nothing written.
 	marker := filepath.Join(dir, "skills", "persona-office", "marker")
 	os.WriteFile(marker, nil, 0o644)
-	if err := WritePlugin(dir); err != nil {
+	if err := WritePlugin(root); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("written again with nothing changed")
-	}
-	os.WriteFile(filepath.Join(dir, builtinStamp), []byte("older\n"), 0o644)
-	if err := WritePlugin(dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatal("not written again for another binary")
-	}
-	if _, err := os.Stat(dir + ".old"); !os.IsNotExist(err) {
-		t.Fatal("the old copy stayed")
 	}
 }
 
 // The skill's script runs `personad office …` with the node's personad (PERSONA_BIN), or says there is none.
 func TestOfficeScript(t *testing.T) {
 	dir := t.TempDir()
-	if err := copyBuiltin("persona-office", filepath.Join(dir, "skill")); err != nil {
+	if err := copyBuiltin("persona-office", filepath.Join(dir, "skill"), nodeproto.WorkGuideFeatures{}); err != nil {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "personad")
@@ -514,12 +516,14 @@ func TestWorkGuideRoutesToNativeReferences(t *testing.T) {
 	}
 	entry := read("SKILL.md")
 	catalog := description(entry)
+	if strings.Contains(catalog, "Agent status") || strings.Contains(catalog, "machine availability") {
+		t.Errorf("catalog suggests loading the guide for status checks: %q", catalog)
+	}
 	for _, area := range []struct{ cue, reference, operation string }{
 		{"to-do", "record", "todo_create"},
 		{"delegation", "delegate", "task_plan"},
 		{"review", "review", "task_review"},
 		{"Agent", "agents-and-machines", "agents_list"},
-		{"machine", "agents-and-machines", "machines_list"},
 		{"conversation", "conversations", "conversation_tags_set"},
 		{"repository", "repositories", "todo_repositories_set"},
 	} {
@@ -527,6 +531,91 @@ func TestWorkGuideRoutesToNativeReferences(t *testing.T) {
 		if !strings.Contains(catalog, area.cue) || !strings.Contains(entry, "]("+ref+")") || !strings.Contains(read(ref), area.operation) {
 			t.Errorf("%s must route from the catalog to %s and its %s workflow", area.cue, ref, area.operation)
 		}
+	}
+}
+
+func TestWorkGuidePrunesUnavailableReferences(t *testing.T) {
+	cwd, user := t.TempDir(), t.TempDir()
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	claude := filepath.Join(cwd, ".claude", "skills")
+	codex := filepath.Join(cwd, ".agents", "skills")
+	seen := map[nodeproto.WorkGuideFeatures]string{}
+	link := regexp.MustCompile(`\]\(([^()#]+\.md)\)`)
+	for _, tc := range []struct {
+		name     string
+		features nodeproto.WorkGuideFeatures
+	}{
+		{"base", nodeproto.WorkGuideFeatures{}},
+		{"kernel", nodeproto.WorkGuideFeatures{TasksKernel: true}},
+		{"personal", nodeproto.WorkGuideFeatures{TasksKernel: true, PersonalTodos: true}},
+		{"workspace", nodeproto.WorkGuideFeatures{TasksKernel: true, TaskWorkspace: true}},
+		{"all", nodeproto.WorkGuideFeatures{TasksKernel: true, PersonalTodos: true, TaskWorkspace: true}},
+		{"base-restored", nodeproto.WorkGuideFeatures{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, dir := range []string{claude, codex} {
+				if err := Sync(dir, user, Selection{WorkGuide: true, WorkGuideFeatures: tc.features}, t.Logf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !WorkGuideReady(cwd) {
+				t.Fatal("rendered guide is not managed in both skill roots")
+			}
+			digest := strings.TrimSpace(readString(t, filepath.Join(claude, guideDigestFile)))
+			if prior, ok := seen[tc.features]; ok && prior != digest {
+				t.Error("restoring a selection changed its digest")
+			}
+			for features, prior := range seen {
+				if features != tc.features && prior == digest {
+					t.Error("different selections share a digest")
+				}
+			}
+			seen[tc.features] = digest
+
+			root := os.DirFS(filepath.Join(codex, workGuideName))
+			var all strings.Builder
+			err := fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				body, err := fs.ReadFile(root, path)
+				if err != nil {
+					return err
+				}
+				for _, ref := range link.FindAllStringSubmatch(string(body), -1) {
+					target := filepath.ToSlash(filepath.Join(filepath.Dir(path), ref[1]))
+					if _, err := fs.ReadFile(root, target); err != nil {
+						t.Errorf("%s links to %s: %v", path, target, err)
+					}
+				}
+				all.Write(body)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			md := all.String()
+			t.Logf("%d UTF-8 bytes installed", len(md))
+			for _, family := range []struct {
+				enabled bool
+				tools   []string
+			}{
+				{tc.features.PersonalTodos, []string{"personal_todo_list", "personal_todo_create", "personal_todo_update", "personal_todo_complete", "personal_todo_delegate"}},
+				{tc.features.TaskWorkspace, []string{"workspace_hierarchy_get", "workspace_task_trace"}},
+				{tc.features.TasksKernel, []string{"task_create", "task_update", "task_list", "task_get", "task_gates", "task_links", "task_decisions", "task_external_run"}},
+				{true, []string{"todo_create", "todo_update", "todo_complete", "task_scope", "task_decided", "task_retry", "todo_repositories_set", "todo_repository_links_add", "leader_progress"}},
+			} {
+				for _, tool := range family.tools {
+					if got := strings.Contains(md, "`"+tool+"("); got != family.enabled {
+						t.Errorf("signature for %s present = %t, want %t", tool, got, family.enabled)
+					}
+				}
+			}
+			if (!tc.features.PersonalTodos && strings.Contains(md, "personal_todo_")) ||
+				(!tc.features.TaskWorkspace && strings.Contains(md, "workspace_")) || strings.Contains(md, "{{") {
+				t.Error("guide includes inactive module tools or template directives")
+			}
+		})
 	}
 }
 

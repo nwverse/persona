@@ -8,6 +8,7 @@ import { sourceSubtitle } from "../../lib/format";
 import type { Session } from "../../lib/types";
 import { Button } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { claudeForkReason } from "./ClaudeTakeoverAction";
 
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
 
@@ -21,14 +22,14 @@ function StoppedTerminalControls({ mid, sid, onTerminal }: StoppedCodexTerminal)
   const resume = useResume(mid, sid);
   return (
     <>
-      <Button tone="quiet" icon="terminal" onClick={onTerminal}>{t("chat-chatview.terminal")}</Button>
+      <Button tone="quiet" icon="terminal" onClick={onTerminal}>{t("lib-terminals.terminal")}</Button>
       <Button
         tone="secondary"
         icon="play"
         busy={resume.phase === "resuming"}
         onClick={() => void resumeInTerminal(mid, sid, onTerminal)}
       >
-        {t("chat-chatview.resume")}
+        {t("session-terminalpanel.resume")}
       </Button>
     </>
   );
@@ -37,7 +38,7 @@ function StoppedTerminalControls({ mid, sid, onTerminal }: StoppedCodexTerminal)
 function StoppedResumeError({ mid, sid }: Pick<StoppedCodexTerminal, "mid" | "sid">) {
   const resume = useResume(mid, sid);
   if (resume.phase !== "failed") return null;
-  return <p role="alert" className="w-full break-words text-red">{t("chat-chatview.resume_failed", { error: resume.error })}</p>;
+  return <p role="alert" className="w-full break-words text-red">{t("session-terminalpanel.resume_failed", { error: resume.error })}</p>;
 }
 
 export function CodexReadOnlyLine({
@@ -60,13 +61,17 @@ export function CodexReadOnlyLine({
   onContinueConsumed?: () => void;
   onPendingChange?: (pending: boolean) => void;
 }) {
-  const reason = visible ? (stopped ? t("chat-chatview.stopped_line") : sourceSubtitle(session) || t("chat-chatview.view_only")) : "";
+  const claude = session.agent === "claude";
+  const takeover = session.capabilities?.claude_takeover;
+  const reason = !visible ? "" : takeover && !takeover.can_resume ? claudeForkReason(takeover.reason)
+    : stopped ? session.read_only_reason || t("chat-chatview.stopped_line") : sourceSubtitle(session) || t("chat-chatview.view_only");
   // Keep the same DOM wrapper and child slot when `visible` flips false so an active TakeoverAction dialog
   // (portaled to document.body) never unmounts across SSE updates that remove capabilities.takeover.
   return (
     <div
       role={visible ? "status" : undefined}
-      data-codex-readonly-line={visible ? "" : undefined}
+      data-codex-readonly-line={visible && !claude ? "" : undefined}
+      data-claude-takeover-line={visible && claude ? "" : undefined}
       data-stopped-agent={visible && stopped ? "" : undefined}
       hidden={!visible}
       className={visible ? "flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2" : undefined}

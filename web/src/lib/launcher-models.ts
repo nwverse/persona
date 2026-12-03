@@ -12,6 +12,16 @@ import { CODEX_EFFORTS, EFFORTS } from "./session-actions";
 import { launcherTitle, type Named } from "./provider-names";
 import type { Launcher, Session } from "./types";
 
+export interface OrchestratorSpec {
+  default_planner?: string;
+  default_executor?: string;
+}
+
+export interface OrchestratorConfig {
+  planner?: string;
+  executor?: string;
+}
+
 export interface AgentModel {
   /** What a start sends as `model` (Claude Code's aliases too: opus, sonnet…). */
   id: string;
@@ -19,11 +29,13 @@ export interface AgentModel {
   description?: string;
   /** The concrete model an alias stands for with this launcher's settings. */
   resolved?: string;
-  /** What the agent runs when no model is given: picking it is the same as picking none. */
+  /** What the agent runs when no model is given. A concrete ID is still selectable. */
   default?: boolean;
   /** Thinking efforts it takes, weakest first; none: no effort setting. */
   efforts?: string[];
   default_effort?: string;
+  /** Default Planner & Executor roles for Antigravity Orchestrator models. */
+  orchestrator?: OrchestratorSpec;
   /** Native speed choices (Codex serviceTiers), preserved rather than inferred from the model name. */
   service_tiers?: Session["service_tiers"];
   /** An ID the user typed before that ran here, remembered on the hub for this computer and launcher (#1644): listed
@@ -34,14 +46,36 @@ export interface AgentModel {
   /** The other spellings the hub folded into this row: they run the same model with the same context window here (Claude
    *  Code's tier aliases on a gateway whose tiers name one model, #10365). Each still picks this row (`listedModel`). */
   aliases?: string[];
+  /** The upstream takes this model's effort as a model id suffix and the hub folded those ids into this one row: the id
+   *  each effort runs as, by effort (they are in `aliases` too). A pick sends this row's id and an effort; the hub sends
+   *  the suffixed id. A session running one of them runs this row at that effort (`effortOfModel`). */
+  effort_models?: Record<string, string>;
+  /** Cross-protocol compatibility tier when a multi-protocol channel bridges this model for the launcher's runtime. */
+  edge_tier?: "native" | "bridged_stable" | "bridged_experimental";
 }
 
-/** Whether this catalog row natively offers Codex's Fast tier. */
-export function modelSupportsFast(m: AgentModel | undefined): boolean {
-  return Boolean(m?.service_tiers?.some((tier) => tier.id === "priority"));
+/** The effort `model` stands for on `row` when it is one of the row's effort-suffixed ids (`effort_models`), any case. */
+export function effortOfModel(row: Pick<AgentModel, "effort_models"> | undefined, model: string | undefined): string | undefined {
+  const target = model?.trim().toLowerCase();
+  if (!row?.effort_models || !target) return undefined;
+  return Object.entries(row.effort_models).find(([, id]) => id.toLowerCase() === target)?.[0];
+}
+
+export interface LocalCLIDefault {
+  model?: string;
+  model_name?: string;
+  effort?: string;
+  orchestrator?: OrchestratorConfig;
+  origin_file?: string;
+  settings_target?: string;
+  warning?: string;
+  ignored_model?: string;
+  suggested_model?: string;
 }
 
 export interface LauncherModels {
+  /** Hub-confirmed per-model quota blocks; null means the reset is unknown. */
+  unavailable_models?: Record<string, string | null>;
   /** What the launcher runs: claude, codex, traex, a runtime's agent. */
   agent: string;
   /** Empty: this agent has no list (no picker). */
@@ -50,6 +84,10 @@ export interface LauncherModels {
   locked?: string;
   /** The node accepts a model when starting the native omp launcher on the queried host (#11964). */
   supports_start_model?: boolean;
+  /** This launcher's Codex start on the queried host accepts a native service tier. */
+  supports_start_service_tier?: boolean;
+  /** Local CLI config default and warning summary for unmanaged launchers. */
+  local_default?: LocalCLIDefault;
 }
 
 /** What "Model configuration" runs when a launcher picker is left alone (GET /machines/{mid}/launchers's `default`, #2455):
@@ -58,7 +96,11 @@ export interface LauncherDefault {
   provider?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
+  /** The purpose names no model and `model` is its launcher's own default: a session running on that launcher answers
+   *  as its transcript's model, which is what this default runs (`assistantSetup`). */
+  model_source?: string;
   /** Main chat only: cli or agentsdk. */
   runtime?: string;
 }
@@ -71,6 +113,7 @@ export interface PickerTier {
   /** "" or absent: the launcher's default (the model settings' when the launcher is theirs). */
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   /** When to use it. */
   description?: string;
@@ -88,6 +131,9 @@ export interface MachineLaunchers {
    *  why in the request's language (shown off, not hidden). For "New agent" (#8109): the Persona-managed providers its
    *  own-service rule leaves out on this computer, with why; absent when there are none, or from an older hub. */
   unavailable?: UnavailableLauncher[];
+  /** "New agent" only (#17650): the Orca chat a start that keeps the default opens as, while the computer's "Start new
+   *  Agents as Orca chats" is on and its Orca offers that chat; absent otherwise and from an older hub (lib/orca-chat.ts). */
+  default_opens?: import("./orca-chat").DefaultOpens;
 }
 
 /** One of MachineLaunchers.unavailable: a launcher of the computer or a Model provider that can't run assistant chats here
@@ -103,11 +149,17 @@ export interface UnavailableLauncher {
   /** not_main_chat, api_protocol, launcher_out_of_scope, launcher_own_service, launcher_unhealthy */
   code?: string;
   reason: string;
+  /** Known subscription reset for an unavailable launcher; older hubs omit it. */
+  resets_at?: string;
 }
 
-/** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). */
-export function machineLaunchers(mid: string, opts: { purpose?: string; manager?: string; signal?: AbortSignal } = {}): Promise<MachineLaunchers> {
-  const q = opts.purpose ? `?purpose=${enc(opts.purpose)}` : "";
+/** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). `host`: what a start in
+ *  that engine host can run (New Agent's Open in, #19313); absent, the computer's default host. */
+export function machineLaunchers(mid: string, opts: { purpose?: string; host?: string; manager?: string; signal?: AbortSignal } = {}): Promise<MachineLaunchers> {
+  const query = new URLSearchParams();
+  if (opts.purpose) query.set("purpose", opts.purpose);
+  if (opts.host) query.set("host", opts.host);
+  const q = query.size ? `?${query}` : "";
   return api<MachineLaunchers>(`/machines/${enc(mid)}/launchers${q}`, { signal: opts.signal, headers: opts.manager ? { [MANAGER_HEADER]: opts.manager } : undefined });
 }
 
@@ -167,9 +219,9 @@ export const takesTypedModel = (agent: string) =>
 export const terminalOmp = (agent: string, launcher?: Pick<Launcher, "source">) =>
   agent === "omp" && (!launcher?.source || launcher.source === "zshrc" || launcher.source === "path" || launcher.source === "builtin");
 
-/** Only the plain omp command on herdr can advertise a typed model for a new terminal session (#11964). */
+/** Only the plain omp command on herdr or Orca can advertise a typed model for a new terminal session (#11964). */
 export function nativeOmpStart(agent: string, launcher: Pick<Launcher, "name" | "source"> | undefined, host: string | undefined): boolean {
-  return terminalOmp(agent, launcher) && launcher?.name === "omp" && host === "herdr";
+  return terminalOmp(agent, launcher) && launcher?.name === "omp" && (host === "herdr" || host === "orca");
 }
 
 /** omp's start capability belongs to the terminal host, including when another launcher's destination is a desktop app. */
@@ -234,18 +286,21 @@ export function listedModes(l: Pick<Launcher, "permission_modes"> | undefined): 
 }
 
 /** How a start takes a thinking effort: `any` (Claude Code, Antigravity: its model's levels, all of them while its list
- *  doesn't say), `listed` (Codex and launchers that list permission modes, `listedModes`: only the levels its model
+ *  doesn't say), `listed` (Codex, TRAE CLI and launchers that list permission modes: only the levels its model
  *  reports, #8261, #13764), `none` (the rest keep their own). */
 export type EffortRule = "any" | "listed" | "none";
 
 export function effortRule(agent: string, l?: Pick<Launcher, "permission_modes">): EffortRule {
   if (agent === "claude" || agent === "agy") return "any";
-  return agent === "codex" || listedModes(l) ? "listed" : "none";
+  return agent === "codex" || agent === "traex" || listedModes(l) ? "listed" : "none";
 }
 
 /** Claude Code and Antigravity start with a thinking effort, and Codex or a launcher that lists its modes starts with
  *  the effort its model reports (`effortRule`); the rest keep their own. */
 export const takesEffort = (agent: string, l?: Pick<Launcher, "permission_modes">) => effortRule(agent, l) !== "none";
+
+/** The catalog entry that stands for following the launcher default. */
+export const LAUNCHER_DEFAULT_MODEL_ID = "default";
 
 export function defaultModel(models: AgentModel[]): AgentModel | undefined {
   return models.find((m) => m.default);
@@ -275,7 +330,7 @@ export function defaultDetail(models: AgentModel[], followed: ModelBinding): str
   if (followed.model) return followed.model;
   const d = defaultModel(models);
   if (!d) return "";
-  return d.resolved || (d.id === "default" ? "" : d.id);
+  return d.resolved || (d.id === LAUNCHER_DEFAULT_MODEL_ID ? "" : d.id);
 }
 
 /** A row's second line: the concrete model, else the id when it says more than the name. */
@@ -294,8 +349,8 @@ export function matches(fields: (string | undefined)[], query: string): boolean 
  *  first when it matches, then the rest in the agent's order. */
 export function modelRows<M extends AgentModel>(models: M[], query: string, followed: ModelBinding = {}): { showDefault: boolean; rows: M[] } {
   const d = defaultModel(models);
-  const showDefault = !query.trim() || matches([t("lib-launcher-models.default"), "default", defaultDetail(models, followed), d && modelName(d), d?.name, d?.id, d?.resolved, d?.description], query);
-  const rows = models.filter((m) => m !== d && matches([modelName(m), m.name, m.id, m.resolved, ...(m.aliases ?? []), m.description], query));
+  const showDefault = !query.trim() || matches([t("lib-launcher-models.default"), LAUNCHER_DEFAULT_MODEL_ID, defaultDetail(models, followed), d && modelName(d), d?.name, d?.id, d?.resolved, d?.description], query);
+  const rows = models.filter((m) => m.id !== LAUNCHER_DEFAULT_MODEL_ID && matches([modelName(m), m.name, m.id, m.resolved, ...(m.aliases ?? []), m.description], query));
   return { showDefault, rows };
 }
 
@@ -314,7 +369,7 @@ export function effortChoices(list: LauncherModels | null | undefined, model: st
   const m = (id ? listedModel(list.models, id) : undefined) ?? (id ? undefined : defaultModel(list.models));
   // a typed ID (listed as typed before, or not at all): what it takes is not known
   const raw = m && !m.custom ? (m.efforts ?? []) : unknown;
-  return list.agent === "codex" ? raw.filter((e) => CODEX_LEVELS.has(e)) : raw;
+  return list.agent === "codex" || list.agent === "traex" ? raw.filter((e) => CODEX_LEVELS.has(e)) : raw;
 }
 
 /** The effort kept when the choices change: one they no longer offer goes back to "Launcher default". */
@@ -330,7 +385,7 @@ interface StartModelOptions {
   nativeOmp?: boolean;
 }
 
-/** What a start sends: the model only when it is not the default and the launcher lets it through, the effort only where
+/** What a start sends: a concrete pick when the launcher lets it through, the effort only where
  *  the start takes one (`effortRule`, by the agent and the launcher that runs) and only one the model takes. A launcher
  *  that takes typed IDs can accept one when its list couldn't be read (`undefined`); an older hub's `null` sends none. */
 export function startPicks(o: StartModelOptions & { model: string; effort: string }): { model?: string; effort?: string } {
@@ -340,9 +395,8 @@ export function startPicks(o: StartModelOptions & { model: string; effort: strin
   const out: { model?: string; effort?: string } = {};
   const m = o.list?.models.find((x) => x.id === o.model);
   if (m) {
-    // the default entry goes too when the model settings' own model would run instead (a preset picked it, #2225; the
-    // picker's "Default" row picks "")
-    if ((!m.default || (o.followed?.model && o.followed.model !== m.id)) && !o.list?.locked) out.model = m.id;
+    // A saved preset can name Claude's default alias to override the model from Model settings (#2225).
+    if (!o.list?.locked && (m.id !== LAUNCHER_DEFAULT_MODEL_ID || (o.followed?.model && o.followed.model !== m.id))) out.model = m.id;
   } else if (o.model && o.list !== null && typedModelOffered(o.agent, o.list) && validModelId(o.model)) {
     out.model = o.model;
   }
@@ -356,8 +410,8 @@ export function startPicks(o: StartModelOptions & { model: string; effort: strin
 export function tierLeftOut(tier: PickerTier, o: StartModelOptions): string[] {
   const picks = startPicks({ ...o, model: tier.model ?? "", effort: tier.effort ?? "" });
   const out: string[] = [];
-  // the list's default is what runs with no model sent (startPicks sends it when the model settings would run another)
-  const implicitDefault = !terminalOmp(o.agent, o.launcher) && !o.list?.locked && o.list?.models.some((m) => m.id === tier.model && m.default);
+  const implicitDefault = tier.model === LAUNCHER_DEFAULT_MODEL_ID && !terminalOmp(o.agent, o.launcher)
+    && !o.list?.locked && o.list?.models.some((m) => m.id === tier.model);
   if (tier.model && picks.model !== tier.model && !implicitDefault) out.push(tier.model);
   if (tier.effort && picks.effort !== tier.effort) out.push(tier.effort);
   return out;

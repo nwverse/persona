@@ -114,7 +114,7 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 	if t.continuesSource() {
 		c, ok := s.session(ctx, t.MachineID, t.SessionID)
 		d, online := s.device(ctx, t.MachineID)
-		if !online || !d.Online || s.isWorkMachine(t.MachineID) || !ok || !c.Assistant || c.Cwd == "" || s.isGuest(ctx, t.MachineID, t.SessionID) {
+		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.isGuest(ctx, t.MachineID, t.SessionID) {
 			return taskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 		}
 		sourceCwd := "" // Ordinary continuations use the source conversation's directory.
@@ -141,10 +141,6 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 		return taskInputTarget{TaskExecution: *s.sourceTaskExecution(ctx, t, params), session: t.SessionID,
 			profile: profile, strict: params["task_execution"] == true}, nil
 	}
-	base, err := s.taskModelBaseline(ctx, s.taskMachine(ctx, t))
-	if err != nil {
-		return taskInputTarget{}, err
-	}
 	if record == nil {
 		stored, err := s.modelRecord(ctx, "task."+t.ID)
 		if err != nil {
@@ -152,7 +148,21 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 		}
 		record = &stored
 	}
-	b := mergeModel(base, record.Binding)
+	override := record.Binding
+	var b ModelBinding
+	var err error
+	if t.Tier != "" {
+		b, err = s.taskTierBinding(ctx, t.Tier, s.taskMachine(ctx, t))
+		override = b // as its run treats it (taskRunSnapshot)
+	} else {
+		var base ModelBinding
+		if base, err = s.taskModelBaseline(ctx, s.taskMachine(ctx, t)); err == nil {
+			b = mergeModel(base, record.Binding)
+		}
+	}
+	if err != nil {
+		return taskInputTarget{}, err
+	}
 	ex, err := s.taskExecution(ctx, t, true, b)
 	if err == nil && ex.Cwd == "" {
 		ex.Cwd, err = s.taskInputDefaultDirectory(ctx, ex.MachineID, t.Space)
@@ -164,7 +174,7 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 	// startConversation uses the same signed-in profile as meetings. A compatible task-owned
 	// conversation keeps its own profile on resume (including the signed-out repair in resumeOwn).
 	if !t.startsFresh() && t.RunSessionID != "" && t.RunMachineID == ex.MachineID && t.RunLauncher == ex.Launcher &&
-		taskExecutionChangeReason(t, ex, record.Binding) == "" && !((t.pushesOnlyAsked() || t.Repeat != repeatOnce) && s.mayBeMain(ctx, t.RunSessionID)) {
+		taskExecutionChangeReason(t, ex, override) == "" && !((t.pushesOnlyAsked() || t.Repeat != repeatOnce) && s.mayBeMain(ctx, t.RunSessionID)) {
 		target.session = t.RunSessionID
 		if c, ok := s.session(ctx, ex.MachineID, t.RunSessionID); ok && signedOut(c) && (c.Agent == "" || c.Agent == "claude") {
 			target.profile = meetingProfile

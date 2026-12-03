@@ -66,6 +66,10 @@ func workAgentKind(launcher, agentType string) string {
 // its Trust prompt, which nobody at the pane answers, and the start is abandoned (#9462). The flag trusts the directory
 // the start chose for this run only; it writes nothing to ~/.pi/agent/trust.json, so a pi the user runs keeps asking.
 func workAgentCommand(launcher, program, model, effort, mode string) string {
+	return workAgentCommandWithSettings(launcher, program, model, effort, mode, "")
+}
+
+func workAgentCommandWithSettings(launcher, program, model, effort, mode, settingsJSON string) string {
 	cmd := launcher
 	if launcher == "" || launcher == program || workAgentKind(launcher, "") == launcher {
 		cmd = program
@@ -73,8 +77,11 @@ func workAgentCommand(launcher, program, model, effort, mode string) string {
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}
-	if program == agyAgent && effort != "" {
+	if program == agyAgent && effort != "" && !proto.IsOrchestratorModelID(model) {
 		cmd += " --effort " + shellQuote(effort)
+	}
+	if program == agyAgent && settingsJSON != "" {
+		cmd += " --settings " + shellQuote(settingsJSON)
 	}
 	if program == agyAgent {
 		cmd += agyModeFlags(mode)
@@ -88,11 +95,12 @@ func workAgentCommand(launcher, program, model, effort, mode string) string {
 // A suffixed model is a concrete native variant. Select the sibling variant
 // for an explicit effort so the two CLI options agree, including on restore.
 func agyEffortModel(model, effort string) string {
-	if effort != "" {
-		for _, level := range proto.EffortLevels {
-			if base, ok := strings.CutSuffix(model, "-"+level); ok {
-				return base + "-" + effort
-			}
+	if effort == "" || proto.IsOrchestratorModelID(model) {
+		return model
+	}
+	for _, level := range proto.EffortLevels {
+		if base, ok := strings.CutSuffix(model, "-"+level); ok {
+			return base + "-" + effort
 		}
 	}
 	return model
@@ -122,6 +130,27 @@ func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort st
 // Code. plan never gets here: a read-only start on a work agent is refused (control.go).
 func agyStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
 
+// agyAutoModeUnavailable reports whether this node's connected Antigravity runtime has advertised a restricted
+// permission_modes set that omits "auto".
+func (n *Node) agyAutoModeUnavailable(launcher string) bool {
+	if n.runtimes == nil {
+		return false
+	}
+	name := cmp.Or(launcher, agyAgent)
+	h := n.runtimes.launcherRuntime(name)
+	if h == nil && name != agyAgent {
+		h = n.runtimes.launcherRuntime(agyAgent)
+	}
+	if h == nil {
+		return false
+	}
+	l, ok := h.launcherNamed(name)
+	if !ok && name != agyAgent {
+		l, ok = h.launcherNamed(agyAgent)
+	}
+	return ok && l.PermissionModes != 0 && !slices.Contains(l.PermissionModes.List(), "auto")
+}
+
 // agyModeFlags are agy's own flags for a permission mode (agy --help: --dangerously-skip-permissions, --mode
 // accept-edits|auto|plan). default is agy's own approval, and "" (a record from before modes were kept) is no flag.
 func agyModeFlags(mode string) string {
@@ -132,6 +161,8 @@ func agyModeFlags(mode string) string {
 		return " --mode accept-edits"
 	case "auto":
 		return " --mode auto"
+	case proto.ModePlan:
+		return " --mode plan"
 	}
 	return ""
 }
@@ -160,19 +191,48 @@ func (n *Node) startWorkAgent(ctx context.Context, launch host.Launcher, cwd, la
 // startWorkAgentWithResume is startWorkAgent with an optional native Antigravity conversation UUID to resume
 // (`agy --conversation <uuid>`), used when switching back to a parked Antigravity stretch (engine_switch.go).
 func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv string) (*proto.Session, error) {
+	return n.startWorkAgentWithConfig(ctx, launch, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv, nil)
+}
+
+func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv string, orch *proto.OrchestratorConfig) (*proto.Session, error) {
 	herdrName, program, ok := workAgent(kind)
 	if !ok {
 		return nil, fmt.Errorf("unsupported agent type %q", kind)
 	}
+	if err := orch.Validate(); err != nil {
+		return nil, refusal("invalid_orchestrator_model", err.Error(), nil)
+	}
+	settingsJSON := ""
+	autoDegraded := false
 	if kind == agyAgent {
 		var err error
 		model, err = n.agyPaneStartModel(ctx, launcher, model, effort)
 		if err != nil {
 			return nil, err
 		}
+		if orchNorm := orch.Normalized(); orchNorm != nil {
+			if model != "" && !proto.IsOrchestratorModelID(model) {
+				return nil, refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
+			}
+			var catalogModels []proto.AgentModel
+			if c, err := n.launcherModels(ctx, launcher, agyAgent, false); err == nil {
+				catalogModels = c.Models
+			} else if c, ok := n.agyRuntimeModels(); ok {
+				catalogModels = c.Models
+			}
+			_, _, provider, _ := n.agyManagedChannel(ctx, launcher)
+			settingsJSON = agyLaunchSettingsJSON(provider, orchNorm, catalogModels)
+		}
 		mode = agyStartMode(mode)
+		if mode == "auto" && n.agyAutoModeUnavailable(launcher) {
+			mode = proto.ModeBypass
+			autoDegraded = true
+		}
 		n.ensureAgyHooksForLaunch() // agyhooks.go (#13950): ensure hooks exist before agy starts
 	} else {
+		if !orch.Empty() {
+			return nil, fmt.Errorf("orchestrator settings are only supported for Antigravity starts")
+		}
 		effort, mode = "", ""
 	}
 	created, err := n.newTab(ctx, launch, cwd, ws, tabName, "")
@@ -206,7 +266,7 @@ func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launche
 	if kind == agyAgent {
 		command = n.launcherCommand(launcher)
 	}
-	rawCmd := workAgentCommand(command, program, model, effort, mode)
+	rawCmd := workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON)
 	if kind == agyAgent && uuidRe.MatchString(resumeConv) {
 		rawCmd = workAgentResume(agyAgent, rawCmd, resumeConv)
 	}
@@ -244,6 +304,9 @@ func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launche
 		}
 	}
 	n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode, promptTitle(prompt))
+	if autoDegraded {
+		n.setAutoDegraded(id, true)
+	}
 	if prompt != "" {
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
@@ -255,6 +318,9 @@ func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launche
 	}
 	session := n.sessionFor(id, agent)
 	session.Agent = herdrName
+	if autoDegraded {
+		session.AutoDegraded = true
+	}
 	return session, nil
 }
 
@@ -309,6 +375,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	}
 	n.putAgentState(ctx, launch, id, st)
 	n.bindPane(pane, id)
+	n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
 }
 
@@ -332,6 +399,7 @@ func (n *Node) sendToPi(ctx context.Context, id, text string) error {
 func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit) (string, host.Agent, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var welcome agyWelcomeWatch
 	for {
 		select {
 		case <-ctx.Done():
@@ -341,7 +409,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 		}
 		if herdrName == agyAgent {
 			shown, _ := n.readPane(ctx, pane, "visible", 40)
-			if err := n.agyStartupFailure(ctx, pane, shown, exited); err != nil {
+			if err := n.agyStartupFailure(ctx, pane, shown, exited, &welcome); err != nil {
 				return "", host.Agent{}, err
 			}
 		}
@@ -403,7 +471,7 @@ func (n *Node) abandonStart(ctx context.Context, created *host.Created, kind str
 		if h == nil {
 			return err
 		}
-		stopped, quitErr := n.quitAgentRound(cctx, id, pane, h, true)
+		stopped, quitErr := n.quitAgentRound(cctx, id, pane, h, true, nil)
 		if quitErr != nil {
 			log.Printf("abandon start in pane %s: quit %s: %v", pane, kind, quitErr)
 			return err
@@ -478,6 +546,7 @@ func (n *Node) reportedWorkAgent(pane, kind string) (id string, ambiguous bool) 
 type paneMessage struct {
 	Text   string
 	Images []proto.Image
+	Source *proto.MessageSource
 }
 
 // workAgentCalls serves a hub call for a Cursor or agy session herdr runs. A message goes through herdr's
@@ -504,63 +573,87 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 		// one typed again.
 		unlock := n.typing.lock(id)
 		defer unlock()
-		if a.Agent == agyAgent {
-			var opts sendOpts
-			_ = json.Unmarshal(params, &opts)
-			if opts.ApplySwitch {
-				_ = n.state.loaded(ctx)
-				if ps := n.pendingSwitch(id); ps != nil && ps.Agent != "" {
-					if handled, err := n.applyEngineSwitch(ctx, id, a.PaneID, agyAgent, *ps, msg.Text, msg.Images, opts); handled {
-						return okResult(nil), err, true
+		var opts sendOpts
+		_ = json.Unmarshal(params, &opts)
+		if a.Agent == agyAgent && opts.ApplySwitch {
+			_ = n.state.loaded(ctx)
+			if ps := n.pendingSwitch(id); ps != nil && ps.Agent != "" {
+				if handled, err := n.applyEngineSwitch(ctx, id, a.PaneID, agyAgent, *ps, msg.Text, msg.Images, opts); handled {
+					return okResult(nil), err, true
+				}
+			}
+		}
+		rawText, imageCount := msg.Text, len(msg.Images)
+		var queued bool
+		sendFn := func() error {
+			text := rawText
+			if len(msg.Images) > 0 {
+				paths, err := n.saveImages(msg.Images)
+				if err != nil {
+					return err
+				}
+				text = strings.TrimSpace(attachImages(text, paths))
+			}
+			typedAt := time.Now()
+			var delivery *agySendWatch
+			beforeQueued := -1
+			var beforeScreen string
+			if a.Agent == agyAgent {
+				delivery = n.watchAgySend(id, a.PaneID, text, typedAt)
+				if a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked || n.workSent.recent(a.PaneID, typedAt) {
+					if screen, err := n.readPane(ctx, a.PaneID, "visible", 80); err == nil {
+						beforeScreen = screen
+						beforeQueued = len(parseAgyQueuedLines(screen))
 					}
 				}
 			}
-		}
-		if len(msg.Images) > 0 {
-			paths, err := n.saveImages(msg.Images)
-			if err != nil {
-				return nil, err, true
+			if err := n.hostPrompt(ctx, a.PaneID, text); err != nil {
+				if r := deliveryRefusal(err); r != nil {
+					if (errors.Is(err, host.ErrDialogOpen) || errors.Is(err, host.ErrAgentBlocked)) && beforeScreen != "" && screen.Choosing(beforeScreen) {
+						r = dialogRefusalOf(beforeScreen, false)
+					}
+					log.Printf("send %s: the host refused it, nothing typed: %v", id, err)
+					return r
+				}
+				return fmt.Errorf("send: %w", err)
 			}
-			msg.Text = strings.TrimSpace(attachImages(msg.Text, paths))
-		}
-		typedAt := time.Now()
-		var delivery *agySendWatch
-		beforeQueued := -1
-		var beforeScreen string
-		if a.Agent == agyAgent {
-			delivery = n.watchAgySend(id, a.PaneID, msg.Text, typedAt)
-			if a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked || n.workSent.recent(a.PaneID, typedAt) {
-				if screen, err := n.readPane(ctx, a.PaneID, "visible", 80); err == nil {
-					beforeScreen = screen
-					beforeQueued = len(parseAgyQueuedLines(screen))
+			if a.Agent == agyAgent {
+				var err error
+				queued, err = n.confirmAgySend(ctx, id, a.PaneID, text, typedAt, delivery, beforeQueued)
+				if err != nil {
+					return err
 				}
 			}
+			return nil
 		}
-		if err := n.hostPrompt(ctx, a.PaneID, msg.Text); err != nil {
-			if r := deliveryRefusal(err); r != nil {
-				if (errors.Is(err, host.ErrDialogOpen) || errors.Is(err, host.ErrAgentBlocked)) && beforeScreen != "" && screen.Choosing(beforeScreen) {
-					r = dialogRefusalOf(beforeScreen, false)
-				}
-				log.Printf("send %s: the host refused it, nothing typed: %v", id, err)
-				return nil, r, true
-			}
-			return nil, fmt.Errorf("send: %w", err), true
+		var err error
+		if a.Agent == agyAgent && opts.ClientMsgID != "" && !isSyntheticSegmentMsgID(opts.ClientMsgID) {
+			after := n.agyEchoBase(id, a.PaneID)
+			err = n.sendWithEcho(id, opts.ClientMsgID, rawText, imageCount, after, msg.Source, nil, sendFn)
+		} else {
+			err = sendFn()
 		}
-		if a.Agent == agyAgent {
-			if err := n.confirmAgySend(ctx, id, a.PaneID, msg.Text, typedAt, delivery, beforeQueued); err != nil {
-				return nil, err, true
-			}
+		if err != nil {
+			return nil, err, true
 		}
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		// Working until herdr shows the turn, so an interrupt right after the send stops it (worksent.go, #11437).
 		n.workSent.mark(a.PaneID, time.Now())
 		n.notifySessionsSoon()
 		time.AfterFunc(workSentGrace+100*time.Millisecond, func() { n.notifySessionsSoon() })
-		return okResult(nil), nil, true
+		res := map[string]any{"ok": true}
+		if queued {
+			res["queued"] = true
+		}
+		return res, nil, true
 	case "session.interrupt":
 		return okResult(n.sendKeys(ctx, a.PaneID, "escape")), nil, true
 	case "session.modes":
-		// Its mode is its start's flags, and its model and effort too; left to the Claude Code path, shift+tab would be
+		if a.Agent == agyAgent {
+			err := n.agyPaneModesCall(ctx, id, a, params)
+			return okResult(err), err, true
+		}
+		// Cursor's mode, model and effort are fixed at start; left to the Claude Code path, shift+tab would be
 		// pressed at a TUI that is not Claude Code's and fail as a 502. A launcher switch is taken before (node.go).
 		return nil, refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil), true
 	default:

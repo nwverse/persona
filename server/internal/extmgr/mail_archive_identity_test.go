@@ -29,7 +29,7 @@ func (mailReceiptSource) Download(context.Context, string, string) error {
 }
 
 func receiptMail(account string, uid uint32, at time.Time, text string) mailwire.MailSummary {
-	return mailwire.MailSummary{AccountID: account, Mailbox: "INBOX", UID: uid,
+	return mailwire.MailSummary{AccountID: mailwire.MailAccountID(account), Mailbox: "INBOX", UID: uid,
 		From: mailwire.Address{Email: "sender@example.com"}, Subject: text, Snippet: text,
 		Date: at.Format(time.RFC3339)}
 }
@@ -203,13 +203,13 @@ type multiReceiptMail struct {
 
 func (m *multiReceiptMail) ListAccounts() ([]mailwire.MailAccount, error) { return m.accounts, nil }
 func (m *multiReceiptMail) ListMessages(ctx context.Context, opt mailwire.ListOptions) (*mailwire.ListResult, error) {
-	if m.fail[opt.AccountID] {
+	if m.fail[opt.AccountID.String()] {
 		return nil, errors.New("unreadable inbox")
 	}
 	if opt.Mailbox != "" && opt.Mailbox != "INBOX" {
 		return nil, errors.New("unexpected mailbox")
 	}
-	return m.inboxes[opt.AccountID].ListMessages(ctx, opt)
+	return m.inboxes[opt.AccountID.String()].ListMessages(ctx, opt)
 }
 func (m *multiReceiptMail) GetMessage(context.Context, string, uint32, string) (*mailwire.MailMessage, error) {
 	return nil, errors.New("use snippet")
@@ -238,7 +238,11 @@ func TestMailArchiveReceiptIndependentInboxesAndErrors(t *testing.T) {
 	m.inboxes["a"].msgs = []mailwire.MailSummary{receiptMail("a", 1, at.Add(time.Minute), "a new")}
 	m.inboxes["b"].msgs = append(m.inboxes["b"].msgs, receiptMail("b", 2, at.Add(time.Minute), "b new"))
 	m.fail["a"] = true
-	page, next := receiptChanges(t, c, cursor, 1)
+	page, next, more, err := c.Changes(t.Context(), cursor, 20)
+	var partial mailArchiveReadError
+	if !errors.As(err, &partial) || len(page) != 1 || more {
+		t.Fatalf("partial archive: %d batches, more %v, %v", len(page), more, err)
+	}
 	if page[0].Chat.ID != first[1].Chat.ID || page[0].Messages[0].ID != "2" {
 		t.Fatalf("failure in one inbox affected the other: %+v", page)
 	}

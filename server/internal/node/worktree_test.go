@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,13 +18,8 @@ import (
 // setWorktreeSupport decides whether the fake herdr "has" the worktree command, for this test only.
 func setWorktreeSupport(t *testing.T, ok bool) {
 	t.Helper()
-	reset := func() {
-		worktreeSupport.once = sync.Once{}
-		worktreeSupport.ok = false
-	}
-	reset()
-	worktreeSupport.once.Do(func() { worktreeSupport.ok = ok })
-	t.Cleanup(reset)
+	worktreeSupport.set("", ok)
+	t.Cleanup(func() { worktreeSupport.clear("") })
 }
 
 type worktreeFixture struct {
@@ -579,7 +573,7 @@ func TestHerdrCoreTaskWorktreeFallsBackToGitAndStartsThere(t *testing.T) {
 	if err != nil || len(panes.Hosts) != 1 || !panes.Hosts[0].Worktree {
 		t.Fatalf("herdr-core does not advertise its worktree fallback: hosts=%+v err=%v", panes.Hosts, err)
 	}
-	if canWorktree(&ternHost{}) {
+	if canWorktree(&launchHost{setHost: newSetHost(host.Tern)}) {
 		t.Fatal("the herdr-core fallback enabled an unrelated launcher")
 	}
 	if got := branchOf(t, dest); got != "task/test" {

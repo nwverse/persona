@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const (
@@ -35,14 +37,16 @@ const (
 	MaxMessage = 64 << 20
 )
 
-// Both sides ping every PingEvery and drop the connection after PingTimeout without a pong: a laptop that went to
-// sleep leaves a TCP connection that looks open for a long time. The hub drops a connection that has not completed
-// its handshake within HelloTimeout. These are settings, not measurements.
+// Both sides ping every PingEvery and allow PingTimeout per probe. The hub drops a connection that has not
+// completed its RPC handshake within HelloTimeout. These are settings, not measurements.
 const (
 	PingEvery    = 30 * time.Second
 	PingTimeout  = 20 * time.Second
 	HelloTimeout = 40 * time.Second
 )
+
+// dialTimeout bounds the HTTP upgrade when the caller and HTTP client leave it unbounded.
+const dialTimeout = 8 * time.Second
 
 // Error codes of the bus's own refusals (rpc.Error.Code).
 const (
@@ -212,14 +216,26 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if len(c.wbuf) > 0 {
 		i := bytes.IndexByte(rest, '\n')
 		if i < 0 {
+			if err := c.checkLimit(int64(len(c.wbuf)) + int64(len(rest))); err != nil {
+				c.dropLine()
+				return 0, err
+			}
 			c.wbuf = append(c.wbuf, rest...)
 			return len(p), nil
 		}
-		c.wbuf = append(c.wbuf, rest[:i]...)
-		err := c.send(c.wbuf)
-		c.dropLine()
-		if err != nil {
-			return 0, err
+		if len(bytes.TrimSpace(c.wbuf)) == 0 && len(bytes.TrimSpace(rest[:i])) == 0 {
+			c.dropLine()
+		} else {
+			if err := c.checkLimit(int64(len(c.wbuf)) + int64(i)); err != nil {
+				c.dropLine()
+				return 0, err
+			}
+			c.wbuf = append(c.wbuf, rest[:i]...)
+			err := c.send(c.wbuf)
+			c.dropLine()
+			if err != nil {
+				return 0, err
+			}
 		}
 		rest = rest[i+1:]
 	}
@@ -229,17 +245,32 @@ func (c *Conn) Write(p []byte) (int, error) {
 			break
 		}
 		if err := c.send(rest[:i]); err != nil {
-			return 0, err
+			return len(p) - len(rest), err
 		}
 		rest = rest[i+1:]
 	}
-	c.wbuf = append(c.wbuf, rest...)
+	if len(rest) > 0 {
+		if err := c.checkLimit(int64(len(rest))); err != nil {
+			return len(p) - len(rest), err
+		}
+		c.wbuf = append(c.wbuf, rest...)
+	}
 	return len(p), nil
+}
+
+func (c *Conn) checkLimit(n int64) error {
+	if c.limit > 0 && n > c.limit {
+		return fmt.Errorf("bus: outgoing message is %d bytes (limit %d): %w", n, c.limit, rpc.ErrMessageTooLarge)
+	}
+	return nil
 }
 
 func (c *Conn) send(line []byte) error {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return nil
+	}
+	if err := c.checkLimit(int64(len(line))); err != nil {
+		return err
 	}
 	return c.ws.Write(c.ctx, websocket.MessageText, line)
 }
@@ -256,9 +287,14 @@ func (c *Conn) dropLine() {
 // Close ends the connection with a normal closure (the other side reads io.EOF).
 func (c *Conn) Close() error { return c.ws.Close(websocket.StatusNormalClosure, "") }
 
-// Keepalive pings every interval and returns when a pong does not come back within timeout, or when ctx ends. The
-// connection must be being read for pongs to arrive (an rpc peer serving on it always is).
+// Keepalive pings every interval and tolerates one pong timeout. It returns after two consecutive timeouts,
+// a transport error, or cancellation. The connection must be read concurrently for pongs to arrive.
 func Keepalive(ctx context.Context, ws *websocket.Conn, every, timeout time.Duration) error {
+	return KeepaliveWithRTT(ctx, ws, every, timeout, nil)
+}
+
+// KeepaliveWithRTT runs Keepalive and reports the round trip of each successful ping. onPong must return promptly.
+func KeepaliveWithRTT(ctx context.Context, ws *websocket.Conn, every, timeout time.Duration, onPong func(time.Duration)) error {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -267,14 +303,30 @@ func Keepalive(ctx context.Context, ws *websocket.Conn, every, timeout time.Dura
 			return ctx.Err()
 		case <-t.C:
 		}
-		pctx, cancel := context.WithTimeout(ctx, timeout)
-		err := ws.Ping(pctx)
-		cancel()
-		if err != nil {
+		// Confirm a timeout right away so detecting a dead link costs only one additional pong window.
+		for attempt := range 2 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			start := time.Now()
+			err := ws.Ping(pctx)
+			cancel()
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("no pong within %s: %w", timeout, err)
+			if err == nil {
+				if onPong != nil {
+					onPong(time.Since(start))
+				}
+				break
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if attempt == 1 {
+				return fmt.Errorf("no pong within %s: %w", timeout, err)
+			}
 		}
 	}
 }
@@ -292,17 +344,27 @@ func dial(ctx context.Context, hub, token string, client *http.Client, mode webs
 	if err != nil {
 		return nil, err
 	}
+	if _, bounded := ctx.Deadline(); !bounded && (client == nil || client.Timeout <= 0) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+	}
 	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{
 		HTTPClient:      client,
 		HTTPHeader:      http.Header{"Authorization": {"Bearer " + token}},
 		CompressionMode: mode,
 	})
 	if err != nil {
-		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-			if errorCode(resp) == CodeTokenRevoked {
-				return nil, ErrRevoked
+		if resp != nil {
+			if resp.Body != nil {
+				defer resp.Body.Close()
 			}
-			return nil, ErrRejected
+			if resp.StatusCode == http.StatusUnauthorized {
+				if errorCode(resp) == CodeTokenRevoked {
+					return nil, ErrRevoked
+				}
+				return nil, ErrRejected
+			}
 		}
 		return nil, err
 	}
@@ -323,14 +385,22 @@ func errorCode(resp *http.Response) string {
 
 // Endpoint is the bus's URL on the hub at base URL hub.
 func Endpoint(hub string) (string, error) {
+	base, err := parseHubBase(hub)
+	if err != nil {
+		return "", err
+	}
+	return base.JoinPath(strings.TrimPrefix(Path, "/")).String(), nil
+}
+
+func parseHubBase(hub string) (*url.URL, error) {
 	base, err := url.Parse(strings.TrimRight(hub, "/") + "/")
 	if err != nil || base.Host == "" {
-		return "", fmt.Errorf("bad hub url %q", hub)
+		return nil, fmt.Errorf("bad hub url %q", hub)
 	}
 	switch base.Scheme {
 	case "http", "https", "ws", "wss":
 	default:
-		return "", fmt.Errorf("bad hub url %q: want http(s)://", hub)
+		return nil, fmt.Errorf("bad hub url %q: want http(s)://", hub)
 	}
-	return base.JoinPath(strings.TrimPrefix(Path, "/")).String(), nil
+	return base, nil
 }

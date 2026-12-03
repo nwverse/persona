@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestModelBindingPermissionModeEditInheritAndValidate(t *testing.T) {
@@ -32,12 +34,21 @@ func TestModelBindingPermissionModeEditInheritAndValidate(t *testing.T) {
 	f.mu.Unlock()
 	putLaunchers(t, s, apiProvider(t, s, "direct", "messages"), storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cc-alt", Model: "alt-model"}})
 
-	// Launcher purposes expose permission_mode; direct API purposes do not.
-	for _, id := range []string{"assistant", "agent.new", purposeSupervise, purposeMeetingRoom, purposeAgent, purposeLarkAgent} {
+	// Launcher purposes (except restricted-guest meeting.room) expose permission_mode; direct API purposes do not.
+	for _, id := range []string{"assistant", "agent.new", purposeSupervise, purposeAgent, purposeLarkAgent} {
 		p := purposeOf(t, s, id)
 		if !slices.Contains(p.Fields, "permission_mode") {
 			t.Fatalf("launcher purpose %s missing permission_mode in fields: %v", id, p.Fields)
 		}
+	}
+	if room := purposeOf(t, s, purposeMeetingRoom); slices.Contains(room.Fields, "permission_mode") || room.EffectivePermission != nil {
+		t.Fatalf("meeting.room unexpectedly exposes permission_mode or effective_permission: %+v", room)
+	}
+	if w := modelRequest(s, http.MethodPatch, purposeMeetingRoom, `{"revision":0,"permission_mode":"acceptEdits"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("meeting.room accepted non-null permission_mode: %d %s", w.Code, w.Body.String())
+	}
+	if w := modelRequest(s, http.MethodPatch, purposeMeetingRoom, `{"revision":0,"permission_mode":null}`); w.Code != http.StatusOK {
+		t.Fatalf("meeting.room rejected null permission_mode cleanup: %d %s", w.Code, w.Body.String())
 	}
 	for _, id := range []string{"kb", "inbox.triage", purposeMeetingMinutes} {
 		p := purposeOf(t, s, id)
@@ -643,19 +654,19 @@ func TestModelProfilePermissionModeValidationAndCapture(t *testing.T) {
 	}{
 		{
 			name: "api purpose with permission_mode",
-			body: `{"revision":1,"name":"Bad API","purposes":{"kb":{"provider":"launcher.direct","permission_mode":"acceptEdits"}}}`,
+			body: `{"revision":0,"name":"Bad API","purposes":{"kb":{"provider":"launcher.direct","permission_mode":"acceptEdits"}}}`,
 		},
 		{
 			name: "purpose with runtime-unsupported permission_mode",
-			body: `{"revision":1,"name":"Bad Grok","purposes":{"agent.new":{"provider":"launcher.grok","permission_mode":"plan"}}}`,
+			body: `{"revision":0,"name":"Bad Grok","purposes":{"agent.new":{"provider":"launcher.grok","permission_mode":"plan"}}}`,
 		},
 		{
 			name: "purpose with discovered omp alias",
-			body: `{"revision":1,"name":"Bad OMP Alias","purposes":{"agent.new":{"provider":"launcher.alias-omp","permission_mode":"acceptEdits"}}}`,
+			body: `{"revision":0,"name":"Bad OMP Alias","purposes":{"agent.new":{"provider":"launcher.alias-omp","permission_mode":"acceptEdits"}}}`,
 		},
 		{
 			name: "tier with runtime-unsupported permission_mode",
-			body: `{"revision":1,"name":"Bad Grok Tier","tiers":{"fast":{"launcher":"grok","permission_mode":"plan"}}}`,
+			body: `{"revision":0,"name":"Bad Grok Tier","tiers":{"fast":{"launcher":"grok","permission_mode":"plan"}}}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -666,11 +677,11 @@ func TestModelProfilePermissionModeValidationAndCapture(t *testing.T) {
 	}
 
 	// Supported mode on discovered runtime succeeds.
-	if w := request(s, http.MethodPut, "/api/v1/model-profiles/custom", `{"revision":1,"name":"Good Grok","purposes":{"agent.new":{"provider":"launcher.grok","permission_mode":"bypassPermissions"}}}`); w.Code != http.StatusOK {
+	if w := request(s, http.MethodPut, "/api/v1/model-profiles/custom", `{"revision":0,"name":"Good Grok","purposes":{"agent.new":{"provider":"launcher.grok","permission_mode":"bypassPermissions"}}}`); w.Code != http.StatusOK {
 		t.Fatalf("supported runtime permission_mode rejected: %d %s", w.Code, w.Body.String())
 	}
 
-	// captureModels preserves purpose permission_mode but never copies assistant/agent.new permission_mode into seeded tiers.
+	// Capture preserves purpose permission_mode and leaves the generated presets' permission modes empty.
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: "bypassPermissions"})
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: "acceptEdits"})
 	purposes, _, tiers, err := s.captureModels(ctx)
@@ -681,7 +692,7 @@ func TestModelProfilePermissionModeValidationAndCapture(t *testing.T) {
 		t.Fatalf("captured purposes missing permission_mode: %+v", purposes)
 	}
 	if len(tiers) != 2 || tiers["core"].PermissionMode != "" || tiers["dev"].PermissionMode != "" {
-		t.Fatalf("captureModels leaked permission_mode into seeded tiers: %+v", tiers)
+		t.Fatalf("captureModels leaked permission_mode into captured tiers: %+v", tiers)
 	}
 	if !slices.Equal(tiers["core"].Aliases, []string{"strong"}) || !slices.Equal(tiers["dev"].Aliases, []string{"standard"}) {
 		t.Fatalf("captured tiers do not answer to their older names: %+v", tiers)
@@ -697,10 +708,12 @@ func TestHeadlessStartDropsUnsupportedPerMachinePermissionMode(t *testing.T) {
 		"mac": {
 			{Name: "claude", Source: "zshrc"},
 			{Name: "grok", Agent: "paseo", Source: "paseo", Assistant: true, PermissionModes: proto.PermissionModeSetOf("default", "plan", "bypassPermissions")},
+			{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, BuiltinCompanion: true, InboxPolicy: true, PermissionModes: proto.PermissionModeSetOf("default", "acceptEdits", "bypassPermissions")},
 		},
 		"server": {
 			{Name: "claude", Source: "zshrc"},
 			{Name: "grok", Agent: "paseo", Source: "paseo", Assistant: true, PermissionModes: proto.PermissionModeSetOf("default", "bypassPermissions")},
+			{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, BuiltinCompanion: true, InboxPolicy: true, PermissionModes: proto.PermissionModeSetOf("default", "bypassPermissions")},
 		},
 	}
 	f.mu.Unlock()
@@ -733,15 +746,24 @@ func TestHeadlessStartDropsUnsupportedPerMachinePermissionMode(t *testing.T) {
 		t.Fatalf("headless start dropped explicit caller permission_mode: got %v, want plan", got)
 	}
 
-	// Inbox uses its own saved mode only when the resolved runtime supports it; otherwise it returns to safe default.
-	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.grok", PermissionMode: "plan"})
+	// Non-inbox Paseo runtime is refused fail-fast for origin:inbox with CodeLauncherIncompatible.
+	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.grok", PermissionMode: "bypassPermissions"})
+	before := len(f.sends)
+	_, err := s.startOn(ctx, "server", StartParams{Text: "inbox paseo refused", Purpose: purposeAgent, Origin: OriginInbox}, false)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible || len(f.sends) != before {
+		t.Fatalf("inbox.agent paseo startOn server: err=%v sends=%d->%d, want CodeLauncherIncompatible with 0 sends", err, before, len(f.sends))
+	}
+
+	// Inbox uses its own saved mode only when the resolved inbox-capable runtime supports it; otherwise it returns to safe default.
+	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.agy", PermissionMode: "acceptEdits"})
 	if _, err := s.startOn(ctx, "server", StartParams{Text: "inbox unsupported", Purpose: purposeAgent, Origin: OriginInbox}, false); err != nil {
 		t.Fatalf("inbox.agent unsupported startOn server: %v", err)
 	}
 	if got := f.sends[len(f.sends)-1]["permission_mode"]; got != proto.ModeDefault {
 		t.Fatalf("inbox.agent forwarded unsupported saved mode: got %v, want default", got)
 	}
-	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.grok", PermissionMode: "bypassPermissions"})
+	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.agy", PermissionMode: "bypassPermissions"})
 	if _, err := s.startOn(ctx, "server", StartParams{Text: "inbox supported", Purpose: purposeAgent, Origin: OriginInbox}, false); err != nil {
 		t.Fatalf("inbox.agent supported startOn server: %v", err)
 	}
@@ -821,5 +843,174 @@ func TestAgentStartConfirmationShowsPermissionMode(t *testing.T) {
 	out, _ := spaceTool(t, s, "sleep-000-0000", "agent_start", `{"machine":"server","cwd":"/home/me/src/app","prompt":"Check config","launcher":"codex","permission_mode":"bypassPermissions"}`)
 	if !strings.Contains(out, "declined") || len(f.starts) != 0 {
 		t.Fatalf("agent_start: %s, starts %v", out, f.starts)
+	}
+}
+
+func TestAgyUnavailableAutoModeDegradesAndHidesOption(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	noAuto := proto.PermissionModeSetOf("default", "acceptEdits", "plan", "bypassPermissions")
+	f.mu.Lock()
+	f.zshrc = map[string][]proto.Launcher{
+		"server": {
+			{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, PermissionModes: noAuto},
+		},
+	}
+	f.assistantAnswer = func(params map[string]any) map[string]any {
+		return map[string]any{"session_id": "agy-degraded-conv", "permission_mode": proto.ModeBypass}
+	}
+	f.mu.Unlock()
+
+	// Model configuration rejects auto once agy advertises permission_modes without auto, while accepting bypassPermissions.
+	if w := modelRequest(s, http.MethodPatch, "assistant", `{"revision":0,"provider":"launcher.agy","permission_mode":"auto"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("assistant on restricted agy accepted auto: %d %s", w.Code, w.Body.String())
+	}
+	if w := modelRequest(s, http.MethodPatch, "assistant", `{"revision":0,"provider":"launcher.agy","permission_mode":"bypassPermissions"}`); w.Code != http.StatusOK {
+		t.Fatalf("assistant on restricted agy rejected bypassPermissions: %d %s", w.Code, w.Body.String())
+	}
+
+	// Older client explicitly requesting permission_mode=auto still succeeds with the degraded mode returned by the node.
+	sess, err := s.startOn(ctx, "server", StartParams{Text: "hi", Launcher: "agy", PermissionMode: "auto"}, false)
+	if err != nil {
+		t.Fatalf("startOn explicit auto on agy: %v", err)
+	}
+	if sess.SessionID != "agy-degraded-conv" || sess.PermissionMode != proto.ModeBypass {
+		t.Fatalf("degraded session = %+v, want session_id=agy-degraded-conv permission_mode=%q", sess, proto.ModeBypass)
+	}
+
+	// Implicit DefaultPermissionMode=auto is dropped for restricted agy and returns the settled mode.
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "auto" })
+	if w := modelRequest(s, http.MethodPatch, "assistant", `{"revision":1,"provider":"launcher.agy","permission_mode":null}`); w.Code != http.StatusOK {
+		t.Fatalf("clear assistant permission_mode: %d %s", w.Code, w.Body.String())
+	}
+	sess, err = s.startOn(ctx, "server", StartParams{Text: "hi default", Launcher: "agy"}, false)
+	if err != nil {
+		t.Fatalf("startOn implicit auto default on agy: %v", err)
+	}
+	lastSend := f.sends[len(f.sends)-1]
+	if _, forwarded := lastSend["permission_mode"]; forwarded {
+		t.Fatalf("restricted agy forwarded unsupported implicit auto mode: %v", lastSend)
+	}
+	if sess.PermissionMode != proto.ModeBypass {
+		t.Fatalf("implicit default degraded session = %+v, want permission_mode=%q", sess, proto.ModeBypass)
+	}
+}
+
+func TestModelPurposeEffectivePermissionResolution(t *testing.T) {
+	s, f, _ := modelService(t)
+	noAuto := proto.PermissionModeSetOf("default", "acceptEdits", "plan", "bypassPermissions")
+	restrictedAgy := proto.PermissionModeSetOf("default", "bypassPermissions")
+	f.mu.Lock()
+	f.zshrc = map[string][]proto.Launcher{
+		"server": {
+			{Name: "codex", Agent: "codex", Source: "zshrc"},
+			{Name: "omp", Agent: "omp", Source: "zshrc"},
+			{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, InboxPolicy: true, PermissionModes: noAuto},
+			{Name: "agy-strict", Agent: "agy", Source: "agy", Assistant: true, InboxPolicy: true, PermissionModes: restrictedAgy},
+		},
+	}
+	f.mu.Unlock()
+
+	catalogPerm := func(wantGlobal string) map[string]ModelPurpose {
+		t.Helper()
+		r := modelRequest(s, http.MethodGet, "", "")
+		var out struct {
+			Purposes              []ModelPurpose `json:"purposes"`
+			DefaultPermissionMode string         `json:"default_permission_mode"`
+		}
+		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &out) != nil {
+			t.Fatalf("catalog: %d %s", r.Code, r.Body.String())
+		}
+		if out.DefaultPermissionMode != wantGlobal {
+			t.Fatalf("catalog default_permission_mode = %q, want %q", out.DefaultPermissionMode, wantGlobal)
+		}
+		m := make(map[string]ModelPurpose, len(out.Purposes))
+		for _, p := range out.Purposes {
+			m[p.ID] = p
+		}
+		return m
+	}
+
+	// 1. No Global default: assistant/main show implicit bypassPermissions fallback; agent.new shows launcher default (empty Mode); inbox shows safety boundary.
+	byID := catalogPerm("")
+	if ep := byID["assistant"].EffectivePermission; ep == nil || ep.Mode != proto.ModeBypass || ep.SourceKind != "implicit_fallback" || !ep.ImplicitBypass {
+		t.Fatalf("assistant effective_permission = %+v", ep)
+	}
+	if ep := byID[purposeMain].EffectivePermission; ep == nil || ep.Mode != proto.ModeBypass || ep.SourceKind != "implicit_fallback" || !ep.ImplicitBypass {
+		t.Fatalf("assistant.main effective_permission = %+v", ep)
+	}
+	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("agent.new effective_permission = %+v", ep)
+	}
+
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass})
+	if ep := purposeOf(t, s, purposeAgent).EffectivePermission; ep == nil || ep.Mode != proto.ModeDefault || ep.SourceKind != "safety_boundary" {
+		t.Fatalf("inbox.agent with bypass parent = %+v", ep)
+	}
+
+	// 2. Global default set: unset assistant and lark.agent resolve to global_default, while unpinned agent.new still uses launcher default.
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude"})
+	byID = catalogPerm("acceptEdits")
+	if ep := byID["assistant"].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" || ep.ImplicitBypass {
+		t.Fatalf("assistant with global default = %+v", ep)
+	}
+	if ep := byID[purposeLarkAgent].EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" {
+		t.Fatalf("lark.agent with global default = %+v", ep)
+	}
+	if ep := byID["agent.new"].EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("agent.new with global default = %+v, want empty Mode / launcher_default", ep)
+	}
+
+	// 3. Explicit override surfaces fallback metadata even before clearing the override.
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeDefault})
+	if ep := purposeOf(t, s, "assistant").EffectivePermission; ep == nil || ep.SourceKind != "explicit" || ep.Mode != proto.ModeDefault ||
+		ep.FallbackMode != proto.ModeBypass || ep.FallbackSourceKind != "implicit_fallback" || !ep.FallbackImplicitBypass {
+		t.Fatalf("assistant explicit fallback = %+v", ep)
+	}
+
+	// 4. Parent explicit permission inherited on same provider, broken when child overrides provider (even with child's own override).
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModePlan})
+	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.Mode != proto.ModePlan || ep.SourceKind != "parent" || ep.SourcePurposeID != "assistant" || ep.ParentBroken {
+		t.Fatalf("assistant.main inheriting parent = %+v", ep)
+	}
+	setModel(t, s, purposeMain, ModelBinding{Provider: "launcher.codex"})
+	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.Mode != "acceptEdits" || ep.SourceKind != "global_default" || !ep.ParentBroken || ep.BrokenParentID != "assistant" {
+		t.Fatalf("assistant.main cross-provider parent_broken = %+v", ep)
+	}
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "" })
+	setModel(t, s, purposeMain, ModelBinding{Provider: "launcher.codex", PermissionMode: proto.ModeDefault})
+	if ep := purposeOf(t, s, purposeMain).EffectivePermission; ep == nil || ep.SourceKind != "explicit" || ep.Mode != proto.ModeDefault ||
+		!ep.ParentBroken || ep.BrokenParentID != "assistant" ||
+		ep.FallbackMode != proto.ModeBypass || ep.FallbackSourceKind != "implicit_fallback" || !ep.FallbackImplicitBypass {
+		t.Fatalf("assistant.main cross-provider explicit fallback = %+v", ep)
+	}
+
+	// 5. Unsupported modes degrade to safety boundary (inbox.agent) or launcher_default.
+	setModel(t, s, purposeAgent, ModelBinding{Provider: "launcher.agy-strict", PermissionMode: "acceptEdits"})
+	if ep := purposeOf(t, s, purposeAgent).EffectivePermission; ep == nil || ep.Mode != proto.ModeDefault || ep.SourceKind != "safety_boundary" {
+		t.Fatalf("inbox.agent unsupported saved mode = %+v", ep)
+	}
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "auto" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy"})
+	if ep := purposeOf(t, s, "assistant").EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("assistant unsupported global auto on restricted agy = %+v", ep)
+	}
+	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "" })
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.omp", PermissionMode: "acceptEdits"})
+	if ep := purposeOf(t, s, "assistant").EffectivePermission; ep == nil || ep.Mode != "" || ep.SourceKind != "launcher_default" {
+		t.Fatalf("assistant legacy mode on omp = %+v", ep)
+	}
+}
+
+func TestTraexHeadlessProfilePermission(t *testing.T) {
+	s, _ := routineTierFixture(t)
+	p := ModelProfile{ID: "sample", Name: "Sample", Purposes: map[string]ModelBinding{
+		"assistant": {Provider: "launcher.traex", PermissionMode: "plan"},
+	}}
+	if err := s.checkModelProfileForSave(t.Context(), &p, nil); err != nil {
+		t.Fatal(err)
 	}
 }

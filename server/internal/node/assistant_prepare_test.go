@@ -71,8 +71,12 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 			for _, cwd := range []string{first, second} {
 				env, release := n.assistantLarkEnv(cwd, "")
 				release()
+				wantPath := n.assistantBin(cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
+				if opGuardActive(n.dir) {
+					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), opGuardBinDir(n.dir))
+				}
 				if !slices.Contains(env, "PERSONA_ASSISTANT_BIN="+n.assistantBin(cwd)) ||
-					!slices.Contains(env, "PATH="+n.assistantBin(cwd)+string(os.PathListSeparator)+os.Getenv("PATH")) {
+					!slices.Contains(env, "PATH="+wantPath) {
 					t.Fatalf("the process does not use its own command directory: %v", env)
 				}
 			}
@@ -406,6 +410,42 @@ func TestWorkGuideSurvivesNodeRestart(t *testing.T) {
 			_, err := os.Stat(filepath.Join(dir, "persona-work", "references", "record.md"))
 			if guide != "" && err != nil || guide == "" && !os.IsNotExist(err) {
 				t.Fatalf("guide=%q resumed %s: %v", guide, runtime, err)
+			}
+		}
+	}
+}
+
+func TestWorkGuidePrepareAppliesFeatureChanges(t *testing.T) {
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
+	n, _ := testNode(t)
+	n.dir, n.bin, n.logger = t.TempDir(), "/opt/example/personad", log.New(io.Discard, "", 0)
+	params := map[string]any{"dir": ".persona/assistant", "claude_md": "full", "work_guide_md": "compact"}
+	for _, announce := range []bool{true, false} {
+		if announce {
+			params["work_guide_features"] = map[string]bool{"tasks_kernel": true, "personal_todos": true, "task_workspace": true}
+		} else {
+			delete(params, "work_guide_features") // prepare from an older manager
+		}
+		out, err := n.handle(t.Context(), "assistant.prepare", mustJSON(params))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwd := out.(map[string]any)["cwd"].(string)
+		n.assistantPrepared = nil
+		n.assistantRuntimeSkills(cwd)
+		for _, runtime := range []string{".claude", ".agents"} {
+			dir := filepath.Join(cwd, runtime, "skills", "persona-work", "references")
+			for file, tools := range map[string][]string{"record.md": {"personal_todo_create"}, "progress.md": {"task_gates", "workspace_task_trace"}} {
+				body, err := os.ReadFile(filepath.Join(dir, file))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, tool := range tools {
+					if strings.Contains(string(body), tool) != announce {
+						t.Errorf("%s/%s presence of %s did not match the manager's announcement (%t)", runtime, file, tool, announce)
+					}
+				}
 			}
 		}
 	}
