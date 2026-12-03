@@ -127,7 +127,9 @@ export function TaskWaitInfo({ todo, merges: legacyMerges = [], expanded = false
       <TaskWatchInfo todo={todo} watch={watch} condition={info.wake} until={info.until} expanded={isExpanded} />
     </Suspense>}
     {isExpanded && (
-      <div id={detailsId} data-wait-details className={cx("space-y-1 break-words", !expanded && "mt-1.5 rounded-md border-l-2 border-line bg-field/45 px-2.5 py-2")}>
+      <div id={detailsId} data-wait-details className={cx("space-y-1 break-words",
+        !expanded && "mt-1.5 rounded-md border-l-2 border-line bg-field/45 px-2.5 py-2",
+        !expanded && contactURL && "pointer-coarse:mt-6")}>
         {contactURL ? <a data-wait-contact href={contactURL} target="_blank" rel="noreferrer noopener" className="touch-hit block break-words text-accent-ink hover:underline">
           {contactLabel}
         </a> : contact ? <p data-wait-contact>{contactLabel}</p> : info.contactExpected && <p data-wait-contact-missing className="text-ink-3">{t("task-wait.contact_unknown")}</p>}
