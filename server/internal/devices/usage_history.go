@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
 // Token usage history (docs/server/machines.md "Token usage history"): the calendar of tokens a day on the assistant's
@@ -26,7 +27,7 @@ const (
 	usageDaysDefault = 20 * 7
 	// usageHoursMax is the most days GET /api/v1/usage/hours gives by the hour (the ten-minute rows' week).
 	usageHoursMax = 7
-	// usagePaceDays: the usual day is the average of this many days before today (UsagePace).
+	// usagePaceDays: the usual day is the average of this many days before today (devicewire.UsagePace).
 	usagePaceDays = 7
 )
 
@@ -86,21 +87,7 @@ type UsageHours struct {
 	Stored   bool                `json:"stored"`
 	// Pace is today against a usual day; absent without the history in Postgres or with nothing used in the days
 	// before today (an older manager never sends it).
-	Pace *UsagePace `json:"pace,omitempty"`
-}
-
-// UsagePace is today's tokens against the usual day (#21788, the web's Resources page): the average of the
-// usagePaceDays days before today in the user's zone, up to this time of day and whole, and by the hour on the clock.
-// Every kind of token, as today's tokens.
-type UsagePace struct {
-	Today      int64 `json:"today"`        // today's tokens so far
-	UsualByNow int64 `json:"usual_by_now"` // the days before's average up to this time of day
-	UsualDay   int64 `json:"usual_day"`    // the days before's average whole day
-	Projected  int64 `json:"projected"`    // today's, and the days before's average after this time of day
-	Days       int   `json:"days"`         // the days the average is over
-	// UsualHours: the days before's average in each hour on the clock, 0 to 23 (an hour a clock change repeats adds
-	// to its hour; one it skips has nothing), to draw the usual day.
-	UsualHours []int64 `json:"usual_hours"`
+	Pace *devicewire.UsagePace `json:"pace,omitempty"`
 }
 
 // usageDayBounds are the starts of the last n days in loc and the start of tomorrow (n+1 times).
@@ -288,7 +275,7 @@ func (d *Devices) usageHours(ctx context.Context, n int, now time.Time) (UsageHo
 
 // usagePace is today against the usagePaceDays days before it in the user's zone, from the stored history; nil when
 // nothing was used in those days (no usual day to compare with).
-func (d *Devices) usagePace(ctx context.Context, now time.Time) (*UsagePace, error) {
+func (d *Devices) usagePace(ctx context.Context, now time.Time) (*devicewire.UsagePace, error) {
 	loc := d.location()
 	n := usagePaceDays
 	starts := usageDayBounds(now, loc, n+1) // the n days before today, today, tomorrow
@@ -337,7 +324,7 @@ func (d *Devices) usagePace(ctx context.Context, now time.Time) (*UsagePace, err
 	for h := range usual {
 		usual[h] /= int64(n)
 	}
-	return &UsagePace{Today: today, UsualByNow: before / int64(n), UsualDay: (before + after) / int64(n),
+	return &devicewire.UsagePace{Today: today, UsualByNow: before / int64(n), UsualDay: (before + after) / int64(n),
 		Projected: today + after/int64(n), Days: n, UsualHours: usual}, nil
 }
 
