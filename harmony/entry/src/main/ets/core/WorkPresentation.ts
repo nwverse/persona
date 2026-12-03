@@ -34,7 +34,7 @@ export function workToolArguments(use: TranscriptItem): string {
 }
 
 // A tool step as plain text for a chat export: its name, its arguments and what it returned.
-export function workExportText(use: TranscriptItem, results: TranscriptItem[], fallbackTitle: string): string {
+export function workExportText(use: TranscriptItem, results: readonly TranscriptItem[], fallbackTitle: string): string {
   const input = use.tool_input ?? use.input;
   const empty = input !== null && typeof input === 'object' && !Object.keys(input as object).length;
   return [workToolName(use) || fallbackTitle, empty ? use.text || '' : workToolArguments(use),
