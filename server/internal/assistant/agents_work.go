@@ -208,12 +208,13 @@ type workBook struct {
 	// action that alone would have gone on with the session's last stop had its switch been on (actOn). Both are for
 	// the weekly setup block's counts (setup_suggest.go) and are not kept over a restart: what they cannot say is
 	// not counted.
-	told     map[[2]string]time.Time
-	would    map[[2]string]string
-	seen     map[[2]string]time.Time // the turn whose first look was recorded
-	started  map[[2]string]time.Time // local time of the latest turn-start event
-	viewed   map[[2]string]bool      // a view since that event
-	approved map[[2]string]approval  // a risky next step the user said yes to, for the wait it ends
+	told      map[[2]string]time.Time
+	would     map[[2]string]string
+	seen      map[[2]string]time.Time      // the turn whose first look was recorded
+	started   map[[2]string]time.Time      // local time of the latest turn-start event
+	formalAsk map[[2]string]formalAskEntry // formal question card (ask_user / task_review needs_user) sent in the current turn
+	viewed    map[[2]string]bool           // a view since that event
+	approved  map[[2]string]approval       // a risky next step the user said yes to, for the wait it ends
 	// answering marks cards whose answer is being delivered to the agent: a repeated callback in the send window
 	// (a redelivered webhook, a second tap, phone and watch together) is the same answer, not a second one.
 	answering map[string]bool
@@ -248,6 +249,7 @@ func (b *workBook) init() {
 		b.told = map[[2]string]time.Time{}
 		b.would = map[[2]string]string{}
 		b.seen = map[[2]string]time.Time{}
+		b.formalAsk = map[[2]string]formalAskEntry{}
 		b.started = map[[2]string]time.Time{}
 		b.viewed = map[[2]string]bool{}
 		b.approved = map[[2]string]approval{}
@@ -484,13 +486,14 @@ func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
 func retiredRetry(c proto.Session, e db.SessionWork) (db.SessionWork, bool) {
 	retry := e.Work.On == proto.WaitTransient || e.Work.On == proto.WaitUser && e.Retries > 0
 	failure, _ := latestTurnError(c)
-	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" {
+	if !retry || c.Status != proto.StatusDone || !c.UpdatedAt.After(e.TurnAt) || failure != "" || transientRateLimited(c) {
 		return e, false
 	}
 	e.TurnAt = c.UpdatedAt
 	e.Work = proto.WorkState{TurnAt: c.UpdatedAt, At: time.Now().UTC(), By: "rule"}
 	e.WakeAt, e.InteractionID = nil, ""
 	e.Retries, e.Wakes = 0, 0
+	e.RateLimitRetries, e.RateLimitLauncher = 0, ""
 	return e, true
 }
 
@@ -822,10 +825,24 @@ func (s *Service) workReport(ctx context.Context) *WorkReport {
 // workCards are the cards out (the snapshot's interactions besides ask_user's), oldest first.
 func (s *Service) workCards() []proto.Interaction {
 	s.work.mu.Lock()
-	defer s.work.mu.Unlock()
 	out := make([]proto.Interaction, 0, len(s.work.cards))
+	var replies []int
 	for _, ix := range s.work.cards {
+		if e := s.work.entries[[2]string{ix.MachineID, ix.SessionID}]; e != nil && e.Work.By == conversationReplyBy && e.InteractionID == ix.ID {
+			replies = append(replies, len(out))
+		}
 		out = append(out, ix)
+	}
+	s.work.mu.Unlock()
+	if len(replies) > 0 {
+		cfg := s.settings(context.Background())
+		mainMachine := s.confirmedMainMachine(context.Background(), cfg)
+		for _, i := range replies {
+			if cfg.Main != "" && mainMachine != "" && (out[i].SessionID != cfg.Main || out[i].MachineID != mainMachine) {
+				// One request home in Main; the original session remains the answer target.
+				out[i].FoldedUnder, out[i].FoldedUnderMachineID = cfg.Main, mainMachine
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out

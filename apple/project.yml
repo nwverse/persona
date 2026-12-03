@@ -25,6 +25,8 @@ include:
     enable: ${PERSONA_HOMEKIT}
   - path: meta-wearables.yml
     enable: ${PERSONA_META_WEARABLES}
+  - path: meta-wearables-applinks.yml
+    enable: ${PERSONA_META_UNIVERSAL_LINK}
   # "Call Persona using Persona" through SiriKit (docs/apple/siri.md「Calling Persona」): the Intents extension,
   # Siri entitlement and PersonaSiriCalls flag, merged in only when config.json app.siri_calls is true
   # (PERSONA_SIRI_CALLS=YES, set by env). NSSiriUsageDescription stays in targets.Persona.info.properties below.
@@ -717,6 +719,7 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources:
+      # Includes DirectionClearTests.swift. XcodeGen adds Swift sources recursively.
       - path: PersonaTests
         excludes: ["*.json", "*.py"] # Static checks and TokenBaseline.json are read from the source tree, not the bundle
       # The same shared source as #9694's Android consumer, compiled only into this iOS test bundle (#11069).
@@ -772,6 +775,19 @@ targets:
         TEST_TARGET_NAME: AboutVersionAccessibilityHost
   # UI tests drive the real app in the simulator against the configured hub (scripts/app/ui-test.sh); not in the
   # default test run, which must work offline.
+  PersonaVisionUITests:
+    type: bundle.ui-testing
+    platform: visionOS
+    sources:
+      - path: PersonaVisionUITests
+    dependencies:
+      - target: PersonaVision
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PERSONA_BUNDLE_ID).visionuitests
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: PersonaVision
   PersonaUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -846,5 +862,10 @@ schemes:
     build:
       targets:
         PersonaVision: all
+        PersonaVisionUITests: [test]
     run:
       config: Debug
+    test:
+      targets: [PersonaVisionUITests]
+      language: en
+      region: US

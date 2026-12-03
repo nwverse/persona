@@ -41,9 +41,18 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	listed := map[string]proto.Interaction{}
 	lang := s.commandInputLang(p.Interactions)
 	for _, ix := range p.Interactions {
-		// Display-copy, decision-class and outbound-sender fields are manager-owned at every node-controlled ingress.
-		ix.MirrorOf, ix.MirrorMain, ix.AnswerDelivery = "", false, ""
+		// Display-copy, approval-batch, decision-class and outbound-sender fields are manager-owned at every node-controlled ingress.
+		ix.MirrorOf, ix.MirrorMain = "", false
+		ix.AnswerState = proto.AnswerDelivery{}
+		ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
+		ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
+		ix.OwnerProposal, ix.NoExpiry = false, false
+		ix.OwnerApprovalPhrases = nil
+		ix.NoHandBack = false
 		ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
+		if ix.Kind != proto.IxPermission {
+			ix.GatedCommand = nil
+		}
 		ix.DecisionClass = ""
 		ix.SenderOptions, ix.DefaultSender = nil, ""
 		// A command-input card comes only from this list, in its own shape (fleet_ix_command.go).
@@ -86,7 +95,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 		}
 		if _, ok := listed[id]; ok {
 			replaced[id] = true
-		} else if pd.answerDelivery == proto.AnswerQueued {
+		} else if pd.answerDelivery.IsQueued() {
 			// A rollout receipt may withdraw the card before the in-flight node
 			// call returns. Let that call decide whether our answer delivered.
 			continue

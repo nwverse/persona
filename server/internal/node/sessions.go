@@ -113,16 +113,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	// with no transcript yet all have none) came out in a new order on every pass, each one a whole new list for the hub.
 	for _, id := range slices.Sorted(maps.Keys(agents)) {
 		a := agents[id]
+		cwd := n.reportedAgentCwd(ctx, id, a)
 		codexPaneHome := ""
 		if a.Agent == "codex" && n.codices != nil && !isCodexWaitID(id) {
 			codexPaneHome = n.codexHomeOf(id)
 		}
 		emitUnavailableCodex := func() {
-			base := proto.Session{SessionID: id, Agent: a.Agent, Cwd: a.Cwd, Title: a.Title}
+			base := proto.Session{SessionID: id, Agent: a.Agent, Cwd: cwd, Title: a.Title}
 			if last, ok := n.lastCodexRow(id); ok {
 				base = last
 			}
-			out = append(out, unavailableCodexRow(base))
+			out = append(out, n.unavailableCodexRow(base))
 			if pass != nil {
 				if pass.unavailable == nil {
 					pass.unavailable = map[string]bool{}
@@ -141,7 +142,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			a.AgentStatus = n.liveStatus(id, a, now)
 		}
 		s := proto.Session{
-			SessionID: id, Cwd: a.Cwd, Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
+			SessionID: id, Cwd: cwd, Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
 			WorkspaceID: a.WorkspaceID, AgentName: a.Name, Title: a.Title, Agent: a.Agent,
 			ExternalURL: a.ExternalURL, Chat: a.Chat, Topic: a.Topic, Dispatched: a.Dispatched,
 		}
@@ -612,6 +613,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	n.listRows.Store(int32(max(peak, len(out))))
 	// Terminal-owned Codex parents were already seen before history was added: over the whole list, before any row goes.
+	n.linkCodexSidesIn(out, pass)
 	resolveCodexHierarchy(out)
 	// A conversation that moved between Claude Code and Codex is one row, the session running it now: the sessions it
 	// ran in before are left out (engine_switch.go).
@@ -648,6 +650,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
 			fillGitPlace(s)            // project, worktree and branch for the apps' tree (gitplace.go)
 			s.CanFork = n.forkable(*s) // "Branch to New Chat" (fork.go)
+			n.claudeTakeoverRow(s)
 		}
 		if j != i {
 			out[j] = *s
@@ -663,6 +666,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	out = out[:j]
 	n.nameAgyAliases(out, agyConversations) // the ids an agy conversation went by, on the row listing it (agyaliases.go)
 	n.markAgyStopped(out, agyRuntimeIDs)    // and one the user closed, stopped by them (agystopped.go)
+	n.markAgyExited(out)                    // and one whose agy CLI exited outside Persona, offline (agyexited.go)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
 	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
 		if out = foldDesktopEarlier(out, folds, n.alwaysListed()); len(out) == 0 {
@@ -782,7 +786,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {
 			s.Space = sp
 		}
-		if (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
+		// A backend Orca pane needs an observed directory, even when none is available.
+		needsObservedCwd := st.OrcaBackendWorkspace && host.ParsePane(s.PaneID).Kind == host.Orca
+		if !needsObservedCwd && (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
 			s.Cwd = st.Cwd
 		}
 		if st.IsSubagent && !s.Assistant {

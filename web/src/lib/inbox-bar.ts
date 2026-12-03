@@ -21,8 +21,8 @@ export interface BarEntry {
 }
 
 /** Why the list draws nothing under the choice: nothing open anywhere (caught_up, or filtered / no_match under the chips
- *  or the search), or only this choice is empty (section). */
-export type BarEmpty = "caught_up" | "section" | "filtered" | "no_match" | null;
+ *  or the search, scoped under an Inbox scope), or only this choice is empty (section). */
+export type BarEmpty = "caught_up" | "section" | "filtered" | "no_match" | "scoped" | null;
 
 /** Each section's rows under the filters and the search: Needs you's items and the Agents waiting, In progress, FYI,
  *  Collapsed, and the done rows loaded (the list's and its history's). */
@@ -49,6 +49,9 @@ export interface BarInput {
   search: boolean;
   /** The hub's day counts added up; undefined on a hub without them. They count only with no filter and no search. */
   doneDays?: number;
+  /** An Inbox scope narrows the list (docs/assistant/inbox.md "Channels and scopes"): nothing open in it is not the
+   *  whole Inbox caught up. */
+  scoped?: boolean;
 }
 
 export interface InboxBar {
@@ -59,7 +62,7 @@ export interface InboxBar {
 }
 
 /** The bar, what the list draws under `chosen`, and why it is empty when it draws nothing. */
-export function inboxBar({ rows, chosen, chips, search, doneDays }: BarInput): InboxBar {
+export function inboxBar({ rows, chosen, chips, search, doneDays, scoped = false }: BarInput): InboxBar {
   const has: Record<BarSection, boolean> = {
     action: rows.action > 0,
     working: rows.working > 0,
@@ -75,8 +78,9 @@ export function inboxBar({ rows, chosen, chips, search, doneDays }: BarInput): I
   }));
   const shown = chosen === "all" ? ORDER.filter((k) => has[k]) : has[chosen] ? [chosen] : [];
   const open = has.action || has.working || has.fyi || has.noise;
-  // nothing open anywhere: the whole Inbox's empty state, as before the bar
-  const nothing: BarEmpty = chips ? "filtered" : search ? "no_match" : "caught_up";
+  // nothing open anywhere: the whole Inbox's empty state, as before the bar; under a scope, the scope's (the chips and
+  // the search say so first, since clearing them is the way back that keeps the scope)
+  const nothing: BarEmpty = chips ? "filtered" : search ? "no_match" : scoped ? "scoped" : "caught_up";
   let empty: BarEmpty = null;
   if (chosen === "done") empty = has.done ? null : chips ? "filtered" : search ? "no_match" : "section";
   else if (chosen === "all") empty = open ? null : nothing;

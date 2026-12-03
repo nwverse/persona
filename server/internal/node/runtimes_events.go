@@ -106,6 +106,7 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			raw := n.echoedRaw(p.SessionID, params, "items") // echo.go
 			raw = n.toolViews.attachRaw(p.SessionID, raw, "items", true)
 			raw = n.ttft.annotateRaw(p.SessionID, raw, "items", true)
+			raw = markTextLangRaw(raw, "items")
 			_ = n.peer.Notify("session.items", raw)
 		}
 	case "session.delta":
@@ -153,9 +154,10 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 	if label == "" {
 		label = rt
 	}
+	noSendReason := label + " 没有开放从手机发消息"
 	readOnly := ""
 	if !caps.Send {
-		readOnly = label + " 没有开放从手机发消息"
+		readOnly = noSendReason
 	}
 	// A row names the workspace it is in only for an engine runtime whose workspaces are the catalog's
 	// (runtimeworkspaces.go): the apps tie the session to that catalog row by it. Any other runtime's workspace_id is no
@@ -236,7 +238,7 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		// Rename and rewind (#6294) are for the runtime's own top-level sessions, not a sub-Agent's row: a "<session>@<id>"
 		// is an agent inside a session, not one the runtime lists, and a session another one started folds under it.
 		sub := s.IsSubagent || strings.Contains(s.SessionID, subagentSep)
-		// A row may narrow what the runtime declared for its own session: its rewind, its modes and its model (what the
+		// A row may narrow what the runtime declared for its own session: sending, rewind, modes and model (what the
 		// agent behind it can do: Paseo's providers differ, and Paseo changes nothing of an agent it keeps archived,
 		// #8133). Only a row may offer to restore the files with a rewind. A row that says nothing keeps what the runtime
 		// declared (an older bridge's rows).
@@ -244,6 +246,13 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		if s.Capabilities != nil {
 			own = *s.Capabilities
 		}
+		// An explicit read-only reason and read capability distinguish this restriction from older rows whose
+		// capabilities only describe another feature and whose Send field is consequently the zero value.
+		rowReadOnly := readOnly
+		if caps.Send && own.Read && !own.Send && s.ReadOnlyReason != "" {
+			rowReadOnly = noSendReason
+		}
+		canSend := caps.Send && rowReadOnly == ""
 		keeps := func(c *bool) bool { return c == nil || *c }
 		rewind := caps.Rewind && !sub && keeps(own.Rewind)
 		rewindCode := rewind && own.RewindCode != nil && *own.RewindCode
@@ -261,8 +270,8 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent) {
 			permissionModes = 0
 		}
-		rowCaps := proto.SessionCapabilities{Read: true, Send: caps.Send, Interrupt: caps.Interrupt, Approve: true,
-			A2AWakeOnSend:     caps.Send && own.A2AWakeOnSend && !sub && !s.Archived,
+		rowCaps := proto.SessionCapabilities{Read: true, Send: canSend, Interrupt: caps.Interrupt, Approve: true,
+			A2AWakeOnSend:     canSend && own.A2AWakeOnSend && !sub && !s.Archived,
 			SupervisionPolicy: caps.Assistant && caps.SupervisionPolicy && !sub,
 			Close:             capBool(caps.Close), Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub,
@@ -274,7 +283,7 @@ func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id,
 			*s.Capabilities = rowCaps
 			capsByValue[rowCaps] = s.Capabilities
 		}
-		s.ReadOnlyReason, s.Attached, s.CodexRoute, s.CodexRouteNote = readOnly, false, "", ""
+		s.ReadOnlyReason, s.Attached, s.CodexRoute, s.CodexRouteNote = rowReadOnly, false, "", ""
 		// The pane is the engine's to show (pi.go joins it with the engine's pane), not part of the runtime's row.
 		if s.PaneID != "" && validPane(s.PaneID) {
 			panes[s.SessionID] = s.PaneID
@@ -353,18 +362,29 @@ func (n *Node) runtimeWatch(h *runtimeConn, id string, since int) error {
 // interaction (one with an id the runtime chose or a tool call id) answers with code node_gone: the runtime asks the
 // next node with the same id.
 func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMessage) (any, error) {
+	// Decode interaction via RawMessage rather than embedding proto.Interaction:
+	// (*proto.Interaction).UnmarshalJSON (#19406) would otherwise promote onto an
+	// outer struct and silently drop sibling fields such as permission_mode.
 	var p struct {
-		Interaction struct {
-			proto.Interaction
-			PermissionMode string `json:"permission_mode"`
-		} `json:"interaction"`
+		Interaction json.RawMessage `json:"interaction"`
 		// TimeoutSeconds: how long the runtime waits at most (default: the hook timeout).
 		TimeoutSeconds int `json:"timeout_seconds"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, fmt.Errorf("bad interaction: %w", err)
 	}
-	ix := p.Interaction.Interaction
+	var ix proto.Interaction
+	var ixMeta struct {
+		PermissionMode string `json:"permission_mode"`
+	}
+	if len(p.Interaction) > 0 {
+		if err := json.Unmarshal(p.Interaction, &ix); err != nil {
+			return nil, fmt.Errorf("bad interaction: %w", err)
+		}
+		if err := json.Unmarshal(p.Interaction, &ixMeta); err != nil {
+			return nil, fmt.Errorf("bad interaction: %w", err)
+		}
+	}
 	switch ix.Kind {
 	case proto.IxQuestion, proto.IxPlan, proto.IxPermission, proto.IxElicitation:
 	default:
@@ -436,6 +456,13 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 				if !badRawCwd && len(resolvedCwds) > 0 {
 					inboxBaseCwd = resolvedCwds[0]
 				}
+			}
+			if !badRawCwd && n.inboxRuntimePermissionMemoryDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd, sessionCwd) {
+				return proto.Resolution{
+					Allow:   proto.Bool(false),
+					Reason:  "inbox_memory_deny",
+					Message: inboxMemoryWriteRefusal,
+				}, nil
 			}
 			if badRawCwd || (rawCwd != "" && n.inboxSecretPathDeniedWithMode(rawCwd, sessionCwd, false)) || n.inboxRuntimePermissionSecretDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd) {
 				return proto.Resolution{
@@ -524,7 +551,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	if h.assistantEnvironment() && ix.Kind == proto.IxPermission && strings.EqualFold(ix.ToolName, "Bash") && isAsstSession {
 		requestMode := ""
 		if rt == agyRuntimeID && ix.SessionID == assistantSid {
-			requestMode = p.Interaction.PermissionMode
+			requestMode = ixMeta.PermissionMode
 		}
 		if res, handled, err := n.runtimeAssistantCommandGate(ctx, ix, assistantSid, sessionCwd, execCwd, hasRow, s, requestMode); handled || err != nil {
 			return res, err

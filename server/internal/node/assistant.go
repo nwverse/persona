@@ -84,6 +84,9 @@ type assistantProc struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	exited     chan struct{}
+	// exitDone closes once the exit-watcher goroutine finishes post-exit notifications (recordAssistantExitError,
+	// emitDelta, notifySessions), after exited has already closed.
+	exitDone chan struct{}
 	// reaped is set as soon as Wait returns, before the process group is swept and exited closes: the system may give
 	// its pid to another process from then on, so it no longer names this conversation (attributable).
 	reaped atomic.Bool
@@ -131,10 +134,14 @@ type assistantProc struct {
 	// instructions is the digest of the CLAUDE.md / AGENTS.md in cwd when it started (instructionsDigest): the agent
 	// reads them only at start, so once the hub rewrites them (new prompts, assistant.prepare) the next idle message
 	// resumes the conversation in a fresh process (instructionsStale).
-	instructions    string
-	canBypass       bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
-	busy            bool
-	turnInterrupted bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
+	instructions string
+	// noAskSkills and noAsk: the assistant's skills its no-ask rules came from (--allowedTools, assistantTools) and what
+	// those rules were (assistantskills.NoAskKey) when it started: they too are read only at start, so once a granted
+	// skill comes, changes or goes, the next idle message resumes it in a fresh process (instructionsStale).
+	noAskSkills, noAsk string
+	canBypass          bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
+	busy               bool
+	turnInterrupted    bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
 	finalMessage  bool
@@ -155,6 +162,11 @@ type assistantProc struct {
 
 	compactLang     i18n.Lang
 	compactCanceled bool // Claude reported a local cancellation before the command's result
+	// compactionStartedAt is the StartedAt generation of the compaction this process is running (stamped from the
+	// session record when compactAssistantProc/compactIdle start it). The stream completion readers clear the
+	// compaction flags before they finalize the Running record, so sweepCompactions uses this generation to tell
+	// that completion window apart from a replacement process that never ran the compaction (#21590 review P2).
+	compactionStartedAt time.Time
 
 	// release: the main conversation's release policy as the reaper last read it from its record (assistant_reap.go).
 	release           assistantRelease
@@ -450,13 +462,23 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 			return nil
 		}
 	}
-	if n.runtimes == nil {
-		return fmt.Errorf("conversation %s is gone", id)
-	}
 	var st sessionState
 	var hasState bool
 	if n.state != nil {
 		st, hasState = n.state.get(id)
+	}
+	if st.SegmentOperation != "" && st.AwaitingFirstMessage && validID(id) && !st.RuntimeAssistant && n.assistantRuntime(st.Launcher) == nil {
+		// An empty Claude start has no transcript. Its reserved ID can be opened with --session-id again.
+		agent, _ := n.assistantAgent(ctx, st.Launcher)
+		switch agent {
+		case "claude":
+			return nil
+		case "codex":
+			return missingSegmentGeneration(ctx)
+		}
+	}
+	if n.runtimes == nil {
+		return fmt.Errorf("conversation %s is gone", id)
 	}
 	rl := launcherOr(st.Launcher, launcher)
 	rt := n.assistantRuntime(rl)
@@ -716,7 +738,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				onRuntime = runtimeOwned || n.runtimeAssistant(id)
 			}
 		}
-		// A deliberate conversation choice wins. For Claude Code, a stopped/new process follows the manager's current
+		// A deliberate conversation choice wins. For Claude Code and TRAE, a stopped/new process follows the manager's current
 		// default; legacy AppMode/transcript evidence is used only when an older manager supplied no default. Other
 		// agents always keep that legacy precedence, and a live process keeps its mode until a later stopped resume.
 		if st.AppModeExplicit {
@@ -734,7 +756,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if defaultAgent == "" {
 				defaultAgent, _ = n.assistantAgent(ctx, launcherOr(requestedLauncher, "claude"))
 			}
-			if defaultAgent == "claude" {
+			if defaultAgent == "claude" || defaultAgent == traexAgent {
 				mode = requested.DefaultPermissionMode
 			}
 		}
@@ -1003,10 +1025,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", err
 	}
 	if agent == traexAgent {
-		if origin != originInbox || !originKnown {
+		if !traexAssistantOrigin(origin, originKnown) || (!resume && origin != originInbox && !requested.OriginKnown) {
 			return "", errTraexAssistantOrigin
 		}
-		mode = inboxPermissionMode(mode, "", false)
+		mode = traexPermissionMode(origin, mode)
 	}
 	if startTier != "" && agent != "codex" {
 		return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
@@ -1239,7 +1261,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		originChanged := assistantOriginToolPolicy(p.origin) != assistantOriginToolPolicy(origin) ||
 			assistantOriginToolPolicy(p.model.Origin) != assistantOriginToolPolicy(origin)
 		roleChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
-		active := p.busy || len(p.tasks) > 0
+		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
+		// deliberately not a turn, see the system/init reader below). Count it here so a restart condition that
+		// would replace the process (stale instructions, start-only permission mode, stale tool search, execution
+		// change) keeps the compacting process: the message is written to it and Claude Code queues it behind the
+		// compaction, as the existing keep-and-wait path for busy turns does. Killing the compacting process instead
+		// leaves session.compaction=running on the replacement, which carries no compaction flags (#21579).
+		active := p.busy || len(p.tasks) > 0 || p.compacting || p.manual || p.releaseCompaction
 		if originChanged {
 			// The old built-in policy must also survive compactions and accepted or queued input that has not started a turn.
 			active = p.workingLocked()
@@ -1354,6 +1382,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	fresh := p == nil
 	if p == nil {
 		wantResume := resume && !forceFreshRewind && (agent == traexAgent || n.transcriptPath(id) != "")
+		if resume && agent == "codex" && st.SegmentOperation != "" && st.AwaitingFirstMessage && !wantResume {
+			return "", missingSegmentGeneration(ctx)
+		}
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)

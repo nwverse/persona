@@ -50,7 +50,7 @@ type TopicsViewState =
   | { kind: "ready"; board: ConversationTopicBoard; labels?: ConversationTopicLabels };
 
 const TODO_TONE_CLASS: Record<TodoBadgeTone, string> = {
-  attention: "bg-inset text-attention border-attention/30",
+  attention: "bg-inset text-status-needs-ink border-status-needs/30",
   accent: "bg-inset text-accent-ink border-line",
   green: "bg-green-tint text-green border-green/20",
   red: "bg-inset text-red border-red/30",
@@ -91,18 +91,6 @@ function freshnessToneClass(freshness: ConversationTopicFreshness): string {
 
 function isResumedHello(msg: Record<string, unknown>): boolean {
   return msg.resumed === true;
-}
-
-function replaceAtQuery(itemId: string) {
-  if (typeof window === "undefined") return;
-  try {
-    const url = new URL(window.location.href);
-    if (url.searchParams.get("at") === itemId) return;
-    url.searchParams.set("at", itemId);
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-  } catch {
-    // Ignore history restrictions in non-standard environments.
-  }
 }
 
 export default function ConversationTopicsBar({
@@ -373,12 +361,10 @@ export default function ConversationTopicsBar({
     if (!itemId) return;
     e.preventDefault();
     if (isSameConversationSourcePath(topic.source_path, sid)) {
-      replaceAtQuery(itemId);
       onJumpToItem(itemId);
     } else if (topic.source_path) {
       navigate(topic.source_path);
     } else {
-      replaceAtQuery(itemId);
       onJumpToItem(itemId);
     }
     if (isPhone) setOpen(false);
@@ -455,7 +441,7 @@ export default function ConversationTopicsBar({
         >
           <span className="flex shrink-0 items-center" aria-hidden="true">
             {hasNeedsAction ? (
-              <span className="size-2 rounded-full bg-attention" />
+              <span className="size-2 rounded-full bg-status-needs" />
             ) : board.freshness === "error" ? (
               <Icon name="alertCircle" size={14} stroke={2} className="text-red" />
             ) : isFresh && counts.total > 0 ? (
@@ -678,7 +664,7 @@ function TopicsCountSummary({ counts }: { counts: ConversationTopicBoard["counts
   if (counts.needs_action > 0) {
     parts.push({
       key: "needs_action",
-      node: <span className="font-medium text-attention">{t("conversation-topics.count_needs_action", { count: counts.needs_action })}</span>,
+      node: <span className="font-medium text-status-needs-ink">{t("conversation-topics.count_needs_action", { count: counts.needs_action })}</span>,
     });
   }
   if (counts.handed_off > 0) {
@@ -745,13 +731,13 @@ function TopicGroup({
     <div data-testid={`topics-group-${status}`} className="flex flex-col gap-1.5">
       <div className="flex items-center gap-1.5 text-xs font-semibold">
         {isNeedsAction ? (
-          <span className="size-1.5 rounded-full bg-attention" aria-hidden="true" />
+          <span className="size-1.5 rounded-full bg-status-needs" aria-hidden="true" />
         ) : isResolved ? (
           <Icon name="check" size={12} stroke={2.2} className="text-green" />
         ) : (
           <Icon name="arrowUpRight" size={12} stroke={2} className="text-accent-ink" />
         )}
-        <span className={cx(isNeedsAction ? "text-attention" : isResolved ? "text-ink-2" : "text-ink")}>
+        <span className={cx(isNeedsAction ? "text-status-needs-ink" : isResolved ? "text-ink-2" : "text-ink")}>
           {heading}
         </span>
         <span className="text-ink-3 tabular-nums">{topics.length}</span>
@@ -835,7 +821,7 @@ function TopicRow({
           {pendingDelivery && (
             <span
               data-testid={`topic-pending-delivery-${topic.id}`}
-              className="inline-flex items-center rounded-full border border-attention/30 bg-surface px-2 py-0.5 text-xs whitespace-nowrap text-attention"
+              className="inline-flex items-center rounded-full border border-status-needs/30 bg-surface px-2 py-0.5 text-xs whitespace-nowrap text-status-needs-ink"
             >
               {labels?.pending_delivery || t("conversation-topics.pending_delivery")}
             </span>

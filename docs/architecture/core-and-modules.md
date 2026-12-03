@@ -198,8 +198,16 @@ Because a missing flag means off, every flag a client gates on has to be announc
   manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
   exactly as one left out of the build; a client-only one loses its hub flag, so the clients hide it. An id in
   `modapi.ImpliedOff` switches off the modules it names with it (`disabled: ["knowledge-ui"]` is the history import
-  too, `knowledge-history`), applied where the row is read (`ModuleSwitch.Off`) and again in `assistant.New`; the
-  stored row keeps what the owner wrote, so an older manager reads it as before. There is no settings screen yet; the settings registry of #13395 remains its intended UI home.
+  too, `knowledge-history`), evaluated when the row is read (`ModuleSwitch.Off`/`ModuleSwitch.off`, shared by the
+  startup read and the modules HTTP view) and again in `assistant.New`; the stored row keeps what the owner wrote, so
+  an older manager reads it as before.
+- `GET /api/v1/assistant/modules` lets an owner read the saved `enabled` and `disabled` lists, the known
+  opt-in IDs in `opt_in`, and the loaded built-in IDs in `loaded`. The selected Assistant Manager computes
+  `restart_required` by comparing its loaded built-ins with the saved switch evaluated with the current `tasks_kernel`
+  setting for that build. `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
+  same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
+  switches.
+  Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
 - **One predicate for the seams** (#14405): `server/internal/moduleswitch`. A module that reaches the core through a
   provider seam (a port its file in a composition root fills in `init`, "Provider seams" below) is switched off by that
   port: the port is a `moduleswitch.Port`, which keeps the provider under the module's id and hands it out (`Get`)

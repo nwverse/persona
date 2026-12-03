@@ -1,11 +1,11 @@
 package upgrade
 
 import (
-	"context"
 	"encoding/json"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,12 +15,52 @@ import (
 type HubSnapshot struct{ data hubSnapshotWire }
 
 type hubSnapshotWire struct {
-	Build      int64                `json:"build"`
-	Protocol   int                  `json:"protocol"`
-	Extensions []installedExtension `json:"extensions,omitempty"`
-	Clients    []installedClient    `json:"clients,omitempty"`
-	References []bool               `json:"references,omitempty"`
-	Config     []bool               `json:"config,omitempty"`
+	Build               int64                `json:"build"`
+	Protocol            int                  `json:"protocol"`
+	Extensions          []installedExtension `json:"extensions,omitempty"`
+	Clients             []installedClient    `json:"clients,omitempty"`
+	References          []bool               `json:"references,omitempty"`
+	Config              []bool               `json:"config,omitempty"`
+	DatabaseGenerations *databaseGenerations `json:"database_generations,omitempty"`
+}
+
+type databaseGenerations struct {
+	Hub     int64 `json:"hub"`
+	Manager int64 `json:"manager,omitempty"`
+}
+
+// RequireDatabaseWrites records the expected startup generation for each active database track.
+// A zero Manager generation means that this installation has no built-in Manager.
+func (s *HubSnapshot) RequireDatabaseWrites(hub, manager int64) {
+	s.data.DatabaseGenerations = &databaseGenerations{Hub: hub, Manager: manager}
+}
+
+// BaselineDatabaseWriteChecks evaluates an artifact that has no candidate-side preflight declaration.
+func (s HubSnapshot) BaselineDatabaseWriteChecks() []proto.HubUpgradeCheck {
+	return s.data.DatabaseGenerations.checkWrites(func(_ db.MigrationTrack, generation int64) bool {
+		return generation == db.BaselineGeneration
+	})
+}
+
+func (g *databaseGenerations) checkWrites(writable func(db.MigrationTrack, int64) bool) []proto.HubUpgradeCheck {
+	if g == nil {
+		return nil
+	}
+	var checks []proto.HubUpgradeCheck
+	for _, active := range []struct {
+		track      db.MigrationTrack
+		generation int64
+		affected   proto.HubUpgradeAffected
+	}{
+		{db.HubMigrationTrack(), g.Hub, proto.HubUpgradeAffectedHubDatabase},
+		{db.ManagerMigrationTrack(), g.Manager, proto.HubUpgradeAffectedManagerDatabase},
+	} {
+		if active.generation != 0 && !writable(active.track, active.generation) {
+			checks = append(checks, finding(DBCategory(), false, proto.HubUpgradeCodeDatabaseIncompatible,
+				active.affected, proto.HubUpgradeNextStepReviewUpdate))
+		}
+	}
+	return checks
 }
 
 type installedExtension struct {
@@ -110,51 +150,34 @@ func configuredAt(root json.RawMessage, path string) json.RawMessage {
 	return root
 }
 
-// Evaluate registers only the declared checks. The empty policy has no consumer work at all.
-func (p HubPolicy) Evaluate(ctx context.Context, s HubSnapshot) ([]proto.HubUpgradeCheck, error) {
-	var registry Registry
+// Evaluate runs only the built-in checks named in the declaration.
+func (p HubPolicy) Evaluate(s HubSnapshot) []proto.HubUpgradeCheck {
+	var findings []proto.HubUpgradeCheck
 	if p.rules.Extensions || len(p.rules.RequiredCapability) != 0 {
-		registry.RegisterCheck(CheckFunc(func(context.Context) ([]CheckResult, error) {
-			return p.checkExtensions(s.data), nil
-		}))
+		findings = append(findings, p.checkExtensions(s.data)...)
 	}
 	if p.ReadsClients() {
-		registry.RegisterCheck(CheckFunc(func(context.Context) ([]CheckResult, error) {
-			return p.checkClients(s.data), nil
-		}))
+		findings = append(findings, p.checkClients(s.data)...)
 	}
 	if len(p.rules.Retired) != 0 {
-		registry.RegisterCheck(CheckFunc(func(context.Context) ([]CheckResult, error) {
-			return p.checkRetired(s.data), nil
-		}))
+		findings = append(findings, p.checkRetired(s.data)...)
 	}
 	if len(p.rules.Config) != 0 {
-		registry.RegisterCheck(CheckFunc(func(context.Context) ([]CheckResult, error) {
-			return p.checkConfig(s.data), nil
-		}))
+		findings = append(findings, p.checkConfig(s.data)...)
 	}
-	results, err := registry.RunChecks(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var findings []proto.HubUpgradeCheck
-	for _, result := range results {
-		findings = append(findings, result.PublicFinding([]proto.HubUpgradeAffected{proto.HubUpgradeAffected(result.affected[0])},
-			proto.HubUpgradeNextStep(result.nextStep)))
-	}
-	return findings, nil
+	return findings
 }
 
-func finding(cat Category, warn bool, code proto.HubUpgradeCode, affected proto.HubUpgradeAffected, action proto.HubUpgradeNextStep) CheckResult {
+func finding(cat Category, warn bool, code proto.HubUpgradeCode, affected proto.HubUpgradeAffected, action proto.HubUpgradeNextStep) proto.HubUpgradeCheck {
 	severity := Blocking()
 	if warn {
 		severity = Warning()
 	}
-	return NewCheckResult(cat, severity, string(code), []string{string(affected)}, string(action))
+	return (CheckResult{category: cat, severity: severity, code: string(code)}).PublicFinding([]proto.HubUpgradeAffected{affected}, action)
 }
 
-func (p HubPolicy) checkExtensions(s hubSnapshotWire) []CheckResult {
-	var results []CheckResult
+func (p HubPolicy) checkExtensions(s hubSnapshotWire) []proto.HubUpgradeCheck {
+	var results []proto.HubUpgradeCheck
 	for _, ext := range s.Extensions {
 		incompatible := false
 		if p.rules.Extensions {
@@ -172,7 +195,7 @@ func (p HubPolicy) checkExtensions(s hubSnapshotWire) []CheckResult {
 	return results
 }
 
-func (p HubPolicy) checkClients(s hubSnapshotWire) []CheckResult {
+func (p HubPolicy) checkClients(s hubSnapshotWire) []proto.HubUpgradeCheck {
 	var initiating, active, offline bool
 	for _, client := range s.Clients {
 		if client.Build >= p.rules.Client.MinAppBuild && client.Protocol >= p.rules.Client.MinClientProtocol &&
@@ -188,7 +211,7 @@ func (p HubPolicy) checkClients(s hubSnapshotWire) []CheckResult {
 			offline = true
 		}
 	}
-	var results []CheckResult
+	var results []proto.HubUpgradeCheck
 	for _, group := range []struct {
 		found, warn bool
 		kind        proto.HubUpgradeAffected
@@ -205,8 +228,8 @@ func (p HubPolicy) checkClients(s hubSnapshotWire) []CheckResult {
 	return results
 }
 
-func (p HubPolicy) checkRetired(s hubSnapshotWire) []CheckResult {
-	var results []CheckResult
+func (p HubPolicy) checkRetired(s hubSnapshotWire) []proto.HubUpgradeCheck {
+	var results []proto.HubUpgradeCheck
 	for i, used := range s.References {
 		if !used {
 			continue
@@ -222,8 +245,8 @@ func (p HubPolicy) checkRetired(s hubSnapshotWire) []CheckResult {
 	return results
 }
 
-func (p HubPolicy) checkConfig(s hubSnapshotWire) []CheckResult {
-	var results []CheckResult
+func (p HubPolicy) checkConfig(s hubSnapshotWire) []proto.HubUpgradeCheck {
+	var results []proto.HubUpgradeCheck
 	for i, incompatible := range s.Config {
 		if incompatible {
 			results = append(results, finding(ConfigCategory(), p.rules.Config[i].Warn, proto.HubUpgradeCodeConfigurationIncompatible,

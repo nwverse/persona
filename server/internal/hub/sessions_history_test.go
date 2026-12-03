@@ -62,6 +62,34 @@ func historyNode(t *testing.T, h *Hub, id string, answer func(method string, par
 	}
 }
 
+// historyRows reads sessions as a node's history rows from source, through the JSON a node sends: each session's own
+// JSON plus history_source.
+func historyRows(t *testing.T, source string, sessions ...proto.Session) []sessionhistory.Row {
+	t.Helper()
+	raw := make([]map[string]any, 0, len(sessions))
+	for _, s := range sessions {
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]any
+		if err := json.Unmarshal(b, &row); err != nil {
+			t.Fatal(err)
+		}
+		row["history_source"] = source
+		raw = append(raw, row)
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []sessionhistory.Row
+	if err := json.Unmarshal(b, &rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
 // nodeHistory answers sessions.history from rows as a node does (window and order by the row's time, an offset cursor).
 func nodeHistory(rows []sessionhistory.Row) func(string, json.RawMessage) (any, error) {
 	sort.SliceStable(rows, func(i, j int) bool {

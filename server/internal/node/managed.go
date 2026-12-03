@@ -198,6 +198,11 @@ func (n *Node) launcherCommandQ(name string, q func(string) string) string {
 	if _, ok := n.managedLauncher(name); ok {
 		return q(n.bin) + " launch " + name
 	}
+	if n.isAgyRemoteCLI(name, false) {
+		// The program itself: model lists and sign-in checks ask the same agy; only a pane's start and resume line
+		// add --remote-agent (agyPaneLauncherQ).
+		return agyAgent
+	}
 	if name == "claude" {
 		if d := n.claudeStartDir.Load(); d != nil && *d != "" {
 			return "CLAUDE_CONFIG_DIR=" + shellDirQ(*d, q) + " " + name
@@ -505,18 +510,20 @@ type launcherEnvResponse struct {
 	// the node's PERSONA_MODEL_SOURCE_HOSTS, which a pane's shell need not carry (adoptSourceHosts). An older node
 	// does not send it: the process's own, as before.
 	ModelSourceHosts string `json:"model_source_hosts"`
+	// DisableOneMillionSuffix keeps bare gateway model IDs unmarked when resolving [1m] tier aliases at launch.
+	DisableOneMillionSuffix bool `json:"disable_one_million_suffix"`
 }
 
 func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
 	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
-	args = gatewayModelArgs(args, resp.Env, warn)
-	launcherArgs := gatewayModelArgs(resp.Args, resp.Env, warn)
+	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)
+	launcherArgs := gatewayModelArgsFor(resp.Args, resp.Env, resp.DisableOneMillionSuffix, warn)
 	argv := launchArgv("claude", args, launcherArgs, "", "", nil, "")
-	argv, env, err := managedClaudeLaunchOverride(argv, resp.Env, resp.Model, resp.ModelDefaults, nodeDir)
+	argv, env, err := managedClaudeLaunchOverrideFor(argv, resp.Env, resp.Model, resp.ModelDefaults, resp.DisableOneMillionSuffix, nodeDir)
 	if err != nil {
 		return nil, err
 	}
-	model := sessionModel(argv[1:], nil, env)
+	model := sessionModelFor(argv[1:], nil, env, resp.DisableOneMillionSuffix)
 	resp.Clear = withProviderToolSearch(resp.Clear, env)
 	resp.Env, resp.Clear = sessionOutput(env, resp.Clear, resp.MaxOutput, model)
 	effort := launchEffort(resp.Effort, resp.NoEffort, model)
@@ -730,6 +737,10 @@ func withProviderToolSearch(clear, env []string) []string {
 // Anthropic's API) replaced by the model env gives that tier, or left out with its value when env gives none, which
 // warn says (#10365): Claude Code would send the alias to the gateway as the model's name.
 func gatewayModelArgs(args, env []string, warn func(string)) []string {
+	return gatewayModelArgsFor(args, env, false, warn)
+}
+
+func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(string)) []string {
 	if anthropicEndpoint(envValue(env, "ANTHROPIC_BASE_URL")) {
 		return args
 	}
@@ -752,7 +763,7 @@ func gatewayModelArgs(args, env []string, warn func(string)) []string {
 		}
 		r := m
 		if isTierAlias(m) {
-			r = resolveTier(planTier(m), func(k string) string { return envValue(env, k) })
+			r = resolveTierFor(planTier(m), func(k string) string { return envValue(env, k) }, disableSuffix)
 		}
 		switch {
 		case isTierAlias(r):
@@ -988,6 +999,9 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	if l.AgentType() == "claude" {
 		out["config_fingerprint"] = managedClaudeFingerprint(l)
 		out["model_defaults"] = managedClaudeModelDefaults(l, env)
+		if l.DisableOneMillionSuffix {
+			out["disable_one_million_suffix"] = true
+		}
 	}
 	if effort := launcherDefaultEffort(l); effort != "" {
 		out["effort"] = effort
