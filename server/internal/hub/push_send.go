@@ -80,7 +80,10 @@ func (p *Pusher) sendFromPolicyTracked(manager string, policy pushPolicy, build 
 	if p == nil {
 		return 0, 0, "", nil
 	}
-	var pushID string
+	var (
+		pushID         string
+		effectiveLevel string
+	)
 	if p.filteringFor(manager) { // off (and no attention mode or active extension layer): nothing below runs and the push goes exactly as before
 		policy.manager = manager
 		payload := build(i18n.Default)
@@ -97,15 +100,20 @@ func (p *Pusher) sendFromPolicyTracked(manager string, policy pushPolicy, build 
 				policy.body = b
 			}
 		}
-		allow, reason, id := p.applyPushGradingID(policy)
+		allow, reason, id, lvl := p.applyPushGradingMeta(policy)
 		if !allow {
 			// Held back for every device (including WebSocket notify and Web Push, gated by callers via heldReason);
 			// state lists and held-push briefings keep updating.
 			return 0, 0, reason, nil
 		}
-		pushID = id
+		pushID, effectiveLevel = id, lvl
 		rule = p.hushRule(rule) // quiet mode: without a sound on every device (push_attention.go)
 	} else {
+		if reason := policy.decisionGateHeldReason(); reason != "" {
+			// Default decision-rights gate when push grading and attention modes are off: keep non-decision,
+			// non-subscribed, non-P0 pushes off the phone without writing hub_push_sent or ln_intercepts.
+			return 0, 0, reason, nil
+		}
 		// The switch is off, so applyPushGrading never runs; the daily delivery counts still record one logical push.
 		policy.manager = manager
 		level := policy.level
@@ -113,12 +121,16 @@ func (p *Pusher) sendFromPolicyTracked(manager string, policy pushPolicy, build 
 			level = assistantwire.LevelP1
 		}
 		pushID = p.recordSent(policy, level, p.now())
+		effectiveLevel = level
 	}
 	meta := pushTrackMeta{
 		pushID:         pushID,
 		notificationID: policy.notificationID,
 		manager:        manager,
 		relatedKey:     strings.TrimSpace(policy.relatedKey),
+		level:          effectiveLevel,
+		title:          clipPushText(policy.title, pushTitleSummaryMax),
+		body:           clipPushText(policy.body, pushBodySummaryMax),
 		waitLive:       waitLive,
 		onZeroAccepted: onZero,
 	}
@@ -344,6 +356,7 @@ func (p *Pusher) sendBuiltWithTracked(meta pushTrackMeta, build localized, colla
 		return 0, len(reachable), nil
 	}
 	tracker = p.newDeliveryTracker(meta, len(devices))
+	retryWaits, retryBudget := p.retryScheduleFor(meta.level)
 	type built struct {
 		payload map[string]any
 		body    []byte
@@ -408,7 +421,7 @@ func (p *Pusher) sendBuiltWithTracked(meta pushTrackMeta, build localized, colla
 			go func(d Device) {
 				defer p.sends.Done()
 				started := time.Now()
-				res, err := p.postRelay(d, relayproto.PushRequest{Type: pushType, Priority: priority, CollapseID: relayCollapseID(collapseID), Sealed: sealed})
+				res, err := p.postRelayWithRetry(d, relayproto.PushRequest{Type: pushType, Priority: priority, CollapseID: relayCollapseID(collapseID), Sealed: sealed}, retryWaits, retryBudget)
 				p.noteRelayResult(d, nil, event, err, res.gone, int64(len(body)), time.Since(started))
 				switch {
 				case err != nil:
@@ -444,8 +457,8 @@ func (p *Pusher) sendBuiltWithTracked(meta pushTrackMeta, build localized, colla
 		go func(d Device, body []byte) {
 			defer p.sends.Done()
 			sent := time.Now()
-			res, err := p.sendDirect(d, apns.Request{Token: d.APNSToken, Env: d.APNSEnv, Topic: d.Topic,
-				PushType: pushType, Priority: priority, CollapseID: directCollapse, Body: body})
+			res, err := p.sendDirectWithRetry(d, apns.Request{Token: d.APNSToken, Env: d.APNSEnv, Topic: d.Topic,
+				PushType: pushType, Priority: priority, CollapseID: directCollapse, Body: body}, retryWaits, retryBudget)
 			p.noteDirectResult(d, nil, event, err, res.Status, int64(len(body)), time.Since(sent))
 			if err != nil {
 				p.logf("apns %s: %v", d.Name, err)

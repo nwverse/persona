@@ -833,6 +833,9 @@ func (p *codexListPass) appState(home string) *codexAppState {
 	if p == nil {
 		return loadCodexAppState(home)
 	}
+	if p.homeUnavailable(home) {
+		return nil
+	}
 	app, ok := p.apps[home]
 	if !ok {
 		app = loadCodexAppState(home)
@@ -913,8 +916,9 @@ func (n *Node) lastCodexRow(id string) (proto.Session, bool) {
 }
 
 func (n *Node) codexSessions(seen map[string]bool) []proto.Session {
-	out := n.codexSessionsIn(seen, newCodexListPass())
-	n.linkCodexSides(out)
+	pass := newCodexListPass()
+	out := n.codexSessionsIn(seen, pass)
+	n.linkCodexSidesIn(out, pass)
 	return out
 }
 

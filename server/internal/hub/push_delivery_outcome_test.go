@@ -716,7 +716,7 @@ func TestNotifyUserZeroAcceptanceEndToEndOverBus(t *testing.T) {
 	dialAssistant(t, h, srv.URL, false)
 
 	relatedKey := "e2e:zero-accept:" + t.Name()
-	rawArgs, _ := json.Marshal(map[string]string{"title": "E2E zero accept", "body": "Only device is gone.", "related_key": relatedKey})
+	rawArgs, _ := json.Marshal(map[string]string{"title": "E2E zero accept", "body": "Only device is gone.", "related_key": relatedKey, "push_level": "P0"})
 	params, _ := json.Marshal(map[string]any{"name": "notify_user", "args": json.RawMessage(rawArgs), "session_id": "main-e2e", "assistant": true})
 	res, err := nodeAsks(ctx, n.m, "mcp.call", params)
 	if err != nil {
@@ -782,15 +782,110 @@ func TestNotifyUserZeroAcceptanceEndToEndOverBus(t *testing.T) {
 		}
 		for i := range list.Notifications {
 			it := list.Notifications[i]
-			if it.Title == "E2E zero accept" && it.DeliveryFailed {
+			if it.Title == "E2E zero accept" && it.DeliveryFailed && it.DeliveryFollowupSent {
 				found = &it
 				return true
 			}
 		}
 		return false
 	})
-	if found == nil || string(found.PushID) != pushRow.ID || found.DeliveryOutcome != assistantwire.PushDeliveryOutcomeRefused || !strings.Contains(found.DeliveryReason, "410") {
-		t.Fatalf("notification record = %+v, want push_id=%s delivery_failed=true outcome=refused reason containing 410", found, pushRow.ID)
+	if found == nil || string(found.PushID) != pushRow.ID || found.DeliveryOutcome != assistantwire.PushDeliveryOutcomeRefused || !strings.Contains(found.DeliveryReason, "410") || !found.DeliveryFollowupSent {
+		t.Fatalf("notification record = %+v, want push_id=%s delivery_failed=true delivery_followup_sent=true outcome=refused reason containing 410", found, pushRow.ID)
+	}
+
+	// Verify the manager woke the originating conversation once via assistant.send.
+	eventually(t, 5*time.Second, "originating conversation woken once on zero acceptance", func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return len(n.sends) == 1
+	})
+	n.mu.Lock()
+	wakeText, _ := n.sends[0]["text"].(string)
+	wakeSession, _ := n.sends[0]["session_id"].(string)
+	n.mu.Unlock()
+	if wakeSession != "main-e2e" || !strings.Contains(wakeText, "E2E zero accept") || !strings.Contains(wakeText, "410") {
+		t.Fatalf("follow-up wake = (session=%q, text=%q), want main-e2e mentioning title and 410", wakeSession, wakeText)
+	}
+}
+
+// End-to-end check over Hub + Bus + Assistant: when APNs accepts OR a live WebSocket client receives the push,
+// no push.delivery_failed event fires and the originating conversation is NOT woken.
+func TestNotifyUserAcceptedOrLiveWSDoesNotFollowUpEndToEnd(t *testing.T) {
+	h, srv, hubDB := newBusHub(t)
+	store := managerDB(t, h)
+	ctx := context.Background()
+	keys := []string{"assistant", "assistant.tasks", "assistant.routines", "assistant.followups", "assistant.runs", "assistant.notifications"}
+	clear := func() {
+		for _, k := range keys {
+			_ = store.PutSetting(context.Background(), k, nil)
+		}
+	}
+	clear()
+	t.Cleanup(clear)
+
+	f := &fakeAPNs{gone: map[string]bool{"tok-e2e-ws-gone": true}}
+	apnsSrv := httptest.NewServer(f)
+	t.Cleanup(apnsSrv.Close)
+	p := newPusher(t.TempDir(), hubDB, t.Logf)
+	t.Cleanup(p.sends.Wait)
+	p.quiesce = &h.quiesce
+	p.revoked = h.isDeviceRevoked
+	p.hubID = h.hubID
+	p.onZeroAccepted = h.pushZeroAccepted
+	p.retryWaits = nil
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
+	p.direct.Base = apnsSrv.URL
+	h.push = p
+	if err := h.push.register(Device{DeviceID: "phone-live", Name: "phone-live", APNSToken: "tok-e2e-ws-gone", Topic: "app.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.push.setPrefs("phone-live", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+		t.Fatal(err)
+	}
+
+	n := newAssistantNode(t, h)
+	n.m.info.Home = "/home/me"
+	editSessions(n.m, func([]proto.Session) []proto.Session {
+		return []proto.Session{{SessionID: "main-ws", Cwd: convDir, Title: "Main", UpdatedAt: time.Now().UTC()}}
+	})
+	n.known["main-ws"] = true
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-ws", Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	dialAssistant(t, h, srv.URL, false)
+
+	// Connect a live WebSocket client taking ws_notify events so even though APNs returns 410,
+	// a device still received the push over WebSocket and no follow-up wake should happen.
+	app := dialTestApp(t, h, srv)
+	app.wait(t, "client_hello_ack", func(m map[string]any) bool { return m["type"] == "client_hello_ack" })
+
+	relatedKey := "e2e:live-ws:" + t.Name()
+	rawArgs, _ := json.Marshal(map[string]string{"title": "Live WS delivered", "body": "Accepted over WS.", "related_key": relatedKey, "push_level": "P0"})
+	params, _ := json.Marshal(map[string]any{"name": "notify_user", "args": json.RawMessage(rawArgs), "session_id": "main-ws", "assistant": true})
+	res, err := nodeAsks(ctx, n.m, "mcp.call", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := res.(proto.ToolResult); r.IsError {
+		t.Fatalf("notify_user error: %+v", r)
+	}
+	app.wait(t, "ws notify delivered", func(m map[string]any) bool {
+		return m["type"] == "notify" && m["title"] == "Live WS delivered"
+	})
+	h.push.sends.Wait()
+	if !h.push.waitInterceptsSaved(5 * time.Second) {
+		t.Fatal("hub_push_sent writer did not drain")
+	}
+
+	n.mu.Lock()
+	sends := len(n.sends)
+	n.mu.Unlock()
+	if sends != 0 {
+		t.Fatalf("live WS delivery triggered %d unexpected follow-up wakes, want 0", sends)
 	}
 }
 
