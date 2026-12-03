@@ -64,6 +64,7 @@ const (
 	cardTodoRemind         = "todo_remind"          // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"         // health_water.go: the water reminders the owner switched on
 	cardPageAlert          = "page_alert"           // pages_alert.go: a watch page's alert rule newly tripped
+	cardExternalWatch      = "external_watch"       // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
 	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
@@ -176,6 +177,7 @@ var cardCategories = map[string]int{
 	cardTodoRemind:        cardCatSubscribed, // a reminder the owner set
 	cardHealthWater:       cardCatSubscribed, // a reminder the owner switched on
 	cardPageAlert:         cardCatSubscribed, // a watch page alert the owner switched on
+	cardExternalWatch:     cardCatSubscribed, // an external source watch rule the owner created
 	cardMinutesReady:      cardCatSubscribed, // the minutes of a recording the owner made
 	cardWeeklyReview:      cardCatSubscribed, // the weekly review the owner scheduled
 	cardDayRecap:          cardCatSubscribed, // the recap the owner subscribed to
