@@ -175,7 +175,9 @@ func TestDistBudget(t *testing.T) {
 	// Settling late responses and unresolved retries (#21486) adds 53 B (378,289 B).
 	// Isolating remote agents in their own Companion instance (#21503) adds 3,482 B in Antigravity and 89 B
 	// in runtime-sdk (3,571 B total), bringing the generated packages to 381,860 B.
-	const budget = 381_860
+	// Saying which Antigravity rows are conversations Persona neither started nor continued (`agy_native`), and
+	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
+	const budget = 382_035
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

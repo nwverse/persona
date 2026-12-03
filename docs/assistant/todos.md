@@ -366,12 +366,25 @@ carry their round and outcome information.
 | `GET` or `POST /api/v1/tasks/{id}/handoffs` | Read saved handoffs or use the legacy handoff body to continue on another launcher. |
 | `GET` or `POST /api/v1/tasks/{id}/gates` | Read `{"gates":[...]}` or bind a gate using `kind` and `target`. Kinds are `todo_done`, `pr_merged` and `manual_wait`. |
 | `POST /api/v1/tasks/{id}/gates/{gid}/satisfy`, `DELETE /api/v1/tasks/{id}/gates/{gid}` | Satisfy a manual gate or remove a gate. Prerequisites on tasks or PRs are settled by their existing observers. A deleted prerequisite leaves the dependent blocked until the gate is explicitly removed. |
-| `GET`, `POST`, `PUT` or `DELETE /api/v1/tasks/{id}/links` | List `{"links":[...]}`. POST uses `kind` and `external_ref` to create one link. PUT uses the link's `id` in its body and replaces its attributes. DELETE takes `?id=<link id>`. POST and PUT return `{"link": {...}}`. |
+| `GET`, `POST`, `PATCH`, `PUT` or `DELETE /api/v1/tasks/{id}/links` | List `{"links":[...]}`. POST accepts an issue or PR URL for a registered repository, or `kind` and `external_ref` for a generic link. PATCH and PUT take the link's `id` in the body. DELETE takes `?id=<link id>`. Add and update return `{"link": {...}}`. |
 | `PUT` or `DELETE /api/v1/tasks/{id}/external-run` | Bind, update or remove the run using the typed Core Task external-run fields. The reply includes the committed task and `changed`. |
 
-Generic links default to `reference`. Only links with role `delivery` can carry
-`delivery_state`. Reference and context links leave delivery review alone. The delegation
-command owns the `personal_todo` association it uses to replay a delegation.
+Core task detail, the link list, and the `task_get` and `task_links` tools give owner reads
+the same links. They present saved repository issues, pull requests and merge requests
+first, with stable `repo_link:` IDs and canonical URLs. A generic link to the same normalized
+URL is suppressed while the repository association exists.
+
+During the transition, adds for repositories registered with this Assistant Manager use the
+same repository bindings as the legacy to-do API, PR polling and delivery checks. An edit
+to a repository link can change its label or switch between `reference` and `delivery`.
+Removing its last link drops a repository that was attached through a link. An explicitly
+attached repository keeps its binding. Generic links, including URLs for unregistered
+repositories, use the task link store and updates replace their mutable attributes. The
+delegation command owns the `personal_todo` association it uses to replay a delegation.
+
+New links default to `reference`. Only `delivery` links can carry `delivery_state`, which
+for repository links reflects a known PR or MR observation. Reference and context links
+leave delivery review alone.
 
 Extension tokens with `todos.read` can read visible decisions. Those with `todos.write` can
 create a task, edit visible tasks, record outcomes, and change Agent or external-run bindings
