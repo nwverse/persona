@@ -133,7 +133,11 @@ internal fun KnowledgeSelectionPage(
     }
     val sources = remember(connectorRoster, advertisedSources, assistant.id) {
         connectorRoster?.let { roster ->
-            selectKnowledgeChatSources(roster) { manager -> assistant.owns(manager) }, advertisedSources
+            selectKnowledgeChatSources(
+                connectors = roster,
+                ownsManager = { manager -> assistant.owns(manager) },
+                advertised = advertisedSources,
+            )
         }
     }
 
