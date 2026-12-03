@@ -284,14 +284,17 @@ describe("the Inbox's section bar (#9053)", () => {
     expect(host.textContent).toContain("已全部处理完毕");
   });
 
-  // a row a few px too long keeps what is in sight legible; a pill half out still reads as going on
-  it("fades the sections' row over as much as is past each edge, up to the usual fade", () => {
+  // a pill cut at an edge reads as going on, never as a sliver beside All or at the row's start (#21821)
+  it("fades the sections' row by the usual widths at each edge with anything past it, the edge's outer px clear", () => {
     expect(barFade(0, 0)).toBeUndefined();
-    expect(barFade(0, 3)).toBe("linear-gradient(90deg,transparent,#000 0px,#000 calc(100% - 3px),transparent)");
-    expect(barFade(0, 300)).toContain("calc(100% - 44px)");
-    expect(barFade(120, 0)).toContain("#000 28px,");
-    // at full width, the fade every other sideways row draws (its own copy of the widths)
-    expect(barFade(300, 300)).toBe(edgeMask({ left: true, right: true }));
+    // a few px past the end fade as much as many: a pill cut there fades out before the edge, its last px clear (#21821)
+    expect(barFade(0, 3)).toBe("linear-gradient(90deg,#000 0px,#000 calc(100% - 44px),transparent calc(100% - 10px))");
+    expect(barFade(0, 300)).toBe(barFade(0, 3));
+    expect(barFade(120, 0)).toBe("linear-gradient(90deg,transparent 6px,#000 28px,#000 100%)");
+    // the widths every other sideways row fades by (its own copy of them)
+    const both = barFade(300, 300)!;
+    expect(edgeMask({ left: true, right: true })).toContain("#000 28px,#000 calc(100% - 44px)");
+    expect(both).toContain("#000 28px,#000 calc(100% - 44px)");
   });
 
   it("keeps All beside the grouping, out of the row of sections that scrolls sideways", async () => {

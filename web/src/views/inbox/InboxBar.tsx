@@ -16,6 +16,9 @@ import { nextTab } from "../../ui/roving";
 // How far the row fades at each edge, in px: edgeMask's widths (views/chat/edge-fade.ts), which InboxList.bar.test.tsx
 // keeps the same. A copy, not an import: edge-fade is in the first screen's chunk, which then changed with the bar.
 const FADE = { left: 28, right: 44 } as const;
+// The edge's own px left clear inside the fade: a pill cut there has faded out before it, so no sliver of one shows
+// beside All or at the row's start (#21821: with six choices a few px too long, a sliver read as two pills overlapping).
+const CLEAR = { left: 6, right: 10 } as const;
 
 /** A choice's name: the section's title, Done, or All. */
 export function barChoiceName(id: BarChoice): string {
@@ -24,12 +27,14 @@ export function barChoiceName(id: BarChoice): string {
   return TIERS.find((tier) => tier.key === id)?.title ?? id;
 }
 
-/** The fade over a row's edges with `left` / `right` px of it scrolled past them: each fades over as much, up to the usual
- *  fade (edge-fade), so a row a few px too long keeps what is in sight legible, and a pill half out reads as going on. */
+/** The fade over a row's edges with `left` / `right` px of it scrolled past them: the usual fade (edge-fade) at each edge
+ *  with anything past it, its outermost px clear, so a pill cut at the edge reads as going on and never as a sliver (a
+ *  fade as narrow as the few px past it read as a hard cut). */
 export function barFade(left: number, right: number): string | undefined {
-  const l = Math.min(left, FADE.left);
-  const r = Math.min(right, FADE.right);
-  return l > 0 || r > 0 ? `linear-gradient(90deg,transparent,#000 ${l}px,#000 calc(100% - ${r}px),transparent)` : undefined;
+  if (left <= 0 && right <= 0) return undefined;
+  const l = left > 0 ? `transparent ${CLEAR.left}px,#000 ${FADE.left}px` : "#000 0px";
+  const r = right > 0 ? `#000 calc(100% - ${FADE.right}px),transparent calc(100% - ${CLEAR.right}px)` : "#000 100%";
+  return `linear-gradient(90deg,${l},${r})`;
 }
 
 /** How many px of `ref`'s row lie past its left and right edges, measured as it scrolls, resizes and `key` changes. */
@@ -93,15 +98,24 @@ export function InboxBar({ entries, chosen, onPick, grouping, groupable, onGroup
   const menu = useMenu();
   const beyond = useBeyond(strip, `${entries.map((e) => `${e.id}:${e.count}`).join()}|${chosen}`);
   const mask = barFade(beyond.left, beyond.right);
-  // the choice made (a tap, an arrow key, the list moving to an opened item) in sight in the row, clear of its fades
+  // the choice made (a tap, an arrow key, the list moving to an opened item) in sight in the row with the pill beside it
+  // on the side it came in from, both whole and clear of the fade (#21821): beside the row's first or last pill, the row
+  // goes all the way to that end, which has no fade then
   useLayoutEffect(() => {
     const box = strip.current;
-    const pill = box?.querySelector<HTMLElement>(`[data-bar-choice="${chosen}"]`);
-    if (!box || !pill) return;
+    if (!box) return;
+    const all = [...box.querySelectorAll<HTMLElement>("[data-bar-choice]")];
+    const i = all.findIndex((p) => p.dataset.barChoice === chosen);
+    if (i < 0) return;
     const b = box.getBoundingClientRect();
-    const r = pill.getBoundingClientRect();
-    if (r.left < b.left + FADE.left) box.scrollLeft -= b.left + FADE.left - r.left;
-    else if (r.right > b.right - FADE.right) box.scrollLeft += r.right - (b.right - FADE.right);
+    const r = all[i]!.getBoundingClientRect();
+    if (r.left < b.left + FADE.left) {
+      const lead = all[i - 1] ?? all[i]!;
+      box.scrollLeft = lead === all[0] ? 0 : box.scrollLeft - (b.left + FADE.left - lead.getBoundingClientRect().left);
+    } else if (r.right > b.right - FADE.right) {
+      const tail = all[i + 1] ?? all[i]!;
+      box.scrollLeft = tail === all.at(-1) ? box.scrollWidth : box.scrollLeft + tail.getBoundingClientRect().right - (b.right - FADE.right);
+    }
   }, [chosen]);
   const pill = (e: BarEntry) => {
     const i = entries.indexOf(e);
