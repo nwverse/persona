@@ -420,6 +420,7 @@ type Node struct {
 	// ctxSent: assistant conversation → the snapshot sections it has seen; ctxOpenTodoIndex keeps the last raw index
 	// across compaction as a comparison baseline only. ctxTools: the tools its process last started with.
 	ctxSent          map[string]map[string]string
+	ctxRev           map[string]int64 // assistant conversation → the revision of the last snapshot delivered to it (contextOlder)
 	ctxOpenTodoIndex map[string]string
 	ctxTools         map[string][]string
 

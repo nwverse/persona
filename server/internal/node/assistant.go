@@ -1507,7 +1507,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var live string
 	commit := func() {}
 	if hasInput {
-		live, commit = n.turnContext(id, <-snapc)
+		answer := <-snapc
+		if n.contextOlder(id, answer) { // an overlapping send went first with a newer read (assistant_context.go)
+			answer = n.assistantContextForCwd(id, cwd, text)
+		}
+		live, commit = n.turnContext(id, answer)
 	}
 	if p.cx != nil {
 		p.mu.Lock()

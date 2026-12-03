@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -66,6 +67,21 @@ type notificationBook struct {
 	feishuCopied      map[string]time.Time
 	p0FallbackClaimed map[string]time.Time
 	deliveryWG        sync.WaitGroup
+	// view is the log as of its last change, for readers that must not wait on mu while a Postgres write holds it
+	// (notified_snapshot.go). nil until the log has been read once.
+	view   atomic.Pointer[notificationView]
+	warmMu sync.Mutex
+	warmCh chan struct{} // closed when the read that fills view is over; nil when none is under way
+}
+
+// notificationView is an immutable copy of the log's records: never changed once published.
+type notificationView struct {
+	items []assistantwire.NotificationRecord
+}
+
+// publishViewLocked makes the log as it is now what lock-free readers see. mu is held.
+func (s *Service) publishViewLocked() {
+	s.notifs.view.Store(&notificationView{items: slices.Clone(s.notifs.items)})
 }
 
 type notificationEntry struct {
@@ -86,9 +102,13 @@ type notificationEntry struct {
 	runID                string
 	runStatus            assistantwire.NotificationRunStatus
 	space                string
+	spaceKnown           bool // space was told, not guessed: "" is then the main space (notified_snapshot.go)
 	held                 bool
 	heldReason           string
 	deliverySuppressWake bool
+	// deliveryFailed: the hub's push request itself failed, so nobody was told (deliveryReason says why).
+	deliveryFailed bool
+	deliveryReason string
 }
 
 func (s *Service) notificationRoutes() {
@@ -113,6 +133,7 @@ func (s *Service) loadNotificationsLocked(ctx context.Context) error {
 	}
 	if s.store() == nil {
 		s.notifs.loaded = true
+		s.publishViewLocked()
 		return nil
 	}
 	var saved persistedNotifications
@@ -130,6 +151,7 @@ func (s *Service) loadNotificationsLocked(ctx context.Context) error {
 		}
 	}
 	s.notifs.loaded = true
+	s.publishViewLocked()
 	return nil
 }
 
@@ -151,6 +173,7 @@ func (s *Service) saveNotificationsLocked(ctx context.Context, now time.Time) er
 			delete(s.notifs.ackedRuns, id)
 		}
 	}
+	s.publishViewLocked() // before the write: a slow Postgres must not hold back a turn that only reads
 	if s.store() == nil {
 		return nil
 	}
@@ -300,12 +323,18 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		RunID:                assistantwire.ScheduleRunID(runID),
 		RunStatus:            runStatus,
 		Space:                in.space,
+		SpaceKnown:           in.spaceKnown,
 		Held:                 in.held,
 		HeldReason:           in.heldReason,
 		PushID:               in.pushID,
 		PushLevel:            in.pushLevel,
 		DeliverySuppressWake: in.deliverySuppressWake,
 		Ack:                  assistantwire.UnhandledNotificationAck(),
+	}
+	if in.deliveryFailed {
+		rec.DeliveryFailed = true
+		rec.DeliveryOutcome = assistantwire.PushDeliveryOutcomeUnknown
+		rec.DeliveryReason = clip(strings.TrimSpace(in.deliveryReason), maxNotificationBodyRunes)
 	}
 
 	var triggerFollowup bool

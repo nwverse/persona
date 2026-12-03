@@ -173,6 +173,7 @@ type ContextResult struct {
 	Recovery            string             `json:"recovery,omitempty"`
 	CompactInstructions string             `json:"compact_instructions,omitempty"`
 	Text                string             `json:"text"`
+	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
 	ViewErrors          string             `json:"view_errors,omitempty"`
 	Receipts            []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
 }
