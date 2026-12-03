@@ -280,8 +280,8 @@ export function secretResolveFeaturesHeader(
   if (kind !== 'permission' || !allow || !fromCard) return undefined;
   if (toolName === SECRET_HANDOFF_TOOL) return SECRET_HANDOFF_FEATURE;
   if (toolName === SECRET_RUN_TOOL) {
-    const req = parseSecretRunRequest(toolInput);
-    if (req && req.delivery === 'env') return SECRET_RUN_ENV_FEATURE;
+    const input = asRecord(toolInput);
+    if (input['delivery'] === 'env') return SECRET_RUN_ENV_FEATURE;
   }
   return undefined;
 }

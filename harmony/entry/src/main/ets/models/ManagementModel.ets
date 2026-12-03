@@ -1312,7 +1312,7 @@ export class ManagementModel {
   async removeExtensionHandoffRule(model: ClientModel, ruleId: string): Promise<boolean> {
     if (!this.active(model, this.generation, this.scope)) return false;
     const id = this.selectedId, generation = this.generation, scope = model.scope(), owner = model.profile.manager;
-    if (!id || !ruleId || !this.detailOwner(model, generation, scope, owner, 'extensions', id) || this.saving) return false;
+    if (!id || !ruleId || Wire.bool(this.extensionDetail, 'read_only') || !this.detailOwner(model, generation, scope, owner, 'extensions', id) || this.saving) return false;
     this.saving = true; this.error = '';
     try {
       await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/handoff-rules/' + segment(ruleId), 'DELETE');

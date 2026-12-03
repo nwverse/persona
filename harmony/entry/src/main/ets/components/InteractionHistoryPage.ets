@@ -160,6 +160,19 @@ export struct InteractionHistoryPage {
     }
   }
 
+  private entryKey(entry: InteractionHistoryEntry): string {
+    const answerPairs = Object.keys(entry.answers).sort().map((k: string): string => k + '=' + entry.answers[k]).join('&');
+    return [
+      entry.request.id,
+      entry.status,
+      entry.answeredBy,
+      entry.reason,
+      String(entry.reanswerable),
+      answerPairs,
+      entry.request.raw
+    ].join('|');
+  }
+
   @Builder inspector() {
     if (this.history.selectedId) {
       ForEach(this.history.rows.filter((entry: InteractionHistoryEntry) => entry.request.id === this.history.selectedId),
@@ -187,7 +200,7 @@ export struct InteractionHistoryPage {
                 .id('interaction.history.reanswer.' + entry.request.id)
             }
           }.width('100%').padding({ bottom: Tokens.page })
-        }, (entry: InteractionHistoryEntry) => entry.request.id)
+        }, (entry: InteractionHistoryEntry) => this.entryKey(entry))
     }
   }
 
@@ -209,7 +222,7 @@ export struct InteractionHistoryPage {
             LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page)
           }
           ForEach(this.history.rows, (entry: InteractionHistoryEntry) => this.historyRow(entry),
-            (entry: InteractionHistoryEntry) => entry.request.id)
+            (entry: InteractionHistoryEntry) => this.entryKey(entry))
           if (!this.history.rows.length && !this.history.loading && !this.history.error) ListItem() {
             Text(tr('empty'))
               .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))

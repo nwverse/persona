@@ -1425,7 +1425,7 @@ export class ClientModel {
     if (!this.connected && this.reconnectPaused && this.error &&
       !(error instanceof HttpFailure && (error.resultUnknown || error.resultPending))) return;
     if (error instanceof HttpFailure) {
-      if (error.code === SECRET_HANDOFF_REFUSED_CODE || error.code === SECRET_RUN_ENV_REFUSED_CODE) {
+      if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'secret_run_card_only', 'secret_handoff_card_only'].includes(error.code)) {
         this.error = error.userMessage || error.code; return;
       }
       if (error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected') {
@@ -3746,6 +3746,57 @@ export class ClientModel {
     if (this.demo && this.demoRepository === repo) this.refreshDemo(); else this.queueRefresh();
     return true;
   }
+  async sendOwnerApprovalPhrase(decision: Decision, admit?: () => boolean): Promise<boolean> {
+    if (admit && !admit()) return false;
+    if (!this.connected || !interactionCanSubmit(decision)) return false;
+    const rawData = interactionRawData(decision);
+    const phrase = extractOwnerApprovalPhrase(rawData);
+    const machine = decision.machine || Wire.text(rawData, 'machine_id') || this.selected.machine;
+    const session = decision.session || Wire.text(rawData, 'session_id') ||
+      (this.selected.kind === 'session' ? (this.selected.session || this.selected.id) : '');
+    if (!phrase || !machine || !session) {
+      this.error = 'request_updated';
+      return false;
+    }
+    const canApproveTarget = (): boolean => {
+      if (!this.connected || this.viewerRole === 'answer_only') return false;
+      const targetSession = this.sessions.find((item: ResourceRow) =>
+        item.machine === machine && (item.session || item.id) === session
+      );
+      if (targetSession) return this.capabilities(targetSession).canApprove;
+      const selectedTargetMatches = this.selected.kind === 'session' &&
+        this.selected.machine === machine &&
+        (this.selected.session || this.selected.id) === session;
+      return selectedTargetMatches ? this.canApprove() : true;
+    };
+    if (!canApproveTarget()) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    const raw = decision.raw;
+    const dispatch = (): boolean => this.owns(generation, scope) && this.repository === repo &&
+      decision.status === 'pending' && decision.raw === raw && canApproveTarget() && (!admit || admit());
+    this.error = '';
+    const opId = util.generateRandomUUID().toLowerCase();
+    const replyBody = buildOwnerApprovalReplyBody(decision.id, Wire.text(rawData, 'created_at'), phrase, opId);
+    decision.status = 'pending';
+    try {
+      const reply = await repo.replyOwnerApproval(machine, session, replyBody, opId, dispatch);
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
+        throw new HttpFailure(502, 'owner_approval_unconfirmed');
+      }
+      decision.status = 'resolved';
+      this.pendingDecisions = this.pendingDecisions.filter((item: Decision): boolean => item.id !== decision.id);
+      if (this.decision?.id === decision.id) this.decision = undefined;
+      this.queueRefresh();
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      decision.status = error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && error.resultUnknown ? 'unknown' : 'open';
+      this.failure(error as Error);
+      return false;
+    }
+  }
+
   async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean, fromCard: boolean = false): Promise<void> {
     if (admit && !admit()) return;
     if (!this.canApprove()) return;
@@ -3759,6 +3810,7 @@ export class ClientModel {
       this.error = 'request_updated'; return;
     }
     if (!interactionCanSubmit(decision)) return;
+    this.error = '';
     const personaQuestion = isPersonaAskUserQuestion(decision, row.kind);
     const request = new Decision();
     request.id = decision.id; request.raw = decision.raw; request.kind = decision.kind; request.revision = decision.revision;
@@ -3774,7 +3826,9 @@ export class ClientModel {
       const rawData = interactionRawData(decision);
       const phrase = extractOwnerApprovalPhrase(rawData);
       const requestedPhrase = Wire.text(values, 'phrase');
-      if (!phrase || (requestedPhrase && requestedPhrase !== phrase)) {
+      const targetMachine = decision.machine || Wire.text(rawData, 'machine_id') || row.machine;
+      const targetSession = decision.session || Wire.text(rawData, 'session_id') || session;
+      if (!phrase || (requestedPhrase && requestedPhrase !== phrase) || !targetMachine || !targetSession) {
         this.error = 'request_updated';
         return;
       }
@@ -3784,7 +3838,7 @@ export class ClientModel {
       decision.status = 'pending';
       this.operationState = 'pending';
       try {
-        const reply = await repo.replyOwnerApproval(decision.machine || row.machine, decision.session || session, replyBody, opId, dispatch);
+        const reply = await repo.replyOwnerApproval(targetMachine, targetSession, replyBody, opId, dispatch);
         if (!current()) return;
         if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
           throw new HttpFailure(502, 'owner_approval_unconfirmed');

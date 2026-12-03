@@ -33,6 +33,7 @@ export function extractOwnerApprovalPhrase(raw: Record<string, Object>): string 
   const nested = Wire.object(raw, 'interaction');
   const ix = Object.keys(nested).length > 0 ? nested : raw;
   if (Wire.text(ix, 'kind') !== 'permission' || !Wire.bool(ix, 'owner_proposal')) return '';
+  if (Wire.text(ix, 'approval_batch_id').trim()) return '';
   const phrases = ix['owner_approval_phrases'];
   if (!Array.isArray(phrases)) return '';
   for (const entry of phrases as Object[]) {
@@ -768,7 +769,7 @@ export function interactionResolution(request: Decision, action: string, values:
       if (tool === 'secret_run' && fields.length === 0) throw new Error('required');
       if (fields.length > 0) body['values'] = filled;
     } else if (tool !== 'secret_run') {
-      const reason = Wire.text(values, 'message').trim();
+      const reason = (Wire.text(values, 'message') || Wire.text(values, 'feedback')).trim();
       if (reason) body['message'] = reason;
     }
     return body;

@@ -218,4 +218,30 @@ export class AgentDecisionQueue {
       }
     }
   }
+  async answerOwnerReply(root:ClientModel,row:ResourceRow,card:AgentDecisionCard,visible:()=>boolean):Promise<boolean> {
+    if (!visible() || !this.enabled(root,row,card)) return false;
+    const generation=this.generation, owner=card.owner, ownerGeneration=owner.connectionGeneration(), ownerScope=owner.scope();
+    const rootGeneration=root.connectionGeneration(), rootScope=root.scope(), rootManager=root.profile?.manager;
+    const current=():boolean => root.owns(rootGeneration,rootScope) && root.profile?.manager===rootManager && this.generation===generation &&
+      this.current===root && visible() && root.directoryOwnerFor(row)===owner && owner.owns(ownerGeneration,ownerScope) && owner.canApproveSession(row);
+    this.submitted=this.submitted.concat([card.key]); this.error='';
+    try {
+      const ok=await owner.sendOwnerApprovalPhrase(card.request,current);
+      if (!ok) {
+        if (current() && owner.error) this.error=owner.error;
+        return false;
+      }
+      if (current()) {
+        this.acknowledged.set(card.key,card.request.raw);
+        card.request.status='resolved';
+        this.cards=this.cards.filter((value:AgentDecisionCard) => value.key!==card.key);
+      }
+      return true;
+    } finally {
+      if (this.generation===generation) {
+        if (current()) await this.reload(root,this.singleOwner);
+        this.submitted=this.submitted.filter((key:string) => key!==card.key);
+      }
+    }
+  }
 }

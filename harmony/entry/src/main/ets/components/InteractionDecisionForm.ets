@@ -23,7 +23,7 @@ import { delegateContextDisplay } from '../core/DelegateDecisions';
 import {
   InteractionChoice, InteractionSchemaField, InteractionValidation,
   interactionCardAgent, interactionCanHandBack, interactionQuestionHeader, interactionPermissionTool, interactionPermissionSubject, interactionSessionAllowance, interactionAllowanceScope,
-  recordedPlanMode, interactionCanDefer, interactionCanSubmit, interactionSupervisorHeld, interactionToolName, interactionToolInput,
+  recordedPlanMode, interactionCanDefer, interactionCanSubmit, interactionSupervisorHeld, interactionToolName, interactionToolInput, interactionRawData,
   interactionIsSecretHandoff, interactionIsSecretRun, interactionOwnerApprovalPhrase, interactionRawScreenText, interactionScreenSecret, interactionReason,
   interactionElicitationDefaults, interactionElicitationMessage,
   interactionElicitationMode, interactionElicitationSupported, interactionElicitationUrl, interactionHistoryResolution,
@@ -176,6 +176,8 @@ export struct InteractionDecisionForm {
   @Local questionOptions: Record<string, InteractionChoice[]> = {};
   @Local questionPicks: Record<string, string[]> = Wire.payload([], []) as Record<string, string[]>;
   @Local formValues: Record<string, Object> = Wire.payload([], []);
+  private cachedDiffKey: string = '';
+  private cachedDiffValue: PermissionDiff | undefined = undefined;
 
   aboutToAppear(): void { this.resetForm(); if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw && this.draft.owns(this.draftSession)) { const text: Record<string, string> = {}, picks: Record<string, string[]> = {}; Object.keys(this.draft.text).forEach((key: string) => text[key] = this.draft!.text[key]); Object.keys(this.draft.picks).forEach((key: string) => picks[key] = this.draft!.picks[key].slice()); this.textValues = text; this.questionPicks = picks; } }
   aboutToDisappear(): void { this.fullPlan=false; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
@@ -430,11 +432,46 @@ export struct InteractionDecisionForm {
 
   private permissionDiff(): PermissionDiff | undefined {
     if (this.request.kind !== 'permission' || this.isSecretCard()) return undefined;
-    return extractPermissionDiff(this.request.kind, interactionToolName(this.request), interactionToolInput(this.request));
+    const key = this.request.kind + '|' + this.request.raw;
+    if (this.cachedDiffKey !== key) {
+      this.cachedDiffKey = key;
+      this.cachedDiffValue = extractPermissionDiff(this.request.kind, interactionToolName(this.request), interactionToolInput(this.request));
+    }
+    return this.cachedDiffValue;
   }
 
   private ownerApprovalPhrase(): string {
     return interactionOwnerApprovalPhrase(this.request);
+  }
+
+  private ownerApprovalTargetAvailable(): boolean {
+    if (this.readOnly || !this.ownerApprovalPhrase()) return false;
+    const raw = interactionRawData(this.request);
+    const machine = this.request.machine || Wire.text(raw, 'machine_id') || this.model.selected.machine;
+    const session = this.request.session || Wire.text(raw, 'session_id') || this.model.selected.session ||
+      (this.model.selected.kind === 'session' ? this.model.selected.id : '');
+    return !!machine && !!session;
+  }
+
+  private submitOwnerReply(): void {
+    if (!this.canRespond() || !this.ownerApprovalTargetAvailable()) return;
+    this.busy = true;
+    const request = this.request, raw = request.raw, agent = this.taskAgent, card = this.taskCard;
+    const action = this.taskQueue && agent && card
+      ? this.taskQueue.answerOwnerReply(this.model, agent, card, this.admission)
+      : this.model.sendOwnerApprovalPhrase(request, this.admission);
+    action.then((ok: boolean) => {
+      if (ok && request === this.request && request.raw === raw) {
+        Haptics.success();
+        this.onResolved();
+      } else if (!ok && request === this.request && request.raw === raw && this.admission()) {
+        Haptics.error();
+      }
+    }).catch(() => {
+      if (request === this.request && request.raw === raw && this.admission()) Haptics.error();
+    }).finally(() => {
+      if (request === this.request && request.raw === raw) this.busy = false;
+    });
   }
 
   private recommendedChoicesFor(fieldKey: string): string[] {
@@ -858,6 +895,7 @@ export struct InteractionDecisionForm {
       } else if (this.isSecretRun()) {
         SecretRunForm({
           request: this.request,
+          requestKey: this.request.id + ':' + this.request.raw,
           readOnly: this.readOnly,
           interactive: this.canRespond(),
           errorText: this.taskQueue ? this.taskQueue.error : this.model.error,
@@ -866,7 +904,7 @@ export struct InteractionDecisionForm {
         })
       } else {
         if (this.permissionDiff()) {
-          PermissionDiffView({ diff: this.permissionDiff()! })
+          PermissionDiffView({ diff: this.permissionDiff()!, requestKey: this.request.id + ':' + this.request.raw })
         }
         ForEach(this.request.fields, (field: DecisionField) => this.permissionField(field), (field: DecisionField) => field.key)
         this.actionChoice(tr('allow'), 'approve')
@@ -885,7 +923,7 @@ export struct InteractionDecisionForm {
             .enabled(this.canRespond()).onChange((value: string) => this.setText('feedback', value))
             .id('interaction.permission.deny_reason')
         }
-        if (!this.readOnly && this.ownerApprovalPhrase() && this.model.selected.machine && this.model.selected.session) {
+        if (this.ownerApprovalTargetAvailable()) {
           Button(tr('owner_reply_once').replace('{phrase}', this.ownerApprovalPhrase()), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
             .constraintSize({ minHeight: Tokens.touch })
             .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
@@ -895,7 +933,7 @@ export struct InteractionDecisionForm {
             .fontColor(Colors.link)
             .backgroundColor(Color.Transparent)
             .enabled(this.canRespond())
-            .onClick(() => { Haptics.impactMedium(); this.submitFromCard('owner_reply'); })
+            .onClick(() => { Haptics.impactMedium(); this.submitOwnerReply(); })
             .id('interaction.permission.owner_reply')
         }
       }
@@ -1454,7 +1492,7 @@ export struct InteractionDecisionForm {
           .fontWeight(600).fontColor(Colors.ink).id('interaction.permission.tool')
       }.width('100%')
       if (this.permissionDiff()) {
-        PermissionDiffView({ diff: this.permissionDiff()! })
+        PermissionDiffView({ diff: this.permissionDiff()!, requestKey: this.request.id + ':' + this.request.raw })
       } else if (this.permissionSubject) {
         Text(this.permissionSubject).fontFamily('monospace')
           .fontSize(Tokens.typeSize('codeBlock', this.headerEnvironment.isCompactSlab))
@@ -1501,19 +1539,22 @@ export struct InteractionDecisionForm {
             .fontSize(Tokens.typeSize('buttonSecondary', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonSecondary'))
             .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .backgroundColor(this.secondaryButtonFill()).fontColor(this.secondaryButtonInk())
             .onClick(() => { this.denyExplaining = false; this.selected = ''; })
           Button(tr('deny_explain_send'), { type: ButtonType.Capsule }).layoutWeight(1).constraintSize({ minHeight: Tokens.controlBar })
             .fontSize(Tokens.typeSize('buttonPrimary', this.headerEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('buttonPrimary'))
             .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .backgroundColor(Colors.action).fontColor(Colors.onAction)
             .enabled(this.canRespond() && !!(this.textValues['feedback'] || '').trim())
             .onClick(() => {
               const reason = (this.textValues['feedback'] || '').trim();
               this.selected = 'deny';
+              this.setText('feedback', '');
               Haptics.tap();
-              this.submitFromCard('deny', Wire.payload(['feedback'], [reason]));
+              this.submitFromCard('deny', Wire.payload(['message'], [reason]));
             })
             .id('interaction.permission.deny_send')
         }.width('100%')
@@ -1550,7 +1591,7 @@ export struct InteractionDecisionForm {
             .onClick(() => { Haptics.impactMedium(); this.sendPermission('allow'); }).id('interaction.permission.allow')
         }.width('100%')
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-          if (this.ownerApprovalPhrase() && this.model.selected.machine && this.model.selected.session) {
+          if (this.ownerApprovalTargetAvailable()) {
             Button(tr('owner_reply_once').replace('{phrase}', this.ownerApprovalPhrase()), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
               .constraintSize({ minHeight: Tokens.touch })
               .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
@@ -1559,7 +1600,7 @@ export struct InteractionDecisionForm {
               .fontColor(Colors.link)
               .backgroundColor(Color.Transparent)
               .enabled(this.canRespond())
-              .onClick(() => { Haptics.impactMedium(); this.submitFromCard('owner_reply'); })
+              .onClick(() => { Haptics.impactMedium(); this.submitOwnerReply(); })
               .id('interaction.permission.owner_reply')
           }
           Button(tr('deny_explain_btn'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -1742,6 +1783,7 @@ export struct InteractionDecisionForm {
     } else if (this.isSecretRun()) {
       SecretRunForm({
         request: this.request,
+        requestKey: this.request.id + ':' + this.request.raw,
         readOnly: this.readOnly,
         interactive: this.canRespond(),
         errorText: this.taskQueue ? this.taskQueue.error : this.model.error,
@@ -1772,7 +1814,8 @@ export struct InteractionDecisionForm {
     } else this.formBody()
   }
   private agentHasFooter():boolean {
-    if (this.readOnly || this.isSecretCard() || this.isRawScreen()) return false;
+    if (this.readOnly || this.isSecretCard()) return false;
+    if (this.isRawScreen()) return !!(this.taskQueue ? this.taskQueue.error : this.model.error);
     if (this.request.kind!=='question' || this.request.fields.length!==1) return true;
     const field=this.request.fields[0];
     return field.kind==='multi_choice' || !this.questionChoices(field).length || this.otherQuestion===field.key || !!this.textValues[field.key+':other'];

@@ -1934,6 +1934,8 @@ export struct SettingsPage {
             secretUsers: this.management.extensionSecretUsers,
             handoffRules: this.management.extensionHandoffRules,
             saving: this.management.saving,
+            readOnly: Wire.bool(this.management.extensionDetail, 'read_only'),
+            resolveMachineName: (id: string): string => this.model.machineName(id),
             onRemoveRule: (ruleId: string) => { void this.management.removeExtensionHandoffRule(this.model, ruleId); }
           }).padding(Tokens.inset)
         }.id('extension.secret_provider')

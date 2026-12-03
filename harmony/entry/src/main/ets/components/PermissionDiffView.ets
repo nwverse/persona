@@ -9,10 +9,11 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 @ComponentV2
 export struct PermissionDiffView {
   @Require @Param diff: PermissionDiff;
+  @Param requestKey: string = '';
   @Local private expanded: boolean = false;
   @Local private env: NativeEnvironment = nativeEnvironment;
 
-  @Monitor('diff')
+  @Monitor('requestKey')
   resetDiffState(): void {
     this.expanded = false;
   }

@@ -3564,7 +3564,8 @@ export struct Conversation {
                     this.reanswerTarget = answer;
                     this.reanswerError = '';
                     this.reanswerOpen = true;
-                  }
+                  },
+                  onDismiss: () => { this.model.dropDelegated(answer.id); }
                 }).padding({ left: Tokens.page, right: Tokens.page, top: 4, bottom: 4 })
               }.id('chat.delegated.' + answer.interactionId)
             }, (answer: DelegatedAnswer) => answer.id + ':' + String(this.model.delegatedRevision))
@@ -4411,7 +4412,8 @@ export struct Conversation {
     Column() {
       if (this.questions.sheet) ForEach([this.questions.sheet], (sheet: QuestionSheet) => {
         InteractionDecisionForm({ model: this.model, request: sheet.request, pinFooter: true, draft: sheet.draft, draftSession: sheet.id, admission: this.questions.ticket(sheet),
-          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet), onViewTerminal: () => this.onOpenTerminal() })
+          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet),
+          onViewTerminal: () => { this.questions.close(sheet); this.onOpenTerminal(); } })
       }, (sheet: QuestionSheet) => sheet.id)
     }.width('100%').height('100%').padding({ bottom: this.questionInset + Tokens.page }).id(this.questionNodeId)
       .onAreaChange(() => this.measureQuestion())

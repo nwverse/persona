@@ -14,6 +14,7 @@ import {
 } from '../core/DelegateDecisions';
 import { Decision, Wire } from '../models/Wire';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
@@ -123,7 +124,7 @@ export struct DelegateNotes {
                   .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontColor(Colors.ink)
               }.width('100%')
-            }, (line: DelegateLine) => line.field)
+            }, (line: DelegateLine) => line.field + ':' + line.text)
           }
           .width('100%')
           .padding(10)
@@ -143,6 +144,7 @@ export struct DelegatedCard {
   @Param reanswered: Record<string, string> | undefined = undefined;
   @Param answeredBy: string = 'assistant';
   @Event onChangeAnswer: () => void = () => {};
+  @Event onDismiss: () => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   private isChanged(): boolean {
@@ -156,12 +158,22 @@ export struct DelegatedCard {
     return tr('delegate_answered_title');
   }
 
-  private answerSummaryText(): string {
+  private joinedValues(source: Record<string, string>): string {
+    const values = Object.keys(source).map((k: string) => source[k]).filter((v: string) => !!v.trim());
+    return values.join(', ');
+  }
+
+  private currentSummaryText(): string {
     const merged = latestDelegatedAnswers(this.answer.answers, this.reanswered);
-    const values = Object.keys(merged).map((k: string) => merged[k]).filter((v: string) => !!v.trim());
-    if (!values.length) return tr('delegate_no_answer');
-    const joined = values.join(', ');
-    return tr('delegate_was').replace('{answer}', joined);
+    const joined = this.joinedValues(merged);
+    if (!joined) return tr('delegate_no_answer');
+    return this.isChanged() ? joined : tr('delegate_was').replace('{answer}', joined);
+  }
+
+  private originalAttributionText(): string {
+    if (!this.isChanged()) return '';
+    const joined = this.joinedValues(this.answer.answers);
+    return tr('delegate_was').replace('{answer}', joined || tr('delegate_no_answer'));
   }
 
   build() {
@@ -179,27 +191,48 @@ export struct DelegatedCard {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ai)
         }
-        if (this.answer.reanswerable) {
-          Button(tr('delegate_change_answer'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
-            .constraintSize({ minHeight: Tokens.touch })
-            .padding({ left: 8, right: 4 })
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.link)
-            .backgroundColor(Color.Transparent)
-            .onClick(() => { Haptics.tap(); this.onChangeAnswer(); })
-            .id('interaction.delegate.change.' + this.answer.interactionId)
-        }
+        Row({ space: 4 }) {
+          if (this.answer.reanswerable) {
+            Button(tr('delegate_change_answer'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.touch })
+              .padding({ left: 8, right: 4 })
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.link)
+              .backgroundColor(Color.Transparent)
+              .onClick(() => { Haptics.tap(); this.onChangeAnswer(); })
+              .id('interaction.delegate.change.' + this.answer.interactionId)
+          }
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor([Colors.secondary])
+          }
+            .attributeModifier(ButtonStyles.icon)
+            .accessibilityText(tr('close'))
+            .bindTips(tr('close'))
+            .onClick(() => { Haptics.tap(); this.onDismiss(); })
+            .id('interaction.delegate.dismiss.' + this.answer.interactionId)
+        }.alignItems(VerticalAlign.Center)
       }.width('100%')
 
-      Text(this.answerSummaryText())
+      Text(this.currentSummaryText())
         .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary'))
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.ink)
         .width('100%')
+
+      if (this.originalAttributionText()) {
+        Text(this.originalAttributionText())
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
 
       if (this.answer.reason) {
         Text(tr('delegate_why').replace('{reason}', this.answer.reason))
@@ -268,6 +301,7 @@ export struct ReanswerSheet {
       if (idx >= 0) current.splice(idx, 1);
       else current.push(label);
       nextPicked[questionIndex] = q.options.map((opt: DelegatedQuestionOption) => opt.label).filter((l: string) => current.includes(l));
+      nextCustom[questionIndex] = '';
     } else {
       nextPicked[questionIndex] = [label];
       nextCustom[questionIndex] = '';
@@ -281,12 +315,9 @@ export struct ReanswerSheet {
     nextCustom[questionIndex] = value;
     this.custom = nextCustom;
     if (value.trim()) {
-      const q = this.answer.questions[questionIndex];
-      if (q && !q.multiSelect) {
-        const nextPicked: string[][] = this.picked.map((arr: string[]) => arr.slice());
-        nextPicked[questionIndex] = [];
-        this.picked = nextPicked;
-      }
+      const nextPicked: string[][] = this.picked.map((arr: string[]) => arr.slice());
+      nextPicked[questionIndex] = [];
+      this.picked = nextPicked;
     }
   }
 
@@ -415,6 +446,7 @@ export struct ReanswerSheet {
           .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('buttonSecondary'))
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .backgroundColor(Colors.control)
           .fontColor(Colors.ink)
           .enabled(!this.busy)
@@ -427,6 +459,7 @@ export struct ReanswerSheet {
           .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('buttonPrimary'))
           .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .backgroundColor(Colors.action)
           .fontColor(Colors.onAction)
           .enabled(this.canConfirm())

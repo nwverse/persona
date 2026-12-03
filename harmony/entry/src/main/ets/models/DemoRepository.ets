@@ -969,7 +969,7 @@ export class DemoRepository extends HubRepository {
       ]),
       demoRecord(['id', 'machine_id', 'session_id', 'manager', 'status', 'revision', 'created_at', 'interaction'], [
         'demo-screen-raw-1', DEMO_MACHINE, 'demo-agent-screen', DEMO_MANAGER, 'open', 'demo-rev-scr-1', askedAtDemo,
-        demoRecord(['id', 'kind', 'status', 'created_at', 'prompt', 'screen_text', 'secret'], [
+        demoRecord(['id', 'kind', 'status', 'created_at', 'prompt', 'screen', 'secret'], [
           'demo-screen-raw-1', 'screen', 'open', askedAtDemo, 'Terminal awaits passphrase',
           'Enter GPG passphrase for v2.4.0 tag:\n[Enter] Submit   [Ctrl-C] Abort', true
         ])

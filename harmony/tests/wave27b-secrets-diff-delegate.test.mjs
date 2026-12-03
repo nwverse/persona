@@ -226,6 +226,7 @@ test('SecretCards pure TS parsing, X-Persona-Features gating, tool result redact
   assert.equal(SecretCards.secretResolveFeaturesHeader('permission', 'secret_handoff', {}, true, false), undefined);
   assert.equal(SecretCards.secretResolveFeaturesHeader('permission', 'secret_handoff', {}, false, true), undefined);
   assert.equal(SecretCards.secretResolveFeaturesHeader('permission', 'secret_run', { delivery: 'env', commands: ['id'] }, true, true), 'secret_run_env');
+  assert.equal(SecretCards.secretResolveFeaturesHeader('permission', 'secret_run', { delivery: 'env' }, true, true), 'secret_run_env');
   assert.equal(SecretCards.secretResolveFeaturesHeader('permission', 'secret_run', { delivery: 'stdin', commands: ['id'] }, true, true), undefined);
   assert.equal(SecretCards.secretResolveFeaturesHeader('permission', 'secret_run', { delivery: 'env', commands: ['id'] }, true, false), undefined);
 
@@ -358,6 +359,12 @@ test('DelegateDecisions & ownerApprovalPhrase & Deny-and-Explain contract helper
     approval_reply_to: 'ix-1',
     approval_reply_created_at: '2026-12-03T10:00:00Z'
   });
+  assert.equal(DelegateDecisions.extractOwnerApprovalPhrase({
+    kind: 'permission',
+    owner_proposal: true,
+    approval_batch_id: 'batch-1',
+    owner_approval_phrases: ['go ahead']
+  }), '', 'batched permission requests must not show exact owner phrase quick reply');
   assert.deepEqual(DelegateDecisions.buildDenyAndExplainResolution('Use ripgrep instead'), { allow: false, message: 'Use ripgrep instead' });
   assert.deepEqual(DelegateDecisions.buildDenyAndExplainResolution('   '), { allow: false });
 });
@@ -417,6 +424,15 @@ test('HubRepository.resolve enforces card-only secret gates and attaches X-Perso
   });
   assert.deepEqual(shCard.quickOptions(), []);
   assert.deepEqual(srCard.quickOptions(), []);
+
+  // Permission denial sends explanation in { allow: false, message } for both 'message' and 'feedback' inputs
+  const editPerm = decodeInteractionDecision({
+    interaction: { id: 'p-deny', kind: 'permission', tool_name: 'Bash', tool_input: { command: 'rm -rf /tmp/x' } }
+  });
+  assert.deepEqual(interactionResolution(editPerm, 'deny', { message: 'Use mv instead' }), { allow: false, message: 'Use mv instead' });
+  assert.deepEqual(interactionResolution(editPerm, 'deny', { feedback: 'Use mv instead' }), { allow: false, message: 'Use mv instead' });
+  await repo.resolve(editPerm, 'deny', { message: 'Use mv instead' }, 'op-deny-msg', undefined, true);
+  assert.deepEqual(capturedRequests[capturedRequests.length - 1].body, { allow: false, message: 'Use mv instead' });
 });
 
 test('ClientModel handles owner_reply, WS delegated events, reanswer, and preserves secret 403 error codes', async () => {
@@ -511,6 +527,33 @@ test('ClientModel handles owner_reply, WS delegated events, reanswer, and preser
   await model.answer('allow', {}, sh, undefined, true);
   assert.equal(model.error, 'secret_handoff_elsewhere');
   assert.equal(sh.status, 'open');
+  assert.equal(model.reconnectPaused, false, '403 secret refusal must not pause WS reconnect');
+
+  // Docked sendOwnerApprovalPhrase works even when selected is an Assistant conversation
+  model.selected = new ResourceRow('conv-main', 'Assistant', 'conversation');
+  const dockedPerm = decodeInteractionDecision({
+    interaction: {
+      id: 'ix-dock-perm',
+      kind: 'permission',
+      machine_id: 'm2',
+      session_id: 's2',
+      tool_name: 'Edit',
+      created_at: '2026-12-03T09:00:00Z',
+      owner_proposal: true,
+      owner_approval_phrases: ['proceed']
+    }
+  });
+  dockedPerm.machine = 'm2';
+  dockedPerm.session = 's2';
+  globalThis.__w27bTransportHandler = async (req) => {
+    sent.push(req);
+    return { accepted: true, state: 'done', approval_reply: true, interaction_id: 'ix-dock-perm' };
+  };
+  assert.equal(await model.sendOwnerApprovalPhrase(dockedPerm), true);
+  const dockedPost = sent[sent.length - 1];
+  assert.equal(dockedPost.path, '/api/v1/sessions/m2/s2/messages');
+  assert.equal(dockedPost.body.text, 'proceed');
+  assert.equal(model.error, '', 'successful owner reply clears prior error');
 });
 
 test('ManagementModel supports op:// secret references (exclusive PUT) and handoff rule deletion', async () => {
@@ -566,10 +609,14 @@ test('ManagementModel supports op:// secret references (exclusive PUT) and hando
   const putVal = calls.filter((c) => c.method === 'PUT' && c.path.includes('/secrets/token'))[1];
   assert.deepEqual(putVal.body, { value: 'raw-token-value' });
 
-  // Handoff rule deletion + 404 no_rule handling
+  // Handoff rule deletion + 404 no_rule handling + read_only guard
   assert.equal(await mgmt.removeExtensionHandoffRule(model, 'r1'), true);
   assert.equal(await mgmt.removeExtensionHandoffRule(model, 'missing'), false);
   assert.equal(mgmt.error, 'no_rule');
+  const beforeReadOnlyCount = calls.length;
+  mgmt.extensionDetail = { ...mgmt.extensionDetail, read_only: true };
+  assert.equal(await mgmt.removeExtensionHandoffRule(model, 'r1'), false);
+  assert.equal(calls.length, beforeReadOnlyCount, 'read_only extension must not dispatch DELETE handoff-rule');
 });
 
 test('InteractionHistoryModel parses delegation metadata & DemoRepository serves offline Wave 27B fixtures', async () => {
@@ -625,7 +672,9 @@ test('InteractionHistoryModel parses delegation metadata & DemoRepository serves
   await repo.call('/api/v1/extensions/onepassword/-/handoff-rules/rule-demo-1', 'DELETE');
   await assert.rejects(repo.call('/api/v1/extensions/onepassword/-/handoff-rules/rule-demo-1', 'DELETE'), { status: 404, code: 'no_rule' });
 
-  // Raw screen TerminalKeyBar + owner_reply
+  // Raw screen fixture uses 'screen' field (not 'screen_text') & resolves via keys + owner_reply
+  const openRaw = (await repo.call('/api/v1/interactions')).interactions.find((i) => i.id === 'demo-screen-raw-1');
+  assert.ok(openRaw?.interaction?.screen, 'demo-screen-raw-1 must expose raw screen field');
   await repo.call('/api/v1/interactions/demo-screen-raw-1/resolve', 'POST', { keys: ['enter'], text: 'secret-pass' });
   const screenHist = (await repo.call('/api/v1/interactions/history?machine_id=demo-mac&session_id=demo-agent-screen')).interactions[0];
   assert.equal(screenHist.resolution.text, undefined, 'secret raw screen text must be redacted in demo history');
@@ -658,9 +707,33 @@ test('Harmony UI guardrails, zero hex literals, and 4-locale secrets_diff_delega
   assert.match(convSrc, /Column\(\)\.width\(0\)\.height\(0\)\s*\.bindSheet\(\$\$this\.reanswerOpen/);
 
   const formSrc = readFileSync(new URL('../entry/src/main/ets/components/InteractionDecisionForm.ets', import.meta.url), 'utf8');
-  for (const needle of ['SecretHandoffForm', 'SecretRunForm', 'PermissionDiffView', 'DelegateNotes', 'AssistantPickTag', 'owner_reply_once', 'deny_explain_btn', 'interaction.screen.keybar', 'screen_view_terminal']) {
+  for (const needle of ['SecretHandoffForm', 'SecretRunForm', 'PermissionDiffView', 'DelegateNotes', 'AssistantPickTag', 'owner_reply_once', 'deny_explain_btn', 'interaction.screen.keybar', 'screen_view_terminal', 'submitOwnerReply', 'answerOwnerReply']) {
     assert.ok(formSrc.includes(needle), `InteractionDecisionForm.ets missing ${needle}`);
   }
+  const secretFormSrc = readFileSync(new URL('../entry/src/main/ets/components/SecretCardsForm.ets', import.meta.url), 'utf8');
+  assert.ok(secretFormSrc.includes('this.handoff.appId'));
+  assert.ok(secretFormSrc.includes('if (!this.handoff.isFill)'));
+  assert.ok(secretFormSrc.includes("tr('secret_handoff_always_allow')"));
+  assert.ok(secretFormSrc.includes('resolveMachineName'));
+  const wrapMatches = [...secretFormSrc.matchAll(/Flex\(\{[^}]*FlexWrap\.Wrap[^}]*\}\)\s*\{/g)];
+  for (const match of wrapMatches) {
+    let depth = 1;
+    let cursor = (match.index || 0) + match[0].length;
+    while (cursor < secretFormSrc.length && depth > 0) {
+      if (secretFormSrc[cursor] === '{') depth += 1;
+      else if (secretFormSrc[cursor] === '}') depth -= 1;
+      cursor += 1;
+    }
+    const blockBody = secretFormSrc.slice((match.index || 0) + match[0].length, cursor);
+    assert.doesNotMatch(blockBody, /\.layoutWeight\(/, 'FlexWrap.Wrap block must not use layoutWeight');
+  }
+  const diffViewSrc = readFileSync(new URL('../entry/src/main/ets/components/PermissionDiffView.ets', import.meta.url), 'utf8');
+  assert.ok(diffViewSrc.includes("@Monitor('requestKey')"));
+  const delViewSrc = readFileSync(new URL('../entry/src/main/ets/components/DelegateViews.ets', import.meta.url), 'utf8');
+  assert.ok(delViewSrc.includes('onDismiss'));
+  assert.ok(delViewSrc.includes('originalAttributionText'));
+  assert.ok(histSrc.includes('entryKey(entry)'));
+  assert.doesNotMatch(histSrc, /ForEach\([\s\S]*JSON\.stringify/);
 
   const baseDir = new URL('../entry/src/main/resources/base/element/', import.meta.url);
   const existingKeys = new Set();

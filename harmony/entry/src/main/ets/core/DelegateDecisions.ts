@@ -439,6 +439,7 @@ export function reanswerErrorKey(
 export function extractOwnerApprovalPhrase(raw: Record<string, Object>): string {
   const ix = unwrapInteraction(raw);
   if (trimmedText(ix, 'kind') !== 'permission' || !rawBool(ix, 'owner_proposal')) return '';
+  if (trimmedText(ix, 'approval_batch_id')) return '';
   const phrases = ix['owner_approval_phrases'];
   if (!Array.isArray(phrases)) return '';
   for (const entry of phrases as Object[]) {
