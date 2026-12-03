@@ -90,6 +90,15 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 			return codexQueueRemovalUncertain(entry.ID, nil)
 		}
 	}
+	// The steer consumed the entry: drop the projected row at once instead of waiting for
+	// thread/queue/changed or the cache TTL.
+	texts := make([]string, 0, len(after))
+	for _, e := range after {
+		if tx := e.text(); tx != "" {
+			texts = append(texts, tx)
+		}
+	}
+	n.rememberCodexQueueTexts(t.id, texts)
 	_ = page
 	n.notifyCodex()
 	n.notifySessionsSoon()

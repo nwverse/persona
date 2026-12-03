@@ -283,6 +283,7 @@ type Node struct {
 	live            liveReplies // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
 	bgWait          bgWatch     // whether background commands only wait (bgwait.go)
 	codices         *codexRegistry
+	codexQueues     *codexQueueCache          // short-TTL app-server queue text projection (#21867)
 	oldCache        map[string]oldCodexLookup // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
 	takeovers       codexTakeovers
 	claudeTakeovers claudeTakeovers
