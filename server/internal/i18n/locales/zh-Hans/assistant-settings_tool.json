@@ -264,6 +264,8 @@
   "change_orchestration_policy": "任务编排方式：{before} -> {after}。guided 保留分步流程规约与严格仪式校验；model_led 保留全部安全、审批、权属、交付门禁与防失控护栏，将细碎流程脚本收敛为简洁原则，并在结单后提示剩余未启动待办。改回 guided 即可恢复默认。",
   "title_max_rework_rounds": "最大返工轮次",
   "change_max_rework_rounds": "最大返工轮次：{before} -> {after}（总返工安全上限仍为 {max}）。对后续任务评审生效。",
+  "title_autopull_idle_directions": "空闲方向自驱领活",
+  "change_autopull_idle_directions": "空闲方向自驱领活：{before} -> {after}。仅在 model_led 编排模式下生效：按周期安静唤醒存在空闲容量且有可无人值守 ready 待办的方向负责人，不绕过任何 P0 人工审批门禁。",
   "card_context_setting": "设置项：{title}（{key}）",
   "card_context_reason": "原因：{reason}",
   "card_context_quote": "依据你的原话（助手引用）：「{quote}」",

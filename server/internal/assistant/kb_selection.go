@@ -28,6 +28,7 @@ import (
 //	GET /api/v1/kb/selection                       the document (the defaults when none was saved)
 //	PUT /api/v1/kb/selection                       the whole document, validated (kb.ParseSelection)
 //	GET /api/v1/kb/selection/candidates?source=id  the source's chats (connectors.history_chats), to pick per-item settings
+//	GET /api/v1/kb/selection/sources               the manager-advertised importable sources (K2b, #16266)
 
 const (
 	kbSelectionKey = "kb.selection"
@@ -240,6 +241,7 @@ func (s *Service) kbSelectionRoutes() {
 	s.handle("GET /api/v1/kb/selection", s.getKBSelection)
 	s.handle("PUT /api/v1/kb/selection", s.putKBSelectionRoute)
 	s.handle("GET /api/v1/kb/selection/candidates", s.getKBSelectionCandidates)
+	s.handle(assistantwire.RouteKBSelectionSources, s.getKBSelectionSources)
 }
 
 func (s *Service) getKBSelection(w http.ResponseWriter, r *http.Request) {
@@ -380,5 +382,68 @@ func (s *Service) getKBSelectionCandidates(w http.ResponseWriter, r *http.Reques
 		out.Chats = append(out.Chats, cand)
 	}
 	sort.SliceStable(out.Chats, func(i, j int) bool { return out.Chats[i].Estimate > out.Chats[j].Estimate })
+	apierr.WriteJSON(w, out)
+}
+
+// kbSelectionSource is one source the history import can read now, as the manager advertises it for the
+// per-item chat picker (GET /api/v1/kb/selection/sources, K2b of #16266). The id is the connector id a
+// candidates call takes as source; HistoryAnchors says the source can search its messages around anchors.
+type kbSelectionSource struct {
+	ID             string `json:"id"`
+	HistoryAnchors bool   `json:"history_anchors,omitempty"`
+}
+
+// kbSelectionSources is the manager's authoritative answer to "which sources can the chat picker add?".
+// Clients that know the advertisement use Sources instead of guessing from the connectors' history
+// capability; a hub from before the route answers 404 and clients keep that capability check (rolling
+// upgrade, docs/protocol/protocol.md "Knowledge base API").
+type kbSelectionSources struct {
+	// Available is false when the knowledge-history importer is not in this build or switched off: the
+	// list is empty and Reason says why, so clients show the unavailable state instead of listing
+	// connectors whose candidates call would 404.
+	Available bool `json:"available"`
+	// Reason is the closed reason Available is false; only "history_unavailable" is sent today.
+	Reason  string              `json:"reason,omitempty"`
+	Sources []kbSelectionSource `json:"sources"`
+}
+
+// kbSelectionSourcesReasonHistoryUnavailable is kbSelectionSources.Reason without the importer layer.
+const kbSelectionSourcesReasonHistoryUnavailable = "history_unavailable"
+
+// getKBSelectionSources advertises the importable chat sources. The set is the same connectors.archives
+// projection the importer's own chat listing checks (ArchiveSource.History): signed-in connectors that
+// archive into the knowledge base with the history capability, so the advertised list and the
+// candidates route can never disagree. Without the knowledge-history module (compiled out or switched
+// off) the manager says the import is unavailable rather than letting clients guess from capabilities.
+func (s *Service) getKBSelectionSources(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if _, err := s.kbGet(ctx); err != nil {
+		switch {
+		case errors.Is(err, errKBOff):
+			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeKBDisabled, errKBRouteOff)
+			return
+		default:
+			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeKBUnavailable, errKBRouteNotOpen)
+			return
+		}
+	}
+	out := kbSelectionSources{Available: false, Reason: kbSelectionSourcesReasonHistoryUnavailable, Sources: []kbSelectionSource{}}
+	if s.ui == nil { // without the knowledge-history module no source offers its history import here
+		apierr.WriteJSON(w, out)
+		return
+	}
+	var list assistantwire.Archives
+	if err := s.appCall(ctx, AppConnectors, assistantwire.ConnectorsArchives, map[string]any{}, &list); err != nil {
+		apierr.Write(w, http.StatusBadGateway, i18n.Err("assistant-kb_selection.list_failed", i18n.Args{"code": "archives"}))
+		return
+	}
+	out.Available, out.Reason = true, ""
+	for _, a := range list.Archives {
+		if !a.History {
+			continue
+		}
+		out.Sources = append(out.Sources, kbSelectionSource{ID: a.ID, HistoryAnchors: a.HistoryAnchors})
+	}
+	sort.SliceStable(out.Sources, func(i, j int) bool { return out.Sources[i].ID < out.Sources[j].ID })
 	apierr.WriteJSON(w, out)
 }
