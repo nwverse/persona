@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,19 +46,40 @@ var linkRetryBackoff = []time.Duration{
 
 // pendingLink is one cloud document or wiki link persisted in lark_sync_cursors[larksyncwire.PendingLinksCursor].
 type pendingLink struct {
-	Token         string `json:"token"`
-	ObjType       string `json:"obj_type"`
-	URL           string `json:"url,omitempty"`
-	Alias         string `json:"alias,omitempty"`
-	Title         string `json:"title,omitempty"`
-	Edited        int64  `json:"edited,omitempty"`
-	MessageAt     int64  `json:"message_at,omitempty"`
-	Backfill      bool   `json:"backfill,omitempty"`
-	Status        string `json:"status,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	LastAttemptAt int64  `json:"last_attempt_at,omitempty"`
-	RetryAfter    int64  `json:"retry_after,omitempty"`
-	Attempts      int    `json:"attempts,omitempty"`
+	Token         string   `json:"token"`
+	ObjType       string   `json:"obj_type"`
+	URL           string   `json:"url,omitempty"`
+	Alias         string   `json:"alias,omitempty"`
+	Title         string   `json:"title,omitempty"`
+	Signals       []string `json:"signals,omitempty"`
+	Edited        int64    `json:"edited,omitempty"`
+	MessageAt     int64    `json:"message_at,omitempty"`
+	Backfill      bool     `json:"backfill,omitempty"`
+	Status        string   `json:"status,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+	LastAttemptAt int64    `json:"last_attempt_at,omitempty"`
+	RetryAfter    int64    `json:"retry_after,omitempty"`
+	Attempts      int      `json:"attempts,omitempty"`
+}
+
+// pendingLinkSignals returns the canonical document signals for a queued link, defaulting to mentions for message
+// and external KB links (including legacy cursors persisted without Signals).
+func pendingLinkSignals(it *pendingLink) []string {
+	if it != nil {
+		if sigs := kbwire.CanonicalSignals(it.Signals); len(sigs) > 0 {
+			return sigs
+		}
+	}
+	return []string{kbwire.SignalMentions}
+}
+
+// compactPendingSignals canonicalizes signals for persistence, omitting the default mentions-only value.
+func compactPendingSignals(signals []string) []string {
+	sigs := kbwire.CanonicalSignals(signals)
+	if len(sigs) == 1 && sigs[0] == kbwire.SignalMentions {
+		return nil
+	}
+	return sigs
 }
 
 // pendingLinksState is the JSON envelope stored under larksyncwire.PendingLinksCursor.
@@ -401,6 +423,10 @@ func (r *run) upsertPendingLink(item pendingLink, fromLiveRun bool) {
 		cur.URL = item.URL
 		changed = true
 	}
+	if merged := compactPendingSignals(append(pendingLinkSignals(cur), pendingLinkSignals(&item)...)); !slices.Equal(cur.Signals, merged) {
+		cur.Signals = merged
+		changed = true
+	}
 	if fromLiveRun && cur.Status != linkStatusPending && (item.MessageAt == 0 || item.MessageAt > cur.LastAttemptAt) {
 		if cur.RetryAfter != 0 {
 			cur.RetryAfter = 0
@@ -428,6 +454,7 @@ func (r *run) resolvePendingWiki(nodeToken string, node wikiNodeInfo) *pendingLi
 		URL:       old.URL,
 		Alias:     nodeToken,
 		Title:     cmpString(old.Title, node.title),
+		Signals:   compactPendingSignals(old.Signals),
 		Edited:    max(old.Edited, node.edited),
 		MessageAt: old.MessageAt,
 		Backfill:  old.Backfill,
@@ -453,6 +480,9 @@ func (r *run) resolvePendingWiki(nodeToken string, node wikiNodeInfo) *pendingLi
 		}
 		if existing.URL == "" {
 			existing.URL = merged.URL
+		}
+		if sigs := compactPendingSignals(append(pendingLinkSignals(existing), pendingLinkSignals(&merged)...)); !slices.Equal(existing.Signals, sigs) {
+			existing.Signals = sigs
 		}
 		if merged.Status == linkStatusPending && existing.Status != linkStatusPending {
 			existing.RetryAfter = 0
@@ -493,7 +523,7 @@ func (r *run) removePendingLink(token string) {
 func (r *run) deferForScope(c docCandidate, err error) {
 	r.loadPendingLinks()
 	r.upsertPendingLink(pendingLink{Token: c.objToken, ObjType: c.objType, URL: c.url, Alias: c.alias, Title: c.title,
-		Edited: c.edited, Backfill: true}, false)
+		Signals: compactPendingSignals(c.signals), Edited: c.edited, Backfill: true}, false)
 	if it := r.pendingLinks[c.objToken]; it != nil && it.Status != linkStatusScopeMissing {
 		r.markPendingFailure(c.objToken, linkStatusScopeMissing, unreadableReason(err), 0)
 	}
@@ -584,6 +614,7 @@ func (r *run) savePendingLinks() {
 				resource: larksyncwire.PendingLinksCursor,
 				ref:      r.ref(larksyncwire.EntryMessage),
 				revision: st.doc.Revision,
+				signals:  pendingLinkSignals(it),
 			})
 			delete(r.pendingLinks, tok)
 			r.pendingLinksDirty = true
@@ -698,8 +729,10 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 				if direct[i].url == "" || (strings.Contains(direct[i].url, "/wiki/") && c.alias == "" && c.url != "") {
 					direct[i].url = cmpString(c.url, direct[i].url)
 				}
+				direct[i].signals = kbwire.CanonicalSignals(append(direct[i].signals, c.signals...))
 				return
 			}
+			c.signals = kbwire.CanonicalSignals(c.signals)
 			directIdx[c.objToken] = len(direct)
 			direct = append(direct, c)
 		}
@@ -768,6 +801,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						url:      it.URL,
 						alias:    it.Alias,
 						edited:   it.Edited,
+						signals:  pendingLinkSignals(it),
 					},
 					resource: linkRes,
 					entry:    larksyncwire.EntryMessage,
@@ -776,7 +810,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			}
 			if serr := scopeBlocked["wiki"]; serr != nil {
 				reason := unreadableReason(serr)
-				r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason)
+				r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason, pendingLinkSignals(it)...)
 				r.markPendingFailure(it.Token, linkStatusScopeMissing, reason, 0)
 				continue
 			}
@@ -788,6 +822,8 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						ObjToken    string `json:"obj_token"`
 						ObjType     string `json:"obj_type"`
 						Title       string `json:"title"`
+						Owner       string `json:"owner"`
+						Creator     string `json:"creator"`
 						ObjEditTime string `json:"obj_edit_time"`
 					} `json:"node"`
 				}
@@ -810,7 +846,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 							// A gap, not a failure: the link waits as scope_missing (reportScopeGaps).
 							scopeBlocked["wiki"] = err
 							reason := unreadableReason(err)
-							r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason)
+							r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason, pendingLinkSignals(it)...)
 							r.markPendingFailure(it.Token, linkStatusScopeMissing, reason, 0)
 							continue
 						case larksyncwire.ErrKindTransient:
@@ -820,7 +856,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						}
 					}
 					reason := unreadableReason(err)
-					r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason)
+					r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason, pendingLinkSignals(it)...)
 					if isPermissionError(err) {
 						r.markPendingFailure(it.Token, linkStatusForbidden, reason, 0)
 					} else {
@@ -832,6 +868,8 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 					objToken: data.Node.ObjToken,
 					objType:  strings.ToLower(data.Node.ObjType),
 					title:    data.Node.Title,
+					owner:    strings.TrimSpace(data.Node.Owner),
+					creator:  strings.TrimSpace(data.Node.Creator),
 					edited:   parseUnix(data.Node.ObjEditTime),
 				}
 				r.wikiNodes[it.Token] = node
@@ -850,6 +888,14 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			if resolved == nil {
 				continue
 			}
+			sigs := pendingLinkSignals(resolved)
+			if node.personal || r.isOwner(node.owner) || r.isOwner(node.creator) {
+				sigs = kbwire.CanonicalSignals(append(sigs, kbwire.SignalAuthored))
+				if compacted := compactPendingSignals(sigs); !slices.Equal(resolved.Signals, compacted) {
+					resolved.Signals = compacted
+					r.pendingLinksDirty = true
+				}
+			}
 			addDirect(linkedCandidate{
 				docCandidate: docCandidate{
 					objToken: resolved.Token,
@@ -858,6 +904,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 					url:      resolved.URL,
 					alias:    resolved.Alias,
 					edited:   resolved.Edited,
+					signals:  sigs,
 				},
 				resource: linkRes,
 				entry:    larksyncwire.EntryMessage,
@@ -910,6 +957,9 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 					if m.docType != "" && docType(m.docType) {
 						direct[i].objType = m.docType
 					}
+					if r.isOwner(m.ownerID) {
+						direct[i].signals = kbwire.CanonicalSignals(append(direct[i].signals, kbwire.SignalAuthored))
+					}
 					if pl := r.pendingLinks[tok]; pl != nil {
 						if pl.Title == "" && direct[i].title != "" {
 							pl.Title = direct[i].title
@@ -925,6 +975,10 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						}
 						if direct[i].objType != "" && pl.ObjType != direct[i].objType {
 							pl.ObjType = direct[i].objType
+							r.pendingLinksDirty = true
+						}
+						if compacted := compactPendingSignals(direct[i].signals); !slices.Equal(pl.Signals, compacted) {
+							pl.Signals = compacted
 							r.pendingLinksDirty = true
 						}
 					}
@@ -943,20 +997,20 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			}
 			if serr := scopeBlocked[c.objType]; serr != nil {
 				reason := unreadableReason(serr)
-				r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason)
+				r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
 				r.markPendingFailure(c.objToken, linkStatusScopeMissing, reason, 0)
 				continue
 			}
 			if c.objType == "file" && c.title == "" {
 				if serr := scopeBlocked["meta"]; serr != nil {
 					reason := unreadableReason(serr)
-					r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason)
+					r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
 					r.markPendingFailure(c.objToken, linkStatusScopeMissing, reason, 0)
 					continue
 				}
 				if c.metaFailCode != 0 {
 					reason := fmt.Sprintf("unreadable: drive metadata failed (code %d)", c.metaFailCode)
-					r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason)
+					r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
 					if isPermissionCode(c.metaFailCode) {
 						r.markPendingFailure(c.objToken, linkStatusForbidden, reason, 0)
 					} else {
@@ -978,7 +1032,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						// A gap, not a failure: the link waits as scope_missing (reportScopeGaps).
 						scopeBlocked[c.objType] = err
 						reason := unreadableReason(err)
-						r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason)
+						r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
 						r.markPendingFailure(c.objToken, linkStatusScopeMissing, reason, 0)
 						continue
 					}
