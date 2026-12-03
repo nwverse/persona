@@ -13,7 +13,7 @@ import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { SIDEBAR_KEEP_PLACE_KEY } from "../lib/labs-sidebar-keep-place";
-import { sidebarScrollHeld } from "../lib/sidebar-api";
+import { holdSidebarScroll, sidebarScrollHeld } from "../lib/sidebar-api";
 import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
@@ -172,6 +172,11 @@ describe("the 常驻 rows' disclosure", () => {
 });
 
 describe("opening an Agent under a to-do (#21604)", () => {
+  beforeEach(() => {
+    // Expire any scroll hold on this row from a previous test.
+    holdSidebarScroll("s:mac/s1", 0);
+  });
+
   const openIcon = async () => {
     await renderSidebar();
     act(() => disclosure("lead-a").click());
