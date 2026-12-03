@@ -26,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Tools only the assistant (the "Chat" tab's headless Claude) gets: asking on the phone (headless claude has no
@@ -1716,12 +1715,14 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		ToolName: "ask_user", ToolInput: args, DecisionClass: askUserDecisionClass(a.WhyOwner, a.OwnerAction),
 		CreatedAt: now.UTC(), ExpiresAt: expires.UTC(),
 	}
+	var sessionRow proto.Session
+	var hasSessionRow bool
 	if c, ok := s.session(ctx, machine, sessionID); ok {
 		ix.Cwd = c.Cwd
-		if t := transcript.Title(c.Title); t != "" {
-			ix.SessionTitle = t
-		}
+		sessionRow = c
+		hasSessionRow = true
 	}
+	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	for i, q := range a.Questions {
 		ix.Questions = append(ix.Questions, proto.Question{Question: q.Question, Header: q.Header, MultiSelect: q.MultiSelect, Options: q.Options,
 			Recommend: askRecommend(da, i, q.Options)})

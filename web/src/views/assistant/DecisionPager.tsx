@@ -1,4 +1,5 @@
-import { useRef } from "react";
+import { useEffect, useRef, type MutableRefObject } from "react";
+import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { blockedDecisionSkip, decisionSource } from "../../lib/decision-details";
 import { decisionDots, type DecisionCard } from "../../lib/decision-pager";
@@ -7,7 +8,7 @@ import { cx, IconButton } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { InteractionCard } from "../chat/Interactions";
 import { DecisionCardContext } from "../chat/decision-card";
-import type { Pager } from "./decision-dock";
+import { useDecisionPager, type Pager } from "./decision-dock";
 
 export function DecisionPager({ pager, id, openSource, items = [], inCall = false, conversation }: {
   pager: Pager; id: string; inCall?: boolean; items?: readonly Item[]; conversation?: string; openSource: (card: DecisionCard, target?: string) => void;
@@ -80,4 +81,51 @@ export function DecisionEntry({ pager, expanded, controls, capsule, onToggle }: 
       {pager.arrived > 0 && <span className="tabular-nums">+{pager.arrived}</span>}
     </button>
   );
+}
+
+/** Lazily loaded wrapper owning useDecisionPager + DecisionPager + DecisionEntry so pager state stays off the first screen when no decisions wait, without remounting the action bar's trays, capsules, or TaskBoard. */
+export function DecisionDock({ cards, focusDecision, clearTray, decisionId, turnItems, conversation, openDecisionSource, inCall, sourceOpen, trayOpen, capsule, revealRef, entrySlot, onShownChange }: {
+  cards: readonly DecisionCard[];
+  focusDecision?: string;
+  clearTray: () => void;
+  decisionId: string;
+  turnItems?: readonly Item[];
+  conversation: string;
+  openDecisionSource: (card: DecisionCard, target?: string) => void;
+  inCall: boolean;
+  sourceOpen: boolean;
+  trayOpen: boolean;
+  capsule: string;
+  revealRef: MutableRefObject<((id: string) => boolean) | null>;
+  entrySlot?: HTMLElement | null;
+  onShownChange?: (shown: boolean) => void;
+}) {
+  const pager = useDecisionPager(cards, focusDecision, clearTray);
+  useEffect(() => {
+    revealRef.current = pager.reveal;
+    return () => { revealRef.current = null; };
+  }, [pager.reveal, revealRef]);
+  const showPager = !sourceOpen && pager.count > 0 && (inCall || (!trayOpen && !pager.collapsed));
+  useEffect(() => {
+    onShownChange?.(showPager);
+  }, [onShownChange, showPager]);
+  useEffect(() => () => onShownChange?.(false), [onShownChange]);
+  const decisionPanel = showPager && (
+    <DecisionPager pager={pager} id={decisionId} items={turnItems} conversation={conversation} openSource={(card, target) => {
+      const otherConversation = Boolean(card.interaction.session_id && card.interaction.session_id !== conversation);
+      if (card.taskTitle === undefined && !otherConversation && !inCall) pager.collapse();
+      openDecisionSource(card, target);
+    }} inCall={inCall} />
+  );
+  if (inCall) return decisionPanel;
+  const entry = entrySlot && pager.count > 0
+    ? createPortal(
+      <DecisionEntry pager={pager} expanded={showPager} controls={decisionId} capsule={capsule} onToggle={() => {
+        if (showPager) pager.collapse();
+        else { clearTray(); pager.open(); }
+      }} />,
+      entrySlot,
+    )
+    : null;
+  return <>{decisionPanel}{entry}</>;
 }
