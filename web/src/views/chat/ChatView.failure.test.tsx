@@ -1392,15 +1392,18 @@ describe("sending in order, and with no row yet", () => {
     }
   });
 
-  it("holds a runtime's box to its full row once that row says it takes no messages", async () => {
+  it("offers continuation when the runtime's full row says it takes no messages", async () => {
     const full = { machine_id: "hub", session_id: "c1", title: "Runtime chat", cwd: "/code", status: "idle", state: "idle", source_kind: "antigravity", capabilities: { read: true } } as Session;
     captured.session = full;
     captured.features = [SESSIONS_LOOKUP_FEATURE];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [full], remove: [], has_more: false, revision: "r", total: 1 } : {}))));
     try {
       act(() => root.render(<ChatView mid="hub" sid="c1" />));
-      await flush();
-      expect(captured.composer).toMatchObject({ disabled: true });
+      await vi.waitFor(async () => {
+        await flush();
+        const footer = host.querySelector("[data-readonly-agent-line]");
+        expect([...footer?.querySelectorAll("button") ?? []].map((button) => button.textContent)).toEqual([t("chat-readonly-agent.start_new")]);
+      });
     } finally {
       captured.features = [];
     }

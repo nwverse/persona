@@ -359,6 +359,9 @@ test('static guards: zero any/unknown, zero hex literals in .ets, OffscreenCanva
   assert.match(attachSrc, /demo-annotations/);
 
   assert.match(convSrc, /presentCustomDialog\(\s*\(\)\s*=>\s*this\.annotationContent/);
+  assert.match(editorSrc, /uiContext\.runScopedTask\(/, 'doneAction restores ArkUI ContainerScope before invoking onDone');
+  assert.match(convSrc, /closeCustomDialog\(/, 'Conversation closes annotation dialog by dialogId when closing after async work');
+  assert.match(convSrc, /closeAnnotationDialog\(/, 'Conversation routes annotation dialog dismissal through scoped helper');
   assert.doesNotMatch(convSrc, /bindContentCover\(/);
   assert.match(convSrc, /onAnnotate:/);
   assert.match(convSrc, /onEdit:\s*\(id:\s*string\)\s*=>\s*this\.editAttachmentImage\(id\)/);

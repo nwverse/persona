@@ -67,17 +67,20 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 
 // copyTodoReadRowsLocked snapshots the selected rows while the to-do book lock is held.
 func (b *todoBook) copyTodoReadRowsLocked(ids map[string]bool) []listedTodo {
+	copyRow := func(t *Todo) listedTodo {
+		return listedTodo{Todo: formatTodo(copyTodoLocked(t)), hasChildren: len(b.childrenByTodo[t.ID]) > 0}
+	}
 	if ids == nil {
 		list := make([]listedTodo, 0, len(b.todos))
 		for _, t := range b.todos {
-			list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
+			list = append(list, copyRow(t))
 		}
 		return list
 	}
 	list := make([]listedTodo, 0, len(ids))
 	for id := range ids {
 		if t := b.todos[id]; t != nil {
-			list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
+			list = append(list, copyRow(t))
 		}
 	}
 	return list

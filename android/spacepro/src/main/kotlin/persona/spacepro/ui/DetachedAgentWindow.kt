@@ -46,6 +46,7 @@ fun DetachedAgentWindow(
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
+    // Resolved once per window: later pop-outs or selection changes must never retarget this window (#21529).
     val binding = remember(controller, bundleMachineId, bundleSessionId) {
         DetachedWindowBinding.resolve(bundleMachineId, bundleSessionId, controller.state.value.poppedAgentWindowKey)
     }
@@ -57,6 +58,13 @@ fun DetachedAgentWindow(
 
     CompositionLocalProvider(LocalContext provides localizedContext) {
         val context = LocalContext.current
+        val photoActions = remember(controller, context) {
+            PhotoComposerActions(
+                onAttach = { key -> controller.attachPhoto(context, key) },
+                onRemove = controller::removePendingPhoto,
+                onRetry = { key, id -> controller.retryPendingPhoto(context, key, id) },
+            )
+        }
         val session = targetKey?.let { key -> state.sessions.firstOrNull { it.key == key } }
         val machine = session?.let { s -> state.machines.firstOrNull { it.id == s.machineId } }
 
@@ -182,6 +190,7 @@ fun DetachedAgentWindow(
                             onUpdateDraft = controller::updateDraft,
                             onSendMessage = controller::sendMessage,
                             onToggleToolGroup = controller::toggleToolGroupExpanded,
+                            photoActions = photoActions,
                         )
                     }
                 }

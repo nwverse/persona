@@ -422,6 +422,7 @@ write envelopes.
 | PATCH | `/api/v1/todos/{id}` | Edit `{"title"?, "notes"?, "done"?, "due_at"? \| "due_date"?, "remind_at"?, "priority"?, "project"?, "part_of"?, "after"?, "responsible"?}` → `{"todo": Todo}`; only supplied fields change; `responsible` sets `{"kind": "session" \| "person", "name", "machine_id"?, "session_id"?}` or clears with `null` (#12712; invalid payload 400); `part_of` / `after` as "Requests in pieces" says (`""` / `null` / `[]` clear them, a link the manager refuses 400); `null` (or `""`) clears a due date or reminder, `""` takes it out of its project; either due field replaces the other; a new `remind_at` is pushed again; user completion-state changes clear `done_by` / `done_reason`, and reopening records `reopened_at`; `"done": true` on a to-do whose Agent never started (recorded with `start_error`) is the owner closing it: `start_error` cleared, `done_at` now (#3713); `"done": true` on an open concern 409 (only its report closes it, "Concerns"); missing 404; read-only role 403 |
 | POST | `/api/v1/todos/retitle` | Give short titles to task to-dos previously named from the prompt's first line ("To-do titles") → `{"dry_run", "todos": [{"id", "old_title", "new_title"}]}`; `?dry_run=1` lists without changes; read-only role 403 |
 | POST | `/api/v1/todos/import/reminders` | Import reminders from the phone `{"items": [{"external_id", "title", "notes"?, "due_at"? \| "due_date"?}]}` → `{"created", "updated", "unchanged", "skipped"}` ("Imported from Reminders"); at most 1000 items; a missing `external_id`, an unreadable or doubled due date 400 (nothing of the batch taken); read-only role 403 |
+| POST | `/api/v1/todos/accept-verifications` | Accept all in the main conversation's To verify tray (#21863): `{"conversation","items":[{"todo_id","asked_at"?}]}`, 1 to 50 tasks; accepts only plain verifications in the round named and reports each item `accepted`, `handled`, `skipped` (with why) or `failed` ("Waiting for the owner"; `docs/protocol/protocol.md`); not the main conversation 403; read-only role 403 |
 | POST | `/api/v1/todos/{id}/accept` | Verify a to-do from a briefing's Accept button `{"asked_at"}` (the `brief` feed item's `accept[].asked_at`, `docs/protocol/protocol.md`) → `{"ok":true}`; when no Agent can receive a recorded decision (none live, its computer offline or its Agents not listed, or a send that failed before anything was typed, such as the node's "Authentication required", #17431), the same 200 carries `delivered:"none"` and `reason` (why, one line in the request's language) and the supervisor receives the choice; no `asked_at` 400; not the round that waits now (the to-do was reopened or asked again since), already verified or never asked 409; another delivery failure answers 502 with code `accept_not_taken`, in the request's language with the reason (nothing taken or recorded, `delivered:"none"`, the button works again); a send whose answer never came or that the node isn't sure of 502 `send_in_doubt` (`delivered:"unknown"`, or `"yes"` when it reached the Agent and what followed failed), which says the recommendation may be with the Agent already and to look before taking it again (#10465; the round still waits); the Agent's node refused it with a code of its own 423 with that code (`delivered:"none"`, #7343; not the 409 other node calls answer, `apierr.Call`: the installed iOS and Android apps, and web pages before #7343, take any 409 on this route for "already handled" and lock the button, while 423 reads as a failure to all of them, which shows the hub's sentence and keeps the button): `dialog_open` (a dialog has its terminal) also carries `machine_id` / `session_id` of that Agent and `dialog`, the dialog's first line (read off its screen when the node did not say it: a Codex picker such as "Approaching rate limits"), and the web's decision row says so on the row with an **Open terminal** button, rather than taking it for a round already answered; the stored asks could not be read or the acceptance could not be saved 503 (nothing verified, the button works again); the ask may have no Lark card (the bot is not set up, or its task reports are off); read-only role 403 |
 | POST | `/api/v1/todos/{id}/done-check` | Run an "Automatic completion" judgment → `{"verdict", "reason", "would_close", "skip", "replies", "signals"}`, no database write ("Automatic completion"); `{"apply": true}` (Re-check) writes it and adds `applied`, `stage` (#4867); missing 404; read-only role 403 |
 | DELETE | `/api/v1/todos/{id}` | Delete to-do and associations → `{"ok": true}`; Agent sessions untouched; missing 404; read-only role 403 |
@@ -1232,6 +1233,14 @@ notification settings allow it.
 Completed-task retirement does not select this Agent, and personal verification also protects it from the
 ordinary stalled-task idle limit. This does not change the closure policy for tasks that really have completed.
 
+**Accept all** (#21863): with two or more plain verifications in the main conversation's To verify tray, an
+**Accept all N** button sits beside **All** (Web; iOS in its Needs you tray). One confirmation names the count; then
+`POST /api/v1/todos/accept-verifications` accepts each task that is still a plain verification in the round the tray
+showed, exactly as its own Pass would. The hub, not the app, holds the boundary: decisions (`needs_user`,
+`outcome: "decide"`), questions, "cannot be done" conclusions, deliveries that wait on the owner's approval, tasks an
+Agent still works on (their single Accept asks a confirmation first) and dismissed rounds are skipped and stay in the
+tray, and any conversation other than the main one is refused. A repeated press takes nothing twice.
+
 On the web, opening a personal verification shows the task goal, supervisor summary, checked criteria and available
 deliverable link. **View raw Agent session** opens the linked worker, including a released worker whose transcript
 is still available. **Follow up in chat** opens the originating conversation with a removable quote containing the
@@ -1931,28 +1940,53 @@ Routes under `/api/v1/modules/personal-todos`:
 | Request | Input and response |
 | --- | --- |
 | `GET /items` | Personal checklist items in newest-first order, as `{"items": [...]}`. |
-| `POST /items` | Title, optional notes, and the legacy `due_at`, `due_date`, `remind_at` and `priority` fields. Returns 201 with `{"item": ...}`. |
+| `POST /items` | Title, optional notes, section and checklist, plus the legacy `due_at`, `due_date`, `remind_at` and `priority` fields. Returns 201 with `{"item": ...}`. |
 | `GET /items/{id}` | One item by its original to-do ID. |
 | `PATCH /items/{id}` | Edit supported fields, including `done`. Omitted fields keep their values. To clear a due date or reminder, send null. |
 | `DELETE /items/{id}` | Delete the item. Returns 204. |
 | `PUT /items/{id}/someday`, `DELETE /items/{id}/someday`, `PUT /items/{id}/restored` | Set or clear the same owner marks the legacy API uses. |
-| `POST /items/{id}/delegate` | Hand the item off to AI. Takes the item ID from the path and returns 200 with `{"task_id": "todo_…"}` for the task on that manager. |
+| `GET /items/{id}/handoff` | Main, eligible conversations and Agents, and localized quick asks. `handoff_conversations=all` includes every eligible conversation. |
+| `POST /items/{id}/handoff` | Deliver the item to Main or record a delivery from the app. Returns `{"item": ..., "session": ..., "reused": ...}`. |
+| `POST /items/{id}/delegate` | Legacy delegation for clients already using it. Returns 200 with `{"task_id": "todo_…"}` for the task on that manager. |
 | `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | Due entries on civil dates in the manager's configured time zone, from inclusive to exclusive. All-day dates keep their written date. `show_done=true` includes completed items. |
 | `POST /import/reminders` | The Apple Reminders batch and result documented above. Both routes share the same per-field fingerprints and deletion tombstones. |
 
 Historical rows with both task work and a personal schedule can appear in the calendar under the same to-do ID.
 Their detail carries `schedule_only`, so clients can edit the schedule here and open the task to edit its content or
-completion. The manager's `pt_items` table records membership for a note captured through the module in the same
-transaction as its to-do. Membership preserves scheduling access if an older client later takes that note up as a task.
-The `todos` row keeps the content, completion and schedule. Deleting it removes the membership.
+completion. Section and checklist edits and both hand-off routes return 409 for these mixed items. Items outside the
+personal checklist return 404.
 
-Delegating a personal checklist item copies its title and notes into a new Core Task. Each item keeps its own
-completion and schedule. The manager commits the task and its `personal_todo` reference in one transaction. The
-reference can be looked up from either ID and a repeat request returns the same task while it exists. A historical mixed item
-uses its existing ID, including when its execution history exists only in a linked brief. The reference has no
-delivery state. The existing planning and approval flow starts execution on the returned task. New handoffs from
-the route use the manager's main conversation when configured. Handoffs from an Assistant tool use the calling
-conversation.
+The manager stores the `section`, `checklist`, and recent `handoffs` on `pt_items`. It creates that row with a new
+item or on the first checklist edit or recorded hand-off for an eligible legacy item. Membership preserves scheduling
+access if an older client later takes up the note as a task. The `todos` row holds the title, notes, completion and
+schedule. Deleting the to-do removes its checklist details and hand-off receipts.
+
+`section` is trimmed and limited to 64 Unicode characters. An empty string selects the default group. A checklist
+has up to 50 ordered `{id, title, done}` steps. IDs and titles must be nonempty after trimming, and IDs are unique in
+the item. Sending a checklist replaces it. Use `[]` to clear it. Omit either field to keep its current value.
+
+The hand-off offers reuse the Inbox picker. The response includes `main` as a session reference, or null when
+the manager will open Main on the first send. `targets` and `more` describe eligible Agents. `conversations` and
+`more_conversations` describe eligible conversations. Each preset includes `id`, `title`, and the localized `ask`.
+
+- To send to Main, post `{text, client_id?}`. The manager puts the to-do ID, title, section, due time or date,
+  notes, and the open and completed steps before the owner's text. It uses the same once-only delivery as Inbox,
+  opening Main first if needed.
+- To record delivery to an existing conversation, a new conversation, or an Agent, post
+  `{session: {machine_id, session_id}, kind: "conversation" | "agent", title, client_id?}` with empty or omitted
+  `text`. The app sends the message through the chosen conversation or Agent's own API.
+
+A repeated operation returns its original session with `reused: true`. Supply one `client_id` per operation.
+With no ID, sending uses the item and trimmed text, and recording uses the item, session and kind. The manager
+keeps operation receipts beyond the five most recent history entries. A retry after a failed history write
+keeps its original destination and message ID. The item carries `handoffs` in recording order and
+`linked_tasks` with the ID, title and Core phase of each task with a `personal_todo` reference to the item,
+when present. The owner controls checklist completion separately.
+
+Legacy delegation copies the title and notes into a new Core Task and commits it together with the reference.
+A repeat request returns that task while it exists. A historical mixed item uses its existing ID, including when
+its execution history exists only in a linked brief. The existing planning and approval flow starts execution
+on the returned task. This route remains available during the client transition to hand-offs.
 
 The module exposes `personal_todo_list`, `personal_todo_create`, `personal_todo_update`, `personal_todo_complete`
 and `personal_todo_delegate` while enabled. They are deferred by default in Assistant sessions with tool discovery,

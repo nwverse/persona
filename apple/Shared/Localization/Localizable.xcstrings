@@ -132381,6 +132381,29 @@
         }
       }
     },
+    "Nothing Collapsed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing Collapsed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "折りたたまれたものはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有已折叠的"
+          }
+        }
+      }
+    },
     "Nothing Done Yet": {
       "extractionState": "manual",
       "localizations": {
@@ -258262,6 +258285,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "对你所有的设备生效。开启后，要你回答、批准或拍板的事、你设的提醒和主对话的通知照常提醒；任务结论、「请验收」和其他对话的通知留给简报和「通知」，Agent 做完不再响铃，也会记在「通知」里。"
+          }
+        }
+      }
+    },
+    "Queued — will send when the current work finishes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued — will send when the current work finishes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "順番待ち中 — 現在の作業が終わると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排队中，等当前工作结束后自动发送"
           }
         }
       }

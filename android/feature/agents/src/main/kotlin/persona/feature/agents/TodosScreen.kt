@@ -177,8 +177,6 @@ fun TodosScreen(
         val requests = newTodoRequests ?: return@LaunchedEffect
         requests.requests.collect { at -> if (at != null && requests.take(at)) creating = true }
     }
-    var newTitle by remember { mutableStateOf("") }
-    var newNotes by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val res = agentResources()
     val context = LocalContext.current
@@ -202,6 +200,14 @@ fun TodosScreen(
     var listGrouping by remember(listPrefs) { mutableStateOf(listPrefs.grouping) }
     val setGrouping = { g: TodoListGrouping -> listGrouping = g; listPrefs.grouping = g }
     val grouping = if (directions == null) TodoListGrouping.Status else listGrouping
+    val boardController = rememberTodoBoardController(
+        context = context,
+        view = view,
+        tasks = tasks,
+        todos = todos,
+        requestManager = assistant?.choice?.manager,
+        shownManagerId = assistant?.id,
+    )
     val zone = ZoneId.systemDefault()
     // The week is the calendar's ([weekStart], the region of the app's language).
     val appLocale = LocalConfiguration.current.locales[0]
@@ -352,59 +358,11 @@ fun TodosScreen(
     }
 
     if (creating) {
-        JSheet(
-            onDismiss = {
-                creating = false
-                newTitle = ""
-                newNotes = ""
-            },
-            title = stringResource(R.string.agents_todo_new)
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.s),
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)
-            ) {
-                JTextField(
-                    newTitle,
-                    { newTitle = it },
-                    label = stringResource(R.string.agents_todo_title_label),
-                    placeholder = stringResource(R.string.agents_todo_title_placeholder),
-                    singleLine = true
-                )
-                JTextField(
-                    newNotes,
-                    { newNotes = it },
-                    label = stringResource(R.string.agents_todo_notes_optional),
-                    placeholder = stringResource(R.string.agents_todo_notes_placeholder),
-                    minLines = 3,
-                    maxLines = 6
-                )
-                Spacer(Modifier.height(Tokens.Space.s))
-                JButton(
-                    text = stringResource(R.string.agents_todo_create),
-                    onClick = {
-                        val title = newTitle.trim()
-                        val notes = newNotes.trim()
-                        if (title.isNotBlank()) {
-                            creating = false
-                            newTitle = ""
-                            newNotes = ""
-                            scope.launch {
-                                try {
-                                    tasks?.createTodo(title, notes)
-                                } catch (e: Exception) {
-                                    onError(res.getString(R.string.agents_todo_create_failed, e.message.orEmpty()))
-                                }
-                            }
-                        }
-                    },
-                    enabled = newTitle.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
+        NewTodoSheet(
+            tasks = tasks,
+            onDismiss = { creating = false },
+            onError = onError,
+        )
     }
 
     adding?.let { CalendarSlot.parse(it) }?.let { slot ->
@@ -485,6 +443,17 @@ fun TodosScreen(
                     onAdd = if (tasks != null) { slot -> adding = slot.saved() } else null,
                 )
             }
+            return@JPage
+        }
+        if (view == TodosView.Board) {
+            TodoBoardScreenPane(
+                controller = boardController, todos = todos, searched = searched,
+                projection = projection, directions = directions, sessionMap = sessionMap,
+                sessionLookup = sessionLookup, effectiveNow = effectiveNow, zone = zone,
+                seenOn = seenOn, canWrite = tasks != null, query = query, onQuery = { query = it },
+                assistant = assistant, b1 = b1, listState = listState, padding = padding,
+                viewBar = viewBar, onOpenTodo = onOpenTodo, onDone = setDone, onSeen = gotIt,
+            )
             return@JPage
         }
         LazyColumn(

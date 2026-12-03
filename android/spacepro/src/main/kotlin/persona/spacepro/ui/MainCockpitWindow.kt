@@ -116,6 +116,13 @@ private fun CockpitContent(
 ) {
     val context = LocalContext.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val photoActions = remember(controller, context) {
+        PhotoComposerActions(
+            onAttach = { key -> controller.attachPhoto(context, key) },
+            onRemove = controller::removePendingPhoto,
+            onRetry = { key, id -> controller.retryPendingPhoto(context, key, id) },
+        )
+    }
     val followPoints = remember(isRtl) {
         setOf(ViewPoint.Front, if (isRtl) ViewPoint.Right else ViewPoint.Left)
     }
@@ -152,9 +159,12 @@ private fun CockpitContent(
                     onExitDemo = controller::exitDemo,
                 )
 
-                AnimatedVisibility(visible = state.bannerNotice != null) {
-                    state.bannerNotice?.let { notice ->
-                        NoticeStrip(notice = localizedNotice(notice), onDismiss = controller::dismissBannerNotice)
+                // Hub notices first; a photo problem (#21529) shows in the same strip when nothing else is up.
+                val photoNoticeText = state.photoNotice?.let { stringResource(photoFailureTextRes(it)) }
+                val notice = state.bannerNotice?.let { localizedNotice(it) } ?: photoNoticeText
+                AnimatedVisibility(visible = notice != null) {
+                    notice?.let {
+                        NoticeStrip(notice = it, onDismiss = controller::dismissBannerNotice)
                     }
                 }
 
@@ -167,7 +177,7 @@ private fun CockpitContent(
                         when (slot) {
                             MainContentSlot.Session -> {
                                 val mode = state.subwindowMode as? SubwindowMode.AgentInspector
-                                if (mode != null) CockpitDetail(state, controller, mode, onClose = controller::closeSubwindow)
+                                if (mode != null) CockpitDetail(state, controller, mode, photoActions, onClose = controller::closeSubwindow)
                             }
                             MainContentSlot.Connect -> ConnectionWelcome(
                                 state = state,
@@ -217,6 +227,7 @@ private fun CockpitContent(
                                 onUpdateDraft = controller::updateDraft,
                                 onSendMessage = controller::sendMessage,
                                 onToggleToolGroup = controller::toggleToolGroupExpanded,
+                                photoActions = photoActions,
                             )
 
                             MainContentSlot.Agents -> AgentsPane(
@@ -288,7 +299,7 @@ private fun CockpitContent(
                 followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
                 placement = SubwindowPlacement.Right,
             ) {
-                CockpitDetail(state, controller, state.subwindowMode, onClose = controller::closeSubwindow)
+                CockpitDetail(state, controller, state.subwindowMode, photoActions, onClose = controller::closeSubwindow)
             }
         }
 
@@ -306,6 +317,7 @@ private fun CockpitDetail(
     state: SpatialUiState,
     controller: SpatialAppController,
     mode: SubwindowMode,
+    photoActions: PhotoComposerActions,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -322,6 +334,7 @@ private fun CockpitDetail(
         onUpdateDraft = controller::updateDraft,
         onSendMessage = controller::sendMessage,
         onToggleToolGroup = controller::toggleToolGroupExpanded,
+        photoActions = photoActions,
         onMarkPlanRead = controller::markPlanReviewed,
         onResolveInteraction = controller::resolveInteraction,
         onLaunchSystemQr = {
