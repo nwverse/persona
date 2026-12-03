@@ -177949,6 +177949,30 @@
       },
       "extractionState": "manual"
     },
+    "Show Day [To-dos Calendar]": {
+      "comment": "A phone's day card on the to-dos calendar (#21698): the bar button that opens that day's time axis.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Day"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この日を表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看当天"
+          }
+        }
+      }
+    },
     "Show Details on Lock Screen": {
       "localizations": {
         "en": {
