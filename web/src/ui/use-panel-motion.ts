@@ -90,6 +90,8 @@ export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions):
           panel: el,
           page: o.push ? o.page(el) : null,
           side: o.side,
+          // a panel this hook put in its place without a motion (motion turned off, or not in this layout) is at rest
+          atRest: opened.current === el,
           float: (over, keep) => {
             if (current.current.push) current.current.float(el, over);
             if (keep) setFloating(over && current.current.push);

@@ -68,6 +68,22 @@ describe("panelMotion without Web Animations (tests, reduced motion)", () => {
     expect(done).toHaveBeenCalledTimes(1);
   });
 
+  it("takes a panel at rest out of the page's flow as it starts to close, and only that one", () => {
+    // Web Animations as far as panelMotion needs them: animations that never finish
+    const animated = () => {
+      const panel = document.createElement("aside");
+      document.body.append(panel);
+      panel.animate = (() => ({ finished: new Promise(() => {}), cancel() {} })) as unknown as HTMLElement["animate"];
+      return panel;
+    };
+    const atRest = vi.fn();
+    panelMotion({ panel: animated(), side: "right", float: atRest, atRest: true }).close(() => {});
+    expect(atRest).toHaveBeenCalledWith(true, true);
+    const mounted = vi.fn(); // floating since its first frame: already over the page
+    panelMotion({ panel: animated(), side: "right", float: mounted }).close(() => {});
+    expect(mounted).not.toHaveBeenCalled();
+  });
+
   it("reads where a transform draws something", () => {
     const el = document.createElement("div");
     document.body.append(el);

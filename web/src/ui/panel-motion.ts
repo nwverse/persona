@@ -27,6 +27,9 @@ export interface PanelMotionParts {
   /** Takes the panel out of the page's flow (true: over it, the page laid out without its room) or puts it back;
    *  `keep` false: only to read the layout the other way, undone before anything is drawn. */
   float: (over: boolean, keep: boolean) => void;
+  /** It is at rest in the page's flow already (a panel whose motion was turned off and on again while it stayed), not
+   *  floating as a panel is mounted for its first frame: its first close takes it out of the flow first. */
+  atRest?: boolean;
 }
 
 /**
@@ -37,7 +40,7 @@ export function panelMotion(parts: PanelMotionParts) {
   const { panel, side, float } = parts;
   let running: Animation[] = [];
   let followers: Follower[] = [];
-  let floating = true;
+  let floating = !parts.atRest;
   let turn = 0;
 
   // the panel's way off screen: its width and the gap to the window's edge

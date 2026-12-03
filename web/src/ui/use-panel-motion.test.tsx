@@ -6,10 +6,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const calls = vi.hoisted(() => ({ open: 0, close: 0, closed: [] as (() => void)[] }));
+const calls = vi.hoisted(() => ({ open: 0, close: 0, closed: [] as (() => void)[], made: [] as { atRest?: boolean }[] }));
 vi.mock("./panel-motion", () => ({
   canMove: () => true,
-  panelMotion: () => ({
+  panelMotion: (parts: { atRest?: boolean }) => (calls.made.push(parts), {
     open: () => { calls.open++; },
     close: (done: () => void) => { calls.close++; calls.closed.push(done); },
     stop: () => {},
@@ -24,6 +24,7 @@ beforeEach(() => {
   calls.open = 0;
   calls.close = 0;
   calls.closed = [];
+  calls.made = [];
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -78,4 +79,13 @@ it("drops a panel at once when its motion is turned off while it goes", () => {
   expect(aside()!.hasAttribute("data-leaving")).toBe(true);
   show(null, false);
   expect(aside()).toBeNull();
+});
+
+it("hands a panel already in its place to the motion made when its motion comes back as at rest", () => {
+  show("files");
+  expect(calls.made.at(-1)?.atRest).toBe(false); // mounted floating for its first frame
+  show("files", false);
+  show("files", true);
+  expect(calls.made).toHaveLength(2);
+  expect(calls.made.at(-1)?.atRest).toBe(true); // in the page's flow: a close lays the page out without it first
 });
