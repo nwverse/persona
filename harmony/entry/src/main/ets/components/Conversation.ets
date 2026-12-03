@@ -1138,7 +1138,11 @@ export struct Conversation {
       const epoch = this.readingEpoch, motion = this.readingMotion;
       this.getUIContext().postFrameCallback(new ConversationFrame(() => {
         if (!this.active || this.readingEpoch !== epoch || this.readingRestoring || this.showWelcome()) return;
-        if (this.atEnd && this.readingMotion === motion) this.scroller.scrollEdge(Edge.Bottom);
+        if (this.atEnd && this.readingMotion === motion) {
+          Motion.run(this.getUIContext(), Motion.keyboard(this.environment), () => {
+            this.scroller.scrollEdge(Edge.Bottom);
+          });
+        }
       }));
     }
   }
@@ -2974,7 +2978,9 @@ export struct Conversation {
     this.getUIContext().getPromptAction().presentCustomDialog(() => this.photoContent(request, dialog), dialog, {
       width:'100%', height:'100%', alignment:DialogAlignment.Center, cornerRadius:0,
       maskColor:Color.Transparent, backgroundColor:Color.Transparent, backgroundBlurStyle:BlurStyle.NONE,
-      transition:this.environment.reduceMotion ? TransitionEffect.IDENTITY : TransitionEffect.OPACITY.animation({duration:160}),
+      transition: this.environment.reduceMotion
+        ? TransitionEffect.IDENTITY
+        : TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.94, y: 0.94 })).animation(Motion.reveal(this.environment.reduceMotion)),
       onDidDisappear:() => this.finishPhoto(dialog)
     }).then(() => {
       if (this.photoDialog !== dialog) dialog.close();
@@ -4111,13 +4117,16 @@ export struct Conversation {
             .enabled(this.draftEditorCurrent() && this.primaryEnabled()).id('chat.editor.send')
             .onClick(() => {
               if (!this.draftEditorCurrent() || !this.primaryEnabled()) return;
-              if (this.primaryStop()) { this.model.stop(() => this.draftEditorCurrent()); return; }
+              if (this.primaryStop()) { Haptics.warning(); this.model.stop(() => this.draftEditorCurrent()); return; }
+              Haptics.impactMedium();
               this.refocusInline=false; this.pageField.stopEditing(); this.draftEditorOpen=false; this.sendDraft();
             })
         }.width('100%').height(this.pageSendSize()+2*Tokens.gap)
           .padding({left:Tokens.page,right:Tokens.page,top:Tokens.gap,bottom:Tokens.gap})
       }.width('100%').height('100%').constraintSize({maxWidth:Tokens.readingMax})
-        .padding({top:Tokens.gap,bottom:this.pageSheetInset+(this.compactDraftSpace?.bottomLift ?? 0)}).id('chat.editor')
+        .padding({top:Tokens.gap,bottom:this.pageSheetInset+(this.compactDraftSpace?.bottomLift ?? 0)})
+        .animation(Motion.keyboard(this.environment))
+        .id('chat.editor')
     }.width('100%').height('100%').backgroundColor(Colors.surface).id(this.pageSheetNodeId)
       .onAreaChange(() => this.measurePageSheet())
   }
@@ -4747,8 +4756,8 @@ export struct Conversation {
             })
             .onClick(() => {
               if (!this.sendCurrent()) return;
-              if (this.primaryStop()) { Haptics.attention(); this.model.stop(() => this.sendCurrent()); }
-              else { Haptics.tap(); this.sendDraft(); }
+              if (this.primaryStop()) { Haptics.warning(); this.model.stop(() => this.sendCurrent()); }
+              else { Haptics.impactMedium(); this.sendDraft(); }
             }).id('chat.send')
           }.width('100%').height(this.composerActionSize()).alignItems(VerticalAlign.Center).justifyContent(FlexAlign.End)
             .padding({ right: this.expandedComposer() ? Tokens.fine : 0 })
@@ -4786,8 +4795,8 @@ export struct Conversation {
         AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0,
           onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address) })
           .padding({ left: 12, right: 12 })
-        if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding())
-        else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding())
+        if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
+        else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
           .onAreaChange((_old: Area, area: Area) => {
             const h = Number(area.height);
             if (Number.isFinite(h) && Math.abs(h - this.agentComposerHeight) > 0.5) this.agentComposerHeight = h;
@@ -4841,7 +4850,9 @@ export struct Conversation {
         if (this.model.selected.kind!=='conversation') return;
         const h=Number(area.height);if (h>0 && Math.abs(h-this.assistantFooterHeight)>0.5) this.assistantFooterHeight=h;
       })
-      }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).padding(this.controlsPadding()).onAreaChange((_before: Area, area: Area): void => {
+      }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).padding(this.controlsPadding())
+        .animation(Motion.keyboard(this.environment))
+        .onAreaChange((_before: Area, area: Area): void => {
         const height = Number(area.height);
         if (Number.isFinite(height) && height > 0 && Math.abs(height - this.controlsHeight) > 1) {
           this.controlsHeight = height;

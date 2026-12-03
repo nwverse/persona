@@ -1260,10 +1260,14 @@ struct Index {
   }
   private foldPostureLabel(): string {
     const p = this.foldLayout.posture;
-    if (p === 'trifold_unfolded') return tr('fold_posture_trifold');
+    if (p === 'trifold_unfolded') {
+      return this.environment.isFoldable ? tr('fold_posture_trifold') : tr('fold_posture_wide_workbench');
+    }
     if (p === 'trifold_angled') return tr('fold_posture_trifold_angled');
     if (p === 'book_half_open') return tr('fold_posture_book');
-    if (p === 'dual_unfolded') return tr('fold_posture_dual');
+    if (p === 'dual_unfolded') {
+      return this.environment.isFoldable ? tr('fold_posture_dual') : tr('fold_posture_wide_workbench');
+    }
     if (p === 'hover_tabletop') return tr('fold_posture_hover');
     return '';
   }
