@@ -146,3 +146,10 @@ guard failures before the storage wrapper at the HTTP boundary. Keep a failed ap
 A deferred owner Pass may outlive the supervisor's delivery snapshot. Keep the delivery guard: a changed link set
 requires a fresh supervisor review, even if all new PRs are merged. Compare saved round times as instants with
 nanosecond precision; UTC string equality rejects equivalent offsets and fractional representations.
+
+## Queue receipts must preserve the admitted reminder
+
+A durable queue receipt is not delivery. When admitting a parked reminder advances the next reminder key,
+queue revalidation must still accept the latest admitted key for the same park and retain its resend number.
+Reject older reminders after a newer admission, and invalidate all of them when the park ends. Exercise the
+queue's final recheck after writing the admission receipt; checking signal generation alone misses this boundary.
