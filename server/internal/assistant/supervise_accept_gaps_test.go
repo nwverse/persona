@@ -90,6 +90,52 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 	}
 }
 
+func TestAcceptanceGapsIgnoreTurnsFromOtherRequests(t *testing.T) {
+	// ARK review on b522b7a: the closeout read must apply the same task
+	// attribution as reportedTaskPR. A latest turn answering an unrelated ask
+	// (or a spawned side exchange) must not block this task's acceptance, while
+	// a turn carrying this task's own prompt still gates it.
+	cases := []struct {
+		name    string
+		ask     func(notes string) string
+		wantGap bool
+	}{
+		{"unrelated request", func(string) string { return "Help me refactor the billing parser in another repo" }, false},
+		{"this task request", func(notes string) string { return notes }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			gap := "Platform release sign-off"
+			f.setItems(
+				proto.Item{Role: "user", Kind: proto.KindText, Text: tc.ask(todo.Notes), TS: time.Now()},
+				proto.Item{Role: "assistant", Kind: proto.KindText, Text: gapReport("Missing", gap), TS: time.Now()},
+			)
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
+			}))
+			current := todoNow(s, todo.ID)
+			if tc.wantGap {
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("this task's own Missing report must still gate acceptance: %v", err)
+				}
+				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+					t.Fatal("refusal mutated task or audit")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("an unrelated turn's Missing report blocked acceptance: %v", err)
+				}
+				if current.DoneAt == nil {
+					t.Fatal("acceptance did not close despite the gap belonging to another request")
+				}
+			}
+		})
+	}
+}
+
 func TestAcceptanceGapsARKNegationClauseAndCopulaLessCompletion(t *testing.T) {
 	// ARK review on 69da60a: a leading negation must not exempt a later contrast
 	// clause carrying a real gap, while copula-less pending-completion wording

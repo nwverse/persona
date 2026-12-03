@@ -69,13 +69,15 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []ReviewC
 			continue
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		answer := s.lastTurnAnswer(readCtx, agent.MachineID, agent.SessionID)
+		// Apply the same task attribution as reportedTaskPR: a latest turn that
+		// answers another request, a peer/side/injected exchange, a clipped preview
+		// or a reply older than the link is not this task's report and cannot gate it.
+		items, _, attributed := s.attributedTaskTurn(readCtx, t, agent)
 		cancel()
-		if answer == "" {
-			if session, ok := s.nodeSession(agent.MachineID, agent.SessionID); ok {
-				answer = session.LastText
-			}
+		if !attributed {
+			continue
 		}
+		_, answer := turnExchange(items)
 		if report := deliveryCloseout(acceptanceReportLabels.Replace(answer)); report != "" {
 			if c, _, ok := closeout.Parse(report); ok {
 				// An outstanding Closeout Waiting line is the same hand-off signal as
