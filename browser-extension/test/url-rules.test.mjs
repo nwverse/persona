@@ -105,6 +105,25 @@ test("resolveSelectionGate stays fail-closed until settings are ready", () => {
   );
 });
 
+test("first-party Persona page markers hide the button even on an unconfigured origin (duplicate pill regression)", () => {
+  // User pairs via one loopback/host but opens the same hub over another host or
+  // address: origin mismatch must not let Ask Persona duplicate Persona Web's own toolbar.
+  const aliasUrl = "https://persona.lan.example:18660/persona/abc";
+  const opts = { ready: true, hubUrl: "http://127.0.0.1:18660", rules: "" };
+  assert.equal(rules.isSelectionButtonAllowed(aliasUrl, opts), true, "origin-only detection misses cross-host access");
+  assert.equal(rules.isSelectionButtonAllowed(aliasUrl, { ...opts, appShell: true }), false);
+  assert.equal(rules.isSelectionButtonAllowed(aliasUrl, { ...opts, personaMeta: true }), false);
+  // Markers win even in whitelist mode with a matching wildcard.
+  assert.equal(
+    rules.isSelectionButtonAllowed(aliasUrl, { mode: "whitelist", rules: "persona.lan.example/*", appShell: true }),
+    false,
+  );
+  assert.equal(rules.isPersonaSurface({ appShell: true }), true);
+  assert.equal(rules.isPersonaSurface({ personaMeta: true }), true);
+  assert.equal(rules.isPersonaSurface({ hubOriginMatch: true }), true);
+  assert.equal(rules.isPersonaSurface({}), false);
+});
+
 test("blockedOrigins accepts multiple hub origins and non-http pages are never allowed", () => {
   assert.equal(
     rules.isSelectionButtonAllowed("https://hub-a.test/x", { blockedOrigins: ["https://hub-a.test", "https://hub-b.test"] }),

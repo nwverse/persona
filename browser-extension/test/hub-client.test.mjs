@@ -4,9 +4,11 @@ import {
   buildAuthorizeBrowserUrl,
   checkHubHealth,
   confirmBrowserLogin,
+  createClientMsgId,
   HubRequestError,
   normalizeHubUrl,
   pollBrowserLogin,
+  resolveOpId,
   revokeDeviceCredential,
   sendToMainConversation,
   startBrowserLogin,
@@ -75,7 +77,7 @@ test("Browser QR sign-in start, poll, confirm lifecycle with replaces", async ()
   assert.equal(seen[2].body.number, "42");
 });
 
-test("sendToMainConversation sends to existing main session with idempotency headers", async () => {
+test("sendToMainConversation sends to existing main session with UUID idempotency headers", async () => {
   const calls = [];
   const fetchFn = async (url, init) => {
     calls.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
@@ -88,11 +90,12 @@ test("sendToMainConversation sends to existing main session with idempotency hea
     throw new Error(`unexpected ${url}`);
   };
 
+  const uuid = "11111111-2222-4333-8444-555555555555";
   const res = await sendToMainConversation({
     hubUrl: "https://hub.example.com",
     token: "web-tok",
     text: '<persona-context kind="context" title="T" url="https://a.test">\nhello\n</persona-context>\n\ncomment',
-    clientMsgId: "bext-1234",
+    clientMsgId: `bext-${uuid}`,
     fetchFn,
   });
 
@@ -101,8 +104,20 @@ test("sendToMainConversation sends to existing main session with idempotency hea
   assert.equal(res.sessionId, "sess-main");
   assert.equal(calls.length, 2);
   assert.equal(calls[0].headers.Authorization, "Bearer web-tok");
-  assert.equal(calls[1].headers["X-Persona-Op-Id"], "bext-1234");
-  assert.equal(calls[1].body.client_msg_id, "bext-1234");
+  // The hub requires X-Persona-Op-Id to be a bare UUID (deployment real-hub 400 regression).
+  assert.equal(calls[1].headers["X-Persona-Op-Id"], uuid);
+  assert.equal(calls[1].body.client_msg_id, uuid);
+});
+
+test("operation id is always a bare UUID the hub accepts (real-hub 400 regression)", () => {
+  const uuid = "0f8e2a1c-7b9d-4e6a-9c21-3f5a7d8b90e1";
+  assert.equal(resolveOpId(uuid), uuid);
+  // The content script mints "bext-<uuid>" attempt ids; retry unwraps to the same UUID.
+  assert.equal(resolveOpId(`bext-${uuid}`), uuid);
+  // Non-UUID legacy/test ids get a fresh UUID rather than reaching X-Persona-Op-Id verbatim.
+  assert.equal(resolveOpId("bext-1234", () => uuid), uuid);
+  assert.equal(createClientMsgId(() => uuid), uuid);
+  assert.match(createClientMsgId(), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 });
 
 test("sendToMainConversation creates main conversation when assistant has no main session yet", async () => {

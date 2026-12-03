@@ -124,6 +124,25 @@
   }
 
   /**
+   * Detects a first-party Persona Web surface independently of which host the
+   * hub is reached through. The stored hubUrl origin alone misses the same hub
+   * opened over a different IP / LAN address / domain (127.0.0.1 vs
+   * 10.x vs persona.example), which produced a duplicate Ask Persona pill next
+   * to Persona Web's own selection toolbar.
+   *
+   * Signals collected by the content script from the live document:
+   *  - hubOriginMatch: location origin equals the connected hubUrl/blockedOrigins
+   *  - personaMeta:    apple-mobile-web-app-title/content == "Persona" (static index.html)
+   *  - appShell:       rendered [data-app-shell] (signed-in application shell)
+   */
+  function isPersonaSurface(signals = {}) {
+    if (signals.hubOriginMatch) return true;
+    if (signals.personaMeta === true) return true;
+    if (signals.appShell === true) return true;
+    return false;
+  }
+
+  /**
    * Single decision for showing the selection button.
    *
    * opts.mode: "blacklist" (default; a matching rule hides the button) or
@@ -132,6 +151,7 @@
    * opts.hubUrl / opts.blockedOrigins: connected Persona hub origins that are ALWAYS
    *            excluded, in either mode, because Persona Web already offers its own
    *            in-page selection comments and the two bubbles would overlap.
+   * opts.personaMeta / opts.appShell: first-party page markers (see isPersonaSurface).
    */
   function isSelectionButtonAllowed(rawUrl, opts = {}) {
     const u = tryHttpUrl(rawUrl);
@@ -139,9 +159,16 @@
 
     const blocked = Array.isArray(opts.blockedOrigins) ? opts.blockedOrigins.slice() : [];
     if (opts.hubUrl) blocked.push(opts.hubUrl);
+    let hubOriginMatch = false;
     for (const candidate of blocked) {
       const origin = originOf(candidate);
-      if (origin && origin === u.origin) return false;
+      if (origin && origin === u.origin) {
+        hubOriginMatch = true;
+        break;
+      }
+    }
+    if (isPersonaSurface({ hubOriginMatch, personaMeta: opts.personaMeta, appShell: opts.appShell })) {
+      return false;
     }
 
     const matched = urlMatchesAnyRule(u.href, opts.rules);
@@ -152,10 +179,11 @@
    * Fail-closed gate used by the content script. Before the first settings read
    * resolves (`ready === false`) the button must stay hidden, otherwise a fast
    * selection could flash the button under the implicit empty-blacklist default.
+   * A detected first-party Persona surface stays hidden even once ready.
    */
-  function resolveSelectionGate({ ready = false, url, mode, rules, hubUrl, blockedOrigins } = {}) {
+  function resolveSelectionGate({ ready = false, url, mode, rules, hubUrl, blockedOrigins, personaMeta, appShell } = {}) {
     if (!ready) return false;
-    return isSelectionButtonAllowed(url, { mode, rules, hubUrl, blockedOrigins });
+    return isSelectionButtonAllowed(url, { mode, rules, hubUrl, blockedOrigins, personaMeta, appShell });
   }
 
   root.PersonaUrlRules = {
@@ -167,6 +195,7 @@
     urlMatchesRule,
     urlMatchesAnyRule,
     originOf,
+    isPersonaSurface,
     isSelectionButtonAllowed,
     resolveSelectionGate,
   };

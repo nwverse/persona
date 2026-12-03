@@ -12,11 +12,46 @@
   const POPOVER_EST_HEIGHT = 276;
   const VIEWPORT_MARGIN = 12;
 
+  // Built-in English fallback so the Shadow DOM never renders raw i18n keys when
+  // chrome.i18n is unavailable or the extension context was invalidated by a reload
+  // while the page stayed open (the Mac/Dia "popoverTitle / popoverCancel" report).
+  const I18N_FALLBACK_EN = {
+    selectionButtonLabel: "Ask Persona",
+    popoverTitle: "Send to Persona",
+    popoverClose: "Close",
+    popoverPlaceholder: "Write a comment or question…",
+    popoverHintShortcut: "Ctrl/⌘ + Enter to send",
+    popoverCancel: "Cancel",
+    popoverSend: "Send",
+    popoverSending: "Sending…",
+    popoverRetry: "Retry",
+    popoverSentToast: "Sent to Persona",
+    errorSendFailed: "Couldn't send: $1",
+    errorContextInvalidated: "Persona extension was updated — refresh this page, then try again.",
+  };
+
   function msg(key, substitutions) {
     try {
-      return chrome.i18n.getMessage(key, substitutions) || key;
+      const value = chrome.i18n.getMessage(key, substitutions);
+      if (value) return value;
     } catch {
-      return key;
+      // chrome.i18n unavailable / extension context invalidated: use English copy below.
+    }
+    const fallback = I18N_FALLBACK_EN[key] ?? key;
+    if (substitutions !== undefined && substitutions !== null) {
+      const values = Array.isArray(substitutions) ? substitutions : [substitutions];
+      return fallback.replace(/\$1/g, String(values[0] ?? ""));
+    }
+    return fallback;
+  }
+
+  // After an extension reload an old tab's messaging context is dead; recovery is
+  // to refresh that page. Detected without throwing via chrome.runtime.id.
+  function contextInvalidated() {
+    try {
+      return !chrome.runtime || !chrome.runtime.id;
+    } catch {
+      return true;
     }
   }
 
@@ -610,10 +645,13 @@
           },
           (res) => {
             if (chrome.runtime.lastError) {
+              const message = chrome.runtime.lastError.message || "";
+              const invalidated = contextInvalidated() ||
+                /context invalidated|extension context|receiving end does not exist/i.test(message);
               resolve({
                 ok: false,
-                preserveOpId: true,
-                error: msg("errorSendFailed", [chrome.runtime.lastError.message || "Extension unavailable"]),
+                preserveOpId: !invalidated,
+                error: invalidated ? msg("errorContextInvalidated") : msg("errorSendFailed", [message || "Extension unavailable"]),
               });
               return;
             }
@@ -650,18 +688,43 @@
     }
   }
 
+  // Detects a first-party Persona Web page independently of the configured hub
+  // origin (the same hub can be opened via 127.0.0.1, a LAN IP or a domain while
+  // the stored hubUrl is another). Signals mirror web/index.html + App.tsx.
+  function detectPersonaPageSignals() {
+    let personaMeta = false;
+    let appShell = false;
+    try {
+      document.querySelectorAll('meta[name="apple-mobile-web-app-title"]').forEach((m) => {
+        if ((m.getAttribute("content") || "").trim() === "Persona") personaMeta = true;
+      });
+      // Static index.html marker: <title>Persona</title> together with its manifest link.
+      if (!personaMeta && (document.title || "").trim() === "Persona" &&
+          document.querySelector('link[rel="manifest"][href*="manifest.webmanifest"]')) {
+        personaMeta = true;
+      }
+      appShell = Boolean(document.querySelector("[data-app-shell]"));
+    } catch {
+      // DOM unavailable mid-teardown: treat as no signal.
+    }
+    return { personaMeta, appShell };
+  }
+
   function urlAllowedOnPage(pageUrl = location.href) {
     const rules = globalThis.PersonaUrlRules;
     if (!rules || typeof rules.resolveSelectionGate !== "function") {
       // No rules engine (packaging problem): never fail open before settings are known.
       return settingsReady;
     }
+    const signals = detectPersonaPageSignals();
     return rules.resolveSelectionGate({
       ready: settingsReady,
       url: pageUrl,
       mode: urlRulesMode,
       rules: urlRulesText,
       hubUrl: connectedHubUrl,
+      personaMeta: signals.personaMeta,
+      appShell: signals.appShell,
     });
   }
 

@@ -157,7 +157,26 @@ export async function revokeDeviceCredential(hubUrl, token, deviceId, { fetchFn 
 }
 
 export function createClientMsgId(randomUuidFn = () => globalThis.crypto.randomUUID()) {
-  return `bext-${randomUuidFn()}`;
+  // The hub's X-Persona-Op-Id receipt key must be a bare UUID
+  // (server/internal/hub/clientops.go clientOpUUID), and its message middleware
+  // rewrites client_msg_id to that same UUID. A "bext-" prefix belongs only to
+  // UI-side attempt ids; the wire id is the UUID itself.
+  return randomUuidFn();
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Resolves the bare UUID to send as X-Persona-Op-Id from a caller id.
+ * Accepts a bare UUID or the "bext-<uuid>" attempt id so an in-flight retry keeps
+ * the same receipt key; mints a UUID only for non-UUID legacy/test ids.
+ */
+export function resolveOpId(clientMsgId, randomUuidFn = () => globalThis.crypto.randomUUID()) {
+  const raw = String(clientMsgId ?? "").trim();
+  if (UUID_RE.test(raw)) return raw;
+  const prefixed = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(raw);
+  if (prefixed && UUID_RE.test(prefixed[1])) return prefixed[1];
+  return randomUuidFn();
 }
 
 /**
@@ -189,7 +208,9 @@ export async function sendToMainConversation({
   const machineId = (typeof info.main_machine_id === "string" && info.main_machine_id) ||
     (typeof info.machine_id === "string" && info.machine_id) || "";
   const mainSessionId = typeof info.main === "string" ? info.main : "";
-  const opId = clientMsgId || createClientMsgId();
+  // Both the receipt header and client_msg_id carry the same bare UUID: the hub's
+  // message client-op middleware rewrites client_msg_id to X-Persona-Op-Id anyway.
+  const opId = resolveOpId(clientMsgId);
   const writeHeaders = {
     ...authHeaders,
     "X-Persona-Op-Id": opId,
