@@ -46,7 +46,6 @@
   "watch_machine": "On {machine} · every {seconds} s",
   "watch_timeout": "Time limit per check: {seconds} s",
   "watch_risk": "Risk: {risk}",
-  "watch_unknown": "Not recorded",
   "watch_risk_low": "Low",
   "watch_risk_approval": "Needs approval",
   "watch_risk_forbidden": "Not allowed",

@@ -46,7 +46,6 @@
   "watch_machine": "在 {machine} · 每 {seconds} 秒",
   "watch_timeout": "每次检查限时：{seconds} 秒",
   "watch_risk": "风险：{risk}",
-  "watch_unknown": "未记录",
   "watch_risk_low": "低",
   "watch_risk_approval": "需要批准",
   "watch_risk_forbidden": "不允许",
