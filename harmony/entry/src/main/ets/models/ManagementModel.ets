@@ -282,6 +282,7 @@ export class ManagementModel {
         if (!this.active(model, generation, scope)) return;
         this.data = catalog;
         this.catalogPurposes = Wire.rows(catalog, 'purposes');
+        this.providers = Wire.rows(catalog, 'providers');
         if (page==='models_catalog') return;
         if (page==='model_purpose') {
           const target=this.modelCatalogRows().find((row:Record<string,Object>)=>!!purposeID && Wire.text(row,'id')===purposeID);
