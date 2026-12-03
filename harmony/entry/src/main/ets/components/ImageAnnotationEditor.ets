@@ -90,6 +90,7 @@ export struct ImageAnnotationEditor {
   @Local private canUndo: boolean = false;
   @Local private canRedo: boolean = false;
   @Local private loading: boolean = true;
+  @Local private pixelsReady: boolean = false;
   @Local private exporting: boolean = false;
   @Local private loadFailed: boolean = false;
   @Local private textInputOpen: boolean = false;
@@ -129,6 +130,7 @@ export struct ImageAnnotationEditor {
   aboutToDisappear(): void {
     this.mounted = false;
     this.decodeTicket++;
+    this.pixelsReady = false;
     this.pixels?.release();
     this.pixels = undefined;
     this.pixelWidth = 0;
@@ -152,6 +154,7 @@ export struct ImageAnnotationEditor {
     const ticket = ++this.decodeTicket;
     this.loading = true;
     this.loadFailed = false;
+    this.pixelsReady = false;
     const oldPixels = this.pixels;
     this.pixels = undefined;
     this.pixelWidth = 0;
@@ -189,6 +192,7 @@ export struct ImageAnnotationEditor {
       this.pixels = decoded;
       this.pixelWidth = targetW;
       this.pixelHeight = targetH;
+      this.pixelsReady = true;
       this.loading = false;
       this.redraw();
     } catch (_) {
@@ -798,7 +802,27 @@ export struct ImageAnnotationEditor {
     }
   }
 
-  @Builder topIconButton(glyph: Resource, label: string, enabled: boolean, id: string, action: () => void) {
+  private isTopActionEnabled(kind: 'cancel' | 'undo' | 'redo' | 'save'): boolean {
+    if (this.exporting) return false;
+    switch (kind) {
+      case 'cancel':
+        return true;
+      case 'undo':
+        return this.canUndo;
+      case 'redo':
+        return this.canRedo;
+      case 'save':
+        return this.pixelsReady;
+    }
+  }
+
+  @Builder topIconButton(
+    glyph: Resource,
+    label: string,
+    kind: 'cancel' | 'undo' | 'redo' | 'save',
+    id: string,
+    action: () => void
+  ) {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph(glyph)
         .fontSize('19vp')
@@ -808,8 +832,8 @@ export struct ImageAnnotationEditor {
     .height(44)
     .padding(0)
     .backgroundColor(Colors.photoViewerControl)
-    .enabled(enabled)
-    .opacity(enabled ? 1 : 0.36)
+    .enabled(this.isTopActionEnabled(kind))
+    .opacity(this.isTopActionEnabled(kind) ? 1 : 0.36)
     .accessibilityText(label)
     .onClick(action)
     .id(id)
@@ -827,11 +851,11 @@ export struct ImageAnnotationEditor {
 
   @Builder topBar() {
     Row({ space: Tokens.spaceS }) {
-      this.topIconButton($r('sys.symbol.xmark'), tr('cancel'), !this.exporting, 'image.editor.cancel', () => this.onCancel())
+      this.topIconButton($r('sys.symbol.xmark'), tr('cancel'), 'cancel', 'image.editor.cancel', () => this.onCancel())
       Blank()
-      this.topIconButton($r('sys.symbol.undo'), tr('undo'), this.canUndo && !this.exporting, 'image.editor.undo', () => this.undoAction())
-      this.topIconButton($r('sys.symbol.redo'), tr('image_editor_redo'), this.canRedo && !this.exporting, 'image.editor.redo', () => this.redoAction())
-      this.topIconButton($r('sys.symbol.share'), tr('image_editor_share'), !!this.pixels && !this.exporting, 'image.editor.save', () => {
+      this.topIconButton($r('sys.symbol.undo'), tr('undo'), 'undo', 'image.editor.undo', () => this.undoAction())
+      this.topIconButton($r('sys.symbol.redo'), tr('image_editor_redo'), 'redo', 'image.editor.redo', () => this.redoAction())
+      this.topIconButton($r('sys.symbol.share'), tr('image_editor_share'), 'save', 'image.editor.save', () => {
         void this.shareAction();
       })
       Button(tr('done'), { type: ButtonType.Capsule })
@@ -844,8 +868,8 @@ export struct ImageAnnotationEditor {
         .fontWeight(FontWeight.Medium)
         .fontColor(Colors.onAction)
         .backgroundColor(Colors.action)
-        .enabled(!!this.pixels && !this.exporting)
-        .opacity(!!this.pixels && !this.exporting ? 1 : 0.45)
+        .enabled(this.pixelsReady && !this.exporting)
+        .opacity(this.pixelsReady && !this.exporting ? 1 : 0.45)
         .onClick(() => { void this.doneAction(); })
         .id('image.editor.done')
     }
@@ -912,7 +936,7 @@ export struct ImageAnnotationEditor {
         .constraintSize({ minHeight: Tokens.controlBar })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(Colors.photoViewerControl)
-        .enabled(!!this.pixels && !this.exporting)
+        .enabled(this.pixelsReady && !this.exporting)
         .onClick(() => this.rotateLeftAction())
         .id('image.editor.rotate')
 
@@ -933,7 +957,7 @@ export struct ImageAnnotationEditor {
         .constraintSize({ minHeight: Tokens.controlBar })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(Colors.photoViewerControl)
-        .enabled(!!this.pixels && !this.exporting)
+        .enabled(this.pixelsReady && !this.exporting)
         .bindMenu(this.shapeMenu())
         .accessibilityText(tr('image_editor_aspect'))
         .id('image.editor.shape')
@@ -949,7 +973,7 @@ export struct ImageAnnotationEditor {
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontColor(Color.White)
           .backgroundColor(Colors.photoViewerControl)
-          .enabled(!!this.pixels && !this.exporting && !isFrameUnchanged(this.state))
+          .enabled(this.pixelsReady && !this.exporting && !isFrameUnchanged(this.state))
           .opacity(!isFrameUnchanged(this.state) ? 1 : 0.36)
           .onClick(() => this.resetFrameAction())
           .id('image.editor.reset')
@@ -1038,7 +1062,7 @@ export struct ImageAnnotationEditor {
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(this.tool === item ? Colors.action : Colors.photoViewerControl)
-            .enabled(!!this.pixels && !this.exporting)
+            .enabled(this.pixelsReady && !this.exporting)
             .accessibilityText(this.toolTitle(item))
             .onClick(() => this.selectTool(item))
             .id('image.editor.tool.' + item)
@@ -1058,7 +1082,7 @@ export struct ImageAnnotationEditor {
       .height(44)
       .padding(0)
       .backgroundColor(Colors.photoViewerControl)
-      .enabled(!!this.pixels && !this.exporting && this.state.marks.length > 0)
+      .enabled(this.pixelsReady && !this.exporting && this.state.marks.length > 0)
       .opacity(this.state.marks.length > 0 ? 1 : 0.36)
       .accessibilityText(tr('clear'))
       .onClick(() => this.clearMarksAction())
