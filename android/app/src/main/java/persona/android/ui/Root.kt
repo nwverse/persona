@@ -1003,7 +1003,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                             settingsSheetStack.add(SettingsRoute)
                             settingsOpened = true
                         },
-                        onInbox = { sidebarDestination(InboxRoute) }, onOverview = { sidebarDestination(persona.android.navigation.OverviewRoute) }, overviewDot = needsYou.total > 0,
+                        onInbox = { sidebarDestination(InboxRoute) }, onOverview = { sidebarDestination(persona.android.navigation.OverviewRoute) }, overviewCount = agentNeeds, overviewDot = needsYou.total > 0,
                         onKnowledge = { sidebarDestination(KnowledgeRoute) },
                         onTodos = { sidebarDestination(TodosRoute) }, todoCount = uncompletedTodosCount, showTodos = todosSupported,
                         inboxCount = inboxUnread, settingsCount = slotBadge.count, settingsDot = slotBadge.dot, settingsBadge = demoBadge,
