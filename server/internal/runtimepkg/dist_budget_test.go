@@ -178,8 +178,9 @@ func TestDistBudget(t *testing.T) {
 	// Saying which Antigravity rows are conversations Persona neither started nor continued (`agy_native`), and
 	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
 	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
-	// Antigravity transcript admission, watched retention, and bounded single-flight reads add 1,652 B in map.js (382,344 B -> 383,996 B).
-	const budget = 383_996
+	// Acknowledging cancellations before native session creation adds 106 B.
+	// Antigravity transcript admission, watched retention, and bounded single-flight reads add 1,648 B in map.js (382,450 B -> 384,098 B).
+	const budget = 384_098
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
