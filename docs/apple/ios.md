@@ -1592,6 +1592,11 @@ With Automatic translation enabled, content not in the target language (Simplifi
   **Translation Only** draws the reply's Markdown with each block's words replaced, growing as a streamed reply does. A long answer drawn in parts (`AnswerParts`) is cut where the original is.
   Copy on the long press copies what shows (`ReplyTranslations.copied`). Mock: `MOCK_REPLY_TRANSLATE=1|stall|old` (`scripts/mock/reply_translation_mock.py`); DEBUG `-showReplyTranslation bilingual|translation`
   translates a reply in another language as its footer appears. Unit tests `ReplyTranslationTests`, UI tests `ReplyTranslationUITests`.
+- **A reply already in your language** (#21695): the hub sends each reply's language (`Item.textLang`, `text_lang`); a reply in the interface language's family has no Translate in its footer
+  (`ReplyLanguage.offersTranslation` in `Views/Chat/ReplyUsage.swift`), and its long-press bar has **Translate** after Forward instead (`ReplyTranslations.menuAction`, read from the row's environment
+  as the bar opens, like the starred action). Once a translation runs or shows, the footer's button is back to stop it, go back to the original and switch the display. No `text_lang` (an older hub,
+  a reply the hub could not tell) keeps the button. Mock: `MOCK_REPLY_TRANSLATE=1` adds the Agents chat `a1f3c2d4-0000-4000-8000-000000021695` with a Chinese reply. Unit tests `ReplyLanguageTests`
+  (the shared spec/fixtures/reply-language cases), UI tests `ReplyLanguageUITests`.
 - Screenshots / tests: `mock_hub.py` mail 504 is English; the Design review (f2) chat has English messages; `/api/v1/translate` returns "【译】原文" ("[Translated] original text");
   UI tests `TranslationTests`; DEBUG `-openTranslationSettings YES` opens Settings.
 

@@ -474,6 +474,18 @@ changes in it, and polling needs no new route, capability or event.
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
 
+### A reply's language (#21695)
+
+`text_lang` is a new optional field of assistant text items, set by the hub on every path to the apps (pages, full
+items, live pushes); nothing else changes.
+
+| Pair | What happens |
+| --- | --- |
+| New hub, new client | A reply already in the client's interface language has no Translate button, only Translate in its menus. |
+| Older hub, new client | No `text_lang`: the button shows under every finished reply, as before. Items cached from an older hub are the same. |
+| New hub, older client | The field is ignored: the button shows as before. |
+| Any node | Unchanged: the hub reads the language off the text. |
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
