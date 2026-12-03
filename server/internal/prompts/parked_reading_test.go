@@ -14,6 +14,11 @@ func TestParkedReadingsReachBothSupervisorKinds(t *testing.T) {
 		{"worker", RenderWorkerSupervise},
 	} {
 		t.Run(renderer.name, func(t *testing.T) {
+			first := &SuperviseParked{Reason: "Queue still full", Count: 1, Left: 1, Fingerprinted: true}
+			firstOut := renderer.render([]SuperviseEntry{{Kind: "parked_due", Title: "First queue reading", Parked: first}})
+			if !strings.Contains(firstOut, "remaining identical readings 1") || strings.Contains(firstOut, "remaining identical readings 3") {
+				t.Fatalf("first fingerprint reading has the wrong remaining budget: %s", firstOut)
+			}
 			parked := &SuperviseParked{Reason: "No progress: 2 consecutive identical results", Count: 2, Fingerprinted: true}
 			entry := SuperviseEntry{Kind: "parked_due", Title: "Queue result", Parked: parked}
 			out := renderer.render([]SuperviseEntry{entry})

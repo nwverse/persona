@@ -358,6 +358,9 @@ func TestParkedDueComesOnceAtItsTimeAndAfterARestart(t *testing.T) {
 			t.Errorf("the message lacks %q:\n%s", want, n)
 		}
 	}
+	if strings.Contains(n, "剩余搁置次数") || strings.Contains(n, "remaining identical readings") { // i18n-ignore: legacy supervision prompt
+		t.Fatalf("external reply wait still advertises a hard re-park budget: %s", n)
+	}
 	waitFor(t, "the mark on the review", func() bool {
 		r := todoNow(s, todo.ID).Supervision.parking()
 		return r != nil && !r.DueAt.IsZero()

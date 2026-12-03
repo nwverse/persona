@@ -15,6 +15,10 @@ func TestParkWaitReadingAcrossTurns(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
+	first := todoNow(s, todo.ID).Supervision.parking()
+	if entry := s.parkedEntry(t.Context(), first); entry.Left != 1 || !entry.Fingerprinted || entry.ReminderOnly {
+		t.Fatalf("first unchanged queue reading must allow one further identical reading: %+v", entry)
+	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	before := todoNow(s, todo.ID).Supervision
 	if _, err := reviewErr(s, todo.ID, args); err == nil || !strings.Contains(err.Error(), "reason must differ") {
