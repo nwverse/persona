@@ -184,3 +184,7 @@ leave unconfirmed outbox reservations retryable across a manager restart.
 Keep retractable association/watch sources in separate outbox and fingerprint slots from ordinary blocked reports.
 Joining their prose first can either hide a still-current error when the association resolves, or retain an obsolete
 association alongside it. Restore older watch slots without treating an unconfirmed reservation as an ACK.
+
+A resolved association condition also retires a notice whose earlier send is in doubt: delivery uncertainty cannot
+make the resolved condition true again. Recheck before retrying a reporting notice, while retaining normal
+transcript reconciliation and the same retry identity when its association condition is still unresolved.

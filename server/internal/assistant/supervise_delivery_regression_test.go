@@ -190,39 +190,56 @@ func TestDeliveryAssociationResolutionUsesExactDeliveryRole(t *testing.T) {
 }
 
 func TestReportingAssociationNoticeRecheckedBeforeDrain(t *testing.T) {
-	for _, bound := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unresolved delivers", true: "resolved withdraws"}[bound], func(t *testing.T) {
-			s, f := reportingWithTask(t)
-			agentTasksOn(t, s)
-			task := onlyTodo(s)
-			task.Supervision = &Supervision{Supervisor: task.Origin}
-			g := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportBlocked, Key: "association-rejected", At: time.Now(), DeliveryAssociationPR: artifactPR, Detail: "Association repair required"}
-			if !s.deliverReportingReport(t.Context(), task, g) {
-				t.Fatal("reporting route not used")
-			}
-			s.relays.mu.Lock()
-			queue := append([]relayMsg(nil), s.relays.st.Queue[task.Origin]...)
-			s.relays.mu.Unlock()
-			if len(queue) != 1 || queue[0].Signals == "" {
-				t.Fatal("reporting queue lost association condition")
-			}
-			if bound {
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRURL = artifactPR
-				s.todos.mu.Unlock()
-			}
-			idle := proto.Session{SessionID: task.Origin, MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-			f.setSessions("server", idle)
-			drainRelayTest(t, s, idle)
-			stopRelayTimer(s, task.Origin)
-			notices := strings.Join(f.noticesTo(task.Origin), "\n")
-			if strings.Contains(notices, g.Detail) == bound {
-				t.Fatalf("bound=%v notices=%s", bound, notices)
-			}
-			if n := s.queuedFor(task.Origin); n != 0 {
-				t.Fatalf("association notice left queued: %d", n)
-			}
-		})
+	for _, attempt := range []string{"unsent", "tried", "doubted", "tried and doubted"} {
+		for _, bound := range []bool{false, true} {
+			t.Run(attempt+"/"+map[bool]string{false: "unresolved delivers", true: "resolved withdraws"}[bound], func(t *testing.T) {
+				s, f := reportingWithTask(t)
+				agentTasksOn(t, s)
+				task := onlyTodo(s)
+				task.Supervision = &Supervision{Supervisor: task.Origin}
+				g := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportBlocked, Key: "association-rejected", At: time.Now(), DeliveryAssociationPR: artifactPR, Detail: "Association repair required"}
+				if !s.deliverReportingReport(t.Context(), task, g) {
+					t.Fatal("reporting route not used")
+				}
+				s.relays.mu.Lock()
+				queue := append([]relayMsg(nil), s.relays.st.Queue[task.Origin]...)
+				s.relays.mu.Unlock()
+				if len(queue) != 1 || queue[0].Signals == "" {
+					t.Fatal("reporting queue lost association condition")
+				}
+				// A restored queue entry retains its uncertain attempt identity. Once transcript reconciliation is
+				// exhausted, an unresolved condition must still retry under that identity; a resolved one must leave.
+				s.relays.mu.Lock()
+				msg := s.relays.st.Queue[task.Origin][0]
+				msg.OnceID = relayMsgID(task.Origin, msg)
+				if attempt == "tried" || attempt == "tried and doubted" {
+					msg.TriedAt = time.Now().Add(-time.Minute)
+				}
+				if attempt == "doubted" || attempt == "tried and doubted" {
+					msg.DoubtedAt = time.Now().Add(-time.Minute)
+				}
+				msg.Looks = relayLookLimit
+				s.relays.st.Queue[task.Origin][0] = msg
+				s.relays.mu.Unlock()
+				if bound {
+					s.todos.mu.Lock()
+					s.todos.todos[task.ID].PRURL = artifactPR
+					s.todos.mu.Unlock()
+				}
+				idle := proto.Session{SessionID: task.Origin, MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+				f.setSessions("server", idle)
+				drainRelayTest(t, s, idle)
+				stopRelayTimer(s, task.Origin)
+				notices := strings.Join(f.noticesTo(task.Origin), "\n")
+				if strings.Contains(notices, g.Detail) == bound {
+					t.Fatalf("bound=%v notices=%s", bound, notices)
+				}
+				if n := s.queuedFor(task.Origin); n != 0 {
+					t.Fatalf("association notice left queued: %d", n)
+				}
+			})
+		}
+
 	}
 }
 
