@@ -1,4 +1,4 @@
-package knowledgeui
+package knowledgehistory
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/modules/knowledge-ui/kbhistory"
+	"github.com/nwverse/persona/server/internal/modules/knowledge-history/kbhistory"
 )
 
 // Host is what the module needs of the core: the assistant's Service, through internal/knowledgeuihost.Host, which

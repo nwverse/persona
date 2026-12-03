@@ -9,7 +9,9 @@ import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
 import { tr } from '../design/Strings';
 import { supportedInterfaceLocale } from '../core/ClientLocale';
+import { translationLanguageName } from '../core/ReplyTranslation';
 import { ClientModel } from '../models/ClientModel';
+import { replyTranslationStore, ReplyTranslationStore } from '../models/ReplyTranslationStore';
 import { ResourceRow, Wire } from '../models/Wire';
 import { MeetingPreferences, settingsMeetingRoleLabel } from '../models/MeetingPreferences';
 import { machineOnline } from '../models/MachineDashboard';
@@ -225,6 +227,7 @@ export struct SettingsDirectory {
   private statusRevision:number=0;
   @Local hubUpdate:Record<string,Object>={};
   @Local private savedPromptsOpen: boolean = false;
+  @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
 
   aboutToAppear(): void { this.mounted=true; this.query=this.initialQuery; this.meeting.open(this.model); this.readHubStatus(); }
   aboutToDisappear():void { this.mounted=false; this.statusRevision++; this.meeting.close(); }
@@ -255,6 +258,12 @@ export struct SettingsDirectory {
     }
     if (id==='phone_meeting_options') return this.meeting.ready ? tr(settingsMeetingRoleLabel(this.meeting.role)) : '';
     if (id === 'phone_language_options') return currentLanguage(this.model);
+    if (id === 'translation') {
+      if (!this.translationStore.prefsLoaded) return '';
+      return this.translationStore.prefs.enabled
+        ? translationLanguageName(this.translationStore.prefs.target)
+        : tr('settings_translation_subtitle_off');
+    }
     if (id === 'machines') {
       const profile = this.model.profile;
       const roster = this.model.directoryMachines.filter((r:ResourceRow) => r.group === profile.id && (!profile.manager || r.manager === profile.manager));

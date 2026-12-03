@@ -108,7 +108,8 @@ func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Loca
 	rep.Hotspots.FailingPurposes = s.collectSelfCheckPurposes(ctx, until, windowHours)
 	rep.Hotspots.StalledTasks = s.collectSelfCheckStalled(ctx, until)
 	botCandidates := s.collectSelfCheckBotCandidates(ctx, since, until)
-	rep.Recommendations = buildSelfCheckRecommendations(lang, &rep, botCandidates)
+	autoReviewBlocked, autoReviewMode := s.collectSelfCheckAutoReviewBlocked(ctx, since, until)
+	rep.Recommendations = buildSelfCheckRecommendations(lang, &rep, botCandidates, autoReviewBlocked, autoReviewMode)
 	rep.Lines = renderSelfCheckLines(lang, rep)
 	return rep
 }
@@ -540,7 +541,54 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	return out
 }
 
-func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckReport, botCandidates []botRuleCandidate) []assistantwire.SelfCheckRecommendation {
+// collectSelfCheckAutoReviewBlocked counts hidden independent reviews that fast-failed due to unapprovable permission
+// blocking or auto-mode degradation within [since, until) while agents.review is still enabled on a non-bypass mode.
+// Strictly fail-open and low-noise: returns (0, "") when agents.review is off, already on bypassPermissions, todos
+// cannot be loaded, no recent permission-blocked fast-fail occurred, or a newer successful review (autoClean or
+// autoBlocking) completed after the latest blocked failure in the same window.
+func (s *Service) collectSelfCheckAutoReviewBlocked(ctx context.Context, since, until time.Time) (int, string) {
+	if s.hub == nil {
+		return 0, ""
+	}
+	cfg := s.reviewConfig(ctx)
+	mode := cfg.PermissionMode()
+	if !cfg.On() || mode == proto.ModeBypass {
+		return 0, ""
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return 0, ""
+	}
+	count := 0
+	var latestBlocked, latestSuccess time.Time
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t == nil || t.isConcern() || t.Supervision == nil || t.Supervision.AutoReview == nil {
+			continue
+		}
+		a := t.Supervision.AutoReview
+		if a.EndedAt == nil || a.EndedAt.Before(since) || !a.EndedAt.Before(until) {
+			continue
+		}
+		switch {
+		case a.State == autoFailed && isAutoReviewPermissionBlockError(a.Error):
+			count++
+			if a.EndedAt.After(latestBlocked) {
+				latestBlocked = *a.EndedAt
+			}
+		case a.State == autoClean || a.State == autoBlocking:
+			if a.EndedAt.After(latestSuccess) {
+				latestSuccess = *a.EndedAt
+			}
+		}
+	}
+	s.todos.mu.RUnlock()
+	if count == 0 || (!latestSuccess.IsZero() && latestSuccess.After(latestBlocked)) {
+		return 0, ""
+	}
+	return count, mode
+}
+
+func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckReport, botCandidates []botRuleCandidate, autoReviewBlocked int, autoReviewMode string) []assistantwire.SelfCheckRecommendation {
 	var recs []assistantwire.SelfCheckRecommendation
 
 	// 1. Verified bot-channel group standing authorization candidates (never send-as-user or 1:1 DM).
@@ -610,6 +658,18 @@ func buildSelfCheckRecommendations(lang i18n.Lang, rep *assistantwire.SelfCheckR
 			Count: st.Total,
 			Message: i18n.T(lang, "assistant-self_check.rec_stalled_tasks", i18n.Args{
 				"total": st.Total, "parked": st.Parked, "needs_user": st.NeedsUser,
+			}),
+		})
+	}
+
+	// 4b. Hidden independent reviews fast-failed due to permission blocking / auto-mode degradation.
+	if autoReviewBlocked > 0 && autoReviewMode != "" {
+		recs = append(recs, assistantwire.SelfCheckRecommendation{
+			Code:   assistantwire.SelfCheckRecAutoReviewBlocked,
+			Target: "agents.review.permission",
+			Count:  autoReviewBlocked,
+			Message: i18n.T(lang, "assistant-self_check.rec_auto_review_blocked", i18n.Args{
+				"count": autoReviewBlocked, "mode": autoReviewMode, "hours": rep.WindowHours,
 			}),
 		})
 	}
@@ -801,6 +861,24 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 				"scenario": selfCheckScenarioLabel(lang, rec.Scenario),
 				"count":    rec.Count,
 				"hours":    rep.WindowHours,
+			}))
+			break
+		}
+	}
+	for _, rec := range rep.Recommendations {
+		if rec.Code == assistantwire.SelfCheckRecAutoReviewBlocked {
+			if s.hub == nil {
+				break
+			}
+			cfg := s.reviewConfig(ctx)
+			mode := cfg.PermissionMode()
+			if !cfg.On() || mode == proto.ModeBypass {
+				break
+			}
+			out = append(out, i18n.T(lang, "assistant-self_check.brief_auto_review_blocked", i18n.Args{
+				"count": rec.Count,
+				"mode":  mode,
+				"hours": rep.WindowHours,
 			}))
 			break
 		}

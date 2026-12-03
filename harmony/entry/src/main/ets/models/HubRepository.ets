@@ -61,6 +61,15 @@ export class HubRepository {
       throw new HttpFailure(0, 'result_unknown', true);
     } finally { this.changed(); }
   }
+  async requestDirect(
+    path: string,
+    method: string = 'POST',
+    body: Record<string, Object> = {},
+    timeout?: number
+  ): Promise<Record<string, Object>> {
+    const payload = method === 'GET' ? '' : JSON.stringify(body);
+    return Wire.parse(await this.transport.request(path, method, payload, '', undefined, timeout));
+  }
   async upload(path: string, bytes: ArrayBuffer, admit?: () => boolean, requestLimit?: number): Promise<Record<string, Object>> {
     if (!this.mutations) throw new Error('storage_unavailable');
     const record = await this.mutations.begin(path, 'POST', ''); this.changed();

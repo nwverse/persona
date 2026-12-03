@@ -1,6 +1,6 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { lazy, memo, type RefObject, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
 import { useStore } from "../../lib/store";
@@ -148,9 +148,11 @@ function LiveThinking({ mid, sid }: { mid: string; sid: string }) {
   return useThinkingNow(mid, sid);
 }
 
+const WORK_RAIL = "ml-1.5 border-l-2 border-tool-rail";
+
 /** `limit`: inside an open group whose budget (work-budget.ts) does not reach all of this one, how many of its steps it
  *  draws for now. */
-export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroupNode; p: WorkProps; limit?: number }) {
+export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget }: { g: WorkGroupNode; p: WorkProps; limit?: number; liveAnswerTarget?: RefObject<HTMLDivElement | null> }) {
   // an outer group whose folded steps the reader just opened: open under whatever key it has once they are in
   const style = p.lineStyle ?? "agents";
   const turnLive = Boolean(p.turnLive ?? g.live) && g.live && !p.nested;
@@ -303,13 +305,17 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit }: { g: WorkGroup
         </div>
       )}
       {(!foldFailed || hasNonFoldContent(g.children) || (g.live && !g.children.some((c) => c.kind === "group" && c.live))) && (
-        <Collapse open={open} lazy>
-          <div className={cx("mt-1 flex min-w-0 flex-col gap-2 py-[2px]", p.nested ? "pl-3" : "ml-1.5 border-l-2 border-tool-rail pl-3")} data-work-detail>
-            <WorkNodes nodes={g.children} p={inside} live={rowsLive} limit={drawn} />
-            {/* once, in the innermost live group: a live timeline's last run is live too */}
-            {g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
-          </div>
-        </Collapse>
+        <div className={liveAnswerTarget ? cx("mt-1 flex min-w-0 flex-col gap-2 pb-[2px]", WORK_RAIL) : "contents"} data-work-detail={liveAnswerTarget ? true : undefined}>
+          <Collapse open={open} lazy>
+            <div className={cx("flex min-w-0 flex-col gap-2 pl-3", liveAnswerTarget ? "pt-1 pb-[2px]" : "mt-1 py-[2px]", !p.nested && !liveAnswerTarget && WORK_RAIL)} data-work-detail={!liveAnswerTarget || undefined}>
+              <WorkNodes nodes={g.children} p={inside} live={rowsLive} limit={drawn} />
+              {/* once, in the innermost live group: a live timeline's last run is live too */}
+              {g.live && !g.children.some((c) => c.kind === "group" && c.live) && <LiveThinking mid={p.mid} sid={p.sid} />}
+            </div>
+          </Collapse>
+          {/* Keep the current words visible while the earlier steps expand above them. */}
+          {liveAnswerTarget && <div ref={liveAnswerTarget} className="min-w-0 pl-3" />}
+        </div>
       )}
     </div>
   );
@@ -391,7 +397,7 @@ export function clusterWorkChildren(children: readonly WorkNode[]): ClusteredWor
  *  is a card of its own, in the order it was launched (#5030). `fade`: the agent's words among them that just
  *  came in fade in (fresh-words.ts); not inside a group. `limit`: only the first that many steps for now (an open
  *  group's budget, work-budget.ts); absent, all of them. */
-export function WorkNodes({ nodes, p, live, fade, limit }: { nodes: WorkNode[]; p: WorkProps; live?: boolean; fade?: boolean; limit?: number }) {
+export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { nodes: WorkNode[]; p: WorkProps; live?: boolean; fade?: boolean; limit?: number; liveAnswerTarget?: RefObject<HTMLDivElement | null> }) {
   const { shown, limits } = withinBudget(nodes, limit);
   const runs: (WorkNode | ToolStep[])[] = [];
   for (const n of shown) {
@@ -413,7 +419,7 @@ export function WorkNodes({ nodes, p, live, fade, limit }: { nodes: WorkNode[]; 
             ))}
           </div>
         ) : run.kind === "group" ? (
-          <WorkGroup key={run.id} g={run} p={p} limit={limits?.get(run)} />
+          <WorkGroup key={run.id} g={run} p={p} limit={limits?.get(run)} liveAnswerTarget={run.live ? liveAnswerTarget : undefined} />
         ) : (
           <StepView key={run.step.id} step={run.step} p={p} live={live} fade={fade} />
         ),

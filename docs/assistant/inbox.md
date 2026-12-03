@@ -1133,9 +1133,8 @@ which users saw as one action: clear this batch they do not need to handle now. 
 
 One row of choices at the top of the list picks which section the Inbox shows: **Needs you · In progress · FYI · Collapsed · Done · All**
 (zh-Hans 需要你 · 进行中 · 知悉即可 · 已折叠 · 已处理 · 全部; Collapsed since 2026-12-03, #21821, the owner). It replaces scrolling past every Needs-you row to reach FYI or Done.
-Who it serves: everyone using the Inbox on the Assistant side; it adds no setting. Shared cases: `spec/fixtures/inbox/bar.json`,
-`bar_landing.json` and `bar_search.json`, replayed by web, iOS / iPadOS and Android (README "Section bar"); Collapsed's own choice
-(#21821) is in `spec/fixtures/inbox/collapsed/`, laid over the first two by web and iOS, and by Android from #21822 (README "Collapsed's own choice").
+The bar serves everyone using the Inbox on the Assistant side and adds no setting. Web, iOS / iPadOS and Android replay the shared
+cases in `spec/fixtures/inbox/bar.json`, `bar_landing.json` and `bar_search.json` (README "Section bar").
 
 - **Choices**: Needs you and All always; In progress, FYI and Collapsed while they have a row (or are chosen); Done while it has a row, the hub's
   day counts name a done item (no filter or search on; the apps read the counts when the Inbox is shown, as Done already did), or it
@@ -1219,7 +1218,7 @@ The same rules on the web (`web/src/lib/inbox-groups.ts`) and iOS / iPad (`Perso
     matching items, counted as loaded and "n+" until complete, and Show Older under Done loads the newest group the hub counts that hasn't all come.
   - **Without them** (a hub from before #2967: 404 / 405): the first page from the newest when the list is shown, the next from Show Older at the end of Done; the last
     group's count reads "n+" while older pages remain. Old hubs without the history (404 / 405) quietly have none.
-- **Selection** (web, iOS / iPad): Select in the header (iPhone hides the tab bar meanwhile; Esc ends it on the web, and on the web Select and Done are one button, so the keyboard focus stays on it); rows get a tick. Select All picks only rows in sight;
+- **Selection** (web, iOS / iPad): Select in the header (iPhone hides the tab bar meanwhile; Esc ends it on the web, and on the web Select and Done are one button, so the keyboard focus stays on it); rows get a tick. On the web a row's right-click menu ends with **Select**, which starts selecting with that row picked, and while selecting a right click on a row picks it and opens the bar's actions there (Mark as done, Merge, Add to to-dos, Stop selecting) for all that is picked (the owner, 2026-12-03). Select All picks only rows in sight;
   a folded group is picked through its title's tick (none / some / all of it), which picks or unpicks the whole group, folded or not, and its title says how many are picked.
   The web's bar also says how many picked rows are folded away. The one action is Mark as Done: `POST /api/v1/inbox/bulk` `action: done` per manager, with Undo ("Clean up all").
   There is no Mark as Read: Done stays Persona-only.

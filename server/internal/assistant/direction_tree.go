@@ -282,7 +282,7 @@ func (s *Service) directionTreeSync(ctx context.Context) {
 // their names as it gives them.
 func (s *Service) currentLeaders(ctx context.Context, cfg Settings) ([]string, map[string]string) {
 	titles, _ := s.conversationTitles()
-	pnames, pok := s.projectNames(ctx)
+	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
 	type lead struct {
 		id   string
 		rec  bool

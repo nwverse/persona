@@ -20,11 +20,11 @@ func TestProvide(t *testing.T) {
 		t.Fatal("a layer without a module")
 	}
 	made := 0
-	Provide("knowledge-ui", func(Host) Layer { made++; return nil })
+	Provide(ModuleID, func(Host) Layer { made++; return nil })
 	if _, ok := New(on, nil); !ok || made != 1 || !InBuild(on) {
 		t.Fatalf("made %d", made)
 	}
-	if _, ok := New(moduleswitch.Off("knowledge-ui"), nil); ok || made != 1 || InBuild(moduleswitch.Off("knowledge-ui")) {
+	if _, ok := New(moduleswitch.Off(ModuleID), nil); ok || made != 1 || InBuild(moduleswitch.Off(ModuleID)) {
 		t.Fatalf("made %d", made)
 	}
 	defer func() {
@@ -32,5 +32,5 @@ func TestProvide(t *testing.T) {
 			t.Fatal("provided twice without a panic")
 		}
 	}()
-	Provide("knowledge-ui", func(Host) Layer { return nil })
+	Provide(ModuleID, func(Host) Layer { return nil })
 }

@@ -37,6 +37,7 @@ import { LiveViewSettingsCard } from './LiveViewSettingsCard';
 import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
+import { TranslationSettingsSheet } from './TranslationSettingsSheet';
 import { ModelProfilesSection } from './ModelProfilesSection';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
@@ -189,10 +190,10 @@ export struct SettingsPage {
     this.serviceTier = Wire.text(owner.selected.data(), 'service_tier');
     this.syncConnectorStartPoll();
   }
-  private openDetail(page: string, item?: ManagementRow): void {
+  private openDetail(page: string, item?: ManagementRow, managerOverride: string = ''): void {
     if (!this.mounted || !this.active) return;
     const row = new ResourceRow(item?.id || 'catalog', item?.title || tr('extension_market'), 'settings_detail');
-    row.group = this.model.profile.id; row.manager = this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
+    row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
   aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
@@ -687,6 +688,15 @@ export struct SettingsPage {
     const id=Wire.text(row,'id');
     if (!id || !this.management.modelCatalogRows().some((entry:Record<string,Object>)=>Wire.text(entry,'id')===id)) return;
     this.openDetail('model_purpose',new ManagementRow(id,this.purposeLabel(row),Wire.text(row,'description'),row));
+  }
+  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string = ''): void {
+    const id = Wire.text(rowData, 'id');
+    const resolvedManager = managerId || (this.model.rosterDefaultId && !this.model.demo ? this.model.rosterDefaultId : this.model.profile.manager);
+    if (!id) {
+      this.openDetail('models', new ManagementRow('models', tr('phone_settings_models'), '', Wire.payload([], [])), resolvedManager);
+      return;
+    }
+    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData), resolvedManager);
   }
   @Builder modelCatalogPage() {
     List({space:8}) {
@@ -2820,7 +2830,14 @@ export struct SettingsPage {
     Column() {
       if (this.management.loading) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
       if (this.page === 'models') this.modelCatalogPage()
-      else if (this.page === 'model_purpose' || this.page === 'translation') this.modelsPage()
+      else if (this.page === 'model_purpose') this.modelsPage()
+      else if (this.page === 'translation') TranslationSettingsSheet({
+        model: this.model,
+        active: this.active,
+        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string): void => {
+          this.openTranslationModel(purposeId, defaultTitle, rowData, managerId);
+        }
+      })
       else if (this.page === 'session_permissions') this.sessionModePage('permission_mode')
       else if (this.page === 'session_effort') this.sessionModePage('effort')
       else if (this.page === 'session_model') this.sessionModePage('model')
@@ -2842,7 +2859,7 @@ export struct SettingsPage {
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

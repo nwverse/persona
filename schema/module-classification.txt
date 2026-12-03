@@ -31,6 +31,7 @@ module lark
 module mail
 module health
 module knowledge-ui
+module knowledge-history
 module office
 module screen-share
 module execution-pools

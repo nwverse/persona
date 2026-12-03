@@ -1,4 +1,4 @@
-package knowledgeui
+package knowledgehistory
 
 import (
 	"errors"
@@ -7,7 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modules/knowledge-ui/kbhistory"
+	"github.com/nwverse/persona/server/internal/modules/knowledge-history/kbhistory"
 )
 
 // fakeHost is a core that is never asked anything: a test that reaches one of its methods fails on the nil Host.

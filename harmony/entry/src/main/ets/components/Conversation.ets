@@ -64,6 +64,9 @@ import { buildDemoAnnotationSamplePng } from '../core/ImageAnnotation';
 import { conversationImageEntries, conversationImageKey, attachmentFileName, messageAttachmentImages } from '../core/MessageImageGallery';
 import type { MessageImageGalleryEntry, LoadedMessageImage, ConversationPhotoRequest } from '../core/MessageImageGallery';
 import { MarkdownText } from './MarkdownText';
+import { offersReplyTranslation, ttsLocaleForTarget } from '../core/ReplyTranslation';
+import type { ReplyTranslationMode } from '../core/ReplyTranslation';
+import { replyTranslationStore, ReplyTranslationEntry, ReplyTranslationStore } from '../models/ReplyTranslationStore';
 import { AssistantCards } from './AssistantCards';
 import { canDirectSendSuggestion, ComposerSuggestionChip, extractSessionSuggestions } from '../core/NextSuggestions';
 import { DecisionPager } from '../models/DecisionPager';
@@ -365,6 +368,7 @@ export struct Conversation {
   @Local private talkOverlayPulse: number = 0;
   @Local private handPref: NativeHandPreference = nativeHandPreference;
   @Local private readAloud: NativeReadAloudController = nativeReadAloud;
+  @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
   @Local private docScannerSheet: boolean = false;
   private docScannerOwner: ClientModel | undefined = undefined;
   private docScannerGeneration: number = 0;
@@ -2128,6 +2132,7 @@ export struct Conversation {
     copy.providerRetry = source.providerRetry;
     copy.nextStep = source.nextStep;
     copy.itemId = source.itemId;
+    copy.textLang = source.textLang;
     copy.sourceFingerprint = source.sourceFingerprint;
     copy.ownerTarget = source.ownerTarget;
     copy.imagePaths = source.imagePaths;
@@ -2248,11 +2253,127 @@ export struct Conversation {
     if (this.revisionOwnerCurrent(lease, message)) await this.restoreRevisionDraft(outcome, lease, message);
     if (this.revisionOwnerCurrent(lease, message)) this.model.loadChat(this.model.selected).catch(() => {});
   }
-  private async copyMessage(message: ChatMessage, text: string = message.text): Promise<void> {
+  private async copyMessage(message: ChatMessage, text?: string): Promise<void> {
     if (message.ownerTarget !== this.model.target()) return;
+    const payload = text !== undefined ? text : this.copyTextForMessage(message);
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.model.target();
-    try { await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)); }
+    try { await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, payload)); }
     catch (_) { if (this.model.owns(generation, scope) && this.model.target() === target) this.model.error = 'failed'; }
+  }
+  private isTranslationCandidate(message: ChatMessage): boolean {
+    return message.role === 'assistant' && !message.narration && !!message.text.trim() &&
+      !this.isStreamingMessage(message) && message.ownerTarget === this.model.target();
+  }
+  private translationEntry(message: ChatMessage): ReplyTranslationEntry | undefined {
+    if (!this.isTranslationCandidate(message)) return undefined;
+    return this.translationStore.entryFor(
+      this.model.scope(),
+      message.id,
+      message.text,
+      this.model.replyTranslationTarget(),
+      this.viewingHistory || message.historical
+    );
+  }
+  private offersInlineTranslateButton(message: ChatMessage): boolean {
+    if (!this.isTranslationCandidate(message)) return false;
+    const entry = this.translationEntry(message);
+    if (entry && (entry.shown || entry.running || !!entry.error)) return true;
+    return offersReplyTranslation(message.textLang, this.model.replyTranslationTarget());
+  }
+  private renderedMessageText(message: ChatMessage): string {
+    const entry = this.translationEntry(message);
+    if (entry && entry.visible) {
+      return entry.inPlace ? entry.translatedMarkdown() : entry.bilingualMarkdown();
+    }
+    return message.text;
+  }
+  private extractsTranslationSlots(message: ChatMessage): boolean {
+    const entry = this.translationEntry(message);
+    return !!(entry && entry.visible && !entry.inPlace);
+  }
+  private copyTextForMessage(message: ChatMessage): string {
+    const entry = this.translationEntry(message);
+    if (entry && entry.visible) return entry.copiedText();
+    return message.text;
+  }
+  private toggleMessageTranslation(message: ChatMessage): void {
+    if (!this.isTranslationCandidate(message)) return;
+    Haptics.tap();
+    this.model.toggleReplyTranslation(
+      message.id,
+      message.text,
+      this.viewingHistory || message.historical
+    );
+  }
+  private retryMessageTranslation(message: ChatMessage): void {
+    if (!this.isTranslationCandidate(message)) return;
+    Haptics.tap();
+    this.model.retryReplyTranslation(
+      message.id,
+      message.text,
+      this.viewingHistory || message.historical
+    );
+  }
+  private readAloudTranslationArticleId(message: ChatMessage): string {
+    return (message.itemId || message.id) + ':tr';
+  }
+  private isReadingTranslation(message: ChatMessage): boolean {
+    return this.readAloud.active && this.readAloud.activeArticleId === this.readAloudTranslationArticleId(message);
+  }
+  private readAloudTranslation(message: ChatMessage): void {
+    const entry = this.translationEntry(message);
+    if (!entry || !entry.hasSpeakableText) return;
+    const articleId = this.readAloudTranslationArticleId(message);
+    if (this.readAloud.active && this.readAloud.activeArticleId === articleId) {
+      void this.readAloud.stop();
+      return;
+    }
+    const text = entry.speakableText();
+    if (!text.trim()) return;
+    Haptics.tap();
+    const locale = ttsLocaleForTarget(entry.target, text);
+    void this.readAloudText(text, this.model.selected.title || tr('persona'), articleId, locale);
+  }
+  private translationButtonLabel(entry: ReplyTranslationEntry | undefined): string {
+    if (entry && entry.running) return tr('reply_translate_stop');
+    if (entry && entry.error && !entry.visible) return tr('reply_translate');
+    if (entry && entry.shown) return tr('reply_translate_show_original');
+    return tr('reply_translate');
+  }
+  private translationErrorText(codeOrMessage: string): string {
+    const trimmed = (codeOrMessage || '').trim();
+    if (!trimmed) return tr('reply_translate_failed');
+    if (!/^[a-z0-9_]+$/.test(trimmed)) return trimmed;
+    if (trimmed === 'model_busy') return tr('reply_translate_busy');
+    if (trimmed === 'model_quota') return tr('reply_translate_quota');
+    if (trimmed === 'model_refused') return tr('reply_translate_refused');
+    if (trimmed === 'translation_gone') return tr('reply_translate_gone');
+    if (trimmed === 'translation_failed') return tr('reply_translate_failed');
+    const mapped = trError(trimmed);
+    return mapped !== trimmed && mapped !== tr('failed') ? mapped : tr('reply_translate_failed');
+  }
+  private translationModeMenuBuilder(entry: ReplyTranslationEntry): CustomBuilder {
+    return (): void => { this.translationModeMenu(entry); };
+  }
+  @Builder translationModeMenu(entry: ReplyTranslationEntry) {
+    Menu() {
+      MenuItem({ content: tr('reply_translate_mode_bilingual') })
+        .selected(!entry.inPlace)
+        .selectIcon(true)
+        .onClick(() => {
+          Haptics.selection();
+          entry.setMode('bilingual');
+        })
+        .id('chat.translate.mode.bilingual')
+      MenuItem({ content: tr('reply_translate_mode_translation') })
+        .selected(entry.inPlace)
+        .selectIcon(true)
+        .onClick(() => {
+          Haptics.selection();
+          entry.setMode('translation');
+        })
+        .id('chat.translate.mode.translation')
+    }
   }
   private messageMenuBuilder(entry: RepeatItem<ConversationLine>): CustomBuilder {
     return (): void => { const message = entry.item.message; if (message) this.messageMenu(message); };
@@ -2328,6 +2449,36 @@ export struct Conversation {
     Menu() {
       if (message.text) MenuItem({ content: tr('copy') }).onClick(() => this.copyMessage(message))
       if (message.text) MenuItem({ content: tr('use_as_context') }).onClick(() => this.model.useMessageContext(message))
+      if (this.isTranslationCandidate(message)) {
+        MenuItem({
+          content: this.translationButtonLabel(this.translationEntry(message)),
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.translate'))
+        })
+          .onClick(() => this.toggleMessageTranslation(message))
+          .id('chat.message.translate')
+        if (this.translationEntry(message)?.shown && this.translationEntry(message)?.switchable) {
+          MenuItem({
+            content: tr(this.translationEntry(message)!.inPlace ? 'reply_translate_mode_bilingual' : 'reply_translate_mode_translation'),
+            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.textformat'))
+          })
+            .onClick(() => {
+              const entry = this.translationEntry(message);
+              if (entry) {
+                const nextMode: ReplyTranslationMode = entry.inPlace ? 'bilingual' : 'translation';
+                entry.setMode(nextMode);
+              }
+            })
+            .id('chat.message.translate_mode')
+        }
+        if (this.translationEntry(message)?.shown && this.translationEntry(message)?.hasSpeakableText) {
+          MenuItem({
+            content: tr(this.isReadingTranslation(message) ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'),
+            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.speaker_wave_2'))
+          })
+            .onClick(() => this.readAloudTranslation(message))
+            .id('chat.message.read_translation')
+        }
+      }
       if (message.role === 'assistant' && message.text.trim()) {
         MenuItem({
           content: tr(this.readAloud.active && this.readAloud.activeArticleId === (message.itemId || message.id) ? 'read_aloud_stop' : 'read_aloud'),
@@ -2738,9 +2889,9 @@ export struct Conversation {
       toastCenter.error(tr('failed'));
     }
   }
-  private async readAloudText(text: string, title: string, articleId: string): Promise<void> {
+  private async readAloudText(text: string, title: string, articleId: string, preferredLocale?: string): Promise<void> {
     const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
-    await nativeReadAloud.speak(ctx, text, title, articleId);
+    await nativeReadAloud.speak(ctx, text, title, articleId, preferredLocale);
   }
   private insertTextIntoDraft(text: string): void {
     const clean = (text || '').trim();
@@ -2902,6 +3053,7 @@ export struct Conversation {
     return elig.actionLabel === 'edit_as_new' || elig.canEditInPlace;
   }
   private liftHasMore(message: ChatMessage): boolean {
+    if (this.isTranslationCandidate(message)) return true;
     if (this.viewingHistory || message.historical) return false;
     if (this.canStarMessage(message)) return true;
     if (!message.itemId || message.ownerTarget !== this.model.target()) return false;
@@ -2911,7 +3063,7 @@ export struct Conversation {
   }
   @Builder liftedContent() {
     if (this.liftMessage && this.liftFrame) {
-      PhoneMessageLift({text:this.liftMessage!.text,own:this.liftMessage!.role==='user',frame:this.liftFrame!,
+      PhoneMessageLift({text:this.copyTextForMessage(this.liftMessage!),own:this.liftMessage!.role==='user',frame:this.liftFrame!,
         canForward:!this.viewingHistory && !this.liftMessage!.historical && this.model.connected && this.forwardState.isEligible(this.model,this.liftMessage!),
         editLabelKey:this.liftEditLabelKey(this.liftMessage!),
         editEnabled:this.liftEditEnabled(this.liftMessage!),
@@ -3587,9 +3739,9 @@ export struct Conversation {
         WithTheme({ colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT, theme: nativeMessageTheme(this.look, this.model.style, entry.item.message!.role === 'user', this.environment.dark) }) {
         MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text:entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
           timeHint:this.timeHint(entry.item.message!), onTime:() => this.toggleMessageTime(entry.item.message!) }) {
-          if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({ streaming:this.isStreamingMessage(entry.item.message!), model: this.model, documents:this.documents, feed: this.feed, message: entry.item.message!, active: this.active, workspaceRoot:this.markdownWorkspace, mediaWidth:Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page), onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEditImage:(image: LoadedMessageImage) => this.editReceivedImage(image), onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address), onOpenResource: (row: ResourceRow) => this.onOpenResource(row), onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text), onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
+          if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({ streaming:this.isStreamingMessage(entry.item.message!), model: this.model, documents:this.documents, feed: this.feed, message: entry.item.message!, translation:this.translationEntry(entry.item.message!), translationVersion:this.translationEntry(entry.item.message!)?.version ?? 0, active: this.active, workspaceRoot:this.markdownWorkspace, mediaWidth:Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page), onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEditImage:(image: LoadedMessageImage) => this.editReceivedImage(image), onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address), onOpenResource: (row: ResourceRow) => this.onOpenResource(row), onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text), onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
             onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); } })
-          else MarkdownText({ streaming:this.isStreamingMessage(entry.item.message!), transcript: true, agentTranscript:this.model.selected.kind === 'session', documents:this.documents, text: entry.item.message!.text, narration:entry.item.message!.narration, ownMessage:entry.item.message!.role === 'user',
+          else MarkdownText({ streaming:this.isStreamingMessage(entry.item.message!), transcript: true, agentTranscript:this.model.selected.kind === 'session', documents:this.documents, text: entry.item.message!.role === 'assistant' ? this.renderedMessageText(entry.item.message!) : entry.item.message!.text, translation:this.translationEntry(entry.item.message!), extractTranslationSlots:this.extractsTranslationSlots(entry.item.message!), narration:entry.item.message!.narration, ownMessage:entry.item.message!.role === 'user',
             onBodyTap:entry.item.message!.role === 'user' && entry.item.message!.at > 0 ? () => this.toggleMessageTime(entry.item.message!) : undefined,
             messageId:entry.item.message!.id, clipped:entry.item.message!.userTextClipped,
             readOriginal:() => this.model.readFullUserText(entry.item.message!),
@@ -3676,18 +3828,8 @@ export struct Conversation {
         .id('chat.starred.badge.' + (entry.item.message!.itemId || entry.item.message!.id))
       }
       if (entry.item.message!.role === 'user' && entry.item.message!.at > 0) this.messageTime(entry.item.message!)
-      if (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null) {
-        Text(entry.item.message!.replyUsage!.compactLabel)
-          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('label'))
-          .maxFontScale(Tokens.typeMaxScale('label'))
-          .fontFeature(Tokens.tabularNumerals)
-          .fontColor(Colors.secondary)
-          .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
-          .backgroundColor(Colors.control)
-          .borderRadius(Tokens.radiusCapsule)
-          .maxLines(1)
-          .id('chat.reply.usage.' + entry.item.message!.id)
+      if (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null)) {
+        this.assistantFooterBar(entry.item.message!, this.translationEntry(entry.item.message!))
       }
       if (entry.item.message!.held) this.heldStatus(entry.item.message!)
       if (entry.item.message!.turnDuration && !entry.item.hasProcess) Text(tr('ev_elapsed') + ' ' + entry.item.message!.turnDuration)
@@ -3717,14 +3859,161 @@ export struct Conversation {
       primaryButton: { value: tr('cancel'), defaultFocus: true, action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => model.actOnHeld(message, false, current) } });
   }
+  @Builder assistantFooterBar(message: ChatMessage, trEntry: ReplyTranslationEntry | undefined) {
+    Column({ space: Tokens.fine }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+        if (this.offersInlineTranslateButton(message)) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: Tokens.spaceXs }) {
+              if (trEntry && trEntry.running) {
+                LoadingProgress().width(13).height(13).color(Colors.secondary)
+              } else {
+                SymbolGlyph($r('sys.symbol.translate'))
+                  .fontSize('13vp')
+                  .fontColor([trEntry && trEntry.visible ? Colors.link : Colors.secondary])
+                  .accessibilityLevel('no')
+              }
+              Text(this.translationButtonLabel(trEntry))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(trEntry && trEntry.visible && !trEntry.running ? Colors.link : Colors.secondary)
+                .maxLines(1)
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(trEntry && (trEntry.running || trEntry.visible) ? Colors.selection : Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .accessibilityText(this.translationButtonLabel(trEntry))
+          .onClick(() => this.toggleMessageTranslation(message))
+          .id('chat.translate.' + message.id)
+        }
+        if (trEntry && trEntry.shown && trEntry.switchable) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: 3 }) {
+              Text(tr(trEntry.inPlace ? 'reply_translate_mode_translation' : 'reply_translate_mode_bilingual'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+                .maxLines(1)
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize('11vp')
+                .fontColor([Colors.secondary])
+                .accessibilityLevel('no')
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .accessibilityText(tr('reply_translate_mode_menu'))
+          .bindMenu(this.translationModeMenuBuilder(trEntry))
+          .id('chat.translate.mode.' + message.id)
+        }
+        if (trEntry && trEntry.shown && trEntry.hasSpeakableText) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: Tokens.spaceXs }) {
+              SymbolGlyph($r('sys.symbol.speaker_wave_2'))
+                .fontSize('13vp')
+                .fontColor([this.isReadingTranslation(message) ? Colors.link : Colors.secondary])
+                .accessibilityLevel('no')
+              Text(tr(this.isReadingTranslation(message) ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'))
+                .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(this.isReadingTranslation(message) ? Colors.link : Colors.secondary)
+                .maxLines(1)
+            }
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(this.isReadingTranslation(message) ? Colors.selection : Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .backgroundColor(Color.Transparent)
+          .padding(0)
+          .accessibilityText(tr(this.isReadingTranslation(message) ? 'reply_translate_stop_reading' : 'reply_translate_read_aloud'))
+          .onClick(() => this.readAloudTranslation(message))
+          .id('chat.translate.read.' + message.id)
+        }
+        if (message.replyUsage !== null) {
+          Text(message.replyUsage!.compactLabel)
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary)
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+            .maxLines(1)
+            .id('chat.reply.usage.' + message.id)
+        }
+      }.width('100%')
+
+      if (trEntry && trEntry.notice) {
+        Text(this.translationErrorText(trEntry.notice))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('chat.translate.notice.' + message.id)
+      }
+      if (trEntry && trEntry.shown && trEntry.nothingToTranslate) {
+        Text(tr('reply_translate_nothing'))
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('chat.translate.nothing.' + message.id)
+      }
+      if (trEntry && trEntry.error) {
+        Row({ space: Tokens.spaceS }) {
+          Text(this.translationErrorText(trEntry.error))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .layoutWeight(1)
+          Button(tr('retry'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontColor(Colors.link)
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .accessibilityText(tr('retry'))
+            .onClick(() => this.retryMessageTranslation(message))
+            .id('chat.translate.retry.' + message.id)
+        }.width('100%').alignItems(VerticalAlign.Center).id('chat.translate.error.' + message.id)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder heldStatus(message: ChatMessage) {
     Column({ space: Tokens.fine }) {
-      Text(message.held!.line || tr(message.held!.state === 'failed' ? 'agent_delivery_failed' : 'agent_delivery_waiting').replace('{computer}', () => message.held!.computer))
-        .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(message.held!.state === 'failed' ? Colors.danger : Colors.working)
-        .constraintSize({ maxWidth: '100%' }).id('chat.held.status.' + message.held!.id)
+      Row({ space: Tokens.spaceXs }) {
+        if (message.held!.queued && message.held!.state !== 'failed') {
+          SymbolGlyph($r('sys.symbol.clock'))
+            .fontSize('13vp')
+            .fontColor([Colors.secondary])
+            .accessibilityLevel('no')
+        }
+        Text(message.held!.line || tr(message.held!.state === 'failed'
+          ? 'agent_delivery_failed'
+          : (message.held!.queued ? 'chat_undelivered_queued_default' : 'agent_delivery_waiting')).replace('{computer}', () => message.held!.computer))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(message.held!.state === 'failed' ? Colors.danger : (message.held!.queued ? Colors.secondary : Colors.working))
+          .constraintSize({ maxWidth: '100%' }).id('chat.held.status.' + message.held!.id)
+      }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.End).constraintSize({ maxWidth: '100%' })
       if (this.model.heldRetryPending(message)) Text(tr('agent_delivery_updating'))
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary'))

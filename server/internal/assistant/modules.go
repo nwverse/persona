@@ -18,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -64,14 +66,19 @@ func optInModuleIDs(mods []modapi.Module) []string {
 	return mergeOptIn(extra)
 }
 
-// Off is the effective list of modules switched off against mods: those disabled names, and every opt-in module
-// (modapi.OptInModules and any module in mods whose manifest declares "default": "off") enabled does not.
+// Off is the effective list of modules switched off against mods: those disabled names with the modules each switches
+// off with it (modapi.ImpliedOff: disabled knowledge-ui is knowledge-history too), and every opt-in module
+// (modapi.OptInModules and any module in mods whose manifest declares "default": "off") enabled does not. The stored
+// row keeps what the owner wrote, so a manager from before a split reads it as it always did.
 func (sw ModuleSwitch) Off(mods []modapi.Module) []string {
 	return sw.off(optInModuleIDs(mods))
 }
 
+// off evaluates the stored switch against the opt-in ids: the saved disabled names expanded by modapi.ImpliedOff
+// (disabling the client-only knowledge-ui flag also switches the knowledge-history importer off), plus every opt-in
+// module the owner did not enable. The startup read (effectiveModuleOff) and the modules HTTP view share this.
 func (sw ModuleSwitch) off(optIn []string) []string {
-	off := slices.Clone(sw.Disabled)
+	off := modapi.WithImpliedOff(sw.Disabled)
 	for _, modID := range optIn {
 		if !slices.Contains(sw.Enabled, modID) && !slices.Contains(off, modID) {
 			off = append(off, modID)
@@ -379,7 +386,8 @@ func loadedModules(k *kernel.Kernel) string {
 }
 
 // moduleFeatures are the module protocol marker, the loaded modules' wire feature flags in load order, then the flags
-// of the client-only modules (modapi.ClientModules) that the modules setting leaves on. An off or excluded module
+// of the client-only modules (modapi.ClientModules) that the modules setting leaves on, less those Persona Core alone
+// does not announce (modapi.FullEditionClientModules) in a core-only build. An off or excluded module
 // announces no flag of its own; the marker remains so clients know the absence means off. An id that is also compiled
 // in as a built-in module is that module's to announce; the list never holds one (internal/modules/all tests it), since
 // a module built out is unknown to the kernel and the list would announce it.
@@ -392,6 +400,9 @@ func (s *Service) moduleFeatures() []string {
 	}
 	for _, id := range modapi.ClientModules() {
 		if slices.Contains(s.modulesOff, id) || s.modules.Loaded(id) || s.modules.Skipped(id) != "" {
+			continue
+		}
+		if update.ThisEdition == nodeproto.EditionCore && slices.Contains(modapi.FullEditionClientModules(), id) {
 			continue
 		}
 		if f := "module." + id; !slices.Contains(out, f) {

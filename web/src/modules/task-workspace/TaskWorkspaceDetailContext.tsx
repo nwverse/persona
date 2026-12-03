@@ -4,7 +4,7 @@
 // - Consumes P4-14a `hierarchy.parent` and `hierarchy.child_items` directly (zero N+1 requests).
 // - Renders active subtasks as compact single-line rows with Core phase dots; folds done/cancelled
 //   subtasks using the exact todos_v2 rule (`openChildren.length === 0 && doneChildren.length <= 3`).
-// - Natively integrates bound repositories, delivery links, and progressive-disclosure orchestration.
+// - Natively integrates bound repositories and progressive-disclosure orchestration.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { TaskDetailSlotProps } from "../../core/module-host";
 import {
@@ -137,11 +137,6 @@ export function TaskWorkspaceDetailContext({
   const context = useMemo(
     () => resolveTaskWorkspaceContext(taskId, board, directions, repositories),
     [taskId, board, directions, repositories],
-  );
-
-  const deliveryLinks = useMemo(
-    () => (detail.links ?? []).filter((lk) => lk.role === "delivery"),
-    [detail.links],
   );
 
   const parentId = hierarchy?.part_of?.trim() || hierarchy?.parent?.id?.trim() || "";
@@ -331,8 +326,7 @@ export function TaskWorkspaceDetailContext({
       parentId ||
       totalChildren > 0 ||
       context?.parentTitle ||
-      context?.childSummary ||
-      deliveryLinks.length > 0,
+      context?.childSummary,
   );
 
   const openQuickAddSubtask = () => {
@@ -422,8 +416,7 @@ export function TaskWorkspaceDetailContext({
 
   const hasMetaStrip = Boolean(
     context?.projectLabel ||
-      (context?.repositories.length ?? 0) > 0 ||
-      deliveryLinks.length > 0,
+      (context?.repositories.length ?? 0) > 0,
   );
 
   const renderSubtaskRow = (child: SubtaskRowData) => {
@@ -630,7 +623,7 @@ export function TaskWorkspaceDetailContext({
         </section>
       )}
 
-      {/* Native Repositories & Delivery Links strip (borderless integration, zero heavy box) */}
+      {/* Native Project & Repositories strip (borderless integration; delivery links live in Core's Links section) */}
       {hasMetaStrip && (
         <section className="tasks-core-section flex flex-col gap-2" data-testid="tw-detail-workspace-meta">
           {context?.projectLabel && (
@@ -666,35 +659,6 @@ export function TaskWorkspaceDetailContext({
                       <Icon name="git" size={11} className="shrink-0 text-ink-3" />
                       <span className="truncate">{repo.label}</span>
                       {repo.providerName && <span className="text-ink-3">· {repo.providerName}</span>}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {deliveryLinks.length > 0 && (
-            <div className="tw-detail-meta-row" data-testid="tw-detail-delivery">
-              <span className="text-submeta font-medium text-ink-3">{t("task-workspace.detail_delivery_branch")}</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {deliveryLinks.map((lk) => {
-                  const safeUrl = safeWebURL(lk.url);
-                  return safeUrl ? (
-                    <a
-                      key={lk.id}
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="tw-context-link"
-                    >
-                      <Icon name="external" size={11} className="shrink-0 text-ink-3" />
-                      <span className="truncate">{lk.label?.trim() || lk.external_ref}</span>
-                      {lk.delivery_state && <span className="text-ink-3">· {lk.delivery_state}</span>}
-                    </a>
-                  ) : (
-                    <span key={lk.id} className="tw-chip">
-                      <span className="truncate">{lk.label?.trim() || lk.external_ref}</span>
-                      {lk.delivery_state && <span className="text-ink-3">· {lk.delivery_state}</span>}
                     </span>
                   );
                 })}

@@ -3,7 +3,7 @@
 // an independent `(manager, id)` cold-read `TaskDetailView`.
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { TasksPageSlot, useHasTasksSlot } from "../../core/TasksSlots";
+import { TasksPageSlot, useHasTasksSlot, useTasksSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
@@ -41,6 +41,7 @@ import {
   type TaskSummary,
 } from "../../features/tasks";
 import { TaskDetailView } from "./TaskDetailView";
+import { TasksViewSwitcher, type TasksViewMode } from "./TasksViewSwitcher";
 import "./tasks-core.css";
 
 export interface TasksBasicPageProps {
@@ -54,8 +55,6 @@ const LIST_PAGE_LIMIT = 50;
 // Hub filtering or misbehaving cursors cannot loop forever.
 const MAX_EMPTY_AUTO_PAGES = 8;
 const TASKS_VIEW_KEY = "persona.tasks.view";
-
-type TasksViewMode = "workspace" | "basic";
 
 function readTasksViewPref(): TasksViewMode {
   try {
@@ -149,6 +148,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const [continueEmptyPaging, setContinueEmptyPaging] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const listError = scopedListError?.scope === requestScope ? scopedListError.error : null;
+  const kernelUnavailable = isTasksContractsUnavailableError(listError);
+  const managerOffline = isTaskManagerOfflineError(listError);
   const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
 
   const [query, setQuery] = useState("");
@@ -167,6 +168,9 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const loadMoreAbortRef = useRef<AbortController | null>(null);
 
   const hasWorkspaceSlot = useHasTasksSlot("tasks.page");
+  const workspaceActive = hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable;
+  const { fillers: activeWorkspaceFillers } = useTasksSlot("tasks.page", workspaceActive);
+  const workspaceMounted = workspaceActive && activeWorkspaceFillers.length > 0;
 
   const chooseViewMode = useCallback((next: TasksViewMode) => {
     setViewMode(next);
@@ -459,9 +463,6 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
   const showListPane = !narrow || !selectedId;
   const showDetailPane = !narrow || Boolean(selectedId);
 
-  const kernelUnavailable = isTasksContractsUnavailableError(listError);
-  const managerOffline = isTaskManagerOfflineError(listError);
-
   const emptyState = () => {
     if (query.trim()) {
       return { title: t("tasks-core.empty_search_title"), body: t("tasks-core.empty_search_body") };
@@ -514,6 +515,17 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
     </form>
   ) : null;
 
+  const detailPlaceholderElement = (
+    <div
+      className="tasks-core-detail-pane tasks-core-placeholder-enter items-center justify-center p-8 text-center"
+      data-testid="tasks-detail-placeholder"
+    >
+      <Icon name="target" size={28} className="mb-3 text-ink-3" />
+      <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
+      <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
+    </div>
+  );
+
   const detailPaneElement = selectedId ? (
     <TaskDetailView
       taskId={selectedId}
@@ -525,56 +537,42 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
       onToggleSidebar={onToggleSidebar}
     />
   ) : (
-    <div className="tasks-core-detail-pane items-center justify-center p-8 text-center" data-testid="tasks-detail-placeholder">
-      <Icon name="target" size={28} className="mb-3 text-ink-3" />
-      <p className="text-sm font-medium text-ink">{t("tasks-core.empty_select_title")}</p>
-      <p className="mt-1 max-w-xs text-tree-row text-ink-3">{t("tasks-core.empty_select_body")}</p>
-    </div>
+    detailPlaceholderElement
   );
 
-  const basicView = (
-    <div className="tasks-core-shell @container" data-testid="tasks-basic-page">
-      <div className="tasks-core-body">
-        {showListPane && (
-          <section className="tasks-core-list-pane" aria-label={t("tasks-core.title")}>
-            <header className="tasks-core-header">
-              <div className="flex min-w-0 items-center gap-2">
-                {onToggleSidebar && (
-                  <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-                )}
-                <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-ink">
-                  {t("tasks-core.title")}
-                </h1>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                {hasWorkspaceSlot && !kernelUnavailable && (
-                  <Button
-                    tone="secondary"
-                    size="sm"
-                    icon="layers"
-                    testId="tasks-switch-workspace"
-                    onClick={() => chooseViewMode("workspace")}
-                  >
-                    {t("tasks-core.view_workspace")}
-                  </Button>
-                )}
-                <IconButton icon="retry" label={t("tasks-core.refresh")} onClick={refreshList} />
-                {!kernelUnavailable && canWriteList && (
-                  <Button
-                    tone="primary"
-                    size="sm"
-                    icon="plus"
-                    onClick={toggleComposer}
-                  >
-                    {t("tasks-core.new_task")}
-                  </Button>
-                )}
-              </div>
-            </header>
+  const basicLeftPane = showListPane ? (
+    <section className="tasks-core-list-pane" aria-label={t("tasks-core.title")}>
+      <header className="tasks-core-header">
+        <div className="flex min-w-0 items-center gap-2">
+          {onToggleSidebar && (
+            <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+          )}
+          <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-ink">
+            {t("tasks-core.title")}
+          </h1>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {hasWorkspaceSlot && !kernelUnavailable && (
+            <TasksViewSwitcher mode="basic" onChange={chooseViewMode} />
+          )}
+          <IconButton icon="retry" label={t("tasks-core.refresh")} onClick={refreshList} />
+          {!kernelUnavailable && canWriteList && (
+            <Button
+              tone="primary"
+              size="sm"
+              icon="plus"
+              onClick={toggleComposer}
+            >
+              {t("tasks-core.new_task")}
+            </Button>
+          )}
+        </div>
+      </header>
 
-            {composerElement}
+      <div className="tasks-core-pane-enter">
+        {composerElement}
 
-            {!kernelUnavailable && (
+        {!kernelUnavailable && (
               <div className="tasks-core-toolbar">
                 <SegmentedTrack
                   role="tablist"
@@ -820,32 +818,50 @@ export function TasksBasicPage({ selectedId, manager: routeManager, onToggleSide
                 </div>
               )}
             </div>
-          </section>
-        )}
+          </div>
+        </section>
+  ) : null;
 
-        {showDetailPane && detailPaneElement}
-      </div>
-    </div>
+  const basicFallback = selectedId ? (
+    basicLeftPane
+  ) : (
+    <>
+      {basicLeftPane}
+      {showDetailPane && detailPlaceholderElement}
+    </>
   );
 
   return (
-    <TasksPageSlot
-      active={hasWorkspaceSlot && viewMode === "workspace" && !kernelUnavailable}
-      selectedId={selectedId}
-      manager={listManager}
-      detailManager={detailManager}
-      tasks={tasks}
-      canWrite={canWriteList}
-      narrow={narrow}
-      refreshTick={refreshTick}
-      onSelectTask={selectTaskById}
-      onSwitchToBasic={() => chooseViewMode("basic")}
-      onRefresh={refreshList}
-      onNewTask={canWriteList ? toggleComposer : undefined}
-      onToggleSidebar={onToggleSidebar}
-      composerSlot={composerElement}
-      detailPane={detailPaneElement}
-      fallback={basicView}
-    />
+    <div
+      className="tasks-core-shell @container"
+      data-testid={workspaceMounted ? undefined : "tasks-basic-page"}
+    >
+      <div className="tasks-core-body">
+        <TasksPageSlot
+          active={workspaceActive}
+          selectedId={selectedId}
+          manager={listManager}
+          detailManager={detailManager}
+          tasks={tasks}
+          canWrite={canWriteList}
+          narrow={narrow}
+          refreshTick={refreshTick}
+          onSelectTask={selectTaskById}
+          onSwitchToBasic={() => chooseViewMode("basic")}
+          onRefresh={refreshList}
+          onNewTask={canWriteList ? toggleComposer : undefined}
+          onToggleSidebar={onToggleSidebar}
+          composerSlot={composerElement}
+          detailPane={selectedId ? null : detailPlaceholderElement}
+          fallback={basicFallback}
+        />
+
+        {showDetailPane && selectedId && (
+          <div key="tasks-shared-detail" className="tasks-core-detail-host">
+            {detailPaneElement}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
