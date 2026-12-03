@@ -181,12 +181,30 @@ describe('MCP declaration enums (#9944)', { timeout: 15_000 }, () => {
   const taskTool = { name: rendered.name, description: rendered.description, inputSchema: rendered.input_schema }
   const catalogTool = { name: 'tool_catalog', inputSchema: { type: 'object' } }
 
-  it('projects the real task_review schema without its boolean enum and keeps boolean call arguments', async (t) => {
+  // Mirror agyInputSchema in ../mcp-proxy.mjs: an `enum` survives only when it is a non-empty array of non-empty
+  // strings; every boolean/integer/mixed/empty enum is stripped before agy sees the declaration (#9944). The real
+  // task_review golden exercises both kinds (evidence.ready is [true]; evidence.watch.exit_code is [0, 1]).
+  const stripNonStringEnums = (node) => {
+    if (Array.isArray(node)) return node.map(stripNonStringEnums)
+    if (node === null || typeof node !== 'object') return node
+    const out = {}
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'enum' && !(Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === 'string' && v.length > 0))) {
+        continue
+      }
+      out[key] = stripNonStringEnums(value)
+    }
+    return out
+  }
+
+  it('projects the real task_review schema without its boolean and integer enums and keeps boolean call arguments', async (t) => {
     assert.deepEqual(taskTool.inputSchema.properties.evidence.properties.ready.enum, [true])
+    assert.deepEqual(taskTool.inputSchema.properties.evidence.properties.watch.properties.exit_code.enum, [0, 1])
     const { call } = proxied(t, [taskTool])
     const listed = await call('tools/list', {})
-    const expected = structuredClone(taskTool)
-    delete expected.inputSchema.properties.evidence.properties.ready.enum
+    const expected = { ...taskTool, inputSchema: stripNonStringEnums(taskTool.inputSchema) }
+    assert.equal(expected.inputSchema.properties.evidence.properties.ready.enum, undefined)
+    assert.equal(expected.inputSchema.properties.evidence.properties.watch.properties.exit_code.enum, undefined)
     assert.deepEqual(listed.result.tools, [expected, listed.result.tools.at(-1)])
     assert.equal(listed.result.tools.at(-1).name, 'persona_call')
     for (const ready of [true, false]) {
