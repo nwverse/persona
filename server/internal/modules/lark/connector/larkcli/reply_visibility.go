@@ -54,13 +54,18 @@ func directChatType(chatType, chatMode string) (direct, known bool) {
 }
 
 func (c *Connector) replyChatExcludedLocked(chatID, chatType, chatMode string) bool {
-	if c.managedInboxVisibilityInvalid {
-		return true
+	enabled := c.managedInboxVisibilityInvalid || c.inboxExcludeDirectChats || c.managedInboxExcludeDirectChats ||
+		len(c.inboxExcludeChats) > 0 || len(c.managedInboxExcludeChats) > 0
+	if !enabled {
+		return false
 	}
 	chatID = strings.TrimSpace(chatID)
+	if c.managedInboxVisibilityInvalid || chatID == "" {
+		return true
+	}
 	_, listed := c.inboxExcludeChats[chatID]
 	_, managedListed := c.managedInboxExcludeChats[chatID]
-	if (listed || managedListed) && chatID != "" {
+	if listed || managedListed {
 		return true
 	}
 	if !c.inboxExcludeDirectChats && !c.managedInboxExcludeDirectChats {
@@ -128,7 +133,7 @@ func (c *Connector) filterReplyChats(page adapter.ChatList) adapter.ChatList {
 	if !c.replyVisibilityEnabled() {
 		return page
 	}
-	visible := page.Chats[:0]
+	visible := make([]adapter.Chat, 0, len(page.Chats))
 	for _, chat := range page.Chats {
 		if !c.replyChatExcluded(chat.ChatID, chat.ChatType, chat.ChatMode) {
 			visible = append(visible, chat)
@@ -137,6 +142,46 @@ func (c *Connector) filterReplyChats(page adapter.ChatList) adapter.ChatList {
 	page.Chats = visible
 	page.Total = len(visible)
 	return page
+}
+
+func (c *Connector) filterReplyMessages(page adapter.MessagePage) adapter.MessagePage {
+	if !c.replyVisibilityEnabled() {
+		return page
+	}
+	visible := make([]adapter.Message, 0, len(page.Messages))
+	for _, message := range page.Messages {
+		if !c.replyMessageExcluded(message) {
+			visible = append(visible, message)
+		}
+	}
+	page.Messages = visible
+	page.Total = len(visible)
+	return page
+}
+
+// filterReplySearch is the connector-side result boundary. The manager repeats it before model delivery. Disabled
+// controls preserve the provider's bytes; enabled controls accept only the normalized message/chat envelopes and drop
+// every row whose chat cannot be verified. Malformed results fail the whole call rather than leaking an unfiltered row.
+func (c *Connector) filterReplySearch(kind string, raw json.RawMessage) (string, error) {
+	if !c.replyVisibilityEnabled() {
+		return string(raw), nil
+	}
+	switch kind {
+	case "", "messages":
+		var page adapter.MessagePage
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return "", errors.New("lark-cli: cannot enforce chat visibility on malformed message search results")
+		}
+		return marshal(c.filterReplyMessages(page), nil)
+	case "chats":
+		var page adapter.ChatList
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return "", errors.New("lark-cli: cannot enforce chat visibility on malformed chat search results")
+		}
+		return marshal(c.filterReplyChats(page), nil)
+	default:
+		return string(raw), nil
+	}
 }
 
 // checkReplyChat vetoes a model/KB target before any message-body read. Explicit exclusions need no subprocess. The

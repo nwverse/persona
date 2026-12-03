@@ -1,0 +1,138 @@
+package larkcli
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
+)
+
+func TestReplyVisibilitySearchMessagesFailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  string
+		raw     string
+		blocked []string
+	}{
+		{
+			name:   "explicit chat and unknown owners",
+			config: `{"inbox_exclude_chats":["oc_excluded_group"]}`,
+			raw: `{"messages":[` +
+				`{"message_id":"om_visible","chat_id":"oc_visible_group","chat_name":"Visible Group","chat_type":"private","chat_mode":"group","content":{"text":"VISIBLE-BODY"}},` +
+				`{"message_id":"om_excluded_metadata","chat_id":"oc_excluded_group","chat_name":"EXCLUDED-TITLE","chat_type":"group","sender":{"name":"EXCLUDED-SENDER"},"message_app_link":"https://example.invalid/EXCLUDED-LINK","content":{"text":"EXCLUDED-BODY"}},` +
+				`{"message_id":"om_missing_owner","chat_name":"MISSING-OWNER-TITLE","chat_type":"group","content":{"text":"MISSING-OWNER-BODY"}},` +
+				`{"message_id":"om_blank_owner","chat_id":"  ","chat_name":"BLANK-OWNER-TITLE","chat_type":"group","content":{"text":"BLANK-OWNER-BODY"}}` +
+				`],"total":99,"has_more":true,"page_token":"next-page"}`,
+			blocked: []string{"oc_excluded_group", "om_excluded_metadata", "EXCLUDED-TITLE", "EXCLUDED-SENDER", "EXCLUDED-LINK", "EXCLUDED-BODY", "om_missing_owner", "MISSING-OWNER", "om_blank_owner", "BLANK-OWNER", `"total":99`},
+		},
+		{
+			name:   "direct and unknown chat types",
+			config: `{"inbox_exclude_direct_chats":true}`,
+			raw: `{"messages":[` +
+				`{"message_id":"om_visible","chat_id":"oc_visible_group","chat_name":"Visible Group","chat_type":"private","chat_mode":"group","content":{"text":"VISIBLE-BODY"}},` +
+				`{"message_id":"om_direct","chat_id":"oc_direct","chat_name":"DIRECT-TITLE","chat_type":"p2p","sender":{"name":"DIRECT-SENDER"},"content":{"text":"DIRECT-BODY"}},` +
+				`{"message_id":"om_unknown_type","chat_id":"oc_unknown_type","chat_name":"UNKNOWN-TYPE-TITLE","chat_type":"private","content":{"text":"UNKNOWN-TYPE-BODY"}},` +
+				`{"message_id":"om_unknown_owner","chat_name":"UNKNOWN-OWNER-TITLE","chat_type":"group","content":{"text":"UNKNOWN-OWNER-BODY"}}` +
+				`],"total":99}`,
+			blocked: []string{"oc_direct", "om_direct", "DIRECT-TITLE", "DIRECT-SENDER", "DIRECT-BODY", "oc_unknown_type", "om_unknown_type", "UNKNOWN-TYPE", "om_unknown_owner", "UNKNOWN-OWNER", `"total":99`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConnector(t, "success")
+			setReplyVisibility(t, c, tc.config)
+			out, err := c.filterReplySearch("messages", json.RawMessage(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, blocked := range tc.blocked {
+				if strings.Contains(out, blocked) {
+					t.Fatalf("filtered messages contain %q: %s", blocked, out)
+				}
+			}
+			if !strings.Contains(out, "VISIBLE-BODY") || !strings.Contains(out, "Visible Group") {
+				t.Fatalf("visible message was removed: %s", out)
+			}
+			var page adapter.MessagePage
+			if err := json.Unmarshal([]byte(out), &page); err != nil {
+				t.Fatal(err)
+			}
+			if len(page.Messages) != 1 || page.Total != 1 || page.Messages[0].MessageID != "om_visible" {
+				t.Fatalf("visible page = %+v", page)
+			}
+		})
+	}
+}
+
+func TestReplyVisibilitySearchChatsFailClosed(t *testing.T) {
+	raw := `{"chats":[` +
+		`{"chat_id":"oc_visible_group","name":"Visible Group","chat_type":"private","chat_mode":"group"},` +
+		`{"chat_id":"oc_excluded","name":"EXCLUDED-TITLE","description":"EXCLUDED-DESCRIPTION","owner_id":"EXCLUDED-OWNER","chat_type":"group"},` +
+		`{"chat_id":"oc_direct","name":"DIRECT-TITLE","chat_type":"p2p"},` +
+		`{"name":"MISSING-OWNER-TITLE","description":"MISSING-OWNER-DESCRIPTION","chat_type":"group"},` +
+		`{"chat_id":"oc_unknown_type","name":"UNKNOWN-TYPE-TITLE","chat_type":"private"}` +
+		`],"total":99}`
+
+	c := testConnector(t, "success")
+	setReplyVisibility(t, c, `{"inbox_exclude_chats":["oc_excluded"],"inbox_exclude_direct_chats":true}`)
+	out, err := c.filterReplySearch("chats", json.RawMessage(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blocked := range []string{"oc_excluded", "EXCLUDED-", "oc_direct", "DIRECT-", "MISSING-OWNER", "oc_unknown_type", "UNKNOWN-TYPE", `"total":99`} {
+		if strings.Contains(out, blocked) {
+			t.Fatalf("filtered chats contain %q: %s", blocked, out)
+		}
+	}
+	var page adapter.ChatList
+	if err := json.Unmarshal([]byte(out), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Chats) != 1 || page.Total != 1 || page.Chats[0].ChatID != "oc_visible_group" {
+		t.Fatalf("visible page = %+v", page)
+	}
+}
+
+func TestReplyVisibilitySearchCompatibilityAndMalformedResults(t *testing.T) {
+	raw := json.RawMessage("{\n  \"messages\": [{\"chat_id\":\"oc_direct\",\"chat_type\":\"p2p\",\"content\":{\"text\":\"UNCHANGED\"}}], \"total\": 7\n}")
+	c := testConnector(t, "success")
+	out, err := c.filterReplySearch("messages", raw)
+	if err != nil || out != string(raw) {
+		t.Fatalf("no-controls search changed provider bytes: %q, %v", out, err)
+	}
+
+	setReplyVisibility(t, c, `{"inbox_exclude_direct_chats":true}`)
+	out, err = c.filterReplySearch("docs", raw)
+	if err != nil || out != string(raw) {
+		t.Fatalf("non-chat search changed provider bytes: %q, %v", out, err)
+	}
+	for _, malformed := range []string{
+		`{"messages":[{"chat_id":7,"content":{"text":"MALFORMED-SECRET"}}],"total":1}`,
+		`[{"chat_id":"oc_direct","content":{"text":"MALFORMED-SECRET"}}]`,
+	} {
+		out, err = c.filterReplySearch("messages", json.RawMessage(malformed))
+		if err == nil || out != "" || strings.Contains(out+err.Error(), "MALFORMED-SECRET") {
+			t.Fatalf("malformed result did not fail closed: %q, %v", out, err)
+		}
+	}
+
+	out, err = c.filterReplySearch("messages", json.RawMessage(`{"messages":[],"total":50,"excluded_chat":{"name":"TOP-LEVEL-SECRET"}}`))
+	if err != nil || strings.Contains(out, "TOP-LEVEL-SECRET") || strings.Contains(out, `"total":50`) {
+		t.Fatalf("unknown result metadata survived filtering: %s, %v", out, err)
+	}
+}
+
+func TestReplyVisibilityAtMeProjectionKeepsGroupMode(t *testing.T) {
+	page := adapter.ChatListFromMessages([]adapter.Message{{
+		ChatID: "oc_private_group", ChatName: "Visible Group", ChatType: "private", ChatMode: "group",
+	}}, 10)
+	if len(page.Chats) != 1 || page.Chats[0].ChatMode != "group" {
+		t.Fatalf("chat projection lost positive group metadata: %+v", page)
+	}
+	c := testConnector(t, "success")
+	setReplyVisibility(t, c, `{"inbox_exclude_direct_chats":true}`)
+	filtered := c.filterReplyChats(page)
+	if len(filtered.Chats) != 1 || filtered.Total != 1 {
+		t.Fatalf("verified private group was removed from at_me results: %+v", filtered)
+	}
+}

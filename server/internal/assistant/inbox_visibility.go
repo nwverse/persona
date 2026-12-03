@@ -182,6 +182,41 @@ func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem
 	return true, nil
 }
 
+// inboxVisibilityTool classifies built-in Lark tools and resolves extension tools to their source. Result filtering
+// uses the same classification as the pre-dispatch veto so no connector-specific spelling bypasses either boundary.
+func (s *Service) inboxVisibilityTool(name string) (source, kind string, generic, known bool) {
+	switch name {
+	case "lark_messages":
+		return "lark", "messages", false, true
+	case "lark_search":
+		return "lark", "search", false, true
+	case "lark_chats":
+		return "lark", "chats", false, true
+	case "larkcli_messages":
+		return "larkcli", "messages", false, true
+	case "larkcli_search":
+		return "larkcli", "search", false, true
+	case "larkcli_chats":
+		return "larkcli", "chats", false, true
+	default:
+		resolve, ok := s.ext.(interface{ InboxVisibilitySource(string) (string, bool) })
+		if !ok {
+			return "", "", false, false
+		}
+		source, ok = resolve.InboxVisibilitySource(name)
+		if !ok || source == "" {
+			return "", "", false, false
+		}
+		switch {
+		case strings.HasSuffix(name, "_search"):
+			kind = "search"
+		case strings.HasSuffix(name, "_chats"):
+			kind = "chats"
+		}
+		return source, kind, true, true
+	}
+}
+
 // inboxVisibilityToolRefusal is the manager-side veto for an explicitly listed target or a read an older provider
 // cannot authorize. A provider declaring CapInboxVisibility performs the positive group-type preflight itself; without
 // that declaration the all-direct-chats switch fails closed instead of guessing from an unverifiable chat id.
@@ -189,31 +224,9 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 	if !s.isInboxModelCall(ctx, machine, session, origin) {
 		return proto.ToolResult{}, false
 	}
-	source, kind := "", ""
-	generic := false
-	switch name {
-	case "lark_messages":
-		source, kind = "lark", "messages"
-	case "lark_search":
-		source, kind = "lark", "search"
-	case "lark_chats":
-		source, kind = "lark", "chats"
-	case "larkcli_messages":
-		source, kind = "larkcli", "messages"
-	case "larkcli_search":
-		source, kind = "larkcli", "search"
-	case "larkcli_chats":
-		source, kind = "larkcli", "chats"
-	default:
-		resolve, ok := s.ext.(interface{ InboxVisibilitySource(string) (string, bool) })
-		if !ok {
-			return proto.ToolResult{}, false
-		}
-		source, ok = resolve.InboxVisibilitySource(name)
-		if !ok || source == "" {
-			return proto.ToolResult{}, false
-		}
-		generic = true
+	source, kind, generic, known := s.inboxVisibilityTool(name)
+	if !known {
+		return proto.ToolResult{}, false
 	}
 	denied := func() (proto.ToolResult, bool) {
 		return proto.TextResult("This chat is excluded from AI and knowledge-base reads.", true), true
@@ -232,25 +245,34 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 	}
 	preflight, ok := s.ext.(interface{ InboxVisibilityPreflight(string) bool })
 	providerChecks := ok && preflight.InboxVisibilityPreflight(name)
-	if generic {
-		// Arbitrary connector ids are supported by visibility.sources. A provider without the positive preflight
-		// capability cannot prove that its response omitted an excluded body, whatever its tool is named. A capable
-		// provider owns its source-specific argument schema; global search remains unavailable in either case.
-		if strings.HasSuffix(name, "_search") || !providerChecks {
-			return denied()
-		}
-		return proto.ToolResult{}, false
-	}
-	if kind == "search" {
-		// Result-level filtering cannot prove that a global search omitted an excluded body.
-		return denied()
-	}
 	var target struct {
 		ChatID string `json:"chat_id"`
 		Chat   string `json:"chat"`
 		FeedID string `json:"feed_id"`
 		Thread string `json:"thread"`
 		Filter string `json:"filter"`
+		Kind   string `json:"kind"`
+	}
+	if kind == "search" {
+		// The provider's existing capability declares source-side enforcement. The returned rows still pass through the
+		// manager's result filter; non-chat search kinds retain their previous conservative refusal.
+		if !providerChecks || len(args) == 0 || json.Unmarshal(args, &target) != nil {
+			return denied()
+		}
+		switch strings.TrimSpace(target.Kind) {
+		case "", "messages", "chats":
+			return proto.ToolResult{}, false
+		default:
+			return denied()
+		}
+	}
+	if generic {
+		// Arbitrary connector ids are supported by visibility.sources. A provider without the positive capability
+		// cannot prove that its response omitted an excluded body, whatever its tool is named.
+		if !providerChecks {
+			return denied()
+		}
+		return proto.ToolResult{}, false
 	}
 	if len(args) == 0 || json.Unmarshal(args, &target) != nil {
 		return denied()
@@ -265,9 +287,11 @@ func (s *Service) inboxVisibilityToolRefusal(ctx context.Context, machine, sessi
 			}
 			return proto.ToolResult{}, false
 		case "at_me":
-			// This mode is implemented by a body-returning message search on older providers. The current provider
-			// contract disables it whenever either visibility control is on.
-			return denied()
+			// Body-returning search is safe only with the provider declaration and the manager's post-result filter.
+			if !providerChecks {
+				return denied()
+			}
+			return proto.ToolResult{}, false
 		default:
 			if !providerChecks {
 				return denied()
