@@ -75,21 +75,19 @@ object PicoOsHooks {
                 else -> ResolvedIntentCommand.OpenAssistant
             }
         }
-        return when (intent.action) {
-            ACTION_OPEN_ASSISTANT -> ResolvedIntentCommand.OpenAssistant
-            ACTION_OPEN_AGENTS -> ResolvedIntentCommand.OpenAgents
-            ACTION_REVIEW_NEEDS_YOU -> ResolvedIntentCommand.ReviewNeedsYou
-            ACTION_OPEN_AGENT_WINDOW -> ResolvedIntentCommand.OpenAgentWindow(
-                machineId = intent.getStringExtra(EXTRA_MACHINE_ID),
-                sessionId = intent.getStringExtra(EXTRA_SESSION_ID),
-            )
-            ACTION_OPEN_REMOTE_SCREEN -> ResolvedIntentCommand.OpenRemoteScreen(
-                machineId = intent.getStringExtra(EXTRA_MACHINE_ID),
-            )
-            ACTION_START_QR_PAIRING -> ResolvedIntentCommand.StartQrPairing
-            ACTION_ENTER_DEMO -> ResolvedIntentCommand.EnterDemo
-            else -> null
-        }
+        return commandForAction(intent.action, intent.getStringExtra(EXTRA_MACHINE_ID), intent.getStringExtra(EXTRA_SESSION_ID))
+    }
+
+    /** The command an intent [action] with its [EXTRA_MACHINE_ID] / [EXTRA_SESSION_ID] extras asks for; null when unknown. */
+    fun commandForAction(action: String?, machineId: String?, sessionId: String?): ResolvedIntentCommand? = when (action) {
+        ACTION_OPEN_ASSISTANT -> ResolvedIntentCommand.OpenAssistant
+        ACTION_OPEN_AGENTS -> ResolvedIntentCommand.OpenAgents
+        ACTION_REVIEW_NEEDS_YOU -> ResolvedIntentCommand.ReviewNeedsYou
+        ACTION_OPEN_AGENT_WINDOW -> ResolvedIntentCommand.OpenAgentWindow(machineId = machineId, sessionId = sessionId)
+        ACTION_OPEN_REMOTE_SCREEN -> ResolvedIntentCommand.OpenRemoteScreen(machineId = machineId)
+        ACTION_START_QR_PAIRING -> ResolvedIntentCommand.StartQrPairing
+        ACTION_ENTER_DEMO -> ResolvedIntentCommand.EnterDemo
+        else -> null
     }
 
     fun openDetachedAgentWindow(context: Context, machineId: String, sessionId: String) {

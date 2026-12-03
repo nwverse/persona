@@ -1,5 +1,7 @@
 package persona.spacepro.remote
 
+import persona.core.contracts.api.ComputerOs
+
 /**
  * X11 keysyms (RFC 6143 §7.5.4) the hub's `/screen` page sends to the computer for the headset's Type bar and chord
  * buttons. Printable Latin-1 is itself, anything else is X11's Unicode keysym (0x01000000 + its code point): the same rule
@@ -13,6 +15,18 @@ object ScreenKeysyms {
 
     /** ⌘ on a Mac, as the Apple client sends it. */
     const val SUPER_L = 0xffeb
+
+    /** Ctrl: the copy / paste modifier on Linux and Windows, where Super opens the launcher instead. */
+    const val CONTROL_L = 0xffe3
+
+    /**
+     * The modifier the copy / paste buttons hold on [os]: Ctrl on Linux and Windows, ⌘ on a Mac. An unknown system gets
+     * ⌘, since Screen Sharing (the usual target) is a Mac's.
+     */
+    fun shortcutModifier(os: ComputerOs?): Int = when (os) {
+        ComputerOs.Linux, ComputerOs.Windows -> CONTROL_L
+        ComputerOs.Mac, null -> SUPER_L
+    }
 
     private const val UNICODE_BASE = 0x0100_0000
 

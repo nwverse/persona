@@ -23,6 +23,19 @@ class HubScreenPageTest {
     }
 
     @Test
+    fun reconnectChangesMoreThanTheFragment() {
+        fun url(reload: Int) = HubScreenPage.url("https://hub.example.com", "mac-1", "Studio Mac", "t", reload)
+        // The loaded page strips its fragment, leaving path + query in the address bar.
+        val afterFirstLoad = url(0).substringBefore('#')
+        assertEquals("https://hub.example.com/screen/mac-1", afterFirstLoad)
+        val reconnect = url(1)
+        assertTrue(reconnect.substringBefore('#') != afterFirstLoad)
+        assertEquals("https://hub.example.com/screen/mac-1?reload=1", reconnect.substringBefore('#'))
+        assertTrue(url(2).substringBefore('#') != reconnect.substringBefore('#'))
+        assertTrue(reconnect.substringAfter('#').startsWith("token=t&"))
+    }
+
+    @Test
     fun allowsHttpsAndPrivateHttpOnly() {
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
         assertTrue(HubScreenPage.isAllowedHubUrl("https://hub.example.com"))

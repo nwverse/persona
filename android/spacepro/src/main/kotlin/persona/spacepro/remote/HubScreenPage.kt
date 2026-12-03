@@ -15,18 +15,23 @@ object HubScreenPage {
      * Builds the hub-served `/screen/<machine-id>` URL with token kept strictly in the fragment.
      * Emits only the keys consumed and stripped by `web/src/modules/screen-share/screen.ts` (`token`, `name`, `embed`).
      * Interactive vs. view-only control is toggled live via `window.personaScreen?.setControl(...)`.
+     *
+     * [reload] above 0 (Reconnect) adds `?reload=<n>`: the loaded page strips its fragment from the address, so a URL
+     * that differed only by its fragment would be a same-document jump and never open a new connection.
      */
     fun url(
         hubBaseUrl: String,
         machineId: String,
         machineName: String,
         token: String,
+        reload: Int = 0,
     ): String {
         val base = hubBaseUrl.trim().trimEnd('/')
         val encodedMachine = encodePathSegment(machineId)
         val encodedName = URLEncoder.encode(machineName, StandardCharsets.UTF_8.name())
         val encodedToken = URLEncoder.encode(token, StandardCharsets.UTF_8.name())
-        return "$base/screen/$encodedMachine#token=$encodedToken&name=$encodedName&embed=1"
+        val query = if (reload > 0) "?reload=$reload" else ""
+        return "$base/screen/$encodedMachine$query#token=$encodedToken&name=$encodedName&embed=1"
     }
 
     /** Formats a URL's `"host:port"` origin key matching `HubPairingClient.systemTrustedOrigin`. */

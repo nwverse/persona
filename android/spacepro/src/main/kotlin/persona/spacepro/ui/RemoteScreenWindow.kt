@@ -113,7 +113,7 @@ fun RemoteScreenWindow(
         val modifiers = if (keysym == ScreenKeysyms.ESCAPE || keysym == ScreenKeysyms.TAB) {
             IntArray(0)
         } else {
-            intArrayOf(ScreenKeysyms.SUPER_L)
+            intArrayOf(ScreenKeysyms.shortcutModifier(target?.os))
         }
         page.evaluate(ScreenPageScripts.pressKey(keysym, modifiers)) { result ->
             keysNote = ScreenPageScripts.keysResult(result).takeIf { it != ScreenPageScripts.KeysResult.Sent }
@@ -222,6 +222,7 @@ fun RemoteScreenWindow(
                 onTypedChange = { typed = it },
                 onSend = sendTyped,
                 onChord = pressChord,
+                usesCtrl = target?.let { ScreenKeysyms.shortcutModifier(it.os) == ScreenKeysyms.CONTROL_L } ?: false,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = SpatialTokens.WindowContentInset),
             )
         }
@@ -304,12 +305,13 @@ fun RemoteScreenWindow(
                     }
 
                     PinPreflightState.Verified -> {
-                        val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
+                        val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer, reloadNonce) {
                             HubScreenPage.url(
                                 hubBaseUrl = hubUrl,
                                 machineId = target.machineId,
                                 machineName = target.machineName,
                                 token = bearer,
+                                reload = reloadNonce,
                             )
                         }
                         HubRemoteScreenWebView(
@@ -343,7 +345,8 @@ private fun phaseWordsRes(phase: ScreenPhase): Int? = when (phase) {
 
 /**
  * The Type bar: the headset's system keyboard types into a field here (it cannot reach a WebView canvas), and Send
- * hands the text to the page as keysyms followed by Return. The chord buttons are the Apple client's set.
+ * hands the text to the page as keysyms followed by Return. The chord buttons are the Apple client's set, with Ctrl in
+ * place of ⌘ on a Linux or Windows computer.
  */
 @Composable
 private fun RemoteScreenTypeBar(
@@ -353,6 +356,7 @@ private fun RemoteScreenTypeBar(
     onTypedChange: (String) -> Unit,
     onSend: () -> Unit,
     onChord: (Int) -> Unit,
+    usesCtrl: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
@@ -388,8 +392,10 @@ private fun RemoteScreenTypeBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
-            ChordButton(R.string.spacepro_remote_screen_key_cmd_c, keysReachPage) { onChord('c'.code) }
-            ChordButton(R.string.spacepro_remote_screen_key_cmd_v, keysReachPage) { onChord('v'.code) }
+            val copyLabel = if (usesCtrl) R.string.spacepro_remote_screen_key_ctrl_c else R.string.spacepro_remote_screen_key_cmd_c
+            val pasteLabel = if (usesCtrl) R.string.spacepro_remote_screen_key_ctrl_v else R.string.spacepro_remote_screen_key_cmd_v
+            ChordButton(copyLabel, keysReachPage) { onChord('c'.code) }
+            ChordButton(pasteLabel, keysReachPage) { onChord('v'.code) }
             ChordButton(R.string.spacepro_key_esc, keysReachPage) { onChord(ScreenKeysyms.ESCAPE) }
             ChordButton(R.string.spacepro_key_tab, keysReachPage) { onChord(ScreenKeysyms.TAB) }
             if (keysNote != null) {

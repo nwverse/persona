@@ -6,6 +6,7 @@ import persona.core.contracts.Item
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
+import persona.core.contracts.api.ComputerOs
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.parseTime
 import persona.spacepro.photo.PendingPhoto
@@ -83,6 +84,8 @@ data class RemoteScreenTarget(
     val viewOnly: Boolean = true,
     /** Where the hub's `/screen` page stands, as the page last said; [ScreenPhase.Unknown] until it says. */
     val phase: ScreenPhase = ScreenPhase.Unknown,
+    /** The computer's system as its node reported it; picks ⌘ or Ctrl for the copy / paste buttons. Null when unknown. */
+    val os: ComputerOs? = null,
 )
 
 data class TerminalSnapshot(
@@ -155,7 +158,10 @@ data class SpatialUiState(
     val pendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
     /** Photos of a message the hub has not answered yet; they keep the composer's photo slot until it does. */
     val sendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
-    /** A photo problem the notice strip explains in plain words; localized by the pane, cleared with the banner. */
+    /**
+     * A photo problem the notice strip explains in plain words; localized by the pane. The strip shows the banner first,
+     * so dismissing it clears only the banner; a new capture attempt or a captured photo clears this.
+     */
     val photoNotice: PhotoFailure? = null,
     val expandedToolGroups: Set<String> = emptySet(),
     val terminalSnapshots: Map<SessionKey, TerminalSnapshot> = emptyMap(),
@@ -167,6 +173,10 @@ data class SpatialUiState(
     val pendingPairLinkConfirmation: String? = null,
     val bannerNotice: String? = null,
 ) {
+    /** The state after the notice strip's dismiss: only the notice on screen goes ([bannerNotice] first, as the strip shows it). */
+    fun withShownNoticeDismissed(): SpatialUiState =
+        if (bannerNotice != null) copy(bannerNotice = null) else copy(photoNotice = null)
+
     /** Fallback active remote screen target when a detached window opens without an explicit bundle machine_id. */
     val remoteScreenTarget: RemoteScreenTarget?
         get() = RemoteScreenTargets.resolveUnbound(this)

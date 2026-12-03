@@ -15,15 +15,18 @@ import androidx.appfunctions.AppFunctionServiceEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import persona.spacepro.platform.LaunchActivity
+import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.WorkspaceMode
 
 /**
  * The result of a Persona navigation function.
  *
  * @property functionId The Persona entry function that ran, for example persona.open_assistant.
  * @property accepted True when Android received the request to show the destination. While Persona is in the
- *   background Android may still keep it from showing without saying so; false only when Android refused the start.
- * @property detail A short note: "requested" (the screen may not be showing yet), or "open Persona first" when Android
- *   refused to start Persona.
+ *   background Android may still keep it from showing without saying so; false when Android refused the start, or
+ *   when enterDemo was refused because Persona is connected to a hub.
+ * @property detail A short note: "requested" (the screen may not be showing yet), "open Persona first" when Android
+ *   refused to start Persona, or "connected to a hub…" when enterDemo was refused.
  */
 @AppFunctionSerializable(isDescribedByKDoc = true)
 data class HookResult(val functionId: String, val accepted: Boolean, val detail: String)
@@ -33,9 +36,9 @@ data class HookResult(val functionId: String, val accepted: Boolean, val detail:
  * `PersonaAppFunctionService` and the function XML from this class; identifiers are
  * `persona.spacepro.hooks.BasePersonaAppFunctionService#<method>`, so renaming a method is a public change.
  *
- * Every function only navigates: it starts `LaunchActivity` with the same intent action adb's `am start` uses, which
- * goes through [PicoOsHooks.resolveIntent] to the controller. Nothing here reads or changes data, and the service
- * never opens a spatial window itself. Function KDoc ships to callers as metadata, so it stays plain English.
+ * Every function starts `LaunchActivity` with the same intent action adb's `am start` uses ([AppFunctionDispatcher.launch]),
+ * which goes through [PicoOsHooks.resolveIntent] to the controller. All but enterDemo only navigate; enterDemo replaces
+ * the workspace, so it is refused while Persona is connected to a hub. The service never opens a spatial window itself. Function KDoc ships to callers as metadata, so it stays plain English.
  */
 @RequiresApi(36)
 @AppFunctionServiceEntryPoint(
@@ -77,33 +80,40 @@ abstract class BasePersonaAppFunctionService : AppFunctionService() {
     @AppFunctionDeclaration(isDescribedByKDoc = true)
     suspend fun startQrPairing(): HookResult = run("persona.start_qr_pairing")
 
-    /** Switches Persona to its local demo with sample data. Nothing is sent anywhere. */
+    /**
+     * Switches Persona to its local demo with sample data. Nothing is sent anywhere. Refused (accepted=false) while
+     * Persona is connected to the person's hub, since switching would disconnect it and drop the unsent draft and photos.
+     */
     @AppFunctionDeclaration(isDescribedByKDoc = true)
     suspend fun enterDemo(): HookResult = run("persona.enter_demo")
 
     private suspend fun run(functionId: String, machineId: String? = null, sessionId: String? = null): HookResult {
-        val outcome = AppFunctionDispatcher.resolve(functionId, machineId, sessionId)
-        if (outcome is AppFunctionDispatcher.Outcome.Rejected) {
-            val detail = AppFunctionDispatcher.result(outcome, shown = false).detail
-            when (outcome.reason) {
-                AppFunctionDispatcher.Reason.UnknownFunction -> throw AppFunctionFunctionNotFoundException(detail)
-                AppFunctionDispatcher.Reason.PartialAgentTarget -> throw AppFunctionInvalidArgumentException(detail)
+        val connected = SpatialAppController.shared.state.value.workspaceMode is WorkspaceMode.Live
+        val outcome = AppFunctionDispatcher.resolve(functionId, machineId, sessionId, connectedToHub = connected)
+        val dispatch = when (outcome) {
+            is AppFunctionDispatcher.Outcome.Dispatch -> outcome
+            is AppFunctionDispatcher.Outcome.Rejected -> {
+                val result = AppFunctionDispatcher.result(outcome, shown = false)
+                when (outcome.reason) {
+                    AppFunctionDispatcher.Reason.UnknownFunction -> throw AppFunctionFunctionNotFoundException(result.detail)
+                    AppFunctionDispatcher.Reason.PartialAgentTarget -> throw AppFunctionInvalidArgumentException(result.detail)
+                    AppFunctionDispatcher.Reason.ConnectedToHub -> return HookResult(result.functionId, result.accepted, result.detail)
+                }
             }
         }
-        val shown = withContext(Dispatchers.Main) { bringCockpitForward(this@BasePersonaAppFunctionService, functionId, machineId, sessionId) }
-        val result = AppFunctionDispatcher.result(outcome, shown)
+        val shown = withContext(Dispatchers.Main) { bringCockpitForward(this@BasePersonaAppFunctionService, dispatch) }
+        val result = AppFunctionDispatcher.result(dispatch, shown)
         return HookResult(result.functionId, result.accepted, result.detail)
     }
 }
 
-/** Starts `LaunchActivity` with the function's intent action; false when Android refuses the start. */
-private fun bringCockpitForward(context: Context, functionId: String, machineId: String?, sessionId: String?): Boolean {
-    val spec = PicoOsHooks.declaredFunctions.firstOrNull { it.id == functionId } ?: return false
+/** Starts `LaunchActivity` with the call's intent action and extras; false when Android refuses the start. */
+private fun bringCockpitForward(context: Context, dispatch: AppFunctionDispatcher.Outcome.Dispatch): Boolean {
+    val launch = AppFunctionDispatcher.launch(dispatch) ?: return false
     val intent = Intent(context, LaunchActivity::class.java)
-        .setAction(spec.action)
+        .setAction(launch.action)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    machineId?.takeIf { it.isNotBlank() }?.let { val _ = intent.putExtra(PicoOsHooks.EXTRA_MACHINE_ID, it) }
-    sessionId?.takeIf { it.isNotBlank() }?.let { val _ = intent.putExtra(PicoOsHooks.EXTRA_SESSION_ID, it) }
+    launch.extras.forEach { (key, value) -> val _ = intent.putExtra(key, value) }
     return try {
         context.startActivity(intent)
         true

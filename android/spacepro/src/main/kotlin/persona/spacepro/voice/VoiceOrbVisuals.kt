@@ -1,5 +1,8 @@
 package persona.spacepro.voice
 
+import androidx.compose.ui.graphics.toArgb
+import persona.spacepro.ui.SpatialAccents
+
 /** sRGB colour with 0..1 channels, kept SDK-agnostic so JVM tests never load PICO engine classes. */
 data class OrbColor(val r: Float, val g: Float, val b: Float, val a: Float = 1f) {
     /** Same hue with every colour channel multiplied by [factor] (alpha untouched), clamped to 0..1. */
@@ -7,7 +10,7 @@ data class OrbColor(val r: Float, val g: Float, val b: Float, val a: Float = 1f)
         OrbColor((r * factor).coerceIn(0f, 1f), (g * factor).coerceIn(0f, 1f), (b * factor).coerceIn(0f, 1f), a)
 
     companion object {
-        /** Opaque colour from a 0xRRGGBB literal. */
+        /** Opaque colour from a 0xRRGGBB value (an ARGB value's alpha is ignored). */
         fun rgb(hex: Int): OrbColor = OrbColor(
             r = ((hex shr 16) and 0xFF) / 255f,
             g = ((hex shr 8) and 0xFF) / 255f,
@@ -64,7 +67,7 @@ data class OrbVisual(
 
 /**
  * The look of the volumetric voice orb per state, as plain data. `VoiceOrbScene` turns it into engine entities on
- * the headset; keeping the table here lets the JVM tests pin it. Colours match `SpatialAccents`. Sizes are metres
+ * the headset; keeping the table here lets the JVM tests pin it. Colours come from `SpatialAccents`, drawn opaque. Sizes are metres
  * inside the `SpatialView` and still need tuning on a headset.
  */
 object VoiceOrbVisuals {
@@ -74,14 +77,14 @@ object VoiceOrbVisuals {
     /** Share of half the volume's smallest side the shell may fill, leaving room for the breathing scale. */
     private const val STAGE_FILL = 0.8f
 
-    private val Blue = OrbColor.rgb(0x60A5FA) // SpatialAccents.UnreadBlue
-    private val DeepBlue = OrbColor.rgb(0x3B82F6) // SpatialAccents.UserBubbleSurface without its alpha
-    private val Amber = OrbColor.rgb(0xF59E0B) // SpatialAccents.AttentionAmber
-    private val BrightAmber = OrbColor.rgb(0xFCD34D)
-    private val Green = OrbColor.rgb(0x34D399) // SpatialAccents.WorkingGreen
-    private val Red = OrbColor.rgb(0xEF4444) // SpatialAccents.DangerRed
-    private val Grey = OrbColor.rgb(0x9CA3AF)
-    private val AmberGrey = OrbColor.rgb(0xB8A27A)
+    private val Blue = OrbColor.rgb(SpatialAccents.UnreadBlue.toArgb())
+    private val DeepBlue = OrbColor.rgb(SpatialAccents.UserBlue.toArgb())
+    private val Amber = OrbColor.rgb(SpatialAccents.AttentionAmber.toArgb())
+    private val BrightAmber = OrbColor.rgb(SpatialAccents.HighlightAmber.toArgb())
+    private val Green = OrbColor.rgb(SpatialAccents.WorkingGreen.toArgb())
+    private val Red = OrbColor.rgb(SpatialAccents.DangerRed.toArgb())
+    private val Grey = OrbColor.rgb(SpatialAccents.UnavailableGrey.toArgb())
+    private val AmberGrey = OrbColor.rgb(SpatialAccents.UnavailableAmber.toArgb())
 
     /** Shell radius that fits a volume whose smallest side is [volumeMinSideMeters] (metres in, metres out). */
     fun shellRadius(volumeMinSideMeters: Float): Float =

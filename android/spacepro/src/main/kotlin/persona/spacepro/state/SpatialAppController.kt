@@ -204,8 +204,9 @@ class SpatialAppController(
         }
     }
 
+    /** Dismisses the strip on screen: the banner when there is one (a camera notice behind it stays), else the camera notice. */
     fun dismissBannerNotice() {
-        _state.update { it.copy(bannerNotice = null, photoNotice = null) }
+        _state.update(SpatialUiState::withShownNoticeDismissed)
     }
 
     fun selectAssistantSession(sessionKey: SessionKey) {
@@ -368,6 +369,7 @@ class SpatialAppController(
             demoMode = isDemo,
             viewOnly = existing?.viewOnly ?: true,
             phase = existing?.phase ?: ScreenPhase.Unknown,
+            os = RemoteScreenTargets.osOf(machine),
         )
         _state.update { current ->
             current.copy(
@@ -499,6 +501,7 @@ class SpatialAppController(
                     machineName = m.displayName,
                     demoMode = true,
                     viewOnly = true,
+                    os = RemoteScreenTargets.osOf(m),
                 )
             }
 
@@ -854,11 +857,15 @@ class SpatialAppController(
         if (PhotoSizingPolicy.roomFor(held, activeImageLimits()) <= 0) return null
         val photoId = "photo-${UUID.randomUUID()}"
         reducePhotos(sessionKey, PhotoEvent.CaptureStarted(photoId, "$photoId.jpg"))
+        // A new attempt replaces an earlier camera notice; a failure sets it again.
+        _state.update { it.copy(photoNotice = null) }
         return photoId
     }
 
     /** The camera wrote [file] for [photoId]: stage it as a JPEG and send it to the session's computer. */
     fun onPhotoCaptured(sessionKey: SessionKey, photoId: String, file: File) {
+        // The camera worked (for example after a Retry that allowed it): an earlier camera notice is no longer true.
+        _state.update { it.copy(photoNotice = null) }
         if (!reducePhotos(sessionKey, PhotoEvent.Captured(photoId, file.absolutePath))) {
             deleteFile(file)
             return

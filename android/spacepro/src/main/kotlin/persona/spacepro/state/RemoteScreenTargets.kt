@@ -1,6 +1,7 @@
 package persona.spacepro.state
 
 import persona.core.contracts.Machine
+import persona.core.contracts.api.ComputerOs
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.remote.ScreenPhase
 
@@ -34,8 +35,12 @@ object RemoteScreenTargets {
             systemTrusted = credentials.systemTrusted,
             demoMode = credentials.demoMode,
             viewOnly = true,
+            os = osOf(machine),
         )
     }
+
+    /** [machine]'s system from what its node reported (the list's `os`, else its system details). */
+    fun osOf(machine: Machine): ComputerOs? = ComputerOs.of(machine.os?.takeIf(String::isNotBlank) ?: machine.system?.os)
 
     /** Target for a window opened without a bound machine id: the active one, then any explicit one. */
     fun resolveUnbound(state: SpatialUiState): RemoteScreenTarget? =

@@ -109,6 +109,18 @@ object SpatialAccents {
     val TerminalPrompt = Color(0xFF38BDF8)
     val DangerRed = Color(0xFFEF4444)
     val DangerContainer = Color(0x33EF4444)
+
+    /** The user bubble's blue at full strength; the volumetric orb's idle shell. */
+    val UserBlue = Color(0xFF3B82F6)
+
+    /** A lighter amber the orb glows towards while it hears speech. */
+    val HighlightAmber = Color(0xFFFCD34D)
+
+    /** The orb when voice cannot work here (no hub). */
+    val UnavailableGrey = Color(0xFF9CA3AF)
+
+    /** The orb when voice is unavailable for another reason (no speech service, microphone refused). */
+    val UnavailableAmber = Color(0xFFB8A27A)
 }
 
 @Composable

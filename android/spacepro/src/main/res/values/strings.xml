@@ -153,6 +153,8 @@
     <string name="spacepro_remote_screen_phase_blocked">Not available</string>
     <string name="spacepro_remote_screen_key_cmd_c" translatable="false">⌘C</string>
     <string name="spacepro_remote_screen_key_cmd_v" translatable="false">⌘V</string>
+    <string name="spacepro_remote_screen_key_ctrl_c" translatable="false">Ctrl+C</string>
+    <string name="spacepro_remote_screen_key_ctrl_v" translatable="false">Ctrl+V</string>
     <string name="spacepro_attach_photo">Take photo</string>
     <string name="spacepro_photo_capturing">Opening camera…</string>
     <string name="spacepro_photo_uploading">Sending photo to your computer…</string>

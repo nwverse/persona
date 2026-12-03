@@ -27,6 +27,7 @@ import java.io.File
 class PhotoCaptureActivity : Activity() {
     private var captureFile: File? = null
     private var reported = false
+    private var rationaleBeforeAsking = false
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(SpatialLocale.wrapContext(newBase))
@@ -41,13 +42,17 @@ class PhotoCaptureActivity : Activity() {
             return
         }
         savedInstanceState?.getString(STATE_CAPTURE_PATH)?.let { captureFile = File(it) }
+        rationaleBeforeAsking = savedInstanceState?.getBoolean(STATE_RATIONALE_BEFORE) ?: false
         if (savedInstanceState != null) return
         when {
             !packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) -> report(PhotoFailure.NoCamera)
             captureIntent().resolveActivity(packageManager) == null -> report(PhotoFailure.NoCameraApp)
             // The app declares CAMERA (QR pairing), so Android refuses to hand the capture intent over until it is granted.
-            checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ->
+            checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED -> {
+                // Read before asking: afterwards a refusal in a real prompt looks the same as "Don't ask again".
+                rationaleBeforeAsking = shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
                 requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_PERMISSION)
+            }
             else -> startCapture()
         }
     }
@@ -55,6 +60,7 @@ class PhotoCaptureActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         captureFile?.let { outState.putString(STATE_CAPTURE_PATH, it.absolutePath) }
+        outState.putBoolean(STATE_RATIONALE_BEFORE, rationaleBeforeAsking)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -65,9 +71,14 @@ class PhotoCaptureActivity : Activity() {
             return
         }
         // "Don't ask again": Android answers at once without a prompt. Only a retry the user asked for opens the
-        // app's settings page, so a refusal never turns into a loop of prompts.
-        val blocked = !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
-        if (blocked && intent.getBooleanExtra(EXTRA_OPEN_SETTINGS_IF_BLOCKED, false)) openAppSettings()
+        // app's settings page, and only when access was blocked before this request, never right after a refusal.
+        val opensSettings = CameraPermissionPolicy.opensSettings(
+            retryAskedForSettings = intent.getBooleanExtra(EXTRA_OPEN_SETTINGS_IF_BLOCKED, false),
+            rationaleBeforeAsking = rationaleBeforeAsking,
+            rationaleAfterAnswer = shouldShowRequestPermissionRationale(Manifest.permission.CAMERA),
+            answered = grantResults.isNotEmpty(),
+        )
+        if (opensSettings) openAppSettings()
         report(PhotoFailure.PermissionDenied)
     }
 
@@ -180,6 +191,7 @@ class PhotoCaptureActivity : Activity() {
         private const val EXTRA_PHOTO_ID = "photo_id"
         private const val EXTRA_OPEN_SETTINGS_IF_BLOCKED = "open_settings_if_blocked"
         private const val STATE_CAPTURE_PATH = "capture_path"
+        private const val STATE_RATIONALE_BEFORE = "rationale_before"
 
         /** Under `cacheDir`; must match `res/xml/spacepro_file_paths.xml`. */
         const val CAPTURE_DIRECTORY = "photo-captures"

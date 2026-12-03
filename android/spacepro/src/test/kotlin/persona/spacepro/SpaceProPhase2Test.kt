@@ -18,8 +18,10 @@ import persona.core.contracts.HubScope
 import persona.core.contracts.ImageLimits
 import persona.core.contracts.Machine
 import persona.core.contracts.MachineComputer
+import persona.core.contracts.MachineSystem
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatComposerService
+import persona.core.contracts.api.ComputerOs
 import persona.core.contracts.api.ComposerDelivery
 import persona.core.contracts.api.ComposerOperationException
 import persona.core.contracts.api.MessageRequest
@@ -28,6 +30,7 @@ import persona.core.contracts.api.MessageTransportResult
 import persona.core.domain.messageText
 import persona.spacepro.hooks.AppFunctionDispatcher
 import persona.spacepro.hooks.PicoOsHooks
+import persona.spacepro.photo.CameraPermissionPolicy
 import persona.spacepro.photo.PendingPhoto
 import persona.spacepro.photo.PhotoAttachmentReducer
 import persona.spacepro.photo.PhotoEvent
@@ -48,6 +51,7 @@ import persona.spacepro.state.RemoteScreenTargets
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.WorkspaceMode
+import persona.spacepro.ui.SpatialAccents
 import persona.spacepro.voice.OrbColor
 import persona.spacepro.voice.OrbRepeat
 import persona.spacepro.voice.OrbTargetKind
@@ -182,6 +186,25 @@ class SpaceProPhase2Test {
         assertEquals(loud, VoiceOrbVisuals.of(state, level = 5f))
         assertEquals(calm, VoiceOrbVisuals.of(state, level = -1f))
         assertEquals(VoiceOrbVisuals.of(VoiceOrbState.Idle, 0f), VoiceOrbVisuals.of(VoiceOrbState.Idle, 1f))
+    }
+
+    @Test
+    fun orbColoursComeFromTheSpatialAccents() {
+        val tokens = listOf(
+            SpatialAccents.UnreadBlue, SpatialAccents.UserBlue, SpatialAccents.AttentionAmber, SpatialAccents.HighlightAmber,
+            SpatialAccents.WorkingGreen, SpatialAccents.DangerRed, SpatialAccents.UnavailableGrey, SpatialAccents.UnavailableAmber,
+        ).map { OrbColor(it.red, it.green, it.blue) }.toSet()
+        for (state in allOrbStates) {
+            val visual = VoiceOrbVisuals.of(state)
+            assertTrue("core of $state", visual.coreColor in tokens)
+            assertTrue("shell of $state", visual.shellColor in tokens)
+        }
+        assertEquals(OrbColor(SpatialAccents.UnreadBlue.red, SpatialAccents.UnreadBlue.green, SpatialAccents.UnreadBlue.blue),
+            VoiceOrbVisuals.of(VoiceOrbState.Idle).coreColor)
+        assertEquals(
+            OrbColor(SpatialAccents.UnavailableGrey.red, SpatialAccents.UnavailableGrey.green, SpatialAccents.UnavailableGrey.blue),
+            VoiceOrbVisuals.of(VoiceOrbState.Unavailable(VoiceOrbState.Reason.NotConnected)).coreColor,
+        )
     }
 
     @Test
@@ -496,6 +519,52 @@ class SpaceProPhase2Test {
     }
 
     @Test
+    fun aRefusedCameraPromptNeverOpensSettings() {
+        fun opens(retry: Boolean = true, before: Boolean, after: Boolean, answered: Boolean = true) =
+            CameraPermissionPolicy.opensSettings(retry, before, after, answered)
+        // Already blocked: Android answered without a prompt, and the person asked to retry.
+        assertTrue(opens(before = false, after = false))
+        assertFalse("not without a retry", opens(retry = false, before = false, after = false))
+        // A second refusal in a real prompt flips the rationale to false only afterwards.
+        assertFalse(opens(before = true, after = false))
+        assertFalse(opens(before = true, after = true))
+        // A first refusal (never asked before) leaves the rationale true.
+        assertFalse(opens(before = false, after = true))
+        // A dismissed prompt comes back with no result.
+        assertFalse(opens(before = false, after = false, answered = false))
+    }
+
+    @Test
+    fun aCameraNoticeGoesOnceAPhotoIsTakenAndADismissClearsOnlyWhatIsShown() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        controller.photoStager = { _, _ -> error("not staged in this test") }
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), FakeComposer { remotePath })
+        val denied = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.onPhotoCaptureFailed(photoSession, denied, PhotoFailure.PermissionDenied)
+        assertEquals(PhotoFailure.PermissionDenied, controller.state.value.photoNotice)
+
+        // The camera was allowed and the next shot came back: "camera access is off" is no longer true.
+        controller.onPhotoCaptured(photoSession, denied, File("build/photo-test/missing-capture.jpg"))
+        assertNull(controller.state.value.photoNotice)
+
+        controller.removePendingPhoto(photoSession, denied)
+        val missing = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.onPhotoCaptureFailed(photoSession, missing, PhotoFailure.NoCameraApp)
+        controller.removePendingPhoto(photoSession, missing)
+        assertEquals(PhotoFailure.NoCameraApp, controller.state.value.photoNotice)
+        // A new attempt replaces the old notice.
+        assertTrue(controller.beginPhotoCapture(photoSession) != null)
+        assertNull(controller.state.value.photoNotice)
+
+        // The strip shows the banner first; dismissing it keeps the camera notice behind it for the next look.
+        val both = SpatialUiState(bannerNotice = "hub said no", photoNotice = PhotoFailure.NoCamera)
+        val afterBanner = both.withShownNoticeDismissed()
+        assertNull(afterBanner.bannerNotice)
+        assertEquals(PhotoFailure.NoCamera, afterBanner.photoNotice)
+        assertNull(afterBanner.withShownNoticeDismissed().photoNotice)
+    }
+
+    @Test
     fun aVoiceOrChipPromptGoesAloneAndLeavesTheComposerAlone() = runTest {
         val controller = SpatialAppController(backgroundScope)
         val transport = FakeTransport()
@@ -621,6 +690,22 @@ class SpaceProPhase2Test {
     // endregion
 
     // region screen
+
+    @Test
+    fun copyAndPasteHoldCtrlOnLinuxAndWindows() {
+        assertEquals(ScreenKeysyms.SUPER_L, ScreenKeysyms.shortcutModifier(ComputerOs.Mac))
+        assertEquals(ScreenKeysyms.SUPER_L, ScreenKeysyms.shortcutModifier(null))
+        assertEquals(ScreenKeysyms.CONTROL_L, ScreenKeysyms.shortcutModifier(ComputerOs.Linux))
+        assertEquals(ScreenKeysyms.CONTROL_L, ScreenKeysyms.shortcutModifier(ComputerOs.Windows))
+        assertEquals(ComputerOs.Mac, RemoteScreenTargets.osOf(Machine(id = "m", os = "darwin")))
+        assertEquals(ComputerOs.Linux, RemoteScreenTargets.osOf(Machine(id = "l", os = "", system = MachineSystem(os = "linux"))))
+        assertNull(RemoteScreenTargets.osOf(Machine(id = "u")))
+        val state = SpatialUiState(
+            remoteScreenCredentials = RemoteScreenCredentials(hubUrl = "https://hub.example.com"),
+            machines = listOf(Machine(id = "box", os = "windows")),
+        )
+        assertEquals(ComputerOs.Windows, RemoteScreenTargets.resolve(state, "box")?.os)
+    }
 
     @Test
     fun keysymsFollowThePagesRule() {
@@ -792,6 +877,45 @@ class SpaceProPhase2Test {
             val outcome = AppFunctionDispatcher.resolve(id, machineId = "mac-a", sessionId = "s1")
             assertEquals(AppFunctionDispatcher.Outcome.Dispatch(id, command), outcome)
         }
+    }
+
+    @Test
+    fun appFunctionLaunchCarriesTheSameCommandThroughTheIntent() {
+        // What the service starts LaunchActivity with must read back, through the intent path, as the resolved command.
+        for (spec in PicoOsHooks.declaredFunctions) {
+            for ((machine, session) in listOf("mac-a" to "s1", null to null, "mac-a" to null)) {
+                val outcome = AppFunctionDispatcher.resolve(spec.id, machine, session)
+                if (outcome !is AppFunctionDispatcher.Outcome.Dispatch) continue
+                val launch = requireNotNull(AppFunctionDispatcher.launch(outcome))
+                assertEquals(spec.action, launch.action)
+                assertEquals(
+                    spec.id,
+                    outcome.command,
+                    PicoOsHooks.commandForAction(
+                        launch.action,
+                        launch.extras[PicoOsHooks.EXTRA_MACHINE_ID],
+                        launch.extras[PicoOsHooks.EXTRA_SESSION_ID],
+                    ),
+                )
+            }
+        }
+        assertNull(PicoOsHooks.commandForAction("persona.spacepro.ACTION_UNKNOWN", null, null))
+    }
+
+    @Test
+    fun appFunctionEnterDemoIsRefusedWhileConnected() {
+        val id = "persona.enter_demo"
+        val refused = AppFunctionDispatcher.resolve(id, connectedToHub = true)
+        assertEquals(AppFunctionDispatcher.Outcome.Rejected(id, AppFunctionDispatcher.Reason.ConnectedToHub), refused)
+        val result = AppFunctionDispatcher.result(refused, shown = true)
+        assertFalse(result.accepted)
+        assertEquals(AppFunctionDispatcher.DETAIL_CONNECTED, result.detail)
+        assertEquals(
+            AppFunctionDispatcher.Outcome.Dispatch(id, PicoOsHooks.ResolvedIntentCommand.EnterDemo),
+            AppFunctionDispatcher.resolve(id, connectedToHub = false),
+        )
+        // Navigation is never refused for being connected.
+        assertTrue(AppFunctionDispatcher.resolve("persona.open_agents", connectedToHub = true) is AppFunctionDispatcher.Outcome.Dispatch)
     }
 
     @Test
