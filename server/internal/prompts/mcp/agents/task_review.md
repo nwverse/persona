@@ -109,7 +109,7 @@ Other supervisors' non-main reviewers: accept/cancel only; send gaps via agent_s
     "why_owner": {
       "type": "string",
       "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
-      "description": "needs_user (req): irreversible (delete/prod/spend), visible_to_others (external msg/comment/review), priority (whether/order), acceptance (visual), only_owner_knows (private fact); else decide yourself"
+      "description": "needs_user required: irreversible (delete/prod/spend), visible_to_others (external), priority, acceptance (visual), only_owner_knows (private fact); otherwise decide yourself"
     },
     "options": {
       "type": "array",
@@ -186,22 +186,36 @@ Other supervisors' non-main reviewers: accept/cancel only; send gaps via agent_s
       "properties": {
         "kind": {
           "type": "string",
-          "enum": ["person_reply", "merge_review", "external_event", "date"],
+          "enum": ["person_reply", "merge_review", "external_event", "date", "watch"],
           "description": "External wait kind"
         },
         "target": {"type": "string", "maxLength": 200, "description": "Person or external object"},
         "wake": {"type": "string", "maxLength": 600, "description": "Observable change ending wait"},
         "next_actor": {"type": "string", "enum": ["external", "owner"], "description": "external: third party/system/time, no prior owner step; owner: use needs_user"},
-        "url": {"type": "string", "maxLength": 2000, "description": "Req for merge_review (ready PR/MR); external_event unless deploy_contains"},
-        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event only: worker pending owner request ID from agents_list"},
+        "url": {"type": "string", "maxLength": 2000, "description": "merge_review ready PR/MR; external_event unless deploy_contains"},
+        "interaction_id": {"type": "string", "maxLength": 200, "description": "external_event: worker pending request ID (agents_list)"},
         "pr_event": {
           "type": "string",
           "enum": ["merged", "terminal", "terminal_or_review"],
           "description": "GitHub PR: merged, or external_event terminal/terminal_or_review"
         },
+        "watch": {
+          "type": "object",
+          "required": ["machine", "command", "trigger"],
+          "properties": {
+            "machine": {"type": "string"},
+            "command": {"type": "string", "maxLength": 4096},
+            "interval_s": {"type": "integer", "minimum": 60, "default": 300},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+            "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
+            "exit_code": {"type": "integer", "enum": [0, 1]},
+            "match": {"type": "string", "maxLength": 2048}
+          },
+          "description": "watch only: changed starts with baseline; match is literal; hit requests review"
+        },
         "deploy_contains": {
           "type": "object",
-          "description": "external_event only (replaces url): wakes when serving build contains commit",
+          "description": "external_event: replaces url; serving build contains commit",
           "required": ["environment", "repository", "commit"],
           "properties": {
             "environment": {"type": "string", "enum": ["local_hub"]},
