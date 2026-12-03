@@ -95,6 +95,9 @@ const STATE_COUNT_KEYS: string[] = ['needs_you', 'error', 'working', 'unread', '
 /** Groups Collapse All leaves open (DESIGN_SYSTEM 3.4). */
 const STAYS_OPEN: string[] = [NEEDS_GROUP];
 
+/** A section By To-do or By Direction draws, as Collapse All / Expand All see it. */
+export interface FoldableSection { key: string; folded: boolean; }
+
 function segment(value: string): string { return encodeURIComponent(value); }
 function rowSession(row: ResourceRow): string { return row.session || Wire.text(row.data(), 'session_id') || row.id; }
 function rowMachine(row: ResourceRow): string { return row.machine || Wire.text(row.data(), 'machine_id'); }
@@ -1010,9 +1013,15 @@ export class AgentWorkspace {
     };
   }
 
-  /** Collapse All / Expand All (iOS AgentsMenus): what each would change, so a button with nothing to do is off. */
-  canFoldAll(fold: boolean): boolean {
-    if (this.search.trim()) return false;
+  /**
+   * Collapse All / Expand All (iOS AgentsMenus): what each would change, so a button with nothing to do is off. By To-do
+   * and By Direction fold the sections the page draws (iOS passes their keys too); Recently Used has nothing to fold.
+   */
+  canFoldAll(fold: boolean, sections: FoldableSection[] = []): boolean {
+    if (this.search.trim() || this.groupingMode === 'recent') return false;
+    if (this.foldsTaskSections()) {
+      return sections.some((section: FoldableSection) => this.groupingFolded(section.key, section.folded) !== fold);
+    }
     return this.groups.some((group: AgentWorkspaceGroup) => !STAYS_OPEN.includes(group.id) &&
       (fold ? !group.folded : group.folded && group.parent !== 'quiet'));
   }
@@ -1021,8 +1030,15 @@ export class AgentWorkspace {
    * Every group by the core's fold rules (Idle folds by default); Collapse All folds quiet spaces too, as iOS. Needs you,
    * the section and By Status's group, stays open, so a session that needs the owner shows without opening anything.
    */
-  foldAll(fold: boolean): void {
-    if (!this.canFoldAll(fold)) return;
+  foldAll(fold: boolean, sections: FoldableSection[] = []): void {
+    if (!this.canFoldAll(fold, sections)) return;
+    if (this.foldsTaskSections()) {
+      const keys = new Set<string>(sections.map((section: FoldableSection) => section.key));
+      this.folded = this.folded.filter((entry: string) => !keys.has(entry.startsWith('!') ? entry.slice(1) : entry))
+        .concat(sections.map((section: FoldableSection) => fold ? section.key : '!' + section.key));
+      this.saveViewLater();
+      return;
+    }
     if (fold) {
       const next = this.folded.filter((id: string) => id !== '!state/idle');
       this.groups.forEach((group: AgentWorkspaceGroup) => {
@@ -1034,6 +1050,8 @@ export class AgentWorkspace {
     }
     this.releaseFreeze(); this.rebuild(); this.refreezeAfterFilter(); this.saveViewLater();
   }
+
+  private foldsTaskSections(): boolean { return this.groupingMode === 'todo' || this.groupingMode === 'direction'; }
 
   machineIdentity(row: ResourceRow): string { return JSON.stringify([row.group || this.client?.profile.id || '', row.manager, row.kind === 'machine' ? row.id : rowMachine(row)]); }
 

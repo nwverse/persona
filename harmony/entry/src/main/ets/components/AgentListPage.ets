@@ -644,8 +644,8 @@ export struct AgentListPage {
   private toggleFamilyRow(row: ResourceRow): void { Haptics.tap(); this.workspace.toggleFamily(row); }
   private toggleIdle(id: string): void { Haptics.tap(); if (id === 'state/idle') this.workspace.toggleFold(id); else this.workspace.toggleIdleRows(id); }
   private foldAll(fold: boolean): void {
-    if (!this.workspace.canFoldAll(fold)) return;
-    Haptics.tap(); this.workspace.foldAll(fold); this.filterSheetOpen = false;
+    if (!this.workspace.canFoldAll(fold, this.taskSections)) return;
+    Haptics.tap(); this.workspace.foldAll(fold, this.taskSections); this.filterSheetOpen = false;
   }
 
   /** Interrupt from the row menu (iOS), no confirmation: the turn stops and the session waits for the next message. */
@@ -1098,7 +1098,7 @@ export struct AgentListPage {
   @Builder foldAllButton(fold: boolean, stacked: boolean) {
     Button(tr(fold ? 'agent_collapse_all' : 'agent_expand_all')).attributeModifier(ButtonStyles.secondary)
       .width(stacked ? '100%' : 'auto').layoutWeight(stacked ? 0 : 1)
-      .enabled(this.workspace.canFoldAll(fold)).onClick(() => this.foldAll(fold)).id(fold ? 'agents.collapse_all' : 'agents.expand_all')
+      .enabled(this.workspace.canFoldAll(fold, this.taskSections)).onClick(() => this.foldAll(fold)).id(fold ? 'agents.collapse_all' : 'agents.expand_all')
   }
 
   @Builder filterSheet() {

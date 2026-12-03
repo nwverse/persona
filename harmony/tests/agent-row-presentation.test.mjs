@@ -489,6 +489,7 @@ test('list actions tap on folds and filters, Interrupt taps once it is sent, and
   let interruptResult = true, markResult = 2, canFold = true;
   const authorized = new Set(['a', 'b']);
   page.filterSheetOpen = true;
+  page.taskSections = [];
   page.workspace = {
     quickFilter: 'all', unread: ['a', 'b'],
     toggleFold: (id) => calls.push('fold ' + id), toggleFamily: (row) => calls.push('family ' + row.id), toggleIdleRows: (id) => calls.push('idle ' + id),
@@ -541,7 +542,7 @@ test('Interrupt, Mark all as read and Collapse / Expand all sit where iOS puts t
   const sheet = source.slice(source.indexOf('  @Builder filterSheet('), source.indexOf('  private isRowSelected('));
   assert.ok(sheet.includes('this.foldAllButton(true, false); this.foldAllButton(false, false)'));
   assert.ok(sheet.includes('this.environment.fontScale >= 1.5'), 'stacked with large text');
-  assert.ok(source.includes('.enabled(this.workspace.canFoldAll(fold))'));
+  assert.ok(source.includes('.enabled(this.workspace.canFoldAll(fold, this.taskSections))'));
   const haptics = readFileSync(new URL('../entry/src/main/ets/platform/Haptics.ets', import.meta.url), 'utf8');
   assert.ok(haptics.includes("EFFECT_SOFT, 'touch'"), 'the phone touch-vibration setting governs it');
   assert.ok(haptics.includes('EFFECT_NOTICE_SUCCESS'));

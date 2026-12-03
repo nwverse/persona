@@ -1455,3 +1455,26 @@ test('the quick filter chips leave out a muted row that is unread or working, as
   workspace.setSearch('Agent first');
   assert.equal(workspace.counts.unread, 1);
 });
+
+test('Collapse all and Expand all fold the To-do and Direction sections and stay off in Recently Used', async () => {
+  const { workspace } = await opened({ sessions: [agent('w1'), agent('i1', { state: 'idle', status: 'idle' })], machines: [machine('m1')] });
+  workspace.supportsTodos = true;
+  workspace.setGroupingMode('recent');
+  assert.equal(workspace.groupingMode, 'recent');
+  assert.deepEqual([workspace.canFoldAll(true), workspace.canFoldAll(false)], [false, false], 'nothing in Recently Used folds');
+
+  workspace.setGroupingMode('todo');
+  assert.equal(workspace.groupingMode, 'todo');
+  const sections = [{ key: 'todo/a', folded: false }, { key: 'todo/b', folded: true }];
+  assert.deepEqual([workspace.canFoldAll(true, sections), workspace.canFoldAll(false, sections)], [true, true]);
+  workspace.foldAll(true, sections);
+  assert.deepEqual(sections.map((section) => workspace.groupingFolded(section.key, section.folded)), [true, true]);
+  assert.equal(workspace.canFoldAll(true, sections), false, 'everything is folded');
+  workspace.foldAll(false, sections);
+  assert.deepEqual(sections.map((section) => workspace.groupingFolded(section.key, section.folded)), [false, false],
+    'Expand all opens a section folded by default too');
+  assert.equal(workspace.canFoldAll(false, sections), false);
+  assert.equal(workspace.folded.filter((entry) => entry.includes('todo/')).length, 2, 'one entry per section');
+  workspace.setSearch('w');
+  assert.equal(workspace.canFoldAll(true, sections), false, 'not during search');
+});
