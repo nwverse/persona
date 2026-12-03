@@ -13,8 +13,8 @@ import { Icon } from "../../../ui/icons";
 import { DictationWave } from "../../../views/chat/DictationWave";
 import { durationLabel } from "../recording-view";
 import {
-  bookmark, clearRecording, dismissFinishing, finishingMeetings, finishKeptMeetings, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording,
-  type Finishing, type MeetingSource, type Recording,
+  bookmark, clearRecording, desktopMeetingTranscriptionSupported, dismissFinishing, finishingMeetings, finishKeptMeetings, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording,
+  type Finishing, type MeetingSource, type MeetingTranscriptionMode, type Recording,
 } from "./recorder";
 import { liveClock, sourceSupport, sourceWords } from "./meeting-parts";
 import { ElsewhereConfirm, ElsewhereRows, useRecordingsElsewhere, type RecordingNow } from "./Elsewhere";
@@ -22,10 +22,13 @@ import { LiveAsk, useJustMeOn } from "./LiveAsk";
 import { PhotoButton, PhotoStrip, usePhotosOn } from "./LivePhotos";
 
 const SOURCE_KEY = "persona.meetings.source";
+const TRANSCRIBE_KEY = "persona.meetings.transcribe";
 const CONSENT_KEY = "persona.meetings.consented";
 const SOURCES: MeetingSource[] = ["mic", "tab", "screen"];
 /** The start refusals the page words itself; any other code (a hub problem it names) reads as "could not start". */
-const WORDED_FAILURES = new Set(["not_allowed", "no_audio", "not_hub", "unavailable", "upload"]);
+const WORDED_FAILURES = new Set([
+  "not_allowed", "speech_denied", "audio_capture", "model_unavailable", "no_audio", "not_hub", "unavailable", "upload", "failed",
+]);
 
 export function useRecording(): Recording | null {
   return useSyncExternalStore(subscribeRecording, recording, recording);
@@ -34,6 +37,13 @@ export function useRecording(): Recording | null {
 function storedSource(): MeetingSource {
   const v = localStorage.getItem(SOURCE_KEY);
   return v === "tab" || v === "screen" ? v : "mic";
+}
+
+function storedTranscribeMode(deviceSupported: boolean): MeetingTranscriptionMode {
+  if (!deviceSupported) return "hub";
+  const v = localStorage.getItem(TRANSCRIBE_KEY);
+  if (v === "hub" || v === "device") return v;
+  return "device";
 }
 
 export function MeetingsPage() {
@@ -89,12 +99,15 @@ function FinishingRow({ f }: { f: Finishing }) {
 }
 
 function QuickStart({ failed, others }: { failed: string | null; others: RecordingNow[] }) {
+  const deviceSupported = desktopMeetingTranscriptionSupported();
   const [elsewhere, setElsewhere] = useState<RecordingNow | null>(null);
   const [title, setTitle] = useState("");
   const [source, setSource] = useState<MeetingSource>(storedSource);
+  const [mode, setMode] = useState<MeetingTranscriptionMode>(() => storedTranscribeMode(deviceSupported));
   const [asking, setAsking] = useState(false);
   const [ready, setReady] = useState<boolean | null>(null);
   const menu = useMenu();
+  const transcribeMenu = useMenu();
   useEffect(() => {
     let live = true;
     api<{ meeting_transcription_ready?: boolean }>("/assistant").then(
@@ -105,22 +118,60 @@ function QuickStart({ failed, others }: { failed: string | null; others: Recordi
       live = false;
     };
   }, []);
+  const effectiveMode: MeetingTranscriptionMode = deviceSupported ? mode : "hub";
   const support = sourceSupport();
+  const effectiveSource: MeetingSource = effectiveMode === "device" ? "mic" : (support.ok[source] ? source : "mic");
   const start = () => {
     clearRecording();
-    void startRecording(support.ok[source] ? source : "mic", title.trim());
+    void startRecording(effectiveSource, title.trim(), effectiveMode);
   };
   const consented = () => (localStorage.getItem(CONSENT_KEY) ? start() : setAsking(true));
   // another device records a meeting now: ask first, so it is not recorded twice by mistake
   const begin = () => (others.length ? setElsewhere(others[0]) : consented());
-  const items: MenuItem[] = SOURCES.map((s) => ({
-    key: s, ...sourceWords(s, support), icon: s === "mic" ? "mic" : s === "tab" ? "web" : "monitor",
-    radio: true, checked: s === source, disabled: !support.ok[s],
-    onSelect: () => {
-      setSource(s);
-      localStorage.setItem(SOURCE_KEY, s);
+  const items: MenuItem[] = SOURCES.map((s) => {
+    const deviceOnlyMic = effectiveMode === "device" && s !== "mic";
+    const words = sourceWords(s, support);
+    return {
+      key: s,
+      label: words.label,
+      detail: deviceOnlyMic ? t("recording.meet_source_off_device_mode") : words.detail,
+      icon: s === "mic" ? "mic" : s === "tab" ? "web" : "monitor",
+      radio: true,
+      checked: s === effectiveSource,
+      disabled: deviceOnlyMic || !support.ok[s],
+      onSelect: () => {
+        setSource(s);
+        localStorage.setItem(SOURCE_KEY, s);
+      },
+    };
+  });
+  const transcribeItems: MenuItem[] = [
+    {
+      key: "device",
+      label: t("recording.meet_on_device_mac"),
+      detail: t("recording.meet_on_device_mac_hint"),
+      icon: "mic",
+      radio: true,
+      checked: effectiveMode === "device",
+      onSelect: () => {
+        setMode("device");
+        localStorage.setItem(TRANSCRIBE_KEY, "device");
+      },
     },
-  }));
+    {
+      key: "hub",
+      label: t("recording.meet_on_the_hub"),
+      detail: ready === false ? t("recording.meet_hub_not_ready") : t("recording.meet_on_the_hub_hint"),
+      icon: "cloud",
+      radio: true,
+      checked: effectiveMode === "hub",
+      onSelect: () => {
+        setMode("hub");
+        localStorage.setItem(TRANSCRIBE_KEY, "hub");
+      },
+    },
+  ];
+  const hubBlocked = effectiveMode === "hub" && ready === false;
   return (
     <>
       <section data-testid="meeting-quick-start" className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
@@ -133,24 +184,41 @@ function QuickStart({ failed, others }: { failed: string | null; others: Recordi
         />
         <button type="button" onClick={menu.open} aria-haspopup="menu" className="flex items-center gap-3 rounded-control px-1 py-1.5 text-left text-meta hover:bg-hover">
           <span className="w-16 shrink-0 text-ink-2">{t("recording.meet_sound")}</span>
-          <Icon name={source === "mic" ? "mic" : source === "tab" ? "web" : "monitor"} size={15} className="shrink-0 text-ink-2" />
-          <span className="min-w-0 flex-1 truncate text-ink">{sourceWords(source, support).label}</span>
+          <Icon name={effectiveSource === "mic" ? "mic" : effectiveSource === "tab" ? "web" : "monitor"} size={15} className="shrink-0 text-ink-2" />
+          <span className="min-w-0 flex-1 truncate text-ink">{sourceWords(effectiveSource, support).label}</span>
           <Icon name="chevronRight" size={13} stroke={2.2} className="shrink-0 text-ink-3" />
         </button>
         {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} width={320} items={items} />}
-        <div className="flex items-center gap-3 px-1 text-meta">
-          <span className="w-16 shrink-0 text-ink-2">{t("recording.meet_transcribe")}</span>
-          <span className={cx("min-w-0 flex-1 truncate", ready === false ? "text-orange" : "text-ink")}>
-            {ready === false ? t("recording.meet_hub_not_ready") : t("recording.meet_on_the_hub")}
-          </span>
-        </div>
-        <p className="px-1 text-label text-ink-3">{t("recording.meet_hub_privacy")}</p>
+        {deviceSupported ? (
+          <>
+            <button type="button" data-testid="meeting-transcribe-mode" onClick={transcribeMenu.open} aria-haspopup="menu" className="flex items-center gap-3 rounded-control px-1 py-1.5 text-left text-meta hover:bg-hover">
+              <span className="w-16 shrink-0 text-ink-2">{t("recording.meet_transcribe")}</span>
+              <span className={cx("min-w-0 flex-1 truncate", hubBlocked ? "text-orange" : "text-ink")}>
+                {effectiveMode === "device"
+                  ? t("recording.meet_on_device_mac")
+                  : hubBlocked
+                    ? t("recording.meet_hub_not_ready")
+                    : t("recording.meet_on_the_hub")}
+              </span>
+              <Icon name="chevronRight" size={13} stroke={2.2} className="shrink-0 text-ink-3" />
+            </button>
+            {transcribeMenu.anchor && <Menu anchor={transcribeMenu.anchor} onClose={transcribeMenu.close} width={340} items={transcribeItems} />}
+          </>
+        ) : (
+          <div className="flex items-center gap-3 px-1 text-meta">
+            <span className="w-16 shrink-0 text-ink-2">{t("recording.meet_transcribe")}</span>
+            <span className={cx("min-w-0 flex-1 truncate", ready === false ? "text-orange" : "text-ink")}>
+              {ready === false ? t("recording.meet_hub_not_ready") : t("recording.meet_on_the_hub")}
+            </span>
+          </div>
+        )}
+        <p className="px-1 text-label text-ink-3">{effectiveMode === "device" ? t("recording.meet_device_privacy") : t("recording.meet_hub_privacy")}</p>
         {failed && (
           <p role="alert" data-testid="meeting-failed" className="rounded-control bg-inset px-3 py-2 text-label text-orange">
             {t(`recording.meet_failed_${WORDED_FAILURES.has(failed) ? failed : "other"}`)}
           </p>
         )}
-        <Button tone="primary" icon="mic" testId="meeting-start" onClick={begin} disabled={ready === false} className="h-10 w-full">
+        <Button tone="primary" icon="mic" testId="meeting-start" onClick={begin} disabled={hubBlocked} className="h-10 w-full">
           {t("recording.meet_start_meeting")}
         </Button>
       </section>
@@ -183,7 +251,7 @@ function QuickStart({ failed, others }: { failed: string | null; others: Recordi
           </>
         }
       >
-        <p className="text-meta leading-relaxed text-ink">{t("recording.meet_consent_body")}</p>
+        <p className="text-meta leading-relaxed text-ink">{effectiveMode === "device" ? t("recording.meet_consent_body_device") : t("recording.meet_consent_body")}</p>
       </Dialog>
     </>
   );
@@ -205,8 +273,13 @@ function LiveMeeting({ rec }: { rec: Recording }) {
       <div className="flex min-w-0 items-center gap-2">
         <div className="flex flex-wrap items-center gap-1.5 text-label">
           <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{sourceWords(rec.source, sourceSupport()).label}</span>
+          {rec.transcription === "device" && <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{t("recording.meet_on_device_mac")}</span>}
           {rec.source !== "mic" && !rec.shared && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_no_shared_sound")}</span>}
-          {rec.link !== "live" && rec.phase !== "starting" && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_link_down")}</span>}
+          {rec.link !== "live" && rec.phase !== "starting" && (
+            <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">
+              {rec.transcription === "device" ? t("recording.meet_link_down_device") : t("recording.meet_link_down")}
+            </span>
+          )}
           {rec.problem && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_problem")}</span>}
           {rec.error && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_stopped")}</span>}
         </div>
