@@ -296,6 +296,9 @@ type relayMsg struct {
 	// State is a task notice's state (quiet.go: done | needs | interrupted | failed) or an extension event's severity
 	// (extension_event.go: info | warning | critical); "" for other relays.
 	State string `json:"state,omitempty"`
+	// ReportKind describes a reporting conversation's Agent report without
+	// giving it the queue replacement behavior of quiet task notices.
+	ReportKind string `json:"report_kind,omitempty"`
 	// Key and Title are an extension event's key and title (extension_event.go; From is the extension's id and FromTitle
 	// its name); "" for other relays.
 	Key   string `json:"key,omitempty"`
@@ -1185,8 +1188,11 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if msg.Tool == superviseTool && s.runtimeWithoutSupervisionPolicy(ctx, machine, to) {
 		return superviseRoundReply{}, false, s.supervisionRuntimeRefusal(ctx, machine)
 	}
-	text := relayDeliveryText(msg)
 	source, onceID := msg.source(), relayMsgID(to, msg)
+	text, spilled, err := s.budgetRelayEvent(ctx, machine, to, onceID, msg)
+	if err != nil {
+		return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
+	}
 	if source != nil && source.Kind == proto.SourceSupervision {
 		if turn := s.ownerResultRelayTurn(ctx, to, msg); turn != "" {
 			source.ConversationID, source.TaskResultTurnID = to, turn
@@ -1198,7 +1204,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	// Logical delivery receipts are internal to the transport. Keep the supervision
 	// attempt ID in the transcript envelope so a delayed read can identify it.
-	if msg.Tool == superviseTool || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+	if spilled || msg.Tool == superviseTool || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
 		text = prompts.RelayMessageText(text, source, onceID)
 	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)

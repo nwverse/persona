@@ -385,6 +385,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolConversationsSwitch(ctx, machine, self, args)
 	case "conversation_read":
 		return s.toolConversationRead(ctx, self, args)
+	case expandEventTool:
+		if verified, _ := ctx.Value(verifiedEventCallerKey{}).(bool); !verified {
+			return "", errors.New("expand_event requires a verified conversation")
+		}
+		return s.toolExpandEvent(ctx, machine, self, args)
 	case "conversation_rename":
 		return s.toolConversationRename(ctx, self, args)
 	case "conversation_archive", "conversation_unarchive":

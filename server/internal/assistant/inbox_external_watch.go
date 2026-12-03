@@ -174,7 +174,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 	l := s.lang(ctx)
 	source := externalWatchSourceLabel(l, work.Ref)
 	sender := externalWatchSender(work.Senders)
-	body := prompts.RenderExternalWatchWake(prompts.ExternalWatchWake{
+	message := prompts.ExternalWatchWake{
 		Language:    answerLanguage(s.hello(ctx).Locale),
 		Event:       work.Key,
 		WatchTitle:  watch.Title,
@@ -184,7 +184,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		Title:       work.Title,
 		Summary:     work.Summary,
 		URL:         work.URL,
-	})
+	}
 	msgSource := &proto.MessageSource{
 		Kind:  proto.SourceFollowup,
 		Title: firstNonEmpty(watch.Title, work.Title, source),
@@ -194,14 +194,21 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		machine = s.settings(ctx).MachineID
 	}
 	if !watch.NewConversation && watch.SessionID != "" {
+		key := namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key)
+		summary, err := s.budgetExternalInboxEvent(ctx, machine, string(watch.SessionID), key, "watch matched", work.ExternalInboxEvent)
+		if err != nil {
+			return err
+		}
+		delivery := message
+		delivery.Summary = summary
 		params := map[string]any{
 			"session_id":    string(watch.SessionID),
-			"text":          prompts.MessageSourceText(body, msgSource),
+			"text":          prompts.MessageSourceText(prompts.RenderExternalWatchWake(delivery), msgSource),
 			"resume_only":   true,
-			"client_msg_id": namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key),
+			"client_msg_id": key,
 		}
 		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now)
-		err := s.call(ctx, machine, DeviceAssistantSend, params, nil)
+		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
 		if err == nil {
 			return nil
 		}
@@ -214,7 +221,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		s.logf("inbox: external watch %s originating chat %s unavailable (%v); opening a new conversation", watch.ID, short(string(watch.SessionID)), err)
 	}
 	sess, err := s.startConversation(ctx, startParams{
-		Text:      body,
+		Text:      prompts.RenderExternalWatchWake(message),
 		Source:    msgSource,
 		Origin:    OriginTask,
 		OriginRef: string(watch.ID),

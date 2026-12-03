@@ -934,7 +934,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if p, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		// What conversation_send with wake: false kept for this conversation goes in with this message (relay_later.go).
 		var err error
-		laterTaken, err = s.withRelayLater(ctx, p)
+		laterTaken, err = s.withRelayLater(ctx, device, p)
 		if err != nil {
 			return beforeNodeWrite(method, err)
 		}
