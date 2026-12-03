@@ -92,7 +92,7 @@ func titleCaptureService(t *testing.T) (*Service, *[]map[string]any, *sync.Mutex
 	}
 	f := newFakeHub()
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKeyFile: key, Model: "wire-model"}
+	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKeyFile: key, Model: "claude-haiku-5-5"}
 	return newTestService(t, f), &bodies, &mu
 }
 

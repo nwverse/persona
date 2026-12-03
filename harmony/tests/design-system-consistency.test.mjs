@@ -465,7 +465,7 @@ test('Wave 14: slab-phone contrast, sheetCard over sheetBackground, groupedTrans
 
   const todo = readEts('components/TodoWorkspacePage.ets');
   assert.match(todo, /\[Colors\.groupedTransparent,\s*0\]/);
-  assert.match(todo, /\[Colors\.grouped,\s*0\.28\]/);
+  assert.match(todo, /\[Colors\.grouped,\s*0\.48\]/);
   assert.match(todo, /\[Colors\.grouped,\s*1\]/);
 
   const exportSheet = readEts('components/ChatExportSheet.ets');
@@ -1248,4 +1248,34 @@ test('Wave 22 hotfix guard: AttributeModifier implementations avoid SDK-unsuppor
   const selectStylesBody = controlsSrc.slice(selectStylesOpen, selectStylesClose + 1);
   assert.match(selectStylesBody, /Tokens\.cappedFontVp\(\s*'bodyUi'/);
   assert.match(selectStylesBody, /SelectStyles\.inlineFor\(\s*nativeEnvironment\.fontScale\s*,\s*nativeEnvironment\.isCompactSlab\s*\)/);
+});
+
+test('Wave 24A typography guard: migrated #18211/#18212 components use zero fp lineHeights and zero legacy Tokens.{toolLabel,toolMeta,progressBody,toolDetailTitle}', () => {
+  const migratedFiles = [
+    'components/AgentFamilyLine.ets',
+    'components/SessionLinks.ets',
+    'components/ConversationWork.ets',
+    'components/ConversationPlanCard.ets',
+    'components/ConversationCode.ets',
+    'components/ConversationPhotoViewer.ets',
+    'components/AgentEventLine.ets',
+    'components/ToolDetailContent.ets',
+    'components/ToolDetailSheet.ets',
+    'components/RunningToolTitle.ets',
+    'components/NextStepCard.ets'
+  ];
+
+  const violations = [];
+  for (const file of migratedFiles) {
+    const src = maskCommentsOnly(readEts(file));
+    for (const m of src.matchAll(/\.lineHeight\s*\(\s*(['"][^'"]*fp['"])\s*\)/g)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      violations.push(`${file}:${line} .lineHeight(${m[1]})`);
+    }
+    for (const m of src.matchAll(/\bTokens\.(toolLabel|toolMeta|progressBody|toolDetailTitle)\b/g)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      violations.push(`${file}:${line} ${m[0]}`);
+    }
+  }
+  assert.deepEqual(violations, [], `Wave 24A migrated component violations: ${violations.join('; ')}`);
 });

@@ -169,6 +169,11 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 			return startAgent{}, err
 		}
 	}
+	if _, bare := bareModelFamily(t.Model); bare {
+		// A bare family name ("gemini") is now the launcher's model of that family, or left out for its default
+		// (fitStartModel), on the task too whether or not the launcher was swapped: the card and a retry name that.
+		t.Model, _ = params["model"].(string)
+	}
 	if note == "" {
 		return agent, nil
 	}
@@ -337,7 +342,7 @@ func appendDeferredPromptSection(prompt, section string) string {
 // up again after the start could find another, or none). A failed start counts against the launcher there.
 func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (mid, sid string, err error) {
 	p := newPlacement(t.Machine, "enforce")
-	if prev := t.Placement; prev != nil && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
+	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 		// Start on the landing shown on the plan card or chosen by automatic placement, retaining its audit evidence.
 		if prev.ID != "" && (prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
 			p.ID = prev.ID
@@ -345,12 +350,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				p.At = prev.At
 			}
 		}
-		p.Requested, p.ReasonKey, p.Reason = prev.Requested, prev.ReasonKey, prev.Reason
+		p.Requested, p.Target, p.ReasonKey, p.Reason = prev.Requested, firstNonEmpty(prev.Target, t.Machine), prev.ReasonKey, prev.Reason
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
 	ctx = context.WithValue(ctx, placementKey{}, p)
-	defer func() { s.finishPlanPlacement(ctx, p, t, sid, err) }()
+	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
 	t.deferredStart = nil
 	if err := s.checkClaimedGatewayStart(ctx, *t); err != nil {
@@ -577,6 +582,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				"machine": m.ID, "launcher": t.Launcher, "reason": r.Error,
 			})
 		}
+	}
+	if _, blocked := s.modelQuotaUnavailable(ctx, m.ID, t.Launcher, t.Model); blocked {
+		return "", "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": t.Model})
 	}
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
@@ -846,7 +854,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (deferredText != "" || len(deferredImages) > 0) {
 		params["defer_mcp"] = true
 		if id, _ := params["client_msg_id"].(string); id == "" {
-			params["client_msg_id"] = newStartSessionID() // the post-link send has the same once-only identity as an immediate start
+			params["client_msg_id"] = "task-start:" + newStartSessionID() // once-only task-start identity, never mistaken for owner input
 		}
 	}
 	noteDeferredStart := func(session proto.Session) {

@@ -77,10 +77,10 @@ describe("the panel's providers", () => {
     expect(provider(p, "codex").isDefault).toBe(false);
     expect(claude.models?.map((m) => m.id)).toEqual(["default", "opus", "sonnet", "gateway/glm-5.3", "vendor/model-x"]);
     // the model settings run sonnet on claude: its Default row says so, and takes their effort as its default
-    expect(claude.models?.[0]).toMatchObject({ name: "跟随 Agents 设置", description: "Sonnet 5.5 · Use the default model", providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
+    expect(claude.models?.[0]).toMatchObject({ name: "跟随 Agents 设置", description: `Sonnet 5.5 · ${t("ui-modelpanel.desc_use_default")}`, providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
     expect(claude.typable).toBe(true);
     // another launcher's Default row names the model its default entry stands for, by the list's own name for it
-    expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5 · Use the default model", runs: "Opus 5.5" });
+    expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: t("lib-new-agent-panel.follow_launcher"), description: `Opus 5.5 · ${t("ui-modelpanel.desc_use_default")}`, runs: "Opus 5.5" });
   });
 
   it("a launcher whose own settings fix a model: its Default row and the pill name that model, never the default entry", () => {
