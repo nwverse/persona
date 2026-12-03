@@ -18,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+var errRuntimeDeliveryAssociation = errors.New("delivery_pr association failed")
+
 const unobservedExternalWait = 2 * time.Hour
 
 // Match an explicit next actor. A mention such as "the supervisor said to wait for CI" is not a handoff.
@@ -274,13 +276,13 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 						case repository.LinkRoleDelivery:
 							return saved.CanonicalURL, nil
 						case repository.LinkRoleReference:
-							return "", errors.New("delivery_pr is recorded as a reference")
+							return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
 						}
 					}
 				}
 			}
 		}
-		return "", errors.New("delivery_pr must be a full pull request URL")
+		return "", fmt.Errorf("%w: delivery_pr must be a full pull request URL", errRuntimeDeliveryAssociation)
 	}
 	pr := link.CanonicalURL
 	rows, ok := s.replyRepositoryBindings(ctx, t.ID)
@@ -297,7 +299,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 			case repository.LinkRoleDelivery:
 				return saved.CanonicalURL, nil
 			case repository.LinkRoleReference:
-				return "", errors.New("delivery_pr is recorded as a reference")
+				return "", fmt.Errorf("%w: delivery_pr is recorded as a reference", errRuntimeDeliveryAssociation)
 			}
 		}
 	}
@@ -311,7 +313,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
 		return accepted.canonical, nil
 	}
-	return "", errors.New("delivery_pr needs a bound delivery link or proof from the Agent's checkout")
+	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout", errRuntimeDeliveryAssociation)
 }
 
 func (st *todoStage) advanceRuntimeStage() {

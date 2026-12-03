@@ -1536,6 +1536,14 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			// reported blocked (#4332): ask the task once more right before it would interrupt. A node that cannot
 			// be reached is not an answer, so its notice stays queued for a later drain.
 			stale, keep := msg.Withdrawn || s.chatReplyStale(ctx, msg), false
+			if !stale && msg.Tool == noticeTool && msg.Signals != "" && msg.TriedAt.IsZero() && msg.DoubtedAt.IsZero() {
+				// Reporting conversations use their own notice route, but retain the same exact association condition.
+				if signals, valid := decodeDigestSignals(msg.Signals); valid && len(signals) == 1 && signals[0].DeliveryAssociationPR != "" {
+					if task, found, err := s.todo(ctx, signals[0].Todo); err == nil && found {
+						stale = s.deliveryAssociationResolved(ctx, task, signals[0].DeliveryAssociationPR)
+					}
+				}
+			}
 			if !stale && msg.standalonePermission() {
 				// A restored card gets a fresh route. An old wake must leave before its
 				// transcript lookup can delay the current wake behind it.

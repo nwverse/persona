@@ -165,10 +165,11 @@ type superviseSignal struct {
 	Unlinked []unlinkedPane `json:"unlinked,omitempty"`
 	Minutes  int
 	// A report's (sigReport): its kind (progress, question, blocked, done), evidence and the step it is on.
-	SourcePermission proto.SourcePermission
-	Report           string
-	Evidence         []string
-	Step, Steps      int
+	DeliveryAssociationPR string // exact PR whose association failure is rechecked before delivery
+	SourcePermission      proto.SourcePermission
+	Report                string
+	Evidence              []string
+	Step, Steps           int
 	// no_progress: the tool calls the hub saw in the stretch, and how many were waits or repeats (supervise_progress.go).
 	Calls, Waits int
 	// Orphan: why nobody works on it (sigOrphaned): orphanError, orphanClosed or orphanOffline.

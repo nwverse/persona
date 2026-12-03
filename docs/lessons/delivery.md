@@ -170,3 +170,13 @@ A deployment wait reason is also a persisted observer binding. After byte clippi
 the authorized environment, repository and commit still round-trip. Reserve a complete wait-and-commit
 annotation when prose loses that binding; if the cut creates a partial repository token, retain only the
 authorized annotation. Display summaries and generic blocker reasons do not replace the typed observer.
+
+## Rejection facts and delivery receipts are separate (#21667)
+
+A rejected runtime report carrying a PR is not necessarily an association failure. Tag only explicit association
+failures with their exact PR, and recheck the delivery role before dispatch; keep time, provider and authorization
+errors as their original failures. Never infer an association condition from human-readable error text.
+
+A stable missing-delivery-PR watch event can acknowledge a confirmed dispatch even on a legacy assignment without
+supervisor acceptance authority. Clear its dedup reservation key only after delivery or durable queue admission;
+leave unconfirmed outbox reservations retryable across a manager restart.
