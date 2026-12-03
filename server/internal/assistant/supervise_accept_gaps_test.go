@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +88,45 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 				t.Fatal("decision not persisted")
 			}
 		})
+	}
+}
+
+func TestAcceptanceGapsReadFullClippedReport(t *testing.T) {
+	// ARK review on b9122559: task attribution must not drop a paged turn whose
+	// final report is clipped (FullSize). The guard still has to re-fetch the
+	// whole item via session.item, or a Missing line past the preview limit lets
+	// a bare acceptance close outstanding work.
+	s, f, todo := acceptanceGapTask(t, "The available work is complete.")
+	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+	gap := "Long report production sign-off"
+	full := gapReport("Missing", gap)
+	// The page preview is truncated before the Missing field, so the preview
+	// alone yields no closeout gap; only the re-fetched full item does.
+	preview := "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Miss"
+	const itemID = "clipped-final"
+	f.setItems(
+		proto.Item{Role: "user", Kind: proto.KindText, Text: todo.Notes, TS: time.Now()},
+		proto.Item{ID: itemID, Role: "assistant", Kind: proto.KindText, Text: preview, FullSize: len(full), TS: time.Now()},
+	)
+	f.answerNode("session.item", func(_ string, params json.RawMessage) (any, error) {
+		var q struct {
+			ItemID string `json:"item_id"`
+		}
+		_ = json.Unmarshal(params, &q)
+		if q.ItemID != itemID {
+			return nil, nil
+		}
+		return proto.Item{ID: itemID, Role: "assistant", Kind: proto.KindText, Text: full}, nil
+	})
+	before := len(todoNow(s, todo.ID).Supervision.Reviews)
+	_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+		"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
+	}))
+	if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+		t.Fatalf("a Missing line only in the re-fetched full report must gate acceptance: %v", err)
+	}
+	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
+		t.Fatal("refusal mutated task or audit")
 	}
 }
 

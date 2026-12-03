@@ -70,14 +70,20 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []ReviewC
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		// Apply the same task attribution as reportedTaskPR: a latest turn that
-		// answers another request, a peer/side/injected exchange, a clipped preview
-		// or a reply older than the link is not this task's report and cannot gate it.
-		items, _, attributed := s.attributedTaskTurn(readCtx, t, agent)
+		// answers another request, a peer/side/injected exchange, or a reply older
+		// than the link is not this task's report and cannot gate it. Unlike the PR
+		// reader, re-fetch a clipped final report in full so a Missing/Waiting line
+		// past the preview limit is still seen (ARK review #21629).
+		items, _, _, attributed := s.attributedTaskTurn(readCtx, t, agent)
+		var answer string
+		if attributed {
+			_, preview := turnExchange(items)
+			answer = s.taskAnswer(readCtx, agent.MachineID, agent.SessionID, items, preview)
+		}
 		cancel()
 		if !attributed {
 			continue
 		}
-		_, answer := turnExchange(items)
 		if report := deliveryCloseout(acceptanceReportLabels.Replace(answer)); report != "" {
 			if c, _, ok := closeout.Parse(report); ok {
 				// An outstanding Closeout Waiting line is the same hand-off signal as
