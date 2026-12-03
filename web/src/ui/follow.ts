@@ -1,34 +1,18 @@
 // What moves on a page when a panel beside it takes or gives back its room (ui/panel-motion.ts, the sidebar's
 // lib/sidebar-transition.ts): the page's parts that slide along, read from the two layouts, and the curves. Kept apart
 // from the panel motion itself because the sidebar's is on the first screen and the side panels' is not.
-import { EASE } from "./atoms";
 import { prefersReducedMotion } from "./stream/motion";
 
-/** How long the spring takes to settle when a panel opens, and how long one takes to go. */
-export const PANEL_OPEN_MS = 380;
-export const PANEL_CLOSE_MS = 260;
+/** How long a panel takes to open, and to go. */
+export const PANEL_OPEN_MS = 320;
+export const PANEL_CLOSE_MS = 240;
 /** The longest a panel waits off screen for what it shows (a part loaded on first use) before it moves anyway. */
 export const PANEL_WAIT_MS = 500;
+/** Opening: fast, then settling gently into place, never past it (a spring's overshoot read as a wobble, the owner
+ *  2026-12-03). */
+export const OPEN_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 /** Easing out of the way: quick at first, no overshoot. */
 export const CLOSE_EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
-
-const springs = new Map<string, string>();
-/** A lightly damped spring (ζ `zeta`, settling in about `ms`) as a CSS linear() curve; the house ease where the browser
- *  has no linear(). */
-export function springEase(ms = PANEL_OPEN_MS, zeta = 0.8): string {
-  const key = `${ms}/${zeta}`;
-  const known = springs.get(key);
-  if (known) return known;
-  let curve = EASE;
-  if (typeof CSS !== "undefined" && CSS.supports?.("transition-timing-function", "linear(0, 1)")) {
-    const w = (2 * Math.PI) / ((ms / 1000) * 1.18), wd = w * Math.sqrt(1 - zeta * zeta);
-    const at = (t: number) => 1 - Math.exp(-zeta * w * t) * (Math.cos(wd * t) + ((zeta * w) / wd) * Math.sin(wd * t));
-    const n = 40;
-    curve = `linear(${Array.from({ length: n + 1 }, (_, i) => (i === n ? "1" : at((i / n) * (ms / 1000)).toFixed(4))).join(", ")})`;
-  }
-  springs.set(key, curve);
-  return curve;
-}
 
 /** Whether things move at all here (no Web Animations in tests, or the reader asked for less motion). */
 export const canMove = (el: Element | null | undefined): el is HTMLElement =>

@@ -3,16 +3,17 @@
 // out again on any frame of it: the parts of the page that will move (or have moved) because of the panel slide along
 // in transforms, and the page takes its new layout once, where the motion rests (open) or starts (close). Only
 // transforms and opacity are animated (Web Animations, the compositor's: a long reply streaming in does not stall
-// them), on a lightly damped spring; a motion stopped halfway turns back from where it is drawn. What the panel shows is
+// them), easing out without overshoot; a motion stopped halfway turns back from where it is drawn. What the panel shows is
 // mounted and laid out before it moves (its first frame may take long, the motion never skips because of it).
 //
 // The page's moving parts are found, not marked: the outermost boxes of the page that keep their size but change
 // place between the two layouts (a centered chat column, a header's trailing buttons). A box that changes size (a full-
 // width scroller, a column that rewraps) is looked into instead, to a depth and a count; past them, it just takes its
 // new layout where the page does.
-import { canMove, CLOSE_EASE, drawnShift, followersOf, PANEL_CLOSE_MS, PANEL_OPEN_MS, PANEL_WAIT_MS, springEase, type Follower } from "./follow";
+import { canMove, CLOSE_EASE, drawnShift, followersOf, OPEN_EASE, PANEL_CLOSE_MS, PANEL_OPEN_MS, PANEL_WAIT_MS, type Follower } from "./follow";
+import { relayout } from "./relayout";
 
-export { canMove, drawnShift, followersOf, PANEL_CLOSE_MS, PANEL_OPEN_MS, PANEL_WAIT_MS, springEase, type Follower } from "./follow";
+export { canMove, drawnShift, followersOf, PANEL_CLOSE_MS, PANEL_OPEN_MS, PANEL_WAIT_MS, type Follower } from "./follow";
 
 const shift = (x: number, y = 0) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px)`;
 
@@ -55,13 +56,16 @@ export function panelMotion(parts: PanelMotionParts) {
   };
   const run = (el: HTMLElement, from: string, to: string, ms: number, easing: string) =>
     running.push(el.animate([{ transform: from }, { transform: to }], { duration: ms, easing, fill: "forwards" }));
-  const settle = (mine: number, then: () => void) => {
+  /** Once all has moved: `then`, given what lets go of what moved, except `keep` (a panel that went keeps its last frame
+   *  until it is unmounted: let go before, it is drawn back where it was for a frame). */
+  const settle = (mine: number, then: (release: () => void) => void, keep?: Animation) => {
     const these = running;
     void Promise.all(these.map((a) => a.finished)).then(() => {
       if (mine !== turn) return;
-      then();
-      for (const a of these) a.cancel();
-      running = [];
+      then(() => {
+        for (const a of these) if (a !== keep) a.cancel();
+        if (running === these) running = keep ? [keep] : [];
+      });
     }, () => {});
   };
   const setFloat = (over: boolean) => {
@@ -85,12 +89,11 @@ export function panelMotion(parts: PanelMotionParts) {
         ? followersOf(page, () => float(false, false)).map((f) => ({ ...f, dx: -f.dx, dy: -f.dy }))
         : [];
       if (page && floating) float(true, false);
-      const spring = springEase();
       const [px] = at.get(panel) ?? [0, 0];
-      run(panel, shift(px || away()), "none", PANEL_OPEN_MS, spring);
+      run(panel, shift(px || away()), "none", PANEL_OPEN_MS, OPEN_EASE);
       for (const f of followers) {
         const [x, y] = at.get(f.el) ?? [0, 0];
-        run(f.el, shift(x, y), shift(f.dx, f.dy), PANEL_OPEN_MS, spring);
+        run(f.el, shift(x, y), shift(f.dx, f.dy), PANEL_OPEN_MS, OPEN_EASE);
       }
       if (ready) {
         // drawn where it starts, held there until what it shows is in (its long first frame then comes before any
@@ -101,10 +104,13 @@ export function panelMotion(parts: PanelMotionParts) {
           if (mine === turn) for (const a of these) a.play();
         });
       }
-      settle(mine, () => {
+      // the page takes its layout as the parts are let go, cross-faded (its lines' new wrap fades in, ui/relayout.ts)
+      settle(mine, (release) => relayout(page ?? null, [panel], () => {
+        if (mine !== turn) return;
         setFloat(false);
         followers = [];
-      });
+        release();
+      }));
     },
     /** Closes: the page takes its layout without the panel at once, its parts slide back from where they were drawn,
      *  the panel goes; then `done`. */
@@ -116,22 +122,32 @@ export function panelMotion(parts: PanelMotionParts) {
       }
       const at = halt();
       const page = parts.page;
-      if (!floating) {
-        followers = page ? followersOf(page, () => setFloat(true)) : [];
-        if (!page) setFloat(true);
-      }
-      for (const f of followers) {
-        const [x, y] = at.get(f.el) ?? [f.dx, f.dy];
-        run(f.el, shift(x, y), "none", PANEL_CLOSE_MS, CLOSE_EASE);
-      }
-      const [px] = at.get(panel) ?? [0, 0];
-      run(panel, shift(px), shift(away()), PANEL_CLOSE_MS, CLOSE_EASE);
-      settle(mine, () => {
-        followers = [];
-        done();
-      });
+      const go = () => {
+        if (mine !== turn) return;
+        if (!wasFloating) {
+          followers = page ? followersOf(page, () => setFloat(true)) : [];
+          if (!page) setFloat(true);
+        }
+        for (const f of followers) {
+          const [x, y] = at.get(f.el) ?? [f.dx, f.dy];
+          run(f.el, shift(x, y), "none", PANEL_CLOSE_MS, CLOSE_EASE);
+        }
+        const [px] = at.get(panel) ?? [0, 0];
+        run(panel, shift(px), shift(away()), PANEL_CLOSE_MS, CLOSE_EASE);
+        const leave = running[running.length - 1];
+        settle(mine, (release) => {
+          followers = [];
+          release();
+          done();
+        }, leave);
+      };
+      // at rest beside the page, the page takes its layout without it at the start, cross-faded; already over it (an
+      // opening turned back), the page has that layout
+      const wasFloating = floating;
+      if (wasFloating) go();
+      else relayout(page ?? null, [panel], go);
     },
-    /** Ends any motion at once (the panel went away some other way). */
+    /** Ends any motion at once (the panel was unmounted, or went away some other way). */
     stop() {
       ++turn;
       for (const a of running) a.cancel();

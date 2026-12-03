@@ -17,6 +17,9 @@ export interface PanelMotionOptions {
   float: (panel: HTMLElement, over: boolean) => void;
   /** What it shows is still coming (a part loaded on first use): resolves once it is in. */
   ready?: (panel: HTMLElement) => Promise<unknown> | undefined;
+  /** Whether it moves in the layout it has now (the overview stacked over a narrow chat does not slide in from the
+   *  side): read as it opens or closes; false, it comes and goes at once. */
+  when?: (panel: HTMLElement) => boolean;
 }
 
 export interface PanelPresence<T> {
@@ -53,9 +56,19 @@ export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions):
       motion.current = null;
       return;
     }
+    const o = current.current;
+    if (o.when && !o.when(el)) {
+      motion.current?.motion.stop();
+      motion.current = null;
+      if (leaving) setHeld(null);
+      else {
+        if (o.push) o.float(el, false);
+        setFloating(false);
+      }
+      return;
+    }
     if (motion.current?.el !== el) {
       motion.current?.motion.stop();
-      const o = current.current;
       motion.current = {
         el,
         motion: panelMotion({

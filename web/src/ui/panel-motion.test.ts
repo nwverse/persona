@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-// ui/panel-motion.ts: which parts of the page follow a panel, its spring, and the path without Web Animations.
+// ui/panel-motion.ts: which parts of the page follow a panel, and the path without Web Animations.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { drawnShift, followersOf, panelMotion, springEase } from "./panel-motion";
+import { drawnShift, followersOf, panelMotion } from "./panel-motion";
 
 type Box = { left: number; top: number; width: number; height: number };
 
@@ -52,19 +52,6 @@ describe("followersOf: the page's parts that move with a panel", () => {
     const after = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`r${i}`, { left: 0, top: i * 10, width: 5, height: 5 }]));
     const { root, read, change } = page(html, before, after);
     expect(followersOf(root, change, 11, 3, read)).toHaveLength(3);
-  });
-});
-
-describe("springEase", () => {
-  it("is a linear() curve from 0 to 1 where the browser has one, the house ease where not", () => {
-    const supports = vi.fn(() => true);
-    vi.stubGlobal("CSS", { supports });
-    const curve = springEase(300, 0.7);
-    expect(curve.startsWith("linear(0.0000, ")).toBe(true);
-    expect(curve.endsWith(", 1)")).toBe(true);
-    vi.stubGlobal("CSS", { supports: () => false });
-    expect(springEase(301, 0.7)).toMatch(/^cubic-bezier\(/);
-    vi.unstubAllGlobals();
   });
 });
 

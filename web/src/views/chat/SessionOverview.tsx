@@ -42,13 +42,15 @@ interface OverviewProps {
 
 /** Over the chat while it opens or closes (SessionOverview.css, a wide session only): the chat keeps its layout. */
 const floatOverview = (el: HTMLElement, over: boolean) => el.toggleAttribute("data-floating", over);
+/** Beside the chat, not stacked over it (a narrow chat: SessionOverview.css): only then does it slide in. */
+const besideChat = (el: HTMLElement) => Boolean(el.parentElement) && getComputedStyle(el.parentElement!).flexDirection !== "column";
 /** The chat beside it, whose parts slide along. */
 const chatBeside = (el: HTMLElement) => el.parentElement?.querySelector<HTMLElement>(":scope > [data-chat-pane]") ?? null;
 
 /** The overview beside the chat (ui/use-panel-motion.ts): it opens and closes with the side panels' motion, so ChatView
  *  keeps it mounted from its first opening on and says whether it is `open`. */
 export function SessionOverview({ open = true, ...props }: OverviewProps & { open?: boolean }) {
-  const presence = usePanelMotion(open ? true : null, { enabled: !props.hidden, side: "right", push: true, page: chatBeside, float: floatOverview });
+  const presence = usePanelMotion(open ? true : null, { enabled: !props.hidden, side: "right", push: true, page: chatBeside, float: floatOverview, when: besideChat });
   if (!presence.shown) return null;
   return <OverviewBody {...props} panelRef={presence.ref} floating={presence.floating} leaving={presence.leaving} />;
 }

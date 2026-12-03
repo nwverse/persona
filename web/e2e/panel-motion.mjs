@@ -53,8 +53,15 @@ async function measure(page, act) {
     const live = window.__motion.filter((m) => m.start !== null);
     const start = Math.min(...live.map((m) => m.start)), end = Math.max(...live.map((m) => m.start + m.duration));
     const frames = window.__frames;
+    // frames while it moves; the frame it starts on is apart: the page's last work before moving (a panel's first
+    // draw, the browser taking the page's picture for the cross-fade) is a wait before the motion, not a stall in it
     const gaps = [];
-    for (let i = 1; i < frames.length; i++) if (frames[i] > start && frames[i - 1] < end) gaps.push(frames[i] - frames[i - 1]);
+    let first = 0;
+    for (let i = 1; i < frames.length; i++) {
+      if (frames[i] <= start || frames[i - 1] >= end) continue;
+      if (frames[i - 1] < start) first = frames[i] - frames[i - 1];
+      else gaps.push(frames[i] - frames[i - 1]);
+    }
     const aside = document.querySelector("[data-side-panel], [data-session-overview]");
     const column = document.querySelector("[data-sidebar-column]");
     // the sidebar at rest: its column has its own width again, nothing of the motion left on it or the shell
@@ -66,6 +73,7 @@ async function measure(page, act) {
       ms: Math.round(end - start),
       worst: Math.round(Math.max(0, ...gaps)),
       over: gaps.filter((g) => g > 20).length,
+      first: Math.round(first),
       floating: aside ? getComputedStyle(aside).position === "absolute" : null,
       stillMoved,
       sidebarHeld,
@@ -101,7 +109,7 @@ for (const rate of rates) {
     for (const [label, act, open] of [["files open", files, true], ["files close", files, false], ["overview open", overview, true], ["overview close", overview, false], ["sidebar fold", fold, null], ["sidebar unfold", unfold, null]]) {
       const r = await measure(page, act);
       if (!r.started) failures.push(`${label} run ${run}: nothing moved`);
-      console.log(`cpu×${rate} run ${run} ${label}: ${r.started}/${r.animations} animations of ${r.props.join("+")} over ${r.ms} ms; main thread meanwhile worst ${r.worst} ms, ${r.over} frames over 20 ms; at rest ${open === null ? (r.sidebarHeld ? "HELD" : "sidebar laid out") : open ? (r.floating ? "FLOATING" : "in the page") : "gone"}, ${r.stillMoved} still moving`);
+      console.log(`cpu×${rate} run ${run} ${label}: ${r.started}/${r.animations} animations of ${r.props.join("+")} over ${r.ms} ms; main thread meanwhile worst ${r.worst} ms, ${r.over} frames over 20 ms (its first frame ${r.first} ms); at rest ${open === null ? (r.sidebarHeld ? "HELD" : "sidebar laid out") : open ? (r.floating ? "FLOATING" : "in the page") : "gone"}, ${r.stillMoved} still moving`);
       if (r.props.some((p) => !["transform", "opacity"].includes(p))) failures.push(`${label}: animated ${r.props}`);
       if (open && r.floating !== false) failures.push(`${label}: panel not back in the page's flow`);
       if (r.sidebarHeld) failures.push(`${label}: the sidebar column still held at rest`);
