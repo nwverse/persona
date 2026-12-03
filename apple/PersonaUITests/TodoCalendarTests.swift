@@ -282,6 +282,29 @@ final class TodoCalendarTests: XCTestCase {
         XCTAssertFalse(app.buttons["todo.calendar.showDay"].exists, "the card stayed over the page it was opened from")
     }
 
+    /// A day's card at the largest text size (#21698): the interface stops at xxxLarge, where the month draws dots; the
+    /// card lists the day's to-dos, their titles whole.
+    @MainActor func testTheCardAtTheLargestTextSize() throws {
+        guard let hub = ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py (PERSONA_MOCK_HUB)")
+        }
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("a phone's month") }
+        guard ProcessInfo.processInfo.environment["PERSONA_BEFORE"] == nil else { throw XCTSkip("not in the app before #21698") }
+        continueAfterFailure = false
+        start(hub, ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL", "-calendarStartsAt", "month"])
+        let calendarSwitch = app.buttons["日历"]
+        XCTAssertTrue(calendarSwitch.waitForExistence(timeout: 60))
+        if !calendarSwitch.isSelected { calendarSwitch.tap() }
+        let today = monthDay(.now)
+        XCTAssertTrue(today.waitForExistence(timeout: 15))
+        today.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+        let review = cardEntry("检查 PR #42")
+        XCTAssertTrue(review.waitForExistence(timeout: 10), "no card")
+        XCTAssertTrue(app.buttons["todo.calendar.showDay"].exists)
+        sleep(1)
+        shot("card-large")
+    }
+
     /// The page's "+" with a day's card up (#21698): New To-Do comes up, due on the card's day, and the card is back
     /// once it is closed.
     @MainActor func testNewToDoWithTheCardUp() throws {
