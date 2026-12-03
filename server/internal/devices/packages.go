@@ -57,7 +57,11 @@ const (
 )
 
 // packageLookupBudget is the active timeout used by lookupShared and readPackageManifest (overridden in tests).
-var packageLookupBudget = packageLookup
+// packageDownloadIdle bounds stalls without response progress while downloading a node package (overridden in tests).
+var (
+	packageLookupBudget = packageLookup
+	packageDownloadIdle = 2 * time.Minute
+)
 
 // nodePackage is a node build for a platform.
 type nodePackage struct {
@@ -410,7 +414,9 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 	plat := k.goos + "-" + k.arch
 	name := nodeBinaryName(k.program, plat)
 	// Resident preflight requires the running program's identity, even if it is installed under another name.
+	bundledDir := identity.NodeBundledDir()
 	for _, dir := range localNodeDirs() {
+		bundled := bundledDir != "" && dir == bundledDir
 		for _, local := range localNodeNames(k.program, plat) {
 			path := update.PackagePath(dir, local)
 			if path == "" {
@@ -419,8 +425,19 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 			version, inferred := k.hub, false
 			b, err := os.ReadFile(path + ".version")
 			if k.program == nodeproto.ProgramPersonaNode {
-				// A dedicated node left by an earlier release is only usable with a matching sidecar.
-				if err != nil || version == "" || strings.TrimSpace(string(b)) != version {
+				// A dedicated node in the mutable node binary dir requires a matching sidecar so a build left by an
+				// earlier release is never reused; in the image's bundled dir (PERSONA_NODE_BUNDLED), a missing
+				// sidecar falls back to the hub's version checked by carriesVersion, matching bundled personad-*.
+				if version == "" {
+					continue
+				}
+				if err == nil {
+					if strings.TrimSpace(string(b)) != version {
+						continue
+					}
+				} else if bundled && errors.Is(err, os.ErrNotExist) {
+					inferred = true
+				} else {
 					continue
 				}
 			} else if stamped := strings.TrimSpace(string(b)); err == nil && stamped != "" {
@@ -939,12 +956,11 @@ func (d *Devices) downloadPackage(ctx context.Context, p nodePackage, bin, entry
 		return err
 	}
 	defer os.RemoveAll(stage)
-	client, err := d.packageClient(packageDownload)
+	client, err := d.packageClient(0)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, packageDownload)
-	defer cancel()
+	client = idleHTTPClient(client, packageDownloadIdle)
 	var got string
 	if p.flat && update.ReleaseBase(p.base, p.Version) != "" {
 		// GitHub's moving base would redirect the legacy <version>/<file> path to a duplicate-version URL.

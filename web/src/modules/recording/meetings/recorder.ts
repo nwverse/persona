@@ -13,8 +13,10 @@
 // with no hole before; a hole (the hub's `ready.gaps`, or what a reconnect after a long outage skips) goes up over
 // `PUT …/audio`; at the end what is kept goes up before the complete upload. A meeting this browser did not finish (a
 // tab closed, a crash, the hub out of reach at the end) is finished the next time this code loads (`finishKeptMeetings`).
+import { t } from "../../../i18n";
 import { api, getToken } from "../../../lib/api";
 import { BASE } from "../../../lib/base";
+import { setDesktopRecording } from "../../../lib/desktop-live";
 import { browserKeptSound, finishKept, RATE, sendKept, uploadBody, type FinishOutcome, type KeptMeeting, type KeptSound } from "./kept-sound";
 import { openMeetingAudio, type MeetingAudio, type MeetingSource } from "./recorder-audio";
 
@@ -36,6 +38,8 @@ export interface Recording {
   source: MeetingSource;
   /** The shared tab's or screen's sound is recorded too. */
   shared: boolean;
+  /** A tab or the screen is shared: its picture can be taken as a meeting photo. */
+  screen: boolean;
   /** When it started (ms), for the clock. */
   startedAt: number;
   /** Seconds recorded (paused time left out): the recording's own clock. */
@@ -135,6 +139,19 @@ export function subscribeRecording(l: () => void): () => void {
   listeners.add(l);
   return () => void listeners.delete(l);
 }
+
+// The desktop app's tray (#21379, lib/desktop-live.ts): the meeting being recorded, named as the meeting page names it,
+// and Stop Recording, once it records (stopRecording, like the page's Stop, does nothing while it is still starting);
+// nothing once it is ending, over or failed. Sent only on a change.
+listeners.add(() => {
+  const r = current;
+  const live = r && (r.phase === "recording" || r.phase === "paused");
+  setDesktopRecording(live ? { name: r.title || t("recording.meet_meeting_now"), paused: r.phase === "paused" } : null, {
+    "stop-recording": () => void stopRecording(),
+    "pause-recording": () => pauseRecording(true), // the island's Pause and Resume (#21418)
+    "resume-recording": () => pauseRecording(false),
+  });
+});
 
 /** Tests: other ways to hear, talk to the hub, and tell time. */
 export function setRecorderDeps(d: Partial<RecorderDeps> | null): void {
@@ -386,7 +403,7 @@ export async function startRecording(source: MeetingSource, title: string): Prom
   const opening = deps.openAudio(source);
   const id = deps.uuid();
   current = {
-    phase: "starting", id, title, source, shared: false, startedAt: deps.now(), seconds: 0, lines: [], interim: null,
+    phase: "starting", id, title, source, shared: false, screen: false, startedAt: deps.now(), seconds: 0, lines: [], interim: null,
     link: "connecting", problem: null, error: null, bookmarks: [],
   };
   listeners.forEach((l) => l());
@@ -411,8 +428,8 @@ export async function startRecording(source: MeetingSource, title: string): Prom
     set({ phase: "failed", error: name === "NotAllowedError" || name === "SecurityError" ? "not_allowed" : "no_audio" });
     return;
   }
-  set({ shared: audio.shared });
-  audio.onShareEnded(() => set({ shared: false }));
+  set({ shared: audio.shared, screen: source !== "mic" && Boolean(audio.grab) });
+  audio.onShareEnded(() => set({ shared: false, screen: false }));
   try {
     const res = await deps.upload(id, body(false));
     if (res.transcription !== "hub") throw new Error(res.transcription_problem || "not_hub");
@@ -437,6 +454,11 @@ export function pauseRecording(on: boolean): void {
   audio?.pause(on);
   if (on) meterLevel.current = 0;
   set({ phase: on ? "paused" : "recording" });
+}
+
+/** One frame of the shared tab or screen now (a meeting photo); null when none is shared. */
+export function grabShared(): Promise<ImageBitmap | null> {
+  return audio?.grab?.() ?? Promise.resolve(null);
 }
 
 /** A bookmark at the recording's current second. */

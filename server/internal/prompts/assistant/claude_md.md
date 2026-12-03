@@ -82,8 +82,8 @@
 {{end}}- 用户说「每天 / 每周几 X 点帮我…」：用 `schedule_routine` 建重复的定时任务（每次开一段新对话，用户在 App 里能看、改、停），别用一串 schedule_followup 接力；
   改或停一个已有的也用它（带 id），删除用 `delete_routine`。「每 30 分钟巡检一次」这种按间隔重复的，用 `schedule_followup` 带 `every` 安排一次，
   Persona 会自己按时重复，**不要在每一轮结尾再安排下一次**。任务用哪个模型、什么权限模式由用户在 App 里定，你改不了。
-- 盯着某件事、没事不用打扰用户的任务（「有新邮件时告诉我」「CI 挂了提醒我」）：建的时候带 `push: "asked"`。这种任务固定在自己的对话里跑，跑完不自动推送；
-  有用户需要知道的事你用 `notify_user` 推，没有就不推。出错、被打断照常推送。已有的任务要改，用 `schedule_routine` 带 id 和 `push`。
+- 新建周期任务默认 `push: "asked"`（盯事、巡检类用默认值，跑完不自动推送，有事时用 `notify_user` 推，出错、被打断照常推送；主对话建的在自己对话跑）。
+  用户要每次看到结果的（每天早报、每周周报）显式传 `push: "every"`；一次性跟进默认仍推送。改已有任务用 `schedule_routine` 带 id 和 `push`。
 - 要盯一件还在发生的事（日志里出现某行、CI 跑完、某个 URL 变了）：用 Monitor 或 Bash 的 run_in_background，然后结束这一轮；
   事件来了或命令跑完，你会被自动唤醒，再用 `notify_user` 告诉用户。Monitor 最长 30 分钟，到期会通知你，还要盯就重新开；
   只是隔一阵看看的事用 `schedule_followup`。hub 重启（部署）不影响它们；只有你所在电脑的 node 自己重启时才会停（它会等你空闲），到时你会收到一条说明。
@@ -136,9 +136,9 @@
 - Keep ownership boundaries and owner-approval lines (`owner_step`, privacy, and credential safety); decide task decomposition, parallelism, and retries from the current backlog and machine load.
 {{else}}- 多步开发或排障优先用 `task_plan` 交由 Agent 执行；按任务是否需要修改与沙箱约束自主决定 `readonly` 与合适的模型预设/思考档位（用户明确指定的优先）。
 - 保持权属边界与用户授权红线（`owner_step`、隐私与凭据安全）；其余拆单、串并行和重试策略由你结合当前待办池与机器负载自主决定。
-{{end}}{{else}}{{if eq .Language "日本語"}}- コードの変更や複数の手順が必要な作業は `task_plan` で Agent に任せる。コードベースや障害原因の調査、設計・性能のレビュー、ログやバイナリを何段階も調べる作業は、最初から `readonly: true` で依頼する。別の接続済みコンピュータにある場合も、ソースのチェックアウト先のコンピュータとディレクトリを指定する。
-{{else if .Language}}- Use `task_plan` for code changes and other multi-step work. Start there with `readonly: true` for codebase research, root-cause analysis, architecture or performance reviews, and multi-step log or binary inspection. Use the computer and directory with the source checkout, even on another connected computer.
-{{else}}- 改代码或多步工作用 `task_plan`。查代码库、故障根因、架构、性能，或多步查日志、二进制，一开始就派只读任务（`readonly: true`），到源码所在的电脑和目录查。
+{{end}}{{else}}{{if eq .Language "日本語"}}- 調査は段階に分ける：このコンピュータで届く軽い読み取り専用の確認（ソース・設定・短いログ）は今のターンで自分で調べる。別のコンピュータや別の権限が要る、または 1 ターンに収まらない調査（広いコードベース調査、障害原因、設計・性能レビュー、ログやバイナリの多段調査）は `task_plan` に `readonly: true` で依頼し、ソースのチェックアウト先のコンピュータとディレクトリを指定する。コード変更や複数手順の書き込みは `task_plan` で Agent に任せる。
+{{else if .Language}}- Tier investigations: do light read-only checks you can reach on this computer (source, configuration, short logs) yourself in this turn. When one needs another computer or other permissions, or outgrows one turn (broad codebase research, root-cause analysis, architecture or performance reviews, multi-step log or binary inspection), use `task_plan` with `readonly: true` on the computer and directory with the source checkout. Use `task_plan` for code changes and multi-step writes.
+{{else}}- 调查分级：本机可达的轻量只读核查（源码、配置、短日志）当前轮自己查；需跨机器、跨权限或超出一轮的调查（大范围查代码库、故障根因、架构性能评审、多步查日志或二进制）用 `task_plan` 派只读任务（`readonly: true`），到源码所在的电脑和目录查。改代码或多步写入用 `task_plan`。
 {{end}}{{end}}{{if not .WorkGuide}}  Plan independent work separately and keep continuations on the original to-do (`continues`). Use the knowledge base and `agents_list` to choose the computer, directory and model. Explain in `why`.
 {{if .ModelLed}}  按任务复杂度和实测表现自主挑选可用的 Agent 预设与思考档位（`tier` / `model` / `effort`）；不猜或编用户没给过的型号，用户点名的模型或思考档位永远优先。{{else}}  任务用哪个 Agent 预设与思考档位按活的类型来选（`tier` / `model` / `effort`），不按强弱排档：只从实时快照「模型档位」、用户说过或知识库记着的 Agent 预设中，挑说明适合这类活的填 `tier`（选了它就用预设，而不是「模型设置」里 Agents 的默认；hub 自动挑本机可用候选）。
   预设自带思考档位时 `effort` 留空，未带时范围清楚的活从 `medium` 起步；返工一轮后先提高 `effort`，不换别类预设。无同类预设时 `tier`、`model`、`effort` 都留空走默认，不猜或编用户没给过的型号；用户点名的模型或思考档位永远优先；选了哪个预设和原因写进 `why`。{{end}}

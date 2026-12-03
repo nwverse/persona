@@ -71,7 +71,8 @@ var askRemindMax = 3
 // task's leader, then the main conversation), the one it is with (step; past the last: the user's), and since when.
 type askRoute struct {
 	todo     string
-	machine  string // where its rungs are: the assistant's conversations, on the assistant's machine
+	machine  string   // where its initial rung is (fallback when machines is empty)
+	machines []string // per-rung canonical computer, parallel to ladder
 	ladder   []string
 	step     int
 	routedAt time.Time // when this route began
@@ -94,6 +95,29 @@ func (r *askRoute) at() string {
 		return ""
 	}
 	return r.ladder[r.step]
+}
+
+func (r *askRoute) machineAt() string {
+	if r == nil {
+		return ""
+	}
+	if r.step >= 0 && r.step < len(r.machines) && r.machines[r.step] != "" {
+		return r.machines[r.step]
+	}
+	return r.machine
+}
+
+func (s *Service) askLadderMachines(ctx context.Context, ladder []string, fallback string) []string {
+	cfg := s.settings(ctx)
+	out := make([]string, len(ladder))
+	for i, rung := range ladder {
+		m := s.directionMachine(ctx, cfg, rung)
+		if m == "" {
+			m = fallback
+		}
+		out[i] = s.canonical(m)
+	}
+	return out
 }
 
 // escalationBook keeps which cards the user got through an escalation, so their answers become the task's decisions
@@ -383,15 +407,38 @@ func screenDecisionClass(ix proto.Interaction) proto.DecisionClass {
 	return ""
 }
 
+// dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
+// task workspace that ix came from, even when the emitting session is an
+// unlinked orphan.
+func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (Todo, bool) {
+	if ix.MachineID == "" || ix.SessionID == "" {
+		return Todo{}, false
+	}
+	cwd := strings.TrimSpace(ix.Cwd)
+	if cwd == "" {
+		if c, ok := s.session(ctx, s.canonical(ix.MachineID), ix.SessionID); ok {
+			cwd = strings.TrimSpace(c.Cwd)
+		}
+	}
+	if cwd == "" {
+		return Todo{}, false
+	}
+	return s.dedicatedTaskWorkspaceTodo(ctx, ix.MachineID, cwd)
+}
+
 // ownerTurnQuestion is an Agent question the owner answers on the spot. They started this turn, and no open Persona
 // task supervises the session (#18627 keeps #17771 for a turn the owner is in). A task-supervised Agent's question
-// stays with its supervisor. Missing turn evidence is not the owner. ask_user keeps its own decision-rights path.
-// A command approval, a folder-trust prompt and a delete warning keep theirs.
+// stays with its supervisor, and an unlinked orphan session inside a Persona-allocated dedicated task workspace never
+// counts as an interactive owner turn. Missing turn evidence is not the owner. ask_user keeps its own decision-rights
+// path. A command approval, a folder-trust prompt and a delete warning keep theirs.
 func (s *Service) ownerTurnQuestion(ctx context.Context, ix proto.Interaction) bool {
 	if !agentQuestionForOwner(ix) {
 		return false
 	}
 	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+		return false
+	}
+	if _, ok := s.dedicatedTaskWorkspaceCard(ctx, ix); ok {
 		return false
 	}
 	in := s.permissionTurnInput(ctx, ix)
@@ -598,14 +645,14 @@ func (s *Service) noLeaderAskRoutable(ix proto.Interaction) bool {
 }
 
 // askLadder is where a card of machine/sid's goes first: the conversations supervising its task, nearest first, the
-// task, and the machine those conversations are on (the assistant's: its leaders and its main conversation). None when
-// the agent is no supervised task's, the task already waits for the user, or the agent is a supervising conversation
-// (supervisorConversation). Without configured leaders, parsed terminal dialogs and non-six-class agent permissions and
-// questions still route to the task's supervisor (noLeaderAskRoutable), while six-class owner cards and plans stay with
-// the user.
+// task, and the machine those conversations are on (the assistant's: its leaders, live side conversations, and its
+// main conversation). None when the agent is no supervised task's, the task already waits for the user, or the agent
+// is a supervising conversation (supervisorConversation). Without configured leaders, parsed terminal dialogs and
+// non-six-class agent permissions and questions still route to the task's supervisor (noLeaderAskRoutable), while
+// six-class owner cards and plans stay with the user.
 //
-// A task no leader supervises has one rung: the task's own supervisor (ownSupervisor, supervise_background.go — the
-// main conversation).
+// A task no leader or eligible side conversation supervises has one rung: the task's own supervisor (ownSupervisor,
+// supervise_background.go — the main conversation).
 func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder []string, todo, home string, ok bool) {
 	machine, sid := ix.MachineID, ix.SessionID
 	cfg := s.settings(ctx)
@@ -636,12 +683,13 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if len(cfg.Leaders) == 0 && !s.noLeaderAskRoutable(ix) {
 		return nil, "", "", false
 	}
-	home = cfg.MachineID
 	if s.devs != nil {
 		machine = s.devs.Canonical(machine) // as the task's agents are kept
-		home = s.devs.Canonical(home)       // and as the session lists the apps see are (busyLocked reads stateSince)
 	}
 	t, found := s.taskOf(ctx, machine, sid)
+	if !found {
+		t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
+	}
 	if !found || t.Supervision == nil {
 		return nil, "", "", false
 	}
@@ -651,6 +699,13 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	}
 	if t.Supervision.state(t) == reviewNeedsUser && !t.Supervision.assigned() {
 		return nil, "", "", false
+	}
+	homeFor := func(id string) string {
+		m := s.directionMachine(ctx, cfg, id)
+		if s.devs != nil {
+			m = s.devs.Canonical(m) // as the session lists the apps see are (busyLocked reads stateSince)
+		}
+		return m
 	}
 	lead := s.effectiveSupervisor(ctx, cfg, t)
 	if s.agentSupervised(t) {
@@ -669,15 +724,73 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		// Side conversations supervise their own work too. Resolve the same
 		// destination as a supervision message when a runtime cannot receive it.
 		to := s.digestTarget(ctx, cfg, superviseSignal{Todo: t.ID, Kind: sigAsk, To: lead})
-		return []string{to}, t.ID, home, to != ""
+		return []string{to}, t.ID, homeFor(to), to != ""
 	}
 	if lead != cfg.Main && slices.Contains(cfg.Leaders, lead) {
 		if t.Supervision.assigned() {
-			return []string{lead}, t.ID, home, true // only owner-decision escalations go to main
+			return []string{lead}, t.ID, homeFor(lead), true // only owner-decision escalations go to main
 		}
-		return []string{lead, cfg.Main}, t.ID, home, true
+		return []string{lead, cfg.Main}, t.ID, homeFor(lead), true
 	}
-	return []string{s.ownSupervisor(cfg)}, t.ID, home, true
+	if s.sideAskSupervisor(ctx, cfg, t, lead) {
+		if t.Supervision.assigned() {
+			return []string{lead}, t.ID, homeFor(lead), true // only owner-decision escalations go to main
+		}
+		return []string{lead, cfg.Main}, t.ID, homeFor(lead), true
+	}
+	own := s.ownSupervisor(cfg)
+	return []string{own}, t.ID, homeFor(own), true
+}
+
+// sideAskSupervisor reports whether lead is a side conversation that can supervise non-screen interaction cards
+// (permission, question, plan) for task t. Archived, deleted, missing, inbox, guest, reporting, non-main-space,
+// outside-direction, former-main, or supervision-policy-incapable conversations return false so askLadder falls back
+// cleanly to ownSupervisor (main) instead of silently dropping cards. For an assigned side supervisor, a transient
+// home-machine disconnect or incomplete runtime inventory preserves lead instead of prematurely misrouting to main;
+// handOverUnreviewed transfers pending asks if the conversation turns out to be gone once the machine responds.
+func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, lead string) bool {
+	machine := s.directionMachine(ctx, cfg, lead)
+	if machine == "" || !s.sideSupervisor(ctx, cfg, lead) || isFormerMain(cfg, lead) {
+		return false
+	}
+	if _, reports := s.reporterOf(ctx, lead); reports {
+		return false
+	}
+	if s.isArchived(lead) {
+		return false
+	}
+	inbox, known := s.inboxOrigin(ctx, machine, lead)
+	if !known || inbox {
+		return false
+	}
+	if _, guest, err := s.guestOf(ctx, machine, lead); err != nil || guest {
+		return false
+	}
+	if d, _, loaded := s.directionSnapshot(ctx, lead); loaded && d.Outside != nil {
+		return false
+	}
+	if c, ok := s.session(ctx, machine, lead); ok {
+		return c.Assistant && !c.IsDeleted() && !c.Archived && c.Space == "" && !runtimeSessionLacksSupervisionPolicy(c)
+	}
+	if !t.Supervision.assigned() {
+		return false
+	}
+	if d, ok := s.device(ctx, machine); !ok || !d.Online || !d.Reachable {
+		return true
+	}
+	list, err := s.sessions(ctx, machine)
+	if err != nil {
+		return true
+	}
+	for _, c := range list {
+		if c.SessionID == lead {
+			return c.Assistant && !c.IsDeleted() && !c.Archived && c.Space == "" && !runtimeSessionLacksSupervisionPolicy(c)
+		}
+	}
+	if _, deleted, err := s.deletedConversation(ctx, machine, lead); err == nil && deleted {
+		return false
+	}
+	return !sideRuntimeInventoryReady(lead, list)
 }
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.
@@ -699,6 +812,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if !ok {
 		return false
 	}
+	machines := s.askLadderMachines(ctx, ladder, home)
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[ix.ID]
 	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
@@ -706,7 +820,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 		return true
 	}
 	now := time.Now()
-	p.route = &askRoute{todo: todo, machine: home, ladder: ladder, routedAt: now, since: now, held: now}
+	p.route = &askRoute{todo: todo, machine: home, machines: machines, ladder: ladder, routedAt: now, since: now, held: now}
 	p.ix.Delegating = true
 	s.fleet.mu.Unlock()
 	shown := ix
@@ -917,10 +1031,11 @@ func (s *Service) askTick(now time.Time) {
 // s.fleet.mu is held.
 func (r *askRoute) needsYouLocked(s *Service) bool {
 	to := r.at()
-	if to == "" || r.machine == "" {
+	machine := r.machineAt()
+	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{r.machine, to}]
+	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
 	return ok && mk.state == proto.StateNeedsYou
 }
 
@@ -928,10 +1043,11 @@ func (r *askRoute) needsYouLocked(s *Service) bool {
 // through the card (or whatever else), so its hold does not run out meanwhile. s.fleet.mu is held.
 func (r *askRoute) busyLocked(s *Service) bool {
 	to := r.at()
-	if to == "" || r.machine == "" {
+	machine := r.machineAt()
+	if to == "" || machine == "" {
 		return false
 	}
-	mk, ok := s.fleet.stateSince[[2]string{r.machine, to}]
+	mk, ok := s.fleet.stateSince[[2]string{machine, to}]
 	return ok && mk.state == proto.StateWorking
 }
 
