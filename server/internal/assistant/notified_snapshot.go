@@ -48,7 +48,7 @@ func notifiedForSnapshot(items []assistantwire.NotificationRecord, now time.Time
 		if it.Kind != assistantwire.NotificationKindNotifyUser && it.Kind != assistantwire.NotificationKindRoutinePush {
 			continue
 		}
-		title := clip(oneLine(strings.TrimSpace(it.Title)), notifiedSnapshotTitle)
+		title := clip(oneLine(strings.TrimSpace(it.Title)), notifiedSnapshotTitle-1) // clip adds an ellipsis: at most notifiedSnapshotTitle in all
 		if title == "" {
 			continue
 		}
