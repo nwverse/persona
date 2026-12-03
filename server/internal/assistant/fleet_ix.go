@@ -1804,13 +1804,10 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 				s.fleet.screenAnswered = map[string]answeredScreen{}
 			}
 			s.fleet.screenAnswered[id] = answeredScreen{machine: p.ix.MachineID, session: p.ix.SessionID,
-				until: time.Now().Add(screenAnsweredQuiet)}
+				createdAt: p.ix.CreatedAt}
 		} else if p.ix.Kind == proto.IxScreen {
 			// Handed back to the computer: no key goes, the dialog stays, and the next list must not ask it again.
-			if s.fleet.screenHandedBack == nil {
-				s.fleet.screenHandedBack = map[string]screenGone{}
-			}
-			s.fleet.screenHandedBack[id] = screenGone{machine: p.ix.MachineID, session: p.ix.SessionID, at: time.Now()}
+			s.handBackScreenLocked(p.ix)
 		}
 	} else if p != nil {
 		p.claimed = true

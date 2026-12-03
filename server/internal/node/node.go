@@ -1400,10 +1400,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		route, hasRoute = sessionRouteFrom(ctx)
 	}
 	if hasRoute {
-		ctx = withSessionRoute(ctx, route)
 		if route.Kind == proto.SessionRouteAppServer {
-			p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+			if terminal := n.codexTerminalControlRoute(method, p.SessionID); terminal.Valid() {
+				route = terminal
+			} else {
+				p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+			}
 		}
+		ctx = withSessionRoute(ctx, route)
 	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
 	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route

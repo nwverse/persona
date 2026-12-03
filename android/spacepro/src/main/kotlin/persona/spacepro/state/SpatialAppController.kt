@@ -741,8 +741,8 @@ class SpatialAppController(
         activeScope.launch {
             runCatching {
                 transport.resolveOccurrence(interaction, resolution)
-            }.onSuccess {
-                if (activeHubScope !== hubScope) return@onSuccess
+            }.onSuccess { outcome ->
+                if (activeHubScope !== hubScope || outcome.queued) return@onSuccess
                 updatePendingInteractions { pending -> pending.filterNot { it.id == interaction.id } }
                 loadSessionItems(interaction.sessionKey)
             }.onFailure { err ->

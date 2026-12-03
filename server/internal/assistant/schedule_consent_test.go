@@ -719,6 +719,9 @@ func TestScheduleConsentPreparedCardWaitDetachAndExpiry(t *testing.T) {
 			t.Cleanup(func() { approvalWaitingWindow = oldWait })
 
 			ft := newFleetTestNoStore(t)
+			// A snapshot applied after the card resolved can leave a phone-ask waiter for it: withdraw it before the
+			// bubble ends, or the bubble panics on the blocked goroutine and takes the package down.
+			defer ft.s.askOnPhone(nil)
 			preparedTestConversation(ft)
 			setTasks(ft.s)
 			registerLiveSession(ft.s, ft.f, "mac", "s1")
@@ -767,6 +770,9 @@ func TestScheduleConsentPreparedCardWaitDetachAndExpiry(t *testing.T) {
 			t.Cleanup(func() { approvalWaitingWindow = oldWait })
 
 			ft := newFleetTestNoStore(t)
+			// A snapshot applied after the card resolved can leave a phone-ask waiter for it: withdraw it before the
+			// bubble ends, or the bubble panics on the blocked goroutine and takes the package down.
+			defer ft.s.askOnPhone(nil)
 			preparedTestConversation(ft)
 			setTasks(ft.s)
 			registerLiveSession(ft.s, ft.f, "mac", "s1")
