@@ -2,6 +2,34 @@ import Foundation
 import Testing
 @testable import Persona
 
+private final class ResolveAnswerProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "resolve-answer.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let status: Int
+        let body: String
+        switch request.value(forHTTPHeaderField: "Prefer") {
+        case "respond-async":
+            status = 202
+            body = #"{"ok":true,"status":"queued"}"#
+        case nil:
+            status = 200
+            body = #"{"ok":true}"#
+        default:
+            status = 400
+            body = #"{"error":"unexpected preference"}"#
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 @MainActor
 struct AnsweredTests {
     @Test func dismissYieldsHandOverText() {
@@ -108,6 +136,24 @@ struct AnsweredTests {
         hub.on("POST", path, json: #"{"ok":true}"#)
         _ = try await hub.client.resolve("task/42", .cancelled)
         #expect(hub.sent("POST", path).count == 1)
+    }
+
+    @Test func resolveResultDecodesQueuedReceipt() throws {
+        let result = try JSONDecoder().decode(ResolveResult.self, from: Data(#"{"ok":true,"status":"queued"}"#.utf8))
+        #expect(result.ok == true && result.status == "queued")
+        #expect(result.already == nil && result.resolution == nil)
+    }
+
+    @Test(arguments: [true, false, nil] as [Bool?])
+    func resolveSendsAsyncPreferenceOnlyForQueueCapableCards(_ canQueue: Bool?) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ResolveAnswerProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let url = try #require(URL(string: "https://resolve-answer.invalid"))
+        let api = APIClient(config: ServerConfig(url: url, token: "t"), session: session)
+        let result = try await api.resolve("ix_1", Resolution(answers: ["Which one?": "First"]), canQueue: canQueue == true)
+        #expect(result.ok == true && result.status == (canQueue == true ? "queued" : nil))
     }
 
     @Test func replaceInteractionsDoesNotResurrectLocallyEndedCards() {

@@ -10,6 +10,20 @@ nonisolated struct ResolveResult: Codable, Sendable {
     var resolution: Resolution?
 }
 
+// The hub still holds the card in these states (#18270). A terminal draft or dialog refused delivery before typing
+// anything, so the user can try again once it is cleared.
+nonisolated enum AnswerDelivery: String, Sendable {
+    case queued, unconfirmed
+    case inputDraft = "input_draft"
+    case dialogOpen = "dialog_open"
+
+    var blocksAnswer: Bool { self == .queued || self == .unconfirmed }
+}
+
+nonisolated extension Interaction {
+    var answerDeliveryState: AnswerDelivery? { answerDelivery.flatMap(AnswerDelivery.init(rawValue:)) }
+}
+
 nonisolated struct AnswerLine: Hashable, Sendable {
     var label: String
     var answer: String

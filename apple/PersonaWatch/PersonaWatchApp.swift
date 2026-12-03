@@ -342,7 +342,7 @@ final class WatchModel {
         // To the hub of the interaction's own group.
         guard canAnswer(ix), let api = api(ix.group) else { return }
         do {
-            _ = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire)
+            _ = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: ix.canQueueAnswer == true)
             interactions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             petInteractions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             forgetSeen(ix.uid)
