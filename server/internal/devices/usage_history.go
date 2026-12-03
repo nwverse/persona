@@ -26,6 +26,8 @@ const (
 	usageDaysDefault = 20 * 7
 	// usageHoursMax is the most days GET /api/v1/usage/hours gives by the hour (the ten-minute rows' week).
 	usageHoursMax = 7
+	// usagePaceDays: the usual day is the average of this many days before today (UsagePace).
+	usagePaceDays = 7
 )
 
 // usageHistoryStore keeps the history: rolls the ten-minute rows past a week up into hours (db.RollupUsageHours) and
@@ -82,6 +84,23 @@ type UsageHours struct {
 	Agents   []UsageAgentShare   `json:"agents"`
 	Total    UsageTokens         `json:"total"`
 	Stored   bool                `json:"stored"`
+	// Pace is today against a usual day; absent without the history in Postgres or with nothing used in the days
+	// before today (an older manager never sends it).
+	Pace *UsagePace `json:"pace,omitempty"`
+}
+
+// UsagePace is today's tokens against the usual day (#21788, the web's Resources page): the average of the
+// usagePaceDays days before today in the user's zone, up to this time of day and whole, and by the hour on the clock.
+// Every kind of token, as today's tokens.
+type UsagePace struct {
+	Today      int64 `json:"today"`        // today's tokens so far
+	UsualByNow int64 `json:"usual_by_now"` // the days before's average up to this time of day
+	UsualDay   int64 `json:"usual_day"`    // the days before's average whole day
+	Projected  int64 `json:"projected"`    // today's, and the days before's average after this time of day
+	Days       int   `json:"days"`         // the days the average is over
+	// UsualHours: the days before's average in each hour on the clock, 0 to 23 (an hour a clock change repeats adds
+	// to its hour; one it skips has nothing), to draw the usual day.
+	UsualHours []int64 `json:"usual_hours"`
 }
 
 // usageDayBounds are the starts of the last n days in loc and the start of tomorrow (n+1 times).
@@ -259,7 +278,67 @@ func (d *Devices) usageHours(ctx context.Context, n int, now time.Time) (UsageHo
 	slices.SortFunc(out.Agents, func(a, b UsageAgentShare) int {
 		return cmp.Or(cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Agent, b.Agent))
 	})
+	if stored {
+		if out.Pace, err = d.usagePace(ctx, now); err != nil {
+			return UsageHours{}, err
+		}
+	}
 	return out, nil
+}
+
+// usagePace is today against the usagePaceDays days before it in the user's zone, from the stored history; nil when
+// nothing was used in those days (no usual day to compare with).
+func (d *Devices) usagePace(ctx context.Context, now time.Time) (*UsagePace, error) {
+	loc := d.location()
+	n := usagePaceDays
+	starts := usageDayBounds(now, loc, n+1) // the n days before today, today, tomorrow
+	local := now.In(loc)
+	// Each day before today in two (from its start to this time of day, then to the next day's start), then today
+	// so far: span 2i is day i's morning, 2i+1 the rest of it, 2n today.
+	bounds := make([]time.Time, 0, 2*n+2)
+	for _, start := range starts[:n] {
+		y, m, day := start.Date()
+		bounds = append(bounds, start, time.Date(y, m, day, local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), loc))
+	}
+	bounds = append(bounds, starts[n], now)
+	spans, _, err := d.usageSpans(ctx, bounds, db.UsageSum)
+	if err != nil {
+		return nil, err
+	}
+	var before, after, today int64
+	for _, s := range spans {
+		switch tok := spanTokens(s).Total(); {
+		case s.Span == 2*n:
+			today += tok
+		case s.Span >= 0 && s.Span < 2*n && s.Span%2 == 0:
+			before += tok
+		case s.Span > 0 && s.Span < 2*n:
+			after += tok
+		}
+	}
+	if before+after == 0 {
+		return nil, nil
+	}
+	// the same days by the hour, added up by the hour on the clock
+	var hours []time.Time
+	for t := starts[0]; !t.After(starts[n]); t = t.Add(time.Hour) {
+		hours = append(hours, t)
+	}
+	byHour, _, err := d.usageSpans(ctx, hours, db.UsageSum)
+	if err != nil {
+		return nil, err
+	}
+	usual := make([]int64, 24)
+	for _, s := range byHour {
+		if s.Span >= 0 && s.Span < len(hours)-1 {
+			usual[hours[s.Span].In(loc).Hour()] += spanTokens(s).Total()
+		}
+	}
+	for h := range usual {
+		usual[h] /= int64(n)
+	}
+	return &UsagePace{Today: today, UsualByNow: before / int64(n), UsualDay: (before + after) / int64(n),
+		Projected: today + after/int64(n), Days: n, UsualHours: usual}, nil
 }
 
 // usageDaysParam reads ?days= (def without it), 1 to most.

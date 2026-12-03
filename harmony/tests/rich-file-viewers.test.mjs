@@ -236,8 +236,9 @@ test('HTMLFileResources inlines relative siblings, respects depth/file/byte caps
   assert.equal(result.missing, 1);
 
   const isolated = wrapIsolatedHTMLFile('<p>Hi</p>', false, false, false);
-  assert.match(isolated, /script-src 'none'/);
+  assert.match(isolated, /default-src 'none'; script-src 'none'; style-src 'unsafe-inline' data: blob:; img-src data: blob:/);
   assert.match(isolated, /connect-src 'none'/);
+  assert.match(isolated, /name="viewport"/);
 });
 
 test('DemoRichMediaFixtures, DemoRepository, RemoteDocument, and 4 locales are complete and consistent', async () => {
@@ -320,8 +321,13 @@ test('DemoRichMediaFixtures, DemoRepository, RemoteDocument, and 4 locales are c
 
   for (const viewer of ['HTMLFileView.ets', 'NotebookFileView.ets']) {
     const vSrc = readFileSync(new URL(`../entry/src/main/ets/components/${viewer}`, import.meta.url), 'utf8');
+    assert.ok(vSrc.includes("Web({ src: '', controller: this.controller, incognitoMode: true })"), `${viewer} avoids src=about:blank race`);
+    assert.ok(vSrc.includes("url === 'about:blank'"), `${viewer} ignores initial blank onPageEnd`);
     assert.ok(vSrc.includes("loadData(encodeHtmlUtf8Base64(doc), 'text/html', 'base64')"), `${viewer} uses base64 loadData`);
     assert.ok(vSrc.includes('isSandboxInitialLoadUrl'), `${viewer} checks isSandboxInitialLoadUrl`);
     assert.ok(vSrc.includes('.onPageEnd('), `${viewer} clears doc latch in onPageEnd`);
   }
+  const htmlViewSrc = readFileSync(new URL('../entry/src/main/ets/components/HTMLFileView.ets', import.meta.url), 'utf8');
+  assert.ok(htmlViewSrc.includes('.blockNetwork(!this.networkEnabled)'), 'HTMLFileView keeps network blocked when disabled');
+  assert.ok(htmlViewSrc.includes('isAllowedSandboxSubresourceUrl'), 'HTMLFileView filters subresources via allowlist');
 });

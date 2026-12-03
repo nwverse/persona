@@ -184,13 +184,16 @@ export struct HTMLFileView {
         .justifyContent(FlexAlign.Center)
       } else {
         ForEach([this.webGeneration], (_gen: number) => {
-          Web({ src: 'about:blank', controller: this.controller, incognitoMode: true })
+          Web({ src: '', controller: this.controller, incognitoMode: true })
             .javaScriptAccess(this.scriptsEnabled)
             .fileAccess(false)
             .domStorageAccess(false)
             .databaseAccess(false)
             .geolocationAccess(false)
-            .onlineImageAccess(this.networkEnabled)
+            .imageAccess(true)
+            // ArkWeb suppresses inlined data:image/* siblings when onlineImageAccess is false;
+            // remote HTTP/HTTPS fetches stay blocked by blockNetwork, CSP, and onInterceptRequest.
+            .onlineImageAccess(true)
             .blockNetwork(!this.networkEnabled)
             .multiWindowAccess(false)
             .allowWindowOpenMethod(false)
@@ -201,7 +204,9 @@ export struct HTMLFileView {
             .onLoadIntercept((event): boolean => {
               return this.handleLoadIntercept(event.data.getRequestUrl(), event.data.isMainFrame());
             })
-            .onPageEnd((): void => {
+            .onPageEnd((event): void => {
+              const url = (event?.url || '').trim().toLowerCase();
+              if (!url || url === 'about:blank') return;
               if (this.docPending) {
                 this.docPending = false;
                 this.allowBlankLoad = false;

@@ -312,9 +312,9 @@ export function wrapIsolatedHTMLFile(
   const colorScheme = dark ? 'dark' : 'light';
   const scriptSrc = scriptsEnabled
     ? networkEnabled
-      ? "script-src * 'unsafe-inline' 'unsafe-eval' data: blob:;"
-      : "script-src 'unsafe-inline' 'unsafe-eval' data: blob:;"
-    : "script-src 'none';";
+      ? "script-src * 'unsafe-inline' 'unsafe-eval' data: blob:"
+      : "script-src 'unsafe-inline' 'unsafe-eval' data: blob:"
+    : "script-src 'none'";
   const cspParts = networkEnabled
     ? [
         "default-src * data: blob: 'unsafe-inline'",
@@ -335,9 +335,13 @@ export function wrapIsolatedHTMLFile(
         "base-uri 'none'",
         "form-action 'none'"
       ];
+  const viewportMeta = /<meta\b[^>]*name\s*=\s*["']?viewport["']?/i.test(html)
+    ? ''
+    : '<meta name="viewport" content="width=device-width,initial-scale=1">';
   const headInjection =
     '<meta charset="utf-8">' +
-    '<meta http-equiv="Content-Security-Policy" content="' + cspParts.join(' ') + '">' +
+    viewportMeta +
+    '<meta http-equiv="Content-Security-Policy" content="' + cspParts.join('; ') + '">' +
     '<style>:root{color-scheme:' + colorScheme + ';}</style>';
 
   if (/<head\b[^>]*>/i.test(html)) {
