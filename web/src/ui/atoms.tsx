@@ -141,6 +141,7 @@ export function IconButton({
     <button
       type="button"
       ref={buttonRef}
+      data-icon-button={icon}
       aria-label={label}
       aria-pressed={pressed}
       title={label}

@@ -3,6 +3,8 @@
   "target": "选择连接方式",
   "target_app": "Persona App",
   "target_web": "浏览器",
+  "hint_code": "在另一台设备上通过 Hub 地址打开 Persona，把一次性配对码粘贴到登录页。",
+  "copy_code": "复制一次性配对码",
   "qr_app": "App 配对二维码",
   "qr_web": "网页登录二维码",
   "hint_app": "请在手机端 Persona 的配对页面扫描此二维码；在 Mac 或 Android 设备上，也可以复制配对链接后粘贴使用。",

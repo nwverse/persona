@@ -1,0 +1,7 @@
+<resources>
+    <string name="spacepro_web_save_error">Couldn’t save this file. Try downloading it again.</string>
+    <string name="spacepro_web_save_retained">Your original is protected. Reconnect the drive and choose the same file in Save As to restore it.</string>
+    <string name="spacepro_web_save_restored">Your original file was restored. Start the download again to save a new copy.</string>
+    <string name="spacepro_web_microphone_title">Use the headset microphone?</string>
+    <string name="spacepro_web_microphone_message">Allow this Persona workspace to use your microphone for this voice action.</string>
+</resources>

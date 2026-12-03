@@ -10,6 +10,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -149,7 +150,7 @@ class SpaceProV2FlowsTest {
             assertEquals("PICO Space Pro", tokenReqJson["name"]?.jsonPrimitive?.contentOrNull)
             assertEquals("phone", tokenReqJson["kind"]?.jsonPrimitive?.contentOrNull)
 
-            // Loopback endpoint stays prioritized ahead of discovered remote fallback, and WebView uses #token= fragment.
+            // The native connection keeps its loopback endpoint ahead of the discovered remote fallback.
             val allowed = SpatialAppController.filterAllowedHubUrls(paired.address, paired.candidates + parsed.alternates)
             val prioritized = SpatialAppController.prioritizeLoopbackUrls(allowed)
             assertEquals("http://127.0.0.1:$port", prioritized.first())
@@ -158,16 +159,14 @@ class SpaceProV2FlowsTest {
 
             val webAccess = SpatialAppController.resolveHubWebAccess(
                 liveUrl = prioritized.first(),
-                allAllowedUrls = prioritized,
                 token = paired.token,
                 fingerprint = paired.fingerprint,
                 systemOrigins = paired.systemOrigins,
             )
             assertNotNull(webAccess)
             assertTrue(webAccess!!.loopbackPreferred)
+            assertEquals("http://127.0.0.1:$port", webAccess.hubUrl)
             assertFalse(webAccess.toString().contains("jd_durable_spacepro_token"))
-            val inboxUrl = SpatialAppController.buildAuthenticatedWebUrl(webAccess, HubWebDestination.Inbox.routePath)
-            assertEquals("http://127.0.0.1:$port/inbox#token=jd_durable_spacepro_token", inboxUrl)
         }
     }
 
@@ -869,16 +868,37 @@ class SpaceProV2FlowsTest {
             assertFalse("non-translatable key '$key' must not be duplicated in values-ja", key in jaEntries)
         }
 
-        // Verify PXRC-Package-R1001 3-layer 3D launcher icon declarations exist in drawables_3d.xml.
+        // The PICO launcher composites the two original Vision layers front to back, with matching SDFs.
         val iconArrays = parseStringArrays(File(resDir, "values/drawables_3d.xml"))
         assertEquals(
-            listOf("@drawable/icon_3d_layer_2", "@drawable/icon_3d_layer_1", "@drawable/icon_3d_layer_0"),
+            listOf("@drawable/icon_3d_layer_1", "@drawable/icon_3d_layer_0"),
             iconArrays["icon_3d_list"],
         )
         assertEquals(
-            listOf("@drawable/icon_3d_sdf_2", "@drawable/icon_3d_sdf_1", "@drawable/icon_3d_sdf_0"),
+            listOf("@drawable/icon_3d_sdf_1", "@drawable/icon_3d_sdf_0"),
             iconArrays["icon_sdf_list"],
         )
+    }
+
+    @Test
+    fun launcherArtworkMatchesTheWebAndroidAndVisionAssets() {
+        val res = locateSpaceProResDir().canonicalFile
+        val repo = generateSequence(res) { it.parentFile }.first { File(it, "web/public/manifest.webmanifest").isFile }
+        val vision = "apple/Persona/Resources/Assets.xcassets/AppIcon-Vision.solidimagestack"
+        val phone = "android/app/src/main/res"
+        val sources = mapOf(
+            "mipmap-xxxhdpi/ic_spatial_launcher.png" to "web/public/app-icon-maskable-512.png",
+            "mipmap-anydpi-v26/ic_spatial_launcher.xml" to "$phone/mipmap-anydpi-v26/ic_launcher.xml",
+            "drawable/ic_launcher_fg.xml" to "$phone/drawable/ic_launcher_fg.xml",
+            "drawable/ic_launcher_mono.xml" to "$phone/drawable/ic_launcher_mono.xml",
+            "drawable-nodpi/ic_launcher_art.png" to "$phone/drawable-nodpi/ic_launcher_art.png",
+            "drawable-nodpi/ic_launcher_mono_art.png" to "$phone/drawable-nodpi/ic_launcher_mono_art.png",
+            "drawable/icon_3d_layer_0.png" to "$vision/Back.solidimagestacklayer/Content.imageset/back.png",
+            "drawable/icon_3d_layer_1.png" to "$vision/Front.solidimagestacklayer/Content.imageset/front.png",
+        )
+        for ((pico, original) in sources) {
+            assertArrayEquals(pico, File(repo, original).readBytes(), File(res, pico).readBytes())
+        }
     }
 
     // -------------------------------------------------------------------------

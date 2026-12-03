@@ -14,8 +14,9 @@ import { moduleSwitchedOff } from "../core/module-switch";
 import { rememberedHubServes, rememberHubModules } from "../core/module-hub-storage";
 import { MODULES_FEATURE } from "../core/module-flags";
 import { addCatalogs } from "../i18n";
-import { getToken } from "../lib/api";
+import { embeddedPageToken } from "../lib/api";
 import { BASE, stripBase } from "../lib/base";
+import { socketCredentialQuery } from "../lib/spacepro-session";
 import { screenShare } from "./screen-share/module";
 
 export const STANDALONE_MODULES: readonly ModuleDescriptor[] = [screenShare];
@@ -40,7 +41,8 @@ export function helloFeatures(token: string, ms = HELLO_WAIT_MS): Promise<string
     };
     const timer = setTimeout(() => finish(null), ms);
     try {
-      sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${BASE}/api/v1/ws?token=${encodeURIComponent(token)}`);
+      const query = socketCredentialQuery(token);
+      sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${BASE}/api/v1/ws${query ? "?" + query : ""}`);
     } catch {
       return finish(null);
     }
@@ -81,7 +83,7 @@ export async function standalonePage(address: string, list: readonly ModuleDescr
   const d = base ? list.find((m) => m.standalonePages?.includes(base)) : undefined;
   if (!d) return null;
   // the token the app put in the fragment for the page, else this browser's own
-  const token = new URLSearchParams(u.hash.replace(/^#/, "")).get("token")?.trim() || getToken();
+  const token = embeddedPageToken(new URLSearchParams(u.hash.replace(/^#/, "")).get("token"));
   if (moduleSwitchedOff(d.id) || !(await hubServesHere(d, token, hello))) {
     if (u.hash) window.history.replaceState(window.history.state, "", u.pathname + u.search);
     return null;

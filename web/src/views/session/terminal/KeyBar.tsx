@@ -164,7 +164,7 @@ export function KeyBar({ feed, v, onEditShortcuts }: { feed: KeyFeed; v: KeyView
         />
       )}
       {lineBox && <LineBox onSend={(line) => feed.typeText(line, true)} onClose={() => setLineBox(false)} />}
-      <div role="toolbar" aria-label={t("session-terminal-keybar.title")} className="flex items-center gap-1">
+      <div data-terminal-keybar role="toolbar" aria-label={t("session-terminal-keybar.title")} className="flex items-center gap-1">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scrollbar-none">
           <ModifierKeyCap k="ctrl" label="Ctrl" name="Control" feed={feed} state={v.mods.ctrl} disabled={off} />
           <Key label="Esc" title="Esc" disabled={off} onPress={k("esc")} />

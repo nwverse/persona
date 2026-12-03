@@ -291,4 +291,8 @@
     <string name="spacepro_more_sessions">其他会话</string>
     <string name="spacepro_no_messages">这个会话还没有消息。</string>
     <string name="spacepro_read_only_session">此会话仅供查看。</string>
+    <string name="spacepro_workspace_tools">空间工具</string>
+    <string name="spacepro_workspace_unavailable">无法打开工作台。</string>
+    <string name="spacepro_workspace_offline">Hub 已离线，重新连接后即可继续。</string>
+    <string name="spacepro_workspace_link_unavailable">没有可打开此链接的浏览器。</string>
 </resources>

@@ -1,3 +1,4 @@
+import { writeWindowDraft } from "./draft-persistence";
 import { conversationKeyDeleted, onConversationDeleted } from "./conversation-deleted";
 import { canonicalStorageKey, storedKeyAlias, storedValue, storeValue, removeStoredValue } from "./compatibility";
 // Changes to a composer's draft from outside it: the message menu's "Quote" / "Edit", a queued message pulled back, an
@@ -404,6 +405,7 @@ function dropConversation(store: Storage, id: string) {
       if (!k) continue;
       try {
         store.removeItem(k);
+        if (k === key) writeWindowDraft?.(key, null);
       } catch {
         // blocked storage: nothing to do
       }
@@ -428,6 +430,7 @@ export function safeDraftWrite(targetKey: string, write: () => void) {
   if (!store) return;
   try {
     write();
+    writeWindowDraft?.(targetKey, store);
     enforceDraftBound(store, targetKey);
     return;
   } catch {
@@ -439,6 +442,7 @@ export function safeDraftWrite(targetKey: string, write: () => void) {
     dropConversation(store, id);
     try {
       write();
+      writeWindowDraft?.(targetKey, store);
       return;
     } catch {
       // still full: drop the next oldest conversation
@@ -452,6 +456,7 @@ export function safeDraftRemove(storedKey: string) {
   try {
     if (storedKey.startsWith(DRAFT_PREFIX)) removeStoredValue(storedKey);
     else localStorage.removeItem(storedKey);
+    writeWindowDraft?.(storedKey, null);
   } catch {
     // the stale entry stays, but typing and sending keep working
   }

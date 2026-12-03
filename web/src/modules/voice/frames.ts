@@ -2,6 +2,7 @@
 // wire.ts). As iOS's VoiceWire.swift: an unknown frame comes back as `other`, a missing or odd field falls back to its
 // default, so a newer extension never breaks an older page. Only a call uses them, so they load with its code
 // (call-stack.ts, #3461), not with the first screen.
+import { socketCredentialSearch } from "../../lib/spacepro-session";
 import {
   DEFAULT_INPUT_RATE, DEFAULT_OUTPUT_RATE,
   type VoiceFrame, type VoiceStart, type VoiceTargetInfo,
@@ -151,5 +152,5 @@ function cleanPrefix(raw: string): string {
  *  strips it before forwarding, as it does for /api/v1/ws). */
 export function voiceSocketURL(loc: { protocol: string; host: string }, base: string, root: string, extensionID: string, token: string): string {
   const scheme = loc.protocol === "https:" ? "wss:" : "ws:";
-  return `${scheme}//${loc.host}${cleanPrefix(base)}/api/v1${cleanPrefix(root)}/${encodeURIComponent(extensionID)}/ws?token=${encodeURIComponent(token)}`;
+  return `${scheme}//${loc.host}${cleanPrefix(base)}/api/v1${cleanPrefix(root)}/${encodeURIComponent(extensionID)}/ws${socketCredentialSearch(token)}`;
 }

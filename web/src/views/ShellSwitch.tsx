@@ -201,7 +201,7 @@ export function ShellSwitchView({ page, waiting, showMessages = false, deps }: {
   const handleClick = deps?.onRouteClick;
   const pages = showMessages || page === "messages" ? [...SHELL_PAGES, MESSAGES_SHELL_PAGE] : SHELL_PAGES;
   return (
-    <nav aria-label={t("shellswitch.switch_page")} className="flex h-8 max-w-full min-w-0 items-center gap-0.5 rounded-full bg-inset p-0.5 shadow-hairline">
+    <nav data-shell-switch aria-label={t("shellswitch.switch_page")} className="flex h-8 max-w-full min-w-0 items-center gap-0.5 rounded-full bg-inset p-0.5 shadow-hairline">
       {pages.map((p) => {
         const on = p.page === page;
         const badge = p.page === "agents" && waiting > 0 ? waiting : 0;

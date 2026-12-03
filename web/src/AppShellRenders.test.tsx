@@ -31,7 +31,8 @@ vi.mock("./views/SidePanel", () => ({ SidePanel: () => null }));
 vi.mock("./views/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
 vi.mock("./lib/store", async (load) => ({ ...(await load<typeof import("./lib/store")>()), connect: () => {}, disconnect: () => {} }));
 import { getState, refresh, reset, upsertSession } from "./lib/store";
-import { setToken } from "./lib/api";
+import { notifyUnauthorized, setToken } from "./lib/api";
+import { t } from "./i18n";
 import type { Machine, Session } from "./lib/types";
 import { App } from "./App";
 
@@ -87,4 +88,22 @@ describe("a sessions push", () => {
     expect(document.title).not.toMatch(/^\(\d+\)/);
     expect(drawn.sidebar).toBe(sidebar);
   });
+});
+
+it("opens the official shell through the headset gateway and returns an expired pairing to headset settings", async () => {
+  localStorage.clear();
+  vi.stubGlobal("location", new URL("http://p-0123456789abcdef0123456789abcdef.persona.localhost:41001/"));
+  const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Android PersonaSpacePro/1");
+  try {
+    act(() => root.render(<App />));
+    await flush();
+    expect(drawn.sidebar).toBeGreaterThan(0);
+    expect(localStorage.getItem("persona.token")).toBeNull();
+    act(() => notifyUnauthorized());
+    await flush();
+    expect(host.textContent).toContain(t("app.headset_reconnect"));
+    expect(host.querySelector("input")).toBeNull();
+  } finally {
+    ua.mockRestore();
+  }
 });

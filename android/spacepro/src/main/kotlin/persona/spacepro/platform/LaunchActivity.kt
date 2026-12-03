@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.pico.spatial.ui.platform.stub.SpatialLaunchActivity
@@ -16,13 +18,16 @@ import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.pairing.SpaceProPasswordLogin
 import persona.spacepro.state.SpatialAppController
+import persona.spacepro.ui.HubWorkspaceBack
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
+import java.util.UUID
 
 class LaunchActivity : SpatialLaunchActivity() {
+    private val pendingWebActions = mutableMapOf<String, () -> Unit>()
     private val backInvokedCallback = OnBackInvokedCallback {
-        if (!SpatialAppController.shared.handleBackNavigation()) {
+        if (!SpatialAppController.shared.handleBackNavigation() && !HubWorkspaceBack.goBack()) {
             moveTaskToBack(true)
         }
     }
@@ -57,7 +62,33 @@ class LaunchActivity : SpatialLaunchActivity() {
                 currentActivityRef = WeakReference(null)
             }
         }
+        val cancel = pendingWebActions.values.toList()
+        pendingWebActions.clear()
+        cancel.forEach { it() }
         super.onDestroy()
+    }
+
+    /** An abandoned picker still consumes its own result. A new document can never receive that result. */
+    internal fun <I, O> launchForWorkspace(contract: ActivityResultContract<I, O>, input: I, onResult: (O?) -> Unit): () -> Unit {
+        val key = "workspace-${UUID.randomUUID()}"
+        var receiver: ((O?) -> Unit)? = onResult
+        lateinit var launcher: ActivityResultLauncher<I>
+        fun finish(value: O?) {
+            pendingWebActions.remove(key)
+            launcher.unregister()
+            val callback = receiver
+            receiver = null
+            callback?.invoke(value)
+        }
+        launcher = activityResultRegistry.register(key, contract, ::finish)
+        pendingWebActions[key] = { finish(null) }
+        try {
+            launcher.launch(input)
+        } catch (_: RuntimeException) {
+            // PICO editions can omit a system picker, or deny launching it from a closing window.
+            finish(null)
+        }
+        return { receiver = null }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -144,6 +175,10 @@ class LaunchActivity : SpatialLaunchActivity() {
 
         private val activityLock = Any()
         private var currentActivityRef: WeakReference<LaunchActivity> = WeakReference(null)
+
+        internal fun workspaceHost(): LaunchActivity? = synchronized(activityLock) {
+            currentActivityRef.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+        }
 
         /** Requests runtime `RECORD_AUDIO` from the active `LaunchActivity` when available. */
         fun requestRecordAudioPermission(context: Context): Boolean {

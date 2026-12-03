@@ -9,6 +9,8 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
+        <!-- Each embedded workspace binds a fresh origin beneath this loopback-only DNS suffix. -->
+        <domain includeSubdomains="true">persona.localhost</domain>
         <domain includeSubdomains="false">::1</domain>
         <domain includeSubdomains="false">[::1]</domain>
     </domain-config>

@@ -1,0 +1,7 @@
+<resources>
+    <string name="spacepro_web_save_error">文件保存失败，请重新下载。</string>
+    <string name="spacepro_web_save_retained">已保留原文件的备份。重新连接存储设备后，在“另存为”中选择同一文件即可恢复。</string>
+    <string name="spacepro_web_save_restored">已恢复原文件。可以重新下载并另存一份。</string>
+    <string name="spacepro_web_microphone_title">使用头显麦克风？</string>
+    <string name="spacepro_web_microphone_message">允许当前 Persona 工作台在本次语音操作中使用麦克风。</string>
+</resources>

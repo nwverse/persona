@@ -11,6 +11,10 @@ import { logCaughtError } from "./lib/caught-error";
 // language's strings or App (lib/import-link.ts). Any other fragment stays, so a sign-in link's `#token=` still signs in.
 takeImportLinkOnStart();
 
+// The Android app embeds this same site in a single panel. Its UA selects presentation only.
+// Even if the system WebView mentions PicoOS, it does not host the WebSpatial window API.
+const spaceProPanel = /(?:^|\s)PersonaSpacePro\/1(?:\s|$)/.test(navigator.userAgent);
+
 // Theme color and text size (docs/web/web.md "Theme color and text size") before anything draws.
 applyLook();
 
@@ -24,9 +28,10 @@ const [, { StrictMode, createElement }, { createRoot }, { startPWA }] = await Pr
   import("react-dom/client"),
   import("./lib/pwa"),
   import("./lib/back-close").then((m) => m.settleOverlayEntry()),
+  spaceProPanel ? import("./views/spacepro-panel").then((m) => m.prepareSpaceProPanel()) : undefined,
 ]);
 
-startPWA();
+startPWA(spaceProPanel);
 
 // A module's page of its own (the live screen): no sign-in flow, no sidebar, and its code loads only there. While its
 // module is off the address is an unknown one, and its fragment (a token the app meant for that page) goes before App
@@ -37,7 +42,7 @@ const spatialRuntime =
   Boolean(window.__WebSpatial__ || window.__XR_ENV__) ||
   document.documentElement.classList.contains("is-spatial") ||
   new URLSearchParams(window.location.search).get("spatial") === "1";
-const spatialBridge = spatialRuntime
+const spatialBridge = !spaceProPanel && spatialRuntime
   ? (document.documentElement.dataset.spatial = "true",
     document.documentElement.classList.add("is-spatial"),
     import("./views/SpatialBridge").then(async (m) => {

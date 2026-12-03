@@ -1,5 +1,6 @@
 {
   "signed_out": "当前浏览器的登录已失效，可能已在「设置 › 高级 › 设备」中被移除。请重新连接。",
+  "headset_reconnect": "请在头显的连接设置中重新连接 Hub。",
   "link_token_invalid": "链接中的 token 无效，请粘贴新的 token。",
   "view_link_expired": "临时查看链接已失效，请重新打开最新卡片或登录。",
   "readonly_view": "临时只读查看",

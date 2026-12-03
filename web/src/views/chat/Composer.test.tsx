@@ -859,6 +859,31 @@ describe("Composer draft typed just before leaving (#4591)", () => {
       el.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
+  it("starts the paired PICO save in the editing turn before a panel close or debounce", async () => {
+    vi.stubGlobal("location", new URL(`http://p-${"c".repeat(32)}.persona.localhost:41001/`));
+    const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("fixture PersonaSpacePro/1");
+    const request = vi.fn(async (_uri: string, init: RequestInit) =>
+      init.method === "POST" ? new Response(null, { status: 204 }) : Response.json({}));
+    vi.stubGlobal("fetch", request);
+    const { restoreSpaceProDrafts } = await import("../../lib/spacepro-drafts");
+    const { setWindowDraftWriter } = await import("../../lib/draft-persistence");
+    try {
+      await restoreSpaceProDrafts();
+      request.mockClear();
+      render("fixture/immediate");
+      typeInto("typed just before close");
+      const save = request.mock.calls.find(([uri]) => uri === "/__workspace/drafts");
+      expect(save).toBeDefined();
+      expect(JSON.parse(String(save?.[1].body))).toMatchObject({ key: "draft:fixture/immediate", value: "typed just before close" });
+      act(() => { dispatchEvent(new Event("pagehide")); });
+      expect(request.mock.calls.filter(([uri]) => uri === "/__workspace/drafts")).toHaveLength(1);
+    } finally {
+      setWindowDraftWriter(undefined);
+      ua.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("is saved when the box goes away before the debounce", () => {
     render("a");
     typeInto("still typing");

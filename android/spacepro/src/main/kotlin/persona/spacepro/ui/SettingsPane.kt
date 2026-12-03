@@ -37,7 +37,6 @@ import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.SpaceProPasswordLogin
-import persona.spacepro.state.HubWebDestination
 import persona.spacepro.state.PairingStatus
 import persona.spacepro.state.SettingsSection
 import persona.spacepro.state.SpatialUiState
@@ -62,6 +61,7 @@ fun SettingsPane(
     onSelectLanguage: (String) -> Unit,
     onLaunchSystemQr: () -> Unit,
     onOpenVoiceOrb: () -> Unit,
+    onOpenHubSettings: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -78,7 +78,10 @@ fun SettingsPane(
             SpatialSegment(
                 label = stringResource(R.string.spacepro_settings_hub_full),
                 selected = state.settingsSection == SettingsSection.SpatialHooks,
-                onClick = { onSelectSection(SettingsSection.SpatialHooks) },
+                onClick = {
+                    if (state.workspaceMode is WorkspaceMode.Live) onOpenHubSettings()
+                    else onSelectSection(SettingsSection.SpatialHooks)
+                },
             )
             SpatialSegment(
                 label = stringResource(R.string.spacepro_settings_language),
@@ -114,10 +117,9 @@ fun SettingsPane(
                         onReconnect = onReconnect,
                         onExitDemo = onExitDemo,
                     )
-                    SettingsSection.SpatialHooks -> HubParityWebPane(
-                        destination = HubWebDestination.Settings,
-                        state = state,
-                        onOpenConnectionSettings = { onSelectSection(SettingsSection.Connection) },
+                    SettingsSection.SpatialHooks -> WorkspaceRecovery(
+                        message = R.string.spacepro_web_offline_title,
+                        onConnect = { onSelectSection(SettingsSection.Connection) },
                     )
                     SettingsSection.Language -> LanguageSettingsCard(
                         selectedTag = state.selectedLanguageTag,

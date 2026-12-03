@@ -115,8 +115,6 @@ import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.voice.SpaceProVoiceEngine
 import persona.spacepro.voice.VoiceOrbState as RecognitionState
 import java.io.File
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -275,11 +273,6 @@ class SpatialAppController(
         }
     }
 
-    fun buildAuthenticatedWebUrl(path: String): String? {
-        val access = _state.value.hubWebAccess ?: return null
-        return Companion.buildAuthenticatedWebUrl(access, path)
-    }
-
     fun openSettings(section: SettingsSection = SettingsSection.Connection) {
         if (_state.value.subwindowMode is SubwindowMode.AgentInspector) closeSubwindow()
         _state.update { it.copy(settingsOpen = true, settingsSection = section, activeWebDestination = null) }
@@ -312,6 +305,16 @@ class SpatialAppController(
 
     fun selectSettingsSection(section: SettingsSection) {
         _state.update { it.copy(settingsSection = section) }
+    }
+
+    fun openWorkspaceShortcut(shortcut: WorkspaceShortcut) {
+        _state.update { it.copy(settingsOpen = false, pendingWorkspaceShortcut = shortcut) }
+    }
+
+    fun consumeWorkspaceShortcut(shortcut: WorkspaceShortcut) {
+        _state.update {
+            if (it.pendingWorkspaceShortcut == shortcut) it.copy(pendingWorkspaceShortcut = null) else it
+        }
     }
 
     fun reconnectHub() {
@@ -2026,6 +2029,18 @@ class SpatialAppController(
         terminalViewports[sessionKey] ?: TerminalGeometry.defaultSize
 
     fun handleIncomingCommand(context: Context, command: PicoOsHooks.ResolvedIntentCommand) {
+        if (_state.value.workspaceMode != WorkspaceMode.Demo) {
+            val shortcut = when (command) {
+                PicoOsHooks.ResolvedIntentCommand.OpenAssistant -> WorkspaceShortcut.Assistant
+                PicoOsHooks.ResolvedIntentCommand.OpenAgents -> WorkspaceShortcut.Agents
+                PicoOsHooks.ResolvedIntentCommand.ReviewNeedsYou -> WorkspaceShortcut.Inbox
+                else -> null
+            }
+            if (shortcut != null) {
+                openWorkspaceShortcut(shortcut)
+                return
+            }
+        }
         when (command) {
             PicoOsHooks.ResolvedIntentCommand.OpenAssistant -> selectPrimaryDestination(PrimaryDestination.Assistant)
             PicoOsHooks.ResolvedIntentCommand.OpenAgents -> selectPrimaryDestination(PrimaryDestination.Agents)
@@ -2545,21 +2560,16 @@ class SpatialAppController(
         return childScope
     }
 
-    /**
-     * Resolves authenticated WebView access for the active live Hub.
-     * When paired over local loopback with a self-signed TLS port (`https://127.0.0.1:18662`) and an allowed
-     * loopback HTTP endpoint (`http://127.0.0.1:18660`) is present, prefers loopback HTTP for WebView so
-     * embedded web UI WebSockets (`ws://127.0.0.1:18660/api/v1/ws`) work without self-signed WSS failures.
-     */
+    /** The Web gateway follows the same paired endpoint and TLS policy as the native connection. */
     private fun resolveHubWebAccessLocked(): HubWebAccess? {
         val token = activeToken?.takeIf(String::isNotBlank) ?: return null
         val liveUrl = activeLiveConnection?.route?.value?.endpoint?.url ?: activeHubUrl ?: return null
         return resolveHubWebAccess(
             liveUrl = liveUrl,
-            allAllowedUrls = (listOfNotNull(activeHubUrl) + activeCandidates).distinct(),
             token = token,
             fingerprint = activeFingerprint,
             systemOrigins = activeSystemOrigins,
+            hubId = activeHubId,
         )
     }
 
@@ -2666,6 +2676,7 @@ class SpatialAppController(
             SpatialUiState(
                 workspaceMode = WorkspaceMode.Live(activeAddress, hubId, ConnectionState.Connecting),
                 primaryDestination = if (landOnAssistant) PrimaryDestination.Assistant else current.primaryDestination,
+                pendingWorkspaceShortcut = current.pendingWorkspaceShortcut,
                 selectedLanguageTag = current.selectedLanguageTag,
                 hubWebAccess = initialWebAccess,
                 localHubProbe = current.localHubProbe.copy(probing = false),
@@ -2865,7 +2876,6 @@ class SpatialAppController(
                 sessionKey = key,
             )
         }
-        refreshHubParityFor(hubGen, connection, childScope)
     }
 
     private fun refreshHubParityFor(
@@ -3192,17 +3202,12 @@ class SpatialAppController(
             return (loopback + others).distinct()
         }
 
-        /**
-         * Selects the safest functional WebView endpoint for the active Hub.
-         * Prefers loopback HTTP (`http://127.0.0.1:18660`) over self-signed loopback HTTPS (`https://127.0.0.1:18662`)
-         * when paired with loopback so Android WebView WebSockets (`ws://`) connect without self-signed cert blocks.
-         */
         internal fun resolveHubWebAccess(
             liveUrl: String,
-            allAllowedUrls: List<String>,
             token: String,
             fingerprint: String?,
             systemOrigins: Set<String>,
+            hubId: String? = null,
         ): HubWebAccess? {
             if (token.isBlank()) return null
             val normalizedLive = PairingInputParser.normalizeUrl(liveUrl)
@@ -3210,52 +3215,14 @@ class SpatialAppController(
                 ?: return null
             val liveSystemTrusted = fingerprint == null ||
                 (HubScreenPage.originKey(normalizedLive)?.let { it in systemOrigins } == true)
-            val loopbackHttp = allAllowedUrls
-                .mapNotNull(PairingInputParser::normalizeUrl)
-                .firstOrNull { url ->
-                    url.startsWith("http://", ignoreCase = true) && PairingInputParser.isLoopbackUrl(url)
-                }
-            if (
-                loopbackHttp != null &&
-                PairingInputParser.isLoopbackUrl(normalizedLive) &&
-                normalizedLive.startsWith("https://", ignoreCase = true) &&
-                !liveSystemTrusted
-            ) {
-                return HubWebAccess(
-                    hubUrl = loopbackHttp,
-                    bearerToken = token,
-                    hubFingerprint = null,
-                    systemTrusted = true,
-                    loopbackPreferred = true,
-                )
-            }
             return HubWebAccess(
                 hubUrl = normalizedLive,
                 bearerToken = token,
                 hubFingerprint = fingerprint,
                 systemTrusted = liveSystemTrusted,
                 loopbackPreferred = PairingInputParser.isLoopbackUrl(normalizedLive),
+                hubId = hubId?.takeIf(String::isNotBlank),
             )
-        }
-
-        /**
-         * Builds an authenticated Hub web URL for embedded full-parity views, placing the bearer token strictly
-         * in the URL fragment (`#token=...`) so `web/src/lib/auth.ts` `takeToken()` consumes and strips it cleanly.
-         */
-        fun buildAuthenticatedWebUrl(access: HubWebAccess, path: String): String? {
-            if (access.bearerToken.isBlank()) return null
-            val base = PairingInputParser.normalizeUrl(access.hubUrl)
-                ?.takeIf(HubScreenPage::isAllowedHubUrl)
-                ?.trimEnd('/')
-                ?: return null
-            // Only the app's own workspace entries receive the sign-in fragment.
-            val destination = HubWebDestination.entries.firstOrNull { it.routePath == path } ?: return null
-            val baseUri = runCatching { java.net.URI(base) }.getOrNull() ?: return null
-            if (baseUri.rawQuery != null || baseUri.rawFragment != null) return null
-            val target = base + destination.routePath
-            if (!HubScreenPage.isSameHubOrigin(target, base)) return null
-            val encodedToken = URLEncoder.encode(access.bearerToken, StandardCharsets.UTF_8.name())
-            return "$target#token=$encodedToken"
         }
 
         internal fun parseLocalHealthPayload(endpoint: String, bodyText: String): LocalHubProbeState {

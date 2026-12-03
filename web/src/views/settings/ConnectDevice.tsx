@@ -5,7 +5,9 @@ import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, errorText } from "../../lib/api";
 import { BASE } from "../../lib/base";
-import { clock, loopbackOnly, pairedDevice, secondsLeft, webBase, type PairCodeReply } from "../../lib/connect-device";
+import { clock, headsetInvitation, invitationWebBase, loopbackOnly, pairedDevice, secondsLeft, webBase, type PairCodeReply } from "../../lib/connect-device";
+import type { HubAddresses } from "../../lib/hub-addresses";
+import { isSpaceProGateway } from "../../lib/spacepro-session";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
 import { Button, copyText, Dialog, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -23,6 +25,7 @@ interface Credential {
 const POLL_MS = 3000;
 
 export function ConnectDevice({ open, onClose, onPaired }: { open: boolean; onClose: () => void; onPaired: () => void }) {
+  const headset = isSpaceProGateway();
   const [target, setTarget] = useState<Target>("app");
   const [code, setCode] = useState<PairCodeReply | null>(null);
   const [error, setError] = useState("");
@@ -36,11 +39,16 @@ export function ConnectDevice({ open, onClose, onPaired }: { open: boolean; onCl
     setPaired(null);
     try {
       // The credentials there are now: the one that shows up later is the device that used this code.
-      const list = await api<{ tokens?: Credential[] }>("/auth/tokens");
+      const [list, web] = await Promise.all([
+        api<{ tokens?: Credential[] }>("/auth/tokens"),
+        headset
+          ? api<HubAddresses>("/endpoints", { timeout: 3000 }).then(invitationWebBase, () => undefined)
+          : webBase(location.origin, BASE),
+      ]);
       known.current = new Set((list.tokens ?? []).map((c) => c.id));
-      const reply = await api<PairCodeReply>("/auth/pair-codes", { method: "POST", json: { web: webBase(location.origin, BASE) } });
+      const reply = await api<PairCodeReply>("/auth/pair-codes", { method: "POST", json: web ? { web } : {} });
       setNow(Date.now());
-      setCode(reply);
+      setCode(headset ? headsetInvitation(reply, web) : reply);
     } catch (e) {
       setError(errorText(e));
     }
@@ -77,6 +85,7 @@ export function ConnectDevice({ open, onClose, onPaired }: { open: boolean; onCl
 
   const qr = target === "app" ? code?.qr : code?.web_qr;
   const link = target === "app" ? code?.pair_url : code?.web_url;
+  const manual = headset && target === "web" && !link;
 
   let body: React.ReactNode;
   if (error) {
@@ -108,9 +117,9 @@ export function ConnectDevice({ open, onClose, onPaired }: { open: boolean; onCl
       <div className="flex flex-col items-center gap-3">
         {qr ? <QRCode rows={qr.rows} size={196} label={t(target === "app" ? "settings-connectdevice.qr_app" : "settings-connectdevice.qr_web")} /> : null}
         <p className="max-w-[340px] text-center text-[12.5px] leading-relaxed text-ink-2">
-          {t(target === "app" ? "settings-connectdevice.hint_app" : "settings-connectdevice.hint_web")}
+          {t(manual ? "settings-connectdevice.hint_code" : target === "app" ? "settings-connectdevice.hint_app" : "settings-connectdevice.hint_web")}
         </p>
-        {target === "web" && loopbackOnly(location.origin) && (
+        {target === "web" && !headset && loopbackOnly(location.origin) && (
           <p className="max-w-[340px] text-center text-[12px] leading-relaxed text-orange">{t("settings-connectdevice.loopback")}</p>
         )}
         {link && (
@@ -118,6 +127,7 @@ export function ConnectDevice({ open, onClose, onPaired }: { open: boolean; onCl
             {t(target === "app" ? "settings-connectdevice.copy_app" : "settings-connectdevice.copy_web")}
           </Button>
         )}
+        {manual && code.token?.startsWith("jp_") && <Button icon="copy" onClick={() => void copyText(code.token)}>{t("settings-connectdevice.copy_code")}</Button>}
         <p className="text-[11.5px] tabular-nums text-ink-3">{t("settings-connectdevice.expires", { time: clock(left) })}</p>
       </div>
     );

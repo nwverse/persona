@@ -81,6 +81,17 @@ describe("WebSpatial runtime detection", () => {
     expect(isWebSpatialRuntime()).toBe(false);
   });
 
+  it("keeps the installed PICO panel in one window even when its engine advertises PicoOS", () => {
+    setUserAgent("Mozilla/5.0 (Linux; PicoOS 6) Chrome/138.0.0.0 PersonaSpacePro/1");
+    window.history.replaceState(null, "", "/?spatial=1&demo=1");
+    document.documentElement.dataset.spaceproHost = "true";
+    try {
+      expect(isWebSpatialRuntime()).toBe(false);
+    } finally {
+      delete document.documentElement.dataset.spaceproHost;
+    }
+  });
+
   it.each([
     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/138.0.0.0 WebSpatial/2.0.0",
     "Mozilla/5.0 (Linux; PicoOS 6.0) AppleWebKit/537.36 Chrome/138.0.0.0",

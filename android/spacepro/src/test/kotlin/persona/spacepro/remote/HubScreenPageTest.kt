@@ -8,23 +8,22 @@ import org.junit.Test
 
 class HubScreenPageTest {
     @Test
-    fun urlKeepsTheTokenInTheFragment() {
+    fun screenUsesOnlyPresentationOptionsInTheFragment() {
         val url = HubScreenPage.url(
             hubBaseUrl = "https://hub.example.com/",
             machineId = "mac-1",
             machineName = "Studio Mac",
-            token = "secret+token",
         )
         assertTrue(url.startsWith("https://hub.example.com/screen/mac-1#"))
-        assertTrue(url.contains("&embed=1"))
+        assertTrue(url.contains("#embed=1&name=Studio%20Mac"))
+        assertFalse(url.contains("token"))
         assertFalse(url.contains("embedded="))
         assertFalse(url.contains("view_only="))
-        assertTrue(!url.substringBefore('#').contains("secret"))
     }
 
     @Test
     fun reconnectChangesMoreThanTheFragment() {
-        fun url(reload: Int) = HubScreenPage.url("https://hub.example.com", "mac-1", "Studio Mac", "t", reload)
+        fun url(reload: Int) = HubScreenPage.url("https://hub.example.com", "mac-1", "Studio Mac", reload)
         // The loaded page strips its fragment, leaving path + query in the address bar.
         val afterFirstLoad = url(0).substringBefore('#')
         assertEquals("https://hub.example.com/screen/mac-1", afterFirstLoad)
@@ -32,7 +31,7 @@ class HubScreenPageTest {
         assertTrue(reconnect.substringBefore('#') != afterFirstLoad)
         assertEquals("https://hub.example.com/screen/mac-1?reload=1", reconnect.substringBefore('#'))
         assertTrue(url(2).substringBefore('#') != reconnect.substringBefore('#'))
-        assertTrue(reconnect.substringAfter('#').startsWith("token=t&"))
+        assertFalse(reconnect.contains("token"))
     }
 
     @Test
@@ -50,6 +49,15 @@ class HubScreenPageTest {
         assertTrue(HubScreenPage.isSameHubOrigin("https://hub.example.com/screen/m1", "https://hub.example.com:443"))
         assertFalse(HubScreenPage.isSameHubOrigin("https://evil.example.com/screen/m1", "https://hub.example.com"))
         assertFalse(HubScreenPage.isSameHubOrigin("http://hub.example.com/screen/m1", "https://hub.example.com"))
+    }
+
+    @Test
+    fun onlyThePairedComputersScreenPageCanUseItsNativeControls() {
+        val screen = HubScreenPage.url("http://p-a.persona.localhost:19000", "mac", "Mac")
+        assertTrue(HubScreenPage.isScreenDocument(screen.substringBefore('#') + "?reload=1", screen))
+        assertFalse(HubScreenPage.isScreenDocument("http://p-a.persona.localhost:19000/screen/another", screen))
+        assertFalse(HubScreenPage.isScreenDocument("http://p-a.persona.localhost:19000/api/v1/files", screen))
+        assertFalse(HubScreenPage.isScreenDocument("http://p-b.persona.localhost:19000/screen/mac", screen))
     }
 
     @Test

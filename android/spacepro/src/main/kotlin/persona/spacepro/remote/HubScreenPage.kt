@@ -6,33 +6,19 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
-/**
- * The hub-served `/screen/<machine-id>` page the Remote Screen window loads in a WebView, and the
- * origin rules that keep its authenticated `#token=` URL on the paired hub. The page itself speaks RFB
- * to the machine through the hub (noVNC in `web/src/modules/screen-share`); this module never does.
- */
+/** Navigation and origin checks shared by the workspace and its detached remote display. */
 object HubScreenPage {
-    /**
-     * Builds the hub-served `/screen/<machine-id>` URL with token kept strictly in the fragment.
-     * Emits only the keys consumed and stripped by `web/src/modules/screen-share/screen.ts` (`token`, `name`, `embed`).
-     * Interactive vs. view-only control is toggled live via `window.personaScreen?.setControl(...)`.
-     *
-     * [reload] above 0 (Reconnect) adds `?reload=<n>`: the loaded page strips its fragment from the address, so a URL
-     * that differed only by its fragment would be a same-document jump and never open a new connection.
-     */
+    /** The official screen module gets its session from the local workspace. */
     fun url(
         hubBaseUrl: String,
         machineId: String,
         machineName: String,
-        token: String,
         reload: Int = 0,
     ): String {
         val base = hubBaseUrl.trim().trimEnd('/')
         val encodedMachine = encodePathSegment(machineId)
-        val encodedName = URLEncoder.encode(machineName, StandardCharsets.UTF_8.name())
-        val encodedToken = URLEncoder.encode(token, StandardCharsets.UTF_8.name())
         val query = if (reload > 0) "?reload=$reload" else ""
-        return "$base/screen/$encodedMachine$query#token=$encodedToken&name=$encodedName&embed=1"
+        return "$base/screen/$encodedMachine$query#embed=1&name=${encodePathSegment(machineName)}"
     }
 
     /** Formats a URL's `"host:port"` origin key matching `HubPairingClient.systemTrustedOrigin`, canonicalizing IPv6 literals. */
@@ -43,8 +29,7 @@ object HubScreenPage {
     }
 
     /**
-     * Allows only the hub transports pairing accepts (`PairingInputParser.normalizedHubTransport`), so a cleartext or
-     * non-canonical address is refused before a WebView can send the authenticated `#token=` fragment.
+     * Allows only the hub transports pairing accepts (`PairingInputParser.normalizedHubTransport`), so untrusted cleartext or non-canonical addresses are rejected.
      */
     fun isAllowedHubUrl(rawUrl: String): Boolean {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
@@ -58,11 +43,15 @@ object HubScreenPage {
         val allowedUri = runCatching { URI(allowedHubUrl.trim()) }.getOrNull() ?: return false
         val candScheme = candUri.scheme?.lowercase() ?: return false
         val allowedScheme = allowedUri.scheme?.lowercase() ?: return false
-        if (candScheme != allowedScheme) return false
+        if (candScheme != allowedScheme || candUri.rawUserInfo != null || allowedUri.rawUserInfo != null) return false
         val candOrigin = originKey(candidate) ?: return false
         val allowedOrigin = originKey(allowedHubUrl) ?: return false
         return candOrigin == allowedOrigin
     }
+
+    fun isScreenDocument(candidateUrl: String?, screenUrl: String): Boolean =
+        isSameHubOrigin(candidateUrl, screenUrl) &&
+            candidateUrl?.toHttpUrlOrNull()?.encodedPath == screenUrl.toHttpUrlOrNull()?.encodedPath
 
     private fun encodePathSegment(segment: String): String =
         URLEncoder.encode(segment, StandardCharsets.UTF_8.name()).replace("+", "%20")

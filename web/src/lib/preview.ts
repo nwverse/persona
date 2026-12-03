@@ -4,6 +4,7 @@
 // views/session/PreviewPanel.tsx.
 import { BASE } from "./base";
 import { enc, getToken } from "./api";
+import { isSpaceProGateway } from "./spacepro-session";
 import { MAX_CODE_LINES, truncateLines, type ElementSpot } from "./comments";
 import type { DraftQuote } from "./drafts";
 import type { Port } from "./types";
@@ -243,7 +244,7 @@ export function previewSocketURL(loc: { protocol: string; host: string }, mid: s
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
   const q = new URLSearchParams({ port: String(port), path: path || "/", w: String(Math.round(size.w)), h: String(Math.round(size.h)), dpr: String(size.dpr) });
   if (size.mobile) q.set("mobile", "1");
-  if (token) q.set("token", token);
+  if (token && !isSpaceProGateway()) q.set("token", token);
   return `${scheme}://${loc.host}${BASE}/api/v1/machines/${enc(mid)}/preview/connect?${q}`;
 }
 

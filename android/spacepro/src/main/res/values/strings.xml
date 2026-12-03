@@ -309,4 +309,8 @@
     <string name="spacepro_more_sessions">Other sessions</string>
     <string name="spacepro_no_messages">No messages in this session.</string>
     <string name="spacepro_read_only_session">This session is read-only.</string>
+    <string name="spacepro_workspace_tools">Spatial tools</string>
+    <string name="spacepro_workspace_link_unavailable">No browser is available to open this link.</string>
+    <string name="spacepro_workspace_unavailable">Couldn’t open the workspace.</string>
+    <string name="spacepro_workspace_offline">The hub is offline. Reconnect to continue.</string>
 </resources>

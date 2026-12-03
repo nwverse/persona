@@ -2,6 +2,7 @@ import { conversationDeleted, onConversationDeleted } from "./conversation-delet
 // One main conversation's newest page, for rendering before the hub answers. This is never a source of authority.
 import { BASE } from "./base";
 import { credentialEpoch } from "./credential-epoch";
+import { spaceProSession } from "./spacepro-session";
 import type { AssistantInfo, Item } from "./types";
 import { injectedOf } from "./injected";
 import { hasPrivateRefusal, publicRefusalItem } from "./refusal-public";
@@ -59,8 +60,10 @@ let oversized: OversizedMemo | null = null;
 /** Capture before starting a read. Its in-memory generation also fences logout followed by the same login. */
 export function feedCacheScope(): string | null {
   try {
-    const token = localStorage.getItem("persona.token") ?? "";
-    const deviceID = localStorage.getItem("persona.tokenId") ?? "";
+    // Each paired headset gateway has its own origin. Its cookie stays outside JavaScript and the cache key.
+    const native = spaceProSession();
+    const token = native ?? localStorage.getItem("persona.token") ?? "";
+    const deviceID = native === null ? localStorage.getItem("persona.tokenId") ?? "" : "";
     const hub = location.origin + BASE;
     const epoch = credentialEpoch();
     const now = JSON.stringify([hub, token, deviceID, epoch]);

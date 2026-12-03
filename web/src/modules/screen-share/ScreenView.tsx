@@ -131,7 +131,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
     // closes it when it disconnects.
     // A Mac that offers video gets a pair on its RFB connection: the video channel binds to this one once it signs in.
     const pair = hasVideoRef.current ? newPair() : undefined;
-    const socket = new WebSocket(screenSocket(window.location, target.mid, target.token) + (pair ? `&pair=${pair}` : ""));
+    const socket = new WebSocket(screenSocket(window.location, target.mid, target.token, pair));
     let r: RFB;
     try {
       r = new RFB(screen.current, socket, { shared: true });

@@ -2,6 +2,7 @@
 // Pure: the hub's answers (the extension list, the voice extension's /info) and what the browser can do come in, the
 // verdict goes out. The browser's own limit comes last: there is nothing to say about HTTPS on a hub without voice.
 import { sessionCan } from "../../lib/format";
+import { advertisedHTTPSAddresses, type HubAddresses } from "../../lib/hub-addresses";
 import type { HubExtension } from "../../lib/extensions";
 import type { Session } from "../../lib/types";
 import { validExtensionID } from "./wire";
@@ -139,12 +140,7 @@ export function browserVoice(w: { isSecureContext?: boolean; navigator?: { media
   };
 }
 
-/** One address the hub advertises (hello `endpoints`). */
-export interface HubEndpoint {
-  url?: string;
-  kind?: string;
-  scheme?: string;
-}
+export type { HubEndpoint } from "../../lib/hub-addresses";
 
 /**
  * Where this page can be opened over HTTPS, the route kept, when the hub advertises such an address: its `public_url`
@@ -152,24 +148,12 @@ export interface HubEndpoint {
  * advertised https address (the hub's own TLS: the browser may warn about its certificate). Null when there is none,
  * or when this page already is that address.
  */
-export function httpsAddress(hello: { public_url?: unknown; endpoints?: unknown }, here: { origin: string; pathname: string; search: string; hash: string }, base: string): string | null {
-  const parse = (raw: unknown): URL | null => {
-    if (typeof raw !== "string" || !raw.trim()) return null;
-    try {
-      const u = new URL(raw.trim());
-      return u.protocol === "https:" && u.hostname !== "" && !u.username && !u.password ? u : null;
-    } catch {
-      return null;
-    }
-  };
+export function httpsAddress(hello: HubAddresses, here: { origin: string; pathname: string; search: string; hash: string }, base: string): string | null {
   const cleanSubpath = (path: string): string => {
     const trimmed = path.trim().replace(/^\/+|\/+$/g, "");
     return trimmed ? `/${trimmed}` : "";
   };
-  const endpoints = (Array.isArray(hello.endpoints) ? hello.endpoints : []) as HubEndpoint[];
-  const named = endpoints.filter((e) => e && typeof e === "object" && e.kind === "name").map((e) => parse(e.url));
-  const others = endpoints.filter((e) => e && typeof e === "object" && e.kind !== "name").map((e) => parse(e.url));
-  const candidates = [parse(hello.public_url), ...named, ...others].filter((u): u is URL => u !== null);
+  const candidates = advertisedHTTPSAddresses(hello);
   const cleanBase = cleanSubpath(base);
   if (candidates.some((u) => u.origin === here.origin && cleanSubpath(u.pathname) === cleanBase)) return null;
   const pick = candidates[0];

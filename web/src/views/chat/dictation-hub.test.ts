@@ -19,6 +19,24 @@ function fixture() {
   return { socket, c, close, session, sample: (data: Float32Array, rate: number) => sample(data, rate) };
 }
 describe("Hub dictation", () => {
+  it("opens its native microphone stream on the gateway with a clean URL", async () => {
+    vi.stubGlobal("location", new URL("http://p-0123456789abcdef0123456789abcdef.persona.localhost:41001/"));
+    vi.stubGlobal("navigator", { userAgent: "PersonaSpacePro/1" });
+    let opened = "";
+    vi.stubGlobal("WebSocket", class extends Socket {
+      constructor(url: string) { super(); opened = url; }
+    });
+    const c = callbacks();
+    const session = new HubDictationSession(c, { openAudio: async () => ({ stream: {} as MediaStream, start: async () => {}, close() {} }) });
+    try {
+      await session.start();
+      expect(opened).toBe(`ws://${location.host}/api/v1/assistant/dictation`);
+    } finally {
+      session.cancel();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("encodes downsampled PCM and maps RMS", () => {
     expect([...downsampleToPcm16(Float32Array.from([-1, 0, 1, 0]), 32000)]).toEqual([-32768, 32767]);
     expect(downsampleToPcm16(new Float32Array(44100), 44100)).toHaveLength(16000);

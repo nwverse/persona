@@ -11,6 +11,7 @@ import type { Item } from "./types";
 import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
 import { clientInstance } from "./device-id";
+import { endSpaceProSession, isSpaceProGateway, spaceProSession } from "./spacepro-session";
 
 let ownerToken: string | undefined;
 let ownerEpoch: string | undefined;
@@ -73,6 +74,7 @@ export function isViewLinkToken(token: string): boolean {
 }
 
 export function getTemporaryViewToken(): string {
+  if (isSpaceProGateway()) return "";
   if (memoryViewToken) return memoryViewToken;
   try {
     const stored = typeof sessionStorage === "undefined" ? "" : (sessionStorage.getItem(VIEW_TOKEN_KEY) ?? "");
@@ -87,6 +89,7 @@ export function getTemporaryViewToken(): string {
 }
 
 export function setTemporaryViewToken(token: string) {
+  if (isSpaceProGateway()) return;
   const next = token.trim();
   if (!next || !isViewLinkToken(next)) {
     clearTemporaryViewToken();
@@ -123,10 +126,19 @@ export function isTemporaryViewSession(): boolean {
 }
 
 export function getToken(): string {
-  return storedCredentials().token || getTemporaryViewToken();
+  return spaceProSession() ?? (storedCredentials().token || getTemporaryViewToken());
+}
+
+/** Older native clients pass a screen token in the fragment. The headset's gateway owns its pairing. */
+export function embeddedPageToken(fragmentToken: string | null, stored = getToken): string {
+  return spaceProSession() ?? (fragmentToken?.trim() || stored());
 }
 
 export function setToken(token: string, tokenId?: string) {
+  if (isSpaceProGateway()) {
+    if (token) return;
+    endSpaceProSession();
+  }
   if (token !== getToken() || !token) clearFeedCache();
   if (!token) clearTemporaryViewToken();
   storeCredentials(token, tokenId);
@@ -135,6 +147,7 @@ export function setToken(token: string, tokenId?: string) {
 
 /** A successful sign-in is a new owner even if the hub returned the same token. */
 export function setPairedToken(token: string, tokenId?: string) {
+  if (isSpaceProGateway()) return;
   credentialOwner();
   clearTemporaryViewToken();
   storeCredentials(token, tokenId);
@@ -261,7 +274,8 @@ function abortError(reason: unknown): DOMException {
 
 function buildHeaders(path: string, init: ApiOptions): Headers {
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${init.token ?? getToken()}`);
+  if (isSpaceProGateway()) headers.delete("Authorization");
+  else headers.set("Authorization", `Bearer ${init.token ?? getToken()}`);
   // the hub writes its error and status text in the interface language (docs/protocol/i18n.md "Protocol")
   if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLanguage());
   CLIENT_HEADERS.forEach(name => headers.set(name, `${CLIENT_PLATFORM}/${CLIENT_VERSION}`));

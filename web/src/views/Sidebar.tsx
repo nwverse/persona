@@ -531,6 +531,11 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             </button>
           )}
           {(narrow || !chats) && <PersonaRow {...mainChat} />}
+          {narrow && onNavigate && document.documentElement.hasAttribute("data-spacepro-host") && (
+            <button type="button" onClick={onNavigate} aria-label={t("ui-atoms.close")} className="touch-hit flex size-11 shrink-0 items-center justify-center rounded-control text-ink-2 hover:bg-hover">
+              <Icon name="x" size={18} />
+            </button>
+          )}
           {/* folds the column to the rail of icons (a wide screen; macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
           {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
         </div>

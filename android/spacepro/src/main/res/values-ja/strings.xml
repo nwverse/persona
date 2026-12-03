@@ -291,4 +291,8 @@
     <string name="spacepro_more_sessions">その他のセッション</string>
     <string name="spacepro_no_messages">このセッションにはまだメッセージがありません。</string>
     <string name="spacepro_read_only_session">このセッションは閲覧専用です。</string>
+    <string name="spacepro_workspace_tools">空間ツール</string>
+    <string name="spacepro_workspace_unavailable">ワークスペースを開けませんでした。</string>
+    <string name="spacepro_workspace_offline">ハブはオフラインです。再接続すると続行できます。</string>
+    <string name="spacepro_workspace_link_unavailable">このリンクを開けるブラウザがありません。</string>
 </resources>

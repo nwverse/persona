@@ -2,6 +2,7 @@
 // showing "online" while it does, and where the hub's broadcast stream left off (so a reconnect can replay only what
 // was missed instead of refetching everything). Pure: store.ts drives it, the tests drive it directly.
 import type { Conn } from "./store";
+import { socketCredentialQuery } from "./spacepro-session";
 
 /** How long a drop stays invisible: an ordinary one, and one the hub announced (hub_restarting / close 1001). */
 export const GRACE_MS = 8_000;
@@ -54,10 +55,10 @@ export const NO_CURSOR: EventCursor = { stream: "", seq: 0 };
 
 /** The WebSocket's query: the token, plus where to resume from once a hello gave a stream. */
 export function wsQuery(token: string, c: EventCursor, features: string[] = []): string {
-  let q = `token=${encodeURIComponent(token)}`;
-  if (c.stream) q += `&event_stream=${encodeURIComponent(c.stream)}&event_seq=${c.seq}`;
-  if (features.length) q += `&features=${features.map(encodeURIComponent).join(",")}`;
-  return q;
+  const query = [socketCredentialQuery(token)];
+  if (c.stream) query.push(`event_stream=${encodeURIComponent(c.stream)}`, `event_seq=${c.seq}`);
+  if (features.length) query.push(`features=${features.map(encodeURIComponent).join(",")}`);
+  return query.filter(Boolean).join("&");
 }
 
 /**

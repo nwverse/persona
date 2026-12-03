@@ -5,6 +5,7 @@
 // paused: the helper sends no heartbeat then), 15 s before the first message, on a picture that doesn't decode, or when
 // the stream closes. The transport and the decoder are passed in, so it tests without a socket or WebCodecs.
 import { BASE } from "../../lib/base";
+import { socketCredentialQuery } from "../../lib/spacepro-session";
 import { decoderSetup } from "./video-bitstream";
 import { decodeOptions } from "./video-probe";
 import type { Budget } from "./data-use";
@@ -323,7 +324,8 @@ export class ScreenVideoStream {
  *  4000 + the HTTP status and the node's code (#8320), since a page can't read a refused handshake's status. */
 export function videoSocket(location: { protocol: string; host: string }, mid: string, token: string, pair: string): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${location.host}${BASE}/api/v1/machines/${encodeURIComponent(mid)}/screen/video/connect?token=${encodeURIComponent(token)}&pair=${encodeURIComponent(pair)}&refusals=close`;
+  const query = [socketCredentialQuery(token), `pair=${encodeURIComponent(pair)}`, "refusals=close"].filter(Boolean).join("&");
+  return `${scheme}://${location.host}${BASE}/api/v1/machines/${encodeURIComponent(mid)}/screen/video/connect?${query}`;
 }
 
 /** The relay WebSocket as a video transport. */

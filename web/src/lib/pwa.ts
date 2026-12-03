@@ -33,7 +33,12 @@ const changed = () => listeners.forEach((l) => l());
 const standalone = () => matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone === true;
 
 /** From main.tsx, before the first render: the install prompt comes early and only once per page load. */
-export function startPWA() {
+export function startPWA(alreadyInstalled = false) {
+  // The Android panel serves a versioned bundle from the APK. A browser worker must not cache it across updates.
+  if (alreadyInstalled) {
+    installed = true;
+    return;
+  }
   addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault(); // offered in Settings, not as the browser's own banner
     deferred = e as InstallPrompt;

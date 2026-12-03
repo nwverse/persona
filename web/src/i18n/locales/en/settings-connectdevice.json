@@ -3,6 +3,8 @@
   "target": "What to connect",
   "target_app": "Persona App",
   "target_web": "Browser",
+  "hint_code": "Open Persona at your hub’s address on the other device and paste this one-time code on the sign-in page.",
+  "copy_code": "Copy one-time code",
   "qr_app": "QR code to pair the app",
   "qr_web": "QR code to sign in on the web",
   "hint_app": "Scan this code on the pairing screen of Persona on your phone. On a Mac or Android, you can also copy the pairing link and paste it.",

@@ -8,3 +8,7 @@
 -keep class persona.core.hub.** { *; }
 -keep class persona.core.demo.** { *; }
 -keep class * extends java.lang.Throwable { *; }
+
+# Ktor 3.6.2's optional JVM debugger probe catches missing JMX classes and returns false on Android.
+-dontwarn java.lang.management.ManagementFactory
+-dontwarn java.lang.management.RuntimeMXBean

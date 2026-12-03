@@ -16,6 +16,7 @@
 import { t } from "../../../i18n";
 import { api, getToken } from "../../../lib/api";
 import { BASE } from "../../../lib/base";
+import { socketCredentialSearch } from "../../../lib/spacepro-session";
 import { setDesktopRecording } from "../../../lib/desktop-live";
 import { browserKeptSound, finishKept, RATE, sendKept, uploadBody, type FinishOutcome, type KeptMeeting, type KeptSound } from "./kept-sound";
 import { openMeetingAudio, type MeetingAudio, type MeetingSource } from "./recorder-audio";
@@ -125,8 +126,8 @@ const browserDeps: RecorderDeps = {
 const lockName = (id: string) => `persona-meeting-${id}`;
 
 function socketURL(id: string): string {
-  const token = getToken();
-  return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${BASE}/api/v1/recordings/${id}/audio${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  const search = socketCredentialSearch(getToken() || null);
+  return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${BASE}/api/v1/recordings/${id}/audio${search}`;
 }
 
 let current: Recording | null = null;

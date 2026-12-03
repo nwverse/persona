@@ -1,6 +1,7 @@
 import { storedCredentials } from "./compatibility";
 import { api, ApiError, clearTemporaryViewToken, isViewLinkToken, setPairedToken, setTemporaryViewToken, setToken } from "./api";
 import { formatDate, t } from "../i18n";
+import { isSpaceProGateway } from "./spacepro-session";
 
 export { isViewLinkToken };
 
@@ -70,15 +71,16 @@ export function pairToken(input: string): string {
 // again keeps one device for this browser; so does one it signed out of without the hub revoking it (UNREVOKED_KEY).
 // Throws what the hub said (ApiError) when the token is wrong.
 export async function pair(input: string): Promise<void> {
-  const t = pairToken(input);
-  await api("/machines", { token: t });
-  let use = t;
+  if (isSpaceProGateway()) throw new ApiError(403, t("app.headset_reconnect"), { code: "native_pairing_required" });
+  const token = pairToken(input);
+  await api("/machines", { token });
+  let use = token;
   let tokenId: string | undefined;
-  if (!t.startsWith("jd_")) {
+  if (!token.startsWith("jd_")) {
     try {
       const replaces = storedCredentials().tokenId || unrevokedTokenId();
       const json = { name: deviceName(), kind: "web", ...(replaces ? { replaces } : {}) };
-      const r = await api<{ token: string; id: string }>("/auth/tokens", { method: "POST", json, token: t });
+      const r = await api<{ token: string; id: string }>("/auth/tokens", { method: "POST", json, token });
       use = r.token;
       tokenId = r.id;
       forgetUnrevoked(); // the hub has had its one chance at it
@@ -106,6 +108,7 @@ export async function enterTemporaryView(input: string): Promise<void> {
  *  and a `jv_` view link is opened, clears the rejected persistent credential so it cannot shadow
  *  the temporary view token in `getToken()`. */
 export async function openLinkedToken(token: string): Promise<void> {
+  if (isSpaceProGateway()) return;
   const viewLink = isViewLinkToken(token);
   const persistent = storedCredentials().token;
   let persistentRejected = false;
@@ -152,5 +155,5 @@ export function takeToken(href: string): { token: string; rest: string } | null 
     u.hash = h ? "#" + h : "";
   }
   if (!token && !href.includes("token=")) return null;
-  return { token, rest: u.pathname + u.search + u.hash };
+  return { token: isSpaceProGateway() ? "" : token, rest: u.pathname + u.search + u.hash };
 }

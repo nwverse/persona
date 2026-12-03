@@ -1,5 +1,6 @@
 import { BASE } from "../../lib/base";
 import { getToken } from "../../lib/api";
+import { socketCredentialSearch } from "../../lib/spacepro-session";
 import { joinTranscript, normalizeLanguage } from "./dictation-engine";
 
 export function downsampleToPcm16(input: Float32Array, inputRate: number, outputRate = 16000): Int16Array {
@@ -56,7 +57,10 @@ async function openMicrophone(): Promise<AudioInput> {
     await context.resume();
   } };
 }
-function socketURL(): string { const token = getToken(); return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${BASE}/api/v1/assistant/dictation${token ? `?token=${encodeURIComponent(token)}` : ""}`; }
+function socketURL(): string {
+  const search = socketCredentialSearch(getToken() || null);
+  return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${BASE}/api/v1/assistant/dictation${search}`;
+}
 export class HubDictationSession {
   private audio?: AudioInput;
   private socket?: WebSocket;

@@ -3,6 +3,8 @@
   "target": "接続するもの",
   "target_app": "Persona App",
   "target_web": "ブラウザ",
+  "hint_code": "別のデバイスでハブのアドレスを開き、Persona のサインイン画面にこの使い切りコードを貼り付けてください。",
+  "copy_code": "使い切りコードをコピー",
   "qr_app": "アプリのペアリング用QRコード",
   "qr_web": "Webログイン用QRコード",
   "hint_app": "スマートフォンの Persona のペアリング画面でこのコードをスキャンしてください。Mac と Android ではペアリングリンクをコピーして貼り付けることもできます。",

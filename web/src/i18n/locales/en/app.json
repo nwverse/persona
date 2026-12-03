@@ -1,5 +1,6 @@
 {
   "signed_out": "This browser was signed out. It may have been removed in Settings › Advanced › Devices. Connect again.",
+  "headset_reconnect": "Reconnect to your hub in the headset’s connection settings.",
   "link_token_invalid": "The token in this link isn't valid. Paste a new one.",
   "view_link_expired": "This temporary view link has expired. Open a newer card or sign in.",
   "readonly_view": "Temporary read-only view",

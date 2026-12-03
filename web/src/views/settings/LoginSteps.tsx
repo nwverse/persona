@@ -34,10 +34,20 @@ export function saveQR(rows: string[], name: string) {
   rows.forEach((row, y) => {
     for (let x = 0; x < row.length; x++) if (row[x] === "1") g.fillRect((x + 2) * scale, (y + 2) * scale, scale, scale);
   });
-  const a = document.createElement("a");
-  a.href = canvas.toDataURL("image/png");
-  a.download = t("settings-loginsteps.qr_file", { name });
-  a.click();
+  canvas.toBlob((image) => {
+    if (!image) return;
+    const url = URL.createObjectURL(image);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = t("settings-loginsteps.qr_file", { name });
+    document.body.append(a);
+    try {
+      a.click();
+    } finally {
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    }
+  }, "image/png");
 }
 
 /**

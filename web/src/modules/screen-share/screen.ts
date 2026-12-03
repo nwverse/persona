@@ -5,7 +5,8 @@
 
 import { BASE, stripBase } from "../../lib/base";
 import { decodeURIComponentSafe } from "../../lib/uri";
-import { getToken } from "../../lib/api";
+import { embeddedPageToken, getToken } from "../../lib/api";
+import { socketCredentialQuery } from "../../lib/spacepro-session";
 import { t } from "../../i18n";
 
 /** `name`: the machine as the app calls it (Mac Studio), shown until the hub says; else its id. `keep`: the app that
@@ -28,7 +29,7 @@ export function screenTarget(href: string, stored: () => string = getToken): { t
   const mid = screenMachine(stripBase(u.pathname));
   const rawHash = u.hash.replace(/^#/, "");
   const hash = new URLSearchParams(rawHash);
-  const token = hash.get("token")?.trim() ?? "";
+  const token = hash.get("token");
   const embedded = hash.get("embed") === "1";
   const name = hash.get("name")?.trim() || "";
   const kept = hash.get("keep");
@@ -44,13 +45,14 @@ export function screenTarget(href: string, stored: () => string = getToken): { t
   const restHash = restParts.join("&");
   const rest = u.pathname + u.search + (restHash ? "#" + restHash : "");
   if (!mid) return { target: null, rest };
-  return { target: { mid, token: token || stored(), embedded, name: name || mid, keep, unlock }, rest };
+  return { target: { mid, token: embeddedPageToken(token, stored), embedded, name: name || mid, keep, unlock }, rest };
 }
 
 /** The WebSocket that carries the Mac's VNC (its port 5900) through the hub's port relay (docs/operations/ports.md). */
-export function screenSocket(location: { protocol: string; host: string }, mid: string, token: string): string {
+export function screenSocket(location: { protocol: string; host: string }, mid: string, token: string, pair?: string): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${location.host}${BASE}/api/v1/machines/${encodeURIComponent(mid)}/ports/5900/connect?token=${encodeURIComponent(token)}`;
+  const query = [socketCredentialQuery(token), pair ? `pair=${encodeURIComponent(pair)}` : ""].filter(Boolean).join("&");
+  return `${scheme}://${location.host}${BASE}/api/v1/machines/${encodeURIComponent(mid)}/ports/5900/connect${query ? "?" + query : ""}`;
 }
 
 /** The Mac account's short name, from its home directory (/Users/<name>): what Screen Sharing's sign-in asks for. */

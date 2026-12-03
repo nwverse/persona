@@ -1,6 +1,7 @@
 // WebSpatial 2.0 runtime detection and multi-window scene helpers for PICO Space Pro (PICO OS 6).
 // Zero static SDK imports so ordinary 2D browsers pay no WebSpatial bundle or boot cost.
 import { useSyncExternalStore } from "react";
+import { canOpenSpaceProWindow, openSpaceProWindow } from "./spacepro-window";
 
 const SPATIAL_UA = /\b(?:WebSpatial|WSAppShell|PicoOS|PicoWebApp|PicoBrowser|SpaceWebApp)\b/i;
 
@@ -85,6 +86,7 @@ export function useSpatialDemo(): boolean {
  */
 export function isWebSpatialRuntime(): boolean {
   if (typeof window === "undefined") return false;
+  if (typeof document !== "undefined" && document.documentElement.hasAttribute("data-spacepro-host")) return false;
   if (typeof navigator !== "undefined" && SPATIAL_UA.test(navigator.userAgent ?? "")) return true;
   if (window.__WebSpatial__ || window.__XR_ENV__) return true;
   if (typeof document !== "undefined") {
@@ -94,9 +96,9 @@ export function isWebSpatialRuntime(): boolean {
   return hasSpatialQueryParam();
 }
 
-/** React hook that reports whether WebSpatial presentation and multi-window actions are active. */
+/** The installed panel and WebSpatial both support opening a machine screen beside this window. */
 export function useSpatialActive(): boolean {
-  return useSyncExternalStore(subscribeSpatial, isWebSpatialRuntime, () => false);
+  return useSyncExternalStore(subscribeSpatial, () => isWebSpatialRuntime() || canOpenSpaceProWindow(), () => false);
 }
 
 /** Syncs the document root's spatial markers (`html.is-spatial` and `data-spatial`) for CSS rules and hooks. */
@@ -166,6 +168,7 @@ export async function openSpatialScene(
 
 /** Opens an Agent session (`/s/<machine>/<session>`) in a dedicated 960×680 spatial window. */
 export function openAgentSpatialWindow(machineId: string, sessionId: string): Promise<Window | null> {
+  if (openSpaceProWindow(machineId, sessionId)) return Promise.resolve(null);
   const url = `${appBasePath()}/s/${encodeURIComponent(machineId)}/${encodeURIComponent(sessionId)}`;
   return openSpatialScene(sceneName("agent", machineId, sessionId), url, {
     width: 960,
@@ -178,6 +181,7 @@ export function openAgentSpatialWindow(machineId: string, sessionId: string): Pr
 
 /** Opens a machine's live screen (`/screen/<machine>`) in a dedicated 1200×720 spatial window. */
 export function openRemoteScreenSpatialWindow(machineId: string): Promise<Window | null> {
+  if (openSpaceProWindow(machineId)) return Promise.resolve(null);
   const url = `${appBasePath()}/screen/${encodeURIComponent(machineId)}`;
   return openSpatialScene(sceneName("screen", machineId), url, {
     width: 1200,

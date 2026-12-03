@@ -76,6 +76,18 @@ beforeEach(() => vi.resetModules());
 afterEach(() => vi.unstubAllGlobals());
 
 describe("a meeting recorded in this browser", () => {
+  it("connects the headset microphone through the paired gateway without a token in the URL", async () => {
+    vi.stubGlobal("location", new URL("http://p-0123456789abcdef0123456789abcdef.persona.localhost:41001/"));
+    vi.stubGlobal("navigator", { userAgent: "Android PersonaSpacePro/1" });
+    const recorder = await import("./recorder");
+    const h = harness();
+    const { socketURL: _socketURL, ...deps } = h.deps;
+    recorder.setRecorderDeps(deps);
+    await recorder.startRecording("mic", "Session");
+    expect(h.sockets[0]?.url).toBe(`ws://${location.host}/api/v1/recordings/${deps.uuid()}/audio`);
+    await recorder.stopRecording();
+  });
+
   it("tells the desktop app's tray once it records, paused or not, and nothing while it starts or once it ends (#21379)", async () => {
     const sent: { recording?: { name: string; paused: boolean } }[] = [];
     let pick: ((action: string) => void) | null = null;

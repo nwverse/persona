@@ -44,7 +44,7 @@ enum class SubwindowTab {
     Approvals,
 }
 
-/** Curated Hub web UI destinations for 1:1 full-parity embedded views. */
+/** Navigation entries retained by the offline demonstration. */
 enum class HubWebDestination(val routePath: String) {
     Inbox("/inbox"),
     Todos("/todos"),
@@ -53,6 +53,11 @@ enum class HubWebDestination(val routePath: String) {
     Extensions("/settings?tab=extensions"),
     TokenUsage("/overview"),
     Settings("/settings"),
+}
+
+/** Full Web application routes addressable by an Android or OS6 shortcut. */
+enum class WorkspaceShortcut(val path: String) {
+    Assistant("/"), Agents("/agents"), Inbox("/inbox"), Settings("/settings"),
 }
 
 sealed interface SubwindowMode {
@@ -107,13 +112,14 @@ data class RemoteScreenTarget(
             "viewOnly=$viewOnly, phase=$phase, os=$os, bearerToken=<redacted>)"
 }
 
-/** Authenticated Hub web access for full-parity embedded views; token stays redacted in logs. */
+/** Native upstream identity for the official Web workspace. [hubId] identifies the confirmed pairing. */
 data class HubWebAccess(
     val hubUrl: String,
     val bearerToken: String,
     val hubFingerprint: String? = null,
     val systemTrusted: Boolean = false,
     val loopbackPreferred: Boolean = false,
+    val hubId: String? = null,
 ) {
     override fun toString(): String =
         "HubWebAccess(hubUrl=$hubUrl, systemTrusted=$systemTrusted, loopbackPreferred=$loopbackPreferred, token=<redacted>)"
@@ -324,6 +330,7 @@ data class SpatialUiState(
     val activeRemoteScreenMachineId: String? = null,
     val hubWebAccess: HubWebAccess? = null,
     val activeWebDestination: HubWebDestination? = null,
+    val pendingWorkspaceShortcut: WorkspaceShortcut? = null,
     val localHubProbe: LocalHubProbeState = LocalHubProbeState(),
     val autoPairingInProgress: Boolean = false,
     val passwordLoginInProgress: Boolean = false,

@@ -1,0 +1,7 @@
+<resources>
+    <string name="spacepro_web_save_error">ファイルを保存できませんでした。もう一度ダウンロードしてください。</string>
+    <string name="spacepro_web_save_retained">元のファイルのバックアップを保持しています。ドライブを接続し直し、「名前を付けて保存」で同じファイルを選ぶと復元できます。</string>
+    <string name="spacepro_web_save_restored">元のファイルを復元しました。新しいコピーを保存するには、もう一度ダウンロードしてください。</string>
+    <string name="spacepro_web_microphone_title">ヘッドセットのマイクを使用しますか？</string>
+    <string name="spacepro_web_microphone_message">今回の音声操作で、この Persona ワークスペースにマイクの使用を許可します。</string>
+</resources>

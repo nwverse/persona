@@ -4,6 +4,7 @@ import "./modules";
 import { Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
 import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, setToken } from "./lib/api";
 import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
+import { isSpaceProGateway } from "./lib/spacepro-session";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PageBoundary } from "./views/PageBoundary";
@@ -264,6 +265,9 @@ export function App() {
         <Joining />
       ) : authed ? (
         <Shell onSignIn={exitReadOnlyView} />
+      ) : isSpaceProGateway() ? (
+        <Empty icon="link" title={t("app.headset_reconnect")}
+          action={<Button tone="quiet" onClick={() => window.location.reload()}>{t("app.retry")}</Button>} />
       ) : (
         <PageBoundary page="login">
           <Suspense fallback={<PageLoading />}>

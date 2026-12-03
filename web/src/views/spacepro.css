@@ -1,0 +1,158 @@
+/* The installed PICO app hosts the regular workbench in a resizable WebView. Keep the
+   document surfaces still and opaque while a drawer moves or a terminal repaints. */
+:root[data-spacepro-host] {
+  --sidebar-row: 46px;
+  --sidebar-row-pad: 6px;
+  --sidebar-heading: 44px;
+  --chat-body: 17px;
+  --chat-secondary: 15px;
+  --spacepro-edge: rgb(255 255 255 / 85%);
+  --spacepro-wash: color-mix(in srgb, var(--surface) 65%, var(--canvas));
+  --spacepro-shadow: 0 4px 20px rgb(29 37 54 / 6%);
+  --spacepro-radius: 18px;
+}
+:root[data-spacepro-host]:not(.dark):not([data-light-theme]):not([data-extension-theme]) {
+  --page: #fff;
+}
+:root.dark[data-spacepro-host] {
+  --spacepro-edge: rgb(255 255 255 / 14%);
+  --spacepro-shadow: 0 4px 20px rgb(0 0 0 / 20%);
+}
+/* An installed panel has one fixed canvas; an optional glass appearance still uses
+   the user's tone without a second, viewport-sized blur over the desktop wallpaper. */
+:root[data-spacepro-host][data-surface-style="liquid-glass"]:not(.dark):not([data-extension-theme]) {
+  --canvas: var(--tone-canvas, #f1f1f4);
+  --page: var(--tone-page, #fff);
+}
+:root.dark[data-spacepro-host][data-surface-style="liquid-glass"]:not([data-extension-theme]) {
+  --canvas: var(--tone-canvas, #0b0b0c);
+  --page: var(--tone-page, #111113);
+}
+:root[data-spacepro-host][data-surface-style="liquid-glass"]:not([data-desktop-glass]) [data-app-shell],
+:root[data-spacepro-host][data-surface-style="liquid-glass"]:not([data-desktop-glass]) [data-app-shell] > :is(main, aside) {
+  backdrop-filter: none;
+}
+
+:root[data-spacepro-host] [data-app-shell] {
+  background: linear-gradient(135deg, var(--spacepro-wash), var(--canvas) 72%);
+}
+:root[data-spacepro-host] [data-sidebar-column] {
+  --sidebar-group-bg: var(--spacepro-wash);
+  border: 0;
+  background: var(--spacepro-wash);
+}
+:root[data-spacepro-host] :is([data-sidebar-root], [data-sidebar-rail]) {
+  background: transparent;
+}
+:root[data-spacepro-host] [data-sidebar-rows] {
+  --sidebar-group-bg: var(--spacepro-wash);
+}
+
+/* Hand rays can appear as fine pointers. Give the visible controls real, non-overlapping
+   targets even when Chromium never matches pointer:coarse. Preserve existing menu semantics. */
+:root[data-spacepro-host] :is(
+  [data-sidebar-rail] :is(a, button),
+  [data-sidebar-root] > :first-child button,
+  [data-icon-button="sidebar"], header.h-14 [data-icon-button], [data-shell-switch] a,
+  [data-terminal-header] [data-icon-button], [data-terminal-toolbar] button, [data-terminal-keybar] button,
+  [data-composer-plus], [data-composer-surface] [data-testid^="composer-"]:is(button)
+) {
+  min-inline-size: 44px;
+  min-block-size: 44px;
+}
+:root[data-spacepro-host] [data-shell-switch] {
+  min-block-size: 48px;
+  box-shadow: inset 0 1px var(--spacepro-edge);
+}
+@media (width < 28rem) {
+  :root[data-spacepro-host] header:has([data-shell-switch]) {
+    padding-inline: 8px;
+    column-gap: 4px;
+  }
+  :root[data-spacepro-host] header:has([data-shell-switch]) > :first-child { min-inline-size: 44px; }
+  :root[data-spacepro-host] header:has([data-shell-switch]) > :last-child { column-gap: 2px; }
+}
+:root[data-spacepro-host] [data-sidebar-rail] :is(a, button) {
+  flex-shrink: 0;
+}
+:root[data-spacepro-host] .sp-spatial-action {
+  max-inline-size: 44px;
+  max-block-size: 44px;
+}
+:root[data-spacepro-host] [data-sidebar-rail] :is(a, button) > svg:only-child,
+:root[data-spacepro-host] [data-sidebar-collapse] > svg {
+  width: 18px;
+  height: 18px;
+}
+:root[data-spacepro-host] [data-sidebar-column] .sidebar-row {
+  border-radius: 10px;
+}
+:root[data-spacepro-host] [data-pending-card] button,
+:root[data-spacepro-host] [data-files-panel] [role="treeitem"],
+:root[data-spacepro-host] [role="menuitem"] {
+  min-block-size: 44px;
+}
+:root[data-spacepro-host] [data-files-panel] [role="treeitem"] > button[title] {
+  min-block-size: 44px;
+}
+:root[data-spacepro-host] [data-composer-surface] {
+  border-radius: var(--spacepro-radius);
+}
+:root[data-spacepro-host] [data-composer-surface=""]:not(:focus-within) {
+  box-shadow: inset 0 1px var(--spacepro-edge), 0 1px 4px rgb(29 37 54 / 9%), var(--spacepro-shadow);
+}
+:root[data-spacepro-host] :is(button, a[href], [role="menuitem"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+@media (width >= 64rem) {
+  :root[data-spacepro-host] [data-app-shell] { --panel-gap: 8px; }
+  :root[data-spacepro-host] [data-app-shell] > :is(main, aside) {
+    border: 0;
+    border-radius: var(--spacepro-radius);
+    box-shadow: inset 0 1px var(--spacepro-edge), var(--spacepro-shadow);
+  }
+  :root[data-spacepro-host] [data-app-shell] > aside > div:not([role="separator"]) {
+    border-radius: inherit;
+  }
+}
+@media (width < 64rem) {
+  :root[data-spacepro-host] [data-sidebar-column] {
+    inline-size: min(22rem, calc(100% - 3.25rem));
+    border-radius: 0 var(--spacepro-radius) var(--spacepro-radius) 0;
+  }
+  :root[data-spacepro-host] [data-sidebar-column][aria-modal="true"] {
+    box-shadow: inset -1px 0 var(--spacepro-edge), var(--spacepro-shadow);
+  }
+}
+@media (height < 32rem) {
+  /* On a shallow panel all rail controls share one scroller. The fixed controls above
+     and below the Pages list would otherwise consume the entire available height. */
+  :root[data-spacepro-host] [data-sidebar-rail] { overflow-y: auto; }
+  :root[data-spacepro-host] [data-sidebar-rail] > * {
+    flex: none;
+  }
+  :root[data-spacepro-host] [data-sidebar-rail] > nav { overflow: visible; }
+}
+@media (prefers-reduced-transparency: no-preference) {
+  :root[data-spacepro-host] [data-sidebar-column] {
+    background: linear-gradient(152deg, color-mix(in srgb, var(--surface) 82%, transparent), var(--spacepro-wash) 78%);
+  }
+  /* Only the overlay samples the content behind it; the wide sidebar rests on its canvas. */
+  :root[data-spacepro-host] [data-sidebar-column][aria-modal="true"] {
+    backdrop-filter: blur(18px);
+  }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root[data-spacepro-host] [data-app-shell],
+  :root[data-spacepro-host] [data-sidebar-column] { background: var(--canvas); }
+  :root[data-spacepro-host] [data-composer-surface],
+  :root[data-spacepro-host] [data-app-shell] > :is(main, aside),
+  :root[data-spacepro-host] [data-sidebar-column][aria-modal="true"] { box-shadow: none; }
+}
+@media (forced-colors: active) {
+  :root[data-spacepro-host] :is(button, a[href], [role="menuitem"]):focus-visible { outline-color: Highlight; }
+  :root[data-spacepro-host] [data-sidebar-column][aria-modal="true"],
+  :root[data-spacepro-host] [data-composer-surface] { outline: 1px solid CanvasText; }
+}

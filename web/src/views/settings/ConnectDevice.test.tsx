@@ -5,17 +5,19 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const hub = vi.hoisted(() => ({ reads: 0, tokens: [] as { id: string; name?: string }[] }));
+const hub = vi.hoisted(() => ({ reads: 0, tokens: [] as { id: string; name?: string }[], endpoints: [] as { url: string; kind?: string }[] }));
 vi.mock("../../lib/api", async (original) => ({
   ...(await original<typeof import("../../lib/api")>()),
-  api: vi.fn(async (path: string) => {
+  api: vi.fn(async (path: string, init?: { json?: { web?: string } }) => {
     if (path === "/auth/tokens") return (hub.reads++, { tokens: [...hub.tokens] });
-    if (path === "/auth/pair-codes") return { token: "jp_x", expires_at: new Date(Date.now() + 600_000).toISOString(), pair_url: "persona://pair?token=jp_x" };
+    if (path === "/endpoints") return { endpoints: hub.endpoints };
+    if (path === "/auth/pair-codes") return { token: "jp_x", expires_at: new Date(Date.now() + 600_000).toISOString(), pair_url: "persona://pair?token=jp_x", web_url: init?.json?.web && init.json.web + "#token=jp_x" };
     throw new Error(`unexpected ${path}`);
   }),
 }));
 import { t } from "../../i18n";
 import { ConnectDevice } from "./ConnectDevice";
+import { api } from "../../lib/api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -46,6 +48,8 @@ async function openDialog() {
 beforeEach(() => {
   hub.reads = 0;
   hub.tokens = [{ id: "phone", name: "Phone" }];
+  hub.endpoints = [];
+  vi.mocked(api).mockClear();
   visibility = "visible";
   onPaired.mockClear();
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
@@ -65,6 +69,23 @@ afterEach(() => {
 });
 
 describe("ConnectDevice", () => {
+  it.each([true, false])("shares the hub's web address or offers the one-time code from a headset (advertised: %s)", async (advertised) => {
+    vi.stubGlobal("location", new URL("http://p-0123456789abcdef0123456789abcdef.persona.localhost:41001/"));
+    const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("PersonaSpacePro/1");
+    if (advertised) hub.endpoints = [{ kind: "name", url: "https://hub.example.com/persona" }];
+    try {
+      await openDialog();
+      const browserTab = [...document.querySelectorAll("button")].find((b) => b.textContent === t("settings-connectdevice.target_web"));
+      await act(async () => browserTab!.click());
+      expect(api).toHaveBeenCalledWith("/auth/pair-codes", { method: "POST", json: advertised ? { web: "https://hub.example.com/persona/" } : {} });
+      expect(text()).toContain(t(advertised ? "settings-connectdevice.copy_web" : "settings-connectdevice.copy_code"));
+      expect(text()).not.toContain(t(advertised ? "settings-connectdevice.copy_code" : "settings-connectdevice.copy_web"));
+      expect(text()).not.toContain(t("settings-connectdevice.loopback"));
+    } finally {
+      ua.mockRestore();
+    }
+  });
+
   it("looks for the device that used the code every 3 s and names it", async () => {
     await openDialog();
     expect(hub.reads).toBe(1); // the devices there before the code

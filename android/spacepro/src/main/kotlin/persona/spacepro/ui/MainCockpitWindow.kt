@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +79,7 @@ import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.SubwindowTab
 import persona.spacepro.state.SubwindowMode
 import persona.spacepro.state.WorkspaceMode
+import persona.spacepro.state.WorkspaceShortcut
 
 private enum class MainContentSlot {
     Connect,
@@ -100,11 +102,23 @@ fun MainCockpitWindow(
     }
 
     CompositionLocalProvider(LocalContext provides localizedContext) {
-        CockpitContent(
-            state = state,
-            controller = controller,
-            modifier = modifier,
-        )
+        val live = state.workspaceMode as? WorkspaceMode.Live
+        if (live != null) {
+            key(live.hubId) {
+                Box(modifier.fillMaxSize()) {
+                    HubWorkspaceWindow(state, controller, Modifier.fillMaxSize())
+                    if (state.settingsOpen) {
+                        CockpitContent(state, controller, Modifier.fillMaxSize())
+                    }
+                }
+            }
+        } else {
+            CockpitContent(
+                state = state,
+                controller = controller,
+                modifier = modifier,
+            )
+        }
     }
 }
 
@@ -141,7 +155,7 @@ private fun CockpitContent(
         SpatialGlass.Window, radius = SpatialTokens.WindowRadius,
     )) {
         Row(modifier = Modifier.fillMaxSize()) {
-            if (state.workspaceMode != WorkspaceMode.Unpaired) CockpitContextPane(
+            if (state.workspaceMode == WorkspaceMode.Demo) CockpitContextPane(
                 state = state,
                 controller = controller,
                 onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
@@ -207,19 +221,13 @@ private fun CockpitContent(
                                     }
                                 },
                                 onOpenVoiceOrb = { PicoOsHooks.openVoiceOrbWindow(context) },
+                                onOpenHubSettings = { controller.openWorkspaceShortcut(WorkspaceShortcut.Settings) },
                             )
 
-                            MainContentSlot.WebParity -> {
-                                val dest = state.activeWebDestination ?: HubWebDestination.Inbox
-                                HubParityWebPane(
-                                    destination = dest,
-                                    state = state,
-                                    onOpenConnectionSettings = {
-                                        controller.openHubWebDestination(null)
-                                        controller.openSettings(SettingsSection.Connection)
-                                    },
-                                )
-                            }
+                            MainContentSlot.WebParity -> WorkspaceRecovery(
+                                message = R.string.spacepro_web_offline_title,
+                                onConnect = controller::openManualPairingSettings,
+                            )
 
                             MainContentSlot.Assistant -> AssistantPane(
                                 state = state,
@@ -249,7 +257,7 @@ private fun CockpitContent(
         // Super Rule 3 & docs/apple/vision.md: Assistant and Agents are the only primary destinations in TabBar.
         val assistantTabLabel = stringResource(R.string.spacepro_nav_assistant)
         val agentsTabLabel = stringResource(R.string.spacepro_nav_agents)
-        if (state.workspaceMode != WorkspaceMode.Unpaired) TabBar(followViewpoints = followPoints) {
+        if (state.workspaceMode == WorkspaceMode.Demo) TabBar(followViewpoints = followPoints) {
             item(
                 selected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant,
                 onClick = {

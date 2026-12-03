@@ -2,11 +2,11 @@ package persona.spacepro.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
-import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
-import android.webkit.SslErrorHandler
+import android.webkit.WebSettings
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -46,12 +46,11 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.TitleBar
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import persona.spacepro.R
 import persona.spacepro.i18n.SpatialLocale
+import persona.core.contracts.api.ConnectionState
+import persona.spacepro.state.WorkspaceMode
 import persona.spacepro.remote.HubScreenPage
-import persona.spacepro.remote.HubTlsPin
 import persona.spacepro.remote.ScreenKeysyms
 import persona.spacepro.remote.ScreenPageEvent
 import persona.spacepro.remote.ScreenPageEvents
@@ -60,15 +59,10 @@ import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
 
-private enum class PinPreflightState {
-    Checking,
-    Verified,
-    Failed,
-}
 
 /**
  * Independent floating spatial Remote Screen / VNC WindowContainer (`persona_remote_screen_window`).
- * Renders live hub-relayed `/screen/<machine>` streams (with SPKI pin verification before loading `#token=`)
+ * Renders the official screen module through the same isolated, paired workspace transport
  * or a clearly scoped offline Demo spatial display preview, wrapped with SpacePro localization.
  */
 @Composable
@@ -248,93 +242,25 @@ fun RemoteScreenWindow(
                         bottom = SpatialTokens.WindowContentInset,
                     ),
             ) {
-                val hubUrl = target.hubUrl
-                val bearer = target.bearerToken
-                if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
-                    val allowedUrl = HubScreenPage.isAllowedHubUrl(hubUrl)
-                    val expectedPin = target.hubFingerprint?.takeIf(String::isNotBlank)
-                    // #21352: a system-trusted hub, or plain http on loopback, needs no SPKI preflight.
-                    val pinForPreflight = if (
-                        allowedUrl &&
-                        !target.systemTrusted &&
-                        hubUrl.startsWith("https://", ignoreCase = true)
-                    ) {
-                        expectedPin
-                    } else {
-                        null
-                    }
-
-                    var pinState by remember(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
-                        mutableStateOf(
-                            when {
-                                !allowedUrl -> PinPreflightState.Failed
-                                pinForPreflight != null -> PinPreflightState.Checking
-                                else -> PinPreflightState.Verified
-                            },
-                        )
-                    }
-
-                    LaunchedEffect(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
-                        if (!allowedUrl) {
-                            pinState = PinPreflightState.Failed
-                            return@LaunchedEffect
+                val access = state.hubWebAccess
+                val connection = (state.workspaceMode as? WorkspaceMode.Live)?.connectionState
+                if (target.demoMode) {
+                    DemoRemoteScreenCanvas(target)
+                } else if (access == null || connection == ConnectionState.Revoked ||
+                    connection == ConnectionState.CertificateMismatch
+                ) {
+                    Text(stringResource(R.string.spacepro_remote_screen_pin_failed), modifier = Modifier.align(Alignment.Center))
+                } else {
+                    when (val gateway = workspaceGateway(access, reloadNonce)) {
+                        WorkspaceGateway.Starting -> Text(stringResource(R.string.spacepro_connecting_badge), modifier = Modifier.align(Alignment.Center))
+                        WorkspaceGateway.Failed -> Button(onClick = { reloadNonce++ }, modifier = Modifier.align(Alignment.Center)) {
+                            Text(stringResource(R.string.spacepro_retry))
                         }
-                        if (pinForPreflight == null) {
-                            pinState = PinPreflightState.Verified
-                            return@LaunchedEffect
-                        }
-                        pinState = PinPreflightState.Checking
-                        val ok = withContext(Dispatchers.IO) {
-                            HubTlsPin.verifyPinnedHubTls(hubUrl, pinForPreflight)
-                        }
-                        pinState = if (ok) PinPreflightState.Verified else PinPreflightState.Failed
-                    }
-
-                    when (pinState) {
-                        PinPreflightState.Checking -> Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .readingSurface()
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.spacepro_connecting_badge),
-                                style = spatialBodyStyle(),
-                                color = PicoTheme.colorScheme.labelSecondary,
-                            )
-                        }
-
-                        PinPreflightState.Failed -> Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-                                .background(SpatialAccents.DangerContainer)
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.spacepro_remote_screen_pin_failed),
-                                style = spatialBodyStyle(),
-                                color = SpatialAccents.DangerRed,
-                            )
-                        }
-
-                        PinPreflightState.Verified -> {
-                            val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer, reloadNonce) {
-                                HubScreenPage.url(
-                                    hubBaseUrl = hubUrl,
-                                    machineId = target.machineId,
-                                    machineName = target.machineName,
-                                    token = bearer,
-                                    reload = reloadNonce,
-                                )
-                            }
+                        is WorkspaceGateway.Ready -> {
+                            val streamUrl = HubScreenPage.url(gateway.origin, target.machineId, target.machineName, reloadNonce)
                             HubRemoteScreenWebView(
-                                allowedHubUrl = hubUrl,
                                 streamUrl = streamUrl,
                                 viewOnly = target.viewOnly,
-                                hubFingerprint = expectedPin,
                                 reloadNonce = reloadNonce,
                                 page = page,
                                 onPhase = { phase -> controller.setRemoteScreenPhase(target.machineId, phase) },
@@ -342,8 +268,6 @@ fun RemoteScreenWindow(
                             )
                         }
                     }
-                } else {
-                    DemoRemoteScreenCanvas(target = target)
                 }
             }
         }
@@ -515,10 +439,8 @@ private class ScreenPageBridge(private val onEvent: (ScreenPageEvent) -> Unit) {
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 private fun HubRemoteScreenWebView(
-    allowedHubUrl: String,
     streamUrl: String,
     viewOnly: Boolean,
-    hubFingerprint: String?,
     reloadNonce: Int,
     page: ScreenPageHandle,
     onPhase: (ScreenPhase) -> Unit,
@@ -541,10 +463,15 @@ private fun HubRemoteScreenWebView(
                     isFocusable = true
                     isFocusableInTouchMode = true
                     settings.javaScriptEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    settings.userAgentString += " PersonaSpacePro/1"
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.setSupportZoom(false)
-                    // Safe only because the pinned client below keeps every other origin out, and the bridge takes one
+                    // Safe only because the WebView restricts navigation to its private workspace origin, and the bridge takes one
                     // string it parses with a strict shape.
                     val view = this
                     addJavascriptInterface(
@@ -569,9 +496,8 @@ private fun HubRemoteScreenWebView(
                         },
                         ScreenPageBridge.NAME,
                     )
-                    webViewClient = createPinnedHubWebViewClient(
-                        allowedHubUrl = allowedHubUrl,
-                        hubFingerprint = hubFingerprint,
+                    webViewClient = createScreenWebViewClient(
+                        screenUrl = streamUrl,
                         initialViewOnly = viewOnly,
                     )
                     page.attach(this)
@@ -584,9 +510,8 @@ private fun HubRemoteScreenWebView(
             },
             update = { webView ->
                 webView.onResume()
-                webView.webViewClient = createPinnedHubWebViewClient(
-                    allowedHubUrl = allowedHubUrl,
-                    hubFingerprint = hubFingerprint,
+                webView.webViewClient = createScreenWebViewClient(
+                    screenUrl = streamUrl,
                     initialViewOnly = viewOnly,
                 )
                 if (webView.tag != loadKey) {
@@ -610,31 +535,20 @@ private fun HubRemoteScreenWebView(
     }
 }
 
-private fun createPinnedHubWebViewClient(
-    allowedHubUrl: String,
-    hubFingerprint: String?,
+private fun createScreenWebViewClient(
+    screenUrl: String,
     initialViewOnly: Boolean,
 ): WebViewClient = object : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-        val targetUrl = request.url?.toString()
-        // Block cross-origin navigations or redirects so `#token=` never escapes the paired hub origin.
-        return !HubScreenPage.isSameHubOrigin(targetUrl, allowedHubUrl)
+        // Only the official screen document for this computer drives its native control bridge.
+        return !HubScreenPage.isScreenDocument(request.url.toString(), screenUrl)
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
         super.onPageFinished(view, url)
+        if (!HubScreenPage.isScreenDocument(url, screenUrl)) return
         view.evaluateJavascript(ScreenPageScripts.setControl(!initialViewOnly), null)
         if (!initialViewOnly) view.evaluateJavascript(ScreenPageScripts.focus(), null)
-    }
-
-    override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-        val cert = error.certificate?.x509Certificate
-        val pinned = cert != null && HubTlsPin.matchesSpki(cert.publicKey.encoded, hubFingerprint)
-        if (pinned) {
-            handler.proceed()
-        } else {
-            handler.cancel()
-        }
     }
 }
 

@@ -130,18 +130,17 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
-    fun hubScreenPageKeepsTheTokenOnTheHubsOwnTransport() {
+    fun remoteScreenEmbedsWithoutAStoredHubCredential() {
         val url = HubScreenPage.url(
             hubBaseUrl = "https://hub.example.com/",
             machineId = "mac-1",
             machineName = "Studio Mac",
-            token = "secret+token",
         )
         assertTrue(url.startsWith("https://hub.example.com/screen/mac-1#"))
-        assertTrue(url.contains("&embed=1"))
+        assertTrue(url.contains("#embed=1&name=Studio%20Mac"))
         assertFalse(url.contains("embedded="))
         assertFalse(url.contains("view_only="))
-        assertTrue(!url.substringBefore('#').contains("secret"))
+        assertFalse(url.contains("token"))
 
         val fakeSpki = "spki-public-key-bytes-for-test".toByteArray()
         val expectedPin = Base64.getUrlEncoder().withoutPadding()
@@ -580,42 +579,33 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
-    fun hubWebAccessPrefersLoopbackHttpForWebViewAndRedactsBearerTokens() {
+    fun webGatewayUsesTheNativeEndpointAndPinAndRedactsItsBearerToken() {
         val validPin = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(MessageDigest.getInstance("SHA-256").digest("web-spki".toByteArray()))
         val loopbackWeb = SpatialAppController.resolveHubWebAccess(
             liveUrl = "https://127.0.0.1:18662",
-            allAllowedUrls = listOf("https://127.0.0.1:18662", "http://127.0.0.1:18660"),
             token = "jd_secret_live_token",
             fingerprint = validPin,
             systemOrigins = emptySet(),
         )
         assertNotNull(loopbackWeb)
-        assertEquals("http://127.0.0.1:18660", loopbackWeb!!.hubUrl)
+        assertEquals("https://127.0.0.1:18662", loopbackWeb!!.hubUrl)
         assertTrue(loopbackWeb.loopbackPreferred)
-        assertTrue(loopbackWeb.systemTrusted)
+        assertEquals(validPin, loopbackWeb.hubFingerprint)
+        assertFalse(loopbackWeb.systemTrusted)
         assertFalse(loopbackWeb.toString().contains("jd_secret_live_token"))
-
-        for (dest in HubWebDestination.entries) {
-            val built = SpatialAppController.buildAuthenticatedWebUrl(loopbackWeb, dest.routePath)
-            assertNotNull("destination ${dest.name} must build valid URL", built)
-            assertTrue(built!!.startsWith("http://127.0.0.1:18660${dest.routePath}"))
-            assertTrue(built.contains("#token=jd_secret_live_token"))
-            assertFalse(built.substringBefore('#').contains("jd_secret"))
-        }
-        assertNull(SpatialAppController.buildAuthenticatedWebUrl(loopbackWeb, "//evil.example.com/steal"))
-        assertNull(SpatialAppController.buildAuthenticatedWebUrl(loopbackWeb, "https://evil.example.com"))
 
         val remoteWeb = SpatialAppController.resolveHubWebAccess(
             liveUrl = "https://hub.example.com:18662",
-            allAllowedUrls = listOf("https://hub.example.com:18662"),
             token = "jd_remote_token",
             fingerprint = validPin,
             systemOrigins = emptySet(),
+            hubId = "the-paired-hub",
         )
         assertNotNull(remoteWeb)
         assertEquals("https://hub.example.com:18662", remoteWeb!!.hubUrl)
         assertEquals(validPin, remoteWeb.hubFingerprint)
+        assertEquals("the-paired-hub", remoteWeb.hubId)
         assertFalse(remoteWeb.systemTrusted)
 
         val prioritized = SpatialAppController.prioritizeLoopbackUrls(

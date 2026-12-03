@@ -1,3 +1,4 @@
+import { writeWindowDraft } from "../../lib/draft-persistence";
 import { conversationDeletionScope, conversationKeyDeleted } from "../../lib/conversation-deleted";
 import { storedValue } from "../../lib/compatibility";
 // Beautiful UI's Prompt Bar, wired to a session: multi-line input, / commands, @ files and sessions, image attachments
@@ -571,6 +572,8 @@ export const Composer = memo(function Composer({
     // A recall leaves any pending real draft intact, including one Ctrl+R temporarily replaced.
     if (recall) return saveDraft();
     unsaved.current = { key: draftKey, text: storedText, current: canWriteDraft };
+    // A PICO panel can close without a document visibility change; start its native save with the edit.
+    if (writeWindowDraft) return saveDraft();
     const t = setTimeout(saveDraft, 250);
     return () => clearTimeout(t);
   }, [doc, draftKey, saveDraft, storedText, recall, canWriteDraft, editingPrompt]);
@@ -1096,6 +1099,7 @@ export const Composer = memo(function Composer({
         </div>
       )}
       <div
+        data-composer-surface={imageExpanded || dragging ? "active" : ""}
         className={cx(
           // a container: what sits in its bottom row (the model pill) takes its width modes from the card's own width
           "@container/composer relative flex flex-col gap-1.5 rounded-[14px] bg-surface/95 p-1.5 backdrop-blur-md transition-shadow duration-150 focus-within:shadow-[0_0_0_1px_var(--line-strong)]",

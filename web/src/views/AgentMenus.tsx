@@ -23,9 +23,11 @@ import { lazy, Suspense, useEffect, type ComponentType } from "react";
 import type { SpaceMenuProps } from "./SpaceMenu";
 import { lazyDialog } from "./LazyOverlay";
 import { onDemand } from "../lib/on-demand";
+import { canOpenSpaceProWindow, openSpaceProWindow } from "../lib/spacepro-window";
 
 /** Active WebSpatial session marker synced by SpatialBridge (or `?spatial=1` preview) with zero extra startup chunks. */
 export function isSpatialUi(): boolean {
+  if (canOpenSpaceProWindow()) return true;
   return typeof document !== "undefined" && (
     document.documentElement.dataset.spatial === "true" ||
     document.documentElement.classList.contains("is-spatial")
@@ -34,6 +36,8 @@ export function isSpatialUi(): boolean {
 
 /** Opens an Agent session in a dedicated spatial window while keeping `lib/spatial` and the WebSpatial SDK lazy. */
 export function openAgentSpatial(machineId: string, sessionId: string): Promise<Window | null> {
+  // Keep the controller click's user gesture until Android intercepts the navigation.
+  if (openSpaceProWindow(machineId, sessionId)) return Promise.resolve(null);
   return import("../lib/spatial").then((m) => m.openAgentSpatialWindow(machineId, sessionId));
 }
 
