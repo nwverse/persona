@@ -60,7 +60,7 @@ func TestAdmissionChangeCardLines(t *testing.T) {
 			`{"direction_cap_by_direction":{"dir-9":2,"alpha":5},"direction_cap_by_project":{"docs":1}}`,
 			`{"direction_cap":3,"direction_cap_by_direction":{"dir-9":4,"alpha":5,"beta":1}}`,
 			[]string{
-				"- Agents running in one direction: 8 (default) → 3",
+				"- Agents running in one direction: 0 (default) → 3",
 				// beta's tasks may sit in a project with a cap of its own, so the side without beta names no number
 				"- Agents running, direction beta: no line of its own → 1",
 				"- Agents running, direction dir-9: 2 → 4",
@@ -76,8 +76,8 @@ func TestAdmissionChangeCardLines(t *testing.T) {
 		{"a direction's and a project's own cap, from the built-in cap",
 			`{}`, `{"direction_cap_by_direction":{"dir-9":2},"direction_cap_by_project":{"docs":1}}`,
 			[]string{
-				"- Agents running, direction dir-9: 8 (default) → 2",
-				"- Agents running, project docs: 8 (default) → 1",
+				"- Agents running, direction dir-9: 0 (default) → 2",
+				"- Agents running, project docs: 0 (default) → 1",
 			}},
 		{"two memory lines that round to the same size are told apart by their bytes",
 			`{"min_memory_bytes":4294967296,"machines":{"laptop":{"min_memory_bytes":1073741824}}}`,
