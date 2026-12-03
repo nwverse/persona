@@ -87,11 +87,15 @@ func init() {
 		before := h.extReport()
 		old := h.keepExtReport(from, &r)
 		var oldBots []extwire.BotIdentity
+		var oldModules []extwire.ModuleProvider
 		if old != nil {
 			oldBots = old.BotIdentities
+			oldModules = old.Modules
 		}
 		if !slices.Equal(oldBots, r.BotIdentities) {
 			h.managersChanged()
+		} else if !slices.Equal(oldModules, r.Modules) {
+			h.tellManagers()
 		}
 		after := h.extReport()
 		h.errorReportsChanged() // error_reports came or went (error_reports.go)
@@ -252,16 +256,7 @@ func (h *Hub) features() []string {
 	out = append(out, h.conversationTopicsFeatures()...)
 	out = append(out, h.assistantPagesFeatures()...)
 	out = append(out, h.taskContractsFeatures()...)
-	for _, f := range h.defaultManagerModuleFeatures() {
-		switch f {
-		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes:
-			continue // publish these from negotiated manager capabilities
-		}
-		if !slices.Contains(out, f) {
-			out = append(out, f)
-		}
-	}
-	out = h.reportedModules(out)
+	out = h.appendDefaultManagerFeatures(out)
 	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
 		out = append(out, assistantwire.CapabilityHealthTell)
 	}
@@ -304,7 +299,7 @@ func (h *Hub) features() []string {
 	// a client may run HTML: that is each platform's own security sign-off, else fallback.
 	out = append(out, "assistant_views", "assistant_html_bridge")
 	for _, f := range h.extReport().Features {
-		if f == "modules" || strings.HasPrefix(f, "module.") {
+		if isModuleFeature(f) {
 			continue // only the default manager's hello and its approved providers (reportedModules) publish module presence
 		}
 		switch f {
@@ -323,39 +318,55 @@ func (h *Hub) features() []string {
 	return out
 }
 
-// defaultManagerModuleFeatures are the loaded built-in modules' flags from the default manager's hello. A manager
-// without the field, or one that is offline, announces none; extension reports cannot promise these module-only flags.
-func (h *Hub) defaultManagerModuleFeatures() []string {
-	id := h.defaultOwner(context.Background())
-	if h.busConnOf(id) == nil {
-		return nil
-	}
-	for _, manager := range h.busRoster() {
-		if manager.ID == id {
-			return slices.Clone(manager.Features)
-		}
-	}
-	return nil
+const managerModulesMarker = "modules" // moduleswitch.Marker, without linking moduleswitch into the hub
+
+func isModuleFeature(f string) bool {
+	return f == managerModulesMarker || strings.HasPrefix(f, "module.")
 }
 
-// reportedModules is out with the flags of the modules approved installed extensions supply (#16254): from the
-// default manager's report (Report.Modules), only while that manager is connected and its hello carries the modules
-// marker, as for its built-in modules' flags (defaultManagerModuleFeatures). An installed provider decides its module's
-// flag: one that is on adds module.<id>, one that is off removes the built-in module's flag of that id. Only ids of the
-// host's list count (modapi.ExtensionModules); an older manager reports none, and out stays as it was.
-func (h *Hub) reportedModules(out []string) []string {
+// appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
+func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 	id := h.defaultOwner(context.Background())
-	if h.busConnOf(id) == nil {
-		return out
-	}
-	marker := false
 	for _, manager := range h.busRoster() {
-		if manager.ID == id {
-			marker = slices.Contains(manager.Features, "modules") // the marker (moduleswitch.Marker, not linked into the hub)
+		if manager.ID != id {
+			continue
+		}
+		for _, f := range manager.Features {
+			switch f {
+			case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes:
+				continue // publish these from negotiated manager capabilities
+			}
+			if !slices.Contains(out, f) {
+				out = append(out, f)
+			}
+		}
+		if slices.Contains(manager.Features, managerModulesMarker) {
+			return h.reportedModules(manager.ID, out)
+		}
+		break
+	}
+	return out
+}
+
+// managerModuleFeatures is the module list of one manager from the live bus roster.
+func (h *Hub) managerModuleFeatures(manager busPresence) []string {
+	if !slices.Contains(manager.Features, managerModulesMarker) {
+		return nil
+	}
+	var out []string
+	for _, f := range manager.Features {
+		if isModuleFeature(f) {
+			out = append(out, f)
 		}
 	}
+	return h.reportedModules(manager.ID, out)
+}
+
+// reportedModules applies approved installed providers from a live manager that announced the modules marker
+// (#16254). An installed provider decides its flag: on adds it, off removes the built-in flag of the same id.
+func (h *Hub) reportedModules(id string, out []string) []string {
 	r := h.extReportOf(id)
-	if !marker || r == nil {
+	if r == nil {
 		return out
 	}
 	for _, m := range r.Modules {

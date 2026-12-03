@@ -277,7 +277,17 @@ func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 // New starts any background work.
 func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, Todo) {
 	t.Helper()
-	s, f := newQuietServiceWithOpts(t, st, shortSuperviseTimings, opts)
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	s, todo := newSupervisedServiceOnHub(t, f, st, opts)
+	return s, f, todo
+}
+
+// newSupervisedServiceOnHub is newSupervisedServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
+func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, Todo) {
+	t.Helper()
+	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, opts)
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
@@ -292,7 +302,7 @@ func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Servic
 	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
 		t.Fatalf("supervision = %+v", todo.Supervision)
 	}
-	return s, f, todo
+	return s, todo
 }
 
 func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {

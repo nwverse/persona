@@ -11,6 +11,8 @@
 @media (width >= 64rem) {
   [data-app-shell] {
     --panel-gap: 6px;
+    /* a side panel floats in it while it opens or closes (ui/panel-motion.ts) */
+    position: relative;
     background: var(--canvas);
     padding-right: var(--panel-gap);
   }
@@ -633,7 +635,6 @@ body {
 @theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); }
 @keyframes breathe{0%,to{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
 @keyframes slide-up{0%{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
-@keyframes slide-in-right{0%{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
 /* a Feishu message a Pin jumped to: lit, then gone */
 @keyframes pin-flash{0%,35%{opacity:.9}to{opacity:0}}
 /* a chat row an in-conversation search went to (ChatView, Android ChatSearchHighlight): ringed, then gone */
@@ -720,6 +721,7 @@ button:disabled { cursor: default; }
 
 /* Assistant prose (react-markdown): reading first, no bubble. */
 .prose-j { font-size: 14px; line-height: 1.7; color: var(--ink); overflow-wrap: anywhere; }
+[data-work-detail] [data-answer] .prose-j { color: var(--ink-2); }
 .prose-j > :first-child { margin-top: 0; }
 .prose-j > :last-child { margin-bottom: 0; }
 .prose-j p { margin: .55em 0; }
@@ -960,9 +962,6 @@ select:not([multiple], [size], .appearance-none) {
 /* ── macOS unified titlebar + 44 px co-linear Apple G2 control bay (#16607) ────────────────────────────────── */
 /* Hub Admin's sidebar under the same titlebar takes the expanded sidebar's inset and drag strip (#16992). */
 @media (width >= 64rem) {
-  [data-app-shell][data-mac-chrome="windowed"] {
-    position: relative;
-  }
   [data-app-shell] [data-mac-bay-tools],
   [data-app-shell] [data-mac-bay-tools] * {
     -webkit-app-region: no-drag;

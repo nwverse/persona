@@ -31,6 +31,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceConfigTools...)
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
+	newTools = append(newTools, "expand_event")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -52,6 +53,10 @@ func TestMCPLegacyBytes(t *testing.T) {
 
 func TestMCPScheduleRunQuietGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_schedule_run_quiet.json", "schedule_run_quiet")
+}
+
+func TestMCPExpandEventGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_expand_event.json", "expand_event")
 }
 
 func TestMCPWatchSourceGoldens(t *testing.T) {

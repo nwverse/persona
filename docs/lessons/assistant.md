@@ -219,6 +219,8 @@
 
 - Never use a held Postgres transaction or pooled connection as a lock across RPCs, human waits, or same-pool queries (#18578). `WithConversationEpoch`, `WithTodoRecoverySweep`, and `WithExternalInboxSweep` each held a transaction (row `FOR SHARE` or `pg_try_advisory_xact_lock`) without passing `tx` to their callback, causing callbacks to re-enter the same `MaxConns=8` pool and deadlock permanently under concurrent load; `Peer.Serve` synchronous DB writes, `AutoDoneTodo`/`ReviewTodo` transaction guards calling `logicalIndex()` / `ListTodoDecisions`, `SetTodoDecisionSupersedes` keeping a pooled `*pgxpool.Conn` across `ListTodoDecisions`, `LockKeyRotation`/`LockManagerMove` borrowing pooled slots, and `InboxItems` invoking callbacks over open `pgx.Rows` shared the same failure class. Replace callback lock wrappers with short-transaction durable leases (`conversation_execution_leases`, `manager_background_leases`) + compile-time I/O gates (`PhysicalCtx`) + node-side monotonic epoch fences (`RetiredAtEpoch`), isolate manager pools (`:fg`/`:bg`/`:ctl`) with bounded acquires and per-pool `idle_in_transaction_session_timeout`/`lock_timeout`, decouple `Peer.Serve` events via a per-machine ordered async queue with a `state.load` flush barrier, enforce R1/R2 in `internal/archguard`, keep `/api/v1/health` pure in-memory 200 (separate from `/api/v1/ready` and `/api/v1/health/deep`), and test every new path under `MaxConns=1` + `WithStrictReentrant()` + `TestPoolFreeAtIOBoundary`.
 
+  Session `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` are recovery backstops, never proof that a transaction boundary is correct. Pair their pool-recovery tests with a cancellation test that proves a preparing switch rolls back, its logical row lock is released, and its source stays active. Observe current lock waits through a separate control pool and count SQLSTATE `55P03`, so both waiting `FOR UPDATE` and immediate `FOR UPDATE NOWAIT` failures remain visible.
+
 - Rechecking an Inbox task link must not replay event handling (#5680). Existing processing conversations and saved
   drafts skip the initial task judge; resetting their processing fields to force another pass can duplicate work.
   Use the task-link maintenance action instead: validate the message and candidate after judgment, persist through
@@ -1390,3 +1392,10 @@ retain known artifacts when an in-memory report disappears. The second identical
 reason and carries a no-progress warning; the third requires an owner decision. Explicit PR events, merge reviews
 and person replies only remind: they must not force a decision merely because an external actor has not responded.
 Pre-upgrade active parks lack a comparable snapshot and retain their old budget until they end.
+
+- A manager-raised approval that carries a `DecisionClass` or `why_owner` skips every internal reviewer and lands on
+  the owner (#21987). Command-watch approvals did, so the owner got a stream of cards saying only "this command on this
+  computer". Give such a card a reviewer that is not its asker (`park_watch_route.go`), route it before standing
+  authorizations and delegation can answer it, keep owner-only scope in the binding the reviewer cannot change, and put
+  the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
+  text, so a task's own words ("waiting for a reply") must not decide a command's scope.

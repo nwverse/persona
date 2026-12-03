@@ -149,3 +149,32 @@ func TestIsSideConversation(t *testing.T) {
 		}
 	}
 }
+
+// DeliveredSource reads what Persona delivered for someone else off the text whatever ids its item has; the owner's
+// protected paste, Persona's templates and ordinary words are not deliveries (#22046).
+func TestDeliveredSource(t *testing.T) {
+	relay := RenderRelay(Relay{FromID: "conversation-1", FromTitle: "Research", Tool: "conversation_send", Hop: 1, MaxHops: 4, Text: "Read the result."})
+	notice := MessageSourceText("The task is done.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"})
+	a2a := RelayMessageText("Check the build.", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "s1", Title: "m1/s1"}, proto.A2ADeliveryPrefix+"t1-1")
+	review := MessageSourceText("This week's review.", &proto.MessageSource{Kind: proto.SourceWeeklyReview, Title: "Week 49"})
+	for name, c := range map[string]struct {
+		text string
+		want string
+	}{
+		"relay":                 {relay, proto.SourceConversation},
+		"relay after snapshot":  {"<persona-context>snapshot</persona-context>\n" + relay, proto.SourceConversation},
+		"notice":                {notice, proto.SourceNotice},
+		"a2a delivery":          {a2a, proto.SourceConversation},
+		"weekly review opening": {review, proto.SourceWeeklyReview},
+		"protected paste":       {ProtectUserMessage(notice), ""},
+		"protected relay paste": {ProtectUserMessage(relay), ""},
+		"malformed metadata":    {"<persona-context kind=\"message-source\" title=\"\">broken</persona-context>\n" + relay, ""},
+		"followup template":     {"⏰ Check（你之前安排的跟进）\n\nRead the result.", ""}, // i18n-ignore: exact legacy generated template
+		"ordinary words":        {"Please send the relay to Ada.", ""},
+	} {
+		got := DeliveredSource(c.text)
+		if c.want == "" && got != nil || c.want != "" && (got == nil || got.Kind != c.want) {
+			t.Errorf("%s: DeliveredSource = %+v, want kind %q", name, got, c.want)
+		}
+	}
+}

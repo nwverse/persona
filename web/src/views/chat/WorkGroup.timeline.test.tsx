@@ -6,9 +6,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const live = vi.hoisted(() => ({ thinking: false }));
+vi.hoisted(() => {
+  globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
+});
 vi.mock("../../lib/live", async (load) => ({ ...(await load<typeof import("../../lib/live")>()), useSessionLive: () => (live.thinking ? { thinking: true } : null) }));
 
 import { emptyTaskIndex } from "../../lib/tasks";
+import { loadPages } from "../../lib/lazy-page";
 import type { Item } from "../../lib/types";
 import { segmentIdentity, type Segment, type Step } from "../../lib/turns";
 import { ChatContext, type ChatContextValue } from "./chat-context";
@@ -55,7 +59,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); });
 function draw(s: Segment, isLive: boolean, style: "agents" | "assistant" = "agents", streaming?: string) {
   const ctx: ChatContextValue = { tasks: emptyTaskIndex(), subagents: [], scope: "x:", lineStyle: style };
-  act(() => root.render(<ChatContext.Provider value={ctx}><SegmentView key={segmentIdentity(s)} seg={s} live={isLive} mid="m" sid="s" streaming={streaming} expandFold={async () => {}} /></ChatContext.Provider>));
+  return act(() => root.render(<ChatContext.Provider value={ctx}><SegmentView key={segmentIdentity(s)} seg={s} live={isLive} mid="m" sid="s" streaming={streaming} expandFold={async () => {}} /></ChatContext.Provider>));
 }
 const groupsShown = () => [...host.querySelectorAll<HTMLElement>("[data-work-group]")];
 const head = (g: HTMLElement) => g.querySelector<HTMLButtonElement>(":scope > button")!;
@@ -68,6 +72,7 @@ const loaded = () => act(async () => { await vi.dynamicImportSettled(); });
 const rows = () => [...host.querySelectorAll("[data-action-row]")].map((r) => r.textContent ?? "");
 const thoughtRows = () => [...host.querySelectorAll<HTMLElement>('[data-thinking="words"] > div')];
 const slot = () => host.querySelector("[data-latest-text]");
+const detail = () => outer().querySelector("[data-work-detail]");
 const occurrences = (text: string) => (host.textContent ?? "").split(text).length - 1;
 
 describe.each(["agents", "assistant"] as const)("%s: the timeline", (style) => {
@@ -158,19 +163,34 @@ describe.each(["agents", "assistant"] as const)("%s: the timeline", (style) => {
     const previous = narration();
     expect(previous).toBeDefined();
     tap(head(inner()[0]));
-    const detail = outer().querySelector("[data-work-detail]")!.textContent!;
-    expect(detail.indexOf("echo 1")).toBeLessThan(detail.indexOf("Current narration B."));
-    expect(detail.indexOf("Current narration B.")).toBeLessThan(detail.indexOf("echo 4"));
+    const timeline = detail()!.textContent!;
+    expect(timeline.indexOf("echo 1")).toBeLessThan(timeline.indexOf("Current narration B."));
+    expect(timeline.indexOf("Current narration B.")).toBeLessThan(timeline.indexOf("echo 4"));
     draw(seg(prefix), true, style, "New narration D.");
     expect(narration()).toBe(previous);
     expect(occurrences("Current narration B.")).toBe(1);
     expect(occurrences("New narration D.")).toBe(1);
+    expect(detail()?.textContent).toContain("New narration D.");
+    expect(detail()?.contains(slot())).toBe(true);
+    expect(slot()?.closest('[style*="grid-template-rows"]')).toBeNull();
+    const openSlot = slot();
+    tap(head(outer()));
+    expect(detail()?.contains(slot())).not.toBe(true);
+    expect(slot()).toBe(openSlot);
     expect(slot()?.textContent).toContain("New narration D.");
+    expect(occurrences("New narration D.")).toBe(1);
+    tap(head(outer()));
     draw(seg([...prefix, words(6, "New narration D.")]), true, style);
+    expect(detail()?.textContent).toContain("New narration D.");
+    expect(slot()).toBe(openSlot);
     expect(occurrences("New narration D.")).toBe(1);
     draw(seg([...prefix, words(6, "New narration D."), words(7, "Final answer.")]), false, style);
     expect(head(outer()).getAttribute("aria-expanded")).toBe("false");
+    expect(slot()).toBe(openSlot);
     tap(head(outer()));
+    expect(slot()?.textContent).toContain("Final answer.");
+    expect(detail()?.textContent).not.toContain("Final answer.");
+    expect(detail()?.textContent).toContain("New narration D.");
     expect(occurrences("Final answer.")).toBe(1);
     expect(occurrences("Current narration B.")).toBe(1);
     expect(occurrences("New narration D.")).toBe(1);
@@ -179,6 +199,45 @@ describe.each(["agents", "assistant"] as const)("%s: the timeline", (style) => {
     draw(seg([...prefix, words(6, "New narration D."), words(7, "Final answer.")]), false, style);
     expect(occurrences("Final answer.")).toBe(1);
     expect(occurrences("Current narration B.")).toBe(1);
+  });
+
+  it("keeps narration in the reply slot when there is no inspectable work", () => {
+    draw(seg([]), true, style, "Just narration.");
+    expect(groupsShown()).toHaveLength(0);
+    expect(slot()?.textContent).toContain("Just narration.");
+    draw(seg([words(1, "Just narration.")]), true, style);
+    expect(head(outer()).disabled).toBe(true);
+    expect(slot()?.textContent).toContain("Just narration.");
+    expect(occurrences("Just narration.")).toBe(1);
+  });
+
+  it.each(["image", "tool view"])("keeps the %s before the text when the timeline opens", async (kind) => {
+    const call = tool(1) as Extract<Step, { kind: "tool" }>;
+    const selector = kind === "image" ? "[data-turn-images]" : "[data-tool-views]";
+    if (kind === "image") {
+      call.use = { ...call.use, tool_name: "Read", tool_input: { file_path: "example.png" } };
+    } else {
+      const view = { title: "Example", sections: [{ items: [{ type: "text", text: "Tool output" }] }] };
+      call.result = { ...call.result!, tool_views: [view] };
+    }
+    await draw(seg([call, words(3, "Here is what it shows.")]), true, style);
+    await act(async () => { await loadPages(); await vi.dynamicImportSettled(); });
+    const card = host.querySelector(selector);
+    expect(card).not.toBeNull();
+    tap(head(outer()));
+    expect(slot()?.textContent).toContain("Here is what it shows.");
+    expect(card!.compareDocumentPosition(slot()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("keeps narration in the rail when a failed notification produces no card", async () => {
+    const call = tool(1) as Extract<Step, { kind: "tool" }>;
+    call.use = { ...call.use, tool_name: "mcp__persona__notify_user", tool_input: { title: "Example" } };
+    call.result = { ...call.result!, is_error: true };
+    await draw(seg([call, words(3, "The notification failed.")]), true, style);
+    await loaded();
+    tap(head(outer()));
+    expect(host.querySelector("[data-notify-user-cards]")).toBeNull();
+    expect(detail()?.textContent).toContain("The notification failed.");
   });
 
   it("an interrupted history turn moves its latest narration on every toggle without duplicating it", async () => {

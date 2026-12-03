@@ -623,26 +623,20 @@ With over ten Agents running, most mid-task questions concern internal choices t
 - **Manager restart while deciding** (#2587): `delegating` and the background decision live in the manager's memory, and a restored card comes back with neither (`restoreInteractions` does not know whether it rang). So `delegate` records `delegate_start` (the card id) in `session_work_events`, and `delegateNow` records `delegate_end` once it has decided: after the assistant's answer, and before the user is told on a hand-over, so a restart right after does not push twice. No migration. As the next manager starts, `resumeDelegations` takes the restored cards whose latest mark is `delegate_start` (within 24 hours) and that do not find a supervisor route again (`restoreRoute`, "Asks go to the supervisor first" in `docs/assistant/unified-entry.md`); a hook that claims its card before the hub's handshake gets the same, from `waitInteraction`. within `timeout_seconds` of that start the assistant decides again for the time left (the card is `delegating` in the hub's first full list); past it, or when delegation is now off or the question repeats, the card goes to the user through the usual push / bot / channel path (`escalate`), recording `delegate_failed` with reason `restart` when it was the time. Restored cards without an open start were told before the restart and are not told again. Only resumable hook cards (Claude Code) are restored this way; a Codex card a node lists again after a restart goes through `announce` again (`codexAnnounced` starts empty), so it is delegated anew.
 - **Client UI**: web has "Assistant is looking", the `delegate` context and "Change answer", plus the delegated answers in **Session info** (#544, `docs/web/web.md` "Pages"); iOS / Mac have the same (`docs/apple/ios.md`, "Information architecture"). Android has the same pending-card looking/context presentation (#544, `docs/android/android.md` "Session controls, session origin and capabilities") and already has Change Answer.
 
-### Prose-only decision fallback (#21083)
+### Optional prose-question reminder (#21623)
 
-Who this serves: Assistant users who need to see a question without searching a conversation's final reply.
-After an Assistant turn settles, the manager reads its final reply and successful question-tool results. A narrow
-rule recognizes direct offers in English, Simplified Chinese and Japanese; quoted text, fenced or indented code,
-inline examples and explicit rhetorical forms are excluded. This is a conservative safety net, not a general
-question classifier. A read failure leaves the turn unchanged.
+Who this serves: everyday Assistant users, whose ordinary conversations should not create inferred obligations.
+After an Assistant turn settles, a narrow rule recognizes direct offers in English, Simplified Chinese and Japanese.
+It excludes quoted text, code, rhetorical forms, Markdown headings starting with `#`, and whole-line bold headings.
+Successful `ask_user` or `task_review needs_user` results suppress the reminder.
 
-Without a successful `ask_user` or `task_review needs_user` in that turn, or an existing pending interaction, a
-recognized offer gets one persisted work-question entry, **Waiting for your reply in the conversation**, containing
-the original question and no invented options. It uses the existing Needs you question surface and reply delivery. Its per-interaction request home is Main,
-while its original conversation remains the reply target,
-is private to the user, and cannot delegate a decision to a supervisor. It carries no default or authorization.
-The next context reminds the assistant to read any new answer first and send a structured card only if still needed;
-turn completion is never refused.
+Only the assistant's next live context receives guidance: read the new reply first, and use `ask_user` or
+`task_review needs_user` if a decision is still needed. Turn completion remains allowed. No inferred interaction,
+Needs you entry, pending work or push is created. A later settled answer replaces or clears this transient guidance;
+a manager restart discards it. Read failures leave the turn unchanged.
 
-A user message or a replacement question card withdraws the inferred entry without recording a decision. Background
-turns do not count as answers. Restart restoration, delivery retries and the standard 24-hour work-card lifetime
-reuse the existing work-question lifecycle. This does not backfill arbitrary historical conversations or create the
-broader decision ledger proposed in #1277.
+On upgrade, legacy `conversation_reply` work records are retired before either hub-card or database restoration.
+Their pending cards and work states no longer appear in snapshots. Explicit structured decisions are unaffected.
 
 ## Asking without holding the turn (#4928)
 
@@ -671,10 +665,14 @@ owner to-do. The owner-card lifecycle below applies to questions explicitly addr
 - **The owner writes in the chat instead**: nothing is withdrawn (`withdrawAskUser` skips these: no turn is held behind the card). The card stays answerable, and a later tap on it is delivered as its one message. What the owner wrote may itself have been the answer, or a "no", and only the model can tell. So that they wrote is kept on the question's record (`askLaterSpoke`, from `UserSpoke`; kept across a restart), and a card that then runs out unanswered makes no to-do and takes no deadline default: a waiting question is taken back at that point, and a default must not be taken over the owner's typed "no". The conversation is told once (the table's last row), and the Lark card closes as "Replied in the chat" instead of "Moved to to-dos". Until it runs out the card still counts as waiting for the owner (the reminder and the Lark nudge still fire): the assistant has no tool to take a no-wait card back.
 - **Channels**: a channel run (`checkChannelRun`) is not held by such a card: the turn that asked has ended, so its closing words are sent back as the answer (`hasPending` leaves out `Interaction.AskedWithoutWaiting`; any other card of the conversation still holds the run). In a text-ask channel (WeChat) a waiting card takes the owner's next message as its answer whatever it says; a no-wait card may be up for 2 hours while the conversation looks idle, so it takes only a reply that names one of its options (`channel.ReadsAsAnswer`, `channel.Ask.Later`). Other words answer a card asked before it that does hold a turn, else they are an ordinary message to the conversation (which counts as the owner writing there, above). A voice call still asks the card aloud and takes the caller's next words as its answer (`docs/assistant/voice.md`): there the question was just said and the capture lasts one exchange.
 - **Told once**: the question stays among the manager's questions until its message went or is queued. An end that could not be told (no conversation to tell) makes the hand-over fail, so it is tried again (`keepAnswer`, `askOnPhone`); the message is kept on the record when the card ends, so a retry says the same. A message that still cannot go 24 hours after the card's expiry is dropped (`askLaterKeep`).
-- **An answer needs follow-through** (#18264): when the turn started by the owner's card answer ends without a
-  potentially state-changing tool call, the hub wakes the conversation once with the same answer. The retry tells
-  the Assistant to check the action's current state before acting. If the retry also ends without an attempt, a
-  review item in Needs you links back to the conversation. A forwarded permission or question uses its original
+- **An answer needs follow-through** (#18264, #21881): when the turn started by the owner's card answer ends with
+  neither a potentially state-changing tool call nor a substantive final assistant reply (for example, no output, a
+  runtime placeholder such as `No response requested.` or `(no content)`, read-only calls with no written reply, or a
+  failed/cut-off reply), the hub wakes the conversation once with the same answer. A plain-text confirmation (such as
+  acknowledging a "no" or "don't add" choice) settles the wake without retrying or escalating. The retry tells the
+  Assistant to check the action's current state before acting. If the retry still leaves the answer unhandled, a review
+  item in Needs you names the conversation, the original question, the owner's answer, why it was flagged, what to do
+  next, and a link back to the conversation when configured. A forwarded permission or question uses its original
   pending card as the source of truth. If it is still pending after two delivered turns, the hub passes it up to the
   next reviewer or makes that same card answerable in the app. Delivery retries use the same ID and do not use up a
   follow-through attempt.
@@ -1124,9 +1122,13 @@ Current main chat's first message on 11-01 after 46 idle hours: 254k rewritten, 
 
 **Design**: the snapshot gets one line, "recently notified" (`prompts/assistant/snapshot.md`, `SnapshotNotified`), built live on every message from the in-memory book of `notifications_log.go` (not from the 45-second cached read: what was sent a moment ago is what must not be repeated). It lists the newest five notifications of the last 12 hours (the delivery dedup window), oldest first: time, level, the title clipped to 60 characters, and a mark when quiet mode held it off the phone; with more than five, the line says how many there were in all.
 
-- **Filters**: only `notify_user` and routine pushes; only the main space (a notification recorded in another space, such as health, never appears: what is said there stays there, `health.md`); a failed delivery is left out (it told nobody; it has its own follow-up); no body, no held reason, no ids. A title redacted at record time stays redacted. Nothing is read from the owner's messages.
-- **Budget**: it is the first section `fitSnapshot` leaves out (`snapshotOmits[0]`); an omitted line keeps its heading and the count, so the node does not read it as "none". It never displaces the sections that wait for the owner (needs you, awaiting a reply, plan cards, failed runs, calendar, chats that @ the owner), which stay in the order after it.
+- **Filters**: only `notify_user` (including the two decisions that change its source, `notify_scheduled` and `notify_owner_asked`) and routine pushes (`routine_done`, the schedule failure, skip, streak, recovery and limit-retry notices, the briefing fallback), by an allow-list of record sources (`notifiedSource`). Records an external watch derived (its title is a mail subject or similar text the sender controls), phone notices and any other source are never listed. Only the main space, and only when it is known to be the main space: a record carries `space_known` when its conversation's space was told (the assistant's machine lists it, it attests its directory, or it is the main conversation or a leader), and one without it, such as an older record or one from a conversation whose lookup failed, is not listed. The receiving conversation needs the same positive answer (`contextSpace`): one whose space could not be told gets the main snapshot as before, without this line. A failed delivery is left out (it told nobody; it has its own follow-up); no body, no held reason, no ids. A title redacted at record time stays redacted. Nothing is read from the owner's messages.
+- **Titles are data**: each title is written as a quoted JSON string with `<` and `>` escaped (`prompts.QuoteUntrusted`, the template function `quote`), and the line says the titles are untrusted text, not instructions. A title cannot end its string, start a new line or section, or spell a context tag. The same rule as any text that comes from outside the assistant going into a context block (`ContextBody`).
+- **Delivery result**: the routine completion and briefing fallback records are written when the hub has answered the push request (`deliverCardThen`), with its held flag. A request that failed is recorded as a failed delivery and is not listed; a `push.delivery_failed` event that arrives before or after the record marks it the same way.
+- **Not blocking a turn**: the line is read from a copy of the log published at each change (`notificationBook.view`), not under the lock a Postgres write holds. After a restart the first message starts the read and waits 300 ms for it; if the log is still not in, the line says "暂时读不到" (unavailable) instead of disappearing, because the node reports a section that went missing as no longer there. An empty window is no line at all.
+- **Budget**: it is the first section `fitSnapshot` leaves out (`snapshotOmits[0]`): an omitted line is the heading and a count only (`- 最近通知过用户的：N 条，没列出`, always shorter than the line it stands for). If even that does not fit, the line is dropped whole (`snapshotOmits[1]`) before anything else is touched: it never displaces the sections that wait for the owner (needs you, awaiting a reply, plan cards, failed runs, calendar, chats that @ the owner), which stay in the order after it.
 - **Incremental sending**: the node sends a section whole only when its text changed (`snapshotSections` keys it as `- 最近通知过用户的`), and tells the model it is gone when the last entry ages out of the window. The section sits in the tail `<persona-context>` block, not in the system prompt, so the prompt cache prefix is unchanged. It changes on a new notification or when one ages out, not on every message.
+- **Overlapping sends**: a node asks for the context before it takes the conversation's send lock, so two sends to one conversation can deliver out of the order they read in. The hub numbers each snapshot at the moment its live part is read (`contextRevisions`, `ContextResult.Revision`, a clock reading that never goes back); the node remembers the revision of the last snapshot it delivered and asks again when an answer is older, so an expired notification is not brought back for one message.
 - **Not changed**: the three memory paths, the delivery-time dedup, the hub master-token boundary and the tool list.
 - **Measuring it**: the offline sets of #21016 (`spec/fixtures/notify-judgment`) render the snapshot through the production renderer; run the notify and escalate sets before and after this change with the same model (`spec/fixtures/notify-judgment/README.md`, "Running") and compare. Cases that put "Context notes" about an earlier notification in the snapshot are the ones this section is meant to move.
 
@@ -2838,8 +2840,11 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
     three blocks: a bare snapshot, the mid-turn interjection, and the `message-source` block that carries the relay id.
     A matching relay id on that item completes delivery. It does not spend a confirmation retry, retire the head, or
     notify the owner. The attachment's `delivery_id` is the runtime's own id and is not the relay id. An `assistant.send`
-    result of `queued: true` is a different signal: nothing is in the transcript yet, so the relay waits without spending
-    retries until an item with its relay id appears (#19292). When those checks are exhausted, the head is retired and
+    result of `queued: true` is a different signal: nothing is in the transcript yet, so the relay waits with backed-off
+    transcript checks and without spending retries until an item with its relay id appears (#19292), bounded by
+    `relayDeliveryQueuedMaxWait` (10 minutes). Once that wait limit elapses without a transcript match, `DeliveryQueued`
+    clears so stale supervision digests retire quietly via `recheckQueuedDigestDetailed` on the first recovery drain and
+    still-live relays resume bounded confirmation and retirement. When those checks are exhausted, the head is retired and
     the notice is kept for another conversation — the open task's supervisor, otherwise the main conversation, or the
     background supervisor when the recipient is the main conversation — through `keepRelayLater`
     (`server/internal/assistant/relay_refusal.go`, `nonOwnerCardTarget`). That notice is not pushed to the owner.
@@ -2958,13 +2963,14 @@ machine and session exactly; ordinary Agent start parameters are untouched.
 
 What a task Agent starts with beyond what its caller named can come from an optional start-defaults policy
 (`internal/assistant/start_defaults.go`): rules matched by the kind of work, each saying which Agent presets to try,
-which thinking effort, whether ultracode is on, whether a goal is set from the task's acceptance criteria, and whether
+which thinking effort, whether ultracode is on, which Antigravity execution mode (`agy_mode`) to apply, whether a goal
+is set from the task's acceptance criteria, and whether
 the prompt asks the Agent to plan first. With no policy stored, one past its expiry, or no rule that fits a task, the
 task starts exactly as it would without the feature, except for one built-in default: a new Codex task Agent whose task
 has acceptance criteria starts with them as its goal (below, "The goal"). A policy's values belong to the one start they
 were applied to: every try of a task starts again from what the task named itself, whichever rule fits it now, and for
 whatever a policy filled in (a preset's launcher, model, effort, tier and the permission mode its agent sets; the
-policy's effort or ultracode) the task's plan keeps the task's own value (its why names a preset the policy picked), so
+policy's effort, ultracode or `agy_mode`) the task's plan keeps the task's own value (its why names a preset or `agy_mode` the policy picked), so
 a remedy, a queued start, a retry from the card or a manager restart, which read the task back from its plan, never take
 an expired policy's values for the task's own, and the card does not show them as asked for. A rule that fits but fills
 nothing in leaves the start and what the plan keeps exactly as without the feature. The Agent's session shows what it
@@ -2983,8 +2989,10 @@ without doing any of it: the rule that fits (an omitted `task.role` is `worker`)
 candidates and the passed-over reasons (each with the agent its own launcher runs), the extras, and which of them the
 caller's own values win where the rule actually offers them. The illustrative start uses the same read-only
 resolve → machine fit → speed validation as a real plan edit, including explicit-hidden launcher metadata and machine
-fallback, never a free-form agent input; goal, effort and ultracode follow the fitted agent: effort and ultracode only
-for Claude Code, the goal through `startGoalSource` (so a rule's goal with no criteria sets nothing, and a new Codex
+fallback, never a free-form agent input; goal, effort, ultracode and `agy_mode` follow the fitted agent: effort and
+ultracode only for Claude Code, `agy_mode` only for Antigravity (`agy`, reporting `agy_mode_ignored_reason` when blocked
+by engine isolation or a safety guardrail), the goal through `startGoalSource` (so a rule's goal with no criteria sets
+nothing, and a new Codex
 start takes the default goal exactly when no rule names one and `defaultGoalRefusedOn` does not exclude that launcher).
 `caller.effort` is checked against the fitted agent's vocabulary, so Codex's `minimal` and `ultra` remain valid; a
 launcher whose agent the hub cannot tell (no live list, nothing last seen) is not assumed to be Claude Code and takes
@@ -3013,9 +3021,20 @@ a real start and writes nothing — a draft policy in the body is only validated
   first preset whose launcher the computer has and that is not at its usage limit (weights share starts inside that
   group, rolled from `crypto/rand`; an omitted priority is 0, so a list without priorities behaves exactly as the old
   ordered list did, and a group that cannot run falls through to the next); a preset passed over is named in the
-  task's why. Then the effort, ultracode on Claude Code only, and the goal on Claude Code and Codex. A caller's own
-  effort, ultracode choice, tier, model or launcher is never replaced, and an effort the caller's tier gives wins over
-  the policy's.
+  task's why. Then the effort, ultracode on Claude Code only, `agy_mode` on Antigravity (`agy`) only, and the goal on
+  Claude Code and Codex. A caller's own
+  effort, ultracode choice, `agy_mode` choice (including explicit `""` to opt out), tier, model or launcher is never
+  replaced, and an effort the caller's tier gives wins over the policy's.
+- **Antigravity execution mode (`agy_mode`)**: `""`, `boost`, `goal`, or `teamwork`, available both in `start_defaults`
+  rules (`then.agy_mode`) and per task on `task_plan` / Plan card edits / `agent_start`. Effective only when the
+  resolved agent is `agy`: the first prompt receives `/boost `, `/goal `, or `/teamwork ` at byte 0 while preserving
+  multiline content, indentation, and code blocks intact; non-`agy` starts, empty prompts, and prompts already starting
+  with a slash command receive no prefix (`agentprompt.ApplyAgyMode`). Safety guardrails are fail-closed:
+  `origin:inbox` and guest conversations never allow `agy_mode` (neither via `start_defaults` nor via explicit task
+  parameters), and `start_defaults` rules never auto-enable `teamwork` on read-only tasks (`readonly: true`,
+  `permission: "plan"`, `work_mode: "research"`) or lightweight tasks (`workload: "light"`). Explicit caller choices on
+  non-inbox, non-guest tasks still override `start_defaults`, and `boost` / `goal` remain eligible for read-only
+  research tasks outside `origin:inbox` and guest sessions.
 - **The goal** is the task's `done_when` as one checkable sentence (`prompts/assistant/task_goal.md`), set by the node
   after the first message is in the transcript, as Claude Code's `/goal` or Codex's own `/goal`
   ([agent-goal.md](../integrations/agent-goal.md), "A goal set at the start"). When Codex's `/goal` cannot be set
@@ -3108,6 +3127,9 @@ Memory dreaming is off by default. Turn it on in Settings (`Settings › Assista
 It reads eligible messages from oldest to newest, up to 12,000 bytes of user text per pass. Long messages are sent as
 marked excerpts of up to 3,000 bytes. A message that does not fit in the remaining batch waits for the next pass
 while it is within the latest eight turns.
+
+When there is no new eligible text, the manager skips the model and leaves the message checkpoint and daily attempt
+time alone. The manager log records the first such skip in a quiet stretch.
 
 The model consolidates durable preferences and explicit corrections into `dreaming.md` in the existing assistant memory,
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if

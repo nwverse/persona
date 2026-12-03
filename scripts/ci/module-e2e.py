@@ -90,10 +90,14 @@ SERVER = {
                    ["POST", "/api/v1/assistant/health/water/reminder", {}]],
     },
     "glasses": {},
-    # Its server half (the history import, the sent marks) shows nothing over HTTP on a hub with no connector: its tools
-    # reach the MCP through a node, and the selection page's chat list answers 404 for a source without history either
-    # way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
-    "knowledge-ui": {},
+    # The knowledge pages Android gates: client-only since #16266 (a full build announces it, Persona Core alone does not,
+    # modapi.FullEditionClientModules). Switching it off switches the history import off too (modapi.ImpliedOff), so
+    # its row checks that module.knowledge-history follows it.
+    "knowledge-ui": {"features": ["module.knowledge-history"]},
+    # The history import (its id was knowledge-ui until #16266) shows nothing over HTTP on a hub with no connector: its
+    # tools reach the MCP through a node, and the selection page's chat list answers 404 for a source without history
+    # either way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
+    "knowledge-history": {},
     "recording": {
         "features": ["meeting_speakers"],
         "routes": ["/api/v1/recordings",
@@ -270,10 +274,11 @@ WEB = {
         "chunks": [r"/assets/RecordingDetail-[\w-]+\.js", r"/src/modules/recording/"],
         "chunk_when_on": ["test"],
     },
-    # briefing, phone-extra, engines-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
+    # briefing, phone-extra, engines-extra, volc, knowledge-ui and knowledge-history have no WEB row on purpose: the web app
+    # gates nothing on their flags.
     # execution-pools has none either: the web app shows pools on the execution_pools capability the manager announces
     # only while the module is loaded, not on its module flag.
-    # briefing and knowledge-ui change what the hub returns (a scheduled job, the knowledge history import); phone-extra
+    # briefing and knowledge-history change what the hub returns (a scheduled job, the knowledge history import); phone-extra
     # runs on the computers; volc is a hub-side speech extension. The gate prints a NOTE for each (a missing WEB row is
     # not a failure). A browser assertion would have nothing of the module to look at (#16243).
     #
@@ -286,12 +291,18 @@ WEB = {
         "chunk_when_on": [],  # nothing of it loads without an Office file, so it is not required while on
     },
 }
-# Console lines that are not the app's errors. The test hub has no computer, so the assistant's memory (kept on the
-# assistant's computer) answers 409; the mock hub answers 404 for what it does not script. Chrome cancels loads in
-# flight with ERR_NETWORK_CHANGED when the machine's interfaces change (another Docker container starting or stopping);
-# the page checks around it still have to pass.
+# Console lines that are not the app's errors. The test hub has no computer, so computer-bound assistant resources
+# answer 409: the assistant's memory (kept on the assistant's computer) and GET /api/v1/skills (the Skills inventory
+# asks the assistant's machine; serveSkills answers 409 hub-skills.no_assistant_machine, pinned by skills_test.go).
+# The web renders both refusals as an in-page state (the memory panel and SkillsGroup's failed row with Retry), so the
+# browser's "Failed to load resource" line is the only noise. The desktop Settings long page (SettingsOverview,
+# #21206) mounts the Assistant profile's Skills section while the gate visits Settings, so the skills 409 is logged
+# on the voice flow's /settings?tab=extensions even though the voice module itself is fine. The mock hub answers 404
+# for what it does not script. Chrome cancels loads in flight with ERR_NETWORK_CHANGED when the machine's interfaces
+# change (another Docker container starting or stopping); the page checks around it still have to pass.
 NETWORK_CHANGED = r"net::ERR_NETWORK_CHANGED"
-IGNORE_CONSOLE = {"test": [r"status of 409 .*/api/v1/assistant/memory", NETWORK_CHANGED],
+IGNORE_CONSOLE = {"test": [r"status of 409 .*/api/v1/assistant/memory",
+                           r"status of 409 .*/api/v1/skills", NETWORK_CHANGED],
                   "mock": [r"status of 404", r"status of 501", NETWORK_CHANGED]}
 
 PROGRAMS = smoke.PROGRAMS

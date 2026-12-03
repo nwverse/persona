@@ -1310,3 +1310,138 @@ func TestExtmgrOutboundPreparePass1Hardening(t *testing.T) {
 		t.Fatalf("missing degraded larkcli option: %+v", res2.Options)
 	}
 }
+
+type testMessageChatConnector struct {
+	testOutboundConnector
+	proxy         bool
+	messageChatFn func(ctx context.Context, identity, messageID string) (string, bool, error)
+}
+
+func (c *testMessageChatConnector) Manifest() connector.Manifest {
+	return connector.Manifest{Capabilities: c.caps, Proxy: c.proxy}
+}
+
+func (c *testMessageChatConnector) MessageChat(ctx context.Context, identity, messageID string) (string, bool, error) {
+	if c.messageChatFn != nil {
+		return c.messageChatFn(ctx, identity, messageID)
+	}
+	return "", false, nil
+}
+
+func TestExtmgrOutboundMessageChatAppCallAndFailClosed(t *testing.T) {
+	reg := connector.NewRegistry(nil)
+	larkConn := &testMessageChatConnector{
+		testOutboundConnector: testOutboundConnector{
+			id: "larkcli", name: "Lark CLI", caps: []connector.Capability{connector.CapOutboundSend},
+		},
+		messageChatFn: func(_ context.Context, identity, messageID string) (string, bool, error) {
+			if identity != "bot" {
+				return "", false, errors.New("unexpected identity")
+			}
+			switch messageID {
+			case "om_example_ok":
+				return "oc_example_group", true, nil
+			case "om_example_bad_target":
+				return "../bad", true, nil
+			case "om_example_err":
+				return "", false, errors.New("cli lookup failed")
+			default:
+				return "", false, nil
+			}
+		},
+	}
+	disabledConn := &testMessageChatConnector{
+		testOutboundConnector: testOutboundConnector{
+			id: "disabledim", name: "Disabled IM", caps: []connector.Capability{connector.CapOutboundSend},
+		},
+		messageChatFn: func(context.Context, string, string) (string, bool, error) {
+			return "oc_should_not_use", true, nil
+		},
+	}
+	proxyConn := &testMessageChatConnector{
+		testOutboundConnector: testOutboundConnector{
+			id: "proxyim", name: "Proxy IM", caps: []connector.Capability{connector.CapOutboundSend},
+		},
+		proxy: true,
+		messageChatFn: func(context.Context, string, string) (string, bool, error) {
+			return "oc_should_not_use", true, nil
+		},
+	}
+	plainConn := &testOutboundConnector{
+		id: "plain", name: "Plain", caps: []connector.Capability{connector.CapOutboundSend},
+	}
+	for _, c := range []connector.Connector{larkConn, disabledConn, proxyConn, plainConn} {
+		if err := reg.Add(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetEnabled("disabledim", false); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{connectors: reg}
+
+	call := func(p assistantwire.InboxMessageChatParams) (assistantwire.InboxMessageChatResult, error) {
+		rawParams, _ := json.Marshal(p)
+		rawOut, ok, err := m.inboxAppCall(context.Background(), assistantwire.AppCall{
+			AppID:  assistantwire.AppInbox,
+			Method: assistantwire.InboxMessageChat,
+			Params: rawParams,
+		})
+		if !ok {
+			t.Fatal("inboxAppCall did not handle InboxMessageChat")
+		}
+		if err != nil {
+			return assistantwire.InboxMessageChatResult{}, err
+		}
+		var res assistantwire.InboxMessageChatResult
+		if uerr := json.Unmarshal(rawOut, &res); uerr != nil {
+			t.Fatal(uerr)
+		}
+		return res, nil
+	}
+
+	// Positive lookup returns sanitized target + Found=true.
+	res, err := call(assistantwire.InboxMessageChatParams{
+		Source: "larkcli", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_ok",
+	})
+	if err != nil || !res.Found || res.Target != "oc_example_group" {
+		t.Fatalf("positive lookup = %+v, err=%v", res, err)
+	}
+
+	// Missing message, unsanitized target, disabled/proxy/non-reader/unknown connectors fail closed (Found=false).
+	for _, tc := range []struct {
+		name string
+		p    assistantwire.InboxMessageChatParams
+	}{
+		{"missing message", assistantwire.InboxMessageChatParams{Source: "larkcli", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_missing"}},
+		{"unsafe returned target", assistantwire.InboxMessageChatParams{Source: "larkcli", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_bad_target"}},
+		{"disabled connector skipped", assistantwire.InboxMessageChatParams{Source: "disabledim", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_ok"}},
+		{"proxy connector skipped", assistantwire.InboxMessageChatParams{Source: "proxyim", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_ok"}},
+		{"non-reader connector", assistantwire.InboxMessageChatParams{Source: "plain", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_ok"}},
+		{"unknown source", assistantwire.InboxMessageChatParams{Source: "unknown", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_ok"}},
+	} {
+		got, err := call(tc.p)
+		if err != nil || got.Found || got.Target != "" {
+			t.Fatalf("%s = %+v, err=%v, want Found=false", tc.name, got, err)
+		}
+	}
+
+	// Connector lookup error propagates.
+	if _, err := call(assistantwire.InboxMessageChatParams{
+		Source: "larkcli", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_err",
+	}); err == nil {
+		t.Fatal("expected lookup error to propagate")
+	}
+
+	// Invalid params are rejected.
+	for _, bad := range []assistantwire.InboxMessageChatParams{
+		{Source: "", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "om_example_ok"},
+		{Source: "larkcli", Identity: "admin", ReplyTo: "om_example_ok"},
+		{Source: "larkcli", Identity: connectorwire.OutboundIdentityBot, ReplyTo: "--flag"},
+		{Source: "larkcli", Identity: connectorwire.OutboundIdentityBot, ReplyTo: ""},
+	} {
+		if _, err := call(bad); err == nil {
+			t.Fatalf("invalid params accepted: %+v", bad)
+		}
+	}
+}

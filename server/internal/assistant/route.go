@@ -253,7 +253,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		view.Title = titles[id].title
 	}
 	if d := s.directionOf(id); d != nil {
-		pn, pok := s.projectNames(ctx)
+		pn, pok := s.projectNames(ctx, d.Project)
 		view.Name = nameOf(d, view.Title, pn, pok)
 	}
 	_, _ = s.takeRouteOffer(ctx, id)

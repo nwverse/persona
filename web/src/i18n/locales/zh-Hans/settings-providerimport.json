@@ -9,7 +9,7 @@
   "empty": "这台电脑的 ~/.zshrc、~/.bashrc 和 ~/.bash_aliases 中未找到可导入的 claude alias。",
   "list_label": "可导入的供应商",
   "merge_note": "合并操作仅会向现有供应商添加新模型，其他设置保持不变。",
-  "no_computers": "尚未连接任何电脑。导入功能需要读取电脑上的 alias，请先在「机器」中添加一台电脑。",
+  "no_computers": "尚未连接任何电脑。导入功能需要读取电脑上的 alias，请先在「资源」中添加一台电脑。",
   "choice_label": "{name} 的导入方式",
   "split": "每个 alias 单独创建供应商",
   "split_hint": "保留每个 alias 各自的独立配置。",

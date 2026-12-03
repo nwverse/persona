@@ -200,6 +200,14 @@ fun TodosScreen(
     var listGrouping by remember(listPrefs) { mutableStateOf(listPrefs.grouping) }
     val setGrouping = { g: TodoListGrouping -> listGrouping = g; listPrefs.grouping = g }
     val grouping = if (directions == null) TodoListGrouping.Status else listGrouping
+    val boardController = rememberTodoBoardController(
+        context = context,
+        view = view,
+        tasks = tasks,
+        todos = todos,
+        requestManager = assistant?.choice?.manager,
+        shownManagerId = assistant?.id,
+    )
     val zone = ZoneId.systemDefault()
     // The week is the calendar's ([weekStart], the region of the app's language).
     val appLocale = LocalConfiguration.current.locales[0]
@@ -435,6 +443,17 @@ fun TodosScreen(
                     onAdd = if (tasks != null) { slot -> adding = slot.saved() } else null,
                 )
             }
+            return@JPage
+        }
+        if (view == TodosView.Board) {
+            TodoBoardScreenPane(
+                controller = boardController, todos = todos, searched = searched,
+                projection = projection, directions = directions, sessionMap = sessionMap,
+                sessionLookup = sessionLookup, effectiveNow = effectiveNow, zone = zone,
+                seenOn = seenOn, canWrite = tasks != null, query = query, onQuery = { query = it },
+                assistant = assistant, b1 = b1, listState = listState, padding = padding,
+                viewBar = viewBar, onOpenTodo = onOpenTodo, onDone = setDone, onSeen = gotIt,
+            )
             return@JPage
         }
         LazyColumn(

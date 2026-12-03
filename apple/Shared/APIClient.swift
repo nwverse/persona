@@ -2985,6 +2985,9 @@ extension APIClient {
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
         var hideAgentIntroducedUnread: Bool? = nil
+        /// The Agents list's order every device follows (#18750): `priority`, `updated` or `structural`, "" while nobody
+        /// chose one; nil from an older hub, where the app keeps its own (`AgentsDisplayStore.sort`, #21953).
+        var sort: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case showBotmux = "show_botmux"
@@ -2993,6 +2996,7 @@ extension APIClient {
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
             case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
+            case sort
         }
     }
 
@@ -3011,6 +3015,11 @@ extension APIClient {
     }
 
     func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
+
+    /// Saves the Agents list's order on the hub (`PUT {"sort": word}`, #18750), returning the acknowledged values.
+    func setAgentsSort(_ word: String) async throws -> AgentsDisplaySettings {
+        try JSON.decoder.decode(AgentsDisplaySettings.self, from: await request("PUT", "/api/v1/agents/display-settings", body: ["sort": word]))
+    }
 
     static let agentAutonameFeature = "agent_autoname"
 

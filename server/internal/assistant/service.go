@@ -101,7 +101,11 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	// conversationReplies holds optional prose-question guidance, never persisted work.
+	conversationReplies sync.Map // [2]string -> time.Time
+
 	parkWatchSweep        sync.Mutex
+	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
 
 	toolVisibility   toolVisibilityBook
@@ -269,6 +273,7 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
+	autopull       autopullBook // orchestration_autopull.go: opt-in model_led idle direction autopull
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
 	driftCheckNow    func() time.Time
 	driftCheckModel  driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
@@ -333,12 +338,14 @@ type Service struct {
 	guard            dispatchGuardBook      // dispatch_guard.go
 	main             mainBook               // start.go
 	mainAutoCompact  mainAutoCompactBook    // main_auto_compact.go
+	memoryDreamQuiet atomic.Bool            // memory_dream.go: coalesces no-input logs
 	archived         archiveBook            // conversations.go
 	tags             conversationTagsBook   // conversation_tags.go
 	directionFilings directionSessionsBook  // direction_sessions.go
 	origins          originBook             // origins.go
 	guests           guestBook              // guest.go
 	relays           relayBook              // conversations.go
+	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
 	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
@@ -541,7 +548,7 @@ type Service struct {
 	// rec is the recording module (recording.go, internal/recordinghost); nil without it. meetingModel stands in for
 	// the meeting.answer model in tests (nil: the configured one).
 	rec          recordingLayer
-	ui           knowledgeuihost.Layer // the knowledge pages' module (knowledge_ui.go); nil without it
+	ui           knowledgeuihost.Layer // the knowledge history import's module (knowledge_ui.go); nil without it
 	healthMod    healthhost.Layer      // the Health module, nil without it (health_layer.go)
 	execPools    execpoolhost.Layer    // the execution pools module, nil without it (execpool_layer.go)
 	recOpts      recordingOptions      // Options' recording knobs, for the module's Host
@@ -561,6 +568,9 @@ var _ Handler = (*Service)(nil)
 
 // New makes the assistant; nothing runs until the hub calls it.
 func New(o Options) *Service {
+	// What the modules row switches off with another (modapi.ImpliedOff), whoever built the list: ReadModuleSwitch's
+	// Off has added it already, a caller that names ids itself has not.
+	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4)}
@@ -681,7 +691,7 @@ func New(o Options) *Service {
 	s.recOpts.now, s.recOpts.after = o.RecordingFeedNow, o.RecordingFeedAfter
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
-	s.loadKnowledgeUI() // the knowledge pages' module (knowledge_ui.go)
+	s.loadKnowledgeUI() // the knowledge history import's module (knowledge_ui.go)
 	s.kbRoutes()
 	s.searchRoutes()
 	s.historyRoutes()
@@ -928,7 +938,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if p, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		// What conversation_send with wake: false kept for this conversation goes in with this message (relay_later.go).
 		var err error
-		laterTaken, err = s.withRelayLater(ctx, p)
+		laterTaken, err = s.withRelayLater(ctx, device, p)
 		if err != nil {
 			return beforeNodeWrite(method, err)
 		}
@@ -1446,8 +1456,14 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.progressMade(r.MachineID, r.SessionID, time.Now()) // told something: a new stretch (supervise_progress.go)
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
+	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
-	s.clearConversationReply(ctx, r.MachineID, r.SessionID)
+	// A native user turn resets formal-ask deduplication, while preserving the
+	// optional prose reminder for this turn's live context.
+	s.work.mu.Lock()
+	delete(s.work.formalAsk, [2]string{r.MachineID, r.SessionID})
+	delete(s.work.formalAsk, [2]string{"", r.SessionID})
+	s.work.mu.Unlock()
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)

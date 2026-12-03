@@ -619,8 +619,17 @@ private fun SettingsPageContent(
                 // Installed for the current assistant, whose channels these are.
                 onMarketExtension = onNavigate?.let { navigate -> { market, id -> navigate(persona.core.navigation.ExtensionCatalogRoute(market, id, manager = owner)) } })
         "ready", "notify", "notification-background" -> {
-            val preferences = NotificationPreferences(deviceController, paired && services.deviceSettings != null,
-                desktops, onDesktops = { open(SettingsPage.Desktops) })
+            val preferences = NotificationPreferences(
+                controller = deviceController,
+                available = paired && services.deviceSettings != null,
+                desktops = desktops,
+                onDesktops = { open(SettingsPage.Desktops) },
+                pushGrading = rememberPushGradingApi(services),
+                assistantManagement = mine.assistantManagement.takeUnless { services.demo },
+                assistant = assistant,
+                assistantRepository = services.assistant,
+                onNavigate = onNavigate,
+            )
             ReadinessScreen(services.sessions, services.diagnostics,
                 backgroundOnly = true, titleOverride = stringResource(R.string.settings_notification_background_title),
                 readiness = null, onNavigate = onNavigate,
@@ -695,7 +704,7 @@ private fun SettingsPageContent(
         "sent", "connectors/sent" -> SentAsYouPage(mine.sent.takeUnless { services.demo }, back,
             // A chat opens by its ids in the hub's group, as every other page's link to one does.
             onChat = onNavigate?.let { navigate -> { machine, session -> navigate(persona.core.navigation.ChatRoute(machine, session)) } })
-        "hub-update" -> HubUpdatePage(hubUpdates, machines, back, online = connection == ConnectionState.Online, onMachine = onNavigate)
+        "hub-update" -> HubUpdatePage(hubUpdates, machines, back, online = connection == ConnectionState.Online, onMachine = onNavigate, hubOps = rememberHubOpsApi(services))
         "hubs" -> tunnelPage?.takeIf { services.tunnels != null }?.let { opened ->
             if (opened.startsWith("access:")) HubAccessPage(services.tunnels!!, opened.substringAfter(':'), onBack = { tunnelPage = null })
             else HubTunnelPage(services.tunnels!!, opened.substringAfter(':'),

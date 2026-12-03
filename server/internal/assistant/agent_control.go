@@ -1229,7 +1229,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", err
 	}
 	a.PR = strings.TrimSpace(a.PR)
-	text := clip(strings.TrimSpace(a.Text), 2000)
+	fullReport := strings.TrimSpace(a.Text)
+	text := clip(fullReport, 2000)
 	if text == "" {
 		return "", fmt.Errorf("text is empty")
 	}
@@ -1298,7 +1299,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return "", err
 		}
 		if version > 0 {
-			text = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, clip(text, 1850))
+			fullReport = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, fullReport)
+			text = clip(fullReport, 2000)
 		}
 	}
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
@@ -1310,6 +1312,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	supervisorWait := waitsForSupervisor(t, a.Wait)
 	if supervisorWait {
 		if text != a.Wait.Reason {
+			fullReport = a.Wait.Reason + "\n" + fullReport
 			text = clip(a.Wait.Reason+"\n"+text, 2000)
 		}
 		a.Kind, phase, a.Wait = upReportBlocked, assistantwire.TaskPhaseWorking, nil
@@ -1333,9 +1336,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
-			repair, _ := json.Marshal(map[string]any{"id": t.ID, "role": "delivery", "urls": []string{a.PR}})
-			detail := i18n.T(s.lang(ctx), "assistant-tasks.delivery_pr_unlinked") + "\n" + clip(a.PR, 2048) + "\n" + err.Error() + "\ntodo_repository_links_add " + string(repair)
-			_, signalErr := s.reportNow(ctx, t, machine, session, upReportBlocked, detail, []string{clip(a.PR, 2048)}, 0, 0, now, true)
+			detail, associationPR := err.Error(), ""
+			if errors.Is(err, errRuntimeDeliveryAssociation) {
+				repair, _ := json.Marshal(map[string]any{"id": t.ID, "role": "delivery", "urls": []string{a.PR}})
+				detail = i18n.T(s.lang(ctx), "assistant-tasks.delivery_pr_unlinked") + "\n" + clip(a.PR, 2048) + "\n" + err.Error() + "\ntodo_repository_links_add " + string(repair)
+				associationPR = a.PR
+			}
+			_, signalErr := s.reportNowSignal(ctx, t, machine, session, upReportBlocked, detail, detail, []string{clip(a.PR, 2048)}, 0, 0, now, true, associationPR)
 			if signalErr != nil {
 				return "", errors.Join(err, signalErr)
 			}
@@ -1344,9 +1351,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	// No observable wait or deadline: the supervisor is asked to own it. The ask goes to the supervisor only; the
 	// Progress row, the feed and the report line keep the Agent's own words.
-	signalText := text
+	signalText := fullReport
 	if a.Wait == nil && !supervisorWait && (a.Kind == upReportBlocked || a.Kind == upReportDone && reportedWaitIntent(text)) {
-		signalText = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: clip(text, 1700)})
+		signalText = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: fullReport})
 	}
 
 	receipt := ""
@@ -1496,7 +1503,7 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 
 // reportNowSignal is reportNow with the supervision signal's own text: signalText may add what only the supervisor
 // is asked to do (an unscheduled wait, agent_wait_unscheduled), while text is the Agent's report everywhere else.
-func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session, kind, text, signalText string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
+func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session, kind, text, signalText string, evidence []string, step, steps int, now time.Time, immediate bool, associationPR ...string) (string, error) {
 	current, _ := s.todoNow(t.ID)
 	subagentDone := kind == upReportDone && s.isSpawnedSubagentWithActivePrimary(t, machine, session)
 	effectiveKind := kind
@@ -1510,6 +1517,9 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine,
 		Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+	if len(associationPR) > 0 {
+		g.DeliveryAssociationPR = associationPR[0]
+	}
 	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}
@@ -1583,7 +1593,10 @@ func (s *Service) deliverReportingReport(ctx context.Context, t Todo, g supervis
 		return true
 	}
 	msg := relayMsg{From: t.ID, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.supervision_source"), Tool: noticeTool, At: g.At.UTC(),
-		Text: s.renderQueuedDigest(ctx, t.Origin, []prompts.SuperviseEntry{entry})}
+		Title: t.Title, ReportKind: g.Report, Text: s.renderQueuedDigest(ctx, t.Origin, []prompts.SuperviseEntry{entry})}
+	if g.DeliveryAssociationPR != "" {
+		msg.Signals = encodeDigestSignals([]superviseSignal{g})
+	}
 	queue := func() bool {
 		if _, err := s.queueRelayDurable(t.Origin, msg); err != nil {
 			s.logf("task %s: reporting report: %v", t.ID, err)

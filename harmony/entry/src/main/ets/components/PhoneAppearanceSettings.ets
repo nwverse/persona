@@ -132,6 +132,16 @@ export struct PhoneAppearanceSettings {
     if (page === 'phone_look_scheme') return Colors.indigo;
     return Colors.iconAccent;
   }
+  private startPageDetail(key: string): string {
+    if (!key || key === 'home' || key === 'persona') return tr('main_chat');
+    if (key === 'todos' || key === 'todo') return tr('todos');
+    if (key === 'health') return tr('phone_drawer_health');
+    if (key === 'schedules') return tr('phone_drawer_schedules');
+    if (key === 'devices' || key === 'machines') return tr('phone_machines');
+    if (key === 'token_usage') return tr('token_usage_title');
+    if (key === 'recordings') return tr('knowledge_kind_meetings');
+    return tr(key);
+  }
   @Builder overview() {
     Column() {
       ForEach(phoneAppearancePages, (page: string) => {
@@ -139,6 +149,16 @@ export struct PhoneAppearanceSettings {
           artwork:this.artwork(page),tint:this.pageTint(page),last:false,identity:'settings.appearance.'+page.slice('phone_look_'.length),
           action:() => { if (this.active && this.route === 'appearance') this.onOpen(page); }}).accessibilityRole(AccessibilityRoleType.BUTTON)
       }, (page: string) => page)
+      PhoneSettingsRow({
+        label: tr('navigation_order_title'),
+        detail: this.startPageDetail(this.model.startPageKey),
+        elevated: true,
+        symbol: $r('sys.symbol.open_sidebar'),
+        tint: Colors.teal,
+        last: false,
+        identity: 'settings.appearance.navigation_order',
+        action: () => { if (this.active && this.route === 'appearance') this.onOpen('navigation_order'); }
+      }).accessibilityRole(AccessibilityRoleType.BUTTON)
       this.chatSwitch(true)
       this.chatSwitch(false)
       this.hapticsSwitch()

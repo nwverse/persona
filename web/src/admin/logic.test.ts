@@ -29,6 +29,7 @@ import {
   qrPath,
   REFUSED_TEXT,
   restartText,
+  rollbackTargetVersion,
   setupRequest,
   shellQuote,
   sortMeshHubs,
@@ -408,6 +409,27 @@ describe("extensions", () => {
     expect(canRollBack({ ...base, source: "installed", previous_version: "1.0.0", origin: "dir:/p" })).toBe(true);
     expect(canRollBack({ ...base, source: "installed", previous_version: "1.0.0", origin: "remote:rpc=/s" })).toBe(false);
     expect(canRollBack({ ...base, source: "installed" })).toBe(false);
+  });
+
+  it("follows the server rollback affordance, including the anchor-less built-in state (#21926)", () => {
+    const base = { id: "volc", name: "Volc", kind: "voice", status: "running", enabled: true, permissions: [] };
+    // Anchor-less built-in predecessor: the record has no previous_version, but the hub says
+    // rollback is available to the yielded built-in version. The button must show and name it.
+    const anchorless = { ...base, source: "installed", version: "1.0.0", rollback: { available: true, version: "2026.11.28", target: "builtin" } };
+    expect(canRollBack(anchorless)).toBe(true);
+    expect(rollbackTargetVersion(anchorless)).toBe("2026.11.28");
+    // A normal package-to-package rollback names the previous package version.
+    const previous = { ...base, source: "installed", version: "1.1.0", previous_version: "1.0.0", rollback: { available: true, version: "1.0.0", target: "previous" } };
+    expect(canRollBack(previous)).toBe(true);
+    expect(rollbackTargetVersion(previous)).toBe("1.0.0");
+    // The server can say no even when the legacy proxy would guess yes (e.g. a state the API refuses).
+    const refused = { ...base, source: "installed", previous_version: "1.0.0", rollback: { available: false } };
+    expect(canRollBack(refused)).toBe(false);
+    expect(rollbackTargetVersion(refused)).toBe("1.0.0"); // dialog target falls back to the record field
+    // Older hubs and fixtures without the object keep the previous_version proxy.
+    expect(canRollBack({ ...base, source: "installed", previous_version: "1.0.0" })).toBe(true);
+    expect(rollbackTargetVersion({ ...base, source: "installed", previous_version: "1.0.0" })).toBe("1.0.0");
+    expect(rollbackTargetVersion({ ...base, source: "installed" })).toBe("");
   });
 });
 

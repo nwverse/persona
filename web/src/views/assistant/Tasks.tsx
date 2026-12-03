@@ -570,8 +570,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const showPager = !sourceOpen && pager.count > 0 && (inCall || !tray && !pager.collapsed);
   const decisionPanel = showPager && (
     <Suspense fallback={<div className="flex h-11 shrink-0 items-center justify-center"><Loading /></div>}>
-      <LazyDecisionPager pager={pager} id={decisionId} items={turnItems} openSource={(card, target) => {
-        if (card.taskTitle === undefined && !inCall) pager.collapse();
+      <LazyDecisionPager pager={pager} id={decisionId} items={turnItems} conversation={conversation} openSource={(card, target) => {
+        const otherConversation = Boolean(card.interaction.session_id && card.interaction.session_id !== conversation);
+        if (card.taskTitle === undefined && !otherConversation && !inCall) pager.collapse();
         openDecisionSource(card, target);
       }} inCall={inCall} />
     </Suspense>

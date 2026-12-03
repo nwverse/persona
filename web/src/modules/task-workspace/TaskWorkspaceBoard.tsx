@@ -18,6 +18,7 @@ import { Icon } from "../../ui/icons";
 import type { MenuItem } from "../../ui/menu-model";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
+import { scrollBehavior } from "../../ui/stream/motion";
 import {
   buildDirectionOptions,
   buildRepositoryOptions,
@@ -37,10 +38,15 @@ import {
   type WorkspaceRepositoryItem,
   type WorkspaceWriteConflict,
 } from "./api";
+import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
 import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
 import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
-import { WorkspaceScopeContext, type WorkspaceScopeContextValue } from "./WorkspaceScopeContext";
+import {
+  usePublishWorkspaceScope,
+  WorkspaceScopeContext,
+  type WorkspaceScopeContextValue,
+} from "./WorkspaceScopeContext";
 import {
   buildDirectionSections,
   buildDoneDirectionBuckets,
@@ -201,7 +207,8 @@ export function TaskWorkspaceBoard({
   const [grouping, setGrouping] = useState<WorkspaceGrouping>(readGroupingPref);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeDirectionId, setActiveDirectionId] = useState("");
-  const [repositoryFilter, setRepositoryFilter] = useState("");
+  const [repositoryFilters, setRepositoryFilters] = useState<string[]>([]);
+  const [repoSearchQuery, setRepoSearchQuery] = useState("");
   const [staleOnly, setStaleOnly] = useState(false);
   const [staleHoursDraft, setStaleHoursDraft] = useState(() => String(DEFAULT_STALE_HOURS));
   const [staleHours, setStaleHours] = useState<number>(DEFAULT_STALE_HOURS);
@@ -217,9 +224,10 @@ export function TaskWorkspaceBoard({
   const [cancelledOpen, setCancelledOpen] = useState(false);
   const [doneDirectionFilter, setDoneDirectionFilter] = useState<string | null>(null);
 
-  // Right-pane workspace canvas tab & narrow-viewport canvas drawer flag
+  // Right-pane workspace canvas tab, desktop rail collapse & narrow-viewport canvas drawer flag
   const [canvasTab, setCanvasTab] = useState<WorkspaceCanvasTab>("overview");
   const [narrowCanvasOpen, setNarrowCanvasOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const [writeConflicts, setWriteConflicts] = useState<WorkspaceWriteConflict[]>([]);
   const [conflictsLoading, setConflictsLoading] = useState(false);
   const [conflictsError, setConflictsError] = useState<unknown>(null);
@@ -232,7 +240,8 @@ export function TaskWorkspaceBoard({
   const groupingMenu = useMenu();
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const hasServerFilters = Boolean(repositoryFilter || staleOnly);
+  const activeServerFilterCount = repositoryFilters.length + (staleOnly ? 1 : 0);
+  const hasServerFilters = activeServerFilterCount > 0;
   const hasAnyFilters = Boolean(normalizedQuery || hasServerFilters);
   const scopeMatches = boardState.scope === currentScope;
   const board = scopeMatches ? boardState.data : (initialSnap?.board ?? null);
@@ -248,7 +257,8 @@ export function TaskWorkspaceBoard({
     setLoading(!snap?.board);
     setSearchQuery("");
     setActiveDirectionId("");
-    setRepositoryFilter("");
+    setRepositoryFilters((prev) => (prev.length ? [] : prev));
+    setRepoSearchQuery("");
     setStaleOnly(false);
     setFilterOpen(false);
     setDoneOpen(false);
@@ -256,22 +266,36 @@ export function TaskWorkspaceBoard({
     setDoneDirectionFilter(null);
     setCanvasTab("overview");
     setNarrowCanvasOpen(false);
+    setRailCollapsed(false);
     setWriteConflicts([]);
     setConflictsError(null);
     setLiveDecisionCount(null);
     setLiveMergeTrainCount(null);
   }, [owner, manager, currentScope]);
 
-  // Clear live tab counters whenever direction scope changes so board counts reflect the new scope immediately.
+  // Clear live tab counters whenever scope or server filters change so board counts reflect the active slice immediately.
   useEffect(() => {
     setLiveDecisionCount(null);
     setLiveMergeTrainCount(null);
-  }, [activeDirectionId]);
+  }, [activeDirectionId, repositoryFilters, staleOnly]);
 
-  // Close narrow workspace canvas whenever a specific task is opened.
+  // Reset inline repository search whenever the filter popover closes.
   useEffect(() => {
-    if (selectedId) setNarrowCanvasOpen(false);
+    if (!filterOpen) setRepoSearchQuery("");
+  }, [filterOpen]);
+
+  // Close narrow workspace canvas and restore desktop left rail whenever a specific task is opened.
+  useEffect(() => {
+    if (selectedId) {
+      setNarrowCanvasOpen(false);
+      setRailCollapsed(false);
+    }
   }, [selectedId]);
+
+  // Reset desktop rail collapse on narrow single-pane viewports.
+  useEffect(() => {
+    if (narrow) setRailCollapsed(false);
+  }, [narrow]);
 
   // Dismiss filter popover on outside click or Escape.
   useEffect(() => {
@@ -349,7 +373,7 @@ export function TaskWorkspaceBoard({
 
     fetchWorkspaceBoard({
       manager,
-      repository: repositoryFilter || undefined,
+      repositories: repositoryFilters.length > 0 ? repositoryFilters : undefined,
       includeOpenChildren: true,
       stale: staleOnly,
       staleHours: staleOnly ? staleHours : undefined,
@@ -370,7 +394,7 @@ export function TaskWorkspaceBoard({
 
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [owner, manager, currentScope, repositoryFilter, staleOnly, staleHours, refreshTick, localRefresh]);
+  }, [owner, manager, currentScope, repositoryFilters, staleOnly, staleHours, refreshTick, localRefresh]);
 
   const taskById = useMemo(() => {
     const map = new Map<string, TaskSummary>();
@@ -668,6 +692,7 @@ export function TaskWorkspaceBoard({
     }),
     [activeDirectionId, openWorkspaceScope],
   );
+  usePublishWorkspaceScope(scopeContextValue);
 
   const chooseGrouping = useCallback((next: WorkspaceGrouping) => {
     setGrouping(next);
@@ -681,11 +706,26 @@ export function TaskWorkspaceBoard({
 
   const handleResetFilters = useCallback(() => {
     setSearchQuery("");
-    setRepositoryFilter("");
+    setRepositoryFilters((prev) => (prev.length ? [] : prev));
+    setRepoSearchQuery("");
     setStaleOnly(false);
     setStaleHoursDraft(String(DEFAULT_STALE_HOURS));
     setStaleHours(DEFAULT_STALE_HOURS);
     setStaleHoursInvalid(false);
+  }, []);
+
+  const toggleRepositoryFilter = useCallback((repoId: string) => {
+    setRepositoryFilters((prev) =>
+      prev.includes(repoId) ? prev.filter((id) => id !== repoId) : [...prev, repoId],
+    );
+  }, []);
+
+  const removeRepositoryFilter = useCallback((repoId: string) => {
+    setRepositoryFilters((prev) => prev.filter((id) => id !== repoId));
+  }, []);
+
+  const clearRepositoryFilters = useCallback(() => {
+    setRepositoryFilters((prev) => (prev.length ? [] : prev));
   }, []);
 
   const handleStaleHoursChange = (raw: string) => {
@@ -703,7 +743,7 @@ export function TaskWorkspaceBoard({
     setDoneOpen(true);
     setDoneDirectionFilter(dirKey);
     requestAnimationFrame(() => {
-      doneFoldRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+      doneFoldRef.current?.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
     });
   }, []);
 
@@ -724,10 +764,30 @@ export function TaskWorkspaceBoard({
     [grouping, chooseGrouping],
   );
 
-  const activeRepositoryLabel = useMemo(() => {
-    if (!repositoryFilter) return "";
-    return repositoryOptions.find((r) => r.id === repositoryFilter)?.label ?? repositoryFilter;
-  }, [repositoryFilter, repositoryOptions]);
+  const selectedRepositorySet = useMemo(() => new Set(repositoryFilters), [repositoryFilters]);
+
+  const selectedRepositoryItems = useMemo(() => {
+    const labelById = new Map(repositoryOptions.map((r) => [r.id, r.label]));
+    return repositoryFilters.map((id) => ({
+      id,
+      label: labelById.get(id) ?? id,
+    }));
+  }, [repositoryFilters, repositoryOptions]);
+
+  const showRepoSearch = repositoryOptions.length > 5;
+  const normalizedRepoSearch = repoSearchQuery.trim().toLowerCase();
+  const filteredRepositoryOptions = useMemo(() => {
+    if (!normalizedRepoSearch) return repositoryOptions;
+    return repositoryOptions.filter(
+      (opt) =>
+        opt.label.toLowerCase().includes(normalizedRepoSearch) ||
+        opt.id.toLowerCase().includes(normalizedRepoSearch),
+    );
+  }, [repositoryOptions, normalizedRepoSearch]);
+
+  const filterTriggerLabel = hasServerFilters
+    ? t("task-workspace.filters_label_active", { count: activeServerFilterCount })
+    : t("task-workspace.filters_label");
 
   const renderTaskRow = (
     task: WorkspaceSidebarTask,
@@ -939,8 +999,10 @@ export function TaskWorkspaceBoard({
   const shownDoneExpectedCount = activeDoneBucket ? activeDoneBucket.count : totalDoneCount;
   const foldedDoneRemainder = Math.max(0, shownDoneExpectedCount - shownDoneTasks.length);
 
+  const hostRendersDetail = Boolean(selectedId && detailPane === null);
   const showBoardPane = !narrow || (!selectedId && !narrowCanvasOpen);
-  const showRightPane = !narrow || Boolean(selectedId) || narrowCanvasOpen;
+  const showRightPane = !hostRendersDetail && (!narrow || Boolean(selectedId) || narrowCanvasOpen);
+  const isRailCollapsed = !narrow && !selectedId && railCollapsed;
 
   const rightPaneElement = selectedId ? (
     <WorkspaceScopeContext.Provider value={scopeContextValue}>
@@ -949,75 +1011,77 @@ export function TaskWorkspaceBoard({
   ) : unavailable ? (
     detailPane
   ) : (
-    <TaskWorkspaceCanvas
-      manager={manager}
-      owner={owner}
-      canWrite={canWrite}
-      loading={isColdLoading}
-      board={canvasBoard}
-      activeTab={canvasTab}
-      onSelectTab={setCanvasTab}
-      directionFilter={activeDirectionId}
-      directionLabel={activeDirectionLabel}
-      onSelectDirection={(dirId) => openWorkspaceScope(dirId)}
-      scopedTaskIds={scopedTaskIds}
-      scopedConflicts={scopedConflicts}
-      conflictsLoading={conflictsLoading}
-      conflictsError={conflictsError}
-      pendingDecisionCount={pendingDecisionCount}
-      mergeTrainCount={liveMergeTrainCount}
-      refreshTick={refreshTick + localRefresh}
-      taskById={taskById}
-      hydratedTitles={hydratedTitles}
-      directionByTask={directionByTask}
-      directionOptions={directionOptions}
-      workspaceTaskOptions={workspaceTaskOptions}
-      resolveTitle={resolveBoardTaskTitle}
-      onSelectTask={onSelectTask}
-      onRefresh={handleRefresh}
-      onRefreshConflicts={() => setConflictsReload((n) => n + 1)}
-      onDecisionCountChange={setLiveDecisionCount}
-      onMergeTrainCountChange={setLiveMergeTrainCount}
-      onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
-      onNewTask={canWrite ? onNewTask : undefined}
-    />
+    <WorkspaceScopeContext.Provider value={scopeContextValue}>
+      <TaskWorkspaceCanvas
+        manager={manager}
+        owner={owner}
+        canWrite={canWrite}
+        loading={isColdLoading}
+        board={canvasBoard}
+        activeTab={canvasTab}
+        onSelectTab={setCanvasTab}
+        directionFilter={activeDirectionId}
+        directionLabel={activeDirectionLabel}
+        onSelectDirection={(dirId) => openWorkspaceScope(dirId)}
+        scopedTaskIds={scopedTaskIds}
+        scopedConflicts={scopedConflicts}
+        conflictsLoading={conflictsLoading}
+        conflictsError={conflictsError}
+        pendingDecisionCount={pendingDecisionCount}
+        mergeTrainCount={liveMergeTrainCount}
+        refreshTick={refreshTick + localRefresh}
+        openTaskById={openTaskById}
+        taskById={taskById}
+        hydratedTitles={hydratedTitles}
+        directionByTask={directionByTask}
+        directionLabelById={directionLabelById}
+        directionOptions={directionOptions}
+        workspaceTaskOptions={workspaceTaskOptions}
+        resolveTitle={resolveBoardTaskTitle}
+        onSelectTask={onSelectTask}
+        onRefresh={handleRefresh}
+        onRefreshConflicts={() => setConflictsReload((n) => n + 1)}
+        onDecisionCountChange={setLiveDecisionCount}
+        onMergeTrainCountChange={setLiveMergeTrainCount}
+        onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
+        onNewTask={canWrite ? onNewTask : undefined}
+        railCollapsed={isRailCollapsed}
+        onToggleRail={!narrow ? () => setRailCollapsed((v) => !v) : undefined}
+      />
+    </WorkspaceScopeContext.Provider>
   );
 
   return (
-    <div className="tw-shell @container" data-testid="task-workspace-board">
+    <div
+      className={cx("tw-shell", !hostRendersDetail && "@container")}
+      data-testid="task-workspace-board"
+      data-host-detail={hostRendersDetail ? "true" : "false"}
+    >
       <div className="tw-body">
         {showBoardPane && (
-          <section className="tw-board-pane" aria-label={t("task-workspace.title")}>
+          <section
+            className="tw-board-pane"
+            data-collapsed={isRailCollapsed ? "true" : "false"}
+            aria-hidden={isRailCollapsed || undefined}
+            inert={isRailCollapsed || undefined}
+            aria-label={t("task-workspace.title")}
+          >
             <header className="tw-header">
               <div className="flex min-w-0 items-center gap-2">
                 {onToggleSidebar && (
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
                 )}
-                <div className="min-w-0">
-                  <h1 className="truncate text-base font-semibold text-ink">{t("task-workspace.title")}</h1>
-                  {board && !unavailable && (
-                    <p className="truncate text-submeta text-ink-3 tabular-nums" data-testid="tw-counts-summary">
-                      {t("task-workspace.subtitle_counts", {
-                        open: board.counts.open_total,
-                        needs_you: board.counts.needs_you,
-                        done: board.counts.done,
-                      })}
-                    </p>
-                  )}
-                </div>
+                <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-ink">
+                  {t("task-workspace.title")}
+                </h1>
               </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  tone="quiet"
-                  size="sm"
-                  icon="menu"
-                  aria-label={t("task-workspace.view_basic")}
-                  title={t("task-workspace.view_basic")}
-                  testId="tw-switch-basic"
-                  onClick={onSwitchToBasic}
-                >
-                  <span className="tw-basic-label">{t("task-workspace.view_basic")}</span>
-                </Button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <TasksViewSwitcher
+                  mode="workspace"
+                  onChange={(next) => {
+                    if (next === "basic") onSwitchToBasic();
+                  }}
+                />
                 <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={handleRefresh} />
                 {canWrite && onNewTask && !unavailable && (
                   <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
@@ -1027,7 +1091,8 @@ export function TaskWorkspaceBoard({
               </div>
             </header>
 
-            {composerSlot}
+            <div className="tw-pane-enter tw-pane-body">
+              {composerSlot}
 
             {/* Clean single-row toolbar: Search + Grouping switch + Compact Filter popover */}
             {!unavailable && (
@@ -1075,8 +1140,9 @@ export function TaskWorkspaceBoard({
                     <button
                       type="button"
                       data-testid="tw-filter-trigger"
-                      aria-label={t("task-workspace.filters_label")}
-                      title={t("task-workspace.filters_label")}
+                      data-active={hasServerFilters ? "true" : "false"}
+                      aria-label={filterTriggerLabel}
+                      title={filterTriggerLabel}
                       aria-haspopup="dialog"
                       aria-expanded={filterOpen}
                       onClick={() => setFilterOpen((v) => !v)}
@@ -1086,10 +1152,12 @@ export function TaskWorkspaceBoard({
                     </button>
                     {hasServerFilters && (
                       <span
-                        data-testid="tw-filter-active-dot"
+                        data-testid="tw-filter-active-count"
                         aria-hidden="true"
-                        className="tw-filter-dot"
-                      />
+                        className="tw-filter-badge"
+                      >
+                        {activeServerFilterCount}
+                      </span>
                     )}
                     {filterOpen && (
                       <div
@@ -1098,63 +1166,151 @@ export function TaskWorkspaceBoard({
                         data-testid="tw-filter-popover"
                         className="tw-filter-popover"
                       >
-                        <div className="flex flex-col gap-1">
-                          <label htmlFor="tw-filter-repo-select" className="text-submeta font-medium text-ink-2">
-                            {t("task-workspace.filter_repository")}
-                          </label>
-                          <select
-                            id="tw-filter-repo-select"
-                            aria-label={t("task-workspace.filter_repository")}
-                            data-testid="tw-filter-repository"
-                            value={repositoryFilter}
-                            onChange={(e) => setRepositoryFilter(e.target.value)}
-                            className="tw-select tw-select-full"
-                          >
-                            <option value="">{t("task-workspace.filter_repository_all")}</option>
-                            {repositoryOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.count !== undefined ? `${opt.label} (${opt.count})` : opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                        <div className="flex flex-col gap-2">
+                          <div className="tw-filter-section-head">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="tw-filter-section-title">
+                                {t("task-workspace.filter_repository")}
+                              </span>
+                              {repositoryFilters.length > 0 && (
+                                <span
+                                  data-testid="tw-filter-repo-count"
+                                  className="tw-filter-selected-count"
+                                >
+                                  {t("task-workspace.filter_repository_selected", {
+                                    count: repositoryFilters.length,
+                                  })}
+                                </span>
+                              )}
+                            </div>
+                            {repositoryFilters.length > 0 && (
+                              <button
+                                type="button"
+                                data-testid="tw-filter-repo-clear"
+                                onClick={clearRepositoryFilters}
+                                className="tw-filter-inline-clear"
+                              >
+                                {t("task-workspace.clear_selection")}
+                              </button>
+                            )}
+                          </div>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            aria-pressed={staleOnly}
-                            data-testid="tw-filter-stale"
-                            onClick={() => setStaleOnly((v) => !v)}
-                            className="tw-stale-pill"
-                          >
-                            <Icon name="clock" size={12} />
-                            <span>{t("task-workspace.filter_stale")}</span>
-                          </button>
-
-                          {staleOnly && (
-                            <label className="flex items-center gap-1.5 text-submeta text-ink-2">
+                          {showRepoSearch && (
+                            <div className="tw-filter-search-wrap">
+                              <Icon name="search" size={12} className="shrink-0 text-ink-3" aria-hidden />
                               <input
-                                type="number"
-                                min="1"
-                                step="any"
-                                inputMode="decimal"
-                                aria-label={t("task-workspace.filter_stale_hours_label")}
-                                aria-invalid={staleHoursInvalid || undefined}
-                                data-testid="tw-stale-hours"
-                                value={staleHoursDraft}
-                                onChange={(e) => handleStaleHoursChange(e.target.value)}
-                                className="tw-hours-input"
+                                type="search"
+                                data-testid="tw-filter-repo-search"
+                                aria-label={t("task-workspace.filter_repository_search")}
+                                placeholder={t("task-workspace.filter_repository_search")}
+                                value={repoSearchQuery}
+                                onChange={(e) => setRepoSearchQuery(e.target.value)}
+                                className="tw-filter-search-input"
                               />
-                              <span>{t("task-workspace.filter_stale_hours")}</span>
-                            </label>
+                              {repoSearchQuery && (
+                                <button
+                                  type="button"
+                                  data-testid="tw-filter-repo-search-clear"
+                                  aria-label={t("task-workspace.clear_selection")}
+                                  onClick={() => setRepoSearchQuery("")}
+                                  className="tw-filter-search-clear"
+                                >
+                                  <Icon name="x" size={11} stroke={2.4} />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {repositoryOptions.length === 0 ? (
+                            <p className="tw-repo-empty" data-testid="tw-filter-repo-empty">
+                              {t("task-workspace.filter_repository_empty")}
+                            </p>
+                          ) : filteredRepositoryOptions.length === 0 ? (
+                            <p className="tw-repo-empty" data-testid="tw-filter-repo-no-match">
+                              {t("task-workspace.filter_repository_no_match")}
+                            </p>
+                          ) : (
+                            <div
+                              role="group"
+                              aria-label={t("task-workspace.filter_repository")}
+                              data-testid="tw-filter-repository-list"
+                              className="tw-repo-checklist"
+                            >
+                              {filteredRepositoryOptions.map((opt) => {
+                                const checked = selectedRepositorySet.has(opt.id);
+                                return (
+                                  <label
+                                    key={opt.id}
+                                    data-testid="tw-filter-repo-option"
+                                    data-repo-id={opt.id}
+                                    data-checked={checked ? "true" : "false"}
+                                    className="tw-repo-option"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleRepositoryFilter(opt.id)}
+                                      className="tw-repo-checkbox-input"
+                                    />
+                                    <span className="tw-repo-checkbox-box" aria-hidden="true">
+                                      {checked && <Icon name="check" size={10} stroke={2.8} />}
+                                    </span>
+                                    <span className="tw-repo-option-label" title={opt.label}>
+                                      {opt.label}
+                                    </span>
+                                    {opt.count !== undefined && (
+                                      <span
+                                        className="tw-repo-option-count"
+                                        data-testid="tw-filter-repo-option-count"
+                                      >
+                                        {opt.count}
+                                      </span>
+                                    )}
+                                  </label>
+                                );
+                              })}
+                            </div>
                           )}
                         </div>
 
-                        {staleOnly && staleHoursInvalid && (
-                          <p role="alert" className="text-submeta text-red">
-                            {t("task-workspace.filter_stale_invalid")}
-                          </p>
-                        )}
+                        <div className="tw-filter-stale-section">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              aria-pressed={staleOnly}
+                              data-testid="tw-filter-stale"
+                              onClick={() => setStaleOnly((v) => !v)}
+                              className="tw-stale-pill"
+                            >
+                              <Icon name="clock" size={12} />
+                              <span>{t("task-workspace.filter_stale")}</span>
+                            </button>
+
+                            {staleOnly && (
+                              <label className="flex items-center gap-1.5 text-submeta text-ink-2">
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="any"
+                                  inputMode="decimal"
+                                  aria-label={t("task-workspace.filter_stale_hours_label")}
+                                  aria-invalid={staleHoursInvalid || undefined}
+                                  data-testid="tw-stale-hours"
+                                  value={staleHoursDraft}
+                                  onChange={(e) => handleStaleHoursChange(e.target.value)}
+                                  className="tw-hours-input"
+                                />
+                                <span>{t("task-workspace.filter_stale_hours")}</span>
+                              </label>
+                            )}
+                          </div>
+
+                          {staleOnly && staleHoursInvalid && (
+                            <p role="alert" className="mt-1.5 text-submeta text-red">
+                              {t("task-workspace.filter_stale_invalid")}
+                            </p>
+                          )}
+                        </div>
 
                         {hasAnyFilters && (
                           <div className="flex justify-end border-t border-line pt-2">
@@ -1167,7 +1323,7 @@ export function TaskWorkspaceBoard({
                                 setFilterOpen(false);
                               }}
                             >
-                              {t("task-workspace.filter_reset")}
+                              {t("task-workspace.filter_reset_all")}
                             </Button>
                           </div>
                         )}
@@ -1178,20 +1334,23 @@ export function TaskWorkspaceBoard({
 
                 {/* Active filter chips appear ONLY when repository or stale filter is active */}
                 {hasServerFilters && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5" data-testid="tw-active-filters">
-                    {repositoryFilter && (
+                  <div className="tw-active-filters" data-testid="tw-active-filters">
+                    {selectedRepositoryItems.map((repo) => (
                       <button
+                        key={repo.id}
                         type="button"
                         data-testid="tw-active-repo-chip"
-                        aria-label={t("task-workspace.clear_filter", { label: activeRepositoryLabel })}
-                        onClick={() => setRepositoryFilter("")}
+                        data-repo-id={repo.id}
+                        title={repo.label}
+                        aria-label={t("task-workspace.clear_filter", { label: repo.label })}
+                        onClick={() => removeRepositoryFilter(repo.id)}
                         className="tw-active-filter-chip touch-hit"
                       >
-                        <Icon name="git" size={10} className="shrink-0" />
-                        <span className="truncate">{activeRepositoryLabel}</span>
-                        <Icon name="x" size={10} stroke={2.4} className="shrink-0" />
+                        <Icon name="git" size={11} className="shrink-0 opacity-80" />
+                        <span className="tw-active-filter-chip-label">{repo.label}</span>
+                        <Icon name="x" size={10} stroke={2.4} className="shrink-0 opacity-75" />
                       </button>
-                    )}
+                    ))}
                     {staleOnly && (
                       <button
                         type="button"
@@ -1202,8 +1361,20 @@ export function TaskWorkspaceBoard({
                         data-tone="orange"
                       >
                         <Icon name="clock" size={10} className="shrink-0" />
-                        <span>{`${t("task-workspace.filter_stale")} ≥ ${staleHours}${t("task-workspace.filter_stale_hours")}`}</span>
-                        <Icon name="x" size={10} stroke={2.4} className="shrink-0" />
+                        <span className="tw-active-filter-chip-label">
+                          {`${t("task-workspace.filter_stale")} ≥ ${staleHours}${t("task-workspace.filter_stale_hours")}`}
+                        </span>
+                        <Icon name="x" size={10} stroke={2.4} className="shrink-0 opacity-75" />
+                      </button>
+                    )}
+                    {activeServerFilterCount >= 2 && (
+                      <button
+                        type="button"
+                        data-testid="tw-active-filters-clear-all"
+                        onClick={handleResetFilters}
+                        className="tw-active-filters-clear touch-hit"
+                      >
+                        {t("task-workspace.filter_clear_all")}
                       </button>
                     )}
                   </div>
@@ -1704,6 +1875,7 @@ export function TaskWorkspaceBoard({
                   )}
                 </div>
               )}
+            </div>
             </div>
           </section>
         )}

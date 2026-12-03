@@ -86,6 +86,7 @@ The **Zero-Block Architecture** guarantees that user interactions (viewing progr
 +---------------------------------------------------------------------------------+
 | Wave 2: Unified Cross-Harness Capabilities (Planned)                            |
 | - Claude: Lossless Fork and confirmed managed-terminal Takeover (#21063)      |
+| - Codex: Approvals, shared starts, desktop queues and async hooks (Completed)  |
 | - Unified Elicitation across Claude, Codex, and AGY                             |
 | - Consistent plan approval and modification feedback                            |
 | - Deep terminal input and queue resilience                                      |
@@ -105,6 +106,20 @@ The **Zero-Block Architecture** guarantees that user interactions (viewing progr
 **Wave 2 Claude (#21063).** Server and Web support Fork from the latest settled transcript turn of an external, Desktop,
 background, or stopped Claude session. Takeover moves the same session to a managed terminal after confirmation. If the
 original writer cannot be stopped safely, the Web action offers a Fork. Native clients keep their existing session controls.
+
+**Wave 2 AGY (#20814, #22019).** Antigravity Desktop / IDE 2.0 auto-discovery scans both `~/.gemini/antigravity` and
+`~/.gemini/antigravity-ide`, selects the newest live hub gracefully with cross-platform PID + loopback TCP liveness checks,
+bridges `CORTEX_STEP_STATUS_WAITING` steps (permissions, questions, plans) via `HandleCascadeUserInteraction`, and supports
+image attachments and empty-session first-message config (#22017). AGY CLI hooks are converged into the versioned native
+plugin `persona-agy` (`~/.gemini/config/plugins/persona-agy/`) with `SessionStart` / `PostToolUse` hooks, legacy `hooks.json`
+cleanup, in-memory loopback LS / PID association, guarded external-terminal ConnectRPC direct control, and live `default` / `plan`
+mode switching (#22019).
+
+**Wave 2 Codex (#20575, #20985, #22025).** #20983 covers native approvals, plan decisions, and shared starts; #21035 covers
+desktop queues across multiple apps and Codex homes. #22025 adds async-only observation hooks (5-second timeout,
+no Persona `PermissionRequest` hooks), `hooks/list` trust verification, localized `codex-hooks` Doctor diagnostics, and
+idle-only dangling daemon socket recovery (bounded, rate-limited per home, preserving `codex_daemon_socket_gone` when any
+turn is active).
 
 ## Exclusive File Boundaries & Per-Package Ownership
 
