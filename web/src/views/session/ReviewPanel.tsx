@@ -200,7 +200,8 @@ export function ReviewPanel({ mid, sid, cwd, scope, base, target: targetHash, li
   });
   const items = useMemo(() => (res ? reviewItems(res, loaded, key ? pending.comments : [], you) : []), [res, loaded, pending.comments, key, you]);
   const itemByPath = useMemo(() => new Map(items.map((it) => [it.path ?? "", it])), [items]);
-  const visibleFiles = useMemo(() => filterReviewFiles(res?.files ?? [], fileQuery), [res?.files, fileQuery]);
+  const effectiveQuery = wide ? fileQuery : "";
+  const visibleFiles = useMemo(() => filterReviewFiles(res?.files ?? [], effectiveQuery), [res?.files, effectiveQuery]);
   const visiblePaths = useMemo(() => visibleFiles.map((file) => file.path), [visibleFiles]);
   useEffect(() => {
     setActivePath((current) => (current && res?.files.some((file) => file.path === current) ? current : res?.files[0]?.path));
@@ -262,15 +263,28 @@ export function ReviewPanel({ mid, sid, cwd, scope, base, target: targetHash, li
     // the scope this opening asked for, once the panel has taken it and its review is in
     const wanted = scope && scope !== "commit" ? scope : target.scope;
     if (!res || target.scope !== wanted || res.scope !== wanted) return;
-    went.current = at;
     const path = relativeTo(res.root, at.path);
-    if (at.file && !res.files.some((f) => f.path === path)) return showFile();
+    const hasFile = items.some((it) => it.path === path);
+    if (!hasFile) {
+      went.current = at;
+      if (at.file) showFile();
+      return;
+    }
+    if (fileQuery && !visiblePaths.includes(path)) setFileQuery("");
+    if (singleFile && activePath !== path) {
+      setActivePath(path);
+      return;
+    }
+    if (!singleFile && activePath !== path) setActivePath(path);
+    const selector = `[data-diff-path="${CSS.escape(path)}"]`;
+    if (singleFile && !(contentRef.current ?? document).querySelector(selector)) return;
+    went.current = at;
     requestAnimationFrame(() => {
-      const d = document.querySelector(`[data-diff-path="${CSS.escape(path)}"]`);
+      const d = (contentRef.current ?? document).querySelector(selector);
       const line = at.line === undefined ? null : d?.querySelector(`[data-ln="${at.old ? "old" : "new"}"][data-n="${at.line}"]`);
       (line ?? d)?.scrollIntoView({ block: line ? "center" : "start" });
     });
-  }, [at, scope, res, loading, failure, target.scope, mid, sid, cwd]);
+  }, [at, scope, res, items, loading, failure, target.scope, mid, sid, cwd, singleFile, activePath, fileQuery, visiblePaths]);
 
   /** The lines of a file on disk (the new side), read once per review. */
   const fileLines = (path: string): Promise<string[] | null> => {
@@ -433,6 +447,7 @@ export function ReviewPanel({ mid, sid, cwd, scope, base, target: targetHash, li
     setActivePath(visiblePaths[next]);
   };
   const selectFile = (path: string) => {
+    if (effectiveQuery && !visiblePaths.includes(path)) setFileQuery("");
     setActivePath(path);
     if (!singleFile) document.querySelector(`[data-diff-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: "start" });
   };
@@ -535,6 +550,7 @@ export function ReviewPanel({ mid, sid, cwd, scope, base, target: targetHash, li
                 onQueryChange: setFileQuery,
                 onSelect: selectFile,
               }}
+              wide={wide}
               treeOpen={wide && treeOpen}
               treePane={treePane}
             />
@@ -573,6 +589,7 @@ type ReviewWorkspaceProps = {
     onQueryChange: (query: string) => void;
     onSelect: (path: string) => void;
   };
+  wide: boolean;
   treeOpen: boolean;
   treePane: ReturnType<typeof useResizableTreeWidth>;
 };
@@ -580,7 +597,7 @@ type ReviewWorkspaceProps = {
 /** Drawn inside the provider: the tree and diff cards therefore read and write one Viewed state. */
 function ReviewWorkspace({
   view, items, activePath, activeIndex, singleFile, onToggleSingleFile, onStepFile, onHelp, act, busy, fetch, fileOf, noteOf,
-  loading, truncated, truncatedCount, readOnly, contentRef, treeProps, treeOpen, treePane,
+  loading, truncated, truncatedCount, readOnly, contentRef, treeProps, wide, treeOpen, treePane,
 }: ReviewWorkspaceProps) {
   const review = useReview();
   const shown = singleFile ? items.filter((item) => item.path === activePath) : items;
@@ -630,7 +647,7 @@ function ReviewWorkspace({
               <Icon name={singleFile ? "fileDiff" : "list"} size={13} />
               {t("review.one_file")}
             </button>
-            {singleFile && (
+            {singleFile && wide && (
               <div className="flex items-center gap-0.5" aria-label={t("review.one_file")}>
                 <button type="button" aria-label={t("review.previous_file")} onClick={() => onStepFile(-1)} disabled={activeIndex <= 0} className="flex size-7 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover disabled:text-ink-3">
                   <Icon name="chevronLeft" size={14} />
@@ -647,7 +664,12 @@ function ReviewWorkspace({
           {shown.map((it) => (
             <PersistentDiffView key={it.key} item={it} act={act} busy={busy} fetch={fetch} note={noteOf(fileOf(it.path ?? ""))} room="calc(100cqw - 1.5rem)" askToLoad />
           ))}
-          <ReviewBar view={view} act={act} busy={busy} />
+          <ReviewBar
+            view={view}
+            act={act}
+            busy={busy}
+            fileNav={singleFile ? { index: activeIndex, total: treeProps.files.length, onStep: onStepFile } : undefined}
+          />
         </div>
       </div>
     </>

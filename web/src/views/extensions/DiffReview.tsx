@@ -351,27 +351,47 @@ function ReviewForm({ view, act, busy, done }: { view: UIView; done?: () => void
   );
 }
 
+export interface ReviewBarFileNav {
+  index: number;
+  total: number;
+  onStep: (direction: -1 | 1) => void;
+}
+
 /**
  * At the foot of a page of diffs: the pending review (how many drafts; opened, its summary and buttons) and, narrow,
  * the file at the top of the screen with the one before and after.
  */
-export function ReviewBar({ view, act, busy }: { view: UIView } & Pick<CodeHandlers, "act" | "busy">) {
+export function ReviewBar({ view, act, busy, fileNav }: { view: UIView; fileNav?: ReviewBarFileNav } & Pick<CodeHandlers, "act" | "busy">) {
   const wide = useMedia("(min-width: 1024px)");
   const files = useMemo(() => view.sections.flatMap((s) => s.items).filter((it) => it.type === "diff").length, [view]);
-  const at = useCurrentFile(files);
+  const at = useCurrentFile(fileNav ? 0 : files);
   const [open, setOpen] = useState(false);
   const r = view.review;
   const drafts = r?.count ?? 0;
-  if (!(r && (drafts > 0 || open)) && (wide || files < 2)) return null;
-  const nav = !wide && files > 1 && (
-    <div className="flex items-center gap-0.5">
-      <button type="button" aria-label={t("extensions-review.prev_file")} onClick={() => goTo(step("[data-diff-path]", false))} className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover">
+  const total = fileNav ? fileNav.total : files;
+  const index = fileNav ? fileNav.index : at;
+  if (!(r && (drafts > 0 || open)) && (wide || total < 2)) return null;
+  const nav = !wide && total > 1 && (
+    <div className="flex items-center gap-0.5" data-review-bar-nav="">
+      <button
+        type="button"
+        aria-label={t("extensions-review.prev_file")}
+        disabled={fileNav ? index <= 0 : undefined}
+        onClick={() => (fileNav ? fileNav.onStep(-1) : goTo(step("[data-diff-path]", false)))}
+        className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors enabled:hover:bg-hover disabled:text-ink-3"
+      >
         <Icon name="chevronLeft" size={14} stroke={2.2} />
       </button>
       <span className="min-w-[4.5ch] text-center text-[12.5px] text-ink-2 tabular-nums">
-        {at + 1} / {files}
+        {Math.max(0, index + 1)} / {total}
       </span>
-      <button type="button" aria-label={t("extensions-review.next_file")} onClick={() => goTo(step("[data-diff-path]", true))} className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors hover:bg-hover">
+      <button
+        type="button"
+        aria-label={t("extensions-review.next_file")}
+        disabled={fileNav ? index < 0 || index >= total - 1 : undefined}
+        onClick={() => (fileNav ? fileNav.onStep(1) : goTo(step("[data-diff-path]", true)))}
+        className="flex size-8 items-center justify-center rounded-[8px] text-ink-2 transition-colors enabled:hover:bg-hover disabled:text-ink-3"
+      >
         <Icon name="chevronRight" size={14} stroke={2.2} />
       </button>
     </div>
