@@ -398,7 +398,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(session.interactions, lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            session.interactions.arrivals.collect { haptics(Haptic.Attention) }
+            launch { session.interactions.arrivals.collect { haptics(Haptic.Attention) } }
+            session.interactions.lostAnswers.collect { shell.feedback.failure(persona.core.contracts.api.CodexAnswerGoneException()) }
         }
     }
     val inbox by session.inbox.snapshot.collectAsStateWithLifecycle()

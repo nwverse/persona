@@ -750,8 +750,8 @@ class SpatialAppController(
         activeScope.launch {
             runCatching {
                 transport.resolveOccurrence(interaction, resolution)
-            }.onSuccess {
-                if (activeHubScope !== hubScope) return@onSuccess
+            }.onSuccess { outcome ->
+                if (activeHubScope !== hubScope || outcome.queued) return@onSuccess
                 _state.update { current ->
                     val remaining = current.pendingInteractions.filterNot { it.id == interaction.id }
                     val nextSubwindow = when (val mode = current.subwindowMode) {
