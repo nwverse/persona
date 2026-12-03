@@ -8,9 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type fakeExternalWatchInboxStore struct {
@@ -199,21 +202,21 @@ func TestDeliverExternalWatchesReleasesOneShotOnFailureAndRedelivers(t *testing.
 
 type failingWakeHub struct {
 	*fakeHub
-	mu        sync.Mutex
-	failStart bool
-	starts    int
+	mu       sync.Mutex
+	startErr error
+	starts   int
 }
 
 func (h *failingWakeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	if call.Method == DeviceAssistantSend {
 		h.mu.Lock()
-		fail := h.failStart
-		if !fail {
+		err := h.startErr
+		if err == nil {
 			h.starts++
 		}
 		h.mu.Unlock()
-		if fail {
-			return nil, errors.New("machine offline")
+		if err != nil {
+			return nil, err
 		}
 		return json.Marshal(map[string]any{"session": proto.Session{SessionID: "started-1", Agent: "claude"}})
 	}
@@ -221,7 +224,7 @@ func (h *failingWakeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.
 }
 
 func TestDeliverExternalWatchesWakeReleasesOnStartFailure(t *testing.T) {
-	hub := &failingWakeHub{fakeHub: newFakeHub().withMachine(), failStart: true}
+	hub := &failingWakeHub{fakeHub: newFakeHub().withMachine(), startErr: apierr.ErrOffline}
 	s := New(Options{Hub: hub, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
 	watch := w.ExternalWatch{
 		ID:              "watch_wake_retry",
@@ -253,7 +256,7 @@ func TestDeliverExternalWatchesWakeReleasesOnStartFailure(t *testing.T) {
 
 	// Once start succeeds, retry wakes once and completes the watch.
 	hub.mu.Lock()
-	hub.failStart = false
+	hub.startErr = nil
 	hub.mu.Unlock()
 	if err := s.deliverExternalWatches(t.Context(), st, now.Add(time.Minute), work, []w.ExternalWatch{watch}); err != nil {
 		t.Fatalf("retry wake failed: %v", err)
@@ -269,5 +272,64 @@ func TestDeliverExternalWatchesWakeReleasesOnStartFailure(t *testing.T) {
 	hub.mu.Unlock()
 	if starts != 1 {
 		t.Fatalf("starts = %d, want 1", starts)
+	}
+}
+
+func TestDeliverExternalWatchesWakeKeepsClaimOnAmbiguousStartError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "deadline_exceeded", err: context.DeadlineExceeded},
+		{name: "rpc_closed", err: rpc.ErrClosed},
+		{name: "rpc_deadline_code", err: &rpc.Error{Code: devicewire.CodeDeadline, Message: "timed out"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := &failingWakeHub{fakeHub: newFakeHub().withMachine(), startErr: tc.err}
+			s := New(Options{Hub: hub, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+			watch := w.ExternalWatch{
+				ID:              w.ExternalWatchID("watch_ambiguous_" + tc.name),
+				Title:           "Wake once safely",
+				ExternalRef:     w.ExternalRef{Provider: "github", Channel: "repo"},
+				OnMatch:         w.ExternalWatchActionWake,
+				OneShot:         true,
+				NewConversation: true,
+				Status:          w.ExternalWatchActive,
+				MachineID:       "server",
+			}
+			st := newFakeExternalWatchInboxStore(watch)
+			work := w.ExternalInboxWork{
+				Key:   "github:ev-ambiguous-" + tc.name,
+				Ref:   watch.ExternalRef,
+				Title: "PR merged",
+			}
+			now := time.Now().UTC()
+
+			// Ambiguous start error must return nil and keep the hit claimed + one-shot completed.
+			if err := s.deliverExternalWatches(t.Context(), st, now, work, []w.ExternalWatch{watch}); err != nil {
+				t.Fatalf("ambiguous start returned error %v, want nil", err)
+			}
+			st.mu.Lock()
+			after := st.watches[watch.ID]
+			st.mu.Unlock()
+			if after.Status != w.ExternalWatchCompleted || after.TriggerCount != 1 {
+				t.Fatalf("ambiguous start rolled back one-shot watch: %+v", after)
+			}
+
+			// A subsequent pass must not open a duplicate conversation even after the node recovers.
+			hub.mu.Lock()
+			hub.startErr = nil
+			hub.mu.Unlock()
+			if err := s.deliverExternalWatches(t.Context(), st, now.Add(time.Minute), work, []w.ExternalWatch{watch}); err != nil {
+				t.Fatalf("subsequent pass failed: %v", err)
+			}
+			hub.mu.Lock()
+			starts := hub.starts
+			hub.mu.Unlock()
+			if starts != 0 {
+				t.Fatalf("ambiguous start was replayed: starts = %d, want 0", starts)
+			}
+		})
 	}
 }

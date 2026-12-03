@@ -222,6 +222,12 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		Space:     watch.Space,
 	})
 	if err != nil {
+		if sess.SessionID != "" || startResultUnknown(err) || sendUnknown(err) {
+			// Ambiguous start after the hit was durably claimed: the node may already have created
+			// the conversation, so keep the hit claimed rather than risking a duplicate wake.
+			s.logf("inbox: external watch %s new conversation start uncertain: %v", watch.ID, err)
+			return nil
+		}
 		return err
 	}
 	if sess.SessionID != "" {
