@@ -39,7 +39,7 @@ function defaultLabels(): MentionBuildLabels {
     sessionFolder: tr('mention_session_folder'),
     folder: tr('mention_folder'),
     asContextPill: tr('mention_as_context_pill'),
-    untitled: tr('untitled'),
+    untitled: tr('agent_untitled'),
   };
 }
 
@@ -51,7 +51,7 @@ function defaultContextLabels(): MentionContextLabels {
     workspaceBranch: tr('mention_workspace_branch'),
     quoteSession: tr('mention_quote_session'),
     quoteLast: tr('mention_quote_last'),
-    untitled: tr('untitled'),
+    untitled: tr('agent_untitled'),
   };
 }
 

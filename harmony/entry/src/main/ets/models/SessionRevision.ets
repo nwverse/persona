@@ -802,12 +802,30 @@ export class SessionRevision {
     return this.selectBranch(target.group_id, target.branch_id);
   }
 
-  /** Returns the decoded BranchGroup metadata for a transcript item if it has multiple versions. */
+  /** Returns the decoded BranchGroup metadata for an active or historical transcript item if it has multiple versions. */
   branchGroupFor(itemId: string): BranchGroupMeta | undefined {
     if (!itemId) return undefined;
     const item = this.items.find((candidate: TranscriptItem) => candidate.id === itemId);
-    if (!item) return undefined;
-    return parseBranchGroup(item['branch_group']);
+    if (item) {
+      const activeGroup = parseBranchGroup(item['branch_group']);
+      if (activeGroup !== undefined) return activeGroup;
+    }
+    const selected = this.selectedBranch();
+    const payload = selected ? this.branchPayloads.get(selected.branch_id) : undefined;
+    if (!payload) return undefined;
+    const histItem = payload.items.find((candidate: TranscriptItem) => candidate.id === itemId);
+    if (histItem) {
+      const nested = parseBranchGroup(histItem['branch_group']);
+      if (nested !== undefined) return nested;
+    }
+    const rootId = payload.replaced_item_id || (payload.items.length > 0 ? payload.items[0].id : '');
+    if (itemId === rootId) {
+      for (const candidate of this.items) {
+        const group = parseBranchGroup(candidate['branch_group']);
+        if (group !== undefined && group.group_id === payload.group_id) return group;
+      }
+    }
+    return undefined;
   }
 
   /** Lazily fetches and enters a read-only historical branch via GET .../branches/{branch_id}. */

@@ -525,11 +525,14 @@ test('SessionRevision supports Demo mode, retrySelectedBranch, openArchivedItem,
   assert.ok(rev.branchError);
   assert.equal(await rev.retrySelectedBranch(), true);
   assert.equal(rev.viewingHistory(), true);
+  assert.equal(rev.branchGroupFor('u1#0')?.group_id, 'bg-1');
+  assert.equal(rev.branchGroupFor('u1#0')?.total, 2);
 
   rev.returnToCurrentBranch();
   assert.equal(await rev.openArchivedItem('bg-1', 'br-1', 1, 2), true);
   assert.equal(rev.archivedNoticeCurrent, 1);
   assert.equal(rev.archivedNoticeTotal, 2);
+  assert.equal(rev.branchGroupFor('u1#0')?.group_id, 'bg-1');
 });
 
 test('ClientModel addMentionContext dedupes, enforces 16-ref/64KB guards, removes refs, and Demo loadChat publishes transcriptMeta', async () => {
@@ -712,6 +715,15 @@ test('UI files contain zero hardcoded hex literals and preserve all required Wav
   assert.match(conv, /HistoryBranchBanner\(/);
   assert.match(conv, /fontColor:\s*restore\s*===\s*'code_and_conversation'\s*\?\s*Colors\.danger\s*:\s*undefined/);
   assert.match(conv, /id\('chat\.diagnostics\.context'\)/);
+  assert.doesNotMatch(conv, /tr\('untitled'\)/);
+
+  const mentionModelSrc = readFileSync(new URL('models/MentionMenuModel.ets', etsRoot), 'utf8');
+  assert.doesNotMatch(mentionModelSrc, /tr\('untitled'\)/);
+  assert.match(mentionModelSrc, /tr\('agent_untitled'\)/);
+  for (const loc of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const strJson = JSON.parse(readFileSync(new URL(`${loc}/element/string.json`, resRoot), 'utf8'));
+    assert.ok(strJson.string.some((e) => e.name === 'agent_untitled' && e.value.trim().length > 0), `${loc} missing agent_untitled`);
+  }
 });
 
 test('chat_advanced.json across base, en_US, zh_CN, ja_JP has exact 27 keys, matching placeholders, and zero collisions', () => {
