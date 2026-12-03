@@ -782,6 +782,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
 	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	if ix.CreatedAt.IsZero() && prepared != nil {
+		ix.CreatedAt = time.Now().UTC()
+	}
 	ix, seenTTL := applyOwnerCardDeadline(ix, time.Now().UTC())
 	if ix.ExpiresAt.IsZero() && !persistentOwnerProposal(ix) {
 		ix.ExpiresAt = time.Now().Add(s.notifyTimings().hookTimeout()).UTC()
@@ -971,12 +974,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 					old.prepared.outcome = approvalops.Outcome{Text: fmt.Sprintf("Newer approval %s replaced this proposal. Nothing changed; a decision on the fresh card is required.", ix.ID)}
 					old.prepared.result = proto.Resolution{Dismiss: true, Reason: "replaced"}
 					old.resolution = &old.prepared.result
-					if old.prepared.decisionTimer != nil {
-						old.prepared.decisionTimer.Stop()
-					}
-					if old.prepared.pauseTimer != nil {
-						old.prepared.pauseTimer.Stop()
-					}
+					stopPreparedTimersLocked(old.prepared)
 					break
 				}
 			}
