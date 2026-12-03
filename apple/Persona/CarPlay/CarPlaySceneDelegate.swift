@@ -33,9 +33,13 @@ import UIKit
 /// The CarPlay scene: launches straight into the voice conversation (Apple's voice-based conversation category).
 /// Instantiated by name from Info.plist (`$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate`), so keep the name.
 /// The call itself is `VoiceConversation(surface: .carPlay)` via `VoiceCalls` (#3789 / docs/assistant/voice.md 6.4).
+/// On iOS 26.4+ the root is the Overview's tab bar and the voice screen is pushed over it on connect (voice stays the
+/// launch modality); its ended state's Overview button goes back to the tab bar (docs/apple/carplay.md, "Overview").
 @MainActor
-final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
+final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate {
     private var controller: CPInterfaceController?
+    /// The Overview: the root template on iOS 26.4+.
+    private var overview: CarPlayOverviewScreen?
     /// The voice template on iOS 26.4+, kept to switch its states.
     private var voiceTemplate: CPVoiceControlTemplate?
     /// The reason the current voice template's ended state was built with.
@@ -61,7 +65,17 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         CarPlayVoicePresence.isConnected = true
         autoStart.arm()
         if #available(iOS 26.4, *) {
-            present(makeVoiceTemplate(endedReason: nil, initial: currentStateID), reason: nil)
+            interfaceController.delegate = self
+            let overview = makeOverview()
+            self.overview = overview
+            overview.refresh()
+            // The Overview underneath, the voice screen on top: voice is what the app opens on.
+            interfaceController.setRootTemplate(overview.tabBar, animated: false) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.controller === interfaceController, self.voiceTemplate == nil else { return }
+                    self.present(self.makeVoiceTemplate(endedReason: nil, initial: self.currentStateID), reason: nil)
+                }
+            }
             watchCall()
         } else {
             interfaceController.setRootTemplate(Self.infoTemplate(), animated: false, completion: nil)
@@ -77,6 +91,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         CarPlayVoiceSession.endFromBackground()
         CarPlayVoicePresence.isConnected = false
         CarPlayVoicePresence.isForeground = false
+        overview?.cancel()
+        overview = nil
         controller = nil
         voiceTemplate = nil
         builtReason = nil
@@ -99,7 +115,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         // template, so never before 26.4.
         guard #available(iOS 26.4, *) else { return }
         CarPlayVoicePresence.isForeground = true
-        if autoStart.takeOnBecomingActive(), !CarPlayVoiceSession.isRunning {
+        // Back on the Overview the driver chose to look at it: coming back to Persona does not open the microphone there.
+        if autoStart.takeOnBecomingActive(), !CarPlayVoiceSession.isRunning, voiceOnScreen || voiceTemplate == nil {
             startTask?.cancel()
             starting = true
             startTask = Task { await self.beginCall() }
@@ -152,11 +169,11 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     }
 
     /// Starts the shared engine and mirrors its phase on the template.
-    private func beginCall() async {
+    private func beginCall(about: String? = nil) async {
         starting = true
         startFailure = nil
         defer { if !Task.isCancelled { starting = false } }
-        if let failure = await CarPlayVoiceSession.start() {
+        if let failure = await CarPlayVoiceSession.start(about: about) {
             guard !Task.isCancelled else { return }
             startFailure = failure
         }
@@ -182,11 +199,26 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let reason = endedReasonNow
         let ends = currentStateID == "ended"
         guard controller != nil else { return }
-        if ends, reason != builtReason || voiceTemplate == nil {
-            present(makeVoiceTemplate(endedReason: reason, initial: "ended"), reason: reason)
+        if ends {
+            // Ended while the driver is on the Overview: it stays there.
+            guard voiceOnScreen || voiceTemplate == nil else { return }
+            if reason != builtReason || voiceTemplate == nil {
+                present(makeVoiceTemplate(endedReason: reason, initial: "ended"), reason: reason)
+            } else {
+                activateCurrentState()
+            }
+        } else if !voiceOnScreen {
+            // Apple: the voice screen is on screen while voice is active (Ask Persona, Talk, Siri from the Overview).
+            present(makeVoiceTemplate(endedReason: nil, initial: currentStateID), reason: nil)
         } else {
             activateCurrentState()
         }
+    }
+
+    /// The voice template is in the stack (it is always the top one there: nothing is pushed over it).
+    private var voiceOnScreen: Bool {
+        guard let voiceTemplate, let controller else { return false }
+        return controller.templates.contains { $0 === voiceTemplate }
     }
 
     private var endedReasonNow: String? {
@@ -234,20 +266,77 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         }
     }
 
-    /// Makes `template` the root. Until CarPlay says it is on screen, state changes wait; then the phase at that moment
-    /// is shown (it may have moved on while the template was being presented).
+    /// Pushes `template` over the Overview, in place of the voice template there. Until CarPlay says it is on screen,
+    /// state changes wait; then the phase at that moment is shown (it may have moved on while it was being presented).
     @available(iOS 26.4, *)
     private func present(_ template: CPVoiceControlTemplate, reason: String?) {
         guard let controller else { return }
+        let old = voiceOnScreen ? voiceTemplate : nil
         voiceTemplate = template
         builtReason = reason
         presented = false
-        controller.setRootTemplate(template, animated: false) { [weak self] _, _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.voiceTemplate === template else { return }
-                self.presented = true
-                self.activateCurrentState()
+        let push = {
+            controller.pushTemplate(template, animated: false) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.voiceTemplate === template else { return }
+                    self.presented = true
+                    self.activateCurrentState()
+                }
             }
+        }
+        // The one it replaces goes first; its going away is not the driver leaving (`voiceTemplate` is already the new one).
+        guard old != nil else { return push() }
+        controller.popTemplate(animated: false) { _, _ in
+            Task { @MainActor in push() }
+        }
+    }
+
+    // MARK: Overview
+
+    @available(iOS 26.4, *)
+    private func makeOverview() -> CarPlayOverviewScreen {
+        CarPlayOverviewScreen(push: { [weak self] template in
+            self?.controller?.pushTemplate(template, animated: true, completion: nil)
+        }, ask: { [weak self] row in
+            self?.ask(about: row)
+        })
+    }
+
+    /// Ask Persona on a row (or Talk, `row` nil): a new voice conversation about it, the voice screen pushed over the
+    /// row's detail (the third and last level the category allows).
+    @available(iOS 26.4, *)
+    private func ask(about row: CarPlayOverviewRow?) {
+        startTask?.cancel()
+        starting = true
+        startFailure = nil
+        showEndedOrCall()
+        startTask = Task { await self.beginCall(about: row?.ask) }
+    }
+
+    /// The ended state's Overview button: back to the tab bar.
+    private func showOverview() {
+        guard let controller else { return }
+        overview?.refresh()
+        controller.popToRootTemplate(animated: true, completion: nil)
+    }
+
+    // MARK: CPInterfaceControllerDelegate
+
+    func templateDidAppear(_ aTemplate: CPTemplate, animated: Bool) {
+        // The Overview's numbers are read when it comes into view (at most once a minute).
+        if aTemplate is CPListTemplate || aTemplate is CPTabBarTemplate { overview?.refresh() }
+    }
+
+    func templateDidDisappear(_ aTemplate: CPTemplate, animated: Bool) {
+        // Only the voice template on screen now: one popped to be replaced is no longer `voiceTemplate`.
+        guard let voice = aTemplate as? CPVoiceControlTemplate, voice === voiceTemplate else { return }
+        presented = false
+        // Off the screen by Back: Apple allows voice only while its screen is there.
+        if CarPlayVoiceSession.isRunning || starting {
+            startTask?.cancel()
+            startTask = nil
+            starting = false
+            CarPlayVoiceSession.endFromUser()
         }
     }
 
@@ -283,6 +372,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             delegate.startTask?.cancel()
             delegate.starting = true
             delegate.startTask = Task { await delegate.resumeCall() }
+        case .overview:
+            Self.activeDelegate?.showOverview()
         }
     }
 
