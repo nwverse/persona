@@ -2414,16 +2414,20 @@ A browser-local experiment outside the seen-tracking catalog: **Keep the sidebar
 sidebar's scroll (`holdSidebarScroll`) instead of revealing the same Agent in the Agents section; clicks in the Agents
 section always reveal. Off, nothing changes.
 
-Each entry must meet all three admission criteria.
+See [PRINCIPLES.md](../design/PRINCIPLES.md#reversible-rollout-for-existing-ui-interaction-changes) for which existing UI interaction changes require a reversible switch and which are exempt. Labs is the single source of truth for the **3-stage Labs lifecycle**:
 
-1. It trials a real feature to validate stability or usability, or lets the user try a new implementation of the same
-   capability alongside the stable one. The WebGL renderer is an example.
-2. The stable path remains the default during the trial. Switching back is lossless and requires no irreversible migration.
-3. A linked tracking issue defines how the trial will graduate or be removed. The issue stays open until that exit.
+1. **Stage 1 — Opt-in trial**: the trial validates stability or usability for a real feature, or lets the user try a new implementation of the same capability alongside the stable one (the WebGL renderer is an example). The stable path remains the default, opt-in is explicit, and switching back is lossless with no irreversible migration. A linked tracking issue defines how the trial will graduate or be removed and stays open until exit.
+2. **Stage 2 — Default flip**: flipping the default is announced in release notes and keeps a lossless opt-out in Labs for at least one stable published release. Explicit user opt-out remains distinct from unset (surviving partial updates), and both paths preserve mixed-version and saved-data compatibility.
+3. **Stage 3 — Graduation cleanup**: retiring the Labs switch and legacy path happens once the Stage 2 transition window completes, tracked by the linked issue.
 
 Put permanent switches for shipped optional modules such as Health, Voice chat and Meeting recordings in Settings ›
-General ("Modules" below). Put lasting preferences, including advanced or per-browser options, in their owning
-Settings category. Keep irreversible changes, internal debug controls and placeholder demos out of Labs.
+General ("Modules" below). Put lasting user preferences—including advanced or per-browser options—in their owning
+Settings category while keeping the original default. Native clients reuse applicable Settings rather than duplicating a
+Web Labs page for form. Keep irreversible changes, internal debug controls and placeholder demos out of Labs.
+
+Cross-client features or experiments that require multi-client alignment should be tracked in
+`spec/cross-client-tracking.yaml` (rendered to [docs/cross-client-tracking.md](../cross-client-tracking.md));
+single-client experiments do not need to be registered there.
 
 A registration pairs the source with optional Web `guidance`. Supply the experiment's localized `notes` and any
 `fields[id].notes` as ordered lists of `{ kind: "info" | "warning", text }`. Keep each note in one place and omit empty
