@@ -8,6 +8,8 @@ import (
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 )
 
+func replyVisibilityBool(value bool) *bool { return &value }
+
 func TestReplyVisibilitySearchMessagesFailClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -33,9 +35,10 @@ func TestReplyVisibilitySearchMessagesFailClosed(t *testing.T) {
 				`{"message_id":"om_visible","chat_id":"oc_visible_group","chat_name":"Visible Group","chat_type":"private","chat_mode":"group","content":{"text":"VISIBLE-BODY"}},` +
 				`{"message_id":"om_direct","chat_id":"oc_direct","chat_name":"DIRECT-TITLE","chat_type":"p2p","sender":{"name":"DIRECT-SENDER"},"content":{"text":"DIRECT-BODY"}},` +
 				`{"message_id":"om_unknown_type","chat_id":"oc_unknown_type","chat_name":"UNKNOWN-TYPE-TITLE","chat_type":"private","content":{"text":"UNKNOWN-TYPE-BODY"}},` +
+				`{"message_id":"om_conflict_group","chat_id":"oc_conflict_group","chat_type":"group","is_group":false,"content":{"text":"CONFLICT-GROUP-BODY"}},` +
 				`{"message_id":"om_unknown_owner","chat_name":"UNKNOWN-OWNER-TITLE","chat_type":"group","content":{"text":"UNKNOWN-OWNER-BODY"}}` +
 				`],"total":99}`,
-			blocked: []string{"oc_direct", "om_direct", "DIRECT-TITLE", "DIRECT-SENDER", "DIRECT-BODY", "oc_unknown_type", "om_unknown_type", "UNKNOWN-TYPE", "om_unknown_owner", "UNKNOWN-OWNER", `"total":99`},
+			blocked: []string{"oc_direct", "om_direct", "DIRECT-TITLE", "DIRECT-SENDER", "DIRECT-BODY", "oc_unknown_type", "om_unknown_type", "UNKNOWN-TYPE", "om_conflict_group", "CONFLICT-GROUP", "om_unknown_owner", "UNKNOWN-OWNER", `"total":99`},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,6 +72,7 @@ func TestReplyVisibilitySearchChatsFailClosed(t *testing.T) {
 		`{"chat_id":"oc_visible_group","name":"Visible Group","chat_type":"private","chat_mode":"group"},` +
 		`{"chat_id":"oc_excluded","name":"EXCLUDED-TITLE","description":"EXCLUDED-DESCRIPTION","owner_id":"EXCLUDED-OWNER","chat_type":"group"},` +
 		`{"chat_id":"oc_direct","name":"DIRECT-TITLE","chat_type":"p2p"},` +
+		`{"chat_id":"oc_conflict_group","name":"CONFLICT-GROUP-TITLE","chat_type":"group","is_group":false},` +
 		`{"name":"MISSING-OWNER-TITLE","description":"MISSING-OWNER-DESCRIPTION","chat_type":"group"},` +
 		`{"chat_id":"oc_unknown_type","name":"UNKNOWN-TYPE-TITLE","chat_type":"private"}` +
 		`],"total":99}`
@@ -79,7 +83,7 @@ func TestReplyVisibilitySearchChatsFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, blocked := range []string{"oc_excluded", "EXCLUDED-", "oc_direct", "DIRECT-", "MISSING-OWNER", "oc_unknown_type", "UNKNOWN-TYPE", `"total":99`} {
+	for _, blocked := range []string{"oc_excluded", "EXCLUDED-", "oc_direct", "DIRECT-", "CONFLICT-GROUP", "MISSING-OWNER", "oc_unknown_type", "UNKNOWN-TYPE", `"total":99`} {
 		if strings.Contains(out, blocked) {
 			t.Fatalf("filtered chats contain %q: %s", blocked, out)
 		}
@@ -123,16 +127,37 @@ func TestReplyVisibilitySearchCompatibilityAndMalformedResults(t *testing.T) {
 }
 
 func TestReplyVisibilityAtMeProjectionKeepsGroupMode(t *testing.T) {
-	page := adapter.ChatListFromMessages([]adapter.Message{{
-		ChatID: "oc_private_group", ChatName: "Visible Group", ChatType: "private", ChatMode: "group",
-	}}, 10)
-	if len(page.Chats) != 1 || page.Chats[0].ChatMode != "group" {
-		t.Fatalf("chat projection lost positive group metadata: %+v", page)
+	page := adapter.ChatListFromMessages([]adapter.Message{
+		{ChatID: "oc_private_group", ChatName: "Visible Group", ChatType: "private", ChatMode: "group", IsGroup: replyVisibilityBool(true)},
+		{ChatID: "oc_conflict_group", ChatName: "CONFLICT-GROUP", ChatType: "group", IsGroup: replyVisibilityBool(false)},
+	}, 10)
+	if len(page.Chats) != 2 || page.Chats[0].ChatMode != "group" || page.Chats[0].IsGroup == nil || !*page.Chats[0].IsGroup {
+		t.Fatalf("chat projection lost group metadata: %+v", page)
 	}
 	c := testConnector(t, "success")
 	setReplyVisibility(t, c, `{"inbox_exclude_direct_chats":true}`)
 	filtered := c.filterReplyChats(page)
-	if len(filtered.Chats) != 1 || filtered.Total != 1 {
-		t.Fatalf("verified private group was removed from at_me results: %+v", filtered)
+	if len(filtered.Chats) != 1 || filtered.Total != 1 || filtered.Chats[0].ChatID != "oc_private_group" {
+		t.Fatalf("at_me filtering did not reject conflicting metadata: %+v", filtered)
+	}
+}
+
+func TestReplyVisibilityUsesOnePolicySnapshotPerPage(t *testing.T) {
+	c := testConnector(t, "success")
+	setReplyVisibility(t, c, `{"inbox_exclude_chats":["oc_a"]}`)
+	policy := c.replyVisibilityPolicy()
+	page := adapter.MessagePage{Total: 3, Messages: []adapter.Message{
+		{MessageID: "om_b", ChatID: "oc_b", ChatType: "group", Content: json.RawMessage(`{"text":"B"}`)},
+		{MessageID: "om_a", ChatID: "oc_a", ChatType: "group", Content: json.RawMessage(`{"text":"A"}`)},
+		{MessageID: "om_c", ChatID: "oc_c", ChatType: "group", Content: json.RawMessage(`{"text":"C"}`)},
+	}}
+	setReplyVisibility(t, c, `{"inbox_exclude_chats":["oc_b"]}`)
+	current := filterReplyMessagesWithPolicy(page, policy)
+	if len(current.Messages) != 2 || current.Total != 2 || current.Messages[0].ChatID != "oc_b" || current.Messages[1].ChatID != "oc_c" {
+		t.Fatalf("one page mixed policy snapshots: %+v", current)
+	}
+	next := c.filterReplyMessages(page)
+	if len(next.Messages) != 2 || next.Total != 2 || next.Messages[0].ChatID != "oc_a" || next.Messages[1].ChatID != "oc_c" {
+		t.Fatalf("next page did not use the fresh policy: %+v", next)
 	}
 }

@@ -80,6 +80,7 @@ type Chat struct {
 	OwnerID       string `json:"owner_id,omitempty"`
 	ChatType      string `json:"chat_type,omitempty"`
 	ChatMode      string `json:"chat_mode,omitempty"`
+	IsGroup       *bool  `json:"is_group,omitempty"`
 	P2PTargetType string `json:"p2p_target_type,omitempty"`
 	P2PTargetID   string `json:"p2p_target_id,omitempty"`
 	External      bool   `json:"external,omitempty"`
@@ -129,6 +130,7 @@ type Message struct {
 	ChatName        string          `json:"chat_name,omitempty"`
 	ChatType        string          `json:"chat_type,omitempty"`
 	ChatMode        string          `json:"chat_mode,omitempty"`
+	IsGroup         *bool           `json:"is_group,omitempty"`
 	ChatPartner     json.RawMessage `json:"chat_partner,omitempty"`
 	Deleted         bool            `json:"deleted,omitempty"`
 	Updated         bool            `json:"updated,omitempty"`

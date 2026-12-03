@@ -97,6 +97,7 @@ func TestInboxVisibilityResultDirectAndMalformedRows(t *testing.T) {
 		`{"message_id":"om_direct","chat_id":"oc_direct","chat_type":"p2p","content":{"text":"DIRECT-BODY"}},` +
 		`{"message_id":"om_unknown_type","chat_id":"oc_unknown_type","chat_type":"private","content":{"text":"UNKNOWN-TYPE-BODY"}},` +
 		`{"message_id":"om_conflict","chat_id":"oc_conflict","chat_type":"p2p","is_group":true,"content":{"text":"CONFLICT-BODY"}},` +
+		`{"message_id":"om_conflict_group","chat_id":"oc_conflict_group","chat_type":"group","is_group":false,"content":{"text":"CONFLICT-GROUP-BODY"}},` +
 		`{"message_id":7,"chat_id":"oc_bad_shape","content":{"text":"BAD-SHAPE-BODY"}},` +
 		`{"chat_id":"oc_missing_message_id","chat_type":"group","content":{"text":"VISIBLE-WITHOUT-ID"}}` +
 		`],"total":60}`
@@ -106,7 +107,7 @@ func TestInboxVisibilityResultDirectAndMalformedRows(t *testing.T) {
 	if res.IsError || !strings.Contains(text, "VISIBLE-GROUP") || !strings.Contains(text, "VISIBLE-WITHOUT-ID") {
 		t.Fatalf("valid rows did not survive malformed siblings: %+v", res)
 	}
-	for _, blocked := range []string{"DIRECT-BODY", "UNKNOWN-TYPE-BODY", "CONFLICT-BODY", "BAD-SHAPE-BODY", "oc_bad_shape", `"total":60`} {
+	for _, blocked := range []string{"DIRECT-BODY", "UNKNOWN-TYPE-BODY", "CONFLICT-BODY", "CONFLICT-GROUP-BODY", "BAD-SHAPE-BODY", "oc_bad_shape", `"total":60`} {
 		if strings.Contains(text, blocked) {
 			t.Fatalf("direct/malformed result contains %q: %s", blocked, text)
 		}

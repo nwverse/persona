@@ -20,7 +20,8 @@ func (s *Service) inboxVisibilityToolResult(ctx context.Context, machine, sessio
 		return result
 	}
 	source, kind, _, known := s.inboxVisibilityTool(name)
-	if !known || kind != "search" && kind != "chats" {
+	if known && kind != "search" && kind != "chats" ||
+		!known && !strings.HasSuffix(name, "_search") && !strings.HasSuffix(name, "_chats") {
 		return result
 	}
 	denied := func() proto.ToolResult {
@@ -31,7 +32,15 @@ func (s *Service) inboxVisibilityToolResult(ctx context.Context, machine, sessio
 		return denied()
 	}
 	cfg := fullCfg.Visibility
-	if cfg == nil || !cfg.DirectChats && len(cfg.Chats) == 0 || !inboxVisibilitySource(cfg, source) {
+	if cfg == nil || !cfg.DirectChats && len(cfg.Chats) == 0 {
+		return result
+	}
+	// A provider can disappear or restart while its call is in flight. If that makes the source unresolvable, no
+	// remaining check can prove a global result is outside every active boundary.
+	if !known {
+		return denied()
+	}
+	if !inboxVisibilitySource(cfg, source) {
 		return result
 	}
 	resultKind := kind
