@@ -409,6 +409,28 @@ func (d *DB) ApplyAssistantConversationTopicUserPatch(ctx context.Context, key A
 		return nil, err
 	}
 	result = assistantConversationTopicTransaction(ctx, d, key, expected, func(ctx context.Context, tx pgx.Tx, current *AssistantConversationTopicBoardRow) error {
+		// The cap counts live rows only, so a board may hold 30 live topics plus tombstones. A restore is the one
+		// patch that turns a tombstone into a live row and therefore is a capacity event; an ordinary PATCH of an
+		// already-live row carries DeletedAt == nil too, but the live count already includes it. Read the old mark
+		// inside this transaction so the guard fires only on a real tombstone->live transition.
+		var oldDeletedAt *time.Time
+		if err := tx.QueryRow(ctx, `SELECT deleted_at FROM assistant_conversation_topics
+			WHERE logical_conversation_id=$1 AND id=$2`, key.LogicalConversationID, topic.ID).Scan(&oldDeletedAt); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrAssistantConversationTopicNotFound
+			}
+			return err
+		}
+		if topic.DeletedAt == nil && oldDeletedAt != nil {
+			var live int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM assistant_conversation_topics
+				WHERE logical_conversation_id=$1 AND deleted_at IS NULL`, key.LogicalConversationID).Scan(&live); err != nil {
+				return err
+			}
+			if live >= AssistantConversationTopicsMost {
+				return ErrAssistantConversationTopicLimit
+			}
+		}
 		tag, err := tx.Exec(ctx, `UPDATE assistant_conversation_topics SET title=$3,status=$4,resolution=$5,todo_id=$6,
 			target_conversation_id=$7,source_item_id=$8,user_override=true,deleted_at=$9,updated_at=$10
 			WHERE logical_conversation_id=$1 AND id=$2`, key.LogicalConversationID, topic.ID, topic.Title, topic.Status,

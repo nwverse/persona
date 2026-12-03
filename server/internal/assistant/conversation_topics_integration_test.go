@@ -1393,3 +1393,136 @@ func TestConversationTopicsLongConversationColdStartUsesRecentWindow(t *testing.
 		t.Fatalf("first model material seq = %d, want %d", sentInput.New[0].Seq, wantStart+1)
 	}
 }
+
+// TestConversationTopicsRestoreAtCapIsRejected locks the HTTP contract for the restore-cap guard: with 30 live
+// topics plus a tombstone, PATCH deleted:false on the tombstone is refused with the same 409
+// conversation_topics_limit mapping as the add path, the board and tombstone are unchanged, and an ordinary
+// PATCH of an already-live topic at the cap still succeeds.
+func TestConversationTopicsRestoreAtCapIsRejected(t *testing.T) {
+	s, _, d, _, _ := conversationTopicIntegrationFixture(t)
+	ctx := t.Context()
+	now := conversationTopicTestAt
+
+	resolved, err := s.resolveConversationTopics(ctx, "server", "side-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a full 30-live board of automatic topics.
+	seedTopics := make([]db.AssistantConversationTopicRow, db.AssistantConversationTopicsMost)
+	for i := range seedTopics {
+		seedTopics[i] = db.AssistantConversationTopicRow{
+			LogicalConversationID: resolved.key.LogicalConversationID,
+			ID:                    fmt.Sprintf("seed-%02d", i),
+			Title:                 fmt.Sprintf("Seed topic %02d", i),
+			Status:                "needs_action",
+			SourceItemID:          "item-1",
+			UpdatedAt:             now.Add(time.Duration(i) * time.Second),
+		}
+	}
+	seedBoard := db.AssistantConversationTopicBoardRow{
+		LogicalConversationID: resolved.key.LogicalConversationID,
+		MachineID:             resolved.key.MachineID,
+		Space:                 resolved.key.Space,
+		Goal:                  "Track long conversation",
+		CoveredThroughItemID:  "item-1",
+		CoveredThroughSeq:     1,
+		History:               resolved.logical.History,
+		Epoch:                 resolved.logical.Epoch,
+		ProjectionVersion:     resolved.logical.ProjectionVersion,
+		Freshness:             "fresh",
+		UpdatedAt:             now,
+	}
+	snap, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, resolved.key, 0, seedBoard, seedTopics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionAtSeed := snap.Board.Version
+
+	// Owner deletes seed-01: 29 live plus one tombstone; the delete PATCH is the normal owner path.
+	if w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/seed-01",
+		fmt.Sprintf(`{"expected_version":%d,"deleted":true}`, versionAtSeed)); w.Code != http.StatusOK {
+		t.Fatalf("owner delete seed-01: %d %s", w.Code, w.Body)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionAfterDelete := snap.Board.Version
+
+	// An owner add refills the freed slot: 30 live again, seed-01 still a tombstone.
+	if w := conversationTopicHTTP(t, s, http.MethodPost, "/api/v1/assistant/conversations/side-chat/topics/items",
+		fmt.Sprintf(`{"expected_version":%d,"id":"owner-refill","title":"Owner refill","status":"needs_action"}`, versionAfterDelete)); w.Code != http.StatusOK {
+		t.Fatalf("owner refill add: %d %s", w.Code, w.Body)
+	}
+	snap, err = d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Board.Version != versionAfterDelete+1 {
+		t.Fatalf("refill add version = %d, want %d", snap.Board.Version, versionAfterDelete+1)
+	}
+	versionAtCap := snap.Board.Version
+	liveAtCap := 0
+	for _, row := range snap.Topics {
+		if row.DeletedAt == nil {
+			liveAtCap++
+		}
+	}
+	if liveAtCap != db.AssistantConversationTopicsMost {
+		t.Fatalf("fixture live count = %d, want %d", liveAtCap, db.AssistantConversationTopicsMost)
+	}
+
+	// Restoring the tombstone at the cap must be refused with the established limit mapping (409 + code).
+	w := conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/seed-01",
+		fmt.Sprintf(`{"expected_version":%d,"deleted":false}`, versionAtCap))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "conversation_topics_limit") {
+		t.Fatalf("restore at cap = %d %s, want 409 conversation_topics_limit", w.Code, w.Body)
+	}
+
+	// The refusal wrote nothing: version unchanged, seed-01 stays a tombstone, board still has 30 live.
+	after, err := d.AssistantConversationTopics(ctx, resolved.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Board.Version != versionAtCap {
+		t.Fatalf("refused restore changed version %d -> %d", versionAtCap, after.Board.Version)
+	}
+	byID := map[string]db.AssistantConversationTopicRow{}
+	liveAfter := 0
+	for _, row := range after.Topics {
+		byID[row.ID] = row
+		if row.DeletedAt == nil {
+			liveAfter++
+		}
+	}
+	if liveAfter != db.AssistantConversationTopicsMost {
+		t.Fatalf("after refused restore live=%d, want %d", liveAfter, db.AssistantConversationTopicsMost)
+	}
+	if byID["seed-01"].DeletedAt == nil {
+		t.Fatal("refused restore revived seed-01")
+	}
+
+	// An ordinary title PATCH of an already-live topic at the cap is not a restore and must succeed.
+	w = conversationTopicHTTP(t, s, http.MethodPatch, "/api/v1/assistant/conversations/side-chat/topics/items/seed-02",
+		fmt.Sprintf(`{"expected_version":%d,"title":"Seed 02 edited at cap"}`, versionAtCap))
+	if w.Code != http.StatusOK {
+		t.Fatalf("ordinary patch of live seed-02 at cap: %d %s", w.Code, w.Body)
+	}
+	var read assistantwire.ConversationTopicsRead
+	if err := json.Unmarshal(w.Body.Bytes(), &read); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, topic := range read.Board.Topics {
+		if topic.ID == "seed-02" {
+			found = true
+			if topic.Title != "Seed 02 edited at cap" {
+				t.Fatalf("live edit title = %q", topic.Title)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("seed-02 missing from patch response: %+v", read.Board.Topics)
+	}
+}

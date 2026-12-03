@@ -374,3 +374,185 @@ func TestAssistantConversationTopicsRealPostgresTombstonesAndAutomaticPrune(t *t
 		t.Fatalf("tombstone row altered or removed: %+v", gotByID["topic-01"])
 	}
 }
+
+// TestAssistantConversationTopicsRealPostgresRestoreCap locks the restore path to the same live-only cap as
+// UserAdd and the automatic apply: at 30 live topics a tombstone->live restore is refused, while an ordinary
+// edit of an already-live topic and a restore below the cap still succeed.
+func TestAssistantConversationTopicsRealPostgresRestoreCap(t *testing.T) {
+	d, ctx := openConversationTopicDB(t), context.Background()
+	key := conversationTopicTestKey()
+
+	// Seed 30 live automatic topics.
+	topics := make([]AssistantConversationTopicRow, AssistantConversationTopicsMost)
+	for i := range topics {
+		topics[i] = conversationTopicTestTopic(fmt.Sprintf("topic-%02d", i))
+		topics[i].UpdatedAt = conversationTopicDBAt.Add(time.Duration(i) * time.Second)
+	}
+	snap, err := d.ApplyAssistantConversationTopicsAutomatic(ctx, key, 0,
+		conversationTopicTestBoard(1, "item-1", "fresh"), topics)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner overrides topic-00 and tombstones topic-01/topic-02 (28 live + 2 tombstones).
+	override := snap.Topics[0]
+	override.Title = "Owner pinned"
+	override.Status = "resolved"
+	override.Resolution = "Decided by owner."
+	override.UpdatedAt = conversationTopicDBAt.Add(time.Minute)
+	snap, err = d.ApplyAssistantConversationTopicUserPatch(ctx, key, snap.Board.Version, override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, idx := range []int{1, 2} {
+		del := snap.Topics[idx]
+		delAt := conversationTopicDBAt.Add(2 * time.Minute)
+		del.DeletedAt = &delAt
+		del.UpdatedAt = delAt
+		snap, err = d.ApplyAssistantConversationTopicUserPatch(ctx, key, snap.Board.Version, del)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Automatic refill fills the two freed slots: 30 live plus the two tombstones.
+	board := snap.Board
+	board.CoveredThroughItemID = "item-2"
+	board.CoveredThroughSeq = 2
+	board.UpdatedAt = conversationTopicDBAt.Add(3 * time.Minute)
+	snap, err = d.ApplyAssistantConversationTopicsAutomatic(ctx, key, snap.Board.Version, board,
+		[]AssistantConversationTopicRow{conversationTopicTestTopic("topic-new-1"), conversationTopicTestTopic("topic-new-2")})
+	if err != nil {
+		t.Fatalf("refill after owner deletes: %v", err)
+	}
+	liveCount := 0
+	for _, row := range snap.Topics {
+		if row.DeletedAt == nil {
+			liveCount++
+		}
+	}
+	if liveCount != AssistantConversationTopicsMost {
+		t.Fatalf("seed matrix live=%d, want %d", liveCount, AssistantConversationTopicsMost)
+	}
+	versionAtCap := snap.Board.Version
+
+	// Restoring a tombstone at the cap is a capacity event and must be refused with the limit sentinel.
+	var tombstone AssistantConversationTopicRow
+	for _, row := range snap.Topics {
+		if row.ID == "topic-01" {
+			tombstone = row
+		}
+	}
+	if tombstone.ID == "" || tombstone.DeletedAt == nil {
+		t.Fatalf("topic-01 tombstone missing: %+v", tombstone)
+	}
+	restoreAt := conversationTopicDBAt.Add(4 * time.Minute)
+	tombstone.DeletedAt = nil
+	tombstone.UpdatedAt = restoreAt
+	if _, err := d.ApplyAssistantConversationTopicUserPatch(ctx, key, versionAtCap, tombstone); !errors.Is(err, ErrAssistantConversationTopicLimit) {
+		t.Fatalf("restore at cap = %v, want ErrAssistantConversationTopicLimit", err)
+	}
+
+	// The refused transaction rolled back: version unchanged, still 30 live, both tombstones remain deleted.
+	after, err := d.AssistantConversationTopics(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Board.Version != versionAtCap {
+		t.Fatalf("refused restore bumped board version %d -> %d", versionAtCap, after.Board.Version)
+	}
+	byID := map[string]AssistantConversationTopicRow{}
+	liveCount = 0
+	for _, row := range after.Topics {
+		byID[row.ID] = row
+		if row.DeletedAt == nil {
+			liveCount++
+		}
+	}
+	if liveCount != AssistantConversationTopicsMost {
+		t.Fatalf("after refused restore live=%d, want %d", liveCount, AssistantConversationTopicsMost)
+	}
+	if byID["topic-01"].DeletedAt == nil {
+		t.Fatal("refused restore revived tombstone topic-01")
+	}
+	if byID["topic-02"].DeletedAt == nil {
+		t.Fatal("the other tombstone topic-02 was lost")
+	}
+
+	// An ordinary PATCH of an already-live topic at the cap is not a restore and must succeed.
+	liveTopic := byID["topic-03"]
+	liveTopic.Title = "Edited while the board is full"
+	liveTopic.UpdatedAt = conversationTopicDBAt.Add(5 * time.Minute)
+	edited, err := d.ApplyAssistantConversationTopicUserPatch(ctx, key, after.Board.Version, liveTopic)
+	if err != nil {
+		t.Fatalf("ordinary patch of a live topic at cap failed: %v", err)
+	}
+	if edited.Board.Version != versionAtCap+1 || edited.Topics == nil {
+		t.Fatalf("live patch snapshot version=%d, want %d", edited.Board.Version, versionAtCap+1)
+	}
+	var editedRow *AssistantConversationTopicRow
+	for i := range edited.Topics {
+		if edited.Topics[i].ID == "topic-03" {
+			editedRow = &edited.Topics[i]
+		}
+	}
+	if editedRow == nil || editedRow.Title != "Edited while the board is full" || editedRow.DeletedAt != nil {
+		t.Fatalf("live topic edit not persisted: %+v", editedRow)
+	}
+
+	// Below the cap a restore succeeds: delete one live row (29 live), then restore that tombstone.
+	deleted := edited.Topics
+	var victim AssistantConversationTopicRow
+	for _, row := range deleted {
+		if row.ID == "topic-04" {
+			victim = row
+		}
+	}
+	deleteAt := conversationTopicDBAt.Add(6 * time.Minute)
+	victim.DeletedAt = &deleteAt
+	victim.UpdatedAt = deleteAt
+	afterDelete, err := d.ApplyAssistantConversationTopicUserPatch(ctx, key, edited.Board.Version, victim)
+	if err != nil {
+		t.Fatalf("delete to free a slot failed: %v", err)
+	}
+	liveAfterDelete := 0
+	for _, row := range afterDelete.Topics {
+		if row.DeletedAt == nil {
+			liveAfterDelete++
+		}
+	}
+	if liveAfterDelete != AssistantConversationTopicsMost-1 {
+		t.Fatalf("after delete live=%d, want %d", liveAfterDelete, AssistantConversationTopicsMost-1)
+	}
+	var restoring AssistantConversationTopicRow
+	for _, row := range afterDelete.Topics {
+		if row.ID == "topic-04" {
+			restoring = row
+		}
+	}
+	restoreBelowCapAt := conversationTopicDBAt.Add(7 * time.Minute)
+	restoring.DeletedAt = nil
+	restoring.UpdatedAt = restoreBelowCapAt
+	restored, err := d.ApplyAssistantConversationTopicUserPatch(ctx, key, afterDelete.Board.Version, restoring)
+	if err != nil {
+		t.Fatalf("restore below cap failed: %v", err)
+	}
+	liveAfterRestore := 0
+	for _, row := range restored.Topics {
+		if row.DeletedAt == nil {
+			liveAfterRestore++
+		}
+	}
+	if liveAfterRestore != AssistantConversationTopicsMost {
+		t.Fatalf("after below-cap restore live=%d, want %d", liveAfterRestore, AssistantConversationTopicsMost)
+	}
+	var restoredRow *AssistantConversationTopicRow
+	for i := range restored.Topics {
+		if restored.Topics[i].ID == "topic-04" {
+			restoredRow = &restored.Topics[i]
+		}
+	}
+	if restoredRow == nil || restoredRow.DeletedAt != nil {
+		t.Fatalf("below-cap restore did not bring topic-04 back live: %+v", restoredRow)
+	}
+}
