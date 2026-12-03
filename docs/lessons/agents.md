@@ -1600,6 +1600,16 @@ hashing. Share one export snapshot within a poll, and reuse wake detection while
 exports priority within the parsed-history weight limit so the session inventory cannot evict them on each refresh.
 Keep the periodic prefix verification and recheck the export when the watchdog expires.
 
+## An Antigravity list without transcript rereads still reread its small files
+
+With transcripts reused, every session list still read agy's `settings.json` once per session, its
+`cache/conversation_metadata.json`, each conversation's Persona markers and the conversation folder list. Key each
+small file by its stat (device, inode, size, modification and change times) and keep a value only once those times are
+a second old, as transcript versions do: a rewrite within the clock's granularity can keep them all. A watched poll keyed
+on the whole summary database rereads every watched conversation whenever any conversation changes; key it on the
+conversation's own summary row and completion marker. In tests, count every read under agy's data directory, not only
+transcript reads.
+
 ## Antigravity model directories and ACP acknowledgements (#3716)
 
 Native model availability changes independently of Persona releases. Discover the authenticated CLI catalog and use its

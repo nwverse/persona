@@ -170,7 +170,9 @@ func TestDistBudget(t *testing.T) {
 	// Antigravity subagent receipt tracking, report activity and stalled-worker recovery bring the total to 371,600 B (#21208).
 	// Targeted native quota refresh and readback status (#19387) add 203 B over main.
 	// Reusing active transcript snapshots and their projections under the parsed-history limit adds 1,357 B (#21350).
-	const budget = 373_160
+	// Main then measured 381,860 B (2026-12-03). Rereading the small files a session list reads only after they change,
+	// and keying a watched poll on its own conversation, add 566 B (382,426 B).
+	const budget = 382_426
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
