@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +34,11 @@ func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.Works
 	matched := rows[:0]
 	filtered := todoProjection{repos: p.repos}
 	for i, row := range rows {
-		applyWorkspaceTerminalSection(&row, p.tasks[i].summary.Phase)
+		task := p.tasks[i]
+		if !task.listed {
+			continue
+		}
+		applyWorkspaceTerminalSection(&row, task.summary.Phase)
 		if !workspaceBoardMatches(row, p.repos[row.ID], p.facts[i].Sessions, now, query) {
 			continue
 		}
@@ -66,9 +69,6 @@ func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTask
 }
 
 func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
-	if !workspaceHasTaskWork(row.Todo, len(repos) > 0) {
-		return false
-	}
 	if query.Direction != "" && row.EffectiveDirectionID != string(query.Direction) {
 		return false
 	}
@@ -82,11 +82,6 @@ func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, se
 	}
 	section, _ := classifyBoardSection(row)
 	return isBoardOpenSection(section) && workspaceBoardProgressAt(row.Todo, sessions).Before(now.Add(-query.StaleAfter))
-}
-
-func workspaceHasTaskWork(t Todo, hasRepoLinks bool) bool {
-	// Historical tasks can have a personal checklist label and still carry execution work.
-	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todoHasTaskWork(t, hasRepoLinks)
 }
 
 // The progress board measures time since a report or visible Agent activity. Renaming a task does not refresh it.
