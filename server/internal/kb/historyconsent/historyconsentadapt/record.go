@@ -13,16 +13,17 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // historyDir is the history directory under a knowledge base data directory.
 func historyDir(data string) string { return filepath.Join(data, "history") }
 
 // safeID turns a source id into a file name, exactly as kb.SafeID does for the plan file name.
-var unsafeID = regexp.MustCompile(`[^\p{L}\p{N}._@+-]+`)
+var unsafeID = lazyre.New(`[^\p{L}\p{N}._@+-]+`)
 
 func safeID(s string) string {
 	s = unsafeID.ReplaceAllString(s, "_")
