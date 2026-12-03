@@ -232,9 +232,14 @@ so no two write the same files at once:
 
 - **archive**: steps 1–5 below except knowledge points and minutes, one after another in the order given (the project rewrites see
   what the same run's compression made due): sources, compression, project rewrites, recordings' summaries and retention, duplicate
-  projects and Moments links, item tagging, pruning. It writes chats, projects, people, recordings' summaries and items.
+  projects and Moments links, item tagging, pruning. It writes chats, projects, people, recordings' summaries and items. The
+  sources are read at every run. Compression, project rewrites and finishing projects look at every chat or project, so they run
+  at most once a minute (`kbScanEvery`, #21952). They run again sooner only when the last run stopped at its cap with work left.
+  A kick comes with every message a connector delivers, and on a large archive one such pass read tens of thousands of files.
+  New messages are archived at once; a chat's summary, a project's rewrite or its finished state may come up to a minute later.
 - **topics**: knowledge points (step 3b), two distill calls then two merges, two at a time (topics and their sources' marks, under
-  the store's topic lock, a merge applied only while its topic is as it was asked about).
+  the store's topic lock, a merge applied only while its topic is as it was asked about). Like the archive lane's scans, at most
+  once a minute, sooner while a step used all its calls: finding what to distill reads every chat's and project's files.
 - **minutes**: meeting minutes from recordings ([meeting-minutes.md](meeting-minutes.md)), whose calls can take many minutes.
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
