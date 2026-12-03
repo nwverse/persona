@@ -3,6 +3,7 @@ package larksync
 import (
 	"context"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -242,6 +243,16 @@ func (r *run) readWiki(ctx context.Context) error {
 		}
 		tok = data.PageToken
 	}
+	// Walk spaces that have not completed a full walk yet first, then oldest-cursor spaces first (stable on ties),
+	// so partial runs rotate across every private space instead of re-walking the first spaces on every run.
+	sort.SliceStable(spaces, func(i, j int) bool {
+		ri, rj := larksyncwire.ResWiki+":"+spaces[i], larksyncwire.ResWiki+":"+spaces[j]
+		fi, fj := r.cursors[ri+fullSuffix] != "", r.cursors[rj+fullSuffix] != ""
+		if fi != fj {
+			return !fi
+		}
+		return parseUnix(r.cursors[ri]) < parseUnix(r.cursors[rj])
+	})
 	for _, space := range spaces {
 		if r.overBudget() {
 			r.partial = true
