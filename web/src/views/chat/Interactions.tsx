@@ -18,7 +18,7 @@ import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
-import { answerBlock, sessionTitle } from "../../lib/format";
+import { answerBlock } from "../../lib/format";
 import { modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
 import { interactionAsk } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -38,6 +38,9 @@ import { ScrollFold } from "./fold-scroll";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
 import { cardState, requestRoute } from "../../lib/card-focus";
+import { useDirectionName } from "../../lib/direction-names";
+import { displayInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
+import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
@@ -798,7 +801,16 @@ function BashPermissionCard({ ix: card }: { ix: Interaction }) {
   const ix = original ?? card;
   const host = useContext(ApprovalHostChat);
   const child = useChildRow(ix.machine_id, ix.session_id);
-  const session = useStore(() => getSession(ix.machine_id, ix.session_id)) ?? child;
+  const session = useStore((s) => {
+    const matched = (s.sessions[ix.machine_id] ?? []).find((x) => x.session_id === ix.session_id && sameManager(x.manager, ix.manager))
+      ?? (s.assistant && sameManager(s.assistant.manager, ix.manager)
+        ? s.assistant.conversations.find((c) => c.machine_id === ix.machine_id && c.session_id === ix.session_id)
+        : undefined)
+      ?? s.sessionSummaries.find((x) => x.machine_id === ix.machine_id && x.session_id === ix.session_id && sameManager(x.manager, ix.manager));
+    if (matched) return matched;
+    const fallback = getSession(ix.machine_id, ix.session_id);
+    return fallback && sameManager(fallback.manager, ix.manager) ? fallback : undefined;
+  }) ?? (child && sameManager(child.manager, ix.manager) ? child : undefined);
   const machine = useStore((s) => s.machines.find((m) => m.id === ix.machine_id)?.name);
   const home = requestRoute(ix);
   const to = useStore((s) => {
@@ -809,19 +821,23 @@ function BashPermissionCard({ ix: card }: { ix: Interaction }) {
     if (route.name === "session") return { ...route, view: "chat" } as const;
     return route.name === "persona" && s.assistant?.machine_id !== home.mid ? { ...route, mid: home.mid } : route;
   });
+  const directionName = useDirectionName(ix.session_id);
+  const fallbackTitle = useStore((s) => resolveInteractionFallbackTitle(ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName, session,
+  }));
   const reported = session && sessionAgent(session);
   const engine = ix.agent?.trim() || reported?.agent;
   const label = ix.agent_label?.trim() || reported?.label;
   const agent = session?.agent_name?.trim() || (engine ? agentName(engine, label) : label);
   const origin = [agent, machine].filter(Boolean).join(" · ") || ix.machine_id;
-  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : t("lib-format.untitled_session"));
+  const title = displayInteractionTitle(ix, fallbackTitle, t("lib-format.untitled_session"));
   const sameChat = host?.mid === ix.machine_id && host?.sid === ix.session_id;
   const childLabel = permissionFrom(ix);
   const sessionLabel = [title, childLabel].filter(Boolean).join(" · ");
   const sourceLabel = sameChat || ix.folded_under ? childLabel
     : origin ? t("chat-interactions.bash_source", { origin, session: sessionLabel }) : sessionLabel;
   const sourceHref = to && href(to);
-  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : card.session_title} sourceHref={sourceHref} onOpenSource={to && (() => {
+  return <PermissionCard ix={card} sourceLabel={original ? sourceLabel : displayInteractionTitle(card, fallbackTitle)} sourceHref={sourceHref} onOpenSource={to && (() => {
     const samePage = sourceHref === location.pathname + location.search;
     navigate(to, samePage, { ...(samePage ? history.state : null), ...cardState(ix.id) });
   })} />;
@@ -1459,11 +1475,15 @@ function FoldRow({ label, detail, onClick }: { label: string; detail: string; on
  *  Mounted only right after an answer here: the cards of other chats coming and going redraw this, not the chat. */
 function NextWaitingRow({ mid, sid }: { mid: string; sid: string }) {
   const next = useStore((s) => nextWaiting(s.interactions, mid, sid));
-  const session = useStore((s) => (next ? (s.sessions[next.ix.machine_id] ?? []).find((x) => x.session_id === next.ix.session_id) : undefined));
+  const session = useStore((s) => (next ? (s.sessions[next.ix.machine_id] ?? []).find((x) => x.session_id === next.ix.session_id && sameManager(x.manager, next.ix.manager)) : undefined));
+  const directionName = useDirectionName(next?.ix.session_id ?? "");
+  const fallbackTitle = useStore((s) => (next ? resolveInteractionFallbackTitle(next.ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName, session,
+  }) : ""));
   if (!next) return null;
   const { ix, count } = next;
   // named as "Overview"'s "Needs you" row names it, worded as the folded cards' line (cardLine)
-  const title = ix.session_title?.trim() || (session ? sessionTitle(session) : ix.cwd || t("home.session"));
+  const title = displayInteractionTitle(ix, fallbackTitle, t("home.session"));
   const ask = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
   const to: Route = { name: "session", mid: ix.machine_id, sid: ix.session_id };
   return (
