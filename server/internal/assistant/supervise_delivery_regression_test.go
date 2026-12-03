@@ -140,6 +140,16 @@ func TestMissingDeliverySourceAcknowledgmentAcrossRestart(t *testing.T) {
 					t.Fatalf("ACK did not clear legacy reservation: %+v %v", history, err)
 				}
 			}
+			if acknowledged {
+				other := superviseSignal{Todo: e.ID, Kind: sigReport, Report: upReportBlocked, Key: "ci-error", At: now, Detail: "CI still failing"}
+				s.signal(other)
+				otherEntry := prompts.SuperviseEntry{ID: e.ID, Kind: sigReport, Last: other.Detail}
+				if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{otherEntry}, []superviseSignal{other}, now.Add(time.Minute)); err != nil || len(out) != 1 {
+					t.Fatalf("unrelated error: %v %v", out, err)
+				}
+				s.ackSupervisePending([]superviseSignal{other})
+				e.Last = "An unrelated later Agent update"
+			}
 			simulateSupervisionRestart(t, s)
 			// Another watch recreates the same source; without ACK it remains a real retry.
 			s.signal(g)
@@ -211,6 +221,110 @@ func TestReportingAssociationNoticeRecheckedBeforeDrain(t *testing.T) {
 			}
 			if n := s.queuedFor(task.Origin); n != 0 {
 				t.Fatalf("association notice left queued: %d", n)
+			}
+		})
+	}
+}
+
+func TestResolvedDeliveryConditionsDoNotConsumeOtherReports(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(map[bool]string{false: "association first", true: "other errors first"}[reverse], func(t *testing.T) {
+			s, f, task := newSupervisedService(t)
+			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+			now := time.Now()
+			association := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportBlocked, Key: "rejected-association", At: now, DeliveryAssociationPR: artifactPR, Detail: "Obsolete association repair"}
+			missing := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportBlocked, Key: "missing-delivery-pr:review", At: now.Add(time.Millisecond), Detail: "Obsolete missing PR"}
+			other := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportBlocked, Key: "other-errors", At: now.Add(2 * time.Millisecond), Detail: "CI failed; permission denied; explicit recheck time required"}
+			signals := []superviseSignal{association, missing, other}
+			if reverse {
+				signals = []superviseSignal{other, missing, association}
+			}
+			for _, g := range signals {
+				s.signal(g)
+			}
+			s.supervise.mu.Lock()
+			pending := 0
+			for _, g := range s.supervise.pending {
+				if g.Todo == task.ID && g.Kind == sigReport {
+					pending++
+				}
+			}
+			s.supervise.mu.Unlock()
+			if pending != 3 {
+				t.Fatalf("conditional and unrelated facts joined into %d slots", pending)
+			}
+			s.todos.mu.Lock()
+			s.todos.todos[task.ID].PRURL = artifactPR
+			s.todos.mu.Unlock()
+			s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
+			s.sendDigest(t.Context())
+			notice := strings.Join(f.noticesTo("conv1"), "\n")
+			if !strings.Contains(notice, other.Detail) || strings.Contains(notice, "Obsolete") {
+				t.Fatalf("mixed report withdrawal: %s", notice)
+			}
+		})
+	}
+}
+
+func TestLegacyMissingDeliveryPendingRestoresSourceSlot(t *testing.T) {
+	st := &memStore{}
+	s, _ := newQuietServiceOn(t, st)
+	g := superviseSignal{Todo: "todo_legacy", Kind: sigReport, Report: upReportBlocked, Key: "missing-delivery-pr:review", At: time.Now(), Detail: "No delivery PR"}
+	oldID := g.Todo + "|" + g.Kind + ":" + g.Report
+	if oldID == g.id() {
+		t.Fatal("source still shares the generic report slot")
+	}
+	if err := st.PutSetting(t.Context(), relayKey, relayState{SupervisePending: map[string]superviseSignal{oldID: g}}); err != nil {
+		t.Fatal(err)
+	}
+	s.relays.mu.Lock()
+	s.relays.loaded = false
+	s.relays.mu.Unlock()
+	s.supervise.mu.Lock()
+	s.supervise.pendingLoaded = false
+	s.supervise.pending = nil
+	s.supervise.mu.Unlock()
+	s.restoreSupervisePending(t.Context())
+	s.supervise.mu.Lock()
+	restored := s.supervise.pending[g.id()]
+	_, legacy := s.supervise.pending[oldID]
+	s.supervise.mu.Unlock()
+	if restored.Key != g.Key || legacy {
+		t.Fatalf("legacy source not restored: %+v legacy=%v", restored, legacy)
+	}
+	s.ackSupervisePending([]superviseSignal{g})
+	if pending := storedSupervisePending(t, s); len(pending) != 0 {
+		t.Fatalf("legacy outbox not acknowledged: %+v", pending)
+	}
+}
+
+func TestMissingDeliverySourceHonorsLegacyAcknowledgment(t *testing.T) {
+	for _, acknowledged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reserved retries", true: "acknowledged suppresses"}[acknowledged], func(t *testing.T) {
+			st := &memStore{}
+			s, _ := newQuietServiceOn(t, st)
+			stopSupervisionTimers(s)
+			now := time.Now()
+			e := prompts.SuperviseEntry{ID: "todo_legacy", Kind: sigReport, Last: "No delivery PR"}
+			g := superviseSignal{Todo: e.ID, Kind: sigReport, Report: upReportBlocked, Key: "missing-delivery-pr:review", At: now}
+			legacy := g
+			legacy.Key = ""
+			key, hash := digestFingerprint(e, legacy)
+			seen := superviseFingerprint{Hash: hash, At: now, Todo: g.Todo, Key: g.Key}
+			if acknowledged {
+				seen.Key = ""
+			}
+			if err := st.PutSetting(t.Context(), superviseDedupKey, map[string]superviseFingerprint{key: seen}); err != nil {
+				t.Fatal(err)
+			}
+			s.signal(g)
+			out, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Hour))
+			want := 1
+			if acknowledged {
+				want = 0
+			}
+			if err != nil || len(out) != want {
+				t.Fatalf("legacy ACK=%v: got %d want %d err %v", acknowledged, len(out), want, err)
 			}
 		})
 	}

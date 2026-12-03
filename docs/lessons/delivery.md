@@ -180,3 +180,7 @@ errors as their original failures. Never infer an association condition from hum
 A stable missing-delivery-PR watch event can acknowledge a confirmed dispatch even on a legacy assignment without
 supervisor acceptance authority. Clear its dedup reservation key only after delivery or durable queue admission;
 leave unconfirmed outbox reservations retryable across a manager restart.
+
+Keep retractable association/watch sources in separate outbox and fingerprint slots from ordinary blocked reports.
+Joining their prose first can either hide a still-current error when the association resolves, or retain an obsolete
+association alongside it. Restore older watch slots without treating an unconfirmed reservation as an ACK.

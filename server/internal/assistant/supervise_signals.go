@@ -318,7 +318,14 @@ func (g superviseSignal) id() string {
 		return id
 	}
 	if g.Kind == sigReport || g.Kind == sigCheck {
-		return g.Todo + "|" + g.Kind + ":" + g.Report
+		id := g.Todo + "|" + g.Kind + ":" + g.Report
+		if g.Kind == sigReport && g.DeliveryAssociationPR != "" {
+			return id + "@delivery-association:" + normalizePRKey(g.DeliveryAssociationPR)
+		}
+		if g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") {
+			return id + "@missing-delivery-pr"
+		}
+		return id
 	}
 	if g.Kind == sigAsk || g.Kind == sigAgentSendReplies { // each recipient is an entry of its own
 		return g.Todo + "|" + g.Kind + "@" + g.To
