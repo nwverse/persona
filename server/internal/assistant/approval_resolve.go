@@ -86,12 +86,7 @@ func (s *Service) resolvePreparedAnswerAt(ctx context.Context, p *pending, r pro
 	a.terminal = true
 	clarified := a.clarified
 	caller := a.caller
-	if a.decisionTimer != nil {
-		a.decisionTimer.Stop()
-	}
-	if a.pauseTimer != nil {
-		a.pauseTimer.Stop()
-	}
+	stopPreparedTimersLocked(a)
 	s.fleet.mu.Unlock()
 
 	status := endStatus(r)
@@ -248,12 +243,7 @@ func (s *Service) endPreparedIfBy(p *pending, status, text string, guard func(*p
 		a.terminal = true
 		p.claimed = true
 		p.expired = status == "expired"
-		if a.decisionTimer != nil {
-			a.decisionTimer.Stop()
-		}
-		if a.pauseTimer != nil {
-			a.pauseTimer.Stop()
-		}
+		stopPreparedTimersLocked(a)
 		r := proto.Resolution{Dismiss: true}
 		a.result = r
 		p.resolution = &r

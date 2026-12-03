@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +27,7 @@ const assistantCompactTimeout = 10 * time.Minute
 // assistantCompact starts compacting conversation id, resuming its process when it is not running; with onlyRunning
 // (the hub compacting a meeting's room, #8253) it refuses not_running instead: a process that exited since the hub saw it
 // running is never started only to be compacted.
-func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool) (compactErr error) {
+func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool, origin ...string) (compactErr error) {
 	if n.runtimeAssistant(id) {
 		return n.assistantCompactRuntime(ctx, id, onlyRunning)
 	}
@@ -166,7 +167,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	if proto.IsExternalLauncher(p.launcher) && ctx.Err() != nil {
 		return externalAdapterError(ctx, ctx.Err())
 	}
-	if err := n.compactAssistantProc(ctx, p, time.Now().UTC()); err != nil {
+	if err := n.compactAssistantProc(ctx, p, time.Now().UTC(), origin...); err != nil {
 		return err
 	}
 	return finishExternalStartup(ctx)
@@ -174,8 +175,11 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 
 // compactAssistantProc starts an in-place compaction while assistantLife is held.
 // Both the user's request and idle-aware delivery use the same completion reporting.
-func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, startedAt time.Time) error {
+func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, startedAt time.Time, origin ...string) error {
 	id := p.id
+	if len(origin) > 0 && origin[0] == "auto" {
+		n.beginAutomaticCompact(id)
+	}
 	n.forgetCacheWarm(id)
 	p.mu.Lock()
 	p.compacting, p.compacted, p.manual = true, true, true
@@ -214,6 +218,7 @@ func (n *Node) setCompaction(id string, c *proto.Compaction) {
 
 // compactionEnded ends a running compaction: done with no failure, else failed with it.
 func (n *Node) compactionEnded(id, failure string) {
+	n.finishAutomaticCompact(id, failure == "")
 	ended := false
 	n.state.update(id, func(st *sessionState) bool {
 		if st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
@@ -304,10 +309,11 @@ type Handoff struct {
 }
 
 // assistantHandoff reads what a new main conversation should know of conversation id (docs/assistant/assistant.md
-// "New main chat").
-func (n *Node) assistantHandoff(ctx context.Context, id string) (Handoff, error) {
+// "New main chat"); without the recent messages of its background rounds when skipBackground
+// (assistant.main_handoff_skips_background).
+func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground bool) (Handoff, error) {
 	if n.runtimeAssistant(id) {
-		return n.assistantHandoffRuntime(ctx, id)
+		return n.assistantHandoffRuntime(ctx, id, skipBackground)
 	}
 	if !validID(id) {
 		return Handoff{}, errors.New("invalid session id")
@@ -328,7 +334,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string) (Handoff, error)
 	}
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
-	return Handoff{Summary: clipHandoff(summary, handoffSummaryMax), Recent: recentTurns(page, at)}, nil
+	return Handoff{Summary: clipHandoff(summary, handoffSummaryMax), Recent: recentTurns(page, at, skipBackground)}, nil
 }
 
 // lastCompactSummary is the summary of a transcript's last compaction (Claude Code's JSONL or a Codex rollout) and
@@ -345,10 +351,16 @@ func lastCompactSummary(r io.Reader) (summary string, at int) {
 }
 
 // recentTurns are the text of the user's and the assistant's messages after line `after`, the newest last, within
-// handoffTurns messages and handoffRecentMax characters.
-func recentTurns(items []proto.Item, after int) []HandoffTurn {
+// handoffTurns messages and handoffRecentMax characters. With skipBackground, the messages of background rounds
+// (prompts.BackgroundRounds: supervision, follow-ups, patrols, other conversations' messages, task notices, and the
+// replies to them) are left out, so only the owner's own exchanges are carried.
+func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
 	out := []HandoffTurn{}
+	var rounds prompts.BackgroundRounds
 	for _, it := range items {
+		if background := rounds.In(it); skipBackground && background {
+			continue
+		}
 		if it.Seq <= after || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
 			continue
 		}
