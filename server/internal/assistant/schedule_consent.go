@@ -44,10 +44,10 @@ var (
 	ownerRecurringCreateRe = lazyre.New(`(?i)` + strings.Join([]string{
 		// Chinese recurrence / routine / scheduled phrasing
 		`每(?:天|日|周|星期|礼拜|月|年|小时|半小时|分钟|隔|逢|个?(?:工作日|周末|周[一二三四五六七日天]|星期[一二三四五六七日天]|月|小时|分钟)|[一二三四五六七八九十两\d]+\s*(?:分钟|分|小时|个小时|天|日|周|星期|个月|月))`, // i18n-ignore: matches owner's Chinese recurring request
-		`定时(?:任务|检查|巡检|发|推送|提醒|运行|执行|汇报|总结|刷新|更新|看|查|跑|拉取|同步|整理|通知|早报|晚报|日报|周报|月报)`,                                           // i18n-ignore: matches owner's Chinese recurring request
-		`周期(?:任务|性|巡检|检查|执行|运行)`,                                                                                          // i18n-ignore: matches owner's Chinese recurring request
-		`定期|例行(?:任务|检查|巡检)?|循环(?:任务|执行|运行)`,                                                                              // i18n-ignore: matches owner's Chinese recurring request
-		`工作日.{0,6}(?:点|\d{1,2}:\d{2}|早|晚|上午|下午|定时)`,                                                                      // i18n-ignore: matches owner's Chinese recurring request
+		`定时(?:任务|检查|巡检|发|推送|提醒|运行|执行|汇报|总结|刷新|更新|看|查|跑|拉取|同步|整理|通知|早报|晚报|日报|周报|月报)`,                                                           // i18n-ignore: matches owner's Chinese recurring request
+		`周期(?:任务|性|巡检|检查|执行|运行)`,                    // i18n-ignore: matches owner's Chinese recurring request
+		`定期|例行(?:任务|检查|巡检)?|循环(?:任务|执行|运行)`,         // i18n-ignore: matches owner's Chinese recurring request
+		`工作日.{0,6}(?:点|\d{1,2}:\d{2}|早|晚|上午|下午|定时)`, // i18n-ignore: matches owner's Chinese recurring request
 		// English recurrence / routine / cron phrasing
 		`\bevery\s+(?:day|morning|evening|night|afternoon|noon|hour|minute|week|weekday|workday|weekend|month|year|mon|monday|tue|tues|tuesday|wed|wednesday|thu|thur|thurs|thursday|fri|friday|sat|saturday|sun|sunday|other\s+\w+|\d+\s*(?:m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)|half\s+(?:an\s+)?hour)\b`,
 		`\b(?:daily|weekly|monthly|yearly|annually|hourly|weekdays|workdays|recurring|periodically|periodic|cron|routine|routines)\b`,
