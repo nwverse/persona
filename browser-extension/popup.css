@@ -318,6 +318,38 @@ body {
   flex-shrink: 0;
 }
 
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.shortcut-row:hover {
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+}
+
+.shortcut-keys {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 3px 7px;
+  border: 1px solid var(--line-strong, rgba(127, 127, 127, 0.4));
+  border-bottom-width: 2px;
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
 .url-rules {
   display: flex;
   flex-direction: column;

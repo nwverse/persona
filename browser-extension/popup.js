@@ -69,6 +69,8 @@ const urlRulesSaved = document.getElementById("url-rules-saved");
 const urlRulesChips = document.getElementById("url-rules-chips");
 const urlRulesEmpty = document.getElementById("url-rules-empty");
 const urlRuleCurrentSiteBtn = document.getElementById("url-rule-current-site");
+const shortcutToggleKeys = document.getElementById("shortcut-toggle-keys");
+const shortcutsSettingsBtn = document.getElementById("shortcuts-settings-btn");
 const openPersonaBtn = document.getElementById("open-persona-btn");
 const signOutBtn = document.getElementById("signout-btn");
 const connectedActions = document.getElementById("connected-actions");
@@ -151,6 +153,7 @@ function renderConnected(current) {
   }
   renderRuleChips(current.urlRules || "");
   refreshCurrentSiteButton();
+  refreshShortcutLabel();
   forceLocalSignOut = false;
   signOutConfirm.hidden = true;
   connectedActions.hidden = false;
@@ -169,6 +172,24 @@ function refreshCurrentSiteButton() {
     } else {
       urlRuleCurrentSiteBtn.hidden = true;
     }
+  });
+}
+
+function refreshShortcutLabel() {
+  if (!shortcutToggleKeys || typeof chrome === "undefined" || !chrome.commands?.getAll) return;
+  chrome.commands.getAll((commands) => {
+    if (chrome.runtime?.lastError || !Array.isArray(commands)) return;
+    const toggle = commands.find((c) => c.name === "toggle-persona");
+    if (toggle?.shortcut) shortcutToggleKeys.textContent = toggle.shortcut;
+  });
+}
+
+if (shortcutsSettingsBtn) {
+  shortcutsSettingsBtn.addEventListener("click", () => {
+    // Chrome exposes no API to rebind directly; this opens the shortcuts settings page.
+    const url = "chrome://extensions/shortcuts";
+    if (chrome.tabs?.create) chrome.tabs.create({ url });
+    else window.open(url, "_blank", "noopener");
   });
 }
 

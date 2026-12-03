@@ -200,5 +200,17 @@
   },
   "urlRulesDisableCurrentSite": {
     "message": "Turn off on current site"
+  },
+  "commandTogglePersona": {
+    "message": "Turn Persona on or off on this site"
+  },
+  "commandAnnotatePage": {
+    "message": "Annotate a region or element on this page"
+  },
+  "popupShortcutLabel": {
+    "message": "Keyboard shortcut"
+  },
+  "popupShortcutHint": {
+    "message": "Quickly turn Persona on or off. Click to change keys in Chrome shortcuts."
   }
 }

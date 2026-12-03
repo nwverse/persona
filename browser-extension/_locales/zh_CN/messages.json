@@ -200,5 +200,17 @@
   },
   "urlRulesDisableCurrentSite": {
     "message": "在当前网站关闭"
+  },
+  "commandTogglePersona": {
+    "message": "在此网站开启或关闭 Persona"
+  },
+  "commandAnnotatePage": {
+    "message": "标注当前页面的区域或元素"
+  },
+  "popupShortcutLabel": {
+    "message": "快捷键"
+  },
+  "popupShortcutHint": {
+    "message": "快速开启或关闭 Persona。点击可在 Chrome 快捷键设置中修改。"
   }
 }

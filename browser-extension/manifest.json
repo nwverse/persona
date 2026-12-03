@@ -31,6 +31,22 @@
       "128": "icons/icon-128.png"
     }
   },
+  "commands": {
+    "toggle-persona": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+P",
+        "mac": "Command+Shift+P"
+      },
+      "description": "__MSG_commandTogglePersona__"
+    },
+    "annotate-page": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+A",
+        "mac": "Command+Shift+A"
+      },
+      "description": "__MSG_commandAnnotatePage__"
+    }
+  },
   "content_scripts": [
     {
       "matches": [

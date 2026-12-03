@@ -200,5 +200,17 @@
   },
   "urlRulesDisableCurrentSite": {
     "message": "現在のサイトでオフ"
+  },
+  "commandTogglePersona": {
+    "message": "このサイトで Persona をオン/オフ"
+  },
+  "commandAnnotatePage": {
+    "message": "このページの領域や要素に注釈"
+  },
+  "popupShortcutLabel": {
+    "message": "キーボードショートカット"
+  },
+  "popupShortcutHint": {
+    "message": "Persona をすばやくオン/オフ。クリックして Chrome のショートカット設定で変更できます。"
   }
 }

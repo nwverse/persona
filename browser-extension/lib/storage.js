@@ -101,6 +101,14 @@ export async function saveShowSelectionButton(enabled, area = defaultArea()) {
   await area.set({ [STORAGE_KEYS.showSelectionButton]: Boolean(enabled) });
 }
 
+/** Flips the global on-page enable flag and persists the new value; returns it. */
+export async function toggleShowSelectionButton(area = defaultArea()) {
+  const current = await readState(area);
+  const next = !current.showSelectionButton;
+  await saveShowSelectionButton(next, area);
+  return next;
+}
+
 export async function saveUrlRules({ mode, rulesText }, area = defaultArea()) {
   const patch = {};
   if (mode !== undefined) {

@@ -1,7 +1,7 @@
 import { formatSelectionMessage } from "./lib/context-xml.js";
 import { createClientMsgId, HubRequestError, sendToMainConversation } from "./lib/hub-client.js";
 import { appendRule, hostRuleForUrl } from "./lib/url-rules.js";
-import { saveUrlRules, readState, clearPairing } from "./lib/storage.js";
+import { saveUrlRules, readState, toggleShowSelectionButton, clearPairing } from "./lib/storage.js";
 
 const CONTEXT_MENU_ID = "persona-comment-selection";
 const DISABLE_SITE_MENU_ID = "persona-disable-site";
@@ -71,6 +71,31 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     },
   );
 });
+
+// Global keyboard shortcuts (chrome.commands). The toggle flips the same stored
+// flag the popup switch uses; storage.onChanged updates every open tab.
+if (chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener(async (command) => {
+    try {
+      if (command === "toggle-persona") {
+        const enabled = await toggleShowSelectionButton();
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab?.id) {
+          chrome.tabs.sendMessage(tab.id, { type: "persona.enabledChanged", enabled }, () => void chrome.runtime.lastError);
+        }
+        return;
+      }
+      if (command === "annotate-page") {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab?.id) {
+          chrome.tabs.sendMessage(tab.id, { type: "persona.startAnnotation" }, () => void chrome.runtime.lastError);
+        }
+      }
+    } catch {
+      // commands unavailable in restricted contexts; the popup toggle still works.
+    }
+  });
+}
 
 async function handleSendComment(payload) {
   const state = await readState();

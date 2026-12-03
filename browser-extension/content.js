@@ -857,7 +857,30 @@
   }, { passive: true });
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (!message || message.type !== "persona.openPopover") return false;
+    if (!message || typeof message.type !== "string") return false;
+
+    if (message.type === "persona.enabledChanged") {
+      if (typeof message.enabled === "boolean") {
+        showSelectionButton = message.enabled;
+        settingsReady = true;
+        if (!showSelectionButton || !urlAllowedOnPage()) hideFloatingButton();
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.type === "persona.startAnnotation") {
+      // Annotation mode is installed by the annotation module hook below.
+      if (typeof globalThis.__personaStartAnnotation === "function") {
+        globalThis.__personaStartAnnotation();
+        sendResponse({ ok: true });
+      } else {
+        sendResponse({ ok: false });
+      }
+      return false;
+    }
+
+    if (message.type !== "persona.openPopover") return false;
     const snap = getActiveSelectionSnapshot();
     const text = (message.selectionText && String(message.selectionText).trim()) || snap?.text || "";
     if (!text) {

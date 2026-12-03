@@ -10,6 +10,7 @@ import {
   savePendingPairing,
   saveShowSelectionButton,
   saveUrlRules,
+  toggleShowSelectionButton,
 } from "../lib/storage.js";
 
 function memoryArea() {
@@ -110,6 +111,15 @@ test("pending pairing persistence, expiration cleanup, and clearing on completio
   await savePendingPairing({ hubUrl: "https://hub.example.com", id: "req-3", secret: "sec-3" }, area);
   await savePairing({ hubUrl: "https://hub.example.com", hubName: "Home", token: "tok3", deviceId: "dev3" }, area);
   assert.equal(await readPendingPairing(area), null);
+});
+
+test("toggleShowSelectionButton flips and persists the global enable flag", async () => {
+  const area = memoryArea();
+  assert.equal((await readState(area)).showSelectionButton, true);
+  assert.equal(await toggleShowSelectionButton(area), false);
+  assert.equal((await readState(area)).showSelectionButton, false);
+  assert.equal(await toggleShowSelectionButton(area), true);
+  assert.equal((await readState(area)).showSelectionButton, true);
 });
 
 test("url rules default to blacklist and persist mode plus raw rule text", async () => {
