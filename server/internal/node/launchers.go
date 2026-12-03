@@ -441,9 +441,10 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 	}
 	// The same agy, its conversations on remote agents, in a pane only (agyRemoteCLILauncher): listed last, so any
 	// launcher of the user's own with that name (a function, an alias, a script) keeps it, and never a runtime fallback.
-	// Only beside the built-in agy row: when agy is the user's own function or alias, `agy --remote-agent` is not
-	// Antigravity's.
-	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == agyAgent && l.Agent == agyAgent && l.Source == "zshrc" }) &&
+	// Only beside the built-in agy row, and only when agy is no function or alias of the user's (taken), whatever agent
+	// it starts: an interactive pane would run `agy --remote-agent` through it.
+	if !taken[agyAgent] &&
+		slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == agyAgent && l.Agent == agyAgent && l.Source == "zshrc" }) &&
 		codex[agyRemoteCLILauncher] == nil &&
 		!slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == agyRemoteCLILauncher }) {
 		list = append(list, proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc",

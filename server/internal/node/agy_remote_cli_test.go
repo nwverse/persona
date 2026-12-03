@@ -88,6 +88,17 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 	if _, ok := byName(list)[agyRemoteCLILauncher]; ok {
 		t.Fatal("remote row listed while agy is the user's own alias")
 	}
+	// Nor when agy is the user's shell function, or an alias of another agent.
+	parts[1], parts[8] = "", agyAgent
+	list, _, _, _ = mergeLaunchers(launcherBegin + strings.Join(parts, "\x1d") + launcherEnd)
+	if _, ok := byName(list)[agyRemoteCLILauncher]; ok {
+		t.Fatal("remote row listed while agy is the user's function")
+	}
+	parts[1], parts[8] = "agy\x1fclaude\x1f--model\x1fm\x1f\x1e", ""
+	list, _, _, _ = mergeLaunchers(launcherBegin + strings.Join(parts, "\x1d") + launcherEnd)
+	if _, ok := byName(list)[agyRemoteCLILauncher]; ok {
+		t.Fatal("remote row listed while agy is the user's Claude alias")
+	}
 	parts[1], parts[7] = "", ""
 	list, _, _, _ = mergeLaunchers(launcherBegin + strings.Join(parts, "\x1d") + launcherEnd)
 	if _, ok := byName(list)[agyRemoteCLILauncher]; ok {

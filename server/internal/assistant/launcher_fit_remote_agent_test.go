@@ -19,3 +19,24 @@ func TestLauncherReplacementSkipsRemoteAgentLaunchers(t *testing.T) {
 		t.Fatalf("replacement = %q, want no remote launcher", got)
 	}
 }
+
+// The launcher list never offers a remote-agent launcher for model requests: the node refuses them there. (Like any
+// discovered agy wrapper, the row is shown only once the user turns it on; the test turns everything on.)
+func TestLauncherViewsKeepRemoteAgentOutOfModelRuns(t *testing.T) {
+	s, _ := discoveredTestService(t)
+	s.discoveredAllowAll = true
+	zshrc := []zshrcLaunchers{{MachineID: "box-a", Launchers: []proto.Launcher{
+		{Name: "agy", Source: "zshrc", Agent: "agy", DisplayName: "Antigravity CLI"},
+		{Name: "agy-remote-cli", Source: "zshrc", Agent: "agy", DisplayName: "Antigravity CLI (remote)", RemoteAgent: true},
+	}}}
+	seen := map[string]bool{}
+	for _, v := range s.launcherViewsFrom(t.Context(), zshrc, s.storedLaunchers(t.Context())) {
+		seen[v.Name] = true
+		if want := v.Name == "agy"; (len(v.modelRunMachines) > 0) != want {
+			t.Errorf("%s model-run machines = %v, want any: %v", v.Name, v.modelRunMachines, want)
+		}
+	}
+	if !seen["agy"] || !seen["agy-remote-cli"] {
+		t.Fatalf("views = %v", seen)
+	}
+}
