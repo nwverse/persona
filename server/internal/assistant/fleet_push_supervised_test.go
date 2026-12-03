@@ -39,6 +39,13 @@ type supervisedEnv struct {
 
 func newSupervisedEnv(t *testing.T, background bool) *supervisedEnv {
 	t.Helper()
+	return newSupervisedEnvWith(t, background, nil)
+}
+
+// newSupervisedEnvWith is newSupervisedEnv with optional AgentDirs wired through Options before any session or task
+// background goroutine starts.
+func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs) *supervisedEnv {
+	t.Helper()
 	f := newFakeHub()
 	d := newFleetDevs()
 	d.add("mac", "Mac")
@@ -52,7 +59,14 @@ func newSupervisedEnv(t *testing.T, background bool) *supervisedEnv {
 		e.mu.Unlock()
 		inner(format, args...)
 	}
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, Devices: d})
+	opts := Options{Hub: f, Store: func() Store { return st }, Logf: logf, Devices: d}
+	if agentDirs != nil {
+		opts.AgentDirs = agentDirs
+	}
+	s := New(opts)
+	if agentDirs != nil {
+		agentDirs.bind(s)
+	}
 	e.fleetTest = &fleetTest{t: t, s: s, d: d, f: f, st: st}
 	shortSupervise(t, s)
 	noDirectionsTimers(s)

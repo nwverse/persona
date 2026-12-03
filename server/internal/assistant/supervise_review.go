@@ -461,7 +461,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 		}
 		if park.Evidence != nil && park.Evidence.Watch != nil {
-			if err := s.approveParkWatch(ctx, self, park.Evidence.Watch); err != nil {
+			ask := parkWatchAsk{Todo: t, Session: self, Target: park.Evidence.Target, Wake: park.Evidence.Wake, Reason: park.Reason}
+			if err := s.approveParkWatch(ctx, ask, park.Evidence.Watch); err != nil {
 				return "", err
 			}
 		}

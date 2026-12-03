@@ -241,7 +241,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
-| `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, an installed provider's checkpoint and markers are refused; days keep their sent marks (the core's) |
+| `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history; the core-owned `kb.import_checkpoint` still reads host-held consent state, while `kb.sent_markers` is refused without the importer seam; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
 | `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
@@ -797,14 +797,24 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
 `knowledge-history` (`server/internal/modules/knowledge-history`, Go package `knowledgehistory`, #14407, #16266) is the
 knowledge pages' pipeline that is not the core's memory (#13430 section 2): the import of the connectors' older chat
 history (`kbhistory`: the `kb_history_plan`, `kb_history_status`, `kb_history_stop` and `kb_history_resume` tools, the
-driver its loop runs, the chat lists of the selection page, and the checkpoint an installed provider reads). Its
-manifest declares `feature: module.knowledge-history`. Until #16266 its id was `knowledge-ui`, and its flag was the one
-Android gates the whole Knowledge browser on; that flag is now a client-only module's (`modapi.ClientModules`), so a
-full build announces `module.knowledge-ui` whether or not the import is in the build or switched on, and installed
-Android builds keep Knowledge when the import moves to an installed provider. Persona Core alone announces neither, as
-before (`modapi.FullEditionClientModules`); whether Knowledge is core on every client is a separate decision (#16266).
-The marks of the lines a knowledge base day shows that the owner sent from Persona are the core's
-(`server/internal/assistant/kbsent`, #16266): they read only the sent-as-user ledger and the day files,
+driver its loop runs, and the chat lists of the selection page). Its manifest declares `feature: module.knowledge-history`.
+Until #16266 its id was `knowledge-ui`, and its flag was the one Android gates the whole Knowledge browser on; that
+flag is now a client-only module's (`modapi.ClientModules`), so a full build announces `module.knowledge-ui` whether
+or not the import is in the build or switched on, and installed Android builds keep Knowledge when the import moves
+to an installed provider. Persona Core alone announces neither, as before (`modapi.FullEditionClientModules`);
+whether Knowledge is core on every client is a separate decision (#16266).
+The owner's consent and the checkpoint are the core's since K2 (#16266): the declared domain slice
+`server/internal/kb/historyconsent` (scaffolded with `new_domain_slice.py`, `//persona:layer core`) holds the plan
+entity and its listed chats, the approve/revoke/widen decider, the read-widening rule and back-days cap, the `STOP`
+record and the checkpoint consent decisions; `historyconsentadapt` owns the unchanged `history/plan-<source>.json`
+and `history/STOP` shapes and the core↔record conversions, so existing plans/approvals and hand-written STOP files
+stay readable and a rollback to the built-in driver reads what the slice writes. The module's `kbhistory` bridge
+(`consent.go`) imports the slice and its adapter — the same direct core boundary as its `internal/kb` use, listed in
+`testdata/module_services.txt` — so the consent rules have one definition and nothing is copied into the assistant.
+The assistant hosts the `kb.import_checkpoint` projection (`internal/assistant/kb_provider_checkpoint.go`) on the
+core slice; `kb.sent_markers` still rechecks through the module seam until K3–K5 move the driver to an installed
+provider. The marks of the lines a knowledge base day shows that the owner sent from Persona are the core's
+(`server/internal/assistant/kbsent`, K0 of #16266): they read only the sent-as-user ledger and the day files,
 both core data, and the evolution guide keeps reading existing data in the core.
 
 - **The seam**: `server/internal/knowledgeuihost`, as recording's (`Layer`: core -> module; `Host`: module -> core,
@@ -819,18 +829,23 @@ both core data, and the evolution guide keeps reading existing data in the core.
   owner wrote before the split, keeps switching off both the pages' flag and the import (`modapi.ImpliedOff`); the
   stored row is not rewritten (`TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport`). A row a newer manager saved
   with `knowledge-history` alone means nothing to an older one: rolled back, that manager runs the import again.
-- **Shared with the core**: the knowledge base (`knowledge-history internal/kb`, "Guards" above). Prompts
+- **Shared with the core**: the knowledge base (`knowledge-history internal/kb`, "Guards" above) and, since K2, the
+  consent slice (`knowledge-history internal/kb/historyconsent` and its `historyconsentadapt`, plus
+  `internal/domainkit/instant` for the clock value), all listed in `testdata/module_services.txt`. Prompts
   (`mcp/kb_history_*`) and strings stay where they were.
 - **Tests**: the import's own tests moved with it (`kbhistory`); the assistant's tests of the tools and the
   candidates route through the Service stay in `internal/assistant`, read the import's files from the knowledge
-  base's directory and skip without the module (`needsKnowledgeUIModule`). The marks' tests are the assistant's
-  and run in every build.
-- **With the module absent** (`persona_without_knowledge_history`, `persona_core_only`, or switched off) the four
-  `kb_history_*` tools are not offered and answer as unknown, no import runs, `GET /api/v1/kb/selection/candidates`
-  answers that the source has no history (404) without asking it, an installed provider's `kb.import_checkpoint`
-  and `kb.sent_markers` answer `permission_denied` (there is no importer to report on), and `module.knowledge-history`
-  is not announced (`TestKnowledgeUIFollowsItsModule`). An extension's `kb.day` with `sent.read` keeps its marks,
-  and what an import wrote stays in the knowledge base.
+  base's directory and skip without the module (`needsKnowledgeUIModule`). The consent slice and its adapter have
+  their own rule hooks and JSON-compatibility tests; the checkpoint projection's module-off behavior is tested in
+  `internal/assistant`. The marks' tests are the assistant's and run in every build.
+- **With the module absent** (`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`,
+  `persona_core_only`, or switched off) the four `kb_history_*` tools are not offered and answer as unknown, no
+  import runs, `GET /api/v1/kb/selection/candidates` answers that the source has no history (404) without asking it,
+  and `module.knowledge-history` is not announced (`TestKnowledgeUIFollowsItsModule`). The core-owned
+  `kb.import_checkpoint` still answers from the host-held plan and state (K2,
+  `TestKBProviderCheckpointCoreOwnedWithoutModule`); `kb.sent_markers` answers `permission_denied` without the
+  importer seam until K3–K5. An extension's `kb.day` with `sent.read` keeps its marks, and what an import wrote
+  stays in the knowledge base.
 
 ### Lark
 

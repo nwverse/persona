@@ -6,6 +6,7 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
+import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
 import { savedPromptsStore, SavedPromptsStore } from '../models/SavedPromptsStore';
 import { starredStore } from '../models/StarredStore';
 import { ResourceRow, Wire } from '../models/Wire';
@@ -43,10 +44,12 @@ export struct QuickCommandSheet {
   @Local private pressedEntryId: string = '';
   @Local private savedPromptsOpen: boolean = false;
   @Local private savedPromptsStore: SavedPromptsStore = savedPromptsStore;
+  @Local private notificationsStore: AssistantNotificationsStore = assistantNotificationsStore;
   @Local private env: NativeEnvironment = nativeEnvironment;
   private searchFieldController: TextInputController = new TextInputController();
 
   aboutToAppear(): void {
+    this.notificationsStore.configure(this.model);
     if (this.showSavedPrompts) {
       this.savedPromptsStore.configure(this.model);
     }
@@ -54,6 +57,7 @@ export struct QuickCommandSheet {
 
   @Monitor('model', 'model.connected', 'model.demo', 'model.profile')
   onModelChanged(): void {
+    this.notificationsStore.configure(this.model);
     if (this.showSavedPrompts) {
       this.savedPromptsStore.configure(this.model);
     }
@@ -123,6 +127,7 @@ export struct QuickCommandSheet {
       allChats: tr('flow_all_chats'),
       openSpaces: tr('spaces_title'),
       openDirections: tr('directions_title'),
+      openNotifications: tr('notif_center_title'),
       openPushIntercepts: tr('push_intercepts_title'),
       openOwnerApproval: tr('owner_approval_title'),
       openStorageMap: tr('storage_map_title'),
@@ -151,6 +156,8 @@ export struct QuickCommandSheet {
       showAllChats: this.model.connected,
       showSpaces: this.model.connected,
       showDirections: this.model.connected,
+      showNotifications: this.model.connected || this.model.demo,
+      unhandledNotificationCount: this.notificationsStore.unhandledCount,
       showPushIntercepts: this.model.connected,
       showOwnerApproval: this.model.connected,
       showStorageMap: this.model.connected || this.model.machines.length > 0,
@@ -216,6 +223,7 @@ export struct QuickCommandSheet {
     if (entry.iconKey === 'all_chats') return Symbols.persona;
     if (entry.iconKey === 'spaces') return Symbols.spaces;
     if (entry.iconKey === 'directions') return $r('sys.symbol.pin');
+    if (entry.iconKey === 'notifications') return $r('sys.symbol.bell');
     if (entry.iconKey === 'push_intercepts') return $r('sys.symbol.bell_slash');
     if (entry.iconKey === 'owner_approval') return $r('sys.symbol.checkmark_shield');
     if (entry.iconKey === 'storage_map') return $r('sys.symbol.externaldrive');

@@ -96,6 +96,54 @@ func TestMainChatLauncherRefreshFailureDoesNotCountAsRecovery(t *testing.T) {
 	}
 }
 
+func TestMainChatLauncherRefreshFailurePreservedOnBudgetCutoff(t *testing.T) {
+	t.Run("preserves_earlier_error", func(t *testing.T) {
+		old := launcherRecoveryPoll
+		launcherRecoveryPoll = 20 * time.Millisecond
+		t.Cleanup(func() { launcherRecoveryPoll = old })
+		s, f := kindFixture(t)
+		f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
+		f.failLauncherRefresh = true
+		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
+		done := make(chan mainChatFitResult, 1)
+		go func() {
+			done <- s.waitMainChatLauncher(context.Background(), "server", "wrap", 250*time.Millisecond)
+		}()
+		waitFor(t, "first failed refresh", func() bool {
+			for _, call := range launcherListCalls(f) {
+				if call["refresh"] == true {
+					return true
+				}
+			}
+			return false
+		})
+		f.mu.Lock()
+		f.launcherGate = gate
+		f.mu.Unlock()
+		select {
+		case r := <-done:
+			if r.fit != mainChatGone || r.discoveryErr == nil || !strings.Contains(r.discoveryErr.Error(), "launcher refresh failed") {
+				t.Fatalf("budget cutoff overwrote earlier refresh failure: %+v", r)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitMainChatLauncher did not return at budget expiry")
+		}
+	})
+
+	t.Run("returns_deadline_when_first_refresh_hangs", func(t *testing.T) {
+		s, f := kindFixture(t)
+		f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
+		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
+		f.launcherGate = gate
+		r := s.waitMainChatLauncher(context.Background(), "server", "wrap", 50*time.Millisecond)
+		if r.fit != mainChatGone || !errors.Is(r.discoveryErr, context.DeadlineExceeded) {
+			t.Fatalf("hanging first refresh = %+v, want DeadlineExceeded", r)
+		}
+	})
+}
+
 func TestMainChatLauncherIncompleteRefreshDoesNotCountAsRecovery(t *testing.T) {
 	s, f := kindFixture(t)
 	// An older node, or a response whose shell entries are all hidden, may contain only managed/built-in entries.

@@ -49,6 +49,7 @@ func (b *inboxBook) captureExternalInbox(it *InboxItem, sourceEvent []string) {
 	event := assistantwire.ExternalInboxEvent{
 		Path: it.ExternalPath, InboxID: assistantwire.ExternalInboxItemID(it.ID), Cursor: it.Last,
 		Title: cleanExternalText(it.Title, 120), Summary: cleanExternalText(it.Preview, 600),
+		Payload: inboxEventBody(it),
 		Senders: []string{cleanExternalText(it.Sender, 256)},
 	}
 	if it.Connector != nil {
