@@ -2409,6 +2409,11 @@ reader gets there and stays after they leave). The selected assistant's `labs_se
 assistant's settings omit the field. The renderer choice itself is still per browser. The Labs category reads the
 lightweight `web/src/lib/labs-catalog.ts` and assistant state. The configuration forms load only when needed.
 
+A browser-local experiment outside the seen-tracking catalog: **Keep the sidebar in place** (#21604,
+`web/src/lib/labs-sidebar-keep-place.ts`), off by default. On, opening an Agent from a to-do group in the sidebar holds the
+sidebar's scroll (`holdSidebarScroll`) instead of revealing the same Agent in the Agents section; clicks in the Agents
+section always reveal. Off, nothing changes.
+
 Each entry must meet all three admission criteria.
 
 1. It trials a real feature to validate stability or usability, or lets the user try a new implementation of the same

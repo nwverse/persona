@@ -406,9 +406,10 @@ func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 		_ = json.Unmarshal(r.InvestigationFindings, v.Investigation)
 	}
 	if len(r.AutoReview) > 0 {
-		var a AutoReview
+		var a storedAutoReview
 		if json.Unmarshal(r.AutoReview, &a) == nil {
-			v.AutoReview = &a
+			a.workerSessionID = a.WorkerSessionID
+			v.AutoReview = &a.AutoReview
 		}
 	}
 	if len(r.Waits) > 0 {
@@ -500,7 +501,7 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 		ownerWork = json.RawMessage("[]")
 	}
 	if v.AutoReview != nil {
-		auto, _ = json.Marshal(v.AutoReview)
+		auto, _ = json.Marshal(storedAutoReview{AutoReview: *v.AutoReview, WorkerSessionID: v.AutoReview.workerSessionID})
 	}
 	if v.Waits != nil {
 		waits, _ = json.Marshal(v.Waits)
