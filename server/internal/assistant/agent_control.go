@@ -1179,6 +1179,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Phase    *assistantwire.TaskPhase     `json:"phase"`
 		Wait     *assistantwire.TaskWaitState `json:"wait_state"`
 		PR       string                       `json:"delivery_pr"`
+		Watch    *agentParkWatchRequest       `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -1242,6 +1243,12 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			}
 		}
 	}
+	if a.Watch != nil {
+		if a.Kind != upReportBlocked {
+			return "", errors.New("watch is allowed only on a blocked report")
+		}
+		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
+	}
 	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
 	if err != nil {
 		return "", err
@@ -1283,6 +1290,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if a.Wait == nil && (phase == assistantwire.TaskPhaseWaiting || t.Phase == assistantwire.TaskPhaseWaiting) {
 			phase = assistantwire.TaskPhaseWorking
 		}
+	}
+	if !blocked && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil && a.Wait.WaitingOn == assistantwire.WaitExternal {
+		// Keep the reporter/deadline for progress waits too. The report remains
+		// progress; only its eventual due signal uses the blocked-wait path.
+		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
@@ -1457,11 +1469,12 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 		s.signal(g)
 	}
 	progress := TaskProgress{Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
-		machine: machine, session: session}
+		machine: s.canonical(machine), session: session}
 	if text != progress.Text {
 		progress.Detail = text
 	}
-	if s.noteProgress(ctx, t.ID, progress) {
+	noted := s.noteProgress(ctx, t.ID, progress)
+	if noted {
 		s.goReportLine(t, progress.At, effectiveKind, text) // off the tool call: it answers right away
 	}
 	if !current.hasTaskRuntime() {
@@ -1478,6 +1491,9 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 	s.logf("task %s: %s reports %s", t.ID, short(session), effectiveKind)
 	if done {
 		s.goRecordWorkerReport(ctx, t, machine, session, text, evidence, now)
+		if noted {
+			s.acceleratePendingTaskSettle(ctx, machine, session)
+		}
 	}
 	if subagentDone {
 		return "Noted as subagent progress for your supervisor (the primary agent is still active on this task).", nil

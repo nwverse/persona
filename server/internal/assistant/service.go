@@ -98,6 +98,7 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	parkWatchSweep        sync.Mutex
 	criterionObservations criterionObservationBook
 
 	toolVisibility   toolVisibilityBook
@@ -414,6 +415,7 @@ type Service struct {
 	repoMirrors       repoMirrorSyncState     // repo_mirrors.go: opt-in low-frequency periodic mirror sync
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
 	ownerVerifiesAll         bool
+	visualEvidenceRoot       string       // optional contained artifact root for local visual evidence reads (visual_evidence.go)
 	later                    laterBook    // later.go: questions that can wait for a briefing
 	reporters                reporterBook // reporters.go
 	sched                    schedule     // schedule.go
@@ -1182,9 +1184,11 @@ func (s *Service) push(ctx context.Context, n Notification) {
 // pushResult is push with the hub's answer: Held/reason say ln mode kept the notice for the briefing instead of
 // alerting the phone (notify_user shows that to the model).
 func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult, error) {
-	n.ID, n.Kind = "ntf_"+randomHex(8), NotifyPush
+	n.Kind = NotifyPush
 	if n.CardID != "" {
 		n.ID = "card:" + n.CardID // a card's push asked for again replaces the one the phone shows (managerPushCollapseID)
+	} else if n.ID == "" {
+		n.ID = "ntf_" + randomHex(8)
 	}
 	// A track's push_cap holds the level (track_attention.go).
 	s.capTrackPush(ctx, &n)
@@ -1466,7 +1470,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.backgroundRoundTurnEnded(ctx, r.SessionID, time.Now())
 		s.availTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability.go)
 		s.pageTurnEnded(r.MachineID, r.SessionID, time.Now())       // the taps on pages it took up are answered (pages_actions.go)
-		s.afterSettle(context.WithoutCancel(ctx), s.taskTurnSettled, r.MachineID, r.SessionID)
+		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
 		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)

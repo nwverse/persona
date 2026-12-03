@@ -139,6 +139,11 @@ type Node struct {
 	bin          string // the spelling of this program handed to the processes it starts (selfprogram.go)
 	uid          string // the computer's own id (machineuid.go); empty when it could not be read or made
 
+	// signingOnce caches the darwin code-signing probe behind node.info (#21415); signingProbe is a test seam.
+	signingOnce   sync.Once
+	signingResult *proto.NodeSigning
+	signingProbe  signingProbeFunc
+
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
@@ -204,7 +209,6 @@ type Node struct {
 	watches         map[string]*watch
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
-	agyFullCache    *lru[string, agyFullExport]
 	agyMetas        *lru[string, agyMetaEntry]
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
@@ -259,6 +263,7 @@ type Node struct {
 	allowed             allowWatches                      // session -> its pane, followed after an allow (allowwatch.go)
 	firstWait           sync.WaitGroup                    // first messages being checked (firstprompt.go)
 	engLists            sync.WaitGroup                    // new engines' session lists being built in the background (useEngine)
+	resumeWait          sync.WaitGroup                    // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
 	lostFirst           lostPrompts                       // session id -> why its first message did not go in (firstprompt.go)
 	workSent            workSent                          // Cursor / agy pane -> when a message last went in (worksent.go)
 	agyQueues           agyQueues                         // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
@@ -266,8 +271,9 @@ type Node struct {
 	hostSig             map[string]*watcherSignals        // change signals of the registered watcher hosts, by host kind (herdrevents.go)
 	cdirs               *claudeDirs                       // Claude Code config directories in use (claudedirs.go)
 	cfiles              claudeFiles                       // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
-	agyParses           *lru[string, *agyParsed]          // agy transcripts as far as agyRead parsed them (agyParse, agypane.go)
-	agyReadLocks        [32]sync.Mutex                    // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
+	agySnapshots        *lru[string, *agyPaneSnapshot]
+	agySnapshotBytes    int64
+	agyReadLocks        [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
 	ttft                turnTTFTTracker
 	toolViews           toolViewTracker
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
@@ -926,7 +932,23 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 			defer done()
 		}
 	}
-	return n.handleMethod(ctx, method, params)
+	result, resultErr = n.handleMethod(ctx, method, params)
+	if resultErr == nil {
+		n.markHubServing(method)
+	}
+	return result, resultErr
+}
+
+// markHubServing lets a dropped deployment handover try again once this connection
+// has actually been configured. node.info is earlier, while the manager is still adopting the peer.
+func (n *Node) markHubServing(method string) {
+	if n.reload == nil || n.peer == nil {
+		return
+	}
+	if method != "node.configure" && method != "sessions.list" {
+		return
+	}
+	n.reload.MarkServing(n.peer)
 }
 
 func (n *Node) handleMethod(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
@@ -1118,6 +1140,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		TaskInput        bool                          `json:"task_input"`
 		TaskExecution    bool                          `json:"task_execution"`
 		ResumeOnly       bool                          `json:"resume_only"`
+		CompactOrigin    string                        `json:"compact_origin,omitempty"`
 		OnlyRunning      bool                          `json:"only_running"` // assistant.compact: refuse not_running rather than start the process
 		IsMain           bool                          `json:"is_main"`
 		MainCompact      int                           `json:"main_compact_window"` // assistant.send, session.send, assistant.warm: the main or a leader conversation's (model_config.go)
@@ -2472,7 +2495,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return answer, nil
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
-		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning))
+		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
 		return n.assistantHandoff(ctx, p.SessionID)
 	case "assistant.warm":
@@ -3352,10 +3375,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"skills": assistantskills.List(assistantskills.UserDir(), n.skillSelection(cwd))}, nil
 	case "assistant.prepare":
 		var a struct {
-			Dir          string `json:"dir"`
-			ClaudeMD     string `json:"claude_md"`
-			WorkGuideMD  string `json:"work_guide_md"`
-			ViewsGuideMD string `json:"views_guide_md"`
+			Dir               string                      `json:"dir"`
+			ClaudeMD          string                      `json:"claude_md"`
+			WorkGuideMD       string                      `json:"work_guide_md"`
+			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
+			ViewsGuideMD      string                      `json:"views_guide_md"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
 			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/clicall.go).
@@ -3404,7 +3428,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.assistantPrepared == nil {
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
-		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "",
+		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
 			trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown}
 		n.mu.Unlock()
 		var need []string
@@ -3683,6 +3707,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
+		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }
 

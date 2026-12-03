@@ -175,10 +175,12 @@ function copyRows(data: DemoRecord[], kind: string): ResourceRow[] { return data
 
 function lower(value: string): string { return value.toLowerCase(); }
 
-/**
- * A bounded, in-memory HubRepository for the local experience. Its endpoint is deliberately inert,
- * its call override never reaches HubTransport, and its rows use only synthetic identities/paths.
- */
+export interface DemoTranscriptMeta {
+  history: string;
+  tailBranches: DemoRecord[];
+}
+
+/** A synchronous roster for the demo entry screen; every call returns detached rows. */
 export class DemoRepository extends HubRepository {
   readonly features: string[] = ['managers', 'messaging', 'starred_messages', 'assistant_search', 'conversation_origin', 'agent_autoname', 'conversation_topics'];
   private sessionsData: DemoRecord[] = [];
@@ -217,6 +219,11 @@ export class DemoRepository extends HubRepository {
   private conversationTopicsData: Map<string, DemoRecord> = new Map();
   private keepSeenUnreadEnabled: boolean = false;
   private spaceCloseUndoArchive: Map<string, string[]> = new Map();
+  private transcriptHistory: Map<string, string> = new Map();
+  private demoTailBranches: Map<string, DemoRecord[]> = new Map();
+  private demoBranches: Map<string, DemoRecord> = new Map();
+  private demoGroupVersions: Map<string, DemoRecord[]> = new Map();
+  private pendingEditGroups: Map<string, DemoRecord> = new Map();
   private operationResults: Map<string, DemoRecord> = new Map();
   private operationOrder: string[] = [];
   private counter: number = 0;
@@ -235,6 +242,8 @@ export class DemoRepository extends HubRepository {
     this.defaultChatPermission='default';this.inboxModelBinding={};this.inboxModelRevision=0;
     this.nextSuggestionsEnabled = true; this.settledRuleSuggestions = new Set(); this.todoDecisionsData = new Map();
     this.conversationTopicsData = new Map(); this.keepSeenUnreadEnabled = false; this.spaceCloseUndoArchive = new Map();
+    this.transcriptHistory = new Map(); this.demoTailBranches = new Map(); this.demoBranches = new Map();
+    this.demoGroupVersions = new Map(); this.pendingEditGroups = new Map();
     this.counter = 0; this.messageSequence = 0; this.transcripts = new Map(); this.operationResults = new Map(); this.operationOrder = [];
     this.connectorThreads = new Map(); this.fileModes = new Map();
     this.fileModes.set('/demo/ReleaseDesk', 0o755);
@@ -271,8 +280,10 @@ export class DemoRepository extends HubRepository {
     ]);
     this.pinsData = demoRecord(['spaces', 'sessions'], [[], []]);
     this.mutesData = demoRecord(['spaces', 'sessions', 'allowed'], [[], [], []]);
-    const capabilities: DemoRecord = demoRecord(['read', 'send', 'approve', 'interrupt', 'terminal', 'close', 'rename'],
-      [true, true, true, true, true, true, true]);
+    const capabilities: DemoRecord = demoRecord(
+      ['read', 'send', 'approve', 'interrupt', 'terminal', 'close', 'rename', 'rewind', 'edit_in_place', 'rewind_code'],
+      [true, true, true, true, true, true, true, true, true, true]
+    );
     const session = (id: string, title: string, state: string, status: string, cwd: string, branch: string,
       launcher: string, model: string, lastText: string): DemoRecord => demoRecord(
       ['id', 'session_id', 'machine_id', 'manager', 'title', 'state', 'status', 'cwd', 'repo_root', 'worktree', 'branch', 'git_branch', 'space_name',
@@ -280,6 +291,9 @@ export class DemoRepository extends HubRepository {
       [id, id, DEMO_MACHINE, DEMO_MANAGER, title, state, status, cwd, '/demo/ReleaseDesk', cwd, branch, branch, 'ReleaseDesk', 'live',
         cloneRecord(capabilities), 'demo:pane-' + id, title, launcher, model, lastText, false, false, false, true, '2026-11-27T09:00:00Z']);
     const changelog = session('demo-agent-changelog', 'Prepare the changelog', 'working', 'working', '/demo/ReleaseDesk', 'docs', 'codex', 'gpt-5.3-codex', 'Drafting v2.4 changelog & verifying diffs...');
+    const coverageId = 'demo-agent-changelog@coverage';
+    changelog['subagents'] = [demoRecord(['id', 'session_id', 'description', 'running', 'status', 'last_text'],
+      ['coverage', coverageId, 'Check release-note coverage', false, 'done', 'Each change has a release note.'])];
     const changelogCaps = Wire.object(changelog, 'capabilities');
     changelogCaps['queue_send_now'] = true;
     changelogCaps['modes'] = true;
@@ -293,6 +307,8 @@ export class DemoRepository extends HubRepository {
     changelog['service_tier'] = 'default';
     changelog['queued'] = ['Include Mate XT 2 tri-fold notes', 'Double-check zh_CN strings'];
     changelog['queued_relayed'] = 0;
+    changelog['context_tokens'] = 168000;
+    changelog['context_window'] = 200000;
     const archivedAgent = session('demo-agent-archived', 'Audit Q4 release tags', 'idle', 'offline', '/demo/ReleaseDesk', 'release/q4', 'claude', 'claude-sonnet-4-6', 'Archived release audit session from last week.');
     archivedAgent['archived'] = true;
     archivedAgent['updated_at'] = '2026-11-24T17:15:00Z';
@@ -317,18 +333,19 @@ export class DemoRepository extends HubRepository {
       demoRecord(['id', 'name'], ['default', 'Standard']),
       demoRecord(['id', 'name', 'description'], ['priority', 'Fast', 'Uses more quota'])
     ];
-    const mainCaps = demoRecord(['read', 'send', 'modes'], [true, true, true]);
+    const mainCaps = demoRecord(['read', 'send', 'modes', 'rewind', 'edit_in_place', 'rewind_code'], [true, true, true, true, true, false]);
+    const assistantCaps = demoRecord(['read', 'send', 'rewind', 'edit_in_place', 'rewind_code'], [true, true, true, true, false]);
     this.conversationsData = [
       demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'archived', 'can_fork', 'assistant', 'launcher', 'model', 'effort', 'efforts', 'service_tiers', 'service_tier', 'capabilities', 'suggestions', 'updated_at', 'last_text'],
         [this.mainId, this.mainId, DEMO_MACHINE, DEMO_MANAGER, 'Main conversation', true, 'main', 'user', false, false, true, 'codex', 'gpt-5.3-codex', 'medium', ['low', 'medium', 'high', 'xhigh'], mainServiceTiers, 'default', mainCaps, mainSuggestions, '2026-11-27T09:00:00Z', 'Ready to explore the local Persona demo.']),
-      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'archived', 'can_fork', 'updated_at', 'last_text'],
-        ['demo-recent-review', 'demo-recent-review', DEMO_MACHINE, DEMO_MANAGER, 'Release checklist', false, 'recent', 'user', false, true, '2026-11-27T08:40:00Z', 'Start with the release checks, then confirm the changelog and open issues.']),
-      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'automatic', 'archived', 'can_fork', 'updated_at', 'last_text'],
-        ['demo-auto-summary', 'demo-auto-summary', DEMO_MACHINE, DEMO_MANAGER, 'Daily summary', false, 'automatic', 'task', true, false, true, '2026-11-27T07:30:00Z', 'Three sample tasks are ready to inspect in this local demo.']),
-      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'archived', 'can_fork', 'updated_at', 'last_text'],
-        ['demo-archived-notes', 'demo-archived-notes', DEMO_MACHINE, DEMO_MANAGER, 'Q4 design review notes', false, 'recent', 'user', true, true, '2026-11-25T16:30:00Z', 'Summarized the Q4 Liquid Glass token alignment across iOS and HarmonyOS.']),
-      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'space', 'archived', 'can_fork', 'updated_at', 'last_text'],
-        ['demo-space-release-ops', 'demo-space-release-ops', DEMO_MACHINE, DEMO_MANAGER, 'Release Operations kickoff', false, 'recent', 'user', 'release-ops', false, true, '2026-11-27T09:05:00Z', 'Tracking release readiness checklists, build sign-off, and rollout tasks.'])
+      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'archived', 'can_fork', 'assistant', 'capabilities', 'updated_at', 'last_text'],
+        ['demo-recent-review', 'demo-recent-review', DEMO_MACHINE, DEMO_MANAGER, 'Release checklist', false, 'recent', 'user', false, true, true, cloneRecord(assistantCaps), '2026-11-27T08:40:00Z', 'Start with the release checks, then confirm the changelog and open issues.']),
+      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'automatic', 'archived', 'can_fork', 'assistant', 'capabilities', 'updated_at', 'last_text'],
+        ['demo-auto-summary', 'demo-auto-summary', DEMO_MACHINE, DEMO_MANAGER, 'Daily summary', false, 'automatic', 'task', true, false, true, true, cloneRecord(assistantCaps), '2026-11-27T07:30:00Z', 'Three sample tasks are ready to inspect in this local demo.']),
+      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'archived', 'can_fork', 'assistant', 'updated_at', 'last_text'],
+        ['demo-archived-notes', 'demo-archived-notes', DEMO_MACHINE, DEMO_MANAGER, 'Q4 design review notes', false, 'recent', 'user', true, true, true, '2026-11-25T16:30:00Z', 'Summarized the Q4 Liquid Glass token alignment across iOS and HarmonyOS.']),
+      demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'origin', 'space', 'archived', 'can_fork', 'assistant', 'capabilities', 'updated_at', 'last_text'],
+        ['demo-space-release-ops', 'demo-space-release-ops', DEMO_MACHINE, DEMO_MANAGER, 'Release Operations kickoff', false, 'recent', 'user', 'release-ops', false, true, true, cloneRecord(assistantCaps), '2026-11-27T09:05:00Z', 'Tracking release readiness checklists, build sign-off, and rollout tasks.'])
     ];
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-space-release-ops'), [
       this.item('user', 'What is open in Release Operations right now?'),
@@ -477,9 +494,25 @@ export class DemoRepository extends HubRepository {
         ]
       ]
     ));
-    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-recent-review'), [
+    const recentReviewItems = [
       this.item('user', 'What should I review before the release?'),
       this.item('assistant', 'Start with the release checks, then confirm the changelog and open issues.\n\n| Area | Status | Notes |\n| --- | --- | --- |\n| Host tests | Pass | 42/42 suites green |\n| Diff review | Needs You | Awaiting plan sign-off |\n| Docs | Working | Changelog draft in progress |')
+    ];
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-recent-review'), recentReviewItems);
+    const tailAnchorId = Wire.text(recentReviewItems[1], 'id');
+    const tailItems = [
+      this.item('user', 'Check mobile keyboard avoidance before tagging'),
+      this.item('assistant', 'Verified compact keyboard avoidance and SafeArea bottom lift across slab and foldable.')
+    ];
+    this.demoBranches.set('demo-tail-recent-1', demoRecord(
+      ['branch_id', 'group_id', 'anchor_item_id', 'replaced_item_id', 'version_index', 'kind', 'read_only', 'partial', 'item_count', 'created_at', 'items', 'feed'],
+      ['demo-tail-recent-1', 'demo-bg-recent-tail', tailAnchorId, Wire.text(tailItems[0], 'id'), 1, 'rewind', true, false, tailItems.length, '2026-11-27T08:41:00Z', tailItems, []]
+    ));
+    this.demoTailBranches.set(this.transcriptKey(DEMO_MACHINE, 'demo-recent-review'), [
+      demoRecord(
+        ['branch_id', 'group_id', 'anchor_item_id', 'kind', 'preview', 'item_count', 'created_at'],
+        ['demo-tail-recent-1', 'demo-bg-recent-tail', tailAnchorId, 'rewind', 'Check mobile keyboard avoidance before tagging', 2, '2026-11-27T08:41:00Z']
+      )
     ]);
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-auto-summary'), [
       this.item('assistant', 'Three sample tasks are ready to inspect in this local demo:\n1. **Review release checks** (`needs_you`) — pre-release verification & open plan\n2. **Prepare the changelog** (`working`) — drafting highlights & bug fixes\n3. **Organize project notes** (`unread`) — finished architecture summary')
@@ -490,6 +523,25 @@ export class DemoRepository extends HubRepository {
       this.item('user', 'Show the detailed audit report and verification gate.'),
       this.item('assistant', '### Release Audit Summary\n\nAll host test suites passed and two files in `ReleaseDesk` are ready for sign-off.\n\n| Check | Result | Duration |\n| --- | --- | --- |\n| Unit & Domain Suite | Passed (42/42) | 1.8s |\n| Schema & Privacy Guard | Clean | 0.4s |\n| Bundle Packaging | Verified | 0.9s |\n\n```ts\nexport function verifyReleaseGate(checks: CheckResult[]): boolean {\n  return checks.every((item) => item.passed && !item.skipped);\n}\n```\n\n> A sample plan is waiting for your decision below.')
     ];
+    const reviewAnchorId = Wire.text(reviewAgentItems[1], 'id');
+    const reviewV2Id = Wire.text(reviewAgentItems[2], 'id');
+    const reviewPrevItems = [
+      this.item('user', 'Show the quick pre-release status.'),
+      this.item('assistant', 'Quick status: 42/42 host suites green; awaiting final sign-off.')
+    ];
+    this.demoBranches.set('demo-br-review-1', demoRecord(
+      ['branch_id', 'group_id', 'anchor_item_id', 'replaced_item_id', 'superseded_by_item_id', 'version_index', 'kind', 'read_only', 'partial', 'item_count', 'created_at', 'items', 'feed'],
+      ['demo-br-review-1', 'demo-bg-review', reviewAnchorId, Wire.text(reviewPrevItems[0], 'id'), reviewV2Id, 1, 'edit', true, false, reviewPrevItems.length, '2026-11-27T08:42:00Z', reviewPrevItems, []]
+    ));
+    const reviewVersions: DemoRecord[] = [
+      demoRecord(['branch_id', 'version_index', 'kind', 'preview', 'item_count', 'created_at'], ['demo-br-review-1', 1, 'edit', 'Show the quick pre-release status.', 2, '2026-11-27T08:42:00Z']),
+      demoRecord(['version_index', 'current', 'item_id', 'preview'], [2, true, reviewV2Id, 'Show the detailed audit report and verification gate.'])
+    ];
+    this.demoGroupVersions.set('demo-bg-review', cloneRecords(reviewVersions));
+    reviewAgentItems[2]['branch_group'] = demoRecord(
+      ['group_id', 'anchor_item_id', 'current_index', 'total', 'versions'],
+      ['demo-bg-review', reviewAnchorId, 2, 2, reviewVersions]
+    );
     reviewAgentItems[3]['usage'] = [demoRecord(['in', 'out', 'cache_read', 'cache_write'], [1400, 920, 48600, 2400])];
     reviewAgentItems[3]['unread'] = true;
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-agent-review'), reviewAgentItems);
@@ -507,6 +559,10 @@ export class DemoRepository extends HubRepository {
       this.toolUseItem('Bash', 'demo-changelog-test', demoRecord(['command', 'description'], ['npm test -- release-gate', 'Run release-gate checks'])),
       this.toolResultItem('demo-changelog-test', '42 passed, 0 failed (1.4s)'),
       this.item('assistant', 'The local draft groups the sample changes by feature and fix.\n\n### Highlights\n- **Foldable Workbench**: side-by-side Pulse, Code, and Machines panes\n- **Liquid Glass**: borderless inset-grouped cards across light & dark schemes\n\n### Fixes\n- Normalized per-core load labels (`Load 2.4 · 0.2/core`)\n- Prevented duplicate row subtitles on narrow screens\n\n```typescript\nexport interface ReleaseGateCheck {\n  readonly suite: string;\n  readonly passed: number;\n  readonly skipped: number;\n}\n\nexport function verifyReleaseGate(checks: readonly ReleaseGateCheck[]): boolean {\n  return checks.length > 0 && checks.every((item) => item.passed > 0 && item.skipped === 0);\n}\n```')
+    ]);
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, coverageId), [
+      this.item('user', 'Compare /demo/ReleaseDesk/CHANGELOG.md with the release checklist and list any missing entries.'),
+      this.item('assistant', 'Checked the changelog against the release checklist. Each change has a release note.')
     ]);
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-agent-notes'), [
       this.item('user', 'Summarize the architectural notes in `/demo/Notes`.'),
@@ -758,6 +814,17 @@ export class DemoRepository extends HubRepository {
     return cloneRecords(this.transcripts.get(key) || []);
   }
 
+  /** Returns branch history token and rewound tail branch summaries for a demo chat. */
+  transcriptMeta(row: ResourceRow): DemoTranscriptMeta {
+    const machine = row.machine || Wire.text(row.data(), 'machine_id');
+    const session = row.session || row.id || Wire.text(row.data(), 'session_id');
+    const key = this.transcriptKey(machine, session);
+    return {
+      history: this.transcriptHistory.get(key) || ('demo-hist-' + session),
+      tailBranches: cloneRecords(this.demoTailBranches.get(key) || []),
+    };
+  }
+
   /** Add a user message and a clearly synthetic reply to this demo chat only. */
   sendLocal(row: ResourceRow, text: string): ChatMessage[] {
     const value = nonEmpty(text, MAX_TEXT_BYTES);
@@ -783,6 +850,7 @@ export class DemoRepository extends HubRepository {
     if (resource === 'assistant') return this.assistant(parts, query, verb, input, operationId);
     if (resource === 'push') return this.pushRoute(parts, verb, input);
     if (resource === 'managers') return this.managers(parts, verb);
+    if (resource === 'workspaces') return this.workspacesRoute(parts, verb);
     if (resource === 'machines') return this.machinesRoute(parts, query, verb, input);
     if (resource === 'connectors') return this.connectorsRoute(parts, query, verb, input);
     if (resource === 'metrics') return this.allMetricsRoute(verb);
@@ -829,7 +897,7 @@ export class DemoRepository extends HubRepository {
   private item(role: string, text: string, clientId: string = ''): DemoRecord {
     this.messageSequence++;
     const item = demoRecord(['id', 'seq', 'role', 'kind', 'text', 'ts'],
-      ['demo-item-' + this.messageSequence, this.messageSequence, role, 'text', textWithin(text, MAX_TEXT_BYTES), '2026-11-11T09:00:00Z']);
+      ['demo-item-' + this.messageSequence + '#0', this.messageSequence, role, 'text', textWithin(text, MAX_TEXT_BYTES), '2026-11-11T09:00:00Z']);
     if (clientId) item['client_msg_id'] = clientId;
     return item;
   }
@@ -837,19 +905,19 @@ export class DemoRepository extends HubRepository {
   private thinkingItem(text: string): DemoRecord {
     this.messageSequence++;
     return demoRecord(['id', 'seq', 'role', 'kind', 'text', 'ts'],
-      ['demo-item-' + this.messageSequence, this.messageSequence, 'assistant', 'thinking', textWithin(text, MAX_TEXT_BYTES), '2026-11-27T08:56:00Z']);
+      ['demo-item-' + this.messageSequence + '#0', this.messageSequence, 'assistant', 'thinking', textWithin(text, MAX_TEXT_BYTES), '2026-11-27T08:56:00Z']);
   }
 
   private toolUseItem(tool: string, useId: string, input: DemoRecord): DemoRecord {
     this.messageSequence++;
     return demoRecord(['id', 'seq', 'role', 'kind', 'tool', 'tool_name', 'tool_use_id', 'input', 'ts'],
-      ['demo-item-' + this.messageSequence, this.messageSequence, 'assistant', 'tool_use', tool, tool, useId, cloneRecord(input), '2026-11-27T08:56:05Z']);
+      ['demo-item-' + this.messageSequence + '#0', this.messageSequence, 'assistant', 'tool_use', tool, tool, useId, cloneRecord(input), '2026-11-27T08:56:05Z']);
   }
 
   private toolResultItem(useId: string, text: string): DemoRecord {
     this.messageSequence++;
     return demoRecord(['id', 'seq', 'role', 'kind', 'tool_use_id', 'text', 'ts'],
-      ['demo-item-' + this.messageSequence, this.messageSequence, 'user', 'tool_result', useId, textWithin(text, MAX_TEXT_BYTES), '2026-11-27T08:56:10Z']);
+      ['demo-item-' + this.messageSequence + '#0', this.messageSequence, 'user', 'tool_result', useId, textWithin(text, MAX_TEXT_BYTES), '2026-11-27T08:56:10Z']);
   }
 
   private dequeueSessionQueue(record: DemoRecord, machine: string, session: string, appendReply: boolean): number {
@@ -889,13 +957,45 @@ export class DemoRepository extends HubRepository {
     this.transcripts.set(key, kept);
   }
 
-  private appendChat(machine: string, session: string, text: string, clientId: string): void {
+  private appendChat(machine: string, session: string, text: string, clientId: string, editGroupId: string = ''): void {
     const target = this.findChat(machine, session);
     if (!target) throw new HttpFailure(404, 'demo_chat_not_found');
-    const current = this.transcripts.get(this.transcriptKey(machine, session)) || [];
+    const key = this.transcriptKey(machine, session);
+    const current = this.transcripts.get(key) || [];
     if (current.some((item: DemoRecord) => Wire.text(item, 'client_msg_id') === clientId)) return;
     this.dequeueSessionQueue(target, machine, session, false);
-    this.appendTranscript(machine, session, [this.item('user', text, clientId), this.item('assistant', 'Received in the local demo. No message was sent to a real agent or service.')]);
+    const userItem = this.item('user', text, clientId);
+    const pendingEdit = this.pendingEditGroups.get(key);
+    const resolvedGroupId = editGroupId || (pendingEdit ? Wire.text(pendingEdit, 'group_id') : '');
+    if (resolvedGroupId) {
+      const priorVersions = cloneRecords(this.demoGroupVersions.get(resolvedGroupId) || []).filter(
+        (v: DemoRecord) => !Wire.bool(v, 'current'),
+      );
+      const nextIndex = priorVersions.length + 1;
+      const currentVersion = demoRecord(
+        ['version_index', 'current', 'item_id', 'preview'],
+        [nextIndex, true, Wire.text(userItem, 'id'), text.slice(0, 120)],
+      );
+      const versions = priorVersions.concat([currentVersion]);
+      this.demoGroupVersions.set(resolvedGroupId, cloneRecords(versions));
+      const anchorId = pendingEdit ? Wire.text(pendingEdit, 'anchor_item_id') : (current.length > 0 ? Wire.text(current[current.length - 1], 'id') : '');
+      userItem['branch_group'] = demoRecord(
+        ['group_id', 'anchor_item_id', 'current_index', 'total', 'versions'],
+        [resolvedGroupId, anchorId, nextIndex, versions.length, versions],
+      );
+      const replacedBranchId = pendingEdit ? Wire.text(pendingEdit, 'branch_id') : '';
+      if (replacedBranchId && this.demoBranches.has(replacedBranchId)) {
+        const storedBranch = this.demoBranches.get(replacedBranchId)!;
+        storedBranch['superseded_by_item_id'] = Wire.text(userItem, 'id');
+      }
+      this.pendingEditGroups.delete(key);
+      const tails = this.demoTailBranches.get(key) || [];
+      if (tails.length > 0) {
+        this.demoTailBranches.set(key, tails.filter((entry: DemoRecord) => Wire.text(entry, 'group_id') !== resolvedGroupId));
+      }
+    }
+    this.transcriptHistory.set(key, 'demo-hist-' + session + '-' + (++this.counter));
+    this.appendTranscript(machine, session, [userItem, this.item('assistant', 'Received in the local demo. No message was sent to a real agent or service.')]);
   }
 
   private chatTarget(row: ResourceRow): DemoRecord {
@@ -1179,8 +1279,9 @@ export class DemoRepository extends HubRepository {
       const id = 'demo-conversation-' + (++this.counter);
       const mode=Wire.text(body,'permission_mode',this.defaultChatPermission);
       if (!['default','acceptEdits','plan','auto','bypassPermissions'].includes(mode)) throw new HttpFailure(400,'demo_invalid_input');
-      const conversation = demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'archived', 'can_fork', 'permission_mode', 'updated_at'],
-        [id, id, DEMO_MACHINE, DEMO_MANAGER, 'New conversation', false, 'recent', false, true, mode, '2026-11-27T09:10:00Z']);
+      const convCaps = demoRecord(['read', 'send', 'rewind', 'edit_in_place', 'rewind_code'], [true, true, true, true, false]);
+      const conversation = demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'archived', 'can_fork', 'assistant', 'capabilities', 'permission_mode', 'updated_at'],
+        [id, id, DEMO_MACHINE, DEMO_MANAGER, 'New conversation', false, 'recent', false, true, true, convCaps, mode, '2026-11-27T09:10:00Z']);
       this.conversationsData.push(conversation); this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), []);
       return demoRecord(['session'], [cloneRecord(conversation)]);
     }
@@ -1213,6 +1314,13 @@ export class DemoRepository extends HubRepository {
     }
     if (parts.length === 6 && parts[1] === 'conversations' && parts[3] === 'topics' && parts[4] === 'items' && method === 'PATCH') {
       return this.demoPatchTopic(parts[2], parts[5], body);
+    }
+    if (parts.length === 6 && parts[1] === 'conversations' && parts[4] === 'branches' && method === 'GET') {
+      const machine = parts[2], convId = parts[3], branchId = parts[5];
+      if (!this.findChat(machine, convId)) throw new HttpFailure(404, 'branch_unavailable');
+      const branch = this.demoBranches.get(branchId);
+      if (!branch) throw new HttpFailure(404, 'branch_unavailable');
+      return cloneRecord(branch);
     }
     if (parts.length === 4 && parts[1] === 'conversations' && parts[3] === 'feed' && method === 'GET') {
       if (!this.findChat(DEMO_MACHINE, parts[2])) throw new HttpFailure(404, 'demo_chat_not_found');
@@ -1305,6 +1413,17 @@ export class DemoRepository extends HubRepository {
     throw new HttpFailure(404,'demo_unsupported');
   }
 
+  private workspacesRoute(parts: string[], method: string): DemoRecord {
+    if (parts.length !== 1 || method !== 'GET') throw new HttpFailure(404, 'demo_unsupported');
+    const rows: DemoRecord[] = [
+      demoRecord(['id', 'title', 'machine_id', 'cwd', 'branch', 'available'],
+        ['demo-ws-releasedesk', 'ReleaseDesk', DEMO_MACHINE, '/demo/ReleaseDesk', 'main', true]),
+      demoRecord(['id', 'title', 'machine_id', 'cwd', 'branch', 'available'],
+        ['demo-ws-notes', 'Notes', DEMO_MACHINE, '/demo/Notes', 'main', true])
+    ];
+    return demoRecord(['workspaces'], [rows]);
+  }
+
   private managers(parts: string[], method: string): DemoRecord {
     if (parts.length !== 1 || method !== 'GET') throw new HttpFailure(404, 'demo_unsupported');
     const rows: DemoRecord[] = [demoRecord(['id', 'name', 'default'], [DEMO_MANAGER, 'Local demo', true])];
@@ -1313,6 +1432,13 @@ export class DemoRepository extends HubRepository {
 
   private machinesRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
     if (parts.length === 1 && method === 'GET') return demoRecord(['machines'], [[this.machineData()]]);
+    if (parts.length === 5 && parts[1] === DEMO_MACHINE && parts[2] === 'launchers' && parts[4] === 'models' && method === 'GET') {
+      const names = parts[3] === 'claude' ? ['sonnet','opus'] : parts[3] === 'codex' ? ['codex-demo'] : [];
+      return demoRecord(['agent','models'], [parts[3], names.map(id => demoRecord(['id','name'],[id,id]))]);
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'launchers' && method === 'GET') {
+      return demoRecord(['launchers'], [['claude', 'codex', 'gemini'].map(name => demoRecord(['name','agent_type','prompt_optional'],[name,name,true]))]);
+    }
     if (parts.length >= 2 && parts[1] === DEMO_MACHINE && method === 'GET') {
       if (parts.length === 2) return demoRecord(['machine'], [this.machineData()]);
       if (parts.length === 3 && parts[2] === 'metrics') return demoRecord(['metrics'], [this.demoMachineMetrics(query['range'] || '1h')]);
@@ -1720,11 +1846,24 @@ export class DemoRepository extends HubRepository {
       Wire.text(item, 'machine_id') === parts[1] && (Wire.text(item, 'session_id') || Wire.text(item, 'id')) === sessionId);
     if (!record) throw new HttpFailure(404, 'demo_session_not_found');
     if (!action && method === 'GET') return demoRecord(['session'], [cloneRecord(record)]);
+    if (parts.length === 6 && parts[3] === 'items' && parts[5] === 'full' && method === 'GET') {
+      const items = this.transcripts.get(this.transcriptKey(DEMO_MACHINE, sessionId)) || [];
+      const found = items.find((item: DemoRecord) => Wire.text(item, 'id') === parts[4]);
+      if (!found) throw new HttpFailure(404, 'item_not_found');
+      return cloneRecord(found);
+    }
+    if (action === 'info' && parts.length === 4 && method === 'GET') {
+      return this.demoSessionInfo(record, sessionId);
+    }
     if (action === 'items' && method === 'GET') return this.transcript(record, sessionId);
     if (action === 'messages' && method === 'POST') {
       if (Wire.has(body, 'images') || Wire.has(body, 'files')) throw new HttpFailure(501, 'demo_unsupported');
       const text = nonEmpty(Wire.text(body, 'text'), MAX_TEXT_BYTES), clientId = nonEmpty(Wire.text(body, 'client_msg_id', operationId), 200);
-      this.appendChat(DEMO_MACHINE, sessionId, text, clientId); return demoRecord(['accepted', 'state'], [true, 'done']);
+      const editGroupId = Wire.text(body, 'edit_group_id');
+      this.appendChat(DEMO_MACHINE, sessionId, text, clientId, editGroupId); return demoRecord(['accepted', 'state'], [true, 'done']);
+    }
+    if (action === 'rewind' && parts.length === 4 && method === 'POST') {
+      return this.demoRewind(record, sessionId, body);
     }
     if (action === 'rename' && method === 'POST') {
       const title = Wire.text(body, 'title'), tab = Wire.text(body, 'tab_name');
@@ -1889,6 +2028,100 @@ export class DemoRepository extends HubRepository {
     throw new HttpFailure(404, 'demo_unsupported');
   }
 
+  private demoSessionInfo(record: DemoRecord, session: string): DemoRecord {
+    const key = this.transcriptKey(DEMO_MACHINE, session);
+    const items = this.transcripts.get(key) || [];
+    const turns = items.filter((it: DemoRecord) => Wire.text(it, 'role') === 'user' && Wire.text(it, 'kind') === 'text').length;
+    const info = demoRecord(
+      ['session_id', 'machine_id', 'model', 'launcher', 'version', 'permission_mode', 'effort', 'cwd', 'git_branch', 'started_at', 'turns', 'output_tokens'],
+      [
+        session,
+        DEMO_MACHINE,
+        Wire.text(record, 'model'),
+        Wire.text(record, 'launcher'),
+        '2.1.0-demo',
+        Wire.text(record, 'permission_mode', 'default'),
+        Wire.text(record, 'effort', 'medium'),
+        Wire.text(record, 'cwd', '/demo/ReleaseDesk'),
+        Wire.text(record, 'git_branch', Wire.text(record, 'branch', 'main')),
+        '2026-11-27T08:00:00Z',
+        turns,
+        2400
+      ]
+    );
+    if (Wire.has(record, 'context_tokens')) info['context_tokens'] = record['context_tokens'];
+    if (Wire.has(record, 'context_window')) info['context_window'] = record['context_window'];
+    if (Wire.has(record, 'prompt_cache')) info['prompt_cache'] = cloneRecord(Wire.object(record, 'prompt_cache'));
+    return info;
+  }
+
+  private demoRewind(record: DemoRecord, session: string, body: DemoRecord): DemoRecord {
+    const caps = Wire.object(record, 'capabilities');
+    if (Wire.has(record, 'capabilities') && Wire.bool(caps, 'rewind') === false) {
+      throw new HttpFailure(400, 'rewind_unsupported');
+    }
+    const restore = Wire.text(body, 'restore', 'conversation');
+    if (restore !== 'conversation' && restore !== 'code_and_conversation') {
+      throw new HttpFailure(400, 'demo_invalid_input');
+    }
+    if (restore === 'code_and_conversation' && Wire.bool(caps, 'rewind_code') !== true) {
+      throw new HttpFailure(400, 'rewind_unsupported');
+    }
+    const key = this.transcriptKey(DEMO_MACHINE, session);
+    const currentHistory = this.transcriptHistory.get(key) || ('demo-hist-' + session);
+    const expectedHistory = Wire.text(body, 'expected_history');
+    if (expectedHistory && expectedHistory !== currentHistory) {
+      throw new HttpFailure(409, 'rewind_mismatch');
+    }
+    const items = this.transcripts.get(key) || [];
+    const targetItemId = Wire.text(body, 'target_item_id');
+    const promptText = Wire.text(body, 'prompt');
+    const targetIdx = targetItemId
+      ? items.findIndex((it: DemoRecord) => Wire.text(it, 'id') === targetItemId)
+      : items.findIndex((it: DemoRecord) => Wire.text(it, 'role') === 'user' && Wire.text(it, 'text') === promptText);
+    if (targetIdx < 0) throw new HttpFailure(409, 'rewind_nothing');
+    const targetItem = items[targetIdx];
+    const reason = Wire.text(body, 'reason', 'rewind');
+    const existingGroup = Wire.object(targetItem, 'branch_group');
+    const existingGroupId = Wire.text(existingGroup, 'group_id');
+    const groupId = existingGroupId || ('demo-bg-' + (++this.counter));
+    const anchorItemId = targetIdx > 0 ? Wire.text(items[targetIdx - 1], 'id') : '';
+    const branchId = 'demo-br-' + (++this.counter);
+    const rewoundSlice = cloneRecords(items.slice(targetIdx));
+    const existingVersions = cloneRecords(this.demoGroupVersions.get(groupId) || []).filter(
+      (v: DemoRecord) => !Wire.bool(v, 'current'),
+    );
+    const versionIndex = existingVersions.length + 1;
+    const preview = (Wire.text(targetItem, 'text') || promptText).slice(0, 120);
+    const archivedVersion = demoRecord(
+      ['branch_id', 'version_index', 'kind', 'preview', 'item_count', 'created_at'],
+      [branchId, versionIndex, reason === 'edit' ? 'edit' : 'rewind', preview, rewoundSlice.length, new Date().toISOString()]
+    );
+    this.demoGroupVersions.set(groupId, existingVersions.concat([archivedVersion]));
+    this.demoBranches.set(branchId, demoRecord(
+      ['branch_id', 'group_id', 'anchor_item_id', 'replaced_item_id', 'version_index', 'kind', 'read_only', 'partial', 'item_count', 'created_at', 'items', 'feed'],
+      [branchId, groupId, anchorItemId, Wire.text(targetItem, 'id'), versionIndex, reason === 'edit' ? 'edit' : 'rewind', true, false, rewoundSlice.length, new Date().toISOString(), rewoundSlice, []]
+    ));
+    this.transcripts.set(key, items.slice(0, targetIdx));
+    const nextHistory = 'demo-hist-' + session + '-' + (++this.counter);
+    this.transcriptHistory.set(key, nextHistory);
+    if (reason === 'edit') {
+      this.pendingEditGroups.set(key, demoRecord(['group_id', 'anchor_item_id', 'branch_id'], [groupId, anchorItemId, branchId]));
+    } else {
+      const tails = cloneRecords(this.demoTailBranches.get(key) || []);
+      tails.push(demoRecord(
+        ['branch_id', 'group_id', 'anchor_item_id', 'kind', 'preview', 'item_count', 'created_at'],
+        [branchId, groupId, anchorItemId, 'rewind', preview, rewoundSlice.length, new Date().toISOString()]
+      ));
+      this.demoTailBranches.set(key, tails);
+    }
+    const effectivePrompt = promptText || Wire.text(targetItem, 'text');
+    return demoRecord(
+      ['prompt', 'restore', 'input_cleared', 'code_restored', 'branch_id', 'branch_group_id', 'history'],
+      [effectivePrompt, restore, reason !== 'edit', restore === 'code_and_conversation', branchId, groupId, nextHistory]
+    );
+  }
+
   private transcript(record: DemoRecord, session: string): DemoRecord {
     const items = cloneRecords(this.transcripts.get(this.transcriptKey(Wire.text(record, 'machine_id'), session)) || []);
     const last = items.length ? Wire.number(items[items.length - 1], 'seq') : 0;
@@ -1899,20 +2132,25 @@ export class DemoRepository extends HubRepository {
   private createAgentRecord(body: DemoRecord): DemoRecord {
     const machine = Wire.text(body, 'machine_id'), requestedCwd = Wire.text(body, 'cwd'), cwd = requestedCwd || '/demo/ReleaseDesk';
     const launcher = Wire.text(body, 'launcher');
-    const prompt = nonEmpty(Wire.text(body, 'prompt'), MAX_TEXT_BYTES);
+    const first = Wire.text(body, 'prompt');
+    const prompt = first || !launcher ? nonEmpty(first, MAX_TEXT_BYTES) : '';
     if (machine !== DEMO_MACHINE || !safePath(cwd) || !['', 'codex', 'claude', 'gemini'].includes(launcher)) throw new HttpFailure(400, 'demo_invalid_input');
     this.ensureRoom(this.sessionsData);
     const todoId = Wire.text(body, 'todo_id');
     const todo = todoId ? this.todosData.find((item: DemoRecord) => Wire.text(item, 'id') === todoId) : undefined;
     if (todoId && !todo) throw new HttpFailure(404, 'demo_todo_not_found');
     const id = 'demo-agent-' + (++this.counter), title = prompt.split(/\r?\n/)[0].trim().slice(0, 80) || 'New agent';
-    const capabilities = demoRecord(['read', 'send', 'approve', 'interrupt', 'terminal', 'close', 'rename'],
-      [true, true, true, true, true, true, true]);
+    const capabilities = demoRecord(
+      ['read', 'send', 'approve', 'interrupt', 'terminal', 'close', 'rename', 'rewind', 'edit_in_place', 'rewind_code'],
+      [true, true, true, true, true, true, true, true, true, true]
+    );
     const session = demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'state', 'status', 'cwd', 'repo_root', 'worktree',
       'branch', 'source_kind', 'assistant', 'archived', 'can_fork', 'capabilities', 'created_at', 'updated_at'],
       [id, id, DEMO_MACHINE, DEMO_MANAGER, title, 'working', 'working', cwd, cwd, cwd, 'demo', 'live', false, false, true,
         capabilities, '2026-11-11T09:30:00Z', '2026-11-11T09:30:00Z']);
-    if (launcher) session['launcher'] = launcher;
+    if (launcher) { session['launcher'] = launcher; session['agent'] = launcher; }
+    if (Wire.text(body, 'model')) session['model'] = Wire.text(body, 'model');
+    if (!prompt) { session['state'] = 'idle'; session['status'] = 'idle'; }
     const tab = Wire.text(body, 'tab_name').trim();
     if (tab) session['slot_name'] = nonEmpty(tab);
     this.sessionsData.unshift(session);
@@ -1922,7 +2160,7 @@ export class DemoRepository extends HubRepository {
         [DEMO_MACHINE, id, title, cwd, launcher, 'manual', '2026-11-11T09:30:00Z']));
       todo['agents'] = agents;
     }
-    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), [this.item('user', prompt), this.item('assistant', 'A sample agent was created inside the local demo.')]);
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), prompt ? [this.item('user', prompt), this.item('assistant', 'A sample agent was created inside the local demo.')] : []);
     return demoRecord(['session'], [cloneRecord(session)]);
   }
 

@@ -5362,6 +5362,7 @@ export interface ConnectorInboxThing {
   label?: string;
   title?: string;
   sender?: string;
+  preview_media?: ConnectorThreadMedia[];
   preview?: string;
   /** The thread as text, for triage, drafting and the AI twin. */
   context?: string;
@@ -7968,6 +7969,11 @@ export interface AssistantEntriesParams {
   status?: string;
   scope?: AssistantEntryScopeFilter;
   tag?: string;
+  /**
+   * Optional project name for extension memory recall filtering and boosting in decisions_query; ignored by
+   * ledger-only listing.
+   */
+  project?: string;
   type?: string;
 }
 
