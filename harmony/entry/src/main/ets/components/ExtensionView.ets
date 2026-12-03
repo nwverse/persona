@@ -361,8 +361,11 @@ export struct ExtensionView {
   }
   private rootKey(): string { return this.model.getSnapshot()?.root_key || '@root'; }
   private sectionItems(section: ExtensionViewRecord): ExtensionViewRecord[] { return records(section['items']); }
+  private allowedLink(address: string): boolean {
+    return safeHTTPS(address) || !!parseExtensionComposeLink(address) || !!parseExtensionOpenTarget(address);
+  }
   private link(address: string): void {
-    if (safeHTTPS(address) || !!parseExtensionComposeLink(address) || !!parseExtensionOpenTarget(address)) {
+    if (this.allowedLink(address)) {
       this.onLink(address);
     }
   }
@@ -1036,7 +1039,7 @@ export struct ExtensionView {
   }
 
   @Builder private linkView(item: ExtensionViewRecord) {
-    if (safeHTTPS(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(Colors.link)
+    if (this.allowedLink(Wire.text(item, 'url'))) Button(Wire.text(item, 'title')).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(Colors.link)
       .fontSize(Tokens.typeSize('buttonPrimary', this.isCompact()))
       .minFontScale(Tokens.typeMinScale('buttonPrimary'))
       .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))

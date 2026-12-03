@@ -56,7 +56,6 @@ import { ExtensionNavigation, ExtensionNavigationEntry } from '../models/Extensi
 import { extensionIcon } from '../design/ExtensionIcons';
 import type { ExtensionUINavigationEffect } from '../models/ExtensionUI';
 import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
-import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import { ComputerScreenPage } from '../components/ComputerScreenPage';
 import { isPairingAddress } from '../core/WireCompatibility';
 import { decodeContinuationState } from '../core/ContinuationState';
@@ -147,7 +146,6 @@ import type {
 } from '../core/NewAgentStart';
 import {
   AgentReconnectRetryCoordinator,
-  buildFirstMessageText,
   newAgentPermissionDetailKey,
   normalizeDirectoryInput,
   normalizeSubmittedDirectory,
@@ -344,6 +342,7 @@ struct Index {
   @Local launcherData: Record<string,Object>[] = [];
   @Local blockedLaunchers: LaunchChoice[] = [];
   @Local launchListReady: boolean = false;
+  @Local private loadingLaunchers: boolean = false;
   @Local recentSetups: RecentAgentSetup[] = [];
   @Local recentAgentDirectories: LaunchChoice[] = [];
   private agentFormScroll: Scroller = new Scroller();
@@ -2040,13 +2039,7 @@ struct Index {
     const ratio = this.rowVisibility.get(this.model.scope() + this.model.selected.key()) || 0;
     return this.detailModel === this.model && this.model.section === 1 && this.wide() && !this.rail() && this.model.selected.kind === 'session' && ratio >= 0.99;
   }
-  private openReader(address: string): void {
-    const compose = parseExtensionComposeLink(address);
-    if (compose) { void this.handoffComposeToAssistant(this.detailModel, compose.text); return; }
-    const openTarget = parseExtensionOpenTarget(address);
-    if (openTarget) { void this.openExtensionTarget(this.detailModel, openTarget); return; }
-    const safe = readerLink(address); if (safe) { this.readerAddress = safe; this.readerTitle = readerHost(safe); this.readerShown = true; }
-  }
+  private openReader(address: string): void { const safe = readerLink(address); if (safe) { this.readerAddress = safe; this.readerTitle = readerHost(safe); this.readerShown = true; } }
   @Builder readerContent() { LinkReader({ address: this.readerAddress, onHost: (host: string) => this.readerTitle = host }) }
   private openSheet(kind: string, connectionStart: string = 'password', pairingAddress: string = ''): void {
     this.navigationIntent++;
@@ -2215,12 +2208,30 @@ struct Index {
       return;
     }
     if (!this.stack.size() && this.model.section === 0 && this.model.startPageKey && this.model.startPageKey !== 'home') {
+      if (this.model.startPageKey.startsWith('p:')) {
+        const rest = this.model.startPageKey.slice(2);
+        const slash = rest.indexOf('/');
+        const extId = slash > 0 ? rest.slice(0, slash) : '';
+        const uiId = slash > 0 && slash < rest.length - 1 ? rest.slice(slash + 1) : '';
+        if (extId && uiId && !isHubPageHidden(this.model.startPageKey, this.model.sidebarConfig, this.model.demo) &&
+          this.applications.allows(this.model.profile.id, this.model.profile.manager, extId, uiId)) {
+          this.ensureMainDestination();
+          this.openExtension(this.model, extId, uiId, uiId, '', Wire.payload([], []), extId, uiId);
+          return;
+        }
+      }
       const startSpace = harmonySpaceForPageKey(this.model.startPageKey);
       if (startSpace && startSpace !== 'persona' &&
-        !isHubPageHidden(this.model.startPageKey, this.model.sidebarConfig, this.model.demo) &&
-        ['agents', 'inbox', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications'].includes(startSpace)) {
-        this.openSpace(startSpace);
-        return;
+        !isHubPageHidden(this.model.startPageKey, this.model.sidebarConfig, this.model.demo)) {
+        if (['notifications', 'token_usage'].includes(startSpace)) {
+          this.ensureMainDestination();
+          this.openSpace(startSpace);
+          return;
+        }
+        if (['agents', 'inbox', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications'].includes(startSpace)) {
+          this.openSpace(startSpace);
+          return;
+        }
       }
     }
     if (this.model.section === 2 && !this.stack.size()) this.openResources('inbox');
@@ -2673,22 +2684,43 @@ struct Index {
       await this.model.selectListedManager(owner.profile.manager, this.model.scope()).catch(() => {});
     }
     const targetOwner = this.model, scope = targetOwner.scope(), generation = targetOwner.connectionGeneration();
+    const profileScope = targetOwner.demo ? 'demo' : targetOwner.profile.id;
+    // Arm pendingComposeDraft before routing so ClientModel.select() applies Replace mode
+    // deterministically once draftLoading completes without spawning secondary chats.
+    targetOwner.setPendingComposeDraft(profileScope, draftText);
     this.spacesShown = false;
     this.phoneSettingsShown = false;
-    this.openSpace('persona');
-    await this.openMain();
-    if (this.model === targetOwner && targetOwner.owns(generation, scope)) {
-      if (!targetOwner.mainId && !targetOwner.selected.id && targetOwner.connected) {
-        try {
-          const created = await targetOwner.newConversation();
+    if (this.model.section !== 0) {
+      this.changeSection(0);
+    } else {
+      this.stack.clear();
+      this.savePath();
+    }
+    if (this.model !== targetOwner || !targetOwner.owns(generation, scope)) return;
+    try {
+      if (targetOwner.connected) {
+        const mainRow = await targetOwner.openMain();
+        if (this.model !== targetOwner || !targetOwner.owns(generation, scope)) return;
+        this.pushChat(mainRow);
+      } else {
+        const cachedMain = targetOwner.conversations.find((item: ResourceRow) =>
+          item.id === targetOwner.mainId && (!targetOwner.mainMachineId || item.machine === targetOwner.mainMachineId));
+        if (cachedMain) {
+          await targetOwner.select(cachedMain);
           if (this.model === targetOwner && targetOwner.owns(generation, scope)) {
-            this.pushChat(created);
+            this.pushChat(cachedMain);
           }
-        } catch (_) {}
+        }
       }
+      if (this.model === targetOwner && targetOwner.owns(generation, scope) && targetOwner.hasPendingComposeDraft() && !targetOwner.draftLoading) {
+        targetOwner.consumePendingComposeDraftNow();
+      }
+    } catch (_) {
       if (this.model === targetOwner && targetOwner.owns(generation, scope)) {
-        // Replace mode without auto-sending so the user reviews/edits before sending.
-        targetOwner.updateDraft(draftText);
+        await this.openMain();
+        if (this.model === targetOwner && targetOwner.owns(generation, scope) && targetOwner.hasPendingComposeDraft() && !targetOwner.draftLoading) {
+          targetOwner.consumePendingComposeDraftNow();
+        }
       }
     }
   }
@@ -4367,7 +4399,7 @@ struct Index {
       hasPreset: !!this.agentWorktree,
       hasMachinesShown: this.agentMachines().length > 0,
       hasOnlineMachine: hasOnline,
-      defaultsLoaded: this.launchListReady || !machine || !this.agentModel.connected || !!this.launcher,
+      defaultsLoaded: (!this.loadingLaunchers && !this.launchChoices.loading) || this.launchListReady || !machine || !this.agentModel.connected,
       loading: this.creatingAgent || this.switchingAgentMachine,
       starting: this.creatingAgent,
       presetNeedsModels: !!this.agentPreset && this.launchChoices.loading,
@@ -4758,19 +4790,25 @@ struct Index {
     if (!this.showSheet || this.sheetKind !== 'newagent') return;
     const machine = this.chosenAgentMachine();
     const online = this.agentModel.connected && !!machine && this.agentMachineOnline(machine);
-    if (online && !this.directory && !this.pickedAgentTree && !this.agentPanel && machine) {
-      const home = Wire.text(machine.data(), 'home');
-      const fallback = resolveDefaultAgentFolder({
-        saved: this.directory,
-        recentDirs: this.recentAgentDirectories.map((r: LaunchChoice) => r.id),
-        machineId: machine.id,
-        machineManager: this.agentModel.profile.manager,
-        machineGroup: this.agentModel.profile.id,
-        machineHome: home
-      });
-      if (fallback) {
-        this.directory = fallback;
-        this.saveAgentDraft();
+    if (online && !this.switchingAgentMachine && !this.creatingAgent) {
+      if (!this.launchListReady && !this.loadingLaunchers) {
+        void this.loadAgentLaunchers();
+      }
+      if (!this.directory && !this.pickedAgentTree && !this.agentPanel && machine) {
+        const home = Wire.text(machine.data(), 'home');
+        const fallback = resolveDefaultAgentFolder({
+          saved: this.directory,
+          recentDirs: this.recentAgentDirectories.map((r: LaunchChoice) => r.id),
+          machineId: machine.id,
+          machineManager: this.agentModel.profile.manager,
+          machineGroup: this.agentModel.profile.id,
+          machineHome: home
+        });
+        if (fallback) {
+          this.directory = fallback;
+          this.saveAgentDraft();
+        }
+        void this.loadInitialAgentDirectory();
       }
     }
     if (!this.agentWaitingForReconnect) return;
@@ -4819,7 +4857,7 @@ struct Index {
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
               .fontColor(Colors.link)
-              .constraintSize({ minHeight: 32 })
+              .constraintSize({ minHeight: Tokens.controlBar })
               .onClick(() => {
                 const blocker = this.newAgentBlocker();
                 if (blocker) this.runBlockerAction(blocker);
@@ -4993,6 +5031,7 @@ struct Index {
                 Button({ type: ButtonType.Circle }) {
                   SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Color.White])
                 }.width(18).height(18).padding(0).backgroundColor(Colors.mediaBadge)
+                  .responseRegion(ButtonStyles.touchRegion(18))
                   .onClick(() => this.newAgentAttachments?.removePhoto(photo.id))
                   .id('agent.attach.remove_photo.' + photo.id)
               }
@@ -5018,6 +5057,7 @@ struct Index {
                 Button({ type: ButtonType.Circle }) {
                   SymbolGlyph(IconActions.symbol('remove')).fontSize('14vp').fontColor([Colors.secondary])
                 }.width(24).height(24).padding(0).backgroundColor(Color.Transparent)
+                  .responseRegion(ButtonStyles.touchRegion(24))
                   .onClick(() => this.newAgentAttachments?.removeFile(file.id))
                   .id('agent.attach.remove_file.' + file.id)
               }.width('100%').padding({ left: 12, right: 8, top: 6, bottom: 6 }).backgroundColor(Colors.sheetCard).borderRadius(10)
@@ -5038,7 +5078,7 @@ struct Index {
               .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-              .fontColor(Colors.link).constraintSize({ minHeight: 36 })
+              .fontColor(Colors.link).constraintSize({ minHeight: Tokens.controlBar })
               .enabled(!!this.chosenAgentMachine() && this.agentModel.connected && !this.creatingAgent)
               .onClick(() => {
                 const m = this.chosenAgentMachine();
@@ -5049,7 +5089,7 @@ struct Index {
               .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('buttonSecondary'))
               .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-              .fontColor(Colors.link).constraintSize({ minHeight: 36 })
+              .fontColor(Colors.link).constraintSize({ minHeight: Tokens.controlBar })
               .enabled(!!this.chosenAgentMachine() && this.agentModel.connected && !this.creatingAgent)
               .onClick(() => {
                 const m = this.chosenAgentMachine();
@@ -5092,9 +5132,10 @@ struct Index {
   }
   private async loadAgentLaunchers(): Promise<void> {
     const rev = ++this.launcherRevision, form = this.agentFormRevision, owner = this.agentModel, machine = this.chosenAgentMachine()?.id;
-    this.agentLauncherOptions = []; this.agentLauncherLabels = []; this.agentPresets = []; this.agentTierProfile = ''; this.machineDefaultLabel = ''; this.launchListReady = false; this.launcherData = []; this.blockedLaunchers = []; this.defaultLauncherName = ''; this.agentUsesModelSettings = false; this.agentConfiguredModel = '';
+    this.agentLauncherOptions = []; this.agentLauncherLabels = []; this.agentPresets = []; this.agentTierProfile = ''; this.machineDefaultLabel = ''; this.launchListReady = false; this.loadingLaunchers = false; this.launcherData = []; this.blockedLaunchers = []; this.defaultLauncherName = ''; this.agentUsesModelSettings = false; this.agentConfiguredModel = '';
     if (!machine || !owner.connected) return;
     const scope = owner.scope(), epoch = owner.connectionGeneration();
+    this.loadingLaunchers = true;
     try {
       const replies = await Promise.all([
         owner.repo().call('/api/v1/machines/' + encodeURIComponent(machine) + '/launchers?purpose=agent.new'),
@@ -5125,6 +5166,11 @@ struct Index {
       this.agentLauncherLabels = allowed.map((item: Record<string,Object>) => builtinLauncherTitle(Wire.text(item,'name'),Wire.text(item,'display_name')));
       if (!this.agentPanel) this.loadAgentModels();
     } catch (_) { /* Older nodes support entering the existing launcher name directly. */ }
+    finally {
+      if (rev === this.launcherRevision && form === this.agentFormRevision) {
+        this.loadingLaunchers = false;
+      }
+    }
   }
   private agentDraftKey(): string { return 'new-agent:' + (this.agentWorktree?.key || this.agentTodo?.id || 'standalone'); }
   private async prepareAgent(todo?: ResourceRow, tree?: ProjectWorktree, keepForward: boolean = false, atDestination?: () => boolean, computer?: ResourceRow): Promise<void> {
@@ -5133,7 +5179,7 @@ struct Index {
     const current = (): boolean => revision === this.agentFormRevision && this.model.owns(generation,scope) && (!atDestination || atDestination());
     this.focusedAgentField = ''; this.agentTabName = '';
     this.startTreeSource = undefined; this.startWorktree.close(); this.startFailure = ''; this.agentPanel = '';
-    this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.agentModelId = ''; this.agentEffort = ''; this.agentPermissionMode = '';
+    this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.agentModelId = ''; this.agentEffort = ''; this.agentPermissionMode = ''; this.loadingLaunchers = false;
     this.agentWaitingForReconnect = false; this.agentReconnectRetry?.disarm(); this.newAgentAttachments?.reset();
     this.machineIntent++; this.switchingAgentMachine = false; this.agentMachineKey = ''; this.agentPreset = ''; this.projectCatalog.startError = false; this.readerShown = false; this.creatingAgent = false; this.newTask = ''; this.directory = ''; this.launcher = ''; this.agentTodo = todo; this.agentWorktree = undefined; this.pickedAgentTree = '';
     try {
@@ -5209,7 +5255,7 @@ struct Index {
     this.agentWaitingForReconnect = false; this.agentReconnectRetry?.disarm();
     this.newAgentAttachments?.syncMachine(this.machineKey(row), row.title || row.id);
     this.agentMachineKey = this.machineKey(row); this.switchingAgentMachine = true; this.startFailure = ''; this.launcherRevision++;
-    this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.pickedAgentTree = ''; this.directory = ''; this.launcher = ''; this.agentPreset = ''; this.agentModelId = ''; this.agentEffort = ''; this.agentPermissionMode = '';
+    this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.pickedAgentTree = ''; this.directory = ''; this.launcher = ''; this.agentPreset = ''; this.agentModelId = ''; this.agentEffort = ''; this.agentPermissionMode = ''; this.loadingLaunchers = false;
     try {
       const owner = await root.viewFor(row);
       if (intent !== this.machineIntent || form !== this.agentFormRevision || !root.owns(epoch,scope)) return;
@@ -5322,26 +5368,44 @@ struct Index {
       const permissionMode = sentNewAgentPermissionMode(this.agentPermissionMode, this.newAgentLauncherMeta());
       const submittedDir = normalizeSubmittedDirectory(this.directory, tree?.cwd);
       const hasStagedAttachments = !!this.newAgentAttachments?.needsPostStartDelivery();
+      const forwarded = this.chatForward.newFor(owner);
+      const hasForwardImages = !!forwarded?.images.length;
       const note = this.newTask;
       const prompt = hasStagedAttachments ? '' : this.chatForward.newPrompt(owner, note);
       const row = await owner.createAgent(prompt, machine, submittedDir, this.launcher, this.agentTodo?.id || '', valid, tree?.boundStart ? tree.sourceId : '', tree?.boundStart ? tree.source : '', this.agentModelId, effort, this.agentTabName, '', permissionMode);
-      if (!valid()) return;
-      if (hasStagedAttachments) {
-        const mergedText = buildFirstMessageText(this.chatForward.newPrompt(owner, note), '', [], 0);
-        await this.newAgentAttachments.deliverAfterCreate(owner, row, mergedText, valid);
-        if (!valid()) return;
-      } else {
-        await this.chatForward.afterNew(owner,row,note);
-        if (!valid()) return;
-      }
+      if (!owner.owns(generation, scope) || !this.model.owns(rootGeneration, rootScope)) return;
+
+      // Once the Hub has created the session, record setup and dismiss the Start sheet before post-create
+      // delivery so a failed attachment upload never causes a duplicate createAgent() on retry.
       const setup = new RecentAgentSetup(); setup.machine = this.machineKey(machine); setup.cwd = submittedDir; setup.tree = tree?.key || '';
       setup.launcher = this.launcher; setup.model = this.agentModelId; setup.effort = effort; setup.preset = this.agentPreset;
       const updated = rememberAgentSetup(this.recentSetups,setup);
       owner.saveView('recent-agent-setups',JSON.stringify(Wire.payload(['entries'],[updated]))).catch(() => {});
-      this.newAgentAttachments?.reset();
       this.agentWaitingForReconnect = false; this.agentReconnectRetry?.disarm();
       this.showSheet = false; this.newTask = ''; this.agentPermissionMode = ''; owner.saveView(draftKey, '').catch(() => {});
       row.group = owner.profile.id; row.manager = owner.profile.manager;
+
+      const afterCreateValid = (): boolean => owner.owns(generation, scope) && this.model.owns(rootGeneration, rootScope);
+      try {
+        if (hasStagedAttachments) {
+          const typedForStage = hasForwardImages ? '' : this.chatForward.newPrompt(owner, note);
+          await this.newAgentAttachments.deliverAfterCreate(owner, row, typedForStage, afterCreateValid);
+          if (hasForwardImages && afterCreateValid()) {
+            await this.chatForward.afterNew(owner, row, note);
+          } else if (forwarded && !hasForwardImages) {
+            this.chatForward.clearNew();
+          }
+        } else {
+          await this.chatForward.afterNew(owner, row, note);
+        }
+      } catch (deliveryError) {
+        if (afterCreateValid() && typeof owner.reportError === 'function') {
+          owner.reportError(deliveryError as Error);
+        }
+      } finally {
+        this.newAgentAttachments?.reset();
+      }
+      if (!afterCreateValid()) return;
       if (this.projectPlace() || this.agentTodo) this.openLinkedResource(row); else this.openPickedChat(row);
     } catch (error) { if (valid()) this.startFailure = (error as Error).message || 'failed'; }
     finally { if (revision === this.agentFormRevision) this.creatingAgent = false; }

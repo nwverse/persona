@@ -3604,14 +3604,29 @@ export struct Conversation {
     if (lastIdx < firstIdx || !this.lines.length) return;
     const reads = this.model.questionReadsFor(this.model.selected);
     const toMark: string[] = [];
-    for (let i = firstIdx; i <= lastIdx; i++) {
+    for (let i = 0; i <= lastIdx && i < this.lines.length; i++) {
       const msg = this.lines[i]?.message;
       if (!msg || msg.role !== 'user') continue;
-      // Mark opened once its answer (next assistant line or reply) enters the visible viewport.
-      const nextMsg = i + 1 < this.lines.length ? this.lines[i + 1]?.message : undefined;
-      if (!nextMsg || nextMsg.role !== 'assistant' || i + 1 > lastIdx) continue;
+      // Scan forward across intermediate process/work/plan lines until the next user turn
+      // to find this question's assistant reply line and check whether it entered the viewport.
+      let firstReplyIdx = -1;
+      let replyMsg: ChatMessage | undefined = undefined;
+      for (let j = i + 1; j < this.lines.length; j++) {
+        const candidateMsg = this.lines[j]?.message;
+        if (candidateMsg?.role === 'user') break;
+        if (candidateMsg?.role === 'assistant') {
+          if (firstReplyIdx < 0) firstReplyIdx = j;
+          if (!candidateMsg.narration) {
+            firstReplyIdx = j;
+            replyMsg = candidateMsg;
+            break;
+          }
+          if (!replyMsg) replyMsg = candidateMsg;
+        }
+      }
+      if (firstReplyIdx < firstIdx || firstReplyIdx > lastIdx || !replyMsg) continue;
       const key = questionEntryKey(msg.itemId || msg.id);
-      if (key && isQuestionAnswerUnread(key, nextMsg.at, reads) && !toMark.includes(key)) {
+      if (key && isQuestionAnswerUnread(key, replyMsg.at, reads) && !toMark.includes(key)) {
         toMark.push(key);
       }
     }

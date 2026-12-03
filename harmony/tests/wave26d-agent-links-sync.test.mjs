@@ -209,6 +209,7 @@ const tokenUsage = await import('../entry/src/main/ets/core/TokenUsage.ts');
 const { AgentLaunchChoices } = await import('../entry/src/main/ets/models/AgentLaunchChoices.ets');
 const { ExtensionUIModel } = await import('../entry/src/main/ets/models/ExtensionUI.ets');
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
+const { PhoneSearchIndex } = await import('../entry/src/main/ets/models/PhoneChatSearch.ets');
 const { InboxWorkspace } = await import('../entry/src/main/ets/models/InboxWorkspace.ets');
 const { HubProfile, ResourceRow, ChatMessage } = await import('../entry/src/main/ets/models/Wire.ets');
 const { buildWidgetSnapshotFromModel, resolveWidgetTodayTokens } = await import('../entry/src/main/ets/platform/NativeFormSync.ets');
@@ -535,8 +536,9 @@ test('Track 2: ExtensionOpenTarget (#21673) & persona://compose handoff validati
 
   // Check UI + Index compose non-autosend contract
   const indexSrc = readEts('pages/Index.ets');
-  assert.match(indexSrc, /targetOwner\.updateDraft\(draftText\)/);
-  assert.doesNotMatch(indexSrc.slice(indexSrc.indexOf('private async handoffComposeToAssistant'), indexSrc.indexOf('private extensionMenus')), /send\(/);
+  const handoffBlock = indexSrc.slice(indexSrc.indexOf('private async handoffComposeToAssistant'), indexSrc.indexOf('private extensionMenus'));
+  assert.match(handoffBlock, /setPendingComposeDraft\(/);
+  assert.doesNotMatch(handoffBlock, /newConversation\(|openSpace\(|send\(/);
 });
 
 test('Track 3: Inbox Collapsed (noise) chip appears with count, filters cleanly, and persists empty state when chosen', () => {
@@ -904,4 +906,196 @@ test('Track 8: navigation_agent_links.json has identical non-empty keys across a
   for (const locale of locales.slice(1)) {
     assert.deepEqual(keySets.get(locale), baseKeys, `${locale} mismatches base keys`);
   }
+
+  // Review Fix 7: zh_CN uses "在 {arg}" (surface/device), never "于 {arg}" (timestamp preposition)
+  const zhItems = JSON.parse(readFileSync(new URL('zh_CN/element/navigation_agent_links.json', resRoot), 'utf8')).string;
+  for (const k of ['archive_source_user_at', 'archive_source_user_close_at', 'archive_source_user_force_at', 'archive_source_space_close_at', 'archive_source_idle_at']) {
+    const val = zhItems.find(e => e.name === k)?.value || '';
+    assert.match(val, /在 \{arg\}/, `${k} must use 在 {arg}, got ${val}`);
+    assert.doesNotMatch(val, /于 \{arg\}/, `${k} must not use 于 {arg}, got ${val}`);
+  }
+});
+
+test('Review fixes: SettingsDirectory avoids chained .bindSheet(), ExtensionView linkView & openReader trust boundary', () => {
+  const settingsDirSrc = readEts('components/SettingsDirectory.ets');
+  assert.doesNotMatch(settingsDirSrc, /\}\s*\)\s*\.bindSheet\(/, 'SettingsDirectory must not chain two .bindSheet() modifiers on one node');
+  assert.match(settingsDirSrc, /Column\(\)\.width\(0\)\.height\(0\)\.bindSheet\(\$\$this\.navigationOrderOpen/);
+  assert.match(settingsDirSrc, /\.bindSheet\(\$\$this\.savedPromptsOpen/);
+
+  const navSheetSrc = readEts('components/NavigationOrderSheet.ets');
+  assert.doesNotMatch(navSheetSrc, /\}\s*\)\s*\.bindSheet\(/);
+
+  const extViewSrc = readEts('components/ExtensionView.ets');
+  const linkViewStart = extViewSrc.indexOf('@Builder private linkView(');
+  const fieldViewStart = extViewSrc.indexOf('@Builder private fieldView(', linkViewStart);
+  assert.ok(linkViewStart >= 0 && fieldViewStart > linkViewStart);
+  const linkViewBlock = extViewSrc.slice(linkViewStart, fieldViewStart);
+  assert.match(linkViewBlock, /this\.allowedLink\(Wire\.text\(item, 'url'\)\)/);
+  assert.match(extViewSrc, /safeHTTPS\(address\) \|\| !!parseExtensionComposeLink\(address\) \|\| !!parseExtensionOpenTarget\(address\)/);
+
+  // Untrusted general openReader must NOT route persona://compose or ExtensionOpenTarget
+  const indexSrc = readEts('pages/Index.ets');
+  const openReaderBlock = indexSrc.slice(indexSrc.indexOf('private openReader('), indexSrc.indexOf('@Builder readerContent('));
+  assert.doesNotMatch(openReaderBlock, /parseExtensionComposeLink|parseExtensionOpenTarget/);
+});
+
+test('Review fixes: multi-step Conversation question read scanning marks turn only once final reply enters viewport', () => {
+  const convSrc = readEts('components/Conversation.ets');
+  const start = convSrc.indexOf('  private markVisibleQuestionsInViewport(');
+  const end = convSrc.indexOf('  @Builder taskInstructions(', start);
+  assert.ok(start >= 0 && end > start);
+  const method = convSrc.slice(start, end);
+  const Harness = new Function(
+    'questionEntryKey', 'isQuestionAnswerUnread',
+    'return ' + stripTypeScriptTypes('class Harness {\n' + method + '\n}')
+  )(questionReads.questionEntryKey, questionReads.isQuestionAnswerUnread);
+
+  const marked = [];
+  const reads = { scope: 'm1/s1', since: 1000, ids: [], localOnly: false, loaded: true, pendingCount: 0 };
+  const h = Object.assign(new Harness(), {
+    active: true,
+    readingPrefix: () => 1,
+    lines: [
+      { id: 'u1', message: { id: 'q1#0', itemId: 'q1', role: 'user', at: 1500, narration: false } },
+      { id: 'process:step1', message: undefined },
+      { id: 'work1', message: undefined },
+      { id: 'plan1', message: undefined },
+      { id: 'nar1', message: { id: 'nar1', itemId: 'nar1', role: 'assistant', at: 1600, narration: true } },
+      { id: 'ans1', message: { id: 'ans1', itemId: 'ans1', role: 'assistant', at: 2000, narration: false } },
+      { id: 'u2', message: { id: 'q2', itemId: 'q2', role: 'user', at: 2500, narration: false } }
+    ],
+    model: {
+      selected: { id: 's1', machine: 'm1' },
+      isChat: () => true,
+      questionReadsFor: () => reads,
+      markQuestionAnswersRead: async (keys) => { marked.push(...keys); }
+    }
+  });
+
+  // Viewport shows u1 + intermediate process/work/narration only (prefix=1 -> line index 0..4) -> do NOT mark q1 yet
+  h.markVisibleQuestionsInViewport(1, 5);
+  assert.deepEqual(marked, []);
+
+  // Viewport now includes ans1 (line index 5 -> list index 6) -> marks q1 even though scrolled past u1
+  h.markVisibleQuestionsInViewport(3, 6);
+  assert.deepEqual(marked, ['q1']);
+});
+
+test('Review fixes: pendingComposeDraft replaces existing draft race-free and respects target conversation', async () => {
+  const client = makeMockClient(async () => ({}));
+  client.mainId = 'main-conv';
+  client.loadChat = async () => {};
+  client.acknowledgeVisibleSession = async () => {};
+
+  const mainRow = ResourceRow.from({ id: 'main-conv', machine_id: 'm1', assistant: true }, 'conversation');
+  const otherRow = ResourceRow.from({ id: 'other-session', machine_id: 'm1' }, 'session');
+  client.conversations = [mainRow];
+
+  // Seed existing saved draft for mainRow before select()
+  await client.local.put('draft:' + client.target(mainRow),
+    JSON.stringify({ text: 'stale saved draft', context: '', revision: 'r0' }));
+
+  client.setPendingComposeDraft('hub-1', 'Fresh extension compose draft');
+
+  // Selecting an unrelated session must NOT consume pendingComposeDraft
+  await client.select(otherRow, true);
+  assert.equal(client.hasPendingComposeDraft(), true);
+  assert.equal(client.draft, '');
+
+  // Selecting main conversation replaces stale saved draft unconditionally & persists
+  await client.select(mainRow, true);
+  assert.equal(client.hasPendingComposeDraft(), false);
+  assert.equal(client.draft, 'Fresh extension compose draft');
+  const persisted = JSON.parse(await client.local.get('draft:' + client.target(mainRow)));
+  assert.equal(persisted.text, 'Fresh extension compose draft');
+});
+
+test('Review fixes: sessions_lookup gate, navStartPendingUpload reset preserve, preserveReorderedNavigationKeys, todayTokensRefreshing reset & PhoneSearchIndex failure', async () => {
+  // 1. sessions_lookup gating: sessions_list alone must NOT trigger /api/v1/sessions?summary=0
+  const callsNoLookup = [];
+  const cNoLookup = makeMockClient(async path => { callsNoLookup.push(path); return {}; });
+  cNoLookup.features = ['managers', 'sessions_list'];
+  await cNoLookup.resolveSessionByIds('m1', 's1', false);
+  assert.deepEqual(callsNoLookup, []);
+
+  const callsWithLookup = [];
+  const cLookup = makeMockClient(async path => {
+    callsWithLookup.push(path);
+    return {
+      sessions: [{ session_id: 's1', machine_id: 'm1', title: 'Found' }],
+      remove: [],
+      has_more: false,
+      revision: 'rev-1'
+    };
+  });
+  cLookup.features = ['managers', 'sessions_lookup'];
+  const hit = await cLookup.resolveSessionByIds('m1', 's1', false);
+  assert.ok(hit);
+  assert.equal(callsWithLookup[0], '/api/v1/sessions?summary=0&limit=50&machine_id=m1&session_id=s1');
+
+  // 2. preserveReorderedNavigationKeys retains unmapped p:<ext>/<page> keys
+  assert.deepEqual(
+    sidebarNav.preserveReorderedNavigationKeys(
+      ['home', 'p:notes/daily', 'inbox', 'todos', 'settings'],
+      ['home', 'todos', 'inbox', 'settings']
+    ),
+    ['home', 'p:notes/daily', 'todos', 'inbox', 'settings']
+  );
+
+  // 3. navStartPendingUpload replays "start": "" on reconnect after offline Start Page reset to Main
+  const navCalls = [];
+  const cNav = makeMockClient(async (path, method, body) => {
+    navCalls.push({ path, method, body });
+    if (path === '/api/v1/navigation' && method === 'PUT') return { start: body.start ?? '' };
+    return {};
+  });
+  cNav.applyNavigationConfig({ start: 'inbox', pages: { order: ['home', 'inbox'], shown: ['inbox'], hidden: [] } }, true);
+  cNav.connected = false;
+  const savedOffline = await cNav.saveNavigationPatch({ start: '' });
+  assert.equal(savedOffline, false);
+  assert.equal(cNav.startPageKey, '');
+  cNav.connected = true;
+  await cNav.refreshNavigation(cNav.repository, cNav.connectionGeneration(), cNav.scope());
+  assert.equal(navCalls.length, 1);
+  assert.equal(navCalls[0].method, 'PUT');
+  assert.equal(Object.hasOwn(navCalls[0].body, 'start'), true);
+  assert.equal(navCalls[0].body.start, '');
+
+  // 4. PhoneChatSearch marks failed=true and clears stale matches on malformed runtime search reply
+  const searchIdx = new PhoneSearchIndex();
+  const dummyRow = ResourceRow.from({ session_id: 'old', machine_id: 'm1', title: 'Stale' }, 'session');
+  searchIdx.matches = [{ row: dummyRow, subtitle: 'old', hitId: '', ranges: [], archived: false }];
+  const searchOwner = makeMockClient(async () => ({ sessions: 'invalid-payload' }));
+  await searchIdx.lookupAgents(searchOwner, 'audit', searchIdx.revision, searchOwner.connectionGeneration(), searchOwner.scope());
+  assert.equal(searchIdx.failed, true);
+  assert.deepEqual(searchIdx.matches, []);
+  searchIdx.close();
+
+  // 5. selectProfile resets in-flight todayTokensRefreshing lock so next Hub can refresh
+  const slowDays = new Promise(() => {});
+  const cSlow = makeMockClient(async () => slowDays);
+  void cSlow.refreshTodayTokens(cSlow.repository, cSlow.connectionGeneration(), cSlow.scope());
+  await cSlow.selectProfile(new HubProfile('hub-2', 'Personal', 'https://hub2.example', 't2', '', 'personal'), false);
+  const c2Calls = [];
+  cSlow.connected = true;
+  cSlow.repository = {
+    async call(path) { c2Calls.push(path); return { usage: { zone: 'UTC', days: [{ date: new Date().toISOString().slice(0, 10), in: 55 }] } }; },
+    close() {}
+  };
+  await cSlow.refreshTodayTokens(cSlow.repository, cSlow.connectionGeneration(), cSlow.scope());
+  assert.equal(c2Calls.length, 1);
+
+  // 6. NavigationOrderSheet excludes settings from startPageOptions, wraps start picker & uses controlBar touch targets
+  const navSheetSrc = readEts('components/NavigationOrderSheet.ets');
+  assert.match(navSheetSrc, /k !== 'home' && k !== 'settings' && !this\.isHidden\(k\)/);
+  assert.match(navSheetSrc, /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/);
+  assert.match(navSheetSrc, /\.id\('navigation\.order\.reset'\)/);
+  assert.match(navSheetSrc, /\.constraintSize\(\{ minHeight: Tokens\.controlBar \}\)/);
+
+  // 7. AgentStartPicker wraps badge & Index touch targets + loadingLaunchers guard
+  assert.match(readEts('components/AgentStartPicker.ets'), /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/);
+  const idxSrc = readEts('pages/Index.ets');
+  assert.match(idxSrc, /@Local private loadingLaunchers: boolean = false;/);
+  assert.match(idxSrc, /ButtonStyles\.touchRegion\(18\)/);
+  assert.match(idxSrc, /ButtonStyles\.touchRegion\(24\)/);
 });

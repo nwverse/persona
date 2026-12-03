@@ -3,6 +3,7 @@
  * aligned with `web/src/views/settings/SidebarPages.tsx` and Android `SidebarNavigation.kt`.
  */
 
+import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
@@ -19,7 +20,8 @@ import {
   DEFAULT_HARMONY_SIDEBAR_KEYS,
   canonicalSidebarPageKey,
   hasSidebarPagesChoices,
-  orderNavigationKeys
+  orderNavigationKeys,
+  preserveReorderedNavigationKeys
 } from '../core/SidebarNavigation';
 import { ClientModel } from '../models/ClientModel';
 import { Haptics } from '../platform/Haptics';
@@ -48,6 +50,11 @@ export struct NavigationOrderSheet {
   }
 
   private pageTitle(key: string): string {
+    if (key.startsWith('p:')) {
+      const rest = key.slice(2);
+      const slash = rest.indexOf('/');
+      return slash > 0 && slash < rest.length - 1 ? rest.slice(slash + 1) : rest;
+    }
     const k = canonicalSidebarPageKey(key);
     if (k === 'home') return tr('main_chat');
     if (k === 'todos') return tr('todos');
@@ -86,7 +93,7 @@ export struct NavigationOrderSheet {
     Haptics.selection();
     const prev = this.currentPages();
     const updated: SidebarPagesConfig = {
-      order: reordered,
+      order: preserveReorderedNavigationKeys(prev.order, reordered),
       shown: prev.shown.slice(),
       hidden: prev.hidden.slice(),
       more: prev.more,
@@ -106,8 +113,9 @@ export struct NavigationOrderSheet {
     const hidden = prev.hidden.filter((item: string) => item !== key);
     if (show) shown.push(key);
     else hidden.push(key);
+    const baseOrder = this.editableKeys();
     const updated: SidebarPagesConfig = {
-      order: prev.order.length ? prev.order.slice() : this.editableKeys(),
+      order: prev.order.length ? preserveReorderedNavigationKeys(prev.order, baseOrder) : baseOrder,
       shown: shown,
       hidden: hidden,
       more: prev.more,
@@ -134,10 +142,19 @@ export struct NavigationOrderSheet {
   }
 
   private startPageOptions(): string[] {
+    const pages = this.currentPages();
     const keys = this.editableKeys();
     const out: string[] = ['home'];
     for (const k of keys) {
-      if (k !== 'home' && !this.isHidden(k)) out.push(k);
+      if (k !== 'home' && k !== 'settings' && !this.isHidden(k)) out.push(k);
+    }
+    for (const pKey of pages.order.concat(pages.shown)) {
+      if (pKey.startsWith('p:') && !this.isHidden(pKey) && !out.includes(pKey)) {
+        out.push(pKey);
+      }
+    }
+    if (this.model.startPageKey && this.model.startPageKey !== 'home' && !out.includes(this.model.startPageKey)) {
+      out.push(this.model.startPageKey);
     }
     return out;
   }
@@ -175,6 +192,7 @@ export struct NavigationOrderSheet {
                 .minFontScale(Tokens.typeMinScale('buttonSecondary'))
                 .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .fontColor(Colors.link)
+                .constraintSize({ minHeight: Tokens.controlBar })
                 .enabled(!this.model.navigationSaving)
                 .onClick(() => this.resetLayout())
                 .id('navigation.order.reset')
@@ -197,13 +215,19 @@ export struct NavigationOrderSheet {
           }
 
           PersonaSectionLabel({ text: tr('navigation_start_page_title') })
-          Row({ space: Tokens.spaceS }) {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            justifyContent: FlexAlign.SpaceBetween,
+            alignItems: ItemAlign.Center,
+            alignContent: FlexAlign.Center,
+            space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+          }) {
             Text(tr('navigation_start_page_label'))
               .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
               .fontColor(Colors.ink)
-              .layoutWeight(1)
+              .flexShrink(1)
             Button({ type: ButtonType.Normal }) {
               Row({ space: 6 }) {
                 Text(this.pageTitle(this.model.startPageKey || 'home'))
@@ -211,12 +235,16 @@ export struct NavigationOrderSheet {
                   .minFontScale(Tokens.typeMinScale('secondary'))
                   .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.link)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                 SymbolGlyph(Symbols.down).fontSize('12vp').fontColor([Colors.secondary])
               }
             }
+            .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: 10, right: 10, top: 6, bottom: 6 })
             .backgroundColor(Colors.control)
             .borderRadius(Tokens.radiusCapsule)
+            .flexShrink(0)
             .enabled(!this.model.navigationSaving && this.model.navigationSyncStatus !== 'readOnly')
             .bindMenu(this.startPageMenu)
             .id('navigation.start_page.picker')

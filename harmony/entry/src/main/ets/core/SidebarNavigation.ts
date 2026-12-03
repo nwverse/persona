@@ -353,6 +353,46 @@ export function orderNavigationKeys(defaultKeys: readonly string[], order: reado
   return out;
 }
 
+/**
+ * Reorder `reorderedSubset` keys while preserving every unmapped/web-only key (such as `p:<ext>/<page>`)
+ * from `existingOrder` in its relative slot.
+ */
+export function preserveReorderedNavigationKeys(
+  existingOrder: readonly string[],
+  reorderedSubset: readonly string[]
+): string[] {
+  const subsetSet = new Set<string>(reorderedSubset);
+  const out: string[] = [];
+  const emitted = new Set<string>();
+  let nextSub = 0;
+
+  for (const existingKey of existingOrder) {
+    if (!subsetSet.has(existingKey)) {
+      if (!emitted.has(existingKey)) {
+        out.push(existingKey);
+        emitted.add(existingKey);
+      }
+      continue;
+    }
+    while (nextSub < reorderedSubset.length && emitted.has(reorderedSubset[nextSub])) {
+      nextSub++;
+    }
+    if (nextSub < reorderedSubset.length) {
+      const candidate = reorderedSubset[nextSub++];
+      out.push(candidate);
+      emitted.add(candidate);
+    }
+  }
+  while (nextSub < reorderedSubset.length) {
+    const remaining = reorderedSubset[nextSub++];
+    if (!emitted.has(remaining)) {
+      out.push(remaining);
+      emitted.add(remaining);
+    }
+  }
+  return out;
+}
+
 export interface ArrangedHarmonyPages {
   readonly shownSpaces: string[];
   readonly hiddenSpaces: string[];

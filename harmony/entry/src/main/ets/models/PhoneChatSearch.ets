@@ -119,7 +119,12 @@ export class PhoneSearchIndex {
       const res = await model.repo().call(path);
       if (!current()) return;
       const parsed = parseRuntimeSessionSearchAnswer(res);
-      if (!parsed) return;
+      if (!parsed) {
+        this.matches = [];
+        this.partial = false;
+        this.failed = true;
+        return;
+      }
       const found: PhoneChatMatch[] = [];
       for (const item of parsed.hits) {
         const row = item.archived

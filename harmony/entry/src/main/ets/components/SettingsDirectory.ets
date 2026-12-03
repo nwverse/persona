@@ -469,6 +469,7 @@ export struct SettingsDirectory {
       }).id('settings.search.clear')
   }
   build() {
+    Stack() {
     List() {
       if (!this.advanced) ListItem() {
         Row({space:this.showDismissSearch ? 11 : 8}) {
@@ -522,12 +523,13 @@ export struct SettingsDirectory {
         dragBar: true,
         backgroundColor: Colors.sheetBackground
       })
-      .bindSheet($$this.navigationOrderOpen, this.navigationOrderSheetBuilder(), {
-        height: SheetSize.LARGE,
-        showClose: false,
-        dragBar: true,
-        backgroundColor: Colors.sheetBackground
-      })
+    Column().width(0).height(0).bindSheet($$this.navigationOrderOpen, this.navigationOrderSheetBuilder(), {
+      height: SheetSize.LARGE,
+      showClose: false,
+      dragBar: true,
+      backgroundColor: Colors.sheetBackground
+    })
+    }.width('100%').height('100%')
   }
 }
 
