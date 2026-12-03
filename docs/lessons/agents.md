@@ -2121,6 +2121,8 @@ requests can report the same input token count. Neither a changed revision nor a
 context. Preserve request sampling time from the transcript and compare it with accepted input and compaction
 boundaries. A valid below-threshold sample must suppress every output, step, and byte fallback.
 
+Codex quota updates repeat the last request counts. Date only a grown request total, keep equal-size new requests fresh, and preserve the previous sample across a bounded-tail replay. A replay after compaction must not revive the old context. Older records without request identity keep their context but no invented sample time.
+
 Automatic origin must cross the real `state.put` database adapter, SQL storage, and `state.load` boundary. A node-only JSON round trip can pass while the adapter drops the provenance on every restart. Test both the database round trip and historical display after reload; keep omitted older-peer fields distinct from explicit clearing.
 
 Recognize the canonical compaction notice as well as typed compact metadata when binding automatic origin. Codex `ContextCompaction` notices have no `Compact` pointer; skipping them drops the pending request at completion. Add display metadata only for an exact history/boundary binding, retain unknown or manual notices unchanged, and test with a real native rollout through reload and history replacement.

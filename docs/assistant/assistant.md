@@ -1285,6 +1285,8 @@ transcript/usage updates arrive shortly after turn end while the conversation st
   volume (`512 KiB` after the latest compaction notice via `session.items`), or cumulative output token growth
   (`80,000`) since the last compaction. A valid below-threshold context suppresses all fallbacks; a changed opaque
   session revision or an unchanged token count alone does not make the request sample stale.
+  Native Codex samples use the `token_count` timestamp only when cumulative request usage grows; repeated quota
+  events do not refresh it. Equal-size new requests still refresh the time, and compaction invalidates the old sample.
 - **Attribution**: the manager sends optional `compact_origin: "auto"` with its `assistant.compact` request.
   Node-initiated main-chat compaction before unattended delivery or idle release records the same origin.
   The native node persists the resulting boundary's exact history/ID and projects its existing `auto` trigger to

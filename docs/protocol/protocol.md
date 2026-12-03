@@ -792,7 +792,9 @@ chat and remembers dismissal in that browser. The main chat uses the existing su
 `context_tokens`, copied from the native transcript. It is not the session update time or an opaque revision.
 Older peers omit it. Main-conversation automatic compaction treats a plausible context as authoritative unless
 this sample predates accepted input or a known compaction; only missing, implausible, or proven stale context
-allows output/step/byte fallbacks. Repeated equal-sized requests still refresh the sample.
+allows output/step/byte fallbacks. Repeated equal-sized requests still refresh the sample. Native Codex uses
+a token-count event only when cumulative request usage grows; quota replays do not refresh the time, and
+compaction clears it until the next measured request.
 
 `prompt_cache` (#18249, `schema/wire/prompt-cache.schema.json`) is an optional object on a Claude Code session whose
 context is at least 100,000 tokens (`proto.PromptCacheMinTokens`): `expires_at`, when its prompt cache most likely
