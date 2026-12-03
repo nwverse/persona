@@ -160,8 +160,8 @@ var agySecretNames = []string{
 	"conversation_summaries.db*",
 }
 
-// inboxRuntimePolicy is the node-computed isolation policy delivered to the verified built-in Antigravity companion,
-// or to an owner-trusted local runtime (inbox_trust.go), when starting or resuming an origin:inbox conversation.
+// inboxRuntimePolicy is the node-computed isolation policy delivered to the verified built-in Antigravity companion
+// when starting or resuming an origin:inbox conversation.
 type inboxRuntimePolicy struct {
 	DenyReadPaths     []string `json:"deny_read_paths,omitempty"`
 	ForbidElicitation bool     `json:"forbid_elicitation"`

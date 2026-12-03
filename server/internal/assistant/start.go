@@ -657,17 +657,11 @@ func (s *Service) inboxPermissionMode(ctx context.Context, machine, used string)
 }
 
 // putInboxPermissionMode replaces any caller-supplied value with the manager's own AI-twin decision. The separate wire
-// field lets a new node distinguish this choice from an older manager's caller-controlled permission_mode. It also
-// puts this manager's own list of owner-trusted runtimes on an Inbox send (assistantwire.InboxTrustedRuntimesParam),
-// never a caller's: a node runs the AI twin on a third-party runtime only when the manager that sends says so.
+// field lets a new node distinguish this choice from an older manager's caller-controlled permission_mode.
 func (s *Service) putInboxPermissionMode(ctx context.Context, machine, session string, params map[string]any, origin string, originKnown bool) error {
 	delete(params, assistantwire.InboxPermissionModeParam)
-	delete(params, assistantwire.InboxTrustedRuntimesParam)
 	if !originKnown || origin != OriginInbox {
 		return nil
-	}
-	if trusted := s.hello(ctx).Models.InboxTrustedRuntimes; len(trusted) > 0 {
-		params[assistantwire.InboxTrustedRuntimesParam] = slices.Clone(trusted)
 	}
 	used, _ := params["launcher"].(string)
 	if used == "" {
@@ -694,9 +688,6 @@ func (s *Service) startPurposePermissionModeSupported(ctx context.Context, machi
 		return true
 	}
 	if l, ok := s.targetMachineLauncher(ctx, machine, used); ok {
-		if purpose == purposeAgent && mode == "auto" && runtimeSource(l.Source) {
-			return false // the node never runs a runtime's Inbox conversation in auto
-		}
 		return permissionModeSupportedForPurpose(purpose, cmp.Or(l.AgentType, l.Agent), l.PermissionModes, mode)
 	}
 	if agent := s.launcherAgent(withUnhidden(ctx, used), machine, used); agent != "" {

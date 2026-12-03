@@ -408,7 +408,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			return refusal(proto.CodeModesUnsupported, "TRAE CLI Inbox does not support plan mode", map[string]any{"delivered": "none"})
 		}
 		if isInbox && (mode == proto.ModePlan || mode == "auto") && (n.runtimeAssistant(id) || n.conversationAgent(id) == agyAgent) {
-			return fmt.Errorf("Inbox conversations do not support %s mode", mode)
+			return fmt.Errorf("Antigravity Inbox does not support %s mode", mode)
 		}
 		n.mu.Lock()
 		p := n.procs[id]
@@ -476,7 +476,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 				return errRuntimeAway(label)
 			}
 			if h != nil {
-				if isInbox && !n.runtimeAcceptsInbox(h) {
+				if isInbox && !n.runtimeSupportsInbox(h) {
 					return refusal(
 						proto.CodeLauncherIncompatible,
 						i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),

@@ -92,9 +92,8 @@ type runtimeHello struct {
 		// policy channel (separate from user messages) on session.start and session.send, and fails closed
 		// (assistant_supervision_runtime) when a nonempty policy cannot be applied (#11173).
 		SupervisionPolicy bool `json:"supervision_policy"`
-		// InboxPolicy: the runtime enforces Persona's Inbox origin attestation and isolation policy (the inbox_policy
-		// params) before exposing tools or running turns on origin:inbox. The node honours it only for the verified
-		// built-in companion or an owner-trusted local runtime (inbox_trust.go).
+		// InboxPolicy: the built-in companion enforces Persona's Inbox origin attestation and isolation policy
+		// before exposing tools or running turns on origin:inbox.
 		InboxPolicy bool `json:"inbox_policy,omitempty"`
 		// GuestIsolation: the verified runtime enforces Persona's Guest isolation attestation and policy contract
 		// (stripped built-in tools, isolated owner setup, strict MCP tool allowlist, clean teardown) for guest
@@ -218,10 +217,6 @@ type runtimeConn struct {
 	// (mcpAssistantOf). hostPIDs optionally records verified sibling desktop host PIDs (runtime.host_pids).
 	pid      int
 	hostPIDs []int
-	// relayPeer is true when the process at the other end runs personad itself (serveConn): a relay such as the
-	// manager's egress proxy for an extension's sandbox, never the runtime's own process. It is never trusted with the
-	// Inbox (inboxTrustCapsLocked).
-	relayPeer bool
 	// superseded is true once a newer runtime.hello of the same runtime replaced this connection as stale (guarded by
 	// runtimeRegistry.mu).
 	superseded bool
@@ -388,18 +383,6 @@ func (h *runtimeConn) inboxPolicy() bool {
 	return h.inboxPolicyLocked()
 }
 
-// inboxTrustCapsLocked reports whether h meets everything but the owner's list for taking origin:inbox conversations
-// as an owner-trusted third-party runtime (inbox_trust.go): a ready local runtime on the socket (not a daemon, not an
-// update-only connection, not the built-in companion and not the agy id) whose peer process is known and is not a
-// relay, declaring caps.assistant, caps.inbox_policy and caps.assistant_environment and not caps.remote_agent. The
-// node's own Inbox protections (the command gate, the generated assistant PATH and proxies) need
-// caps.assistant_environment. Callers hold h.mu.
-func (h *runtimeConn) inboxTrustCapsLocked() bool {
-	return h != nil && h.ready && !h.updateOnly && h.daemon == "" && !h.builtinAgy && h.hello.Runtime != "" &&
-		h.hello.Runtime != agyRuntimeID && h.pid > 0 && !h.relayPeer &&
-		h.hello.Caps.Assistant && h.hello.Caps.InboxPolicy && h.hello.Caps.AssistantEnvironment && !h.hello.Caps.RemoteAgent
-}
-
 type attestedWorker struct {
 	pid    int
 	procID osproc.ProcIdentity
@@ -407,8 +390,7 @@ type attestedWorker struct {
 
 // runtimeSupportsInbox reports whether h is the node's verified built-in Antigravity companion advertising full
 // Inbox origin attestation and isolation policy support. External runtimes, daemons, remote agents, and older
-// companions without caps.inbox_policy are refused here; an owner-trusted local runtime is admitted separately
-// (runtimeAcceptsInboxCall, inbox_trust.go).
+// companions without caps.inbox_policy are refused.
 func (n *Node) runtimeSupportsInbox(h *runtimeConn) bool {
 	if n == nil || !n.isBuiltinAgyRuntime(h) || !h.inboxPolicy() {
 		return false

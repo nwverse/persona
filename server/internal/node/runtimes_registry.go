@@ -61,10 +61,6 @@ type runtimeRegistry struct {
 	// hostOff says a runtime is an engine host the serving node does not enable (Node.engineHostOff, set by attach):
 	// its launchers are neither listed nor started. nil: every runtime may offer launchers.
 	hostOff func(runtime string) bool
-	// inboxTrusted says the owner trusts a runtime id with origin:inbox on the serving node (Node.inboxTrustedRuntime,
-	// set by attach): its assistant launcher is listed with inbox_trusted when it also meets inboxTrustCapsLocked.
-	// nil: none is.
-	inboxTrusted func(runtime string) bool
 	// started: sessions the hub started through a runtime (session.start), by session id: the runtime that started
 	// it and when. Another runtime that comes to run one (pi's companion starts sessions in pi-web) is told the hub
 	// drove it (runtime.driven), so its cards go to the phone first as the starter's would.
@@ -161,12 +157,10 @@ func newRuntimeRegistry() *runtimeRegistry {
 		lastInstance: map[string]string{}, originStarts: map[string]*pendingOriginStart{}}
 }
 
-// setNodePolicy replaces what the serving node decides about the runtimes' launchers: how launcher ownership excludes
-// engine runtimes it does not enable (hostOff), and which runtime ids it trusts with origin:inbox (inboxTrusted).
-func (b *runtimeRegistry) setNodePolicy(hostOff, inboxTrusted func(runtime string) bool) {
+// setHostOff replaces how launcher ownership excludes engine runtimes the serving node does not enable.
+func (b *runtimeRegistry) setHostOff(off func(runtime string) bool) {
 	b.mu.Lock()
-	b.hostOff = hostOff
-	b.inboxTrusted = inboxTrusted
+	b.hostOff = off
 	b.mu.Unlock()
 }
 
@@ -1546,9 +1540,7 @@ func (b *runtimeRegistry) launchers() []proto.Launcher {
 	for name, h := range b.launcherOwners() {
 		l, _ := h.launcherNamed(name)
 		h.mu.Lock()
-		fl := h.formLauncherLocked(l)
-		fl.InboxTrusted = h.inboxTrustedLauncherLocked(fl, b.inboxTrusted)
-		out = append(out, fl)
+		out = append(out, h.formLauncherLocked(l))
 		h.mu.Unlock()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

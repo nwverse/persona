@@ -459,7 +459,7 @@ func TestAPIPurposeRuntimeProvenanceFiltering(t *testing.T) {
 		{"paseo codex runtime", ConfiguredLauncher{Launcher: proto.Launcher{Name: "paseo-codex", Source: "paseo", Agent: "codex"}}, false},
 		{"zshrc codex launcher", ConfiguredLauncher{Launcher: proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"}}, true},
 	} {
-		if got := s.modelLauncherCompatible(apiPurpose, tc.l, nil, nil); got != tc.want {
+		if got := s.modelLauncherCompatible(apiPurpose, tc.l, nil); got != tc.want {
 			t.Errorf("modelLauncherCompatible(%s) = %v, want %v", tc.name, got, tc.want)
 		}
 	}

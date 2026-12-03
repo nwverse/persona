@@ -79,12 +79,6 @@ type Launcher struct {
 	// InboxPolicy: this verified built-in companion enforces Persona's Inbox origin attestation and isolation policy
 	// on origin:inbox. Set only by the node when all built-in companion and local environment requirements hold.
 	InboxPolicy bool `json:"inbox_policy,omitempty"`
-	// InboxTrusted: this third-party local runtime's assistant launcher may run the Inbox's AI twin (origin:inbox)
-	// because the owner trusts its runtime id (manager.json inbox.agent.trusted_runtimes, handed to the node as
-	// node.configure inbox_trusted_runtimes) and it declares caps.inbox_policy and caps.assistant_environment. Set only by
-	// the node, never together with BuiltinCompanion; the runtime itself enforces the inbox policy inside its tools
-	// (docs/integrations/runtimes.md "Inbox AI twin on an owner-trusted runtime"). Older nodes leave it out.
-	InboxTrusted bool `json:"inbox_trusted,omitempty"`
 	// GuestIsolation: this verified runtime enforces Persona's Guest isolation attestation and policy contract
 	// (stripped built-in tools, isolated owner setup, strict MCP allowlist, and deterministic teardown) for guest
 	// conversations such as meeting.room (#20011). Set only by the node when attestation requirements hold.

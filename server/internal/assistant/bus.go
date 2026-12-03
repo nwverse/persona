@@ -468,11 +468,8 @@ func (b *BusHub) storeHello(h Hello) Hello {
 	}
 	h = own.over(h)
 	b.mu.Lock()
-	prevTrusted := trustedRuntimesOf(b.hello)
-	svc, sctx := b.svc, b.ctx
 	b.hello = h
 	b.mu.Unlock()
-	svc.trustedRuntimesChanged(sctx, prevTrusted, h) // the computers online hear manager.json's change
 	return h
 }
 

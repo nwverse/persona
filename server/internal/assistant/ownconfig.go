@@ -10,8 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -83,10 +81,6 @@ type ownConfig struct {
 		JudgeAI  *aiwire.Config `json:"judge_ai"`
 		Agent    struct {
 			Machine *string `json:"machine"`
-			// TrustedRuntimes: the third-party runtime ids the owner trusts with the AI twin
-			// (docs/integrations/runtimes.md "Inbox AI twin on an owner-trusted runtime"). File-only: no app or
-			// Agent can write it (over). Normalized by readOwnConfig.
-			TrustedRuntimes []string `json:"trusted_runtimes"`
 		} `json:"agent"`
 	} `json:"inbox"`
 	HookTimeoutMinutes *int `json:"hook_timeout_minutes"`
@@ -122,51 +116,7 @@ func readOwnConfig(file string) (ownConfig, error) {
 			return c, fmt.Errorf("assistant.node_update_handoff_grace_seconds must be between 0 and %d", proto.MaxNodeUpdateHandoffGraceSeconds)
 		}
 	}
-	if in := c.Inbox; in != nil {
-		ids, err := normalizeInboxTrustedRuntimes(in.Agent.TrustedRuntimes)
-		if err != nil {
-			return c, err
-		}
-		in.Agent.TrustedRuntimes = ids
-	}
 	return c, c.ProjectReview.validate()
-}
-
-// maxInboxTrustedRuntimes bounds inbox.agent.trusted_runtimes.
-const maxInboxTrustedRuntimes = 32
-
-// inboxTrustedRuntimeRe is the shape of a runtime id, as the node takes them (node/runtimes.go runtimeIDRe).
-var inboxTrustedRuntimeRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-
-// normalizeInboxTrustedRuntimes is manager.json's inbox.agent.trusted_runtimes trimmed, canonical (compat.Source) and
-// without duplicates or empty entries; nil when none is left. An id that is not a runtime's (a bad shape, the built-in
-// companion's agy, a machine or Persona source such as zshrc or persona) or more than maxInboxTrustedRuntimes of them
-// is an error: manager.json does not read.
-func normalizeInboxTrustedRuntimes(ids []string) ([]string, error) {
-	var out []string
-	for _, raw := range ids {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			continue
-		}
-		if !inboxTrustedRuntimeRe.MatchString(id) {
-			return nil, fmt.Errorf("inbox.agent.trusted_runtimes: %q is not a runtime id", id)
-		}
-		id = compat.Source(id)
-		if id == proto.HostAgy {
-			return nil, fmt.Errorf("inbox.agent.trusted_runtimes: %q is the built-in companion, which needs no trust", id)
-		}
-		if !runtimeSource(id) {
-			return nil, fmt.Errorf("inbox.agent.trusted_runtimes: %q is not a third-party runtime", id)
-		}
-		if !slices.Contains(out, id) {
-			out = append(out, id)
-		}
-	}
-	if len(out) > maxInboxTrustedRuntimes {
-		return nil, fmt.Errorf("inbox.agent.trusted_runtimes: at most %d runtimes", maxInboxTrustedRuntimes)
-	}
-	return out, nil
 }
 
 // over is h with c's sections in place of the hello's.
@@ -216,12 +166,6 @@ func (c ownConfig) over(h Hello) Hello {
 	}
 	if c.AI != nil {
 		h.Models.AI = *c.AI
-	}
-	// Like the approval bypass above, Inbox trust is manager-file-only: a value the hello or a legacy section carried
-	// never survives, and a manager.json without it trusts none.
-	h.Models.InboxTrustedRuntimes = nil
-	if c.Inbox != nil {
-		h.Models.InboxTrustedRuntimes = slices.Clone(c.Inbox.Agent.TrustedRuntimes)
 	}
 	if in := c.Inbox; in != nil {
 		if in.TriageAI != nil {

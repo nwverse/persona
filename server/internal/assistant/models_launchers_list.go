@@ -125,7 +125,6 @@ func (s *Service) launcherViewsOf(ctx context.Context, zshrc []zshrcLaunchers) [
 
 func (s *Service) launcherViewsFrom(ctx context.Context, zshrc []zshrcLaunchers, stored []storedLauncher) []LauncherView {
 	var out []LauncherView
-	inboxTrusted := s.hello(ctx).Models.InboxTrustedRuntimes
 	checkedMachines := []string{}
 	agyAssistantMachines := []string{}
 	agyInboxMachines := []string{}
@@ -233,7 +232,7 @@ func (s *Service) launcherViewsFrom(ctx context.Context, zshrc []zshrcLaunchers,
 			if l.Assistant && !slices.Contains(v.assistantMachines, m.MachineID) {
 				v.assistantMachines = append(v.assistantMachines, m.MachineID)
 			}
-			if inboxLauncherCompatible(l, agent, inboxTrusted) && !slices.Contains(v.inboxMachines, m.MachineID) {
+			if inboxLauncherCompatible(l, agent) && !slices.Contains(v.inboxMachines, m.MachineID) {
 				v.inboxMachines = append(v.inboxMachines, m.MachineID)
 			}
 			if guestIsolatedLauncher(l) && !slices.Contains(v.guestMachines, m.MachineID) {
@@ -342,12 +341,8 @@ func (s *Service) machineLaunchersFrom(ctx context.Context, machine string, res 
 		managed = slices.DeleteFunc(managed, func(m storedLauncher) bool { return m.Agent != "agy" })
 	}
 	out := make([]proto.Launcher, 0, len(res.Launchers)+len(managed))
-	inboxTrusted := s.hello(ctx).Models.InboxTrustedRuntimes
 	for _, envelope := range res.Launchers {
 		l := proto.Launcher(envelope)
-		// The node's word alone is not enough: the flag stays only when this manager's list names the runtime too, so
-		// GET /api/v1/machines/{mid}/launchers never shows one the manager would refuse.
-		l.InboxTrusted = inboxTrustedRuntimeLauncher(l, inboxTrusted)
 		if (proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource) && !d.ExternalInventory {
 			continue // a historical snapshot never replaces the current node's enabled-source handshake
 		}
@@ -509,7 +504,6 @@ func (s *Service) purposeProviders(ctx context.Context, machine, purposeID strin
 	}
 	p.MachineID = machine
 	stored := s.storedLaunchers(ctx)
-	hello := s.hello(ctx)
 	current := slices.Clone(picker)
 	agyAssistant := picker == nil || slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool { return cmp.Or(l.AgentType, l.Agent) == "agy" && l.Assistant })
 	agyBuiltin := picker != nil && slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool {
@@ -532,14 +526,14 @@ func (s *Service) purposeProviders(ctx context.Context, machine, purposeID strin
 			}})
 		}
 	}
-	current = sessionLaunchers(current, hello.Models.Launchers[machine])
+	current = sessionLaunchers(current, s.hello(ctx).Models.Launchers[machine])
 	hidden := s.hiddenLaunchers(ctx)
 	allowed := map[string]bool{}
 	for _, l := range current {
 		if l.Name == "" || slices.Contains(hidden, l.Name) && compat.Source(l.Source) != "persona" {
 			continue
 		}
-		if s.modelLauncherCompatible(p, l, stored, hello.Models.InboxTrustedRuntimes) {
+		if s.modelLauncherCompatible(p, l, stored) {
 			allowed[l.Name] = true
 		}
 	}

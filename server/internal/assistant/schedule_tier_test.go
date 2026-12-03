@@ -375,7 +375,7 @@ func TestTraexAssistantLauncherScope(t *testing.T) {
 	} {
 		p := ModelPurpose{ID: tc.id, Kind: "launcher", MachineID: "server"}
 		l := ConfiguredLauncher{Launcher: proto.Launcher{Name: "traex", Agent: "traex", Source: "zshrc", Assistant: tc.capable}}
-		if got := s.modelLauncherCompatible(p, l, nil, nil); got != tc.want {
+		if got := s.modelLauncherCompatible(p, l, nil); got != tc.want {
 			t.Errorf("%s capable=%v: got %v", tc.id, tc.capable, got)
 		}
 	}

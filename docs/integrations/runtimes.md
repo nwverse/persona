@@ -483,7 +483,7 @@ These checks are `testing/conformance.mjs`: the end-to-end tests for DSH (`integ
 ## Assistant (optional)
 
 A runtime can be the backend of the "Persona" tab's assistant, Lark `/agent`, and scheduled tasks (all of which go through node's `assistant.send`), alongside Claude Code and Codex.
-By default the Inbox's AI twin (`origin: inbox`) runs only on the Claude, Codex or TRAE command lines or the verified built-in Antigravity companion, and is refused with `inbox_launcher_unsupported` / `launcher_incompatible` elsewhere. The owner can trust a local third-party runtime with it in `manager.json` `inbox.agent.trusted_runtimes` ([Inbox AI twin on an owner-trusted runtime](#inbox-ai-twin-on-an-owner-trusted-runtime)). Three things stay off a third-party runtime whatever it declares or the owner trusts: guest conversations run only on Claude Code or the verified built-in companion; the purposes the manager calls a model for directly (Inbox triage, judging and drafts, the knowledge base) need an API provider or a command-line launcher; and remote agents (`caps.remote_agent`) never take the AI twin. A main chat supervises the Agents it hands work to only when its runtime declares `caps.supervision_policy` (otherwise set `assistant.supervise` to a Claude or Codex launcher). A runtime's launcher also has to be switched on under Settings › discovered tools before a picker offers it.
+Three things stay off a third-party runtime, whatever it declares: the Inbox's AI twin and guest conversations (`origin: inbox` / guest) run only on the Claude, Codex or TRAE command lines or the verified built-in Antigravity companion, and are refused with `inbox_launcher_unsupported` / `launcher_incompatible` elsewhere; the purposes the manager calls a model for directly (Inbox triage, judging and drafts, the knowledge base) need an API provider or a command-line launcher; and a main chat supervises the Agents it hands work to only when its runtime declares `caps.supervision_policy` (otherwise set `assistant.supervise` to a Claude or Codex launcher). A runtime's launcher also has to be switched on under Settings › discovered tools before a picker offers it.
 A runtime becomes one this way:
 `createRuntime(…, {assistant: true})` (the driver must have `start` and `send`) declares `caps.assistant` in hello; its launcher in `launchers.list` then carries
 `assistant: true`, the App's assistant launchers include it (`Launcher.runsAssistant`), and the hub accepts it as `assistant.launcher`. The assistant layer stays in node
@@ -499,65 +499,6 @@ Lark tokens and gates. node drives it with calls the protocol already has:
 A **local** runtime can opt into `caps.assistant_environment`. Node then supplies `env` as an object mapping environment variable names to values on `session.start`, `session.send`, `session.modes`, and an assistant `session.fork`. This is the existing generic Assistant environment: the generated `assistant-bin` / `assistant-bins` command directory first on `PATH`, `PERSONA_ASSISTANT_BIN`, `PERSONA_SPACE`, non-proxied gate variables, and—for Auth-backed or relayed (`socket_env`) command gates—a session-scoped local gate proxy address in `base_env` reused idempotently per `(session, command)` across turns, mode changes, forks, interrupt-only assistant closes, and same-instance reconnects until an explicit runtime close, instance replacement, or disconnect past the reconnect grace window. It never contains Auth-held credentials, raw `socket_env` paths, a direct upstream replacing their proxy address, or raw secret references; the node's gate proxy injects credentials and enforces gate and space rules. Missing credentials stay absent rather than substituting the raw configuration. For eligible static proxy-authenticated Lark send/reply commands routed through `assistant_command_gate` or the node's MCP command-gate tool (`assistantGateTool`), node also declares `editable_text`, applies edited Allow answers by rewriting the JSON body inside `gateProxy` (bound once to the unmodified original request), preserves detached `pending: true` dismissals so the runtime cancels or finishes the turn cleanly without executing or retrying, and returns explicit owner deny notes (without `reason: "gate_rule"` on `assistant_command_gate`, and in the tool error result on `assistantGateTool`).
 
 Apply a snapshot only when spawning that conversation's **dedicated Assistant worker**. Keep it with the conversation for an idle/crash replacement and use the newest supplied snapshot for the next worker; changing an already-running process's environment is neither required nor possible. Never put it on the companion, model probes, or the shared ordinary-Agent worker, and never log its values. Runtimes without the capability and daemon / remote runtimes receive no `env` field. Their wire contract and gate-only credential boundary stay unchanged.
-
-### Inbox AI twin on an owner-trusted runtime
-
-Audience: the owner of a self-hosted setup who runs a third-party runtime they trust, and the people who write such a
-runtime. Nothing changes until the owner opts in: with `inbox.agent.trusted_runtimes` absent or empty, every runtime
-other than the built-in ones is refused for the Inbox exactly as before.
-
-**Turning it on.** The administrator names the runtime ids in the manager's `manager.json`
-([config.md](../operations/config.md) "manager.json"), for example
-`"inbox": {"agent": {"trusted_runtimes": ["example-runtime"]}}`. Only the file sets it: it is not a `persona_settings`
-key, so neither an app nor an Agent can widen it. The manager hands the list to each computer's node
-(`node.configure {"inbox_trusted_runtimes": [...]}`, only to a node announcing `inbox_trusted_runtimes_v1`; `[]`
-clears it) and repeats its own list on every Inbox `assistant.send` / `session.send` (`inbox_trusted_runtimes`).
-A runtime then takes an Inbox conversation only when both lists name it and all of these hold:
-
-- it is connected to the local runtime socket as a local process: not a daemon from `daemons.json`, not a relay such
-  as the extension sandbox's egress proxy (the node refuses a peer that runs `personad`), and with its peer process ID
-  known, which today means Linux or macOS;
-- it declares `caps.assistant`, `caps.inbox_policy` and `caps.assistant_environment`, and not `caps.remote_agent`;
-- it is not the built-in companion's id `agy`.
-
-Its assistant launcher in `launchers.list` then carries `inbox_trusted: true` (never `builtin_companion` or
-`inbox_policy`), and the model configuration accepts it for `inbox.agent`
-([model-config.md](../assistant/model-config.md) "AI twin override (#4232)"). The launcher still has to be switched
-on under Settings › discovered tools.
-
-**What the runtime must do.** On `session.start`, `session.send` and `session.modes` of an Inbox conversation it
-receives `origin: "inbox"`, a one-time `origin_token` and `inbox_policy {deny_read_paths, forbid_elicitation,
-force_command_ask}`, the same policy the built-in companion gets. Before it loads tools into a new or restarted worker
-it must call `session.attest_origin {session_id, origin, origin_token, worker_pid}` (the SDK's `attestOrigin`), where
-`worker_pid` strictly descends from the runtime's own process and is the process that runs the conversation's tools,
-not a stand-in. The node checks this when the session starts and when a conversation becomes an Inbox one, and closes
-the session otherwise; a worker the runtime replaces on its own in between (a crash, an idle restart) is not checked by
-the node, so keeping one attested worker for the conversation's turns is the runtime's responsibility. A conversation that changes between ordinary and Inbox use is
-sent `restart_worker: true` (with `origin: "inbox"` and a new `origin_token` when it becomes an Inbox one, with
-`origin: ""` when it stops being one): replace the worker, and attest the new one before it loads tools when the
-origin is `inbox`, or the node closes the session. It must not
-report `auto`, `plan` or an unrequested `bypassPermissions` mode for the conversation, and the manager never saves
-`auto` for it. The `runtime.hello` feature `inbox_policy` stays built-in only, because features are fixed when the
-runtime connects and the owner's list usually arrives later: key the Inbox handling on the per-call `origin`,
-`origin_token` and `inbox_policy` instead.
-
-**What the node still enforces, and the card shape it needs.** Question cards from the conversation are dismissed.
-A permission card is hard-denied for a secret path only when the node can read the path from it: the card's `cwd`, or
-a `tool_name` that is one of the file and search tools the node knows with its paths as structured `tool_input`
-(a card whose input is not valid JSON, or is nested too deeply, is denied). The assistant command gate (including
-the Inbox's outbound-message deny) runs only for a card with `tool_name` `Bash` and the whole command in
-`tool_input.command`; a command card under another tool name, or with a cut or empty command, is an ordinary
-confirmation the gate never saw. So ask for every command with `interaction.create` in that shape, and for file
-access with a known file tool's name and structured paths. A mode escalation reported from `session.start` closes the
-session; one reported from `session.modes` is refused and dropped. A direct `session.send` to an Inbox session is
-refused. Prompt file references in an Inbox task stay built-in only
-(`assistant-schedule.file_runtime_unsupported`).
-
-**What the owner is trusting.** Enforcing `deny_read_paths`, no elicitation and asking before commands inside the
-runtime's own tools is the runtime's responsibility; the node cannot see tools that run without asking. The owner is
-trusting whatever local program announces that runtime id with the Inbox's untrusted message content and the AI
-twin's tools. The deny list does not cover the runtime's own credential directories. Trust is by runtime id, not by
-executable or package hash, so name only a runtime whose installation you control.
 
 Antigravity sends ordinary user text before the ACP embedded context resource. Native workflow commands also start
 with their text and put the resource after any images and the refused-image notice. Other slash-leading messages

@@ -18,8 +18,8 @@ import (
 
 // nodeConnectCalls is the new-connection configuration callback (devices.Options.NodeCalls): the node's own settings
 // (node.configure: Antigravity idle compaction and the sessions with cards waiting, agyNodeConfigureCall; the BotMux
-// Owner Union ID, botmuxOwnerNodeCall; the owner-trusted Inbox runtimes, inboxTrustNodeCall), then its providers
-// (managedNodeCalls). A read that fails holds back only its own call. A computer waiting to be confirmed gets nothing.
+// Owner Union ID, botmuxOwnerNodeCall), then its providers (managedNodeCalls). A read that fails holds back only its
+// own call. A computer waiting to be confirmed gets nothing.
 func (s *Service) nodeConnectCalls(ctx context.Context, machine string) []devicewire.NodeCall {
 	providers := s.managedNodeCalls(ctx, machine)
 	if len(providers) == 0 && s.machinePending(ctx, machine) {
@@ -31,9 +31,6 @@ func (s *Service) nodeConnectCalls(ctx context.Context, machine string) []device
 	}
 	if ownerCall, ok := s.botmuxOwnerNodeCall(ctx, machine); ok {
 		calls = append(calls, ownerCall)
-	}
-	if trustCall, ok := s.inboxTrustNodeCall(ctx, machine); ok {
-		calls = append(calls, trustCall)
 	}
 	return append(calls, providers...)
 }

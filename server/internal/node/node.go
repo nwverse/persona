@@ -187,9 +187,6 @@ type Node struct {
 	// managed.go); "" leaves claude to its default.
 	claudeStartDir atomic.Pointer[string]
 	fsw            fsWatcher // the folders the web panels have open (fswatch.go)
-	// inboxTrusted: the runtime ids the owner trusts with origin:inbox (node.configure inbox_trusted_runtimes,
-	// inbox_trust.go). Empty on a new Node, so a new connection refuses until the manager hands the list over.
-	inboxTrusted atomic.Pointer[[]string]
 
 	mu      sync.Mutex
 	titleMu sync.Mutex // orders the custom-title lines renames write (rename.go retitle)
@@ -1177,10 +1174,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		DefaultPermissionMode  string `json:"default_permission_mode"`  // manager default, not a conversation choice
 		PermissionModeExplicit bool   `json:"permission_mode_explicit"` // generic mode is a deliberate conversation choice
 
-		// InboxTrustedRuntimes: manager-only, the runtime ids the calling manager trusts with origin:inbox on this
-		// assistant.send / session.send (inbox_trust.go); absent by default and from an older manager.
-		InboxTrustedRuntimes []string `json:"inbox_trusted_runtimes"`
-
 		Runtime         string                   `json:"runtime"` // external admission only; never selects a native runtime
 		External        *proto.ExternalExecution `json:"external"`
 		ConfiguredAgent string                   `json:"configured_agent"` // strict work-session options: hub.json specifies the harness
@@ -1210,7 +1203,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 	}
-	ctx = withInboxTrustedCall(ctx, p.InboxTrustedRuntimes)
 	if !routeEpochChecked(ctx) {
 		fenceSID := p.SessionID
 		if fenceSID == "" && devicewire.IsSessionStart(method) {
@@ -1729,10 +1721,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (hostbotmux_owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
-			// InboxTrustedRuntimes: the runtime ids the owner trusts with origin:inbox (manager.json
-			// inbox.agent.trusted_runtimes, inbox_trust.go); nil leaves them as they are, [] clears them. Sent only to a
-			// node announcing nodeproto.InboxTrustedRuntimes.
-			InboxTrustedRuntimes *[]string `json:"inbox_trusted_runtimes"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -1750,7 +1738,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
 			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
 		}
-		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.InboxTrustedRuntimes == nil) { // partial updates leave the directories
+		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
@@ -1774,9 +1762,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if c.BotmuxOwnerUnionID != nil {
 			n.setBotmuxOwner(*c.BotmuxOwnerUnionID)
-		}
-		if c.InboxTrustedRuntimes != nil {
-			n.setInboxTrustedRuntimes(*c.InboxTrustedRuntimes)
 		}
 		if c.ClaudeStartDir != nil {
 			d := strings.TrimSpace(*c.ClaudeStartDir)

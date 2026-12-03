@@ -872,10 +872,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 					return "", errRuntimeAway(cmp.Or(label, rl))
 				}
 			}
-			if !n.runtimeAcceptsInboxCall(ctx, targetRuntime) {
+			if !n.runtimeSupportsInbox(targetRuntime) {
 				// External runtimes and older companions do not attest origin before tool/MCP loading. Refuse rather
-				// than leave an unguarded startup window; verified built-in Antigravity, Claude, and Codex enforce I1-I11,
-				// and an owner-trusted local runtime declaring caps.inbox_policy is trusted to (inbox_trust.go).
+				// than leave an unguarded startup window; verified built-in Antigravity, Claude, and Codex enforce I1-I11.
 				return "", refusal(
 					proto.CodeLauncherIncompatible,
 					i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),

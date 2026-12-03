@@ -128,9 +128,7 @@ func (n *Node) engineHostLaunchers(h *runtimeConn) []proto.Launcher {
 	taken := make(map[string]bool, len(own))
 	h.mu.Lock()
 	for _, l := range own {
-		fl := h.formLauncherLocked(l)
-		fl.InboxTrusted = h.inboxTrustedLauncherLocked(fl, n.inboxTrustedRuntime)
-		out = append(out, fl)
+		out = append(out, h.formLauncherLocked(l))
 		taken[l.Name] = true
 	}
 	runtime := h.hello.Runtime

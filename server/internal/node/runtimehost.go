@@ -126,7 +126,7 @@ func (rh *RuntimeHost) attach(n *Node) {
 	rh.hubSeq++
 	rh.hubEpoch++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
-	rh.reg.setNodePolicy(n.engineHostOff, n.inboxTrustedRuntime)
+	rh.reg.setHostOff(n.engineHostOff)
 	rh.reg.resetWatches()
 	if gp := n.existingGates(); gp != nil {
 		rh.gp = gp
@@ -532,15 +532,11 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	if pid > 0 {
 		procID = osproc.Identify(pid)
 	}
-	// A relay outside this node's lineage (the manager's egress proxy when the manager does not run this node) still
-	// has a pid: it is told by its executable and is never trusted with the Inbox (inboxTrustCapsLocked).
-	relay := pid > 0 && peerRunsPersonad(pid)
 	h := rh.reg.add(peer)
 	h.mu.Lock()
 	h.drop = cancel
 	h.daemon = daemon
 	h.pid = pid
-	h.relayPeer = relay
 	h.mu.Unlock()
 	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return rh.request(ctx, h, method, params)
@@ -1299,17 +1295,16 @@ func (rh *RuntimeHost) servePackage(h *runtimeConn, params json.RawMessage) (any
 	return map[string]any{"name": pkg.Name, "hash": pkg.Hash, "version": rh.version, "files": files}, nil
 }
 
-// attestSessionOrigin handles session.attest_origin from the verified built-in Antigravity companion, or from an
-// owner-trusted local runtime (inbox_trust.go), before it loads MCP servers into a new or restarted origin:inbox worker.
-// It atomically consumes the single-use origin_token, verifies OS process-tree ancestry when peer PID is available,
-// persists Origin=inbox in node state, and binds the worker PID before replying so the first MCP or permission
-// callback sees the attested Inbox boundary with zero startup window.
+// attestSessionOrigin handles session.attest_origin from the verified built-in Antigravity companion before it loads
+// MCP servers into a new or restarted origin:inbox worker. It atomically consumes the single-use origin_token, verifies
+// OS process-tree ancestry when peer PID is available, persists Origin=inbox in node state, and binds the worker PID
+// before replying so the first MCP or permission callback sees the attested Inbox boundary with zero startup window.
 func (rh *RuntimeHost) attestSessionOrigin(h *runtimeConn, params json.RawMessage) (any, error) {
 	n := rh.current()
 	if n == nil {
 		return nil, &rpc.Error{Message: "no hub connected", Code: "node_gone"}
 	}
-	if !n.runtimeAcceptsInbox(h) {
+	if !n.runtimeSupportsInbox(h) {
 		return nil, &rpc.Error{
 			Code:    proto.CodeLauncherIncompatible,
 			Message: "runtime does not support inbox origin attestation",

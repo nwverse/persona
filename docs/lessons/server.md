@@ -341,16 +341,6 @@ Go marshals a nil slice as `null`, so lifting the last blocked pattern stored no
 the directory, and its sessions stayed hidden. A field where null means "leave it" must be sent as `[]` when it is
 empty, and a fake peer in a test must read null the way the real one does, or it hides exactly this.
 
-## A new partial node.configure field joins the node's partial-update guard (2026-12-03)
-
-The node's `node.configure` resets its Claude directories unless the call names `claude_dirs` or one of the fields it
-knows as partial (`keep_sessions`, `agy_idle_compaction`, `pending_interaction_sessions`, `botmux_owner_union_id`,
-`inbox_trusted_runtimes`; `server/internal/node/node.go`). The devices layer adds `claude_dirs` to every
-`node.configure` it forwards (`withClaudeDirs`), which hides a missing guard entry in production but not for any other
-caller or test. Add a new partial field to that guard, and send a field that hands a node trust
-(`inbox_trusted_runtimes`) only to a node announcing a capability for it, so an older node is never told of something
-it would not apply.
-
 ## Nothing on a handshake path may wait on system_profiler (2026-11-13, #6028)
 
 `sysmon.ReadSystem` ran `system_profiler SPHardwareDataType` for the Mac's model name, under a 10 s timeout, on the

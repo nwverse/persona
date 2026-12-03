@@ -267,25 +267,6 @@ The AI twin's own saved mode is authorization metadata, not a caller's model cho
 
 Origin attestation, the Inbox MCP/tool gate and Lark outbound policy are unchanged in every combination.
 
-### Owner-trusted Inbox runtimes (`inbox_trusted_runtimes_v1`)
-
-The owner can trust a local third-party runtime with the Inbox's AI twin in `manager.json`
-`inbox.agent.trusted_runtimes` ([runtimes.md](../integrations/runtimes.md), "Inbox AI twin on an owner-trusted
-runtime"). Every field is additive and absent while the list is empty: `node.configure` `inbox_trusted_runtimes`
-(`[]` clears it), `inbox_trusted_runtimes` on an Inbox `assistant.send` / `session.send` (manager-only, like
-`inbox_permission_mode`), and `inbox_trusted` on a launcher in `launchers.list` and
-`GET /api/v1/machines/{mid}/launchers`. The one change a default deployment sees is the node capability
-`inbox_trusted_runtimes_v1` in `node.info`, which a new node always announces so a manager knows it may send the
-`node.configure` field. It does not raise the protocol floor.
-
-| Pair or state | Behavior |
-| --- | --- |
-| New manager and capable node | The manager hands its non-empty list on each new connection and every change, `[]` included, to every online node announcing the capability; the node lists `inbox_trusted` for a trusted runtime that meets the local and caps rules and admits an Inbox send only when the send's own list names the runtime too. |
-| New manager and older node | No capability, so no `node.configure` field. The older node never flags `inbox_trusted`, the manager refuses the launcher for `inbox.agent`, and the node refuses the runtime as before. |
-| Older manager and new node | Nothing sends the list: the node's set stays empty, no launcher is flagged, and every third-party runtime is refused as before. |
-| New node before the list arrives, or a new hub connection | A new connection starts with an empty set and refuses until the manager hands the list over again; the node sends `launchers.changed` when its set changes. |
-| Manager.json without the list, or a hello carrying one | The manager trusts nothing: only `manager.json` sets it, and it replaces any value the hello carries. |
-
 ### Ordinary assistant permission defaults on resume (#13653)
 
 The manager sends its current default as `default_permission_mode` and marks a deliberate generic choice with

@@ -403,7 +403,6 @@ func sessionLaunchers(discovered, configured []ConfiguredLauncher) []ConfiguredL
 			}
 		}
 		if !found && override.Name != "" {
-			override.InboxTrusted = false // only a node, for a runtime it trusts, says a launcher may run the Inbox
 			list = append(list, override)
 		}
 	}

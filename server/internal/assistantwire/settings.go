@@ -100,12 +100,6 @@ var (
 // Older nodes ignore it and retain their default clamp; newer nodes never treat its absence as permission to bypass.
 const InboxPermissionModeParam = "inbox_permission_mode"
 
-// InboxTrustedRuntimesParam is manager-only authorization metadata on assistant.send and session.send of an Inbox
-// conversation: the runtime ids the manager's manager.json trusts with the AI twin (inbox.agent.trusted_runtimes). A
-// newer node runs an origin:inbox conversation on a third-party runtime only when this names it and the node's own
-// list (node.configure inbox_trusted_runtimes) does too. Absent when the list is empty; older nodes ignore it.
-const InboxTrustedRuntimesParam = "inbox_trusted_runtimes"
-
 // DefaultPermissionModeParam carries the manager's current default separately from an explicit permission_mode.
 // PermissionModeExplicitParam marks the latter as a deliberate per-conversation choice. Older nodes ignore both and
 // retain their legacy resume behavior; newer nodes keep the legacy behavior when an older manager omits them.

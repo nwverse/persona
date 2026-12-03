@@ -116,28 +116,17 @@ func headlessPurpose(p ModelPurpose) bool {
 }
 
 // inboxLauncherCompatible reports whether one machine's launcher entry l (running resolved agent) is allowed to
-// execute the Inbox AI twin (origin:inbox). Only non-runtime Claude Code, Codex, and TRAE CLI launchers, a verified
-// built-in Antigravity companion that explicitly advertises InboxPolicy, and an owner-trusted runtime's assistant
-// launcher (inboxTrustedRuntimeLauncher with trusted, manager.json inbox.agent.trusted_runtimes) are permitted.
-func inboxLauncherCompatible(l proto.Launcher, agent string, trusted []string) bool {
+// execute the Inbox AI twin (origin:inbox). Only non-runtime Claude Code, Codex, and TRAE CLI launchers, plus a
+// verified built-in Antigravity companion that explicitly advertises InboxPolicy, are permitted.
+func inboxLauncherCompatible(l proto.Launcher, agent string) bool {
 	src := compat.Source(l.Source)
 	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 		return false
 	}
 	if runtimeSource(l.Source) {
-		return agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy || inboxTrustedRuntimeLauncher(l, trusted)
+		return agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy
 	}
 	return agent == "" || agent == "claude" || agent == "codex" || agent == "traex"
-}
-
-// inboxTrustedRuntimeLauncher reports whether l is the assistant launcher of a third-party runtime the owner trusts
-// with the Inbox's AI twin: its node says so (InboxTrusted: a local runtime declaring caps.inbox_policy and
-// caps.assistant_environment that the node's own list names) and so does this manager's list, trusted
-// (manager.json inbox.agent.trusted_runtimes). It is never the built-in companion, and unlocks nothing the built-in
-// companion does (managed Antigravity providers, model.run, meeting.room).
-func inboxTrustedRuntimeLauncher(l proto.Launcher, trusted []string) bool {
-	return l.InboxTrusted && l.Assistant && !l.BuiltinCompanion && runtimeSource(l.Source) &&
-		slices.Contains(trusted, compat.Source(l.Source))
 }
 
 // inboxProviderCompatible reports whether launcher-kind provider v is compatible with inbox.agent (origin:inbox).
@@ -255,8 +244,7 @@ func (s *Service) modelProviderCompatible(p ModelPurpose, v ModelProvider, store
 
 // modelLauncherCompatible applies the shared provider rule to the current, merged launcher on one machine. Unlike
 // the global discovery table, this includes new shell launchers, hub.json wrappers and a runtime's current caps.
-// inboxTrusted is manager.json's inbox.agent.trusted_runtimes (inboxTrustedRuntimeLauncher), read only for inbox.agent.
-func (s *Service) modelLauncherCompatible(p ModelPurpose, l ConfiguredLauncher, stored []storedLauncher, inboxTrusted []string) bool {
+func (s *Service) modelLauncherCompatible(p ModelPurpose, l ConfiguredLauncher, stored []storedLauncher) bool {
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && externalLauncherError(l.Launcher) == nil
 	}
@@ -288,11 +276,11 @@ func (s *Service) modelLauncherCompatible(p ModelPurpose, l ConfiguredLauncher, 
 	}
 	if p.ID == purposeAgent && v.Kind == "launcher" {
 		if runtime || v.Agent == "agy" {
-			if !(v.Agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy) && !inboxTrustedRuntimeLauncher(l.Launcher, inboxTrusted) {
+			if !(v.Agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy) {
 				return false
 			}
 			v.inboxMachines = []string{cmp.Or(p.MachineID, "_")}
-		} else if !inboxLauncherCompatible(l.Launcher, v.Agent, inboxTrusted) {
+		} else if !inboxLauncherCompatible(l.Launcher, v.Agent) {
 			return false
 		}
 	} else if headlessPurpose(p) && p.ID != purposeMeetingRoom && (runtime || v.Kind == "launcher" && (v.Agent == "agy" || v.Agent == "omp")) {
@@ -357,9 +345,7 @@ func permissionModeSupported(agent string, listed proto.PermissionModeSet, mode 
 
 // Inbox TRAE uses the app-server's permission modes. Its terminal launcher has no mode setting.
 // Inbox Antigravity (agy) forbids plan (rejects Persona MCP calls) and auto (cannot guarantee command gating and must
-// never degrade to bypassPermissions). An owner-trusted runtime's launcher (inboxTrustedRuntimeLauncher) follows the
-// same auto rule, told by its source rather than its agent (runtimeInboxAutoRefused): the node clamps auto on every
-// runtime's Inbox start and refuses it in session.modes.
+// never degrade to bypassPermissions).
 func permissionModeSupportedForPurpose(purpose, agent string, listed proto.PermissionModeSet, mode string) bool {
 	if agent == "traex" && traexChatPurpose(purpose) {
 		return mode == "" || slices.Contains(proto.PermissionModes, mode)
@@ -380,19 +366,6 @@ func permissionModeSupportedForPurpose(purpose, agent string, listed proto.Permi
 		}
 	}
 	return permissionModeSupported(agent, listed, mode)
-}
-
-// runtimeInboxAutoRefused: inbox.agent asks for auto on a launcher a runtime adds (on p's machine, or as provider
-// lists it), which the node never runs in auto for the Inbox (permissionModeSupportedForPurpose).
-func (s *Service) runtimeInboxAutoRefused(ctx context.Context, p ModelPurpose, name string, provider *ModelProvider, mode string) bool {
-	if p.ID != purposeAgent || mode != "auto" {
-		return false
-	}
-	if provider != nil && runtimeSource(provider.Source) {
-		return true
-	}
-	l, ok := s.targetMachineLauncher(ctx, p.MachineID, name)
-	return ok && runtimeSource(l.Source)
 }
 
 func (s *Service) targetMachineLauncher(ctx context.Context, machine, name string) (ConfiguredLauncher, bool) {
@@ -584,8 +557,7 @@ func (s *Service) inboxModelCheckAgentAllowed(ctx context.Context, machine, name
 			return false
 		}
 		if runtimeSource(l.Source) {
-			return agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy ||
-				inboxTrustedRuntimeLauncher(l.Launcher, s.hello(ctx).Models.InboxTrustedRuntimes)
+			return agent == "agy" && l.BuiltinCompanion && l.Assistant && l.InboxPolicy
 		}
 	}
 	switch agent {
@@ -747,8 +719,7 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 		}
 		name := strings.TrimPrefix(b.Provider, "launcher.")
 		agent, listed := s.launcherPermissionModeDetails(ctx, p.MachineID, name, provider)
-		if !permissionModeSupportedForPurpose(p.ID, agent, listed, b.PermissionMode) ||
-			s.runtimeInboxAutoRefused(ctx, p, name, provider, b.PermissionMode) {
+		if !permissionModeSupportedForPurpose(p.ID, agent, listed, b.PermissionMode) {
 			return i18n.Err("assistant-models.err_permission_mode_unsupported")
 		}
 		if b.PermissionMode == "plan" && s.desktopAppProvider(ctx, b.Provider) {

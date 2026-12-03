@@ -26,10 +26,6 @@ type HubModels struct {
 	InboxAgentMachine string                          `json:"inbox_agent_machine,omitempty"`
 	Launchers         map[string][]ConfiguredLauncher `json:"launchers,omitempty"`
 	LauncherRecovery  map[string]LauncherRecovery     `json:"launcher_recovery,omitempty"`
-	// InboxTrustedRuntimes are the third-party runtime ids the owner trusts with the Inbox's AI twin: manager.json
-	// inbox.agent.trusted_runtimes only. The hub never sets it, and the manager replaces whatever a hello carries
-	// (assistant/ownconfig.go over), so neither an app nor an Agent can widen it.
-	InboxTrustedRuntimes []string `json:"inbox_trusted_runtimes,omitempty"`
 }
 
 // LauncherRecovery is one machine's advanced Assistant-launcher recovery policy. Fallbacks maps a resolved launcher

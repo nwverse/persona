@@ -425,17 +425,6 @@ A manager's own sections of the configuration are in its `manager.json`, not in 
     "agent": { "enabled": true, "launcher": "<launcher>" }
   }
   ```
-- `inbox.agent.trusted_runtimes`: advanced, empty by default. The ids of local third-party runtimes the owner trusts to
-  run the AI twin, for example `"agent": {"enabled": true, "trusted_runtimes": ["example-runtime"]}`. Like
-  `assistant.auto_approve_reversible_settings` it lives only in `manager.json` and is not a `persona_settings` key, so
-  neither an app nor an Agent can widen it, and a value a hello carries is ignored. The manager re-reads it when a hello
-  arrives or the manager restarts, hands it to each computer's node with `node.configure` (a node from before this
-  setting ignores it and keeps refusing such runtimes), and repeats it on every Inbox send. `agy` (the built-in
-  companion needs no trust), a machine or Persona source such as `zshrc` or `persona`, an id that is not a runtime id,
-  or more than 32 entries make `manager.json` fail to read: a running manager keeps the configuration it last read.
-  A named runtime still has to be a local process declaring `caps.inbox_policy` and `caps.assistant_environment`, and
-  the owner is trusting it with the Inbox's untrusted message content and the AI twin's tools:
-  [runtimes.md](../integrations/runtimes.md) "Inbox AI twin on an owner-trusted runtime".
 - `inbox.rules`: personal rules for Inbox AI triage (natural language, e.g. "anything from this person needs me", "this alert group is only noise"), appended to the triage prompt and preferred over default judgments (`docs/assistant/inbox.md`).
   When a connector item carries its own rules (`rules`, e.g. an extension's `triage_rules` setting), those are used instead of this setting.
 - `inbox.reply_policy`: opt-in server-side category routing and fail-closed gates for Inbox owner drafts (`docs/assistant/inbox.md`, "Reply policy"). **Off by default** (`enabled: false`, or omitted/empty); when disabled, existing queue, suggestion, and confirmation behavior is unchanged. Fields: `enabled` (boolean), `revision` (optional policy revision string, combined with a canonical digest of the normalized policy so any config change invalidates older snapshots), `categories` (optional map of classifier category names to `owner_draft`, `bot`, `owner_only`, or `no_reply`; omitting it while `enabled: true` uses the built-in default table with `routine_reply`, four `owner_only` categories, five `bot` categories, and `no_reply`), `sources` (empty means every source), `require_independent_review` (second classifier must agree), `rules` (optional extra classifier guidance that cannot choose or override routes), and `timeout_seconds` (default 30).
