@@ -2061,6 +2061,7 @@ export struct ExtensionView {
       }
       }, (generation: number) => String(generation))
     }.width('100%').padding(this.compact ? Tokens.inset : 0).alignItems(HorizontalAlign.Start)
+      .id('extension.view')
       .onAreaChange((_old: Area, area: Area) => {
         const w = Number(area.width);
         if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;

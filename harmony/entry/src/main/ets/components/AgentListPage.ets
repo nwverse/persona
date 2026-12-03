@@ -1631,8 +1631,12 @@ export struct AgentListPage {
     } else if (event.type === TouchType.Move && event.touches.length === 1 && this.pullY >= 0) {
       const dy = event.touches[0].windowY - this.pullY, dx = Math.abs(event.touches[0].windowX - this.pullX);
       if (Math.abs(dy) >= 48 && Math.abs(dy) > 1.5 * dx) {
-        if (dy > 0 && !this.searchOpen) { this.revealedDuringPull = true; this.searchOpen = true; }
-        else if (dy < 0 && this.searchOpen) this.searchOpen = false;
+        if (dy > 0 && !this.searchOpen) {
+          this.revealedDuringPull = true;
+          Motion.run(this.getUIContext?.(), Motion.layout(this.environment?.reduceMotion ?? false), () => { this.searchOpen = true; });
+        } else if (dy < 0 && this.searchOpen) {
+          Motion.run(this.getUIContext?.(), Motion.layout(this.environment?.reduceMotion ?? false), () => { this.searchOpen = false; });
+        }
         this.pullY = -1;
       }
     } else this.pullY = -1;
@@ -1755,7 +1759,10 @@ export struct AgentListPage {
     this.searchEditing = editing; this.onSearchMode(editing);
   }
   private activateSearch(): void {
-    this.focusSearch = true; this.searchOpen = true;
+    this.focusSearch = true;
+    Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
+      this.searchOpen = true;
+    });
     this.focusMountedSearch();
   }
   private focusMountedSearch(attempt:number=0): void {
@@ -2081,7 +2088,14 @@ export struct AgentListPage {
           if (this.searchEditing) {
             Button({type:ButtonType.Circle}) { SymbolGlyph($r('sys.symbol.xmark')).fontSize('16vp').fontColor([Colors.ink]) }
               .width(44).height(44).padding(0).backgroundColor(Colors.control).accessibilityText(tr('cancel'))
-              .onClick(() => { Haptics.tap(); this.searchField.stopEditing(); this.workspace.setSearch(''); this.resetSearchReveal(); }).id('agents.search_cancel')
+              .onClick(() => {
+                Haptics.tap();
+                this.searchField.stopEditing();
+                this.workspace.setSearch('');
+                Motion.run(this.getUIContext(), Motion.layout(this.environment.reduceMotion), () => {
+                  this.resetSearchReveal();
+                });
+              }).id('agents.search_cancel')
           }
         }.width('100%').transition(Motion.slideFade(this.environment.reduceMotion, -8))
         else this.searchControl()
@@ -2105,6 +2119,7 @@ export struct AgentListPage {
                     .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.secondary)
                 }
                 .backgroundColor(this.workspace.quickFilter === key ? Colors.selection : this.compactRoot ? Colors.surface : Colors.control)
+                .geometryTransition(this.workspace.quickFilter === key ? Motion.geometryId('agents.quick', 'active', this.environment.reduceMotion) : '')
                 .animation(this.workspace.quickFilter === key ? Motion.press(this.environment.reduceMotion) : undefined)
                 .borderRadius(Tokens.capsule)
                 .padding({ left: this.isCompact ? 6 : Tokens.spaceS, right: this.isCompact ? 6 : Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
@@ -2117,7 +2132,9 @@ export struct AgentListPage {
               .responseRegion({x:0,y:0,width:'100%',height:this.quickHeight()})
               .onClick(() => {
                 Haptics.tap();
-                this.workspace.setQuickFilter(key);
+                Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
+                  this.workspace.setQuickFilter(key);
+                });
                 this.revealQuickFilter(key);
               }).id('agents.quick.' + key)
             }
