@@ -45,7 +45,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher } from 
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
-import { chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
+import { backgroundSource, chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../lib/types";
@@ -83,7 +83,7 @@ import { COMPOSER_INPUT, lostWith } from "../../lib/dock-focus";
 import { showsFailureNote } from "./failure-note-state";
 import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
-import { AWAIT_MS, awaitingTurn, COMMAND_DOCK_MAX, DOCK_MAX, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
+import { AWAIT_MS, awaitingTurn, COMMAND_DOCK_MAX, DOCK_MAX, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
 // The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
 // they load with a chat's first card, drawn the moment their chunk is in.
@@ -127,7 +127,7 @@ import type { ChatRowWithModes, ModeChanges } from "./mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
 import { permissionsCommand } from "../../lib/permissions-command";
-import { agentMenuLayout, archiveCloseItems, closeItems } from "../AgentMenus";
+import { agentMenuLayout, archiveCloseItems, closeItems, isSpatialUi, openAgentSpatial } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
 import { appArchiveDeps, offerSessionDelete, restoreAgent, useArchived } from "../../lib/agent-archives";
 import { UltracodeLostNote } from "./Ultracode";
@@ -705,8 +705,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       status.updatedAt === previous.updatedAt));
   const outcomeSince = sameOutcome ? previous.outcomeSince : status.since;
   // The first exit belongs to the prior run unless this input already has transcript evidence of its own.
+  const hasAssistantSteps = Boolean(lastSeg?.steps.some((step) => !isTaskNoticeStep(step)));
   const priorExit = Boolean(status.idle && previous?.foreground && (newInput || previous.priorWorking) &&
-    !lastSeg?.answer && !lastSeg?.steps.length && !lastSeg?.blankReply) || Boolean(sameOutcome && previous.priorExit);
+    !lastSeg?.answer && !hasAssistantSteps && !lastSeg?.blankReply) || Boolean(sameOutcome && previous.priorExit);
   useLayoutEffect(() => {
     previousStatus.current = { ...status, priorWorking, priorExit, outcomeSince };
   });
@@ -759,15 +760,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const opening = Boolean(assistant) && !tr.items.length && outgoing > 0;
 
   // ── the middle of an agent's page: its conversation, or its terminal in place (lib/session-view.ts) ──
-  const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
-  const switchable = Boolean(inPage && hasCurrentTerminal);
-  const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
-  const [view, setView] = useSessionView(mid, sid, switchable);
-  // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
-  // not gone: coming back is instant). In the background, or when the agent stops being reachable, it lets the pane go.
   const [termKept, setTermKept] = useState(false);
-  if (switchable && view === "term" && !termKept) setTermKept(true);
-  if (!switchable && termKept) setTermKept(false);
+  const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
+  // Once opened, the terminal owns its connection state. Inventory errors and transient session projections must
+  // not replace it with chat and rebuild xterm on the next update. Input remains authorized by the hub/node.
+  const canKeepTerminal = Boolean(inPage && !assistant && (hasCurrentTerminal || termKept));
+  const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
+  const [view, setView] = useSessionView(mid, sid, canKeepTerminal);
+  const switchable = Boolean(inPage && !assistant && (canKeepTerminal || view === "term"));
+  // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
+  // not gone: coming back is instant). In the background while chat is shown, it lets the pane go.
+  if (canKeepTerminal && view === "term" && !termKept) setTermKept(true);
   useEffect(() => {
     // a failed prefetch is not an error yet: the lazy load retries it on the switch, under PageBoundary
     if (switchable) loadTerminal().catch(() => {});
@@ -982,7 +985,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // and not before this chat is known: a restored bubble's Retry posts without passing through deliver
     if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, pending.map((p) => p.id));
     observeMessageItems(mid, sid, live.items);
-    const users = [...segs.slice(-4).flatMap((seg) => (seg.user && !seg.user.injected ? [seg.user] : [])), ...taggedSeen(live.items)];
+    const users = [...segs.flatMap((seg) => (seg.user && !seg.user.injected ? [seg.user] : [])), ...taggedSeen(live.items)];
     users.forEach((user) => acknowledgeLaunch(mid, sid, user));
     settleOutbox(mid, sid, users);
     if (!pending.length) return;
@@ -2132,9 +2135,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // (#7341). A message of yours on its way, streaming, or an answer being written is a turn again.
   const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting });
   const backgroundOnly = backgroundState !== null;
+  // Assistant-injected rounds are background model turns, not runtime background commands. Reuse the
+  // transcript's source contract even while that round streams; a new owner input takes foreground control.
+  const roundInput = segs.findLast((seg) => seg.user)?.user;
+  const backgroundRound = Boolean((assistant || session?.assistant) && outgoing === 0 && !awaiting &&
+    (roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item))));
   // Also cover runtime background agents/workflows where backgroundTurn returns null while the hub still reports background-only state.
   const backgroundEnded =
-    backgroundOnly ||
+    backgroundRound || backgroundOnly ||
     Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background"));
   const foregroundWorking = (state === "working" && !backgroundEnded) || awaiting;
   const canStopForeground = !backgroundEnded && sessionCan(session, "interrupt");
@@ -3144,9 +3152,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid]);
   // ✓ Done only for a turn that finished: one waiting on you, stopped or cut off by an error keeps its last words
   const done = !detached && turnDone(state, session, lastLine, tr.items);
+  // While the run's status bar shows, what moves the reader (the plan's pill, Jump to bottom) sits on its row, at its
+  // start: one row instead of a row of pills and a pill over the chat (the owner, 2026-12-02). Without the bar they stay
+  // as they were, so the dock never grows a row as the reader scrolls. The pills keep one wrapper either way, so a
+  // flyout pinned open on the plan's pill stays; a phone on its side keeps its own one-line layout.
+  const [barShown, setBarShown] = useState(false);
+  const inBarRow = barShown && !short;
+  // centred on the row where there is room for them between two equal halves (from `sm` up, as the bar's Interrupt);
+  // a narrow row keeps them at its start, clear of the time's card
+  const wideRow = useMedia("(min-width: 640px)");
+  const centrePills = inBarRow && wideRow;
   const running = session && dockBarShown ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} />
+      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} startedAt={runStart} clock={barClock.current} plain={assistant} step={step} background={!backgroundState || backgroundState.kind === "workflow" ? background : null} wait={wait} subtasks={subtasks} command={command} hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)} onStop={canStopForeground ? interrupt : undefined} onShown={setBarShown} />
     </Suspense>
   ) : null;
   // at the top of the composer's card, as cindy's pending queue (#5327); a phone on its side keeps it to one line beside
@@ -3174,9 +3192,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   // with the plan's pill showing, "Jump to bottom" goes beside it (over the chat, they hid each other); the pill keeps
   // one wrapper either way, so a flyout pinned open on it stays when the reader scrolls
-  const jumpInDock = Boolean(planPill);
-  const pills = planPill ? (
-    <div className="flex shrink-0 items-center justify-center gap-2" data-plan-pills>
+  const jumpInDock = Boolean(planPill) || inBarRow;
+  const pills = planPill || (inBarRow && (away || detached)) ? (
+    <div className={cx("flex shrink-0 items-center gap-2", !inBarRow && "flex-1 justify-center")} data-plan-pills>
       {planPill}
       {(away || detached) && <JumpPill label={jumpLabel(newSince)} onClick={toEnd} inline />}
     </div>
@@ -3756,9 +3774,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {/* a phone on its side: the plan's pill, the run's status and the queue share one line. One wrapper either way
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
-          <div className={short ? "flex shrink-0 items-center gap-2" : "contents"}>
+          <div className={short ? "flex shrink-0 items-center gap-2" : "flex min-w-0 items-center gap-2"}>
+            {pills && centrePills && <div aria-hidden className="min-w-0 flex-1" style={{ flexBasis: 0 }} />}
             {pills && <div className={short ? "shrink-0" : "contents"}>{pills}</div>}
-            {running && <div className={short ? "shrink-0" : "contents"}>{running}</div>}
+            {running && <div className={short ? "shrink-0" : "min-w-0 flex-1 empty:hidden"} style={pills && centrePills ? { flexBasis: 0 } : undefined}>{running}</div>}
             {short && queue && <div className="min-w-0 flex-1">{queue}</div>}
           </div>
         )}
@@ -3774,6 +3793,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         {pendingCards}
         {directionClear.busy && <Loading label={t("assistant-assistantchat.direction_clear_working")} />}
+        {directionClear.error && (
+          <div
+            key={directionClear.errorId}
+            role="alert"
+            className="flex min-h-9 items-center gap-2 rounded-[12px] bg-surface px-3 py-1.5 text-tree-row text-ink-2 shadow-card"
+            style={{ animation: "fade-up 200ms ease-out both" }}
+          >
+            <Icon name="warning" size={13} stroke={2.2} className="shrink-0 text-red" />
+            <span className="min-w-0 flex-1 break-words">{directionClear.error}</span>
+            <IconButton icon="x" label={t("assistant-assistantchat.close")} onClick={directionClear.dismissError} size={24} iconSize={13} />
+          </div>
+        )}
         {decisionTodo && !decisionDeferred && (
           <Suspense fallback={null}>
             <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} />
@@ -3901,6 +3932,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           loadingDraft={editingLast}
           // Persona's conversations too, the main one included (#1467): the node stops their turn like an agent's
           onStop={canStopForeground ? interrupt : undefined}
+          // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
+          // the bar has none (Persona's conversations, a narrow screen)
+          stopInBar={Boolean(running && canStopForeground && runningWorking)}
           stopping={stopping}
           commands={commands}
           suggestion={session?.suggestion}
@@ -3933,12 +3967,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         </div>
       </div>
       </ViewLayer>
-      {switchable && termKept && (
+      {switchable && (termKept || view === "term") && (
         <ViewLayer on={view === "term"} from="end" enter layerRef={termLayer}>
           {/* Files opens beside it (the Files panel, as on the "Terminal" page); the page's header is the panel's, so the panel keeps a toolbar of its own controls ("Single pane" / "Full view"…) */}
           <PageBoundary page={`term:${mid}/${sid}`}>
             <Suspense fallback={<div className="flex h-full items-center justify-center"><Loading /></div>}>
-              <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} embedded />
+              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} embedded /> : (
+                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center text-ink-3">
+                  {t("work-entry.terminal_unavailable")}
+                </div>
+              )}
             </Suspense>
           </PageBoundary>
         </ViewLayer>
@@ -4067,7 +4105,8 @@ function JumpPill({ label, onClick, inline }: { label: string; onClick: () => vo
         onClick={onClick}
         aria-label={label}
         data-jump-pill
-        className="touch-hit flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] leading-none font-medium whitespace-nowrap text-ink-2 shadow-raised transition-colors duration-150 hover:bg-hover active:scale-[0.98]"
+        // on the dock's row beside the plan's pill it lies flat as that pill does; over the chat it floats
+        className={cx("touch-hit flex h-8 items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] leading-none font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 hover:bg-hover active:scale-[0.98]", !inline && "shadow-raised")}
       >
         <Icon name="arrowDown" size={14} className="shrink-0" />
         <span className="translate-y-[0.5px]">{label}</span>
@@ -4236,6 +4275,7 @@ export const Header = memo(function Header({
   const here = (kind: Panel["kind"]) => Boolean(ownPanel && panel?.kind === kind);
   const showTerminal = Boolean(view && onView);
   const isAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind !== "task");
+  const showSpatialWindow = Boolean(isAgentMenu && session && isSpatialUi());
   const panelVisible = ownPanel && (!layout.maximized || narrow);
   const terminalVisible = showTerminal && view === "term";
   const backToChat = () => {
@@ -4436,7 +4476,7 @@ export const Header = memo(function Header({
   );
   const showNewChatButton = Boolean(assistant && !chrome && session?.space !== "health");
   const hasAlwaysVisibleToolbar = Boolean(
-    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton,
+    overview || team || sides || showTerminal || jumpTerminal || (!chrome && actions) || showTakeoverButton || showNewChatButton || showSpatialWindow,
   );
   const hasSmToolbar = Boolean(showFiles || tasks);
   const moreDividerClass = hasAlwaysVisibleToolbar
@@ -4559,6 +4599,16 @@ export const Header = memo(function Header({
       {!chrome && actions}
       {showTakeoverButton && session &&
         <Suspense fallback={null}><TakeoverAction key={`${session.machine_id}:${session.session_id}`} session={session} /></Suspense>}
+      {showSpatialWindow && session && (
+        <IconButton
+          icon="external"
+          label={t("agentmenus.open_spatial_window")}
+          size={60}
+          iconSize={20}
+          className="sp-spatial-action"
+          onClick={() => void openAgentSpatial(session.machine_id, session.session_id)}
+        />
+      )}
       {showMore && moreDividerClass !== null && (
         <span aria-hidden data-header-divider className={cx("mx-0.5 h-3.5 w-px shrink-0 bg-line", moreDividerClass)} />
       )}

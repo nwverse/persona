@@ -1,7 +1,7 @@
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
 import { api, ApiError, enc } from "../../lib/api";
-import { answerCard, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
+import { answerCard, interruptCardAnswer, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
 import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
 import { composing } from "../../lib/send-history";
@@ -1174,6 +1174,15 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
  *  first blocked card, since most cards are answerable; until it is in, the card stays as it is. */
 const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
 
+function QueuedAnswerAction({ ix }: { ix: Interaction }) {
+  const [sending, setSending] = useState(false);
+  return <Button disabled={sending} onClick={async () => {
+    setSending(true);
+    const result = await interruptCardAnswer(ix);
+    if (!result.ok) { toast(result.error); setSending(false); }
+  }}>{t("chat-interactions.interrupt_deliver")}</Button>;
+}
+
 export function InteractionCard({ ix }: { ix: Interaction }) {
   // a child session's card on its parent's page (#5120): its row is the one the parent's chat holds (a paging hub's
   // summary, which the store's complete rows never have)
@@ -1222,6 +1231,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
+            {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
             {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
             {!held && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}

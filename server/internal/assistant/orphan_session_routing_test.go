@@ -2,7 +2,9 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +12,71 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// orphanPlanFleetMem backs fleetMem with an in-memory task_plans table so route
+// tests that persist plans run cleanly under both core-only and full builds.
+type orphanPlanFleetMem struct {
+	*fleetMem
+	pmu   sync.Mutex
+	plans map[string]db.TaskPlanRow
+}
+
+func newOrphanPlanFleetMem() *orphanPlanFleetMem {
+	return &orphanPlanFleetMem{fleetMem: newFleetMem(), plans: map[string]db.TaskPlanRow{}}
+}
+
+func (m *orphanPlanFleetMem) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	m.plans[p.ID] = p
+	return nil
+}
+
+func (m *orphanPlanFleetMem) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	p, ok := m.plans[id]
+	if !ok {
+		return nil, db.ErrTaskPlanNotFound
+	}
+	return &p, nil
+}
+
+func (m *orphanPlanFleetMem) TaskPlans(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	var out []db.TaskPlanRow
+	for _, p := range m.plans {
+		if p.Conversation == conversation {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *orphanPlanFleetMem) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	var out []db.TaskPlanRow
+	for _, id := range ids {
+		if p, ok := m.plans[id]; ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *orphanPlanFleetMem) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	p, ok := m.plans[id]
+	if !ok || p.State != from {
+		return false, nil
+	}
+	p.State, p.Tasks, p.UpdatedAt = to, tasks, at
+	m.plans[id] = p
+	return true, nil
+}
 
 // Hub-generated client_msg_id prefixes (inline wait, deferred task start, leader
 // notes, health notices, model retries) must never be misclassified as an owner
@@ -67,7 +134,7 @@ func TestHubDispatchedClientMsgIDNotMisclassifiedAsOwnerTurn(t *testing.T) {
 // turn"), even if its turn carries a client_msg_id. Its question card routes to
 // the task's supervisor, who can answer it cleanly via interaction_answer.
 func TestOrphanSessionInDedicatedTaskWorkspaceRoutesToSupervisorAndIsAnswerable(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
+	e := newRouteEnv(t, newOrphanPlanFleetMem(), true)
 	withTurn(t, e, ownerInput())
 
 	const wsCwd = "/worktrees/task-todo_orphan_route"
@@ -390,5 +457,73 @@ func TestManualRetryLauncherSwitchAndSharedWorkspaceCreationIDReconcile(t *testi
 	})
 	if afterStarts := startCount(f); afterStarts != beforeStarts {
 		t.Fatalf("shared workspace manual retry dispatched %d extra session.start call(s); want 0", afterStarts-beforeStarts)
+	}
+}
+
+func TestManualRetryLauncherSwitchFailsClosedWhenPriorStartIsUnresolved(t *testing.T) {
+	s, f, _ := failedStartReviewService(t, false)
+	now := time.Now().UTC()
+	const todoID = "todo_unresolved_shared_start"
+	pl := newPlacement("box", "enforce")
+	pl.TaskID = todoID
+	pl.markPending("box")
+	plan := &TaskPlan{
+		ID:           "plan_unresolved_shared_start",
+		Conversation: "conv1",
+		State:        planStarted,
+		CreatedAt:    now,
+		Tasks: []PlanTask{{
+			Title:     "shared workspace task with unresolved start",
+			Machine:   "box",
+			Cwd:       "/code/shared-repo",
+			Launcher:  "agy",
+			TodoID:    todoID,
+			StartOpID: "op-unresolved",
+			Error:     context.DeadlineExceeded.Error(),
+			Placement: pl,
+		}},
+	}
+	if err := s.savePlan(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	putTodo(s, Todo{
+		ID:         todoID,
+		Title:      plan.Tasks[0].Title,
+		Origin:     "conv1",
+		PlanID:     plan.ID,
+		StartError: context.DeadlineExceeded.Error(),
+		DoneAt:     &now,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	})
+	f.mu.Lock()
+	if f.nodes == nil {
+		f.nodes = map[string]nodeAnswer{}
+	}
+	f.nodes[proto.MethodStartStatus] = func(machine string, raw json.RawMessage) (any, error) {
+		return nil, context.DeadlineExceeded
+	}
+	f.sessions["box"] = nil
+	f.failStart = nil
+	f.mu.Unlock()
+
+	beforeStarts := startCount(f)
+	_, err := s.retryTaskWith(context.Background(), todoID, retryWith{launcher: "claude", by: "conv1"})
+	if err == nil || !strings.Contains(err.Error(), "could not confirm") {
+		t.Fatalf("retryTaskWith error = %v, want unresolved-prior-start refusal", err)
+	}
+	if afterStarts := startCount(f); afterStarts != beforeStarts {
+		t.Fatalf("manual retry dispatched %d extra session.start call(s) with an unresolved prior start", afterStarts-beforeStarts)
+	}
+	todo, ok := s.todoNow(todoID)
+	if !ok {
+		t.Fatal("unresolved retry todo disappeared")
+	}
+	current, index, err := s.currentPlanAssignment(context.Background(), todo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Tasks[index].StartOpID != "op-unresolved" {
+		t.Fatalf("StartOpID = %q, want the unresolved operation retained", current.Tasks[0].StartOpID)
 	}
 }

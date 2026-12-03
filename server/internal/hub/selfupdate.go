@@ -382,7 +382,7 @@ func (u *updater) boot() (bool, error) {
 	}
 	if p.ToBuild != u.h.build.Number {
 		if u.h.build.Number == p.FromBuild {
-			if p.Development != nil {
+			if p.RecoveryReady || p.Development != nil {
 				if err := u.restorePrograms(p); err != nil {
 					u.h.logf("update: restore failed, recovery retained: %v", err)
 					return false, err
@@ -661,6 +661,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 	nodeErr := u.updateNodes(p)
 	// A co-located resident can have an old executable inode even when its
 	// relay returned during confirmation. It drains on a main-process HUP.
+	// This call stays one signal. If the ack is dropped, the hub slot asks again.
 	if nodeErr == nil && u.nodesEnabled() {
 		if err := syncLocalNode(ctx, identity.HomeDir(), u.services, &update.Manifest{Version: p.ToVersion, Build: p.ToBuild}); err != nil {
 			u.h.logf("update: local node reload: %v", err)

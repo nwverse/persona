@@ -507,6 +507,7 @@ func TestConversationsSwitchExplicitTargetMachine(t *testing.T) {
 		(report.Items[0].Outcome != conversationSwitchSwitching && report.Items[0].Outcome != conversationSwitchSwitched) {
 		t.Fatalf("execute report = %+v", report)
 	}
+	conversationSwitchTestDrive(t, r.s, report.BatchID, map[string]string{"lead-move": conversationSwitchSwitched})
 	r.mu.Lock()
 	var preparedOnBackupA bool
 	for _, m := range r.preparedByTarget {
