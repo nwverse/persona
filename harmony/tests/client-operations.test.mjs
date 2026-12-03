@@ -2486,3 +2486,12 @@ test('opening an unseen session marks it seen optimistically via WS seen frame w
   assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: {} }]);
   model.clearPendingSeen();
 });
+
+test('chat export keeps tool names and arguments for both tool wire shapes', async () => {
+  const { workExportText } = await import('../entry/src/main/ets/core/WorkPresentation.ts');
+  const results = [{ text: 'ok' }];
+  assert.equal(workExportText({ tool_name: 'Bash', tool_input: { command: 'ls' } }, results, 'Work'), 'Bash\n{\n  "command": "ls"\n}\nok');
+  assert.equal(workExportText({ tool: 'Read', input: { path: 'a.txt' } }, results, 'Work'), 'Read\n{\n  "path": "a.txt"\n}\nok');
+  assert.equal(workExportText({ tool_name: 'Grep', tool_input: {}, text: 'pattern' }, [], 'Work'), 'Grep\npattern');
+  assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
+});
