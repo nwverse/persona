@@ -185,15 +185,15 @@ func (s *Service) clearPlaceholderState(ctx context.Context, todo string, remove
 // If this exact turn was already taken up concurrently, it returns the existing entry with again=true.
 func (s *Service) commitPlaceholderTurn(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turnClose, since time.Time, streak *placeholderStreak) (e taskTurn, again bool) {
 	fresh := taskTurn{
-		Machine:     last.MachineID,
-		Session:     last.SessionID,
-		Key:         end.Key,
-		Open:        turnOpen(items),
-		Rev:         last.Rev,
-		Seen:        last.UpdatedAt.UTC(),
-		State:       turnPlaceholder,
-		Work:        since.UTC(),
-		At:          time.Now().UTC(),
+		Machine: last.MachineID,
+		Session: last.SessionID,
+		Key:     end.Key,
+		Open:    turnOpen(items),
+		Rev:     last.Rev,
+		Seen:    last.UpdatedAt.UTC(),
+		State:   turnPlaceholder,
+		Work:    since.UTC(),
+		At:      time.Now().UTC(),
 		Placeholder: &placeholderStreak{
 			Since:       streak.Since,
 			Count:       streak.Count,
