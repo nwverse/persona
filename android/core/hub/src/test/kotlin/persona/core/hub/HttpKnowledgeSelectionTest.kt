@@ -114,7 +114,10 @@ class HttpKnowledgeSelectionTest {
         server.enqueue(MockResponse().setResponseCode(503).setBody("""{"code":"kb_disabled"}"""))
         val failure = api.runCatching { api.sources() }.exceptionOrNull() as HubFailure
         assertEquals(503, failure.status)
-        server.takeRequest()
+        server.takeRequest().let {
+            assertEquals("GET", it.method)
+            assertEquals("/api/v1/kb/selection/sources", it.path)
+        }
     }
 
     @Test fun documentPickerReadsTheExistingListAndEscapedDetailEnvelope() = withHub { server, api ->
