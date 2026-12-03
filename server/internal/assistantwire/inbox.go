@@ -110,6 +110,9 @@ const (
 	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
 	// of a chat's display name for outbound approval cards.
 	InboxChatTitle = "inbox.chat_title"
+	// InboxMessageChat: InboxMessageChatParams → InboxMessageChatResult: strict read-only lookup
+	// of the owning chat for a replied-to message before allowing a standing-grant bot group reply.
+	InboxMessageChat = "inbox.message_chat"
 	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
 	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
 	InboxThreadPage = "inbox.thread_page"
@@ -188,6 +191,21 @@ type InboxChatTitleParams struct {
 // InboxChatTitleResult carries the resolved display name, or empty when unknown.
 type InboxChatTitleResult struct {
 	Title string `json:"title,omitempty"`
+}
+
+// InboxMessageChatParams requests a connector's strict read-only lookup of the
+// chat that owns ReplyTo under Identity.
+type InboxMessageChatParams struct {
+	Source   string                         `json:"source"`
+	Identity connectorwire.OutboundIdentity `json:"identity"`
+	ReplyTo  string                         `json:"reply_to"`
+}
+
+// InboxMessageChatResult reports the owning chat of ReplyTo when positively
+// verified (Found == true and Target != "").
+type InboxMessageChatResult struct {
+	Target string `json:"target,omitempty"`
+	Found  bool   `json:"found,omitempty"`
 }
 
 // InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
