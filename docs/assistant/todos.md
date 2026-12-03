@@ -1958,21 +1958,33 @@ A connected manager with the module off returns 404 for every route under `/api/
 
 | Request | Response |
 | --- | --- |
-| `GET /api/v1/modules/task-workspace/board` | `200` with the to-do v2 board projection for tasks. |
+| `GET /api/v1/modules/task-workspace/board` | `200` with status, direction and project groups, task counts, and pending decisions. |
 | `GET /api/v1/modules/task-workspace/capabilities` | `200` with `["module.task-workspace"]` while loaded. |
 | `GET /api/v1/modules/task-workspace/health` | `204` once the shared to-do inventory and Fleet data are ready, or `503` while waiting for them. |
 
-The board is fetched on demand. It uses the same status buckets, child folding, direction and project groups,
-and pending decisions as the v2 to-do list. Rows with execution work stay on the board even if they have
-personal reminder fields. The flat Core task list and the legacy to-do list have their own read contracts.
+The board is fetched on demand. Rows with execution work stay on the board even if they have personal reminder
+fields. It uses the v2 status buckets and the Core terminal phases. A task with a saved completion time and no
+start error belongs to `done` or `cancelled` even if its delivery is unread. A failed start can still need attention.
+
+`counts` and `status_groups[].total_count` count the same matching tasks, including folded children.
+`open_total` sums Needs you, Can wait, In progress, Pending review, Waiting and To do.
+`needs_you` is the Needs you bucket total, including quiet tasks in that bucket. `done` is the Done bucket total.
+Cancelled and Someday have their own totals. A direction's `counts.done` counts its matching Done tasks,
+including folded ones. `visible_count` counts the entries actually shown in a status group.
 
 - `direction` matches the task's effective direction, including inherited membership on older rows.
 - `repository` matches a saved repository binding by ID, including on a task grouped under a project.
 - `stale=true` keeps open tasks whose last progress is more than 72 hours old. Progress comes from reports or visible
   Agent activity, then notes on an externally assigned task or task creation when there is no report. Supply a positive
   `stale_hours` to use that age instead. An explicit `stale=false` leaves staleness unfiltered.
+- `include_open_children=true` keeps open children as entries. Each entry with a visible open parent in the same
+  direction supplies that parent's ID in `part_of`. When child folding is enabled, completed and cancelled
+  descendants fold under the closest visible ancestor in their direction. Omit the option or use `false` for the
+  existing folding behavior.
 
-Filters combine and the counts and folding reflect the matches. Invalid Stale values return `400`.
+Filters combine and the counts and folding reflect the matches. `child_summary` counts direct matching children,
+including cancelled children in `done`. `folded_count` counts the descendants hidden under an entry by folding.
+Invalid staleness or child option values return `400`.
 
 ### Workspace configuration
 
@@ -2010,12 +2022,16 @@ controls these routes independently of the legacy To-dos v2 switch.
 
 | Request | Response |
 | --- | --- |
-| `GET /hierarchy/{task_id}` | Read the task's `part_of` and immediate child IDs. An empty `part_of` identifies a root. |
+| `GET /hierarchy/{task_id}` | Read `part_of`, the immediate child IDs in `children`, and their Core `TaskSummary` records in `child_items` in the same ID order. `parent` is the immediate parent's `TaskSummary` when that task exists. |
 | `PUT /hierarchy/{task_id}`, `DELETE /hierarchy/{task_id}` | Set `part_of` to the given parent ID or detach the task. A move preserves the task's children, direction ownership, and prerequisites. The manager refuses cycles. |
 | `POST /tasks/{id}/split` | Create one to twenty `children` on the source task in a single transaction. `after_indices` are zero-based positions in that request. The command can move active blockers and copy repository links as references. A retry with the same split reuses the child IDs. |
 | `POST /tasks/{id}/merge` | Transfer a `source_id` into the target. The command moves the child relations and transfers links, blockers, and decisions before closing the source in the same transaction. Merging a source with an active Agent requires the explicit `force_with_active_agent` option. |
 | `GET /write-conflicts` | Project overlapping write scopes from the current saved plan assignments for open tasks. Supply `task_id` to see only pairs involving that task. A parallel override can allow a static overlap. Shared changed files still call for serial work. |
 | `GET /mergetrain` | Read the queue and positions of open delivery PRs from saved observations. The historical `auto_merge` policy label identifies an approved PR. Reading the queue only reports those facts. |
+
+Hierarchy summaries use the same `id`, `manager`, `title`, `phase`, optional `wait`, and `updated_at` as
+`GET /api/v1/tasks`. Roots have an empty `part_of`. A task without children returns `children: []` and omits
+`child_items`. Full device credentials are required for hierarchy HTTP reads.
 
 `workspace_hierarchy_get`, `workspace_hierarchy_set`, `workspace_split`, `workspace_merge`,
 `workspace_write_conflicts`, and `workspace_merge_train` use these same commands and projections. Assistant
