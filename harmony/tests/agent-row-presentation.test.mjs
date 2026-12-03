@@ -619,3 +619,14 @@ test('space list keeps one idle heading, scoped row identities and each project 
   assert.deepEqual(page.spaceListLines,collapsed);
   page.groupBindings=[open];assert.deepEqual(page.spaceListLines.map(item=>item.kind),['header','session']);
 });
+
+test('row brand keeps source-kind precedence over the agent field', () => {
+  const { page } = fixture();
+  const brand = (raw) => { const presentation = new AgentRowPresentation(); page.updateAgentRowPresentation(presentation, row(raw)); return presentation.brand; };
+  assert.equal(brand({ source_kind: 'codex_app_server', agent: 'claude' }), 'codex');
+  assert.equal(brand({ source_kind: 'codex_history', agent_type: 'claude' }), 'codex');
+  assert.equal(brand({ agent_label: 'OpenAI Codex' }), 'codex');
+  assert.equal(brand({ agent: 'claude' }), 'claude');
+  assert.equal(brand({ agent: 'pi' }), '');
+  assert.equal(brand({}), 'claude');
+});
