@@ -1,0 +1,79 @@
+// A panel that opens and closes with ui/panel-motion.ts, as React state: what it shows stays drawn while it goes (and
+// takes nothing from the focus or the pointer then), and a panel that takes room beside the page is first drawn over it,
+// so nothing on the page is laid out before it moves. Imported by the panels' own lazy parts only (views/SidePanel.tsx,
+// views/chat/SessionOverview.tsx), never by the first screen.
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { canMove, panelMotion, type PanelMotion } from "./panel-motion";
+
+export interface PanelMotionOptions {
+  /** Moves at all here (not maximized, …); Web Animations and the reader's motion setting are checked too. */
+  enabled: boolean;
+  side: "left" | "right";
+  /** It takes room beside the page (else it lies over the page, as on a narrow screen: nothing beside it moves). */
+  push: boolean;
+  /** The page beside it, whose parts slide along. */
+  page: (panel: HTMLElement) => HTMLElement | null;
+  /** Puts it over the page or back beside it at once (the same as the `floating` style it is rendered with). */
+  float: (panel: HTMLElement, over: boolean) => void;
+  /** What it shows is still coming (a part loaded on first use): resolves once it is in. */
+  ready?: (panel: HTMLElement) => Promise<unknown> | undefined;
+}
+
+export interface PanelPresence<T> {
+  /** What to draw: the value while open, the last one while it goes, null once gone. */
+  shown: T | null;
+  /** It is going: draw it inert. */
+  leaving: boolean;
+  /** Draw it over the page (its `float` style). */
+  floating: boolean;
+  /** The panel's element. */
+  ref: (el: HTMLElement | null) => void;
+}
+
+export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions): PanelPresence<T> {
+  const moves = options.enabled && canMove(typeof document === "undefined" ? null : document.documentElement);
+  const [last, setLast] = useState(value);
+  const [held, setHeld] = useState<T | null>(null);
+  const [floating, setFloating] = useState(() => value != null && moves && options.push);
+  if (value !== last) {
+    setLast(value);
+    if (value == null && last != null && moves) setHeld(last); // closed: drawn while it goes
+    if (value != null && held != null) setHeld(null); // opened again while going: it turns back
+    if (value != null && last == null && held == null) setFloating(moves && options.push); // opened: over the page first
+  }
+  const shown = value ?? held;
+  const leaving = value == null && held != null;
+  const [el, setEl] = useState<HTMLElement | null>(null);
+  const current = useRef(options);
+  current.current = options;
+  const motion = useRef<{ el: HTMLElement; motion: PanelMotion } | null>(null);
+  useLayoutEffect(() => {
+    if (shown == null || !el || !moves) {
+      motion.current?.motion.stop();
+      motion.current = null;
+      return;
+    }
+    if (motion.current?.el !== el) {
+      motion.current?.motion.stop();
+      const o = current.current;
+      motion.current = {
+        el,
+        motion: panelMotion({
+          panel: el,
+          page: o.push ? o.page(el) : null,
+          side: o.side,
+          float: (over, keep) => {
+            if (current.current.push) current.current.float(el, over);
+            if (keep) setFloating(over && current.current.push);
+          },
+        }),
+      };
+    }
+    if (leaving) motion.current.motion.close(() => setHeld(null));
+    else motion.current.motion.open(current.current.ready?.(el));
+    // a motion per opening and closing (and per element), not per value shown
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown != null, leaving, el, moves]);
+  useEffect(() => () => motion.current?.motion.stop(), []);
+  return { shown, leaving, floating: floating && shown != null, ref: setEl };
+}
