@@ -538,13 +538,22 @@ func newTasksState() tasksState {
 
 // ---- plans and the feed: storage ----
 
+func clonePlan(p *TaskPlan) *TaskPlan {
+	return planFromRow(db.TaskPlanRow{
+		ID:           p.ID,
+		Conversation: p.Conversation,
+		Tasks:        marshalPlanTasks(p.Tasks),
+		State:        p.State,
+		CreatedAt:    p.CreatedAt,
+		UpdatedAt:    p.UpdatedAt,
+	})
+}
+
 func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
 	st := s.store()
 	if st == nil {
 		s.tasks.mu.Lock()
-		cp := *p
-		cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-		s.tasks.plans[p.ID] = &cp
+		s.tasks.plans[p.ID] = clonePlan(p)
 		s.tasks.mu.Unlock()
 		return nil
 	}
@@ -564,9 +573,7 @@ func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
 		if p == nil {
 			return nil, errPlanNotFound
 		}
-		cp := *p
-		cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-		return &cp, nil
+		return clonePlan(p), nil
 	}
 	row, err := st.TaskPlan(ctx, id)
 	if errors.Is(err, db.ErrTaskPlanNotFound) {
@@ -594,9 +601,7 @@ func (s *Service) conversationPlans(ctx context.Context, conversation string) ([
 		defer s.tasks.mu.Unlock()
 		for _, plan := range s.tasks.plans {
 			if plan.Conversation == conversation {
-				cp := *plan
-				cp.Tasks = append([]PlanTask(nil), plan.Tasks...)
-				plans = append(plans, &cp)
+				plans = append(plans, clonePlan(plan))
 			}
 		}
 	}
@@ -663,9 +668,7 @@ func (s *Service) movePlanVersion(ctx context.Context, p *TaskPlan, from string,
 		if cur == nil || cur.State != from || previous != nil && !cur.UpdatedAt.Equal(*previous) {
 			return false, nil
 		}
-		cp := *p
-		cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-		s.tasks.plans[p.ID] = &cp
+		s.tasks.plans[p.ID] = clonePlan(p)
 		return true, nil
 	}
 	raw := marshalPlanTasks(p.Tasks)
