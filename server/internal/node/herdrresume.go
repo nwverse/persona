@@ -44,6 +44,7 @@ type agentLaunch struct {
 	TaskInstructions                 string
 	Agent                            string // "claude" (empty means claude), "codex", "traex", "pi"
 	Launcher, Settings, Hooks, Model string
+	ConfigDir                        string // a pinned Claude profile for a fork or takeover
 	managed                          bool   // a refresh must run through personad launch even if a later catalog omits it
 	Effort                           string // a work agent's explicit effort, empty for its default
 	// Mode is the permission mode the agent resumes in: an agy's (agyModeFlags), and a Claude's that Persona started in
@@ -70,8 +71,14 @@ type claudeLaunch = agentLaunch
 // quoting with q.
 func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
 	launcher := n.launcherCommandQ(spec.Launcher, q)
+	if spec.ConfigDir != "" {
+		launcher = n.launcherCommandIn(spec.Launcher, spec.ConfigDir, q)
+	}
 	if spec.managed {
 		launcher = q(n.bin) + " launch " + spec.Launcher
+		if spec.ConfigDir != "" {
+			launcher = commandInProfile(launcher, spec.ConfigDir, q)
+		}
 	}
 	cmd := launcher + " " + args
 	for _, dir := range spec.AdditionalDirs {
@@ -394,7 +401,9 @@ func (n *Node) resumeOnSessionStart(pane, id string) {
 	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
 		return
 	}
+	n.resumeWait.Add(1)
 	go func() {
+		defer n.resumeWait.Done()
 		n.reportResume(context.Background(), h, pane, spec)
 		n.updatePersonaTabOnSessionMove(context.Background(), h, pane, prevID, id)
 	}()
@@ -523,7 +532,9 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	if len(work) == 0 && len(moved) == 0 && len(reports) == 0 && len(tabMarks) == 0 {
 		return
 	}
+	n.resumeWait.Add(1)
 	go func() {
+		defer n.resumeWait.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		marked := map[string]bool{}
@@ -550,8 +561,12 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		for _, w := range work {
 			var spec agentLaunch
 			if w.kind == "claude" || w.kind == "" {
-				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd)
-				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
+				var profile []string
+				if w.st.ConfigDir != "" {
+					profile = []string{w.st.ConfigDir}
+				}
+				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
+				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
 					TaskInstructionFile: w.st.TaskInstructionFile, Model: n.claudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id,
 					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st)}
 			} else {
@@ -635,7 +650,11 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
 		return
 	}
-	go n.reportResume(context.Background(), h, pane, spec)
+	n.resumeWait.Add(1)
+	go func() {
+		defer n.resumeWait.Done()
+		n.reportResume(context.Background(), h, pane, spec)
+	}()
 }
 
 // noteAgyConversationMode mirrors a Persona-started agy pane's permission mode to its verified companion row ID

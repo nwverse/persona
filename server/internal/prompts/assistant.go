@@ -366,6 +366,8 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	SourceSyncHeading  string
+	SourceSync         []string
 	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
 	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
 	Now                time.Time        // in the user's zone
@@ -398,6 +400,7 @@ type Snapshot struct {
 	RoutinesTotal   int                // all of them
 	Missed          []SnapshotMiss     // scheduled runs that failed or were skipped since yesterday 18:00, newest first
 	MissedTotal     int                // all of them (Missed is the newest six)
+	TasksKernel     bool               // use the Core task list for open-task lookups
 	Tasks           []SnapshotTask     // tasks opened from assistant conversations (task_plan), newest first
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists

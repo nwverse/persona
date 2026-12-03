@@ -297,6 +297,12 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 			m, session, found, pending, listed := s.startedMeanwhile(rctx, *t)
 			if found {
 				s.logf("task %s: the unknown start made session %s/%s; taken as its start", t.TodoID, m, session)
+				if t.Placement == nil {
+					t.Placement = newPlacement(m, "enforce")
+					t.Placement.TaskID = t.TodoID
+				}
+				t.Placement.markChosen(m, session)
+				s.savePlacement(context.WithoutCancel(ctx), t.Placement)
 				ctx, mid, sid, err = rctx, m, session, nil
 				n++
 				break

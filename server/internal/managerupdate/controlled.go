@@ -23,6 +23,7 @@ import (
 const controlledStartupWait = 5 * time.Minute
 
 var standaloneRegistry = upgrade.HubMigrationRegistry
+var standaloneCompatibility = db.CurrentCompatibility
 var standalonePublishedPolicy = upgrade.PublishedHubPolicy
 
 // ManagerCutoverGeneration reads the Manager track from the authenticated package manifest.
@@ -73,7 +74,11 @@ func selectManagerCutover(ctx context.Context, dir string, from int64, activeDat
 			return plan, errors.Join(errors.New("configured database changed while the previous Manager was serving"), err)
 		}
 	}
-	if err := plan.Select(ctx, database, db.ManagerMigrationTrack(), from); err != nil || plan.Empty() {
+	ledger, err := db.ReadMigrationLedger(ctx, database)
+	if err != nil {
+		return plan, err
+	}
+	if err := plan.Select(ctx, database, ledger, db.ManagerMigrationTrack(), from); err != nil || plan.Empty() {
 		return plan, err
 	}
 	if shared, err := database.HasHubTables(ctx); err != nil || shared {
@@ -143,9 +148,9 @@ func AdmitManagerStartup(ctx context.Context, dir string, build update.Build, ur
 	targets := func(part string) (backup.Target, error) { return backup.ControlledTarget(part, url) }
 	// The cutover belongs to the candidate process, beyond the request and Hub connection that authorized the
 	// package. Its supervisor can still stop it and claim rollback before it acquires may_commit.
-	ctx, cancel := context.WithTimeout(ctx, controlledStartupWait)
+	ctx, cancel := context.WithTimeout(ctx, controlledStartupWait-upgrade.CutoverStartupReserve)
 	defer cancel()
-	if err := state.ExecuteCutover(ctx, status.AttemptID(), standaloneRegistry(), targets, archive, nil, nil, nil); err != nil {
+	if err := state.ExecuteCutover(ctx, status.AttemptID(), standaloneRegistry(), standaloneCompatibility, targets, archive, nil, nil, nil); err != nil {
 		return false, fmt.Errorf("standalone Manager cutover: %w", err)
 	}
 	return true, nil
@@ -283,6 +288,11 @@ func (c managerCutover) confirmable() error {
 		return errors.Join(c.state.ManagerRecoveryError(), err)
 	}
 	return nil
+}
+
+func (c managerCutover) crossedCommitBoundary() bool {
+	status, err := c.state.Inspect()
+	return err == nil && status.AttemptID() == c.id && status.BlocksRollback()
 }
 
 func (c *managerCutover) resolve() error {

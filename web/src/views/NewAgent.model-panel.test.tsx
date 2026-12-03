@@ -19,6 +19,7 @@ vi.mock("../lib/current-assistant", async () => {
   return { useScopedMachines: () => store.useStore((s) => s.machines) };
 });
 vi.mock("../lib/store", () => ({
+  onHubEvent: () => () => {},
   getState: () => state,
   useStore: (selector: (value: typeof state) => unknown) => selector(state),
   hubHas: (features: string[], feature: string, unknown = false) => (features.length ? features.includes(feature) : unknown),

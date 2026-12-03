@@ -139,6 +139,8 @@ const (
 	// only while every manager whose to-dos it merges names it; until then clients answer through the accept,
 	// decision-dismiss and retry routes. It gates the route alone: the to-do count unit rides on its own payload.
 	CapabilityTodoAsks = "todo_asks"
+	// CapabilityCriterionReview names revision-guarded per-item owner review.
+	CapabilityCriterionReview = "todo_criterion_review"
 	// CapabilityTodoTimeline: the manager answers GET /api/v1/todos/{id}/timeline, a to-do's conversation grouped into
 	// rounds (#10465, TodoTimeline), and GET /api/v1/todos/{id} carries the rounds the paper shows, how many there are,
 	// the to-do's results and what changed since the owner looked (TodoItemDetail). The hub lists the todo_timeline
@@ -206,6 +208,11 @@ const (
 	// EventConversationSent (ConversationSent): how an app's message to one of the assistant's conversations went, as
 	// the hub sent it (the north star's availability, docs/assistant/north-star.md). An older manager ignores it.
 	EventConversationSent = "session.assistant_sent"
+
+	// EventPushDeliveryFailed (PushDeliveryFailed): an alert push targeted at least one APNs/relay device, finished
+	// with zero devices accepting (every device refused or unknown), and no live WebSocket or Web Push delivery took it.
+	// An older manager ignores it.
+	EventPushDeliveryFailed = "push.delivery_failed"
 )
 
 // DispatchGuardTools are the assistant tools an opt-in dispatch guard may hide and refuse for an explicitly named
@@ -457,6 +464,8 @@ var Routes = []string{
 	"POST /api/v1/todos/{id}/done-check",
 	"POST /api/v1/todos/{id}/retry",
 	"POST /api/v1/todos/{id}/start/answer", // the startup question a task's start stopped on, answered (start_answer.go, #10365)
+	"POST /api/v1/todos/{id}/watch/check",  // check or stop a parked task's command watch (park_watch_routes.go, #20473)
+	"POST /api/v1/todos/{id}/watch/stop",
 	"POST /api/v1/todos/retitle",
 	"POST /api/v1/todos/import/reminders",
 	// Its settings and its main conversation (profile.go, start.go).

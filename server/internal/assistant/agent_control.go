@@ -64,29 +64,39 @@ func (s *Service) externalSessionRefusal(ctx context.Context, self string, am De
 		agentLabel(c), am.Name, c.SourceKind)
 }
 
-// sessionInOwnedTaskWorkspace reports whether an unlinked runtime session c is
-// running inside a dedicated task workspace allocated for an open or failed-start
-// to-do owned or supervised by self (#21106). Shared/existing directories never
-// qualify so external user sessions outside Persona-allocated task checkouts
-// stay strictly read-only.
-func (s *Service) sessionInOwnedTaskWorkspace(ctx context.Context, self, machineID string, c proto.Session) bool {
-	if self == "" || c.Assistant || strings.TrimSpace(c.Cwd) == "" {
-		return false
+// dedicatedTaskWorkspaceTodo finds the Persona to-do that owns the dedicated
+// task workspace (new worktree, scratch, or prepared backend workspace)
+// matching machineID and cwd. Shared/existing directories never match so
+// external user sessions outside Persona-allocated task checkouts stay strictly
+// isolated. When multiple to-dos reference the same dedicated workspace, an open
+// or failed-start to-do wins over a closed one.
+func (s *Service) dedicatedTaskWorkspaceTodo(ctx context.Context, machineID, cwd string) (Todo, bool) {
+	return s.dedicatedTaskWorkspaceTodoWithKey(ctx, machineID, cwd, nil)
+}
+
+// dedicatedTaskWorkspaceTodoWithKey is dedicatedTaskWorkspaceTodo using an
+// optional caller-provided dirKey (for example from workView's cached Device)
+// and resolving s.taskDirKey lazily only when at least one dedicated-workspace
+// candidate exists on effMachine, avoiding unnecessary device RPCs or lock
+// re-entry during background ticks.
+func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machineID, cwd string, dirKey func(string) string) (Todo, bool) {
+	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(cwd) == "" {
+		return Todo{}, false
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return Todo{}, false
+	}
+	todos := s.todosOf(ctx, "*")
+	if len(todos) == 0 {
+		return Todo{}, false
 	}
 	effMachine := s.effectiveBoardMachine(machineID)
-	dirKey := s.taskDirKey(ctx, machineID)
-	wantCwd := dirKey(c.Cwd)
-	if wantCwd == "" {
-		return false
-	}
 	history := s.planHistoryOnce()
-	for _, t := range s.todosOf(ctx, "*") {
-		if t.DoneAt != nil && !t.failedStart() {
-			continue
-		}
-		if t.Origin != self && supervisorOf(t) != self && !s.backgroundSupervises(ctx, self, t) {
-			continue
-		}
+	wantCwd := ""
+	var best Todo
+	bestFound := false
+	bestActive := false
+	for _, t := range todos {
 		p, idx, err := s.currentPlanAssignmentIn(ctx, t, history)
 		if err != nil {
 			continue
@@ -95,11 +105,76 @@ func (s *Service) sessionInOwnedTaskWorkspace(ctx context.Context, self, machine
 		if !pt.hasDedicatedTaskWorkspace() || strings.TrimSpace(pt.Cwd) == "" {
 			continue
 		}
-		if s.effectiveBoardMachine(pt.Machine) == effMachine && dirKey(pt.Cwd) == wantCwd {
-			return true
+		if s.effectiveBoardMachine(pt.Machine) != effMachine {
+			continue
+		}
+		if dirKey == nil {
+			dirKey = s.taskDirKey(ctx, machineID)
+		}
+		if wantCwd == "" {
+			wantCwd = dirKey(cwd)
+			if wantCwd == "" {
+				return Todo{}, false
+			}
+		}
+		if dirKey(pt.Cwd) != wantCwd {
+			continue
+		}
+		active := t.DoneAt == nil || t.failedStart()
+		if !bestFound || (active && !bestActive) || (active == bestActive && t.UpdatedAt.After(best.UpdatedAt)) {
+			best = t
+			bestFound = true
+			bestActive = active
 		}
 	}
-	return false
+	return best, bestFound
+}
+
+// sessionInOwnedTaskWorkspace reports whether an unlinked runtime session c is
+// running inside a dedicated task workspace allocated for a Persona to-do owned
+// or supervised by self (or controlled by the main conversation), including
+// after the to-do has closed so leftover orphan sessions in that worktree can
+// still be stopped or cleaned up. Shared/existing directories never qualify so
+// external user sessions outside Persona-allocated task checkouts stay strictly
+// read-only.
+func (s *Service) sessionInOwnedTaskWorkspace(ctx context.Context, self, machineID string, c proto.Session) bool {
+	if self == "" || c.Assistant || strings.TrimSpace(c.Cwd) == "" {
+		return false
+	}
+	t, ok := s.dedicatedTaskWorkspaceTodo(ctx, machineID, c.Cwd)
+	if !ok {
+		return false
+	}
+	return t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t) || s.isMain(ctx, self)
+}
+
+// isSupersededWorkspaceOrphan reports whether c is an unlinked non-assistant
+// session running inside a Persona-allocated dedicated task workspace whose
+// owning to-do is already closed (not a failed start) or already has another
+// active linked agent. Such orphan sessions must not raise user-facing triage
+// cards.
+func (s *Service) isSupersededWorkspaceOrphan(ctx context.Context, machineID string, c proto.Session) bool {
+	return s.isSupersededWorkspaceOrphanWithKey(ctx, machineID, c, nil)
+}
+
+func (s *Service) isSupersededWorkspaceOrphanWithKey(ctx context.Context, machineID string, c proto.Session, dirKey func(string) string) bool {
+	if c.Assistant || strings.TrimSpace(c.SessionID) == "" || strings.TrimSpace(c.Cwd) == "" {
+		return false
+	}
+	canon := s.canonical(machineID)
+	if _, linked := s.taskOf(ctx, canon, c.SessionID); linked {
+		return false
+	}
+	t, ok := s.dedicatedTaskWorkspaceTodoWithKey(ctx, machineID, c.Cwd, dirKey)
+	if !ok {
+		return false
+	}
+	for _, a := range t.Agents {
+		if s.canonical(a.MachineID) == canon && a.SessionID == c.SessionID {
+			return false
+		}
+	}
+	return (t.DoneAt != nil && !t.failedStart()) || len(activeTodoAgents(t)) > 0
 }
 
 // ---- agent_interrupt ----
@@ -1104,6 +1179,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Phase    *assistantwire.TaskPhase     `json:"phase"`
 		Wait     *assistantwire.TaskWaitState `json:"wait_state"`
 		PR       string                       `json:"delivery_pr"`
+		Watch    *agentParkWatchRequest       `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -1167,6 +1243,12 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			}
 		}
 	}
+	if a.Watch != nil {
+		if a.Kind != upReportBlocked {
+			return "", errors.New("watch is allowed only on a blocked report")
+		}
+		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
+	}
 	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
 	if err != nil {
 		return "", err
@@ -1208,6 +1290,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if a.Wait == nil && (phase == assistantwire.TaskPhaseWaiting || t.Phase == assistantwire.TaskPhaseWaiting) {
 			phase = assistantwire.TaskPhaseWorking
 		}
+	}
+	if !blocked && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil && a.Wait.WaitingOn == assistantwire.WaitExternal {
+		// Keep the reporter/deadline for progress waits too. The report remains
+		// progress; only its eventual due signal uses the blocked-wait path.
+		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
@@ -1382,11 +1469,12 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 		s.signal(g)
 	}
 	progress := TaskProgress{Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
-		machine: machine, session: session}
+		machine: s.canonical(machine), session: session}
 	if text != progress.Text {
 		progress.Detail = text
 	}
-	if s.noteProgress(ctx, t.ID, progress) {
+	noted := s.noteProgress(ctx, t.ID, progress)
+	if noted {
 		s.goReportLine(t, progress.At, effectiveKind, text) // off the tool call: it answers right away
 	}
 	if !current.hasTaskRuntime() {
@@ -1403,6 +1491,9 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 	s.logf("task %s: %s reports %s", t.ID, short(session), effectiveKind)
 	if done {
 		s.goRecordWorkerReport(ctx, t, machine, session, text, evidence, now)
+		if noted {
+			s.acceleratePendingTaskSettle(ctx, machine, session)
+		}
 	}
 	if subagentDone {
 		return "Noted as subagent progress for your supervisor (the primary agent is still active on this task).", nil

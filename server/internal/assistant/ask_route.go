@@ -407,15 +407,38 @@ func screenDecisionClass(ix proto.Interaction) proto.DecisionClass {
 	return ""
 }
 
+// dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
+// task workspace that ix came from, even when the emitting session is an
+// unlinked orphan.
+func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (Todo, bool) {
+	if ix.MachineID == "" || ix.SessionID == "" {
+		return Todo{}, false
+	}
+	cwd := strings.TrimSpace(ix.Cwd)
+	if cwd == "" {
+		if c, ok := s.session(ctx, s.canonical(ix.MachineID), ix.SessionID); ok {
+			cwd = strings.TrimSpace(c.Cwd)
+		}
+	}
+	if cwd == "" {
+		return Todo{}, false
+	}
+	return s.dedicatedTaskWorkspaceTodo(ctx, ix.MachineID, cwd)
+}
+
 // ownerTurnQuestion is an Agent question the owner answers on the spot. They started this turn, and no open Persona
 // task supervises the session (#18627 keeps #17771 for a turn the owner is in). A task-supervised Agent's question
-// stays with its supervisor. Missing turn evidence is not the owner. ask_user keeps its own decision-rights path.
-// A command approval, a folder-trust prompt and a delete warning keep theirs.
+// stays with its supervisor, and an unlinked orphan session inside a Persona-allocated dedicated task workspace never
+// counts as an interactive owner turn. Missing turn evidence is not the owner. ask_user keeps its own decision-rights
+// path. A command approval, a folder-trust prompt and a delete warning keep theirs.
 func (s *Service) ownerTurnQuestion(ctx context.Context, ix proto.Interaction) bool {
 	if !agentQuestionForOwner(ix) {
 		return false
 	}
 	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+		return false
+	}
+	if _, ok := s.dedicatedTaskWorkspaceCard(ctx, ix); ok {
 		return false
 	}
 	in := s.permissionTurnInput(ctx, ix)
@@ -636,6 +659,9 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if cfg.Main == "" || sid == "" || ix.Private {
 		return nil, "", "", false
 	}
+	if ownerAuthLinkQuestion(ix) {
+		return nil, "", "", false // external login / OAuth / SSO authorization links go straight to the owner
+	}
 	// The asker is never a rung of its own card: a card that would wait on its own conversation (it supervises its
 	// own task, or its chain comes back to it) is the user's (#18719).
 	defer func() {
@@ -664,6 +690,9 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 		machine = s.devs.Canonical(machine) // as the task's agents are kept
 	}
 	t, found := s.taskOf(ctx, machine, sid)
+	if !found {
+		t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
+	}
 	if !found || t.Supervision == nil {
 		return nil, "", "", false
 	}
@@ -765,6 +794,59 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 		return false
 	}
 	return !sideRuntimeInventoryReady(lead, list)
+}
+
+// ownerAuthLinkQuestion reports whether ix asks the owner to open an external login / OAuth / SSO authorization URL.
+// Supervisors cannot complete browser authentication for the user, and auth links often have a short TTL (e.g. 5 min),
+// so such question and terminal dialog cards must go straight to the owner instead of being held by a supervisor or
+// auto-delegated. Permissions (IxPermission) are intentionally excluded.
+func ownerAuthLinkQuestion(ix proto.Interaction) bool {
+	if ix.Kind != proto.IxQuestion && ix.Kind != proto.IxScreen {
+		return false
+	}
+	var parts []string
+	if ix.Summary != "" {
+		parts = append(parts, ix.Summary)
+	}
+	if ix.Reason != "" {
+		parts = append(parts, ix.Reason)
+	}
+	for _, q := range ix.Questions {
+		parts = append(parts, q.Header, q.Question)
+		for _, o := range q.Options {
+			parts = append(parts, o.Label, o.Description)
+		}
+	}
+	if ix.Dialog != nil {
+		parts = append(parts, ix.Dialog.Question, ix.Dialog.Detail, ix.Dialog.Description, ix.Dialog.Command)
+		for _, o := range ix.Dialog.Options {
+			parts = append(parts, o.Label)
+		}
+	}
+	joined := strings.Join(parts, "\n")
+	urls := urlRe.FindAllString(joined, -1)
+	if len(urls) == 0 {
+		return false
+	}
+	for _, u := range urls {
+		lu := strings.ToLower(u)
+		for _, marker := range []string{
+			"/auth/", "oauth", "/authorize", "auth-state=",
+			"verification_uri", "device_code", "user_code", "/sso/", "sso.",
+			"/login", "/signin", "passport.", "/authen/",
+		} {
+			if strings.Contains(lu, marker) {
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(joined)
+	for _, hint := range []string{"授权链接", "完成授权", "浏览器打开", "扫码登录", "open in browser", "complete authorization", "sign in"} { // i18n-ignore: matched against external auth prompt
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.

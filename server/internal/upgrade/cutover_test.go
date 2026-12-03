@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,7 +33,7 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	if err := backup.CheckControlledClients(); err != nil {
 		t.Skip(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	url, drop, err := dbtest.Own(ctx, base)
 	if err != nil {
@@ -48,7 +49,7 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	}
 	track := db.HubMigrationTrack()
 	var plan upgrade.CutoverPlan
-	err = plan.Select(ctx, d, track, db.BaselineGeneration)
+	err = selectTransition(ctx, &plan, d, track)
 	d.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +91,9 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	archive := backup.NewControlledBackup(home, "v1", "v2", nil, i18n.En)
 	errs := make(chan error, 2)
 	for range 2 {
-		go func() { errs <- state.ExecuteCutover(ctx, id, registry, target, archive, nil, nil, t.Logf) }()
+		go func() {
+			errs <- state.ExecuteCutover(ctx, id, registry, generationTwo, target, archive, nil, nil, t.Logf)
+		}()
 	}
 	first, second := <-errs, <-errs
 	if second == nil {
@@ -111,6 +114,21 @@ func TestCutoverAllowsOnlyOneCandidateToCommit(t *testing.T) {
 	}
 }
 
+func selectTransition(ctx context.Context, plan *upgrade.CutoverPlan, d *db.DB, track db.MigrationTrack) error {
+	ledger, err := db.ReadMigrationLedger(ctx, d)
+	if err != nil {
+		return err
+	}
+	return plan.Select(ctx, d, ledger, track, db.BaselineGeneration)
+}
+
+func generationTwo(track db.MigrationTrack) db.CompatibilityPolicy {
+	p := db.CurrentCompatibility(track)
+	p.Read = db.GenerationRange{Min: 2, Max: 2}
+	p.Write = p.Read
+	return p
+}
+
 func TestTwoDatabaseCutoverFailures(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("controlled backup space checks require Linux or macOS")
@@ -124,17 +142,21 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 	}
 	managerFailed := errors.New("manager assertion failed")
 	for _, tc := range []struct {
-		name     string
-		dumpFail bool
+		name        string
+		dumpFail    bool
+		shortBudget bool
+		badWindow   bool
 	}{
 		{name: "manager assertion after hub commit"},
 		{name: "second dump before commit permission", dumpFail: true},
+		{name: "completed backup with insufficient commit time", shortBudget: true},
+		{name: "candidate cannot write one target generation", badWindow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.dumpFail {
 				t.Parallel()
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			hub, manager := db.HubMigrationTrack(), db.ManagerMigrationTrack()
 			var plan upgrade.CutoverPlan
@@ -160,7 +182,7 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = plan.Select(ctx, d, spec.track, db.BaselineGeneration)
+				err = selectTransition(ctx, &plan, d, spec.track)
 				d.Close()
 				if err != nil {
 					t.Fatal(err)
@@ -226,7 +248,19 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 			var backupBeforeCommit map[string][]byte
 			target := func(part string) (backup.Target, error) { return targets[part], nil }
 			archive := backup.NewControlledBackup(home, "v1", "v2", nil, i18n.En)
-			executeErr := state.ExecuteCutover(ctx, id, registry, target, archive, func(percent int) {
+			cutoverCtx := ctx
+			if tc.shortBudget {
+				var cancelCutover context.CancelFunc
+				cutoverCtx, cancelCutover = context.WithTimeout(ctx, 25*time.Second)
+				defer cancelCutover()
+			}
+			compatibility := func(track db.MigrationTrack) db.CompatibilityPolicy {
+				if tc.badWindow && track == manager {
+					return db.CurrentCompatibility(track)
+				}
+				return generationTwo(track)
+			}
+			executeErr := state.ExecuteCutover(cutoverCtx, id, registry, compatibility, target, archive, func(percent int) {
 				completedDumps = append(completedDumps, percent)
 			}, func() { backupBeforeCommit = readCutoverBackup(t, destination) }, t.Logf)
 
@@ -235,7 +269,24 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			hubGeneration := int64(db.BaselineGeneration)
-			if tc.dumpFail {
+			switch {
+			case tc.badWindow:
+				if !errors.Is(executeErr, db.ErrUnsupportedGeneration) || status.Phase() != upgrade.Quiesced() || backupBeforeCommit != nil {
+					t.Fatalf("incompatible candidate reached commit: %v, phase %s", executeErr, status.Phase())
+				}
+			case tc.shortBudget:
+				if !errors.Is(executeErr, context.DeadlineExceeded) || cutoverCtx.Err() != nil || status.Phase() != upgrade.Quiesced() {
+					t.Fatalf("short budget returned %v at phase %s, want pre-commit failure with time remaining", executeErr, status.Phase())
+				}
+				if backupBeforeCommit != nil || !slices.Contains(completedDumps, 100) {
+					t.Fatalf("short budget must stop between a completed backup and commit, progress %v", completedDumps)
+				}
+				restored := false
+				err := state.RollbackPrograms(id.String(), func() error { restored = true; return nil })
+				if err != nil || !restored {
+					t.Fatalf("pre-commit failure prevented rollback: restored=%t err=%v", restored, err)
+				}
+			case tc.dumpFail:
 				if executeErr == nil || !strings.Contains(executeErr.Error(), dumpFailure) || len(completedDumps) != 1 {
 					t.Fatalf("did not fail on the second dump: %v, backup progress %v", executeErr, completedDumps)
 				}
@@ -245,7 +296,7 @@ func TestTwoDatabaseCutoverFailures(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(destination, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("failed backup published its manifest: %v", err)
 				}
-			} else {
+			default:
 				if !errors.Is(executeErr, managerFailed) || status.Phase() != upgrade.CommitUnknown() {
 					t.Fatalf("manager failure returned %v at phase %s, want commit_unknown", executeErr, status.Phase())
 				}

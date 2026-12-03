@@ -568,36 +568,56 @@ func (u *updater) recordRolledBack(ctx context.Context) {
 	u.h.logf("update: %s went back to %s: %s", rb.ToVersion, u.h.version, rb.Reason)
 }
 
-// confirm decides whether the update this process is the result of worked: the database answers and every machine
-// connected before the restart is back within confirmIn. Then the nodes follow; otherwise back to the old binary.
+// confirm checks that the database answers. Ordinary updates also wait for the previously connected Nodes.
+// A controlled cutover starts confirmation once the local Hub listens and waits for its own Manager to be ready.
 func (u *updater) confirm(ctx context.Context, p update.Pending) {
 	u.set("confirming", "", "")
+	controlled := p.ControlledAttempt != ""
 	deadline := time.Now().Add(u.confirmIn)
-	missing := p.Online
-	for {
-		missing = u.offline(p.Online)
+	for ctx.Err() == nil {
+		var missing []string
+		var ready bool
+		if controlled {
+			ready = u.h.builtinManagerReady(p.ToVersion)
+		} else {
+			missing = u.offline(p.Online)
+			ready = len(missing) == 0
+		}
 		dbOK := u.h.store == nil
 		if !dbOK {
 			var x updateSettings
 			_, err := u.h.store.Setting(ctx, updateSettingsKey, &x)
 			dbOK = err == nil
 		}
-		if dbOK && len(missing) == 0 {
+		if dbOK && ready {
 			break
 		}
-		if !time.Now().Before(deadline) {
-			l := u.h.userLang()
-			why := su(l, "reason_no_database")
-			if dbOK {
-				why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			if controlled {
+				u.h.logf("update: still waiting to confirm committed build %d (database ready: %t, built-in manager ready: %t)", p.ToBuild, dbOK, ready)
+				deadline = time.Time{}
+			} else {
+				l := u.h.userLang()
+				why := su(l, "reason_no_database")
+				if dbOK {
+					why = su(l, "reason_machines_missing", i18n.Args{"machines": strings.Join(missing, su(l, "list_sep"))})
+				}
+				u.rollback(p, why)
+				return
 			}
-			u.rollback(p, why)
-			return
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(2 * time.Second):
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if controlled {
+		if missing := u.offline(p.Online); len(missing) > 0 {
+			u.h.logf("update: %d previously connected Nodes still offline during controlled confirmation", len(missing))
 		}
 	}
 	resolve, err := u.confirmControlled(p)
@@ -638,9 +658,10 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
 	}
-	nodeErr := u.updateNodes(ctx, p.Nodes, p.FromVersion, p.Development)
+	nodeErr := u.updateNodes(p)
 	// A co-located resident can have an old executable inode even when its
 	// relay returned during confirmation. It drains on a main-process HUP.
+	// This call stays one signal. If the ack is dropped, the hub slot asks again.
 	if nodeErr == nil && u.nodesEnabled() {
 		if err := syncLocalNode(ctx, identity.HomeDir(), u.services, &update.Manifest{Version: p.ToVersion, Build: p.ToBuild}); err != nil {
 			u.h.logf("update: local node reload: %v", err)
@@ -731,11 +752,11 @@ func (u *updater) rollback(p update.Pending, reason string) error {
 	return nil
 }
 
-// updateNodes puts the release's node binaries where "Redeploy" takes them (the manager's, internal/devices deploy.go)
-// and has the manager redeploy each connected machine whose node is not this build, one at a time. The builds of
+// updateNodes publishes the confirmed build's packages where Redeploy and standalone Managers can find them. The builds of
 // version from that carry no version file go aside first, whether node updates are on or off: only the release's own
 // builds may pass for the hub's version (#1825; a platform the release does not carry, #12958).
-func (u *updater) updateNodes(ctx context.Context, staged, from string, development ...*update.DevelopmentCandidate) error {
+func (u *updater) updateNodes(p update.Pending) error {
+	staged, from := p.Nodes, p.FromVersion
 	dir := identity.NodeBinaryDir()
 	info, err := os.Lstat(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -745,7 +766,7 @@ func (u *updater) updateNodes(ctx context.Context, staged, from string, developm
 	// A release publisher owns this pointer and both immutable release trees.
 	// Only it may activate packages after the hub is confirmed healthy.
 	managed := info != nil && info.Mode()&os.ModeSymlink != 0
-	dev := len(development) > 0 && development[0] != nil
+	dev := p.Development != nil
 	if dev && managed {
 		return errors.New("development package directory changed to a managed pointer")
 	}
@@ -758,23 +779,21 @@ func (u *updater) updateNodes(ctx context.Context, staged, from string, developm
 		}
 		return nil
 	}
-	if dev && from != "" && from != u.h.version {
-		if development[0].BackupID != "" {
-			// A saved version may cover fewer platforms. Keep other usable
-			// packages, explicitly labelled with their pre-rollback version.
-			if err := labelUnstagedNodes(dir, staged, from); err != nil {
-				return err
-			}
+	if dev && from != "" && from != u.h.version && p.Development.BackupID != "" {
+		// A saved version may cover fewer platforms. Keep other usable
+		// packages, explicitly labelled with their pre-rollback version.
+		if err := labelUnstagedNodes(dir, staged, from); err != nil {
+			return err
 		}
 	}
 	if staged != "" && !managed {
 		build := u.h.build
 		build.Version = u.h.version
-		if err := update.PublishPackages(staged, dir, build); err != nil {
+		if err := update.PublishPackages(staged, dir, build, p.HubPreflight); err != nil {
 			return err
 		}
 	}
-	if !managed && from != "" && from != u.h.version && (!dev || development[0].BackupID == "") {
+	if !managed && from != "" && from != u.h.version && (!dev || p.Development.BackupID == "") {
 		// Canonical replacements are already labelled. Set aside unlabelled
 		// packages for platforms this build did not supply.
 		if _, err := setAsideOldNodes(dir); err != nil {
