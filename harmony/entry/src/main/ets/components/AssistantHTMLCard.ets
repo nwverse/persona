@@ -260,7 +260,9 @@ export struct AssistantHTMLCard {
     return true;
   }
 
-  private handlePageEnd(inline: boolean): void {
+  private handlePageEnd(inline: boolean, url: string): void {
+    const normalized = (url || '').trim().toLowerCase();
+    if (!normalized || normalized === 'about:blank') return;
     if (inline) {
       if (this.inlineDocPending) {
         this.inlineDocPending = false;
@@ -355,7 +357,7 @@ export struct AssistantHTMLCard {
 
   @Builder
   private sandboxedWeb(controller: webview.WebviewController, inline: boolean, heightValue: number | string) {
-    Web({ src: 'about:blank', controller: controller, incognitoMode: true })
+    Web({ src: '', controller: controller, incognitoMode: true })
       .javaScriptAccess(true)
       .fileAccess(false)
       .domStorageAccess(false)
@@ -379,8 +381,8 @@ export struct AssistantHTMLCard {
       .onLoadIntercept((event): boolean => {
         return this.handleLoadIntercept(event.data.getRequestUrl(), event.data.isMainFrame(), inline);
       })
-      .onPageEnd((): void => {
-        this.handlePageEnd(inline);
+      .onPageEnd((event): void => {
+        this.handlePageEnd(inline, event?.url || '');
       })
       .onInterceptRequest((event): WebResourceResponse => {
         return this.handleInterceptRequest(event.request.getRequestUrl());
@@ -456,19 +458,18 @@ export struct AssistantHTMLCard {
 
   build() {
     Column({ space: Tokens.gap }) {
-      Row({ space: Tokens.gap }) {
-        if (this.cardTitle()) {
-          Text(this.cardTitle())
-            .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('cardTitle'))
-            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.ink)
-            .maxLines(2)
-            .layoutWeight(1)
-        } else {
-          Blank().layoutWeight(1)
-        }
+      if (this.cardTitle()) {
+        Text(this.cardTitle())
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      Row({ space: Tokens.spaceSm }) {
         Text(tr('html_card_sandbox_badge'))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
@@ -477,12 +478,18 @@ export struct AssistantHTMLCard {
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .backgroundColor(Colors.control)
           .borderRadius(Tokens.radiusCapsule)
+          .flexShrink(0)
           .id('assistant.html.badge')
+        Blank().layoutWeight(1)
         if (this.isExecuting()) {
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize(Tokens.symbolFont).fontColor([Colors.link])
+            SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('17vp').fontColor([Colors.link])
           }
-          .attributeModifier(ButtonStyles.icon)
+          .width(32)
+          .height(32)
+          .padding(0)
+          .backgroundColor(Colors.control)
+          .responseRegion(ButtonStyles.touchRegion(32))
           .accessibilityText(tr('html_card_expand'))
           .bindTips(tr('html_card_expand'))
           .onClick((): void => {
@@ -493,9 +500,13 @@ export struct AssistantHTMLCard {
           .id('assistant.html.expand')
 
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize(Tokens.symbolFont).fontColor([Colors.ink])
+            SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('17vp').fontColor([Colors.ink])
           }
-          .attributeModifier(ButtonStyles.icon)
+          .width(32)
+          .height(32)
+          .padding(0)
+          .backgroundColor(Colors.control)
+          .responseRegion(ButtonStyles.touchRegion(32))
           .accessibilityText(tr('html_card_stop'))
           .bindTips(tr('html_card_stop'))
           .onClick((): void => {
@@ -551,7 +562,7 @@ export struct AssistantHTMLCard {
       }
     }
     .width('100%')
-    .padding(Tokens.inset)
+    .padding(Tokens.spaceS)
     .backgroundColor(Colors.codeSurface)
     .borderRadius(Tokens.radiusControl)
     .id('assistant.html.card')

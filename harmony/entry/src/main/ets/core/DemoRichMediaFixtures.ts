@@ -291,18 +291,18 @@ export const DEMO_REPORT_HTML: string = [
 ].join('\n');
 
 export const DEMO_HTML_VIEW_INNER_HTML: string = [
-  '<div style="font-family:system-ui,sans-serif;display:flex;flex-direction:column;gap:10px">',
-  '<div style="font-weight:600;font-size:15px">Release Candidate Scorecard</div>',
-  '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">',
-  '<div style="padding:8px;border-radius:8px;background:rgba(56,189,248,0.14)"><div>Option A</div><strong>62 pts</strong></div>',
-  '<div style="padding:8px;border-radius:8px;background:rgba(34,197,94,0.18)"><div>Option B</div><strong>88 pts</strong></div>',
-  '<div style="padding:8px;border-radius:8px;background:rgba(250,204,21,0.16)"><div>Option C</div><strong>45 pts</strong></div>',
+  '<div style="font-family:system-ui,sans-serif;display:flex;flex-direction:column;gap:8px;width:100%;box-sizing:border-box">',
+  '<div style="font-weight:600;font-size:14px">Release Candidate Scorecard</div>',
+  '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px">',
+  '<div style="padding:6px;border-radius:8px;background:rgba(56,189,248,0.14);font-size:12px"><div>Option A</div><strong>62 pts</strong></div>',
+  '<div style="padding:6px;border-radius:8px;background:rgba(34,197,94,0.18);font-size:12px"><div>Option B</div><strong>88 pts</strong></div>',
+  '<div style="padding:6px;border-radius:8px;background:rgba(250,204,21,0.16);font-size:12px"><div>Option C</div><strong>45 pts</strong></div>',
   '</div>',
   '<div style="display:flex;gap:8px;flex-wrap:wrap">',
   '<button id="approve-b" onclick="window.persona && window.persona.reply(\'Approve Option B for v2.4\')" ',
-  'style="padding:8px 12px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-weight:600;cursor:pointer">Approve Option B</button>',
+  'style="padding:7px 11px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer">Approve Option B</button>',
   '<button id="open-notes" onclick="window.persona && window.persona.open(\'https://example.com/release-notes\')" ',
-  'style="padding:8px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.4);background:transparent;color:inherit;cursor:pointer">Open Release Notes</button>',
+  'style="padding:7px 11px;border-radius:8px;border:1px solid rgba(128,128,128,0.4);background:transparent;color:inherit;font-size:12px;cursor:pointer">Open Release Notes</button>',
   '</div></div>'
 ].join('');
 

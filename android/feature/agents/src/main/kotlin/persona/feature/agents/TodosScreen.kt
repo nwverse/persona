@@ -177,8 +177,6 @@ fun TodosScreen(
         val requests = newTodoRequests ?: return@LaunchedEffect
         requests.requests.collect { at -> if (at != null && requests.take(at)) creating = true }
     }
-    var newTitle by remember { mutableStateOf("") }
-    var newNotes by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val res = agentResources()
     val context = LocalContext.current
@@ -268,7 +266,7 @@ fun TodosScreen(
         directions = directions,
         projection = projection,
     )
-    // Which sections the user folded or unfolded: Shelved and Done start folded, the rest open (#5707).
+    // On the legacy list, Shelved, Done and Cancelled start folded (#5707, #5732).
     var toggled by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var expanded by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val setDone: (Todo, Boolean) -> Unit = { todo, done ->
@@ -289,10 +287,10 @@ fun TodosScreen(
     fun seenFailed(e: Exception) {
         if (feedback?.failure(e) != true) onError(res.getString(R.string.agents_todo_seen_failed, e.message.orEmpty()))
     }
-    val gotIt: (Todo, Long) -> Unit = gotIt@{ todo, after ->
+    val gotIt: (Todo, Long, Boolean) -> Unit = gotIt@{ todo, after, byView ->
         val store = tasks ?: return@gotIt
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            // The local move finishes before the click returns; the hub write does not hold Undo (#5707, principle 7).
+            // Local feedback and Undo are available before the hub answers (#5707, principle 7).
             val undo = FeedbackAction(res.getString(R.string.agents_todo_seen_undo)) {
                 scope.launch {
                     try { store.setTodoSeen(todo.id, false) }
@@ -300,8 +298,13 @@ fun TodosScreen(
                     catch (e: Exception) { seenFailed(e) }
                 }
             }
-            val moved = if (todo.kind == "concern" && !todo.isDone) R.string.agents_todo_seen_moved_open else R.string.agents_todo_seen_moved
-            feedback?.notice(res.getString(moved), undo)
+            val message = when {
+                // A row drawn from the hub follows its Just finished window.
+                byView -> R.string.agents_todo_seen_acknowledged
+                todo.kind == "concern" && !todo.isDone -> R.string.agents_todo_seen_moved_open
+                else -> R.string.agents_todo_seen_moved
+            }
+            feedback?.notice(res.getString(message), undo)
             try { store.setTodoSeen(todo.id, true, after) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { seenFailed(e) }
@@ -347,59 +350,11 @@ fun TodosScreen(
     }
 
     if (creating) {
-        JSheet(
-            onDismiss = {
-                creating = false
-                newTitle = ""
-                newNotes = ""
-            },
-            title = stringResource(R.string.agents_todo_new)
-        ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.s),
-                verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)
-            ) {
-                JTextField(
-                    newTitle,
-                    { newTitle = it },
-                    label = stringResource(R.string.agents_todo_title_label),
-                    placeholder = stringResource(R.string.agents_todo_title_placeholder),
-                    singleLine = true
-                )
-                JTextField(
-                    newNotes,
-                    { newNotes = it },
-                    label = stringResource(R.string.agents_todo_notes_optional),
-                    placeholder = stringResource(R.string.agents_todo_notes_placeholder),
-                    minLines = 3,
-                    maxLines = 6
-                )
-                Spacer(Modifier.height(Tokens.Space.s))
-                JButton(
-                    text = stringResource(R.string.agents_todo_create),
-                    onClick = {
-                        val title = newTitle.trim()
-                        val notes = newNotes.trim()
-                        if (title.isNotBlank()) {
-                            creating = false
-                            newTitle = ""
-                            newNotes = ""
-                            scope.launch {
-                                try {
-                                    tasks?.createTodo(title, notes)
-                                } catch (e: Exception) {
-                                    onError(res.getString(R.string.agents_todo_create_failed, e.message.orEmpty()))
-                                }
-                            }
-                        }
-                    },
-                    enabled = newTitle.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
+        NewTodoSheet(
+            tasks = tasks,
+            onDismiss = { creating = false },
+            onError = onError,
+        )
     }
 
     adding?.let { CalendarSlot.parse(it) }?.let { slot ->
@@ -588,7 +543,7 @@ fun TodosScreen(
                     onDone = setDone,
                     onSwipeDone = swipeDone,
                     onRestore = { id -> restored = restores.restore(id, System.currentTimeMillis()) },
-                    onSeen = gotIt,
+                    onSeen = { todo, after -> gotIt(todo, after, false) },
                     bulk = b1.bulk,
                 )
             }
@@ -745,6 +700,7 @@ private val TriageSection.label: String @Composable get() = stringResource(when 
     TriageSection.JustDone -> R.string.agents_todos_section_just_done
     TriageSection.Pr -> R.string.agents_todos_section_pr
     TriageSection.Other -> R.string.agents_todos_section_other
+    TriageSection.Check -> R.string.agents_todos_section_check
     TriageSection.Shelved -> R.string.agents_todos_section_shelved
     TriageSection.Done -> R.string.agents_todos_done
     TriageSection.Cancelled -> R.string.agents_todo_cancelled
@@ -760,7 +716,8 @@ private val TriageSection.status: Status? get() = when (this) {
     TriageSection.Waiting -> Status.NeedsYou
     TriageSection.Working -> Status.Working
     TriageSection.JustDone -> Status.Unread
-    else -> null
+    TriageSection.Pr, TriageSection.Other, TriageSection.Check, TriageSection.Shelved,
+    TriageSection.Done, TriageSection.Cancelled -> null
 }
 
 /** "PR #9" from a pull request's address; "PR" when it ends in no number. */

@@ -342,10 +342,13 @@ test('DemoRepository wires HTML view blocks, /html-actions, and security boundar
   }
 
   assert.ok(htmlCardSrc.includes("loadData(encodeHtmlUtf8Base64(doc), 'text/html', 'base64')"));
+  assert.ok(htmlCardSrc.includes("Web({ src: '', controller: controller, incognitoMode: true })"));
+  assert.ok(htmlCardSrc.includes("normalized === 'about:blank'"));
   assert.ok(htmlCardSrc.includes('isSandboxInitialLoadUrl'));
   assert.ok(htmlCardSrc.includes('.onPageEnd('));
 
   const sampleDoc = buildSandboxedHTMLDocument('<div style="color:#FFFFFF">测试🎉 100%</div>', 'nonce-1', false);
+  assert.match(sampleDoc, /overflow-x:hidden/);
   const b64 = encodeHtmlUtf8Base64(sampleDoc);
   assert.equal(Buffer.from(b64, 'base64').toString('utf8'), sampleDoc);
   assert.equal(isSandboxInitialLoadUrl('about:blank'), true);

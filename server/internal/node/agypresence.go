@@ -498,6 +498,38 @@ func (b *runtimeRegistry) agyCompanionOwnsWrite(conversation string, writtenAt, 
 	return !e.endedAt.IsZero() && !writtenAt.After(e.endedAt.Add(agyExportSettleWindow))
 }
 
+// agyTurnActive reports whether the node currently has an in-flight or unsettled companion driving call for id.
+func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
+	if b == nil || h == nil || h.agent() != agyAgent {
+		return false
+	}
+	conversation, ok := agyConversationID(id)
+	if !ok {
+		return false
+	}
+	now := agyPresenceNow()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.agyWork[conversation]
+	if e == nil {
+		return false
+	}
+	if e.inFlight > 0 {
+		return true
+	}
+	if !e.active || e.ownerSerial != h.serial {
+		return false
+	}
+	if e.sawWorking {
+		return true
+	}
+	if now.Sub(e.endedAt) <= agyExportSettleWindow {
+		return true
+	}
+	e.active = false
+	return false
+}
+
 // agyDrives: the calls that make the companion run agy on a conversation (or change it), as opposed to reading it.
 func agyDrives(method string) bool {
 	return !awayReads[method] && method != "session.unwatch"
