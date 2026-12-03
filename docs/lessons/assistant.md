@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
+  current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
+  in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
+
 - A Claude Code `queued_command` absorbed mid-turn is delivery of that supervision send (#20091). The parser sets
   `Item.Queued` on the user text item; a matching `relay_id` in its message-source block completes confirmation.
   Do not require a non-queued user line, and do not read the attachment's `delivery_id` — that UUID is the runtime's,

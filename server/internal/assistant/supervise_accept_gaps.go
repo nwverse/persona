@@ -1,0 +1,99 @@
+package assistant
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/lazyre"
+)
+
+// Evidence must explicitly name unfinished verification; ordinary negative research findings
+// and quoted historical prose are not completion signals.
+var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;\n][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|pending (?:verification|validation|acceptance)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)`) // i18n-ignore: evidence supplied by agents
+
+// Older agents used a translated Missing label. Normalize only whole field prefixes;
+// deliveryCloseout still enforces a complete, final, unquoted report.
+var acceptanceReportLabels = strings.NewReplacer("\n- 还缺：", "\n- Missing: ", "\n- 还缺:", "\n- Missing:") // i18n-ignore: legacy report field
+
+// acceptedGapError guards concrete unfinished-work signals even when model-led review
+// accepts a short note. Dispositions are recorded in the review, not inferred from optimism.
+func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []ReviewCheck, note, reason, scope, followUpID string) error {
+	var gaps []string
+	for _, check := range checks {
+		if !check.Met {
+			gaps = append(gaps, check.Criterion)
+		} else if acceptanceGapEvidence.MatchString(strings.TrimSpace(check.Evidence)) {
+			gaps = append(gaps, check.Evidence)
+		}
+	}
+	for _, agent := range t.Agents {
+		if agent.ReleasedAt != nil || agent.DismissedAt != nil {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		answer := s.lastTurnAnswer(readCtx, agent.MachineID, agent.SessionID)
+		cancel()
+		if answer == "" {
+			if session, ok := s.nodeSession(agent.MachineID, agent.SessionID); ok {
+				answer = session.LastText
+			}
+		}
+		if report := deliveryCloseout(acceptanceReportLabels.Replace(answer)); report != "" {
+			if c, _, ok := closeout.Parse(report); ok && c.Missing != "" {
+				gaps = append(gaps, c.Missing)
+			}
+		}
+	}
+	// The existing write-boundary guard validates that this follow-up is open and linked.
+	for _, gap := range gaps {
+		if followUpID != "" && strings.Contains(strings.ToLower(oneLine(scope)), strings.ToLower(oneLine(gap))) {
+			continue
+		}
+		if !reviewDeclinesGap(note+"\n"+reason, gap) {
+			return fmt.Errorf("bare accepted refused: outstanding acceptance gap %q (criterion not met or evidence missing). Use rework, needs_user, deferred_scope with an open linked follow_up_todo_id, or record No follow-up: <exact gap> in note with the decision's reason. nothing was written", clip(gap, 300))
+		}
+	}
+	return nil
+}
+
+// Require the named gap on the disposition line: a generic no-follow-up statement
+// must not erase a different missing check. The surrounding note records the rationale.
+func reviewDeclinesGap(text, gap string) bool {
+	gap = strings.ToLower(oneLine(gap))
+	if gap == "" {
+		return false
+	}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.ToLower(strings.TrimLeft(strings.TrimSpace(line), "-* "))
+		for _, prefix := range []string{"no follow-up:", "不做：", "不做:"} { // i18n-ignore: existing explicit supervisor disposition labels
+			if disposition, ok := strings.CutPrefix(line, prefix); ok && strings.Contains(oneLine(disposition), gap) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Deferred or explicitly declined checks remain unmet in the persisted review. Only
+// their acceptance-proof requirement is settled; unrelated criteria still need proof.
+func completeGapReviewCriteriaError(doneWhen []string, checks []ReviewCheck, note, reason, scope, followUpID string) error {
+	proof := slices.Clone(checks)
+	for i, check := range proof {
+		gap := check.Criterion
+		unfinished := !check.Met
+		if check.Met && acceptanceGapEvidence.MatchString(strings.TrimSpace(check.Evidence)) {
+			gap, unfinished = check.Evidence, true
+		}
+		if unfinished && (followUpID != "" && strings.Contains(strings.ToLower(oneLine(scope)), strings.ToLower(oneLine(gap))) || reviewDeclinesGap(note+"\n"+reason, gap)) {
+			// Validate shape/coverage with the disposition as proof. Never persist this copy:
+			// the original unmet check and its evidence remain in the review audit.
+			proof[i].Met = true
+			proof[i].Evidence = "Explicit gap disposition recorded in the review"
+		}
+	}
+	return completeReviewCriteriaError(doneWhen, proof)
+}

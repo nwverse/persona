@@ -1,0 +1,175 @@
+package assistant
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func acceptanceGapTask(t *testing.T, reply string) (*Service, *fakeHub, Todo) {
+	t.Helper()
+	s, f, todo := guardedReviewTask(t, reply)
+	// The inventory preview and transcript are independent fake inputs. The guard
+	// reads the authoritative latest answer before falling back to its preview.
+	f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: reply, TS: time.Now()})
+	return s, f, todo
+}
+
+func gapReport(field, value string) string {
+	return "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Merged: n/a\n- Deployed: n/a\n- " + field + ": " + value + "\n\n---" // i18n-ignore: real report headings
+}
+
+func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		checks      []ReviewCheck
+	}{
+		{"report Missing", gapReport("Missing", "Production validation"), metChecks()},
+		{"report legacy missing", gapReport("还缺", "Production validation"), metChecks()}, // i18n-ignore: legacy field label
+		{"unmet check", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}},
+		{"explicit evidence gap", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "Production verification is still missing"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, tc.reply)
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = "model_led" })
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "All work is finished", "checks": tc.checks,
+			}))
+			if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+				t.Fatalf("bare acceptance must refuse an explicit gap: %v", err)
+			}
+			current := todoNow(s, todo.ID)
+			if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+				t.Fatalf("refusal mutated task: %+v", current.Supervision)
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapsDispositions(t *testing.T) {
+	for _, disposition := range []string{"linked follow-up", "no follow-up", "unrelated decision", "invalid follow-up", "unrelated scope"} {
+		t.Run(disposition, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, gapReport("Missing", "Production validation"))
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = "model_led" })
+			fields := map[string]any{"verdict": reviewAccepted, "checks": metChecks(), "note": "The report is complete"}
+			switch disposition {
+			case "linked follow-up", "invalid follow-up", "unrelated scope":
+				parent := todo.ID
+				if disposition == "invalid follow-up" {
+					parent = ""
+				}
+				next := createRequestAndPiece(t, s, "conv1", "Production validation", "", parent, nil)
+				fields["deferred_scope"], fields["follow_up_todo_id"] = "Production validation", next.ID
+				if disposition == "unrelated scope" {
+					fields["deferred_scope"] = "Documentation polish"
+				}
+			case "no follow-up":
+				fields["note"] = "No follow-up: Production validation. The experiment was retired by decision."
+			case "unrelated decision":
+				fields["note"] = "No follow-up: Documentation polish. It has no value."
+			}
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
+			refuse := disposition == "unrelated decision" || disposition == "invalid follow-up" || disposition == "unrelated scope"
+			if (err != nil) != refuse {
+				t.Fatalf("disposition=%s err=%v", disposition, err)
+			}
+			current := todoNow(s, todo.ID)
+			if (current.DoneAt == nil) != refuse {
+				t.Fatalf("wrong completion: %+v", current.Supervision)
+			}
+			if !refuse && disposition == "no follow-up" && triageLatestReview(current.Supervision).Note != fields["note"] {
+				t.Fatal("decision not persisted")
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		gap  bool
+	}{
+		{"Not run", true}, {"Missing: live check", true}, {"Tests not yet run", true},
+		{"Local checks passed; pending verification on device", true}, {"未验证线上效果", true}, // i18n-ignore: agent evidence
+		{"The hypothesis does not hold", false}, {"The experiment was inconclusive", false},
+		{"Verified the missing-field regression", false}, {"No missing evidence", false},
+	} {
+		if got := acceptanceGapEvidence.MatchString(tc.text); got != tc.gap {
+			t.Errorf("%q: gap=%v want %v", tc.text, got, tc.gap)
+		}
+	}
+}
+
+func TestAcceptanceGapsOnlyCurrentReport(t *testing.T) {
+	for _, reply := range []string{
+		gapReport("Missing", "none"),
+		"```markdown\n" + gapReport("Missing", "Production validation") + "\n```",
+		gapReport("Missing", "Production validation") + "\n\nThe later verification resolved it.",
+		gapReport("Missing", "Production validation") + "\n\n" + gapReport("Verified", "Production validation passed"),
+	} {
+		t.Run(reply, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, reply)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()}))
+			if err != nil {
+				t.Fatalf("historical or settled report blocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapsPreserveUnmetCheckAudit(t *testing.T) {
+	for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+		for _, disposition := range []string{"linked follow-up", "no follow-up"} {
+			t.Run(policy+"/"+disposition, func(t *testing.T) {
+				s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })
+				checks := metChecks()
+				checks[0].Met, checks[0].Evidence = false, "Not run"
+				fields := map[string]any{"verdict": reviewAccepted, "checks": checks, "note": "No follow-up: " + checks[0].Criterion + ". The experiment was retired."}
+				if disposition == "linked follow-up" {
+					next := createRequestAndPiece(t, s, "conv1", "Finish the remaining criterion", "", todo.ID, nil)
+					fields["deferred_scope"], fields["follow_up_todo_id"] = checks[0].Criterion, next.ID
+					fields["note"] = "Remaining criterion transferred to the linked task."
+				}
+				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved := triageLatestReview(todoNow(s, todo.ID).Supervision)
+				if len(saved.Checks) != 2 || saved.Checks[0].Met {
+					t.Fatalf("unmet audit lost: %+v", saved)
+				}
+			})
+		}
+	}
+}
+
+func TestAcceptanceGapsAllowOwnerDecision(t *testing.T) {
+	s, _, todo := acceptanceGapTask(t, gapReport("Missing", "Production validation"))
+	fields := map[string]any{
+		"verdict": reviewNeedsUser, "why_owner": "only_owner_knows",
+		"reason": "Should production validation continue?", "recommend": "Retire the experiment",
+		"options": []DecisionOption{
+			{Label: "Retire the experiment", LeadsTo: "Record that production validation will not be pursued"},
+			{Label: "Continue validation", LeadsTo: "Keep the task open for validation"},
+		},
+		"cost_of_waiting": "The experiment remains unvalidated.",
+	}
+	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields)); err != nil {
+		t.Fatal(err)
+	}
+	if current := todoNow(s, todo.ID); current.DoneAt != nil || current.Supervision.State != reviewNeedsUser {
+		t.Fatalf("decision lost: %+v", current.Supervision)
+	}
+}
+
+func TestAcceptanceGapsLatestAnswerSupersedesPreview(t *testing.T) {
+	s, f, todo := acceptanceGapTask(t, gapReport("Missing", "Production validation"))
+	f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: gapReport("Verified", "Production validation passed"), TS: time.Now()})
+	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()})); err != nil {
+		t.Fatalf("stale preview overrode current report: %v", err)
+	}
+}
