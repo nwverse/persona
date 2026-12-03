@@ -1340,7 +1340,10 @@ final class AppModel {
         guard let link = link(group) else { return }
         link.live.disconnect()
         #if os(iOS)
-        if group == hub?.group { refreshStarred(reset: true) }
+        if group == hub?.group {
+            refreshStarred(reset: true)
+            refreshAssistantNotifications(reset: true)
+        }
         #endif
         link.live.connect(registry.primary(group)?.config ?? new)
         pushWatchConfigs()
@@ -1574,7 +1577,10 @@ final class AppModel {
         guard let hubLink = self.link(group) else { return }
         hubLink.live.disconnect()
         #if os(iOS)
-        if group == hub?.group { refreshStarred(reset: true) }
+        if group == hub?.group {
+            refreshStarred(reset: true)
+            refreshAssistantNotifications(reset: true)
+        }
         #endif
         hubLink.live.connect(registry.primary(group)?.config ?? savedConfig)
         pushWatchConfigs()
@@ -1724,6 +1730,7 @@ final class AppModel {
         registry = HubRegistry()
         #if os(iOS)
         refreshStarred(reset: true)
+        refreshAssistantNotifications(reset: true)
         #endif
         // A later pairing's first snapshot must invalidate even when it has the same assistant scope.
         lastAssistantLauncherSignature = nil
@@ -3480,6 +3487,7 @@ final class AppModel {
         if group == hub?.group {
             #if os(iOS)
             refreshStarred()
+            refreshAssistantNotifications()
             #endif
             // The hub's version and whether an update is out or under way (an older hub has no such page: nil).
             Task { hubUpdate = try? await api?.hubUpdate() }
@@ -4134,6 +4142,10 @@ final class AppModel {
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
             #endif
+        case .assistantNotifications(let manager):
+            #if os(iOS)
+            if isHub { AssistantNotificationsStore.shared.invalidate(manager: manager) }
+            #endif
         case .conversationTopics(let conversation, let version):
             ConversationTopicsStore.shared.invalidate(
                 conversation: conversation,
@@ -4375,6 +4387,7 @@ final class AppModel {
         case .todos: "todos"
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
+        case .assistantNotifications: "assistant_notifications"
         case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"
         case .textLookupChanged: "text_lookup_changed"
@@ -6101,6 +6114,7 @@ final class AppModel {
         ConversationTopicsStore.shared.forget()
         #if os(iOS)
         refreshStarred(reset: true)
+        refreshAssistantNotifications(reset: true)
         refreshPageVisibility()
         #endif
         followScope()
@@ -6147,6 +6161,7 @@ final class AppModel {
         relistAssistant()
         #if os(iOS)
         refreshStarred(reset: switched)
+        refreshAssistantNotifications(reset: switched)
         #endif
         if switched {
             if let a = assistantCurrent, let s = session(a), s.assistant, !s.inSpace, !assistantShows(s.manager) { assistantCurrent = assistantMain }
