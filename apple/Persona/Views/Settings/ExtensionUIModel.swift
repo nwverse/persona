@@ -139,6 +139,39 @@ nonisolated enum ExtensionSettingsLink {
     }
 }
 
+/// A validated internal destination an extension page's `action.open` may navigate to (#14617):
+/// `persona://session/<machine>/<session>` or `persona://task/<id>` (and the legacy scheme alias).
+nonisolated enum ExtensionOpenTarget: Equatable, Hashable, Sendable {
+    case session(machine: String, session: String)
+    case task(id: String)
+
+    /// Parses `raw` with the same structural rules as `sdk/go/wire/assistantview.go:CheckExtensionOpen`,
+    /// reusing `AssistantViewLink.allowed` and restricting to `session` (2 segments) and `task` (1 segment)
+    /// without query, fragment, credentials, port, `%2F`, backslashes, control characters, or `.`/`..` segments.
+    static func parse(_ raw: String) -> ExtensionOpenTarget? {
+        guard !raw.contains("?"), !raw.contains("#"), AssistantViewLink.allowed(raw),
+              let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "persona" || scheme == LegacyNames.urlScheme,
+              let host = components.host?.lowercased() else { return nil }
+        let segments = components.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.first == "" else { return nil }
+        let parts = segments.dropFirst().compactMap { String($0).removingPercentEncoding }
+        guard parts.count == segments.count - 1,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") && !$0.contains("\\") }) else { return nil }
+        switch host {
+        case "session" where parts.count == 2:
+            return .session(machine: parts[0], session: parts[1])
+        case "task" where parts.count == 1:
+            return .task(id: parts[0])
+        default:
+            return nil
+        }
+    }
+
+    static func parse(_ url: URL) -> ExtensionOpenTarget? { parse(url.absoluteString) }
+}
+
 /// Manager-owned pages use HTTP rather than negotiating an extension stream.
 nonisolated enum ReservedExtensionUI {
     static let paths = [SubscriptionsUI.id: SubscriptionsUI.path, HealthIntakeUI.id: HealthIntakeUI.path]
@@ -227,6 +260,10 @@ extension APIClient {
         var cancelled = false
         /// Whose extension settings the link opens when it is an extension's settings link: an extension page's own.
         var settingsOwner: ExtensionSettingsOwner = .current
+        /// A validated `action.open` internal destination (`persona://session/...` or `persona://task/...`).
+        var openTarget: ExtensionOpenTarget?
+        /// The hub group the page belongs to when opening `openTarget`.
+        var openGroup = ""
     }
 
     private(set) var fileLines: [String: ExtensionUIStreamFileLines] = [:]
@@ -252,9 +289,22 @@ extension APIClient {
     private func clearSecrets() {
         for case .field(let field) in components where field.kind == "secret" { values[field.name] = "" }
     }
+    private func openActionOutcome(_ target: String) -> Outcome {
+        guard let parsed = ExtensionOpenTarget.parse(target) else {
+            return Outcome(error: String(localized: "Can't open this card target"))
+        }
+        return Outcome(openTarget: parsed, openGroup: group)
+    }
+
     private func performFrozen(_ frozen: ExtensionPageStream.Frozen, confirmed: Bool = false) async -> Outcome {
         guard let stream else { return Outcome() }
         do {
+            if let target = frozen.action.open, !target.isEmpty {
+                guard stream.isCurrent(frozen) else {
+                    throw ExtensionStreamJSON.Failure.version
+                }
+                return openActionOutcome(target)
+            }
             if let push = frozen.action.push {
                 guard stream.isCurrent(frozen) else {
                     throw ExtensionStreamJSON.Failure.version
@@ -480,6 +530,9 @@ extension APIClient {
 
     /// Keep the public controller protocol entry point unchanged; only native navigation can supersede an HTTP action.
     private func perform(_ action: ExtensionAction, with chosen: [String: String], navigation: Bool) async -> Outcome {
+        if let target = action.open, !target.isEmpty, stream == nil || stream?.supported == false {
+            return openActionOutcome(target)
+        }
         if let push = action.push, stream == nil || stream?.supported == false {
             generation += 1
             if depth < Self.maxDepth { pushed = push }

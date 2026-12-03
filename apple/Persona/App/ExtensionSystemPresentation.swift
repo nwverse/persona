@@ -78,6 +78,21 @@ extension AppModel {
         selectedTab = .settings
         return true
     }
+
+    /// Opens a validated `action.open` target from an extension page (`persona://session/<machine>/<session>` or
+    /// `persona://task/<id>`, #14617) through the app's existing session and to-do routes.
+    func openExtensionTarget(_ target: ExtensionOpenTarget, group: String = "") {
+        extensionOpen = nil
+        let resolvedGroup = group.isEmpty ? (hub?.group ?? "") : group
+        switch target {
+        case .session(let machine, let session):
+            openLinked(linkedSession(resolvedGroup, machine: machine, session: session), item: nil)
+        case .task(let id):
+            if !resolvedGroup.isEmpty, resolvedGroup != hub?.group { selectHub(resolvedGroup) }
+            shellSettings = false
+            linkSheet = .todo(id)
+        }
+    }
 }
 
 /// Whose extension settings an extension's settings link opens (`AppModel.openIfExtensionSettings`).

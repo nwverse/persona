@@ -80,7 +80,9 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
             onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
-            onConversation = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) })
+            onConversation = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) },
+            onOpenSession = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) },
+            onOpenTask = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     // The market of the current assistant's Extensions (docs/assistant/managers.md "Clients"): what it installs is that one's.
     entry<ExtensionMarketRoute> {
