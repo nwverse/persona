@@ -8,7 +8,7 @@ import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type
 import { t } from "../../i18n";
 import { Icon } from "../../ui/icons";
 import { peekReturn } from "../../lib/router";
-import { prefersReducedMotion } from "../../ui/stream/motion";
+import { scrollBehavior } from "../../ui/stream/motion";
 import { tabInfo, type Tab } from "./nav";
 import { HintsInPanel } from "./SettingsParts";
 import { ChaptersWatched, TOC_MIN_CHAPTERS } from "./SettingsToc";
@@ -117,7 +117,9 @@ export function SettingsOverview({ api, scrollerRef, groups, target, render, onS
     // the sidebar names the section asked for while the scroll runs; a short last section never reaches the line
     hold.current = { until: now + 400, cap: now + 3000 };
     jump.current = settle ? { el, cap: now + 3000 } : null;
-    el.scrollIntoView?.({ block: "start", behavior: smooth && !prefersReducedMotion() ? "smooth" : "auto" });
+    // Every scripted smooth scroll goes through scrollBehavior() so reduced-motion users get "auto"
+    // (the scroll-motion guard owns the only smooth literal; #21450).
+    el.scrollIntoView?.({ block: "start", behavior: smooth ? scrollBehavior() : "auto" });
   };
   const reached = (k: Tab, smooth: boolean, settle = true) => {
     const el = sections.current.get(k);
