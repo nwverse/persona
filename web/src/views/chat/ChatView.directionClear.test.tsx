@@ -121,6 +121,7 @@ describe("ChatView direction clear error banner", () => {
   });
 
   const flush = async () => {
+    await act(async () => { await vi.dynamicImportSettled(); });
     for (let i = 0; i < 6; i++) {
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
     }

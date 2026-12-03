@@ -485,9 +485,9 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 func TestDirectionClearIdleAndBusyStates(t *testing.T) {
 	t.Run("at-rest node statuses succeed even with stale hub row or legacy unverified reason", func(t *testing.T) {
 		for _, tc := range []struct {
-			name       string
-			rowStatus  string
-			turnState  map[string]any
+			name      string
+			rowStatus string
+			turnState map[string]any
 		}{
 			{
 				name:      "done node with unknown hub row and legacy reason",

@@ -3790,7 +3790,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <div
             key={directionClear.errorId}
             role="alert"
-            className="flex min-h-9 items-center gap-2 rounded-[12px] bg-surface px-3 py-1.5 text-[12.5px] text-ink-2 shadow-card"
+            className="flex min-h-9 items-center gap-2 rounded-[12px] bg-surface px-3 py-1.5 text-tree-row text-ink-2 shadow-card"
             style={{ animation: "fade-up 200ms ease-out both" }}
           >
             <Icon name="warning" size={13} stroke={2.2} className="shrink-0 text-red" />
