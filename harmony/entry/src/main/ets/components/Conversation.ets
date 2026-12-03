@@ -124,6 +124,8 @@ import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmo
 import { buildConversationSharePayload } from '../core/HarmonySharePayload';
 import { NativeVisionTools } from '../platform/NativeVisionTools';
 
+const EMPTY_AGENT_EVENT: AgentEventDisplay = { label: '', title: '', body: '', meta: '', tone: 'normal' };
+
 class ConversationFrame extends FrameCallback {
   private action: () => void;
   constructor(action: () => void) { super(); this.action = action; }
@@ -3373,7 +3375,7 @@ export struct Conversation {
           }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: true })
       if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
         RewoundTailRow({
-          count: this.tailDisclosure!.count,
+          count: this.tailDisclosure?.count ?? 0,
           enabledState: !this.revisions.branchLoading && this.revisions.editState === 'idle',
           rowId: 'chat.branch.tail_disclosure',
           onOpen: () => {
@@ -3381,7 +3383,8 @@ export struct Conversation {
               this.branchPickerGroup = undefined;
               this.branchPickerOpen = true;
             } else {
-              void this.revisions.openTailBranch(this.tailDisclosure!.branch_ids[0]);
+              const firstBranchId = this.tailDisclosure?.branch_ids?.[0];
+              if (firstBranchId) void this.revisions.openTailBranch(firstBranchId);
             }
           }
         })
@@ -3391,7 +3394,7 @@ export struct Conversation {
         else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
       }
           if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
-            AgentEventLine({ event: this.sessionIssue!, identity: this.model.target() + this.sessionIssue!.label })
+            AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
           }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
         }.cachedCount(6).contentEndOffset(this.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
           .onAreaChange((_old: Area, area: Area) => this.transcriptViewportChanged(Number(area.height)))
@@ -3528,7 +3531,7 @@ export struct Conversation {
         }
       }
       if (entry.item.message!.id === this.issueEchoId && this.sessionIssue) {
-        AgentEventLine({ event:this.sessionIssue!, identity:this.model.target() + ':' + entry.item.message!.id })
+        AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + ':' + entry.item.message!.id })
       } else if (entry.item.message!.event) {
         if (entry.item.message!.event!.kind === 'model_change') {
           Row({space:8}) {
@@ -3845,16 +3848,16 @@ export struct Conversation {
     if (this.sessionDiagnostics !== null || this.userTurnCount >= 2) {
       Row({ space: Tokens.spaceS }) {
         if (this.sessionDiagnostics !== null) {
-          Text(this.sessionDiagnostics!.compactLabel)
+          Text(this.sessionDiagnostics?.compactLabel ?? '')
             .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(
-              this.sessionDiagnostics!.tier === 'danger'
+              this.sessionDiagnostics?.tier === 'danger'
                 ? Colors.danger
-                : this.sessionDiagnostics!.tier === 'warn'
+                : this.sessionDiagnostics?.tier === 'warn'
                   ? Colors.working
                   : Colors.secondary
             )

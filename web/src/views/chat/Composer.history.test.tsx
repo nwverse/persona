@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { addComposerPasted, getComposerPasted, removeComposerPasted } from "../../lib/composer-pasted";
 import { recordSent } from "../../lib/send-history";
 import { sendDraft } from "../../lib/drafts";
 import { Composer, type Outgoing } from "./Composer";
@@ -98,9 +99,10 @@ describe("composer sent history", () => {
     expect(interrupt).toHaveBeenCalledOnce();
   });
 
-  it("skips autosave and pagehide for a recall, including when carrying a draft to a new key", () => {
+  it("skips saving a recall while carrying an unsent pasted card to a new draft key", async () => {
     mount();
     press("ArrowUp");
+    await act(async () => { addComposerPasted(key, "Pasted notes"); });
     autosave();
     act(() => dispatchEvent(new Event("pagehide")));
     expect(saved()).toBeNull();
@@ -110,6 +112,9 @@ describe("composer sent history", () => {
     expect(saved("hub/other")).toBeNull();
     expect(field().value).toBe("");
     expect(clear()).toBeNull();
+    expect(getComposerPasted(key)).toHaveLength(0);
+    await act(async () => send().click());
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: "Pasted notes", images: [] });
   });
 
   it("saves after a real edit, even if the user types back to the original text", () => {
@@ -132,7 +137,9 @@ describe("composer sent history", () => {
     mount();
     act(() => field().focus());
     type("A new message");
+    await act(async () => { addComposerPasted(key, "Pasted notes"); });
     press("Enter");
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: "Pasted notes\n\nA new message", images: [] });
     expect(field().value).toBe("");
     expect(document.activeElement).toBe(field());
     press("ArrowUp");
@@ -142,6 +149,9 @@ describe("composer sent history", () => {
     expect(field().value).toBe(accepted ? sent : "A new message");
     expect(Boolean(clear())).toBe(accepted);
     expect(saved()).toBe(accepted ? null : "A new message");
+    const cards = getComposerPasted(key);
+    expect(cards.map((card) => card.text)).toEqual(accepted ? [] : ["Pasted notes"]);
+    if (cards.length) act(() => removeComposerPasted(key, cards[0].id));
   });
 
   it("resaves the same text when a send is refused immediately", async () => {
