@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1728,13 +1729,19 @@ func (r *Runner) binary(ctx context.Context) (string, error) {
 		return "", cliError(KindNotInstalled, errors.New("invalid lark-cli binary path"))
 	}
 	if filepath.IsAbs(bin) {
-		if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
+		fi, err := os.Stat(bin)
+		switch {
+		case err == nil && !fi.IsDir():
+			r.mu.Lock()
+			r.path = bin
+			r.mu.Unlock()
+			return bin, nil
+		case err == nil || !errors.Is(err, fs.ErrNotExist):
 			return "", cliError(KindNotInstalled, err)
 		}
-		r.mu.Lock()
-		r.path = bin
-		r.mu.Unlock()
-		return bin, nil
+		// The configured path is not on this machine (a manager.json restored from another computer, #21482):
+		// find the command by its name, as when bin is unset.
+		bin = filepath.Base(bin)
 	}
 	path, err := exec.LookPath(bin)
 	if err != nil {

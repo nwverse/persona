@@ -541,7 +541,7 @@ A manager's own sections of the configuration are in its `manager.json`, not in 
   if the extension cannot be queried, use the last retrieved value; only if none has been retrieved since the manager started is this field used. Restart the hub after changing (`systemctl --user restart personad`).
   Server-side Inbox records are isolated and retained per account, available again when switching back.
 - `lark.cli` (optional): Lark's official open-platform CLI, lark-cli, as a second Lark source besides the Lark extension (gateway) (`docs/plans/plan-lark-cli.md`):
-  `"lark": {"cli": {"bin": "lark-cli", "profile": ""}}`. `bin` is a command name or absolute path, default `lark-cli`; non-absolute paths are found in a login shell
+  `"lark": {"cli": {"bin": "lark-cli", "profile": ""}}`. `bin` is a command name or absolute path, default `lark-cli`; non-absolute paths are found in a login shell, and so is an absolute path that does not exist on this machine (a `manager.json` restored from another computer), by its base name
   (global npm installs often live under nvm-like directories absent from systemd's PATH); `profile` is optional lark-cli's `--profile`.
   When it is empty and the built-in Lark bot has credentials, the manager binds managed profile `persona` to the bot's app (using `config show` and `config init`, with the secret on stdin); otherwise lark-cli's default profile is used. An explicit profile always wins.
   Optional `inbox_poll_seconds` (default 120, at least 60) and `inbox_page_limit` (search pages per Inbox round, default 5; the rest continue next round) tune the lark-cli Inbox (`docs/plans/plan-lark-cli.md`, L4).
