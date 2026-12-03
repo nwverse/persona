@@ -875,7 +875,12 @@
     }
 
     if (message.type === "persona.startAnnotation") {
-      // Annotation mode is installed by the annotation module hook below.
+      // Annotation obeys the same global switch and URL rules as the selection
+      // button: a blacklisted site (including the hub origin/markers) starts nothing.
+      if (!showSelectionButton || !urlAllowedOnPage()) {
+        sendResponse({ ok: false, blocked: true });
+        return false;
+      }
       if (typeof globalThis.__personaStartAnnotation === "function") {
         globalThis.__personaStartAnnotation();
         sendResponse({ ok: true });
