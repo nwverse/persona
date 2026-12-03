@@ -28,6 +28,10 @@ import { ChatDraftStore, ChatDraft, ChatOutboxEntry, DraftForwardImage, draftFor
 import { clearImagePreviews } from '../platform/NativePreview';
 import { forwardPrefix, forwardOrigin, forwardGroups } from '../core/ChatForwardWire';
 import { parseReplyTokenUsage } from '../core/ChatDiagnostics';
+import { evaluateHubCompat } from '../core/HubCompat';
+import type { HubCompatState } from '../core/HubCompat';
+import { replyTranslationStore, ReplyTranslationOwner } from './ReplyTranslationStore';
+import type { ReplyTranslationMode, TranslationPrefsData } from '../core/ReplyTranslation';
 import { conversationTopicsStore } from './ConversationTopicsStore';
 import { parseMessageContent } from '../core/MessageContent';
 import { decodeInteractionDecision, firstBlockingDecision, interactionCanSubmit, isPersonaAskUserQuestion } from './InteractionDecision';
@@ -39,7 +43,8 @@ import { nativeLiveView } from '../platform/NativeLiveView';
 import type { LiveViewPrefsStorage } from '../platform/NativeLiveView';
 import { resolveManagerScope } from '../core/ScopePolicy';
 import { SessionWorkspace } from './SessionWorkspace';
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { HubTransport, EndpointConfig, HttpFailure } from '../platform/HubTransport';
 import { CredentialVault } from '../platform/CredentialVault';
@@ -262,6 +267,9 @@ export class ClientModel {
   private helloGeneration: number = -1;
   private helloVersion: string = '';
   private helloFeatures: string[] = [];
+  @Trace hubCompat: HubCompatState = 'ok';
+  @Trace hubCompatNoticeDismissed: boolean = false;
+  private cachedDeviceId: string = '';
   @Trace section: number = 0;
   @Trace sessions: ResourceRow[] = [];
   @Trace sessionsReady: boolean = false;
@@ -780,6 +788,7 @@ export class ClientModel {
     this.alerts = Wire.bool(preferences, 'alerts', true); this.language = Wire.text(preferences, 'language', 'default');
     if (!['default', 'en-US', 'zh-CN', 'ja-JP'].includes(this.language)) this.language = 'default';
     i18n.System.setAppPreferredLanguage(this.language); initializeClientLanguage(this.language);
+    if (!this.detached) replyTranslationStore.loadLocalPrefs(this.local).catch(() => {});
     await nativeNotifications.initialize(context);
     const saved = Wire.parse(await this.local.get('profiles'));
     await this.restoreCleanup();
@@ -803,6 +812,83 @@ export class ClientModel {
     return this.repository;
   }
   connectionGeneration(): number { return this.generation; }
+  appBuildNumber(): number {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      return typeof info?.versionCode === 'number' && Number.isFinite(info.versionCode) ? info.versionCode : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+  dismissHubCompatNotice(): void { this.hubCompatNoticeDismissed = true; }
+  showHubCompatBanner(): boolean {
+    return !this.demo && this.connected &&
+      (this.hubCompat === 'appTooOld' || (this.hubCompat === 'hubTooOld' && !this.hubCompatNoticeDismissed));
+  }
+  replyTranslationTarget(): string {
+    return clientLocale(this.language === 'default' ? i18n.getSystemLanguage() : this.language);
+  }
+  private translationOwner(): ReplyTranslationOwner {
+    return new ReplyTranslationOwner(
+      this.scope(),
+      (path: string, method: string, body: Record<string, Object>, timeout: number): Promise<Record<string, Object>> =>
+        this.repo().requestDirect(path, method, body, timeout),
+      (): Promise<string> => this.ensureDeviceId()
+    );
+  }
+  toggleReplyTranslation(rowId: string, text: string, historical: boolean = false): void {
+    replyTranslationStore.toggle(this.translationOwner(), rowId, text, this.replyTranslationTarget(), historical);
+  }
+  retryReplyTranslation(rowId: string, text: string, historical: boolean = false): void {
+    replyTranslationStore.retry(this.translationOwner(), rowId, text, this.replyTranslationTarget(), historical);
+  }
+  async loadTranslationLocalPrefs(): Promise<void> {
+    await replyTranslationStore.loadLocalPrefs(this.local);
+  }
+  async setReplyTranslationMode(next: ReplyTranslationMode): Promise<void> {
+    await replyTranslationStore.setDefaultReplyMode(this.local, next);
+  }
+  async fetchTranslatePrefs(): Promise<TranslationPrefsData> {
+    return replyTranslationStore.fetchRemotePrefs(this.translationOwner());
+  }
+  async saveTranslatePrefs(next: TranslationPrefsData): Promise<boolean> {
+    return replyTranslationStore.saveRemotePrefs(this.translationOwner(), this.local, next);
+  }
+  async ensureDeviceId(): Promise<string> {
+    if (this.cachedDeviceId) return this.cachedDeviceId;
+    if (this.context) {
+      try {
+        const store = await preferences.getPreferences(this.context, 'persona.device-features');
+        const existing = (store.getSync('device_id', '') as string || '').trim();
+        if (existing) {
+          this.cachedDeviceId = existing;
+          return existing;
+        }
+      } catch (_) {}
+    }
+    try {
+      const localExisting = (await this.local.get('device:id')).trim();
+      if (localExisting) {
+        this.cachedDeviceId = localExisting;
+        return localExisting;
+      }
+    } catch (_) {}
+    if (this.demo) {
+      this.cachedDeviceId = 'demo-device';
+      return this.cachedDeviceId;
+    }
+    const generated = util.generateRandomUUID(true);
+    this.cachedDeviceId = generated;
+    if (this.context) {
+      try {
+        const store = await preferences.getPreferences(this.context, 'persona.device-features');
+        store.putSync('device_id', generated);
+        await store.flush();
+      } catch (_) {}
+    }
+    try { await this.local.put('device:id', generated); } catch (_) {}
+    return generated;
+  }
   verifiedServerVersion(feature: string): string {
     return this.connected && !!this.helloHub && this.helloHub === this.profile.hubId &&
       this.owns(this.helloGeneration, this.helloScope) && this.helloFeatures.includes(feature) ? this.helloVersion : '';
@@ -882,6 +968,7 @@ export class ClientModel {
         // launch's effective wire language until the UI actually follows it.
         if (language !== 'default') setClientLanguage(language);
         Strings.refresh();
+        if (!this.detached) replyTranslationStore.resetAll();
         for (const view of this.views.values()) view.language = language;
         this.announceLanguage();
       });
@@ -968,7 +1055,7 @@ export class ClientModel {
     this.profile = profile; const scope = this.scope(); this.connected = false;
     this.clearPendingDecisions();
     this.unresolvedWrites = []; this.operationState = '';
-    if (!keep) { this.sidebarConfig = ''; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.publishedImageLimits = {}; this.managers = []; this.error = ''; }
+    if (!keep) { this.sidebarConfig = ''; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.publishedImageLimits = {}; this.managers = []; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); }
     this.demo = false; this.demoRepository = undefined;
     this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.namingAgentKeys = [];
@@ -1065,7 +1152,7 @@ export class ClientModel {
       this.connected = state === 'ready' || state === 'online';
       if (this.connected) { if (!onlineSince) onlineSince = Date.now(); this.stopReconnect(); }
       if (state === 'offline' || state === 'closed') {
-        closeHandled = true; this.helloGeneration = -1;
+        closeHandled = true; this.helloGeneration = -1; this.hubCompat = 'ok';
         // The upgrade can succeed just before the initial snapshot fails. Keep backing off across short-lived sockets.
         if (onlineSince && Date.now() - onlineSince >= 30000) this.reconnectAttempt = 0;
         this.transcript?.clearLive(); this.clearPendingDecisions(); this.releaseTerminal();
@@ -1092,6 +1179,7 @@ export class ClientModel {
         const target = Wire.text(saved, 'target'), expected = new HeldAgentMessage();
         expected.id = Wire.text(saved, 'id'); if (!target || !expected.id) continue;
         expected.state = Wire.text(saved, 'state'); expected.line = Wire.text(saved, 'line'); expected.deleteOnly = Wire.bool(saved, 'deleteOnly');
+        expected.queued = Wire.bool(saved, 'queued') && expected.state !== 'failed';
         restored.push({ scope: scope, pairing: this.pairingRevision(), target: target, expected: expected, deleted: Wire.bool(saved, 'deleted') });
       }
       owner.heldReceipts = restored;
@@ -1149,7 +1237,7 @@ export class ClientModel {
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = '';
-      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++; this.error = '';
+      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
       this.publishedImageLimits = {};
     }
@@ -1204,6 +1292,10 @@ export class ClientModel {
       if (type === 'hello') {
         this.publishedImageLimits = Wire.object(data, 'image_limits');
         this.features = Wire.strings(data, 'features'); this.connected = true; this.error = '';
+        this.hubCompat = evaluateHubCompat({
+          protocol: Wire.has(data, 'protocol') ? Wire.number(data, 'protocol', 0) : undefined,
+          min_app_build: Wire.has(data, 'min_app_build') ? Wire.number(data, 'min_app_build', 0) : undefined
+        }, this.appBuildNumber());
         conversationTopicsStore.reconnect(this);
         if (this.features.length > 0 && this.profile.id) {
           const published = extractPublishedModules(this.features);
@@ -2225,6 +2317,7 @@ export class ClientModel {
         message.queued = item.queued === true;
       } else {
         message.role = 'assistant'; message.text = item.text || ''; message.narration = row.kind === 'narration';
+        message.textLang = typeof item.text_lang === 'string' ? item.text_lang.trim() : '';
         const milliseconds = transcriptRecord(row.duration?.turn_duration)?.duration_ms;
         message.turnDuration = recordedDuration(milliseconds);
         message.turnMilliseconds = typeof milliseconds === 'number' ? milliseconds : undefined;
@@ -2938,7 +3031,7 @@ export class ClientModel {
   private cachedHeldAction(receipt: HeldActionReceipt): Record<string, Object> {
     const expected = receipt.expected;
     if (receipt.deleted) return Wire.payload(['target', 'id', 'deleted'], [receipt.target, expected.id, true]);
-    return Wire.payload(['target', 'id', 'state', 'line', 'deleteOnly'], [receipt.target, expected.id, expected.state, expected.line, expected.deleteOnly]);
+    return Wire.payload(['target', 'id', 'state', 'line', 'deleteOnly', 'queued'], [receipt.target, expected.id, expected.state, expected.line, expected.deleteOnly, expected.queued]);
   }
   canActOnHeld(message: ChatMessage, retry: boolean): boolean {
     if (!this.offersHeldAction(message, retry) || !message.held) return false;
@@ -3297,7 +3390,7 @@ export class ClientModel {
     this.archives = new SessionArchive();
     this.publishedImageLimits = {};
     this.namingAgentKeys = [];
-    this.demo = true; this.pairingRequired = false; this.connected = true; this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
+    this.demo = true; this.pairingRequired = false; this.connected = true; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
     this.features = []; this.rememberedHubModules = null; this.sidebarConfig = '';
     this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
@@ -3309,7 +3402,7 @@ export class ClientModel {
   }
   releaseTerminal(): void { this.workspace?.hide(); this.terminalControl = false; }
   async background(): Promise<void> {
-    this.foreground = false; if (!this.detached) nativeLiveView.setForeground(false, this.hasPushRoute(), this.demo); this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer();
+    this.foreground = false; if (!this.detached) { nativeLiveView.setForeground(false, this.hasPushRoute(), this.demo); replyTranslationStore.pauseAll(); } this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer();
     const transcriptFlush = this.transcript ? this.transcript.flush().catch(() => {}) : Promise.resolve();
     const flushes = this.flushBackgroundCallbacks();
     this.closeTranscript(); this.clearPendingDecisions(); this.releaseTerminal();
@@ -3318,7 +3411,7 @@ export class ClientModel {
     const children = Array.from(this.views.values()).map((view: ClientModel): Promise<void> => view.background());
     await Promise.all([transcriptFlush, this.persistDraft(), flushes, ...children]);
   }
-  activateForeground(): void { this.foreground = true; if (!this.detached) nativeLiveView.setForeground(true); this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
+  activateForeground(): void { this.foreground = true; if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
   async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo) await this.selectProfile(this.profile, true); await this.flushNotification(); }
   async shutdown(): Promise<void> { await this.background(); this.retireViews(); if (!this.detached) await this.local.close(); }
 }

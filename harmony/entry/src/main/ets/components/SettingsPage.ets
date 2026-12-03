@@ -37,6 +37,7 @@ import { LiveViewSettingsCard } from './LiveViewSettingsCard';
 import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
+import { TranslationSettingsSheet } from './TranslationSettingsSheet';
 import { ModelProfilesSection } from './ModelProfilesSection';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
@@ -687,6 +688,14 @@ export struct SettingsPage {
     const id=Wire.text(row,'id');
     if (!id || !this.management.modelCatalogRows().some((entry:Record<string,Object>)=>Wire.text(entry,'id')===id)) return;
     this.openDetail('model_purpose',new ManagementRow(id,this.purposeLabel(row),Wire.text(row,'description'),row));
+  }
+  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>): void {
+    const id = Wire.text(rowData, 'id');
+    if (!id) {
+      this.onOpen('models');
+      return;
+    }
+    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData));
   }
   @Builder modelCatalogPage() {
     List({space:8}) {
@@ -2820,7 +2829,14 @@ export struct SettingsPage {
     Column() {
       if (this.management.loading) LoadingProgress().height(Tokens.touch).width(Tokens.touch)
       if (this.page === 'models') this.modelCatalogPage()
-      else if (this.page === 'model_purpose' || this.page === 'translation') this.modelsPage()
+      else if (this.page === 'model_purpose') this.modelsPage()
+      else if (this.page === 'translation') TranslationSettingsSheet({
+        model: this.model,
+        active: this.active,
+        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>): void => {
+          this.openTranslationModel(purposeId, defaultTitle, rowData);
+        }
+      })
       else if (this.page === 'session_permissions') this.sessionModePage('permission_mode')
       else if (this.page === 'session_effort') this.sessionModePage('effort')
       else if (this.page === 'session_model') this.sessionModePage('model')
@@ -2842,7 +2858,7 @@ export struct SettingsPage {
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

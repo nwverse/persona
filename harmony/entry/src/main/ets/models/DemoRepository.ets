@@ -92,6 +92,16 @@ interface DemoPath {
   query: Record<string, string>;
 }
 
+interface DemoTranslationJob {
+  id: string;
+  events: Record<string, Object>[];
+}
+
+interface DemoTranslationBlocks {
+  blocks: DemoRecord[];
+  suffix: string;
+}
+
 /** A synchronous roster for the demo entry screen; every call returns detached rows. */
 export class DemoRoster {
   features: string[] = [];
@@ -271,6 +281,8 @@ export class DemoRepository extends HubRepository {
   private demoViewActions: Map<string, DemoRecord> = new Map();
   private demoMainHtmlItemId: string = '';
   private demoMainHtmlBlockKey: string = '';
+  private demoTranslatePrefs: DemoRecord = demoRecord(['enabled', 'target', 'mail'], [false, 'zh-Hans', true]);
+  private demoTranslationJobs: Map<string, DemoTranslationJob> = new Map();
   private counter: number = 0;
   private messageSequence: number = 0;
   readonly mainId: string = 'demo-main';
@@ -358,6 +370,8 @@ export class DemoRepository extends HubRepository {
     this.resetModelProfilesAndLaunchers();
     this.counter = 0; this.messageSequence = 0; this.transcripts = new Map(); this.operationResults = new Map(); this.operationOrder = [];
     this.demoViewActions = new Map(); this.demoMainHtmlItemId = ''; this.demoMainHtmlBlockKey = '';
+    this.demoTranslatePrefs = demoRecord(['enabled', 'target', 'mail'], [false, 'zh-Hans', true]);
+    this.demoTranslationJobs = new Map();
     this.connectorThreads = new Map(); this.fileModes = new Map();
     this.fileModes.set('/demo/ReleaseDesk', 0o755);
     this.fileModes.set('/demo/ReleaseDesk/src', 0o755);
@@ -581,6 +595,8 @@ export class DemoRepository extends HubRepository {
     ]);
     const mainItems = this.transcripts.get(this.transcriptKey(DEMO_MACHINE, this.mainId)) || [];
     if (mainItems.length >= 2) {
+      mainItems[0]['text_lang'] = 'en';
+      mainItems[1]['text_lang'] = 'en';
       mainItems[1]['usage'] = [demoRecord(['in', 'out', 'cache_read', 'cache_write'], [820, 460, 14800, 1200])];
     }
     const mainSourceId = mainItems.length > 0 ? Wire.text(mainItems[0], 'id') : '';
@@ -625,6 +641,7 @@ export class DemoRepository extends HubRepository {
       this.item('user', 'What should I review before the release?'),
       this.item('assistant', 'Start with the release checks, then confirm the changelog and open issues.\n\n| Area | Status | Notes |\n| --- | --- | --- |\n| Host tests | Pass | 42/42 suites green |\n| Diff review | Needs You | Awaiting plan sign-off |\n| Docs | Working | Changelog draft in progress |')
     ];
+    recentReviewItems[1]['text_lang'] = 'en';
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-recent-review'), recentReviewItems);
     const tailAnchorId = Wire.text(recentReviewItems[1], 'id');
     const tailItems = [
@@ -932,6 +949,7 @@ export class DemoRepository extends HubRepository {
     return this.historyItems(row).map((item: DemoRecord): ChatMessage => {
       const message = new ChatMessage(Wire.text(item, 'id'), Wire.text(item, 'role', 'assistant'), Wire.text(item, 'text'));
       message.at = Date.parse(Wire.text(item, 'ts')) || 0; message.itemId = message.id;
+      message.textLang = Wire.text(item, 'text_lang');
       return message;
     });
   }
@@ -977,6 +995,8 @@ export class DemoRepository extends HubRepository {
     if (resource === 'model-profiles') return this.modelProfilesRoute(parts, query, verb, input);
     if (resource === 'launchers') return this.launchersRoute(parts, query, verb, input);
     if (resource === 'assistant') return this.assistant(parts, query, verb, input, operationId);
+    if (resource === 'translate') return this.translateRoute(parts, verb, input);
+    if (resource === 'devices') return this.devicesRoute(parts, verb, input);
     if (resource === 'push') return this.pushRoute(parts, verb, input);
     if (resource === 'managers') return this.managers(parts, verb);
     if (resource === 'workspaces') return this.workspacesRoute(parts, verb);
@@ -996,6 +1016,16 @@ export class DemoRepository extends HubRepository {
     if (resource === 'lark') return this.legacyLark(parts, query, verb, input);
     if (resource === 'mail') return this.mail(parts, query, verb, input);
     throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  /** Direct HTTP requests (streaming reply translation, device prefs) route into the synthetic demo handler cleanly. */
+  async requestDirect(
+    path: string,
+    method: string = 'POST',
+    body: DemoRecord = {},
+    _timeout?: number
+  ): Promise<DemoRecord> {
+    return this.call(path, method, body);
   }
 
   /** Binary uploads are intentionally unavailable in the local demo. */
@@ -1811,9 +1841,13 @@ export class DemoRepository extends HubRepository {
     const live=cloneRecord(effective);for (const key of Object.keys(this.inboxModelBinding)) live[key]=this.inboxModelBinding[key];
     const twin=demoRecord(['id','category_id','parent','name','kind','override','effective','revision','fields'],
       ['inbox.agent','agent.new','agent.new','Inbox AI twin','launcher',cloneRecord(this.inboxModelBinding),live,this.inboxModelRevision,fields]);
-    if (parts.length===1) return demoRecord(['purposes','providers'],[[parent,twin],[provider]]);
-    if (parts.length===3 && parts[1]==='purposes' && ['agent.new','inbox.agent'].includes(parts[2]))
-      return demoRecord(['purpose','providers'],[parts[2]==='inbox.agent' ? twin : parent,[provider]]);
+    const translatePurpose=demoRecord(['id','category_id','name','kind','override','effective','revision','fields'],
+      ['translate','','Translation','launcher',noOverrides,effective,0,new Array<string>()]);
+    if (parts.length===1) return demoRecord(['purposes','providers'],[[parent,twin,translatePurpose],[provider]]);
+    if (parts.length===3 && parts[1]==='purposes' && ['agent.new','inbox.agent','translate'].includes(parts[2])) {
+      const picked = parts[2]==='inbox.agent' ? twin : parts[2]==='translate' ? translatePurpose : parent;
+      return demoRecord(['purpose','providers'],[picked,[provider]]);
+    }
     throw new HttpFailure(404,'demo_unsupported');
   }
 
@@ -3869,5 +3903,191 @@ export class DemoRepository extends HubRepository {
       }
     }
     throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private devicesRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+    if (parts.length !== 3 || parts[2] !== 'prefs' || !parts[1]) {
+      throw new HttpFailure(404, 'demo_unsupported');
+    }
+    if (method === 'GET') {
+      return demoRecord(['translate'], [cloneRecord(this.demoTranslatePrefs)]);
+    }
+    if (method === 'PUT') {
+      if (Wire.has(body, 'translate')) {
+        const incoming = Wire.object(body, 'translate');
+        const next = cloneRecord(this.demoTranslatePrefs);
+        if (Wire.has(incoming, 'enabled')) next['enabled'] = Wire.bool(incoming, 'enabled');
+        if (Wire.has(incoming, 'target') && Wire.text(incoming, 'target').trim()) {
+          next['target'] = Wire.text(incoming, 'target').trim();
+        }
+        if (Wire.has(incoming, 'mail')) next['mail'] = Wire.bool(incoming, 'mail');
+        this.demoTranslatePrefs = next;
+      }
+      return demoRecord(['ok', 'translate'], [true, cloneRecord(this.demoTranslatePrefs)]);
+    }
+    throw new HttpFailure(405, 'demo_unsupported');
+  }
+
+  private translateRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+    if (parts.length !== 2 || parts[1] !== 'message' || method !== 'POST') {
+      throw new HttpFailure(404, 'demo_unsupported');
+    }
+    const id = Wire.text(body, 'id');
+    if (Wire.bool(body, 'cancel') && id) {
+      this.demoTranslationJobs.delete(id);
+      return demoRecord(['ok'], [true]);
+    }
+    if (id) {
+      const job = this.demoTranslationJobs.get(id);
+      if (!job) throw new HttpFailure(404, 'translation_gone');
+      const after = Math.max(0, Math.floor(Wire.number(body, 'after', 0)));
+      const batch = Math.min(job.events.length, after + 2);
+      const events = cloneRecords(job.events.slice(after, batch));
+      if (batch >= job.events.length) this.demoTranslationJobs.delete(id);
+      return demoRecord(['id', 'events', 'next'], [id, events, batch]);
+    }
+    const text = textWithin(Wire.text(body, 'text'), MAX_TEXT_BYTES);
+    if (!text.trim()) throw new HttpFailure(400, 'demo_invalid_input');
+    const target = Wire.text(body, 'target', 'zh-Hans').trim() || 'zh-Hans';
+    if (!Wire.bool(body, 'stream')) {
+      return demoRecord(['text'], [this.demoTranslateWhole(text, target)]);
+    }
+    const jobId = 'demo-tr-' + (++this.counter);
+    const built = this.demoBuildTranslationBlocks(text);
+    const events: DemoRecord[] = [];
+    events.push(demoRecord(['type', 'blocks', 'suffix', 'target'], ['start', built.blocks, built.suffix, target]));
+    for (let i = 0; i < built.blocks.length; i++) {
+      const b = built.blocks[i];
+      const bid = Wire.text(b, 'id');
+      const src = Wire.text(b, 'source');
+      const trText = this.demoTranslateSegment(src, target);
+      const mid = Math.max(1, Math.floor(trText.length / 2));
+      const firstHalf = trText.slice(0, mid);
+      const secondHalf = trText.slice(mid);
+      events.push(demoRecord(['type', 'id', 'text'], ['delta', bid, firstHalf]));
+      if (secondHalf) events.push(demoRecord(['type', 'id', 'text'], ['delta', bid, secondHalf]));
+      events.push(demoRecord(['type', 'id', 'text', 'kept'], ['end', bid, trText, false]));
+    }
+    events.push(demoRecord(['type'], ['done']));
+    this.demoTranslationJobs.set(jobId, { id: jobId, events });
+    const initialBatch = Math.min(events.length, 2);
+    const initialEvents = cloneRecords(events.slice(0, initialBatch));
+    if (initialBatch >= events.length) this.demoTranslationJobs.delete(jobId);
+    return demoRecord(['id', 'events', 'next'], [jobId, initialEvents, initialBatch]);
+  }
+
+  private demoBuildTranslationBlocks(text: string): DemoTranslationBlocks {
+    const blocks: DemoRecord[] = [];
+    let emitPos = 0;
+    let scan = 0;
+    let index = 0;
+    let inFence = false;
+    while (scan < text.length) {
+      let lineEnd = text.indexOf('\n', scan);
+      if (lineEnd < 0) lineEnd = text.length;
+      const line = text.slice(scan, lineEnd);
+      const hasNewline = lineEnd < text.length;
+      const nextLine = lineEnd + (hasNewline ? 1 : 0);
+      const trimmed = line.trim();
+      if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+        inFence = !inFence;
+        scan = nextLine;
+        continue;
+      }
+      if (inFence || !trimmed) {
+        scan = nextLine;
+        continue;
+      }
+      if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.includes('|')) {
+        if (/^\|[\s:|-]+\|$/.test(trimmed)) {
+          scan = nextLine;
+          continue;
+        }
+        let cursor = scan;
+        while (cursor < lineEnd) {
+          const pipe = text.indexOf('|', cursor);
+          if (pipe < 0 || pipe >= lineEnd) break;
+          const nextPipe = text.indexOf('|', pipe + 1);
+          if (nextPipe < 0 || nextPipe > lineEnd) break;
+          const rawCell = text.slice(pipe + 1, nextPipe);
+          const leadingSpaces = rawCell.length - rawCell.trimStart().length;
+          const cellStart = pipe + 1 + leadingSpaces;
+          const trimmedCell = rawCell.trim();
+          if (trimmedCell) {
+            const prefix = text.slice(emitPos, cellStart);
+            blocks.push(demoRecord(['id', 'kind', 'prefix', 'source'], ['b' + (index++), 'cell', prefix, trimmedCell]));
+            emitPos = cellStart + trimmedCell.length;
+          }
+          cursor = nextPipe;
+        }
+        scan = nextLine;
+        continue;
+      }
+      const leading = line.length - line.trimStart().length;
+      let prefixLen = leading;
+      let cont = '';
+      if (trimmed.startsWith('### ')) { prefixLen += 4; }
+      else if (trimmed.startsWith('## ')) { prefixLen += 3; }
+      else if (trimmed.startsWith('# ')) { prefixLen += 2; }
+      else if (trimmed.startsWith('- ')) { prefixLen += 2; cont = '  '; }
+      const srcStart = scan + prefixLen;
+      const src = line.slice(prefixLen).trimEnd();
+      if (src) {
+        const prefix = text.slice(emitPos, srcStart);
+        const rec = cont
+          ? demoRecord(['id', 'kind', 'prefix', 'source', 'cont'], ['b' + (index++), 'block', prefix, src, cont])
+          : demoRecord(['id', 'kind', 'prefix', 'source'], ['b' + (index++), 'block', prefix, src]);
+        blocks.push(rec);
+        emitPos = srcStart + src.length;
+      }
+      scan = nextLine;
+    }
+    const built: DemoTranslationBlocks = { blocks: blocks, suffix: text.slice(emitPos) };
+    return built;
+  }
+
+  private demoTranslateWhole(text: string, target: string): string {
+    const built = this.demoBuildTranslationBlocks(text);
+    let out = '';
+    for (let i = 0; i < built.blocks.length; i++) {
+      const b = built.blocks[i];
+      out += Wire.text(b, 'prefix') + this.demoTranslateSegment(Wire.text(b, 'source'), target);
+    }
+    return out + built.suffix;
+  }
+
+  private demoTranslateSegment(source: string, target: string): string {
+    const family = target.split(/[-_]/)[0].toLowerCase();
+    const mapZh: Record<string, string> = {
+      'Ready to explore the local Persona demo. Messages stay on this device and do not reach an agent or service.':
+        '已准备好体验本地 Persona 演示。消息仅保留在此设备上，不会发送至任何智能体或服务。',
+      'What you can preview offline': '离线可预览的功能',
+      '**Agents & Live Workbench** — inspect rich Markdown reports, code blocks, diffs, files, and terminal output':
+        '**智能体与实时工作台** — 查看富文本 Markdown 报告、代码块、Diff、文件与终端输出',
+      '**Needs You Queue** — approve or decline the open release plan in *Review release checks*':
+        '**待你处理队列** — 在「核对发布检查」中批准或拒绝待定发布计划',
+      '**Machines & Quota** — browse live-shaped CPU, memory, per-core load, and subscription windows':
+        '**机器与配额** — 浏览实时形态的 CPU、内存、每核负载与订阅窗口',
+      '**Inbox & To-Dos** — reply to sample threads, hand off items, or complete tasks':
+        '**收件箱与待办** — 回复示例线索、转交事项或完成任务',
+      'Start with the release checks, then confirm the changelog and open issues.':
+        '先检查发布验证项，再确认更新日志与未关闭问题。',
+      'Area': '领域', 'Status': '状态', 'Notes': '说明',
+      'Host tests': '主机测试', 'Pass': '通过', '42/42 suites green': '42/42 套件全部通过',
+      'Diff review': '变更审查', 'Needs You': '待你处理', 'Awaiting plan sign-off': '等待计划签核',
+      'Docs': '文档', 'Working': '处理中', 'Changelog draft in progress': '更新日志草稿编写中'
+    };
+    const mapJa: Record<string, string> = {
+      'Ready to explore the local Persona demo. Messages stay on this device and do not reach an agent or service.':
+        'ローカルの Persona デモを始める準備が整いました。メッセージはこの端末内に留まり、外部には送信されません。',
+      'What you can preview offline': 'オフラインで確認できる項目',
+      'Start with the release checks, then confirm the changelog and open issues.':
+        'リリースチェックから始め、変更履歴と未解決課題を確認してください。'
+    };
+    if (family === 'zh' && mapZh[source]) return mapZh[source];
+    if (family === 'ja' && mapJa[source]) return mapJa[source];
+    if (family === 'zh') return '[译 · ' + target + '] ' + source;
+    if (family === 'ja') return '[訳 · ' + target + '] ' + source;
+    return '[' + target + '] ' + source;
   }
 }
