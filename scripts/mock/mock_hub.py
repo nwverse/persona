@@ -26586,6 +26586,7 @@ VOICE_VOICES = {
 # What --help lists after the options.
 MOCK_HELP = [
     "MOCK_TURN_USAGE=1|multi|unpriced  What a finished exchange cost, after the reply's time: \"菜谱搜索按用时排序\" on Opus 5.5 (1), with a Sonnet 5.5 subagent (multi), or on Haiku 5.5 without a price (unpriced: its tokens); the main conversation's last exchange the same (#5426)",
+    "MOCK_BUSY_TODAY=1  Today a working day in the token history whatever its date draws, so usage/hours' pace (#21788) and the Resources page's first card have a today to show",
     "MOCK_CF_ACCESS=<client id>:<client secret>  The hub behind Cloudflare Access: /api/ requests without those two CF-Access-Client-* headers get a 302 to an Access login (no token) or Access's 403 page (wrong token) (#3502)",
     "MOCK_TODO_PROJECTS=1  To-dos filed under the example knowledge-base projects (#7077: the detail's Project, Group By › Project)",
     "MOCK_TODO_SEEN_OPEN=1  (with MOCK_TODO_LIST) One more to-do: its Agent finished a turn the owner has seen, and nobody closed it (Check and close, #19378)",
