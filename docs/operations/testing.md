@@ -823,14 +823,15 @@ same target schema as a `1→2` cutover, controlled cutover and redacted `hub_up
 on a snapshot failure, and recovery after a failed migration assertion beyond `may_commit`. The controlled case
 also installs a same-generation release that replaces `.prev`, then recovers the old programs and databases from
 the retained snapshots. The plain-package case checks that a failed online preflight leaves the old Manager serving,
-then verifies the Manager follows the indexed package with zero requests to its release origin. The recovery cases
-execute the parked-database and `pg_restore` commands from their manifests. The drill requires exact seeded rows, expected migration receipts and
-healthy handshakes after each applicable switch or recovery. A migration PR should adapt the fixture's seed,
+then verifies the Manager follows the indexed package with zero HTTP requests to its dedicated release origin.
+The recovery cases execute the parked-database and `pg_restore` commands from their manifests. The drill requires
+exact seeded rows, expected migration receipts, and healthy handshakes after each applicable switch or recovery. A migration PR should adapt the fixture's seed,
 declaration, transform and assertions to cover its own data transition.
 
 Use `--scenario` to run one case at a time, including `fresh-install`, `controlled`, or `plain-packages`.
 `--from-bin` and `--to-bin` take trusted local full-edition release builds with an embedded commit, from outside any
-live Persona home. A supplied controlled candidate must include the drill fixture and declaration. With `--scenario all`,
+live Persona home. A supplied controlled candidate must include the drill fixture and declaration, including the
+standalone Manager origin routing used by `plain-packages`. With `--scenario all`,
 the supplied candidate is used for the controlled scenarios and the normal candidate is built from the checkout.
 
 Record the JSON phase timings, assertions and final `PASS` in the PR's Verification section. `FAIL` exits with a

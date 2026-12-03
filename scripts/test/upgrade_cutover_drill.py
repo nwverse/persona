@@ -170,6 +170,14 @@ def overlay(root):
     replacements = {
         "upgrade/hub_policy.go": ("return Registry{}", "return drillRegistry()"),
         "db/migration_ledger.go": ("{BaselineGeneration, BaselineGeneration}", "{2, 2}"),
+        "hub/devices_handover.go": (
+            "out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()",
+            '''out.NodePackagesURL, out.NodePackagesProxy = h.nodePackages()
+            if strings.HasPrefix(id, "m-") && strings.HasSuffix(out.NodePackagesURL, "/package-origin") {
+                out.NodePackagesURL = strings.TrimSuffix(out.NodePackagesURL, "/package-origin") + "/standalone-manager-origin"
+                h.logf("drill assigned the standalone Manager its package origin")
+            }''',
+        ),
     }
     for name, (before, after) in replacements.items():
         source = ROOT / "server/internal" / name
@@ -350,9 +358,11 @@ class ReleaseHandler(SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path.startswith("/package-origin/"):
+        if self.path.startswith("/standalone-manager-origin/"):
             with self.server.origin_lock:
                 self.server.origin_requests += 1
+            self.path = self.path.removeprefix("/standalone-manager-origin")
+        if self.path.startswith("/package-origin/"):
             self.path = self.path.removeprefix("/package-origin")
         super().do_GET()
 
@@ -841,6 +851,8 @@ class Lab:
             check(self.packages.is_dir() and not self.packages.is_symlink()
                   and index.get("hub_preflight") == POLICY and index["build"] == self.new["build"],
                   "PublishPackages preserved the preflight declaration in the rebuilt plain-directory index")
+            wait("the candidate assigns the counted origin to the standalone Manager", lambda:
+                 "drill assigned the standalone Manager its package origin" in (self.directory / "hub.log").read_text())
             wait("the running Manager rejected an enabled subscription", lambda: "has active PostgreSQL logical replication"
                  in (self.directory / "manager.log").read_text())
             check(self.manager_ready(self.manager_id, self.old)

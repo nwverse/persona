@@ -35,7 +35,8 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "latest.json").write_text("{}")
             with drill.publish(directory) as (url, server):
-                for suffix, count in (("/latest.json", 0), ("/package-origin/latest.json", 1)):
+                for suffix, count in (("/latest.json", 0), ("/package-origin/latest.json", 0),
+                                      ("/standalone-manager-origin/latest.json", 1)):
                     with drill.HTTP.open(url + suffix, timeout=3) as response:
                         self.assertEqual(json.load(response), {})
                     with server.origin_lock:
