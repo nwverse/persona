@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func uw(label string, minutes int, used float64, resets time.Time) proto.UsageWindow {
@@ -1190,6 +1191,57 @@ func TestMergeUsageAccountsAntigravityNamedAccountAndPlan(t *testing.T) {
 	}
 }
 
+func TestMergeUsageAccountsAntigravitySameMachineIdentity(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	five, week := now.Add(2*time.Hour), now.Add(3*24*time.Hour)
+	for _, tc := range []struct {
+		name, nameA, nameB, keyA, keyB string
+		conflictingReset, idle         bool
+		want                           int
+	}{
+		{name: "both keys missing", nameA: "alice@example.com", nameB: " Alice@Example.COM ", want: 1},
+		{name: "one key missing", nameA: "alice@example.com", nameB: "alice@example.com", keyA: "agy-a", want: 1},
+		{name: "idle same email", nameA: "alice@example.com", nameB: "alice@example.com", idle: true, want: 1},
+		{name: "different emails", nameA: "alice@example.com", nameB: "bob@example.com", want: 2},
+		{name: "different keys", nameA: "alice@example.com", nameB: "alice@example.com", keyA: "agy-a", keyB: "agy-b", want: 2},
+		{name: "unnamed with matching keys", nameA: "Antigravity", nameB: "Antigravity", keyA: "agy-a", keyB: "agy-a", want: 1},
+		{name: "unnamed without matching keys", nameA: "Antigravity", nameB: "Antigravity", keyB: "agy-b", want: 2},
+		{name: "conflicting reset", nameA: "alice@example.com", nameB: "alice@example.com", conflictingReset: true, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, model := range []string{"Gemini Models", ""} {
+				windows := func(used float64, five time.Time) []proto.UsageWindow {
+					wins := []proto.UsageWindow{uw("5h", 300, used, five), uw("7d", 10080, used, week)}
+					for i := range wins {
+						wins[i].Model = model
+						if tc.idle {
+							wins[i].ResetsAt, wins[i].UsedPercent = nil, 0
+						}
+					}
+					return wins
+				}
+				fiveB := five
+				if tc.conflictingReset {
+					fiveB = five.Add(time.Minute)
+				}
+				a := proto.UsageAccount{Provider: "agy", Local: true, Name: tc.nameA, CodexAccountKey: tc.keyA,
+					Origin: "node-a/0", SampledAt: now.Add(-time.Minute), Windows: windows(10, five)}
+				b := proto.UsageAccount{Provider: "antigravity", Local: true, Name: tc.nameB, CodexAccountKey: tc.keyB,
+					Origin: "node-a/1", SampledAt: now, Windows: windows(20, fiveB)}
+				for _, in := range [][]proto.UsageAccount{{a, b}, {b, a}} {
+					got := mergeUsageAccounts(in, now)
+					if len(got) != tc.want {
+						t.Fatalf("model %q: expected %d rows, got %+v", model, tc.want, got)
+					}
+					if tc.want == 1 && !tc.idle && (len(got[0].Windows) != 2 || got[0].Windows[0].UsedPercent != 20) {
+						t.Fatalf("model %q: expected newest windows on merged row, got %+v", model, got[0])
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestMergeUsageAccountsDeduplicatesLocalIntoPassExtension(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	five := now.Add(2 * time.Hour)
@@ -1646,5 +1698,99 @@ func TestMergeUsageAccountsPreservesIdleEpochZeroResetWindows(t *testing.T) {
 		if w.ResetsAt != nil || w.UsedPercent != 0 {
 			t.Fatalf("expected nil ResetsAt on untouched epoch-zero window, got %+v", w)
 		}
+	}
+}
+
+func TestUsageWindowsPreservesCanonicalMachineIDs(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	fiveA := now.Add(2 * time.Hour)
+	fiveB := now.Add(3 * time.Hour)
+	weekShared := now.Add(4 * 24 * time.Hour)
+
+	var hub usageWindowsHub
+	sources := []usageSource{
+		{
+			id: "machine-a", name: "Shared Display Name", online: true,
+			ask: func(context.Context) (proto.UsageSnapshot, error) {
+				return proto.UsageSnapshot{
+					Enabled: true,
+					Accounts: []proto.UsageNodeAccount{
+						{
+							UsageAccount: proto.UsageAccount{
+								Provider: "antigravity", Name: "alice@example.com", SampledAt: now,
+								Windows: []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 86, ResetsAt: &fiveA, Model: "Gemini models"}},
+							},
+						},
+						{
+							UsageAccount: proto.UsageAccount{
+								Provider: "codex", Name: "Codex Pro", SampledAt: now.Add(-time.Minute),
+								Windows: []proto.UsageWindow{{Label: "7d", WindowMinutes: 10080, UsedPercent: 20, ResetsAt: &weekShared}},
+							},
+							AccountKey: "shared-codex-key",
+						},
+					},
+				}, nil
+			},
+		},
+		{
+			id: "machine-b", name: "Shared Display Name", online: true,
+			ask: func(context.Context) (proto.UsageSnapshot, error) {
+				return proto.UsageSnapshot{
+					Enabled: true,
+					Accounts: []proto.UsageNodeAccount{
+						{
+							UsageAccount: proto.UsageAccount{
+								Provider: "antigravity", Name: "bob@example.com", SampledAt: now,
+								Windows: []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 4, ResetsAt: &fiveB, Model: "Gemini models"}},
+							},
+						},
+						{
+							UsageAccount: proto.UsageAccount{
+								Provider: "codex", Name: "Codex Pro", SampledAt: now,
+								Windows: []proto.UsageWindow{{Label: "7d", WindowMinutes: 10080, UsedPercent: 22, ResetsAt: &weekShared}},
+							},
+							AccountKey: "shared-codex-key",
+						},
+					},
+				}, nil
+			},
+		},
+	}
+
+	got := hub.poll(context.Background(), sources, now)
+	if len(got) != 3 {
+		t.Fatalf("merged accounts = %d, want 3: %+v", len(got), got)
+	}
+	byName := map[string]proto.UsageAccount{}
+	for _, a := range got {
+		byName[a.Name] = a
+		raw, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "machine_ids") || strings.Contains(string(raw), "MachineIDs") {
+			t.Fatalf("MachineIDs leaked into JSON wire payload: %s", raw)
+		}
+	}
+	if !slices.Equal(byName["alice@example.com"].MachineIDs, []wireids.MachineID{"machine-a"}) {
+		t.Fatalf("alice MachineIDs = %v, want [machine-a]", byName["alice@example.com"].MachineIDs)
+	}
+	if !slices.Equal(byName["bob@example.com"].MachineIDs, []wireids.MachineID{"machine-b"}) {
+		t.Fatalf("bob MachineIDs = %v, want [machine-b]", byName["bob@example.com"].MachineIDs)
+	}
+	shared := byName["Codex Pro"]
+	if !slices.Equal(shared.MachineIDs, []wireids.MachineID{"machine-a", "machine-b"}) {
+		t.Fatalf("shared codex MachineIDs = %v, want [machine-a machine-b]", shared.MachineIDs)
+	}
+
+	// Folding a shared local account into a pass-through extension row preserves all reporting MachineIDs.
+	extPass := proto.UsageAccount{
+		Provider: "codex", Name: "Work Codex", Pass: true, Origin: "ext#0", Sources: []string{"Extension"},
+		SampledAt: now.Add(-2 * time.Minute), Windows: []proto.UsageWindow{uw("7d", 10080, 22, weekShared)},
+	}
+	folded := mergeUsageAccounts([]proto.UsageAccount{shared, extPass}, now)
+	if len(folded) != 1 || !folded[0].Pass || !folded[0].Local ||
+		!slices.Equal(folded[0].MachineIDs, []wireids.MachineID{"machine-a", "machine-b"}) {
+		t.Fatalf("pass-through fold did not preserve MachineIDs: %+v", folded)
 	}
 }

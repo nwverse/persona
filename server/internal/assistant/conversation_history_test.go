@@ -1,10 +1,12 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+const agyHistoryTestSession = "agy-11111111-2222-4333-8444-555555555555"
 
 // historyRuntime is a fake normalized runtime. No CLI or model process is started.
 type historyRuntime struct {
@@ -48,15 +52,21 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 		from = *p.After
 		rt.after = append(rt.after, from)
 	}
+	if p.Through != nil {
+		from = max(0, intValue(p.From)-1)
+	}
 	for _, it := range rt.items {
 		end = max(end, it.Seq)
 	}
-	if !rt.sdkEnd {
+	if !rt.sdkEnd && p.Through == nil {
 		end = max(end, from)
+	}
+	if p.Through != nil {
+		end = min(end, *p.Through)
 	}
 	items := []proto.Item{}
 	for _, it := range rt.items {
-		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) {
+		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) || (p.Through != nil && it.Seq > *p.Through) {
 			continue
 		}
 		items = append(items, it)
@@ -70,7 +80,7 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 	}
 	more, hasMore := false, false
 	if len(items) > limit {
-		if p.After != nil {
+		if p.After != nil || p.Through != nil {
 			items = items[:limit]
 			end = items[len(items)-1].Seq
 			more = true
@@ -83,8 +93,12 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 	if p.Before != nil && *p.Before > 0 {
 		end = *p.Before - 1
 	}
+	moreAfter := more
+	if p.Through != nil {
+		moreAfter = false
+	}
 	return map[string]any{"items": items, "history": rt.history, "from_seq": from, "to_seq": end,
-		"has_more": hasMore, "more_after": more}, nil
+		"has_more": hasMore, "more_after": moreAfter, "more": p.Through != nil && more}, nil
 }
 
 func historyFixture(t *testing.T, logs ...func(string, ...any)) (*Service, *fakeHub, *db.DB, *historyRuntime) {
@@ -495,6 +509,7 @@ func TestDurableHistoryKeepsTheSourceEndForACursorPastIt(t *testing.T) {
 
 func TestDurableHistoryDoesNotHydrateFromAnotherGeneration(t *testing.T) {
 	s, f, database, rt := historyFixture(t)
+	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
 	rt.mu.Lock()
 	rt.items[5].Text = "preview"
 	rt.items[5].FullSize = 100
@@ -506,7 +521,7 @@ func TestDurableHistoryDoesNotHydrateFromAnotherGeneration(t *testing.T) {
 		rt.items = []proto.Item{{ID: "replacement", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "current generation"}}
 		return proto.Item{ID: "a3", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "wrong generation hydration"}, nil
 	})
-	c := proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100}
+	c := proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100}
 	if err := s.historySync(t.Context(), database, "server", c); !errors.Is(err, db.ErrConversationHistoryChanged) {
 		t.Fatalf("mixed-generation hydration accepted: %v", err)
 	}
@@ -626,6 +641,7 @@ func TestDurableHistoryMissingGenerationKeepsLegacyRuntimeFallback(t *testing.T)
 
 func TestDurableHistorySummaryReadCannotCrossARewrite(t *testing.T) {
 	s, f, database, rt := historyFixture(t)
+	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
 	f.answerNode(DeviceAssistantHandoff, func(_ string, _ json.RawMessage) (any, error) {
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
@@ -633,11 +649,11 @@ func TestDurableHistorySummaryReadCannotCrossARewrite(t *testing.T) {
 		rt.items = []proto.Item{{ID: "replacement", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "new generation"}}
 		return map[string]any{"summary": "summary after the rewrite"}, nil
 	})
-	err := s.historySync(t.Context(), database, "server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+	err := s.historySync(t.Context(), database, "server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
 	if !errors.Is(err, db.ErrConversationHistoryChanged) {
 		t.Fatalf("cross-generation summary accepted: %v", err)
 	}
-	h, err := database.ConversationHistory(t.Context(), "server", "main-chat")
+	h, err := database.ConversationHistory(t.Context(), "server", agyHistoryTestSession)
 	if err != nil || h == nil || h.History != "h1" || h.SummaryKnown || h.Summary != "" {
 		t.Fatalf("summary leaked across generation %+v %v", h, err)
 	}
@@ -817,6 +833,42 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 		} else {
 			out = out[:limit]
 		}
+	}
+	return out, nil
+}
+
+func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := searchKey{machine, sid}
+	h := m.history[k]
+	if h == nil || h.History != history {
+		return nil, db.ErrConversationHistoryChanged
+	}
+	if len(needle) == 0 || through <= after || limit <= 0 {
+		return nil, nil
+	}
+	var out []conversationlog.Item
+	for _, row := range m.items[k] {
+		if row.Item.Seq <= after || row.Item.Seq > through {
+			continue
+		}
+		raw, err := json.Marshal(row.Item)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Contains(raw, needle) {
+			out = append(out, row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Item.Seq != out[j].Item.Seq {
+			return out[i].Item.Seq > out[j].Item.Seq
+		}
+		return out[i].Item.ID > out[j].Item.ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
@@ -1209,5 +1261,392 @@ func TestHistoryPageOmitsFromSeqOnNewestAndBeforePages(t *testing.T) {
 	foldRange := readHistory(t, s, "main-chat", map[string]any{"from_seq": 2, "through_seq": 4, "lazy_images": true})
 	if foldRange.FromSeq == nil || *foldRange.FromSeq != 1 || foldRange.ToSeq == nil || *foldRange.ToSeq != 4 || foldRange.HasMore != nil {
 		t.Fatalf("unexpected through_seq page: %+v", foldRange)
+	}
+}
+
+func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing.T) {
+	seedStore := func(t *testing.T, st *memHistoryStore, fromSeq, throughSeq int, revision int64, history string) {
+		t.Helper()
+		items := make([]proto.Item, 0, throughSeq-fromSeq)
+		for seq := fromSeq + 1; seq <= throughSeq; seq++ {
+			role := "assistant"
+			if seq%2 == 1 {
+				role = "user"
+			}
+			items = append(items, proto.Item{ID: fmt.Sprintf("%s-%d", history, seq), Seq: seq, Role: role, Kind: proto.KindText, Text: fmt.Sprintf("msg %d", seq)})
+		}
+		if err := st.PutConversationPage(t.Context(), db.ConversationPage{
+			MachineID: "server", SessionID: "main-chat", History: history, Revision: revision,
+			FromSeq: fromSeq, ThroughSeq: throughSeq, Tail: true, Items: items,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setup := func(t *testing.T) (*Service, *fakeHub, *memHistoryStore) {
+		t.Helper()
+		st := newMemHistoryStore()
+		f := newFakeHub().withMachine()
+		s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+		setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
+		f.mu.Lock()
+		f.known["main-chat"] = true
+		f.mu.Unlock()
+		return s, f, st
+	}
+
+	t.Run("online node timeout with stale revision returns RPC error and wakes sync", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 250})
+		rpcErr := errors.New("node rpc timed out")
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, rpcErr
+		})
+
+		raw, handled, err := s.historyCall(t.Context(), "server", DeviceSessionItems, json.RawMessage(`{"session_id":"main-chat","turns":2,"lazy_images":true}`))
+		if !handled || err == nil || len(raw) != 0 {
+			t.Fatalf("expected RPC error instead of stale Postgres fallback: raw=%s handled=%v err=%v", raw, handled, err)
+		}
+		s.history.mu.Lock()
+		wake := s.history.wake
+		s.history.mu.Unlock()
+		if wake == nil || len(wake) == 0 {
+			t.Fatal("expected stale fallback refusal to wake background history sync")
+		}
+	})
+
+	t.Run("online node timeout with dirty history returns RPC error", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+		s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`))
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("node rpc timed out")
+		})
+
+		raw, handled, err := s.historyCall(t.Context(), "server", DeviceSessionItems, json.RawMessage(`{"session_id":"main-chat","turns":2,"lazy_images":true}`))
+		if !handled || err == nil || len(raw) != 0 {
+			t.Fatalf("expected RPC error instead of dirty Postgres fallback: raw=%s handled=%v err=%v", raw, handled, err)
+		}
+	})
+
+	t.Run("fresh durable page with a clipped item is partial without fallback", func(t *testing.T) {
+		s, f, st := setup(t)
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			t.Error("fresh durable page should not need a source read")
+			return nil, errors.New("unexpected source read")
+		})
+		if err := st.PutConversationPage(t.Context(), db.ConversationPage{
+			MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+			FromSeq: 0, ThroughSeq: 2, Tail: true,
+			Items: []proto.Item{
+				{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question"},
+				{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "clipped answer", FullSize: 100000},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		p := readHistory(t, s, "main-chat", map[string]any{"turns": 1, "lazy_images": true})
+		if !p.Partial || p.Fallback || len(p.Items) != 2 || p.Items[1].Stored == nil || p.Items[1].Stored.Complete {
+			t.Fatalf("expected fresh partial page with an incomplete item: %+v", p)
+		}
+	})
+
+	t.Run("online node timeout with fresh partial tail still degrades to partial durable page", func(t *testing.T) {
+		s, f, st := setup(t)
+		// Seed only partial tail coverage (seq 3..4, missing 0..2) at the exact live revision.
+		seedStore(t, st, 2, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("runtime unavailable")
+		})
+
+		p := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+		if !p.Partial || !p.Fallback || len(p.Items) != 2 || p.History != "h1" {
+			t.Fatalf("fresh partial durable fallback failed: %+v", p)
+		}
+	})
+
+	t.Run("offline machine still serves durable partial page even when revision lags or dirty", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 250})
+		s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`))
+		f.mu.Lock()
+		if f.down == nil {
+			f.down = map[string]bool{}
+		}
+		f.down["server"] = true
+		f.mu.Unlock()
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("machine offline")
+		})
+
+		p := readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true})
+		if !p.Partial || !p.Fallback || len(p.Items) != 4 || p.History != "h1" {
+			t.Fatalf("offline durable fallback failed: %+v", p)
+		}
+	})
+
+	t.Run("concurrent historyCall and historySignal are race-free", func(t *testing.T) {
+		s, f, st := setup(t)
+		seedStore(t, st, 0, 4, 100, "h1")
+		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 250})
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return nil, errors.New("node rpc timed out")
+		})
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 8 {
+					s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`))
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 8 {
+					raw, handled, err := s.historyCall(t.Context(), "server", DeviceSessionItems, json.RawMessage(`{"session_id":"main-chat","turns":2,"lazy_images":true}`))
+					if !handled || err == nil || len(raw) != 0 {
+						t.Errorf("concurrent stale fallback escaped: raw=%s handled=%v err=%v", raw, handled, err)
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+	})
+}
+
+// stalledItemsStore is a database whose item reads never finish on their own, as a query with a bad plan behaves:
+// it answers only when its context ends, as Postgres cancels the statement then.
+type stalledItemsStore struct {
+	*db.DB
+	mu      sync.Mutex
+	stalled int
+}
+
+func (st *stalledItemsStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+	st.mu.Lock()
+	st.stalled++
+	st.mu.Unlock()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A slow durable read must not spend the reader's whole deadline: it gives up at its own bound and the source
+// answers with the time left. A logical conversation's /items used to wait out the hub's 29.5 s in a stalled
+// conversation_items query and then reach the node with nothing left (result=deadline took=0s sent=false).
+func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
+	s, f, database, rt := historyFixture(t)
+	if err := s.historySync(t.Context(), database, "server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100}); err != nil {
+		t.Fatal(err)
+	}
+	st := &stalledItemsStore{DB: database}
+	var logged []string
+	var logMu sync.Mutex
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, args ...any) {
+		logMu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}}))
+	reader.history.mu.Lock()
+	reader.history.durableRead = 20 * time.Millisecond
+	reader.history.mu.Unlock()
+	for _, read := range []struct {
+		name   string
+		params string
+		check  func(json.RawMessage) error
+	}{
+		{"page", `{"session_id":"main-chat","lazy_images":true}`, func(raw json.RawMessage) error {
+			var page historyPage
+			if err := json.Unmarshal(raw, &page); err != nil || len(page.Items) != 6 {
+				return fmt.Errorf("source page %s: %v", raw, err)
+			}
+			return nil
+		}},
+		// The fake runtime answers any read with its page: what counts is that the source answered in time.
+		{"user inputs", `{"session_id":"main-chat","user_inputs":true}`, func(raw json.RawMessage) error {
+			if len(raw) == 0 || string(raw) == "null" {
+				return errors.New("no answer from the source")
+			}
+			return nil
+		}},
+	} {
+		rt.mu.Lock()
+		before := rt.reads
+		rt.mu.Unlock()
+		// The reader's own deadline stands in for the hub's: the durable bound is far inside it.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		var raw json.RawMessage
+		err := reader.call(ctx, "server", DeviceSessionItems, json.RawMessage(read.params), &raw)
+		ctxErr := ctx.Err()
+		cancel()
+		if err != nil || ctxErr != nil {
+			t.Fatalf("%s: a stalled database read spent the reader's deadline: %v (reader %v)", read.name, err, ctxErr)
+		}
+		if err := read.check(raw); err != nil {
+			t.Fatalf("%s: %v", read.name, err)
+		}
+		rt.mu.Lock()
+		after := rt.reads
+		rt.mu.Unlock()
+		if after == before {
+			t.Fatalf("%s: answered without reading the source", read.name)
+		}
+	}
+	st.mu.Lock()
+	stalled := st.stalled
+	st.mu.Unlock()
+	if stalled < 2 {
+		t.Fatalf("the durable path was not tried: %d stalled reads", stalled)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if !slices.ContainsFunc(logged, func(line string) bool { return strings.Contains(line, "took over its bound") }) {
+		t.Fatalf("a slow durable read left no line in the log: %q", logged)
+	}
+}
+
+func TestStaleExternalTruncatedToolResultBypassesCompleteCacheAndExposesFullSize(t *testing.T) {
+	s, f, database, rt := historyFixture(t)
+	ctx := t.Context()
+	notice := "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/brain/.system_generated/steps/5/output.txt.\n\nPreview..."
+	fullOut := "FULL_HYDRATED_TOOL_OUTPUT_" + strings.Repeat("A", 12000)
+
+	rt.mu.Lock()
+	rt.items = []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "run"},
+		{ID: "t1", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c1", ToolInput: json.RawMessage(`{"command":"ls"}`)},
+		{ID: "tr1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: notice},
+	}
+	rt.mu.Unlock()
+	f.answerNode("session.item", func(_ string, raw json.RawMessage) (any, error) {
+		var p historyParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.ItemID == "tr1" {
+			return proto.Item{ID: "tr1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: fullOut}, nil
+		}
+		return nil, errors.New("not found")
+	})
+
+	// Seed a poisoned complete=true durable row from an older unpatched runtime.
+	if err := database.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+		FromSeq: 0, ThroughSeq: 3, Tail: true, Items: rt.items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page := readHistory(t, s, "main-chat", map[string]any{"limit": 10, "lazy_images": true})
+	var tr proto.Item
+	for _, it := range page.Items {
+		if it.ID == "tr1" {
+			tr = it
+			break
+		}
+	}
+	if tr.FullSize == 0 || tr.Stored == nil || tr.Stored.Complete {
+		t.Fatalf("stale external truncation row must expose full_size and stored.complete=false, got %+v", tr)
+	}
+
+	var got proto.Item
+	if err := s.call(ctx, "server", "session.item", map[string]any{"session_id": "main-chat", "item_id": "tr1"}, &got); err != nil {
+		t.Fatalf("session.item failed: %v", err)
+	}
+	if got.Text != fullOut || got.FullSize != 0 {
+		t.Fatalf("session.item served stale notice instead of node output: len=%d full_size=%d", len(got.Text), got.FullSize)
+	}
+}
+
+func TestHistoryGenerationProbeDoesNotReturnAnIncrementalPage(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
+	s := New(Options{Hub: f, Logf: testLogf(t)})
+	st := &deadlineHistoryStore{}
+	f.answerNode("session.item", func(_ string, _ json.RawMessage) (any, error) {
+		return proto.Item{ID: "first", Seq: 1, Text: "recovered full text"}, nil
+	})
+
+	var probeBytes, probes int
+	f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+		var p historyParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		// Match the released runtime SDK: after_seq pages ignore limit and
+		// return up to 500 rows. before_seq is exclusive and retains history.
+		items := []proto.Item{}
+		if p.After != nil {
+			text := strings.Repeat("x", 17340)
+			for i := 2; i <= 501; i++ {
+				if i > *p.After {
+					items = append(items, proto.Item{ID: fmt.Sprint(i), Seq: i, Kind: proto.KindText, Text: text})
+				}
+			}
+		}
+		out, err := json.Marshal(map[string]any{"items": items, "history": "h1", "to_seq": 501})
+		probes++
+		probeBytes += len(out)
+		return json.RawMessage(out), err
+	})
+
+	end := 1
+	page := historyPage{History: "h1", ToSeq: &end, Items: []proto.Item{{ID: "first", Seq: 1, Text: "preview", FullSize: 19}}}
+	if err := s.historyRemember(t.Context(), st, "server", agyHistoryTestSession, nil, historyParams{}, page, 100); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("generation probe: %d bytes in %d responses", probeBytes, probes)
+	if probes != 1 || probeBytes > 4<<10 {
+		t.Fatalf("generation probe used %d responses and %d bytes, want one response at most 4 KiB", probes, probeBytes)
+	}
+	if len(st.pages) != 1 || len(st.pages[0].Items) != 1 || st.pages[0].Items[0].Text != "recovered full text" {
+		t.Fatalf("hydrated page was not persisted: %+v", st.pages)
+	}
+}
+
+func TestAgyHistoryGenerationProbeKeepsLegacyFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		beforeErr error
+	}{
+		{name: "missing token"},
+		{name: "unsupported older page", beforeErr: errors.New("unsupported older page")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})
+			s := New(Options{Hub: f, Logf: testLogf(t)})
+			var older, after int
+			f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
+				var p historyParams
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return nil, err
+				}
+				if p.Before != nil && *p.Before == 1 {
+					older++
+					return map[string]any{"items": []proto.Item{}}, tc.beforeErr
+				}
+				if p.After != nil && *p.After == 7 && p.Limit == 1 && p.LazyImages {
+					after++
+					return map[string]any{"items": []proto.Item{}, "history": "replacement"}, nil
+				}
+				return nil, fmt.Errorf("unexpected probe: %s", raw)
+			})
+			generation, err := s.historyGeneration(t.Context(), "server", agyHistoryTestSession, 7)
+			if err != nil || generation != "replacement" || older != 1 || after != 1 {
+				t.Fatalf("generation %q error %v, older %d after %d", generation, err, older, after)
+			}
+		})
 	}
 }

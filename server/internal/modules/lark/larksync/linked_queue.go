@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -129,6 +130,102 @@ func (*Syncer) MergePendingLinks(existingCursor string, add []larksyncwire.Pendi
 			URL:       c.URL,
 			MessageAt: msgAt,
 			Backfill:  true,
+		}
+		byToken[cp.Token] = &cp
+		added++
+	}
+	if added == 0 {
+		return existingCursor, 0
+	}
+	items := collectAndTrimPendingLinks(byToken)
+	raw, err := marshalPendingLinksState(st.AuthEpoch, items)
+	if err != nil {
+		return existingCursor, 0
+	}
+	return raw, added
+}
+
+// mergeExternalKBLinks merges link-only Feishu / Lark document, wiki, and minutes stubs recorded in the knowledge base
+// by other connectors into an existing PendingLinksCursor payload. Existing queued tokens (and resolved wiki aliases)
+// keep their status and retry schedule; links seen within recentLinkWindow receive live priority.
+func mergeExternalKBLinks(existingCursor string, kbItems []kbwire.Item, haveBody map[string]bool, aliasHasBody map[string]bool, now time.Time) (string, int) {
+	if len(kbItems) == 0 {
+		return existingCursor, 0
+	}
+	st := parsePendingLinksState(existingCursor)
+	byToken := map[string]*pendingLink{}
+	byAlias := map[string]string{}
+	for i := range st.Items {
+		it := st.Items[i]
+		if it.Token == "" || it.ObjType == "" {
+			continue
+		}
+		cp := it
+		byToken[cp.Token] = &cp
+		if cp.Alias != "" {
+			byAlias[cp.Alias] = cp.Token
+		}
+	}
+	type extCand struct {
+		token     string
+		objType   string
+		url       string
+		messageAt time.Time
+	}
+	cands := map[string]extCand{}
+	var order []string
+	for _, it := range kbItems {
+		u := strings.TrimSpace(it.URL)
+		if u == "" {
+			continue
+		}
+		objType, tok, ok := docLinkFromURL(u)
+		if !ok || tok == "" {
+			continue
+		}
+		if prev, seen := cands[tok]; seen {
+			if it.At.After(prev.messageAt) {
+				prev.messageAt = it.At
+			}
+			if prev.url == "" || (strings.Contains(prev.url, "/wiki/") && !strings.Contains(u, "/wiki/")) {
+				prev.url = u
+			}
+			cands[tok] = prev
+			continue
+		}
+		cands[tok] = extCand{token: tok, objType: objType, url: u, messageAt: it.At}
+		order = append(order, tok)
+	}
+	added := 0
+	for _, tok := range order {
+		c := cands[tok]
+		key := larksyncwire.KeyDoc + c.token
+		if c.objType == "minutes" {
+			key = larksyncwire.KeyMinute + c.token
+		}
+		if haveBody[key] || aliasHasBody[c.token] {
+			continue
+		}
+		if _, ok := byToken[c.token]; ok {
+			continue
+		}
+		if _, ok := byAlias[c.token]; ok {
+			continue
+		}
+		msgAt := int64(0)
+		backfill := true
+		if !c.messageAt.IsZero() {
+			msgAt = c.messageAt.Unix()
+			if !now.IsZero() && now.Sub(c.messageAt) <= recentLinkWindow {
+				backfill = false
+			}
+		}
+		cp := pendingLink{
+			Token:     c.token,
+			ObjType:   c.objType,
+			URL:       c.url,
+			MessageAt: msgAt,
+			Backfill:  backfill,
 		}
 		byToken[cp.Token] = &cp
 		added++
@@ -390,6 +487,28 @@ func (r *run) removePendingLink(token string) {
 	}
 }
 
+// deferForScope queues a listed document whose kind a missing scope refused as a scope_missing link: it is read
+// again once the authorization changes (loadPendingLinks) and reported as a scope gap until then (reportScopeGaps).
+// A document already waiting for a scope keeps its retry schedule.
+func (r *run) deferForScope(c docCandidate, err error) {
+	r.loadPendingLinks()
+	r.upsertPendingLink(pendingLink{Token: c.objToken, ObjType: c.objType, URL: c.url, Alias: c.alias, Title: c.title,
+		Edited: c.edited, Backfill: true}, false)
+	if it := r.pendingLinks[c.objToken]; it != nil && it.Status != linkStatusScopeMissing {
+		r.markPendingFailure(c.objToken, linkStatusScopeMissing, unreadableReason(err), 0)
+	}
+}
+
+// reportScopeGaps reports the documents still waiting in the queue for a missing scope (noteScopeGap), so the
+// binding keeps naming the scope until a read of them succeeds.
+func (r *run) reportScopeGaps() {
+	for _, tok := range sortedKeys(r.pendingLinks) {
+		if it := r.pendingLinks[tok]; it.Status == linkStatusScopeMissing {
+			r.noteScopeGap(it.ObjType, it.Reason)
+		}
+	}
+}
+
 // wakeScopeType clears RetryAfter on any remaining queued scope_missing links of objType once a read of that type
 // succeeds (proving the missing scope was restored).
 func (r *run) wakeScopeType(objType string) {
@@ -442,6 +561,18 @@ func collectAndTrimPendingLinks(byToken map[string]*pendingLink) []pendingLink {
 func (r *run) savePendingLinks() {
 	r.enqueueDocLeads()
 	for tok, it := range r.pendingLinks {
+		if it.ObjType == "minutes" {
+			if st := r.docs[larksyncwire.KeyMinute+tok]; st != nil && st.fetched && st.lastErr == nil && (st.doc.Body != "" || st.doc.Revision > 0) {
+				st.sightings = append(st.sightings, sighting{
+					resource: larksyncwire.PendingLinksCursor,
+					ref:      r.ref(larksyncwire.EntryMessage),
+					revision: st.doc.Revision,
+				})
+				delete(r.pendingLinks, tok)
+				r.pendingLinksDirty = true
+			}
+			continue
+		}
 		docTok := tok
 		if it.ObjType == "wiki" {
 			if node, ok := r.wikiNodes[tok]; ok && node.objToken != "" {
@@ -483,7 +614,8 @@ func isPermissionCode(code int) bool {
 		1061005, // drive no permission
 		1062007, // drive permission denied
 		1254302, // bitable permission denied
-		90202:   // sheets permission denied
+		90202,   // sheets permission denied
+		2091005: // minutes permission denied / export not allowed
 		return true
 	}
 	return false
@@ -582,6 +714,51 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			if it == nil {
 				continue // already resolved/deduplicated earlier in this run
 			}
+			if it.ObjType == "minutes" {
+				if serr := scopeBlocked["minutes"]; serr != nil {
+					r.markPendingFailure(it.Token, linkStatusScopeMissing, unreadableReason(serr), 0)
+					continue
+				}
+				key := larksyncwire.KeyMinute + it.Token
+				if err := r.lookup(ctx, key); err != nil {
+					if fatal(err) {
+						return err
+					}
+					r.fail("links:minutes:"+it.Token, err)
+					r.markPendingFailure(it.Token, linkStatusFailed, unreadableReason(err), transientLinkRetryWait)
+					continue
+				}
+				if err := r.readMinute(ctx, linkRes, key, minuteLead{token: it.Token, url: it.URL, resource: linkRes, entry: larksyncwire.EntryMessage}); err != nil {
+					if fatal(err) {
+						return err
+					}
+					if e := asSyncError(err); e != nil {
+						switch e.Kind {
+						case larksyncwire.ErrKindRateLimited:
+							r.fail("links", err)
+							return nil
+						case larksyncwire.ErrKindScope:
+							r.noteScopeGap("minutes", err.Error())
+							scopeBlocked["minutes"] = err
+							r.markPendingFailure(it.Token, linkStatusScopeMissing, unreadableReason(err), 0)
+							continue
+						}
+					}
+					r.fail("links:minutes:"+it.Token, err)
+					r.markPendingFailure(it.Token, linkStatusFailed, unreadableReason(err), transientLinkRetryWait)
+					continue
+				}
+				st := r.docs[key]
+				if st != nil && isPermissionError(st.lastErr) {
+					r.markPendingFailure(it.Token, linkStatusForbidden, cmpString(st.doc.Note, unreadableReason(st.lastErr)), 0)
+					continue
+				}
+				if st != nil && st.fetched && st.doc.Body != "" {
+					r.wakeScopeType("minutes")
+				}
+				r.removePendingLink(it.Token)
+				continue
+			}
 			if it.ObjType != "wiki" {
 				addDirect(linkedCandidate{
 					docCandidate: docCandidate{
@@ -630,7 +807,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 							r.fail("links", err)
 							return nil
 						case larksyncwire.ErrKindScope:
-							r.fail("links:wiki", err)
+							// A gap, not a failure: the link waits as scope_missing (reportScopeGaps).
 							scopeBlocked["wiki"] = err
 							reason := unreadableReason(err)
 							r.recordUnreadableDoc(linkRes, larksyncwire.EntryMessage, it.Token, "wiki", it.Token, it.URL, reason)
@@ -713,7 +890,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						r.fail("links", err)
 						return nil
 					case larksyncwire.ErrKindScope:
-						r.fail("links:meta", err)
+						r.noteScopeGap("meta", err.Error())
 						scopeBlocked["meta"] = err
 					}
 				}
@@ -798,7 +975,7 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 						r.fail("links", err)
 						return nil
 					case larksyncwire.ErrKindScope:
-						r.fail("links:"+c.objType, err)
+						// A gap, not a failure: the link waits as scope_missing (reportScopeGaps).
 						scopeBlocked[c.objType] = err
 						reason := unreadableReason(err)
 						r.recordUnreadableDoc(c.resource, c.entry, c.objToken, c.objType, c.alias, c.url, reason)

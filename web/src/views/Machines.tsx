@@ -5,7 +5,7 @@ import { storedValue, storeValue } from "../lib/compatibility";
 import { lazyPage } from "../lib/lazy-page";
 import { useScrollMemory } from "../lib/scroll-memory";
 import { openUsageMap, takeUsageFocus } from "../lib/usage-map-link";
-import { alertLabel, concernOf, launcherFailing, loadDefinition, machineAlerts, orderMachines, type AlertKind, type LauncherHealthRecord } from "../lib/machine-alerts";
+import { alertLabel, concernOf, healthRecordKey, launcherFailing, loadDefinition, machineAlerts, orderMachines, type AlertKind, type LauncherHealthRecord } from "../lib/machine-alerts";
 import { t as tr } from "../i18n";
 import { canAddComputer, isPending, machineErrorText, neverConnected } from "../lib/add-computer";
 import { api, enc, errorText } from "../lib/api";
@@ -23,6 +23,7 @@ import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
 import { hostedManagerAttention, hostedManagersForMachine, offlineManagerOf, useRoster, type Manager } from "../lib/managers";
 import { useMachineMetrics } from "../lib/machine-metrics";
+import { BUILTIN_MANAGER, chooseManager } from "../lib/manager-choice";
 import { offlineHandoffAgents } from "../lib/machine-handoff";
 import { onHubEvent, useStore } from "../lib/store";
 import { useFullAgentSessions } from "../lib/sessions";
@@ -283,7 +284,10 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         </div>
       </FleetScroll>
       <AlertSheetHost sheet={sheet} machines={machines} metrics={metrics} sessions={full.sessions} known={known} records={records} launcherIssues={launcherIssues} roster={roster} onKind={openAlert} onClose={() => setSheet(null)} onReconnect={reconnect} />
-      <AddComputer open={!!adding} again={adding?.again} onClose={() => setAdding(null)} />
+      <AddComputer open={!!adding} again={adding?.again} onClose={() => setAdding(null)} onSSHAdded={() => {
+        if (roster) chooseManager(BUILTIN_MANAGER);
+        if (view !== "cards") chooseView("cards");
+      }} />
       {helping && <HelpDialog topic="add_computer" machine="" step={null} onClose={() => setHelping(false)} onAction={() => {}} />}
     </div>
   );
@@ -560,9 +564,8 @@ function useLauncherHealth(): { list: LauncherHealthRecord[]; merge: (records: L
   const merge = useCallback((records: LauncherHealthRecord[]) => {
     if (!records.length) return;
     setList((now) => {
-      const key = (r: LauncherHealthRecord) => `${r.machine}\u0000${r.launcher}`;
-      const next = new Map(now.map((r) => [key(r), r]));
-      for (const r of records) next.set(key(r), r);
+      const next = new Map(now.map((r) => [healthRecordKey(r), r]));
+      for (const r of records) next.set(healthRecordKey(r), r);
       return [...next.values()];
     });
   }, []);
@@ -578,7 +581,7 @@ function useLauncherHealth(): { list: LauncherHealthRecord[]; merge: (records: L
     const stop = visiblePoll(load, 60_000, documentPage);
     const off = onHubEvent("launcher_health", (msg) => {
       const record = (msg as { record?: LauncherHealthRecord }).record;
-      if (record?.machine && record.launcher) merge([record]);
+      if (record?.machine && (record.channel || record.launcher)) merge([record]);
     });
     return () => {
       dead = true;

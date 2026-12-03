@@ -1705,9 +1705,83 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(pr_watch_review.split_hunk_header(
             "@@ -100 +200 @@ function\n", 40, 80, 3, 2), "@@ -140,3 +280,2 @@ function\n")
         self.assertEqual(pr_watch_review.split_hunk_header(
-            "@@ -100,0 +200,1 @@\n", 0, 10, 0, 1), "@@ -99,0 +210,1 @@\n")
+            "@@ -100,0 +200,20 @@\n", 0, 10, 0, 1), "@@ -100,0 +210,1 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -0,0 +1,20000 @@\n", 0, 100, 0, 50), "@@ -0,0 +101,50 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -1,20000 +0,0 @@\n", 100, 0, 50, 0), "@@ -101,50 +0,0 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -101,20 +100,0 @@\n", 10, 0, 5, 0), "@@ -111,5 +100,0 @@\n")
         self.assertEqual(pr_watch_review.split_hunk_header(
             "@@ -100 +200 @@\n", 40, 0, 0, 2), "@@ -139,0 +200,2 @@\n")
+        self.assertEqual(pr_watch_review.split_hunk_header(
+            "@@ -100,50 +200,50 @@\n", 0, 0, 40, 0), "@@ -100,40 +199,0 @@\n")
+
+    def test_split_diff_preserves_zero_count_hunk_anchors_for_added_deleted_and_inserted_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+            def git(*args):
+                return subprocess.check_output(["git"] + list(args), cwd=root, env=env, text=True).strip()
+            git("init", "-q", "-b", "main")
+            (root / "deleted.txt").write_text("\n".join("gone-%05d" % i for i in range(1000)) + "\n")
+            (root / "inserted.txt").write_text("\n".join("base-%03d" % i for i in range(100)) + "\n")
+            git("add", "deleted.txt", "inserted.txt")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / "added.txt").write_text("\n".join("new-%05d" % i for i in range(1000)) + "\n")
+            (root / "deleted.txt").unlink()
+            (root / "inserted.txt").write_text(
+                "\n".join("base-%03d" % i for i in range(100)) + "\n"
+                + "\n".join("extra-%05d" % i for i in range(1000)) + "\n"
+            )
+            git("add", "-A")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD")
+            text = subprocess.check_output(
+                ["git", "diff", "--unified=0", "--no-renames", base + "..." + head], cwd=root, text=True)
+            chunks = pr_watch_review.split_diff(text, limit=3000, worktree=root, base=base, head=head)
+            def sections_for(name):
+                prefix = "diff --git a/%s b/%s\n" % (name, name)
+                return [section for chunk in chunks
+                        for section in re.split(r"(?m)^(?=diff --git )", chunk)
+                        if section.startswith(prefix)]
+
+            added_sections = sections_for("added.txt")
+            deleted_sections = sections_for("deleted.txt")
+            inserted_sections = sections_for("inserted.txt")
+            self.assertGreater(len(added_sections), 1)
+            self.assertGreater(len(deleted_sections), 1)
+            self.assertGreater(len(inserted_sections), 1)
+
+            next_new = 1
+            for section in added_sections:
+                header = re.search(r"(?m)^@@ -0,0 \+(\d+),(\d+) @@$", section)
+                self.assertIsNotNone(header, section[:200])
+                count = sum(line.startswith("+") and not line.startswith("+++") for line in section.splitlines())
+                self.assertEqual((int(header.group(1)), int(header.group(2))), (next_new, count))
+                next_new += count
+            self.assertEqual(next_new - 1, 1000)
+
+            next_old = 1
+            for section in deleted_sections:
+                header = re.search(r"(?m)^@@ -(\d+),(\d+) \+0,0 @@$", section)
+                self.assertIsNotNone(header, section[:200])
+                count = sum(line.startswith("-") and not line.startswith("---") for line in section.splitlines())
+                self.assertEqual((int(header.group(1)), int(header.group(2))), (next_old, count))
+                next_old += count
+            self.assertEqual(next_old - 1, 1000)
+
+            next_ins = 101
+            for section in inserted_sections:
+                header = re.search(r"(?m)^@@ -100,0 \+(\d+),(\d+) @@(?: .*)?$", section)
+                self.assertIsNotNone(header, section[:200])
+                count = sum(line.startswith("+") and not line.startswith("+++") for line in section.splitlines())
+                self.assertEqual((int(header.group(1)), int(header.group(2))), (next_ins, count))
+                next_ins += count
+            self.assertEqual(next_ins - 101, 1000)
 
     def test_large_single_diff_line_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3008,6 +3082,129 @@ class WatcherTests(unittest.TestCase):
             with self.subTest(explicit=explicit), patch.dict(os.environ, {"GOFLAGS": explicit}):
                 env = pr_watch_common.verification_env()
                 self.assertEqual(env["GOFLAGS"], expected)
+
+    def test_temporary_verification_env_cleans_up_home_with_readonly_files(self):
+        created = []
+        with pr_watch_common.temporary_verification_env() as env:
+            home = Path(env["HOME"])
+            created.append(home)
+            self.assertTrue(home.is_dir())
+            nested = home / ".npm" / "cache"
+            nested.mkdir(parents=True)
+            artifact = nested / "entry.bin"
+            artifact.write_text("cached\n", encoding="utf-8")
+            artifact.chmod(0o444)
+            nested.chmod(0o555)
+        self.assertFalse(created[0].exists())
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with pr_watch_common.temporary_verification_env() as env:
+                home = Path(env["HOME"])
+                created.append(home)
+                self.assertTrue(home.is_dir())
+                raise RuntimeError("boom")
+        self.assertFalse(created[1].exists())
+
+    def test_pr_watch_and_repair_clean_up_ephemeral_verification_home(self):
+        seen_homes = []
+
+        def fake_verify(repo, item, worktree, config, environ=None):
+            seen_homes.append(Path(environ["HOME"]))
+            self.assertTrue(Path(environ["HOME"]).is_dir())
+            return [{"name": "check", "command": ["true"], "ok": True, "summary": "", "stdout": "", "stderr": ""}]
+
+        with patch.object(pr_watch, "pr_snapshot", return_value=pr()), \
+                patch.object(pr_watch, "semantic_review", return_value=[]), \
+                patch.object(pr_watch, "verify", side_effect=fake_verify), \
+                patch.object(pr_watch, "generic_merge", return_value={"state": "MERGED"}), \
+                patch.object(self.watcher, "comment"):
+            self.watcher.process("example/one", 7)
+        self.assertEqual(len(seen_homes), 1)
+        self.assertFalse(seen_homes[0].exists())
+
+        repair_homes = []
+        worktree = self.root / "wt-clean"
+        worktree.mkdir()
+
+        def fake_run(argv, cwd=None, timeout=120, environ=None, input_text=None):
+            if argv[:2] == ["git", "worktree"]:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            repair_homes.append(Path(environ["HOME"]))
+            self.assertTrue(Path(environ["HOME"]).is_dir())
+            return subprocess.CompletedProcess(argv, 1, "", "FAIL: TestSample\n")
+
+        with patch.object(pr_watch_repair, "checked", return_value=""), \
+                patch.object(pr_watch_repair, "run", side_effect=fake_run):
+            pr_watch_repair.main_failure_comparison(
+                "example/one", pr(), str(worktree), "FAIL: TestSample",
+                git_root=str(self.root / "checkout"), command=["bash", "scripts/ci/scripts.sh"],
+            )
+        self.assertEqual(len(repair_homes), 1)
+        self.assertFalse(repair_homes[0].exists())
+
+    def test_stop_process_closes_pipes_kills_group_after_leader_exit_and_handles_eperm(self):
+        import signal
+
+        # 1. Real subprocess pipes must be closed when stop_process handles a timeout.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+        try:
+            pr_watch_common.stop_process(proc)
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(proc.stdin.closed)
+            self.assertTrue(proc.stdout.closed)
+            self.assertTrue(proc.stderr.closed)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+
+        # 2. Even if the session leader exits promptly on SIGTERM, stop_process must still SIGKILL
+        #    the process group so detached descendants cannot linger, and close every pipe.
+        class FakeStream:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self.returncode = None
+                self.stdin = FakeStream()
+                self.stdout = FakeStream()
+                self.stderr = FakeStream()
+                self.waits = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                self.returncode = -signal.SIGTERM
+                return self.returncode
+
+        signals = []
+        fake = FakeProc(424242)
+        with patch.object(os, "killpg", side_effect=lambda pid, sig: signals.append((pid, sig))):
+            pr_watch_common.stop_process(fake)
+        self.assertEqual(signals, [(424242, signal.SIGTERM), (424242, signal.SIGKILL)])
+        self.assertTrue(fake.stdin.closed and fake.stdout.closed and fake.stderr.closed)
+
+        # 3. macOS raises PermissionError (EPERM) from killpg when all group members are zombies;
+        #    stop_process must still reap the process and close all pipes instead of crashing.
+        eperm_proc = FakeProc(515151)
+        with patch.object(os, "killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            pr_watch_common.stop_process(eperm_proc)
+        self.assertGreaterEqual(eperm_proc.waits, 1)
+        self.assertTrue(eperm_proc.stdin.closed and eperm_proc.stdout.closed and eperm_proc.stderr.closed)
 
     def test_go_vet_clears_unused_linker_flag(self):
         names = ["server/internal/agents/cache_test.go"]

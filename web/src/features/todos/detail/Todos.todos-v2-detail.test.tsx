@@ -171,9 +171,10 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
   };
 
   it("keeps TodoDetail DOM 100% identical when todos_v2 is false or omitted by an older Hub", async () => {
-    // Compare both detail views after the same lazy workspace section has loaded.
+    // Compare both detail views once the same sections have answered: on the classic page the empty ones are chips (D-6),
+    // the external sources' among them once its lazy list has answered.
     const waitForWorkspaceNaming = () => vi.waitFor(() => {
-      expect(host.querySelector("[data-workspace-naming]")).toBeTruthy();
+      for (const chip of ["naming", "decision", "source"]) expect(host.querySelector(`[data-testid=todo-add-chip-${chip}]`)).toBeTruthy();
     });
     await render({
       todos: dualTodos,
@@ -249,6 +250,22 @@ describe("TodoDetail dual template, default-expanded sections & status summary u
     remountRoot();
     await render({ todos: [dualTodos[0]], todosV2: true, selectedId: "personal_note" });
     expect(host.querySelector("[data-testid=todo-detail-ownership]")).toBeNull();
+  });
+
+  it("keeps a stopped task's completion on the full detail's existing action only", async () => {
+    const stopped: Todo = {
+      id: "stopped_verify",
+      title: "Review the release summary",
+      created_at: iso(5 * HOUR),
+      updated_at: iso(1 * HOUR),
+      supervision: { supervisor: "main", state: "user_check" },
+      view: view("just_finished", "finished_unseen", "ready", 0),
+    };
+    await render({ todos: [stopped], todosV2: true, selectedId: stopped.id });
+    expect(host.textContent).toContain(stopped.title);
+    expect(host.querySelectorAll("[data-testid=verification-complete]")).toHaveLength(0);
+    expect(host.querySelectorAll("[data-testid=todo-toggle-done]")).toHaveLength(1);
+    expect(host.querySelector("[data-testid=todo-toggle-done]")?.textContent).toBe(t("todos.complete"));
   });
 
   it("converges sticky top action bar, deduplicates meta row, keeps primary workspace expanded, and default-collapses secondary audit sections under todos_v2=true", async () => {

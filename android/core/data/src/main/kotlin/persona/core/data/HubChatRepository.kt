@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * [releaseAfterMillis] (still subscribed, so switching back is warm) and chats whose sent messages
  * [awaitingTranscript] still waits to see. Four other idle entries stay for warm navigation, the most recently closed
  * kept; at most 64 entries exist and a 65th simultaneous observer is rejected. These are policy limits, not measurements.
+ * An entry nobody observes keeps only its newest [unobservedItems] (#21189): a running agent's turn pushed thousands of
+ * items into chats closed minutes before, and paging back reads what was dropped again.
  */
 class HubChatRepository(
     private val transport: ChatTransport,
@@ -37,6 +39,8 @@ class HubChatRepository(
     private val releaseAfterMillis: Long = 0,
     /** Streamed text publishes its first chunk at once, then at most once per this window; the turn's end publishes at once. */
     private val deltaPublishWindowMillis: Long = 50,
+    /** How many of its newest items a chat nobody observes keeps; the hub's catch-up page holds as many. */
+    private val unobservedItems: Int = UNOBSERVED_ITEMS,
     private val continuityFactory: (String, (ContinuityAdapter.Applied) -> Unit) -> ContinuityAdapter = ContinuityAdapters::create,
 ) : ChatRepository, StructuralChatRepository {
     private class Entry(val key: SessionKey, val scope: CoroutineScope) {
@@ -105,6 +109,9 @@ class HubChatRepository(
         var firstPagePending = true
         /** The open's first read was refused as not_loaded ([awaitWatch]): ends the wait if no items come first. */
         var notLoadedWait: Job? = null
+        /** Detached pure-rewind branches from the latest page or items push (#18238). Guarded by [lock]. */
+        var tailBranches: List<TailBranch> = emptyList()
+        var tailBranchesHistory: String? = null
     }
 
     private val entries = LinkedHashMap<SessionKey, Entry>(64, 0.75f, true)
@@ -119,6 +126,14 @@ class HubChatRepository(
                     is ItemsEvent -> existing(SessionKey(event.machineId, event.sessionId))?.let { entry ->
                         entry.ready.await()
                         synchronized(entries) { if (entry.subscribed) entry.subscriptionReady.complete(Unit) }
+                        event.tailBranches?.let { branches ->
+                            entry.lock.withLock {
+                                val changed = entry.tailBranches != branches
+                                entry.tailBranches = branches
+                                entry.tailBranchesHistory = event.history ?: entry.reducer.history
+                                if (changed && entry.continuity.asynchronous) publish(entry)
+                            }
+                        }
                         val input = Input.Push(Batch(event.items, event.history,
                             event.fromSeq, event.toSeq, event.backlog, event.hasMore, event.moreAfter))
                         val actions = if (entry.continuity.asynchronous) acceptAsync(entry, input)?.requests.orEmpty()
@@ -294,6 +309,14 @@ class HubChatRepository(
             return delegate.fork(session, entry?.lock?.withLock { entry.realtime.canonicalId(atItemId) } ?: atItemId)
         }
         override suspend fun rewind(session: Session, target: RewindTarget, restore: RewindRestore) = delegate.rewind(session, target, restore)
+        override suspend fun sendEditedMessage(
+            session: Session,
+            text: String,
+            clientMessageId: String,
+            editGroupId: String?,
+            reuseImagesFromItemId: String?,
+            clearDraft: String?,
+        ) = delegate.sendEditedMessage(session, text, clientMessageId, editGroupId, reuseImagesFromItemId, clearDraft)
         override suspend fun codexTakeoverInfo(session: Session) = delegate.codexTakeoverInfo(session)
         override suspend fun codexTakeover(session: Session, token: String, confirmStop: Boolean) = delegate.codexTakeover(session, token, confirmStop)
         override suspend fun startCodexContinuation(session: Session, info: CodexTakeoverInfo, operationId: String) =
@@ -593,6 +616,9 @@ class HubChatRepository(
         return transport.fullItem(session, canonical).text.orEmpty()
     }
 
+    override suspend fun branch(session: SessionKey, branchId: String): ConversationBranch =
+        transport.branch(session, branchId)
+
     override suspend fun markSeen(session: SessionKey, itemId: String) {
         val entry = existing(session) ?: return
         entry.lock.withLock {
@@ -659,8 +685,17 @@ class HubChatRepository(
         entry.notLoadedWait?.cancel() // the next open reads again, and waits again if it has to
         entry.subscribed = false
         connection.send(envelope("unsubscribe", entry.key))
+        entry.scope.launch { entry.lock.withLock { if (trimUnobserved(entry)) publish(entry) } }
         trimIdleEntries()
     }
+
+    /**
+     * Called holding [Entry.lock]: drops all but the newest [unobservedItems] of a chat no page observes, whether it
+     * lingers, waits for a sent message's transcript or stays idle for warm navigation. True when it dropped some; the
+     * caller publishes, so the snapshot no longer holds them either.
+     */
+    private fun trimUnobserved(entry: Entry): Boolean =
+        synchronized(entries) { entry.references == 0 } && entry.continuity.trimOlder(unobservedItems)
 
     /** Metadata and unread counts come from the session list; closed chats need no message-body prefetch. */
     private fun trimIdleEntries() = synchronized(entries) {
@@ -877,6 +912,8 @@ class HubChatRepository(
                         toSeq = page.toSeq, hasMore = page.hasMore)))!!
                     else entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore))!!
                     val overtaken = result.state.items.any { it.seq > result.state.covered }
+                    entry.tailBranches = page.tailBranches
+                    entry.tailBranchesHistory = page.history
                     entry.eventError = null
                     firstPageIn(entry)
                     publish(entry, verified = !overtaken)
@@ -909,9 +946,17 @@ class HubChatRepository(
             if (!result.accepted) {
                 dispatch(entry, listOf(Action.FetchLatest()))
                 ownsTransfer = false // Ownership moved to the replacement transfer.
-            } else if (result.actions != null) {
-                dispatch(entry, result.actions)
-                persist(entry)
+            } else {
+                entry.lock.withLock {
+                    val changed = entry.tailBranches != page.tailBranches
+                    entry.tailBranches = page.tailBranches
+                    entry.tailBranchesHistory = page.history
+                    if (changed) publish(entry)
+                }
+                if (result.actions != null) {
+                    dispatch(entry, result.actions)
+                    persist(entry)
+                }
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { entry.lock.withLock {
@@ -984,6 +1029,10 @@ class HubChatRepository(
                                 val result = entry.continuity.accept(Input.After(Batch(page.items, page.history,
                                     page.fromSeq, page.toSeq, moreAfter = page.moreAfter)))!!
                                 val overtaken = result.state.items.any { it.seq > result.state.covered }
+                                if (page.tailBranches.isNotEmpty() || (page.history != null && page.history != entry.tailBranchesHistory)) {
+                                    entry.tailBranches = page.tailBranches
+                                    entry.tailBranchesHistory = page.history
+                                }
                                 entry.eventError = null
                                 firstPageIn(entry)
                                 publish(entry, verified = result.verified && !overtaken)
@@ -999,6 +1048,8 @@ class HubChatRepository(
                                 }
                                 val result = entry.continuity.accept(Input.Reload(page.items, page.history, page.toSeq, page.hasMore))!!
                                 val overtaken = result.state.items.any { it.seq > result.state.covered }
+                                entry.tailBranches = page.tailBranches
+                                entry.tailBranchesHistory = page.history
                                 entry.eventError = null
                                 firstPageIn(entry)
                                 publish(entry, verified = !overtaken)
@@ -1042,6 +1093,14 @@ class HubChatRepository(
                 }
                 val result = queuePageAsync(entry, stamp, page, input) { ownsTransfer = false }
                 if (!result.accepted) { actions = listOf(Action.FetchLatest()); continue }
+                if (action is Action.FetchLatest || page.tailBranches.isNotEmpty() || (page.history != null && page.history != entry.tailBranchesHistory)) {
+                    entry.lock.withLock {
+                        val changed = entry.tailBranches != page.tailBranches
+                        entry.tailBranches = page.tailBranches
+                        entry.tailBranchesHistory = page.history
+                        if (changed) publish(entry)
+                    }
+                }
                 // A queued response belongs to the applied callback, including any subsequent transport.
                 actions = result.actions ?: break
             }
@@ -1061,6 +1120,8 @@ class HubChatRepository(
         entry.persistPending.set(false)
         quietly {
             val snapshot = entry.lock.withLock {
+                // Every page, catch-up and push of a chat saves through here: one nobody observes stops growing.
+                if (trimUnobserved(entry)) publish(entry)
                 val state = entry.reducer
                 CachedChat(state.items, state.history, state.covered, state.hasMore)
             }
@@ -1078,6 +1139,10 @@ class HubChatRepository(
                 entry.realtime.reset()
                 entry.turnDurationSeconds = null
                 entry.durationAfterSeq = 0
+            }
+            if (entry.tailBranchesHistory != entry.reducer.history) {
+                entry.tailBranches = emptyList()
+                entry.tailBranchesHistory = entry.reducer.history
             }
             entry.lastSeen = null
             entry.seenHistory = entry.reducer.history
@@ -1141,7 +1206,8 @@ class HubChatRepository(
             lastSeenMessageId = lastSeen?.let(entry.realtime::displayId),
             ended = runtime.ended || (it.ended && !relisted), replaced = runtime.replaced || (it.replaced && !relisted),
             stopping = runtime.stopping, turnDurationSeconds = runtime.turnDurationSeconds,
-            recordedTurnDurations = entry.durationSeconds) }
+            recordedTurnDurations = entry.durationSeconds,
+            tailBranches = entry.tailBranches) }
         // However the items came (an event, a page, a catch-up), a message sent from here that is in them is shown.
         val observed = recorded
         if (transcript != null && observed.isNotEmpty() && observed != entry.observedTranscript) {
@@ -1169,5 +1235,7 @@ class HubChatRepository(
          * so the hub's error for the chat comes first.
          */
         internal const val NOT_LOADED_WAIT_MILLIS = 45_000L
+        /** The items an unobserved chat keeps: as many as the hub's catch-up page (`server/internal/node/node.go`, `f.After`). */
+        internal const val UNOBSERVED_ITEMS = 500
     }
 }

@@ -205,6 +205,11 @@ func (s *Service) setTodoRepositories(ctx context.Context, id string, in reposit
 		explicit = append(explicit, prLinkEditInputs(row.RepoID, row.Links)...)
 	}
 	s.reconcilePRLinkEdit(ctx, id, before, set, explicit)
+	if !slices.EqualFunc(before.Repositories, set.Repositories, func(a, b repository.TaskRepository) bool {
+		return a.SourceSnapshot.Identity.CanonicalURL == b.SourceSnapshot.Identity.CanonicalURL
+	}) {
+		s.categoryAfterTodoWrite(ctx, id)
+	}
 	s.todosChanged(ctx)
 	return s.describeTodoRepositories(ctx, set)
 }
@@ -304,6 +309,9 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 		ExpectedCatalogRevision *int64                 `json:"expected_catalog_revision,omitempty"`
 		Repositories            []repository.TaskInput `json:"repositories,omitempty"`
 		Links                   []repository.LinkInput `json:"links,omitempty"`
+	}
+	if err := checkToolRepositoryRows(args, ""); err != nil {
+		return "", err
 	}
 	if err := decodeTaskRepositoryInput(args, &in); err != nil {
 		return "", err

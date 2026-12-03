@@ -144,7 +144,7 @@ Compose state are periodically reclaimed instead of stalling in Full GC. A two-w
 | Apple / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios` and `scripts/ci/apple.sh macos` | PersonaKit/iOS/Watch/HTML and Mac build/unit tests, and in the iOS lane the isolation lint with its own tests (`scripts/test/isolation-lint.sh`; `docs/apple/performance.md`, "Isolation lint") and the no-CallKit check of the device and simulator apps (`scripts/release/check_no_callkit.py`; `docs/operations/release.md`, "No CallKit"); synthetic configuration, no distribution signing; real results remain visible | macos-26 runners, Xcode 26.0.1 (Swift 6.2) | queue and execution measured separately |
 | iOS 18.6 compatibility / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios18` | offline `PersonaTests` at the deployment floor, with iPhone 16 Pro and iPad layout coverage, separate HTML batches and a test-host restart check | macos-15 (arm64), Xcode 26.3 | one runner for up to 150 minutes per manual dispatch, about 8.86 GB to download a missing runtime |
 | Scripts/docs / `.github/workflows/scripts-tests.yml` | `scripts/ci/scripts.sh` | every Python script test, doc/code paths and index, layout/shell/Python compatibility, privacy-rule regression, catalog/translation/token checks, actionlint, issue-link logic, website worker | ubuntu-latest | 2–4 / 4–7 min |
-| Rust core / `.github/workflows/core-test.yml` | `scripts/ci/core.sh` | rustfmt, clippy, the shared core's unit tests and the fixtures it implements (directly and through its runtime), generated codecs up to date, the HarmonyOS NAPI binding linted for `aarch64-unknown-linux-ohos` with its `ohos` feature (the Rust target only, no SDK and nothing linked) and its notices, the generated ArkTS codec against the real runtime on the host (`harmony/tests/core-host/`, Node.js from the workflow) plus the two existing ArkTS core tests, release library, an independently compiled C11 client and dynamic-export check on Linux (not Swift/Apple ABI); the Android lane also builds it for `:core:rustcore`'s binding tests | ubuntu-latest | measured on the first runs |
+| Rust core / `.github/workflows/core-test.yml` | `scripts/ci/core.sh` | rustfmt, clippy, the shared core's unit tests and the fixtures it implements (directly and through its runtime), generated codecs up to date, the HarmonyOS NAPI binding linted for `aarch64-unknown-linux-ohos` with its `ohos` feature (the Rust target only, no SDK and nothing linked) and its notices, the HarmonyOS host and domain suites, including the generated ArkTS codec against the real runtime (`scripts/ci/harmony-host.sh`, Node.js from the workflow), release library, an independently compiled C11 client and dynamic-export check on Linux (not Swift/Apple ABI); the Android lane also builds it for `:core:rustcore`'s binding tests | ubuntu-latest | measured on the first runs |
 | Runtimes / `.github/workflows/runtimes-test.yml` | `scripts/ci/runtimes.sh` | TypeScript SDK typecheck/test/portability, every runtime integration's npm tests | ubuntu-latest | 2–4 / 4–7 min |
 | Container and Release / `.github/workflows/release.yml` | `scripts/ci/hub-image.sh` | amd64 build; isolated Compose Postgres, HTTP/TLS health, pairing, web, admin isolation, file ownership/0600; publication remains amd64+arm64, then a version-tag run creates the GitHub Release | ubuntu-latest | 8–15 / 15–30 min |
 
@@ -801,6 +801,44 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   module's entry, address or chunk is there, and stored recordings stay readable. `--modules` is optional (every module
   by default). It has no `on`/`off`/`back-on` and no mock phases; the full gate above covers those.
 
+## Controlled upgrade cutover drill
+
+Run this drill when a pull request introduces a controlled breaking migration unit. Run it by hand from the
+checkout as a non-root Linux user with Python 3.11+, the repository's Go toolchain, Bubblewrap with user namespaces,
+and PostgreSQL server and client tools under `/usr` (`pg_config --bindir`, `initdb`, `postgres`, `psql`,
+`pg_dump` and `pg_restore`).
+
+```sh
+python3 scripts/test/upgrade_cutover_drill.py
+python3 -m unittest discover -s scripts/test -p test_upgrade_cutover_drill.py
+```
+
+The driver builds release-stamped `personad` binaries from the checkout and uses a temporary Go build overlay for
+the controlled candidate's split-table fixture. Each run starts fresh PostgreSQL databases, a loopback release feed,
+a Hub with its built-in Manager, an independent Manager and a resident Node. Bubblewrap gives runtime processes a
+private filesystem, network and process tree. The checkout's Go caches are reused during compilation.
+
+The scenarios verify ordinary upgrade and rollback without controlled backups, empty-database startup using the
+same target schema as a `1→2` cutover, controlled cutover and redacted `hub_update` events, automatic rollback
+on a snapshot failure, and recovery after a failed migration assertion beyond `may_commit`. The controlled case
+also installs a same-generation release that replaces `.prev`, then recovers the old programs and databases from
+the retained snapshots. The plain-package case checks that a failed online preflight leaves the old Manager serving,
+then verifies the Manager follows the indexed package with zero HTTP requests to its dedicated release origin.
+The recovery cases execute the parked-database and `pg_restore` commands from their manifests. The drill requires
+exact seeded rows, expected migration receipts, and healthy handshakes after each applicable switch or recovery. A migration PR should adapt the fixture's seed,
+declaration, transform and assertions to cover its own data transition.
+
+Use `--scenario` to run one case at a time, including `fresh-install`, `controlled`, or `plain-packages`.
+`--from-bin` and `--to-bin` take trusted local full-edition release builds with an embedded commit, from outside any
+live Persona home. A supplied controlled candidate must include the drill fixture and declaration, including the
+standalone Manager origin routing used by `plain-packages`. With `--scenario all`,
+the supplied candidate is used for the controlled scenarios and the normal candidate is built from the checkout.
+
+Record the JSON phase timings, assertions and final `PASS` in the PR's Verification section. `FAIL` exits with a
+nonzero status. Files and processes are cleaned up at exit, including on interruption and timeout. With
+`--keep-on-fail`, a failed run retains its private temporary files for diagnosis. Run the full drill explicitly
+when required. The regular Go suite, fast checks and default CI do not start it.
+
 ## Tunnels between computers e2e check
 
 `scripts/ci/net-e2e.py` exercises phase 1 of tunnels between computers (`docs/operations/net.md`, #18406) end to end on
@@ -988,6 +1026,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - Full access by a restart (#6476, #6513): `MOCK_BYPASS_PENDING=1` gives the widget agent (`macbook/a1f3c2d4-0000-4000-8000-000000000001`, working in Auto-Edit) `bypass_pending`, a restart into Full access that waits for its turn to end, so the clients' pending state can be screenshotted without picking it. Any other mock agent in a pane takes a Full access pick by a restart (`MOCK_BYPASS_RESTART_SECONDS`).
 - Permission mode change lines (#10297, `docs/protocol/protocol.md` "Session mode changes"): `GET …/mode-changes` returns what the mock's `/modes` took (from, to, applied `now` or `restart`, by "Phone") and what became of a restart into Full access. `MOCK_MODE_CHANGES=1` starts the widget agent (`macbook/a1f3c2d4-0000-4000-8000-000000000001`) with three: iPhone's pick of Auto-Edit before its exchange, MacBook's pick of Full access by a restart after it, and that restart called off because the session runs in another process now.
 - A file tool's change on its permission card (#4621, `PermissionDiff` in `apple/Persona/Views/Interactions/PermissionDiff.swift`): `MOCK_PERMISSION_DIFF=1` adds two MacBook chats that wait on a Claude Code permission card, as a hub sends it: "Keep the last export batch" (`macbook/a1f3c2d4-0000-4000-8000-0000000c4621`), an Edit whose diff is longer than the card shows (Show All 15 Lines), and "Test the last export batch" (`…c4622`), a Write of a short test file. `-openSession macbook/<id>` shows the card under the chat.
+- A run with nothing to report (#20495, `docs/assistant/assistant.md` "Nothing to report (#20495)"): `MOCK_QUIET_RUN=1` (`scripts/mock/quiet_run_mock.py`) marks the second-latest 项目巡检 run quiet with a summary; the task's run history shows "Nothing to report · <summary>".
 - Cron scheduled tasks (#4399, `docs/assistant/assistant.md` "Scheduled tasks"): `MOCK_CRON=1` adds the `task_cron` feature and a cron task (every 30 minutes in work hours on weekdays, `rt_cron`), and answers `GET /api/v1/assistant/tasks/cron` for the web editor's examples (anything else gets the hub's kind of refusal). iOS: `-tab assistant -openAssistantPage routines` shows it in the list, `-openAssistantPage cronTask` opens it. Web: `node web/e2e/task-cron.mjs` (`docs/web/web.md`).
 - Notification settings that can't load (#1860): `MOCK_PREFS_FAIL=1` makes `GET /api/v1/devices/<id>/prefs` answer 503; `-openNotificationSettings YES` shows "Couldn't load: …" with Retry while the system-settings buttons stay enabled. `GET /mock/prefs_fail?on=0` lets the next read through (Retry, or switching back to the app).
 - herdr stopped (#1916): `MOCK_HERDR_STOPPED=macbook` stops classic herdr for mock MacBook; Agents shows "MacBook's herdr isn't running" and "Start" at the top.
@@ -1201,6 +1240,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   work shows "Tool 5". Use timeout-bounded waits, not success-only `until grep`.
 - Hand-off write-back card (#5932): `MOCK_TASKS=1 MOCK_HANDOFF_CARD=1` puts an item handed to the main conversation, with that conversation's reply suggestion, into the Inbox and its write-back card into the main conversation's feed, so the chat draws the card and "Wrap up: 示例客户" over the composer; confirming the card files the item as replied. `MOCK_HANDOFF_CARD=sent` starts with the reply sent.
 - Hand to AI per source (#2121): `MOCK_INBOX_EVENTS=1 MOCK_EVENT_MUTES=1` gives three events their mute options. The two mail notifications ("构建失败：主分支" and "会议室变更通知") share one sender, so handing one off preselects that target, marked Last time, on the other (`InboxHandOffBarTests`). With `MOCK_INBOX_EVENTS=legacy MOCK_EVENT_MUTES=1` the same two open as plain item pages, and `InboxHandOffSheetTests` checks the Hand to AI sheet the same way.
+- Try again on failed handling (#19152): with `MOCK_INBOX_EVENTS=1`, `POST /api/v1/inbox/{id}/retry` puts the failed event `lark:oc_demo6:600` back to looking with "请 AI 分身再试一次" in its chain, and answers 409 `inbox_retry_stale` with the item for anything not failed; `GET /mock/inbox_retry` lists the requests. `MOCK_INBOX_RETRY=old` answers 404, as a hub from before the route; the apps then send "请再试一次。" as an instruction at `version: 0`, which the mock's `/suggestion` takes on an event with no suggestion, as the hub does. UI suite `InboxDetailTimelineUITests/testTryAgainAsksTheHubToRetryTheHandling` taps Try again and checks one retry request and no instruction in `/mock/sent`.
 - GitHub thread page (#1055): `MOCK_GITHUB_INBOX=1`, `-tab mail -openInboxItem github:review12` opens fictional example-org/example-repo#12:
   header (status/branches/three labels), Markdown description, request-changes/approve reviews, inline comment/reply, three checks (failed test logs), events.
   Comments are in `/mock/sent` and appended to timeline. `github:ci7` (CI failure) isn't a PR, opens hub-collected text. Data: `gh_thread_page` in `scripts/mock/github_mock.py`.
@@ -1660,6 +1700,25 @@ Idle-space ordering (`QuietSpaceOrderTests`, #2443): `MOCK_QUIET=order PORT=<por
 Fixture tab order 41 / 52 / 1 minutes ago must expand as 1 / 41 / 52; cards, compact list, collapse/reopen covered.
 `TEST_RUNNER_PERSONA_UI_STYLE=glass|beautiful` plus actual light/dark covers ordinary cards/capsules; `TEST_RUNNER_PERSONA_SHOTS=<directory>`, `TEST_RUNNER_PERSONA_STYLE` filename-only.
 
+The hub's space order (#19276, `scripts/mock/space_order_mock.py`): `MOCK_SESSIONS_LIST=1 MOCK_SPACE_ORDER=1 PORT=<port>`
+gives one computer a space that needs you, one finished and unseen, one working, two idle and a pinned Agent that needs
+you in one of the idle ones, and the hub's `sessions_space_order` (a pin's PUT sends the `sessions_list` hint with
+`space_order`); `=old` is the same fixture from an older hub, `=reverse` sends the order backwards so a shot shows the
+app drawing the hub's order, and `GET /mock/space_order` says how many pages asked for it. Pair with `-pairURL`, then
+`-tab dev -dev.grouping space`. Unit tests: `AgentSpaceOrderTests`.
+
+Idle spaces' long press and Agents outside any terminal (`IdleSpaceMenuUITests`, #19119): `MOCK_LOOSE=1 PORT=<port>` puts on
+Mac Studio an idle herdr space "course", an Agent with no space in its folder and two in folders of their own;
+`TEST_RUNNER_PERSONA_IDLE_SPACES_HUB=<mock URL>`, `-only-testing:PersonaUITests/IdleSpaceMenuUITests`. By Project lists one
+"course" with 2 Agents and a group each for notes and drafts; the long press on an idle row, a folder group and a space
+header opens the space's menu (on an iPad only the idle row's: the sidebar's foot covers the last rows).
+`TEST_RUNNER_PERSONA_SHOTS=<directory>` keeps the screens, `TEST_RUNNER_PERSONA_SHOT_TAG` names them.
+
+Close Space… and Archived Agents (`CloseSpaceUITests`, #19202): `MOCK_LOOSE=1 MOCK_AGENT_ARCHIVES=1 MOCK_SPACE_DIRTY=2 PORT=<port>`,
+`TEST_RUNNER_PERSONA_CLOSE_SPACE_HUB=<mock URL>`, `-only-testing:PersonaUITests/CloseSpaceUITests`: the "course" space's long press,
+the sheet from the mock's preview (two Agents, two uncommitted files), the close, its Undo, a second close, and one Agent restored from
+Agents › ⋯ › Archived Agents. Same `TEST_RUNNER_PERSONA_SHOTS` / `TEST_RUNNER_PERSONA_SHOT_TAG`.
+
 Quick filters (All / Needs you / Unread / Working, counts follow machine filter), compact list (≥2.5× card rows, persisted across restart), space-title collapse (state counts remain,
 persisted; collapse/expand all; collapsed-space ⋯ Open Space), space ⋯ Mark All as Seen (N), browsing Unread keeps seen entries until reselecting filter,
 confirmed Mark All as Seen empties filter, phone filter bar scrolls as first row (`testFilterBarHugsTheTop`: search collapsed initially, pull opens, no fixed duplicate after scrolling;
@@ -2040,11 +2099,38 @@ profile and loopback port, and drives Persona's own Orca host and client against
   open a second tab and close it whole, and rename the worktree.
 - **Worktree**: make a worktree through Orca (New worktree…), then remove it as an Agent's worktree is removed
   (`worktree.rm`, the branch kept).
+- **Phone's size** (#19324): fit a shell's terminal to 60 × 20 through the node (the window size of its tty follows,
+  the fit is on disk), let go (the computer's size and no record back), fit again and take it back with Orca's own
+  restore (`terminal.restoreFit`): noticed as taken back, with nothing of Persona's left to give back.
+- **Folder project's worktree** (#13363): a Git repository Orca holds as a folder project gets its task worktree from
+  Git, listed under the folder project's workspace and with no directory-level workspace made; a terminal opens in it
+  by its id, and removing it as an Agent's worktree removes the checkout with git and has Orca forget its project
+  (`repo.rm`), the branch and the source folder kept.
+- **Antigravity CLI (#16531)**: start the installed `agy` in a terminal, fresh in the temporary HOME (signed out, so it
+  stops at its sign-in screen: nothing signs in, no model is called, its self-update is off), holding a conversation's
+  `presence/<conversation>.lock` as an agy with that conversation open does. Check that the process scan finds the
+  agy binary in front, the node reads the conversation from the lock (`/proc/<pid>/fd`, `/proc/locks`), the
+  companion's `agy-<conversation>` row merges into the pane's, a message for it goes to the pane (refused there as
+  `dialog_open` while Orca reads the sign-in as waiting on the user, nothing typed) instead of `agy_in_terminal`, and
+  closing the terminal frees the lock for the companion. A signed-out agy takes no message, so a stand-in Persona sees
+  as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
+  send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
+  `flock`.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
+- **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
+  `PERSONA_ORCA_ISO_CLAUDE=<Claude Code binary>`: Claude Code runs in a terminal of the isolated runtime against a
+  stand-in Messages API on loopback with a placeholder key (no model, no account, nothing of your `~/.claude`), answers
+  two turns so its grey suggestion shows, and the box probe must read the suggestion as one, leave a typed draft (one
+  line, ending in spaces, two lines) exactly as it was, submit nothing, and let `/effort` in after it. The send check
+  (#19340, `TestOrcaIsolatedClaudeSend`) goes through the node's check and the host's paste: a message goes in over the
+  suggestion, a typed draft refuses it (`input_draft`, `clearable` for one row) and is left exactly as it was, Clear and
+  Send clears it and the model gets the message alone, and drafts of several rows (pasted lines, a long line wrapped)
+  are neither offered for clearing nor cleared; it logs the check's time (`latency:`) with an empty box and with the
+  suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
 
 ```sh
 PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m

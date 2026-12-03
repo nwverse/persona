@@ -14,24 +14,26 @@ import (
 // meshStore is an in-memory Store with the peers table (peerStore), for hubs in the mesh tests: everything a hub
 // keeps, as maps.
 type meshStore struct {
-	mu         sync.Mutex
-	settings   map[string][]byte
-	tokens     map[string]db.DeviceToken // hash -> token
-	revoked    map[string]bool
-	applyFails int // ApplyRevokedTokens fails this many times more
-	devices    map[string]db.Device
-	ixs        map[string]*db.InteractionRecord
-	seen       map[[2]string]time.Time
-	nodeSess   map[string]map[string]db.NodeSession
-	peers      map[string]db.Peer
-	codes      map[string]time.Time // hash -> expiry
-	usedCodes  map[string]bool
-	group      *meshGroup
-	connectors map[string]db.ConnectorCredential
+	mu          sync.Mutex
+	settings    map[string][]byte
+	tokens      map[string]db.DeviceToken // hash -> token
+	pairs       map[string]db.PairToken   // hash -> pair token
+	revoked     map[string]bool
+	applyFails  int // ApplyRevokedTokens fails this many times more
+	devices     map[string]db.Device
+	ixs         map[string]*db.InteractionRecord
+	seen        map[[2]string]time.Time
+	nodeSess    map[string]map[string]db.NodeSession
+	peers       map[string]db.Peer
+	savePeerErr error
+	codes       map[string]time.Time // hash -> expiry
+	usedCodes   map[string]bool
+	group       *meshGroup
+	connectors  map[string]db.ConnectorCredential
 }
 
 func newMeshStore() *meshStore {
-	return &meshStore{settings: map[string][]byte{}, tokens: map[string]db.DeviceToken{}, revoked: map[string]bool{},
+	return &meshStore{settings: map[string][]byte{}, tokens: map[string]db.DeviceToken{}, pairs: map[string]db.PairToken{}, revoked: map[string]bool{},
 		devices: map[string]db.Device{}, ixs: map[string]*db.InteractionRecord{}, seen: map[[2]string]time.Time{},
 		nodeSess: map[string]map[string]db.NodeSession{}, peers: map[string]db.Peer{}, codes: map[string]time.Time{}, usedCodes: map[string]bool{}}
 }
@@ -274,6 +276,13 @@ func (s *meshStore) RevokeDeviceToken(_ context.Context, id string) (bool, error
 	for _, t := range s.tokens {
 		if t.ID == id && !s.revoked[id] {
 			s.revoked[id] = true
+			now := time.Now()
+			for hash, p := range s.pairs {
+				if p.DeviceID == id {
+					p.ExpiresAt = now
+					s.pairs[hash] = p
+				}
+			}
 			return true, nil
 		}
 	}
@@ -295,10 +304,38 @@ func (s *meshStore) RevokeMachineCredentials(_ context.Context, machine string) 
 
 func (s *meshStore) TouchDeviceToken(context.Context, string) error { return nil }
 
-func (s *meshStore) CreatePairToken(context.Context, string, time.Time, string) error { return nil }
-func (s *meshStore) PairTokenByHash(context.Context, string) (*db.PairToken, error)   { return nil, nil }
-func (s *meshStore) RedeemPairToken(context.Context, string, db.DeviceToken, string) (bool, error) {
-	return false, nil
+func (s *meshStore) CreatePairToken(_ context.Context, hash string, expires time.Time, machine string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pairs == nil {
+		s.pairs = map[string]db.PairToken{}
+	}
+	s.pairs[hash] = db.PairToken{Hash: hash, CreatedAt: time.Now(), ExpiresAt: expires, MachineID: machine}
+	return nil
+}
+
+func (s *meshStore) PairTokenByHash(_ context.Context, hash string) (*db.PairToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pairs[hash]
+	if !ok {
+		return nil, nil
+	}
+	return &p, nil
+}
+
+func (s *meshStore) RedeemPairToken(_ context.Context, hash string, device db.DeviceToken, tokenHash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pairs[hash]
+	if !ok || p.UsedAt != nil || !time.Now().Before(p.ExpiresAt) {
+		return false, nil
+	}
+	now := time.Now()
+	p.UsedAt, p.DeviceID = &now, device.ID
+	device.CreatedAt = now
+	s.pairs[hash], s.tokens[tokenHash] = p, device
+	return true, nil
 }
 
 // MachineLinkInUse is db.DB's without pairing codes (this store keeps none): a live link credential.
@@ -334,6 +371,9 @@ func (s *meshStore) Peers(context.Context) ([]db.Peer, error) {
 func (s *meshStore) SavePeer(_ context.Context, p db.Peer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.savePeerErr != nil {
+		return s.savePeerErr
+	}
 	s.peers[p.HubID] = p
 	return nil
 }

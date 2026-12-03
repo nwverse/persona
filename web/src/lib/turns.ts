@@ -7,7 +7,7 @@ import { splitInlineTrailer } from "./inline-mentions";
 
 import { t } from "../i18n";
 import { errorSignature, IMAGE_LIMIT_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
-import { foldCompactions, isCompaction } from "./compaction";
+import { foldCompactions, isCompaction, isCompactionCommand } from "./compaction";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { injectedOf } from "./injected";
 import { markModelChanges, type ModelChange } from "./model-change";
@@ -60,6 +60,10 @@ export interface UserMessage {
   botmux?: Botmux;
   /** An explicitly promoted main-chat round keeps this conversation input behind its source disclosure by default. */
   promotedRelay?: boolean;
+  /** Earlier than the latest compaction boundary (Item.before_compact, #18238). */
+  beforeCompact?: boolean;
+  /** Belongs to a retired segment before an engine or machine switch (Item.retired_segment, #18238). */
+  retiredSegment?: boolean;
 }
 
 /** A <persona-file kind="video" path="…" name="…" size="…" duration="…"/> in a message (docs/protocol/protocol.md "Sending video"). */
@@ -138,6 +142,7 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
   for (const it of batch) {
     const old = byId.get(it.id);
     let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;
+    if (old?.branch_group && !next.branch_group) next = { ...next, branch_group: old.branch_group };
     if (old?.fold?.supervision_user && next.fold && old.fold.through_seq === next.fold.through_seq) next = { ...next, fold: { ...next.fold, supervision_user: true } };
     byId.set(it.id, next);
   }
@@ -281,6 +286,17 @@ function isUserMessage(i: Item) {
   return i.role === "user" && (i.kind === "text" || (i.kind === "image" && !i.tool_use_id));
 }
 
+/** A runtime can replay one accepted input under a new transcript record. Keep its latest record for display,
+ *  without deleting the earlier work or treating equal words from distinct sends as the same input. All blocks
+ *  of a record stay together; a queued record may also contain separate sends with their own client IDs. */
+function withoutReplayedInputs(items: Item[]): Item[] {
+  const records = new Map<string, string>();
+  for (const it of items) {
+    if (isUserMessage(it) && it.client_msg_id && !injectedOf(it)) records.set(it.client_msg_id, it.id.split("#")[0]);
+  }
+  return items.filter((it) => !isUserMessage(it) || !it.client_msg_id || injectedOf(it) || records.get(it.client_msg_id) === it.id.split("#")[0]);
+}
+
 export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Segment[] {
   const attached = attachedAgentNotices(items);
   const out: Segment[] = [];
@@ -294,7 +310,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     return s;
   };
 
-  for (const it of items) {
+  for (const it of withoutReplayedInputs(items)) {
     if (attached.has(it.id)) continue; // what its subagent used: chatLines counts it where it was launched
     const entry = it.id.split("#")[0];
     if (viewFeedbackOnly(it)) continue;
@@ -323,6 +339,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       }
       lastUserEntry = entry;
       cur.user!.client_msg_id ??= it.client_msg_id || undefined;
+      if (it.before_compact) cur.user!.beforeCompact = true;
+      if (it.retired_segment) cur.user!.retiredSegment = true;
       if (it.kind === "image") cur.user!.images.push(it);
       else {
         if (it.botmux) cur.user!.botmux ??= it.botmux;
@@ -926,7 +944,7 @@ export function buildBlocks(items: readonly Item[], background = false): Block[]
       blocks.push({ kind: "row", item: it });
       continue;
     }
-    if (it.kind === "recap") {
+    if (it.kind === "recap" || isCompactionCommand(it)) {
       close();
       blocks.push({ kind: "row", item: it });
       continue;
@@ -982,7 +1000,7 @@ export type ChatLine =
     completedSilent?: boolean; start?: string; until?: string }
   /** A message (or none), one work row for what the agent did after it, the agent's last words. */
   | { kind: "segment"; id: string; seg: Segment; live: boolean }
-  /** A notice of its own line: a wake that opens new work, "Interrupted" after an exchange. */
+  /** A notice of its own line, such as a wake, an interruption or a /compact command. */
   | { kind: "notice"; id: string; item: Item }
   /** Where the context was compacted: a divider across the chat (lib/compaction.ts). */
   | { kind: "compact"; id: string; item: Item }
@@ -1012,6 +1030,8 @@ export interface ChatLinesOptions {
   /** The session's live state is currently unknown (for example, a runtime summary lagging behind the transcript):
    *  the latest turn may still be running or finalizing, so it is not marked empty until a definite settled state lands. */
   statusUnknown?: boolean;
+  /** The latest unanswered turn is awaiting a confirming full-page transcript read before being marked empty. */
+  confirmingEmpty?: boolean;
 }
 
 const COMPACT_COMMAND_RE = /^\/compact(?:\s|$)/;
@@ -1072,18 +1092,18 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
 /** The chat as lines (iOS ChatLines.lines): exchanges, the notices that opened or closed them, recaps, API errors as cards. */
 export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[] {
   const attached = attachedAgentNotices(items);
-  const feed = items.filter((i) => !attached.has(i.id));
+  const feed = withoutReplayedInputs(items).filter((i) => !attached.has(i.id));
   const background = opts.background === true;
   const blocks = buildBlocks(foldCompactions(feed), background);
   const source = feed.at(-1);
   // The live exchange is the owner of the latest source item, not the last drawn block.
   const attentionReply = opts.latestReplyNeedsAttention && opts.foldRoutineRelayReplies ? feed.findLast(isAnswerText)?.id : undefined;
-  const latestTurn = (opts.live || opts.needsYou || opts.statusUnknown) && source
+  const latestTurn = (opts.live || opts.needsYou || opts.statusUnknown || opts.confirmingEmpty) && source
     ? blocks.find((b) => b.kind === "turn" && (b.turn.ordered.some((i) => i.id === source.id) || b.turn.trailing.some((i) => i.id === source.id)))
     : undefined;
   const latestTurnId = latestTurn && latestTurn.kind === "turn" ? latestTurn.turn.id : undefined;
   const liveId = opts.live ? latestTurnId : undefined;
-  const waitingId = (opts.needsYou || opts.statusUnknown) ? latestTurnId : undefined;
+  const waitingId = (opts.needsYou || opts.statusUnknown || opts.confirmingEmpty) ? latestTurnId : undefined;
   const out: ChatLine[] = [];
   // A result can land after another segment or user input; associate it with its original call, not its position.
   const results = new Map(items.filter((i) => i.kind === "tool_result" && i.tool_use_id).map((i) => [i.tool_use_id!, i]));
@@ -1125,7 +1145,14 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
       else if (source) round = { lines: [], ordered: [], live: false, source };
     }
     if (b.kind === "row") {
-      append([isCompaction(b.item) ? { kind: "compact", id: b.item.id, item: b.item } : { kind: "recaps", id: b.item.id, items: [b.item] }], [b.item], false);
+      const item = b.item;
+      if (isCompaction(item)) append([{ kind: "compact", id: item.id, item }], [item], false);
+      else if (item.kind === "recap") append([{ kind: "recaps", id: item.id, items: [item] }], [item], false);
+      else {
+        // The command starts its own activity, even after a folded background round.
+        flush(item.ts);
+        out.push({ kind: "notice", id: item.id, item });
+      }
     } else {
       const live = b.turn.id === liveId;
       const waiting = b.turn.id === waitingId;
@@ -1281,6 +1308,13 @@ export function withSessionTurnError(
     ? [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }]
     : lines;
   return [...head, errLine];
+}
+
+/** Clears emptyResponse on the trailing segment while a confirming full-page transcript read is in flight. */
+export function withoutTrailingEmptyResponse(lines: ChatLine[]): ChatLine[] {
+  const last = lines.at(-1);
+  if (!last || last.kind !== "segment" || !last.seg.emptyResponse) return lines;
+  return [...lines.slice(0, -1), { ...last, seg: { ...last.seg, emptyResponse: undefined } }];
 }
 
 /** Several recaps in a row (nothing else between) are one line, keeping the first one's id. */

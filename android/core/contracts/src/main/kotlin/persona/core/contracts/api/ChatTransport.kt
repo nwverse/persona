@@ -41,6 +41,12 @@ interface ChatTransport {
     suspend fun image(session: SessionKey, itemId: String): ByteArray
     suspend fun fullItem(session: SessionKey, itemId: String): Item
     /**
+     * Lazy read-only fetch of a historical conversation branch
+     * (`GET /api/v1/assistant/conversations/{mid}/{sid}/branches/{branch_id}?fold_work=1&lazy_images=1`, #18238).
+     */
+    suspend fun branch(session: SessionKey, branchId: String): ConversationBranch =
+        throw UnsupportedOperationException("History branch unavailable")
+    /**
      * Change Answer (POST /api/v1/interactions/{id}/reanswer `{answers}`, with the card's [manager]): the user's answers to a
      * question the assistant answered go to the Agent as a message. Not retried: the hub sends the same answer once.
      */
@@ -63,10 +69,12 @@ data class ItemsQuery(
 }
 
 /**
- * The hub's 200 to an answer (docs/protocol/protocol.md, #1673): sent now, or [already] answered, [resolution] being the answer
- * that took effect then (redacted as the history keeps it; it can differ from the one just sent).
+ * The hub's receipt: sent now, [queued] for delivery, or [already] answered with the [resolution] that took effect
+ * (redacted as the history keeps it; it can differ from the one just sent).
  */
-data class ResolveOutcome(val already: Boolean = false, val status: String? = null, val resolution: Resolution? = null)
+data class ResolveOutcome(val already: Boolean = false, val status: String? = null, val resolution: Resolution? = null) {
+    val queued: Boolean get() = status == AnswerDelivery.Queued.wire
+}
 
 /**
  * A request that is over (410) must disappear from the pending list. [status] is how it ended — `expired`,
@@ -78,3 +86,7 @@ class InteractionGoneException(val status: String? = null) : CoreTextException(C
     "dismissed" -> Key.InteractionDismissed
     else -> Key.InteractionGone
 }))
+
+class CodexAnswerUnconfirmedException : CoreTextException(CoreText.of(Key.CodexAnswerUnconfirmed))
+
+class CodexAnswerGoneException : CoreTextException(CoreText.of(Key.CodexAnswerGone))

@@ -9,7 +9,7 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
 });
 import { emptyTaskIndex } from "../../lib/tasks";
-import { closePanel, getPanel } from "../../lib/panel";
+import { closePanel, getPanel, ReadOnlyFileContext } from "../../lib/panel";
 import type { Item, Subagent, TaskNote } from "../../lib/types";
 import type { AgentStatus, ToolStep } from "../../lib/work-groups";
 import { ChatContext, type ChatContextValue } from "./chat-context";
@@ -51,7 +51,7 @@ describe("SubagentCard: the two lines", () => {
     expect(h).toContain("运行中");
     expect(h).toContain(">Claude Code<");
     expect(h).toMatch(/data-task-model[^>]*>Haiku 4\.5</);
-    expect(h).toContain(">23.5k tokens<");
+    expect(h).toContain(">23.5K tokens<");
     expect(h).toContain(">12 次工具调用<");
     expect(h).toContain("已运行 ");
     expect(h).toContain('aria-expanded="false"');
@@ -63,7 +63,7 @@ describe("SubagentCard: the two lines", () => {
   it("finished: Completed and how long it took, no live clock", () => {
     const h = html(call(input, { text: "All 120 cases passed." }), "completed", { subagents: [{ ...meta, running: false }] });
     expect(h).toContain("已完成");
-    expect(h).toContain(">1m 5s<");
+    expect(h).toContain(">1 分 5 秒<");
     expect(h).not.toContain("已运行");
   });
 
@@ -159,5 +159,19 @@ describe("SubagentCard: opened in place", () => {
     act(() => btn!.click());
     expect(getPanel()).toEqual({ kind: "subagent", mid: "m", sid: "s@sa1", parentMid: "m", parentSid: "s", call: "c-a1", from: "card" });
     closePanel();
+  });
+
+  it("hides View full in the read-only archive, where no writer chat panel exists", () => {
+    act(() =>
+      root.render(
+        <ReadOnlyFileContext.Provider value={true}>
+          <ChatContext.Provider value={ctx()}>
+            <SubagentCard step={call(input)} status="running" mid="m" sid="s" scope="t:" />
+          </ChatContext.Provider>
+        </ReadOnlyFileContext.Provider>,
+      ),
+    );
+    act(() => head().click());
+    expect(host.querySelector("[data-subagent-view-full]")).toBeNull();
   });
 });

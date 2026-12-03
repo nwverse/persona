@@ -192,11 +192,11 @@ func stripHTML(s string) string {
 		tag := lower[i : end+1]
 		i = end + 1
 		if name := bodyHidden(tag); name != "" {
-			j := strings.Index(lower[i:], "</"+name)
+			j := hiddenEnd(lower, i, name)
 			if j < 0 {
 				break // a preview cut off inside a <style> block: the rest is CSS, not text
 			}
-			i += j
+			i = j
 		} else if strings.HasPrefix(tag, "<br") || strings.HasPrefix(tag, "</p") || strings.HasPrefix(tag, "</div") {
 			b.WriteByte(' ')
 			last = ' '
@@ -272,14 +272,61 @@ func tagEnd(s string, i int) int {
 }
 
 // bodyHidden is the name of the element tag (lower-cased) opens when what it holds is no part of the text: script,
-// style and title; "" for any other tag.
+// style and title; "" for any other tag or a self-closing tag (<title/>, <style/>).
 func bodyHidden(tag string) string {
+	if isSelfClosingTag(tag) {
+		return ""
+	}
 	for _, name := range []string{"script", "style", "title"} {
 		if rest, ok := strings.CutPrefix(tag, "<"+name); ok && rest != "" && strings.IndexByte(">/ \t\r\n", rest[0]) >= 0 {
 			return name
 		}
 	}
 	return ""
+}
+
+// isSelfClosingTag reports whether tag (delimited by "<" and ">") ends with a self-closing "/" outside an unquoted
+// attribute value.
+func isSelfClosingTag(tag string) bool {
+	if len(tag) < 3 {
+		return false
+	}
+	body := strings.TrimRight(tag[1:len(tag)-1], " \t\r\n")
+	if !strings.HasSuffix(body, "/") {
+		return false
+	}
+	before := body[:len(body)-1]
+	if before == "" {
+		return false
+	}
+	last := before[len(before)-1]
+	if last == '"' || last == '\'' || strings.IndexByte(" \t\r\n", last) >= 0 {
+		return true
+	}
+	token := before
+	if sp := strings.LastIndexAny(before, " \t\r\n"); sp >= 0 {
+		token = before[sp+1:]
+	}
+	return !strings.ContainsRune(token, '=')
+}
+
+// hiddenEnd returns the index in lower (at or after start) of the closing tag </name followed by a tag delimiter
+// (>, /, ASCII whitespace) or end of input, or -1 if none is found.
+func hiddenEnd(lower string, start int, name string) int {
+	needle := "</" + name
+	for pos := start; pos < len(lower); {
+		j := strings.Index(lower[pos:], needle)
+		if j < 0 {
+			return -1
+		}
+		idx := pos + j
+		after := idx + len(needle)
+		if after == len(lower) || strings.IndexByte(">/ \t\r\n", lower[after]) >= 0 {
+			return idx
+		}
+		pos = after
+	}
+	return -1
 }
 
 // blockTags are the elements that lay out what is inside them apart from what is around them, as a paragraph does:

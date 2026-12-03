@@ -55,6 +55,9 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 			return nil, fmt.Errorf("%s can't be copied into itself", p)
 		}
 		name := filepath.Base(real)
+		if err := n.writableTree(filepath.Join(realDir, name)); err != nil {
+			return nil, err
+		}
 		if names[fold(name)] && conflict != proto.UploadConflictKeep {
 			return nil, errExists(name)
 		}
@@ -118,7 +121,7 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 func (n *Node) copyOne(ctx context.Context, real string, info os.FileInfo, dir, conflict string, report *fileOperationReporter) (string, error) {
 	name := filepath.Base(real)
 	to := filepath.Join(dir, name)
-	if err := n.writable(to); err != nil {
+	if err := n.writableTree(to); err != nil {
 		return "", err
 	}
 	var replaced string // the trash id of an existing destination, put back if this copy fails
@@ -143,7 +146,7 @@ func (n *Node) copyOne(ctx context.Context, real string, info os.FileInfo, dir, 
 				}
 				name = fmt.Sprintf("%s %d%s", stem, i, ext)
 				to = filepath.Join(dir, name)
-				if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+				if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) && n.writableTree(to) == nil {
 					break
 				}
 			}
@@ -200,7 +203,11 @@ func (n *Node) copyTree(ctx context.Context, from, to string, report *fileOperat
 			if n.offLimitsResolved(src) != nil {
 				continue
 			}
-			if err := n.copyTree(ctx, src, filepath.Join(to, e.Name()), report); err != nil {
+			dst := filepath.Join(to, e.Name())
+			if err := n.writableTree(dst); err != nil {
+				return err
+			}
+			if err := n.copyTree(ctx, src, dst, report); err != nil {
 				return err
 			}
 		}

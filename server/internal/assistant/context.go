@@ -30,22 +30,33 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 		return ContextResult{}
 	}
+	firstAfterClear, _ := ctx.Value(directionClearFirstTurnKey{}).(bool)
 	if p.RecoveryOnly {
+		if firstAfterClear {
+			return ContextResult{}
+		}
 		return s.compactRecoveryContext(ctx, p)
 	}
 	background := s.isBackgroundSession(ctx, p.SessionID)
 	snapshot := ""
 	cleanRound := s.cleanRoundSession(p.SessionID)
-	if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
+	if firstAfterClear {
+		snapshot = s.directionClearSnapshot(ctx, p.MachineID, p.SessionID)
+	} else if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
 		if track, suppressMain := s.contextTrack(ctx, p, background); track != "" || suppressMain {
 			// a conversation in a track other than the main space: its own short context, not the snapshot (space_context.go)
 			text := ""
 			if track != "" {
 				text = s.spaceContext(ctx, track)
+				// The owner's standing memory as the assembler lets it through for this track (its own entries and the
+				// owner's general ones, never a sensitive one from elsewhere): read-only, nothing of the space goes back.
+				if text != "" {
+					text = s.withStandingMemory(ctx, p.MachineID, p.SessionID, text)
+				}
 			}
 			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot = s.contextSnapshot(ctx, s.snapshotScope(ctx, p.SessionID), background, func() string {
+		snapshot = s.contextSnapshotWithSourceSync(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		// The memory extension's standing entries this conversation may use, a section of its own (memory_extension_source.go).
@@ -80,13 +91,35 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			text = strings.TrimRight(text, "\n") + "\n\n" + q
 		}
 	}
+	if firstAfterClear {
+		return ContextResult{Text: text, CompactInstructions: prompts.RenderCompactInstructions(answerLanguage(s.hello(ctx).Locale))}
+	}
 	return s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
+}
+
+func (s *Service) directionClearSnapshot(ctx context.Context, machine, session string) string {
+	cfg := s.settings(ctx)
+	loc := zoneOf(cfg.Timezone)
+	web := s.webBase(ctx)
+	open, total := s.snapshotOpenTodos(ctx, web)
+	snapshot := prompts.Snapshot{Now: time.Now().In(loc), Zone: loc.String(), NoPhone: true, TasksKernel: cfg.tasksKernelOn(),
+		Tasks: s.snapshotTasksIncludingRecent(ctx, web, false), OpenTodos: open, OpenTodosTotal: total, OpenTodosLoaded: open != nil}
+	if s.isMain(ctx, session) {
+		s.addSourceSyncToSnapshot(ctx, &snapshot)
+	}
+	text := fitSnapshot(scopeSnapshot(snapshot, session))
+	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
+	text = appendSnapshotSection(text, s.leaderRulebooksSection(ctx, machine, session))
+	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
 }
 
 // contextResult is Context's answer with text as its <persona-context> text: with the view errors to report, the
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
+	if reminder := s.conversationReplyReminder(p.MachineID, p.SessionID, string(s.lang(ctx))); reminder != "" {
+		text = appendSnapshotSection(text, reminder)
+	}
 	errs, receipts := s.viewErrors(ctx, p)
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
@@ -122,6 +155,10 @@ type contextState struct {
 // which tool this one reads the profile's tiers with (tierLookup; asked only when the profile in use has tiers, and
 // nil or "" keeps what each tier is for in the snapshot).
 func (s *Service) contextSnapshot(ctx context.Context, scope string, background bool, lookup func() string) string {
+	return s.contextSnapshotWithSourceSync(ctx, scope, background, false, lookup)
+}
+
+func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope string, background, main bool, lookup func() string) string {
 	cs := &s.live
 	cs.mu.Lock()
 	snap, at, took := cs.snap, cs.at, cs.took
@@ -156,16 +193,58 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 	if snap == nil {
 		return ""
 	}
+	cfg := s.settings(ctx)
 	out := *snap
-	out.Now = time.Now().In(s.location(ctx))
+	out.Now = time.Now().In(zoneOf(cfg.Timezone))
+	out.TasksKernel = cfg.tasksKernelOn()
+	if main && !background {
+		s.addSourceSyncToSnapshot(ctx, &out)
+	}
 	if out.ModelProfile = s.modelProfileContext(ctx); out.ModelProfile != nil && len(out.ModelProfile.Tiers) > 0 && lookup != nil {
 		out.ModelProfile.Lookup = lookup()
 	}
+	out.DefaultCodingAgent = s.defaultCodingAgentSummary(ctx)
 	out = scopeSnapshot(out, scope)
 	if background {
 		out = backgroundSnapshot(out)
 	}
 	return fitSnapshot(out)
+}
+
+// defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
+// bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
+func (s *Service) defaultCodingAgentSummary(ctx context.Context) string {
+	b, err := s.resolveModel(ctx, "agent.new")
+	if err != nil || b.Provider == "" {
+		return ""
+	}
+	name, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || name == "" {
+		return ""
+	}
+	label := name
+	if managed, ok := s.managedNamed(ctx, name); ok {
+		display := cmp.Or(managed.DisplayName, name)
+		if agent := agentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
+			label = display + " (" + agent + ")"
+		} else {
+			label = display
+		}
+	} else if agent := agentDisplayName(inferAgentFromLauncherName(name)); agent != "" {
+		if strings.EqualFold(name, agent) {
+			label = agent
+		} else {
+			label = agent + " (" + name + ")"
+		}
+	}
+	parts := []string{label}
+	if b.Model != "" {
+		parts = append(parts, b.Model)
+	}
+	if b.Effort != "" && !proto.IsOrchestratorModelID(b.Model) {
+		parts = append(parts, b.Effort)
+	}
+	return strings.Join(parts, " · ")
 }
 
 // backgroundSnapshot is snap for the background supervisor (#7315): without what only the main conversation acts on,
@@ -538,7 +617,7 @@ func runningWorkflows(c proto.Session, now time.Time) []prompts.SnapshotWorkflow
 		if !w.Running {
 			continue
 		}
-		sw := prompts.SnapshotWorkflow{Name: cmp.Or(w.Name, w.Summary, w.TaskID), Phase: w.Phase, PhaseIndex: w.PhaseIndex,
+		sw := prompts.SnapshotWorkflow{Name: cmp.Or(w.Name, w.Summary, w.TaskID.String()), Phase: w.Phase.String(), PhaseIndex: w.PhaseIndex,
 			Phases: len(w.Phases), Done: w.AgentsDone, Started: w.AgentsStarted}
 		if d := now.Sub(w.StartedAt); !w.StartedAt.IsZero() && d >= time.Minute {
 			sw.For = humanDuration(d)

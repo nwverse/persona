@@ -207,6 +207,26 @@ export function isSignedIn(c: HubConnector): boolean {
   return c.status === "ok" || c.status === "rate_limited";
 }
 
+/** Signed-out wording a connector/extension may put in `error`/`guide` even when its coarse status is `ok`
+ *  (a secondary host integration keeps the status green while the chat account is signed out, #20212). */
+const SIGNED_OUT_TEXT = /not\s*signed\s*in|signed\s*out|sign[-\s]?in\s*(?:is\s*)?(?:required|expired|invalid)|未登录|还没登录|登录失效|登录已过期|请先登录|重新登录/i;
+
+/** The narrow #20212 contradiction: a `login`-capable connector whose coarse status is `ok`, has no account, and
+ *  whose error/guide carries signed-out wording (e.g. lark-bridge reporting `state:"ok"` because a host lark-cli
+ *  integration is present while the chat login expired). The plain `status === "ok"` gate hid SignInSteps. */
+export function hasSignedOutContradiction(c: HubConnector): boolean {
+  if (c.status !== "ok" || !signsInHere(c)) return false;
+  if (c.account && c.account.trim()) return false;
+  const signals = [c.error ?? "", ...(c.guide ?? [])];
+  return signals.some((s) => SIGNED_OUT_TEXT.test(String(s ?? "")));
+}
+
+/** Whether the Settings sign-in section should be visible: the ordinary `!isSignedIn` status gate (which also
+ *  covers `starting`/undescribed connectors showing their poll message) plus the contradictory `ok` payload. */
+export function needsSignIn(c: HubConnector): boolean {
+  return !isSignedIn(c) || hasSignedOutContradiction(c);
+}
+
 /** True when `c.error` is a calm progress/wait notice rather than a failure alert. */
 export function isCalmConnectorNotice(c?: HubConnector | null): boolean {
   return c?.status === "starting" || c?.status === "rate_limited";

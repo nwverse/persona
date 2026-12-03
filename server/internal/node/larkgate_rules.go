@@ -303,6 +303,10 @@ func larkBypassSafe(c larkCall) bool {
 			return false
 		}
 		if c.Method == "CLI" {
+			// Only the scoped output exception makes a download safe to run in bypass mode.
+			if c.isCLIResourceDownload() && !c.cliRead() {
+				return false
+			}
 			return r.CLIBypassSafe(c.Path, c.Risk, c.Args)
 		}
 	}
@@ -328,7 +332,7 @@ func larkCallCanBypass(gates []proto.CommandGate, c larkCall) bool {
 // larkCallOutwardWrite reports whether c is a gated connector write acting as the owner
 // (not a read-only call and not an explicit lark-cli --as bot call).
 func larkCallOutwardWrite(gates []proto.CommandGate, c larkCall) bool {
-	if larkCallRead(gates, c) {
+	if c.downloadLocal || larkCallRead(gates, c) {
 		return false
 	}
 	if c.CLI && c.Method == "CLI" {
@@ -339,8 +343,8 @@ func larkCallOutwardWrite(gates []proto.CommandGate, c larkCall) bool {
 	return true
 }
 
-// wholeCommandOutwardWrite reports whether a complex-command gate card for title is an outward
-// write as the owner, matching the gate's write wording and excluding read-only or bot-only calls.
+// wholeCommandOutwardWrite conservatively routes a complex-command card to the owner when it could
+// write on their behalf. Its display risk is calculated separately.
 func wholeCommandOutwardWrite(gates []proto.CommandGate, v larkVerdict, write bool, title string) bool {
 	if title == "" || wholeCommandReads(gates, v, write) {
 		return false

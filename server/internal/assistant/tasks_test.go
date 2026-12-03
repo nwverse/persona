@@ -53,13 +53,16 @@ func newTaskService(t *testing.T) (*Service, *fakeHub) {
 // newTaskServiceOn is newTaskService with st as its database (nil: none).
 func newTaskServiceOn(t testing.TB, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return newTaskServiceWithOpts(t, st, Options{})
+}
+
+// newTaskServiceWithOpts is newTaskServiceOn with caller-supplied Options installed at construction.
+func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fakeHub) {
+	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	if st == nil {
-		return storelessService(t, f), f
-	}
-	return newServiceOn(t, f, st), f
+	return newServiceOnOpts(t, f, st, opts), f
 }
 
 func TestStoreLessFeedKeepsAnEarlierCardAtItsPosition(t *testing.T) {
@@ -1655,12 +1658,12 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	}
 	older := planned
 	older.ID, older.Title = "todo_4", "修横屏布局"
-	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now)
+	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now.Location())
 	if older.Plan == nil || older.Reported == nil {
 		t.Fatalf("an older report hides the plan: %+v", older)
 	}
 	newer := snapshotTask(Todo{ID: "todo_2", Title: "修竖屏"}, "working", []proto.Session{lead}, now)
-	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now)
+	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now.Location())
 	if newer.Plan != nil || newer.Reported == nil {
 		t.Fatalf("a newer report stands alone: %+v", newer)
 	}
@@ -1684,9 +1687,15 @@ func TestTaskPlanDismissOfAPlanNoLongerOpen(t *testing.T) {
 	s, _ := newTaskService(t)
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+	planN := 0
 	plan := func() string {
 		t.Helper()
-		if _, err := s.toolTaskPlan(ctx, "main1", planArgs(false)); err != nil {
+		planN++
+		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
+			"title": fmt.Sprintf("修登录崩溃 %d", planN), "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
+			"role": "worker", "readonly": false, "why": "这个仓库最近在 box 上", "permission": "bypassPermissions",
+		}}})
+		if _, err := s.toolTaskPlan(ctx, "main1", raw); err != nil {
 			t.Fatal(err)
 		}
 		items, _, _ := s.feed(ctx, "main1", time.Time{})

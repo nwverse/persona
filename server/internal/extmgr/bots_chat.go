@@ -95,7 +95,7 @@ func (h *Manager) botEventFrom(ctx context.Context, payload []byte, api botport.
 		if err := json.Unmarshal(env.Event, &a); err != nil {
 			return nil, err
 		}
-		return h.botCardAction(ctx, &a, env.Event), nil
+		return h.botCardAction(ctx, api, env.Header.AppID, &a, env.Event), nil
 	case botcard.EventRecalled:
 		var ev botcard.Recalled
 		if json.Unmarshal(env.Event, &ev) == nil {
@@ -406,9 +406,9 @@ func (h *Manager) handToAssistant(api botport.Client, ev botcard.MessageEvent, r
 }
 
 // botCardAction answers a press on one of the bot's cards: only the owner's count, and the assistant answers them.
-func (h *Manager) botCardAction(ctx context.Context, a *botcard.CardAction, raw json.RawMessage) any {
+func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appID string, a *botcard.CardAction, raw json.RawMessage) any {
 	api, set := h.botAPI()
-	if set.Owner == nil || a.Operator.OpenID != set.Owner.OpenID {
+	if api == nil || api != source || set.Owner == nil || a.Operator.OpenID == "" || a.Operator.OpenID != set.Owner.OpenID {
 		return toast("error", i18n.T(h.userLang(), "hub-bots_chat.owner_only_action"))
 	}
 	// A press counts only in the owner's private chat or a group the owner has opted in (so a card left in a group the
@@ -433,7 +433,10 @@ func (h *Manager) botCardAction(ctx context.Context, a *botcard.CardAction, raw 
 	}
 	var out json.RawMessage
 	// Feishu waits 3 s: a moment for an assistant that is reconnecting, then the call itself.
-	err := h.callAssistantWaiting(assistantwire.MethodFeishuAction, assistantwire.FeishuAction{Event: raw, Action: action}, &out,
+	press := assistantwire.FeishuAction{Event: raw, Action: action,
+		VerifiedOwnerButton: a.Str("a") == "accept" && appID != "" && appID == api.AppID() &&
+			ctx.Err() == nil && botcard.FromOfficialConnection(ctx)}
+	err := h.callAssistantWaiting(assistantwire.MethodFeishuAction, press, &out,
 		time.Now().Add(2500*time.Millisecond), 2*time.Second)
 	switch {
 	case errors.Is(err, errAssistantOffline):
@@ -443,7 +446,7 @@ func (h *Manager) botCardAction(ctx context.Context, a *botcard.CardAction, raw 
 	case len(out) == 0 || string(out) == "null":
 		return nil
 	}
-	return out
+	return h.decorateFeishuDMCardResponse(ctx, set, chat, out)
 }
 
 // cardChat is the chat of the message a card press names when the callback does not say: what the hub remembers of the
@@ -737,15 +740,26 @@ func (h *Manager) botPostJSONKeyed(ctx context.Context, api botport.Client, chat
 	return h.botPostJSONKeyedOpt(ctx, api, chatID, replyTo, card, fallback, key, inThread, false)
 }
 
+// feishuPlainTextFallbackMaxBytes caps the last-resort plain-text fallback when even rich text is refused.
+const feishuPlainTextFallbackMaxBytes = 30000
+
 // botPostJSONKeyedOpt is botPostJSONKeyed with noDetour (replyOrSendOpt).
+// When Feishu rejects a card's content/parameters (CardRejected), it degrades step by step:
+//  1. strip img elements and retry as a card (if any img elements were present),
+//  2. strip open_url link buttons and retry as a card (if any link buttons were present),
+//  3. fall back to PostMarkdown rich text,
+//  4. if rich text is also refused for content/parameter validation (PostRejected), fall back to plain text.
 func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, chatID, replyTo, card, fallback, key string, inThread, noDetour bool) (string, error) {
 	key = cutUTF8(key, feishuMaxUUID-4)
-	cardUUID := feishuSendUUID()
-	switch {
-	case key != "": // the caller's key wins, for a reply too: it can tell two cards with the same words apart
-		cardUUID = "k:" + key + ":c"
-	case replyTo != "":
-		cardUUID = feishuReplyUUIDIn(replyTo, "c", card, inThread)
+	uuidFor := func(kind, content string) string {
+		switch {
+		case key != "": // the caller's key wins, for a reply too: it can tell two cards with the same words apart
+			return "k:" + key + ":" + kind
+		case replyTo != "":
+			return feishuReplyUUIDIn(replyTo, kind, content, inThread)
+		default:
+			return feishuSendUUID()
+		}
 	}
 	send := func(typ, content, uuid string) (string, error) {
 		if replyTo == "" && key != "" {
@@ -757,21 +771,46 @@ func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, c
 		}
 		return id, err
 	}
-	id, err := send(botcard.TypeInteractive, card, cardUUID)
-	if err != nil && botcard.CardRejected(err) {
-		h.logf("bots: card refused (%v); sending it as rich text", err)
-		if fallback == "" {
-			fallback = i18n.T(h.botLang(ctx), "hub-bots_chat.card_refused")
-		}
-		fallbackUUID := feishuSendUUID()
-		switch {
-		case key != "":
-			fallbackUUID = "k:" + key + ":f"
-		case replyTo != "":
-			fallbackUUID = feishuReplyUUIDIn(replyTo, "f", fallback, inThread)
-		}
-		return send(botcard.TypePost, botcard.PostMarkdown(fallback), fallbackUUID)
+	id, err := send(botcard.TypeInteractive, card, uuidFor("c", card))
+	if err == nil || !botcard.CardRejected(err) {
+		return id, err
 	}
+	if strippedImg, ok := botcard.StripImages(card); ok {
+		h.logf("bots: card refused (code=%d: %v); retrying without images", botcard.ErrorCode(err), err)
+		card = strippedImg
+		id, err = send(botcard.TypeInteractive, card, uuidFor("i", card))
+		if err == nil || !botcard.CardRejected(err) {
+			return id, err
+		}
+	}
+	if stripped, ok := botcard.StripLinkButtons(card); ok {
+		h.logf("bots: card refused (code=%d: %v); retrying without link buttons", botcard.ErrorCode(err), err)
+		id, err = send(botcard.TypeInteractive, stripped, uuidFor("s", stripped))
+		if err == nil || !botcard.CardRejected(err) {
+			return id, err
+		}
+	}
+	h.logf("bots: card refused (code=%d: %v); sending it as rich text", botcard.ErrorCode(err), err)
+	if fallback == "" {
+		fallback = i18n.T(h.botLang(ctx), "hub-bots_chat.card_refused")
+	}
+	id, err = send(botcard.TypePost, botcard.PostMarkdown(fallback), uuidFor("f", fallback))
+	if err == nil {
+		return id, nil
+	}
+	if botcard.PostRejected(err) {
+		h.logf("bots: rich text fallback refused (code=%d: %v); sending it as plain text", botcard.ErrorCode(err), err)
+		plain := fallback
+		if len(plain) > feishuPlainTextFallbackMaxBytes {
+			plain = cutUTF8(plain, feishuPlainTextFallbackMaxBytes) + "…"
+		}
+		id, plainErr := send(botcard.TypeText, botcard.TextContent(plain), uuidFor("t", plain))
+		if plainErr != nil {
+			h.logf("bots: plain text fallback failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
+		}
+		return id, plainErr
+	}
+	h.logf("bots: rich text fallback failed (code=%d: %v)", botcard.ErrorCode(err), err)
 	return id, err
 }
 

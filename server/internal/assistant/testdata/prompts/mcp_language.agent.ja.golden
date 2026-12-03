@@ -161,7 +161,7 @@
   },
   {
     "name": "report_to_supervisor",
-    "description": "Report to the Persona assistant that handed you this task and reviews it (your supervisor), not to the user: a decision you need from it (question), that you are stuck (blocked), that you finished with the evidence for each acceptance criterion (done), or where you are in a long task (progress). It reads it within minutes, and answers or redirects you by message. Only for a task Persona supervises; elsewhere nobody receives it and it says so. Don't use it for every small step, and keep asking the user what only the user can decide the usual way. A question that does not hold you up (you can go on with other work, and a late answer costs nothing: which name to prefer, a style choice) can be sent with `urgent: false`: nobody is woken for it, and the owner sees it in their next morning or evening briefing, under \"Can wait\", and answers you in your chat. If no briefing is switched on it goes as an urgent question, and the answer says so. Ask what blocks you without it. `urgent` is for kind `question` only.\n\nReport individual done_when entries as they change with `criteria`: `number` is the one-based position in the task's ordered done_when, `state` is pending / met / not_met, and evidence is required for met and not_met (a command plus output, a link or the gap). Omitted entries keep their previous state; pending resets an entry. This persists immediately and updates the task's count, but is an agent report, not the supervisor's acceptance. The supervisor receives the entries and evidence in its supervision message and still reviews the task itself.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。\n\nFor a to-do handoff, copy handoff_receipt from the request and report the head you checked. Use done with the result and evidence, or blocked for a failed check. The report goes to the originating to-do’s supervisor.\n\nUse phase when the task changes state. For a wait, supply wait_state with its specific target and reason. A later phase other than waiting clears the wait. Phase done reports your work for review. Use delivery_pr for the task's actual delivery PR. GitHub and running-build checks establish merge and deployment.",
+    "description": "Report to the Persona assistant that handed you this task and reviews it (your supervisor), not to the user: a decision you need from it (question), that you are stuck (blocked), that you finished with the evidence for each acceptance criterion (done), or where you are in a long task (progress). It reads it within minutes, and answers or redirects you by message. Only for a task Persona supervises; elsewhere nobody receives it and it says so. Don't use it for every small step, and keep asking the user what only the user can decide the usual way. A question that does not hold you up (you can go on with other work, and a late answer costs nothing: which name to prefer, a style choice) can be sent with `urgent: false`: nobody is woken for it, and the owner sees it in their next morning or evening briefing, under \"Can wait\", and answers you in your chat. If no briefing is switched on it goes as an urgent question, and the answer says so. Ask what blocks you without it. `urgent` is for kind `question` only.\n\nReport individual done_when entries as they change with `criteria`: `number` is the one-based position in the task's ordered done_when, `state` is pending / met / not_met, and evidence is required for met and not_met (a command plus output, a link or the gap). Omitted entries keep their previous state; pending resets an entry. This persists immediately and updates the task's count, but is an agent report, not the supervisor's acceptance. The supervisor receives the entries and evidence in its supervision message and still reviews the task itself.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。\n\nFor a to-do handoff, copy handoff_receipt from the request and report the head you checked. Use done with the result and evidence, or blocked for a failed check. The report goes to the originating to-do’s supervisor.\n\nUse phase when the task changes state. For a wait, supply wait_state with its specific target and reason. External waits without a known GitHub observer require an explicit until recheck, for progress and blocked reports alike; alternatively use the approved blocked command-watch form. A later phase other than waiting clears the wait. Phase done reports your work for review. Use delivery_pr for the task's actual delivery PR. GitHub and running-build checks establish merge and deployment.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -199,6 +199,74 @@
             "reviewing",
             "done"
           ]
+        },
+        "watch": {
+          "type": "object",
+          "required": [
+            "condition",
+            "until",
+            "target",
+            "wake"
+          ],
+          "description": "blocked reports only: park your own task with a bounded command watch; same risk admission and owner approval as task_review",
+          "properties": {
+            "condition": {
+              "type": "object",
+              "required": [
+                "machine",
+                "command",
+                "trigger"
+              ],
+              "properties": {
+                "machine": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "interval_s": {
+                  "type": "integer",
+                  "minimum": 60,
+                  "default": 300
+                },
+                "timeout_s": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 120,
+                  "default": 30
+                },
+                "trigger": {
+                  "type": "string",
+                  "enum": [
+                    "exit_code",
+                    "changed",
+                    "match"
+                  ]
+                },
+                "exit_code": {
+                  "type": "integer",
+                  "enum": [
+                    0,
+                    1
+                  ]
+                },
+                "match": {
+                  "type": "string",
+                  "maxLength": 2048
+                }
+              }
+            },
+            "until": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "wake": {
+              "type": "string"
+            }
+          }
         },
         "wait_state": {
           "type": "object",
@@ -340,6 +408,47 @@
                 "type": "string",
                 "maxLength": 600,
                 "description": "required for met/not_met; command + output, link, or what is missing"
+              },
+              "artifacts": {
+                "type": "array",
+                "maxItems": 8,
+                "description": "Optional proof. PR head_oid/deploy build identify the checked version; live fields are server-only.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "pr",
+                        "file",
+                        "image",
+                        "url",
+                        "deploy"
+                      ]
+                    },
+                    "url": {
+                      "type": "string"
+                    },
+                    "machine_id": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "head_oid": {
+                      "type": "string"
+                    },
+                    "build": {
+                      "type": "string"
+                    }
+                  }
+                }
               }
             }
           }
@@ -486,6 +595,7 @@
               },
               "requested_ref": {
                 "type": "object",
+                "description": "default: no value; branch/tag/commit/ref: a value.",
                 "properties": {
                   "kind": {
                     "type": "string",
@@ -499,7 +609,6 @@
                   },
                   "value": {
                     "type": "string",
-                    "description": "Required when kind is not default.",
                     "minLength": 1
                   }
                 },
@@ -512,10 +621,10 @@
                 "type": "array",
                 "items": {
                   "type": "object",
+                  "description": "url alone, or kind+number.",
                   "properties": {
                     "url": {
                       "type": "string",
-                      "description": "Exact issue/PR URL; use url or kind+number, not both.",
                       "minLength": 1
                     },
                     "kind": {
@@ -574,10 +683,10 @@
           "maxItems": 50,
           "items": {
             "type": "object",
+            "description": "url alone, or kind+number.",
             "properties": {
               "url": {
                 "type": "string",
-                "description": "Exact issue/PR URL; use url or kind+number, not both.",
                 "minLength": 1
               },
               "kind": {

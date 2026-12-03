@@ -16,10 +16,12 @@ import type { AgentState, Interaction, Session } from "./types";
 
 const SITE = "Persona";
 
-/** The tab title: the page's label, `(N) ` in front while N sessions need you. */
-export function tabTitle(label: string, needs: number): string {
+/** The tab title: the page's label, `(N) ` in front while N sessions need you, and before all of it what is live
+ *  (`lead`: a voice call's "● On call 03:12", #20700). */
+export function tabTitle(label: string, needs: number, lead = ""): string {
   const page = !label || label === SITE ? SITE : `${label} · ${SITE}`;
-  return needs > 0 ? `(${needs}) ${page}` : page;
+  const title = needs > 0 ? `(${needs}) ${page}` : page;
+  return lead ? `${lead} · ${title}` : title;
 }
 
 /** What the favicon's badge says: the count up to 9, "9+" beyond (it is drawn in 16–32 px); nothing for 0. */

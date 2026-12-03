@@ -692,7 +692,7 @@ func TestMeetingAttendanceDefaultSettingsTool(t *testing.T) {
 	card := i18n.T(i18n.Default, "assistant-settings_tool.change_meeting_attendance_default", i18n.Args{"before": role("off"), "after": role("participant")})
 	go func() {
 		q, ok := awaitCard(s)
-		if !ok || q.Summary != card {
+		if !ok || cardChange(q.Summary) != card {
 			t.Errorf("card %+v, want %q", q, card)
 			return
 		}
@@ -794,6 +794,16 @@ func TestMeetingPhotoDeletedBeforeKBGet(t *testing.T) {
 	m.upload(meetingRec, 1, map[string]any{"title": "Design review", "complete": true, "ended_at": time.Now().UTC().Format(time.RFC3339),
 		"segments": []map[string]any{{"start": 0, "end": 9, "text": "We keep the cap."}}})
 	m.addPhoto(meetingRec, photoBody(t, photoOne, 5, map[string]any{"text": "PHOTO-ONLY-WORDS"}))
+	// The photo event's read of the model finishes before it is broadcast. Wait for that event before replacing the
+	// fake model, rather than racing the real meeting_live timer.
+	waitFor(t, "meeting_live photo event", func() bool {
+		for _, ev := range m.f.liveEventsOf(meetingRec) {
+			if changed, ok := ev["changed"].([]any); ok && slices.Contains(changed, kb.PartPhotos) {
+				return true
+			}
+		}
+		return false
+	})
 	m.minutesFor(meetingRec, `{"title":"Design review","headline":"The cap stays","conclusions":[{"text":"We **keep** the cap","line":1}],`+
 		`"topics":[{"title":"Board","points":[{"text":"PHOTO-ONLY-WORDS","photo":1}]},`+
 		`{"title":"Export","points":[{"text":"Entries over the cap are **dropped**","line":1}],"decisions":[{"text":"We keep the cap","line":1}]}],`+
@@ -899,7 +909,9 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 // The room's tools: its meeting tools only, bound to its recording; meeting_lines reads its lines, meeting_earlier
 // only earlier meetings marked not private; any other tool is refused.
 func TestMeetingRoomTools(t *testing.T) {
-	r := newRoomFixture(t)
+	d := newFleetDevs() // the nodes' requests are the fleet's
+	d.add("server", "Server")
+	r := newRoomFixtureWithOpts(t, Options{Devices: d})
 	r.engine().EarlierMeetingsInAnswers = true
 	r.earlierMeeting("Exports over four megabytes are dropped")
 	sid := r.roomUp(meetingRec, "listener")
@@ -915,9 +927,6 @@ func TestMeetingRoomTools(t *testing.T) {
 	if !slices.Equal(names, []string{"meeting_lines", "meeting_earlier", "meeting_photo_note", "meeting_topics_set", "meeting_highlights_set"}) {
 		t.Fatalf("tools %v", names)
 	}
-	d := newFleetDevs() // the nodes' requests are the fleet's
-	d.add("server", "Server")
-	r.s.devs = d
 	call := func(name, args string) proto.ToolResult {
 		out, ok, err := r.s.NodeRequest(context.Background(), "server", "mcp.call", json.RawMessage(`{"name":"`+name+`","args":`+args+`,"session_id":"`+sid+`","assistant":true,"guest":true}`))
 		if !ok || err != nil {

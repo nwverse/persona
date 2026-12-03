@@ -41,6 +41,7 @@ const oldHubJSON = `{
   "plugins": [{"id": "older"}],
   "trusted_extension_markets": ["https://market.example.com"],
   "extension_market": {"proxy": "socks5://[fd00::20]:1080"},
+  "extension_resources": {"default_memory_mb": 384, "oom_score_adj": 600},
   "extension_runtime": {"path": "/runtime/deno", "version": "2.9.6", "sha256": "example-digest"},
   "ui_page_sessions": {"principal": 4, "extension": 32, "runtime": 128},
   "usage": {"sources": [{"id": "relay", "key": "secret-key"}]},
@@ -672,4 +673,89 @@ func TestMoveElsewhereTakesTheHellosSectionsFromTheHub(t *testing.T) {
 	if rep, err := MoveExcept(home, file, HubOnly); err != nil || len(rep.Stale)+len(rep.Moved) != 0 {
 		t.Fatalf("next start: %+v %v", rep, err)
 	}
+}
+
+func TestWithoutOmitsEmptiedNestedObjects(t *testing.T) {
+	o, err := ParseObject([]byte(`{"token":"t","assistant":{"owner":"o"},"inbox":{"triage_ai":{"model":"m"},"judge_ai":{"model":"j"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(Without(o, HubOnly)); got != `{"token":"t"}` {
+		t.Fatalf("Without(HubOnly) = %s, want {\"token\":\"t\"}", got)
+	}
+
+	deep, err := ParseObject([]byte(`{"token":"t","inbox":{"agent":{"machine":"desk"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(Without(deep, []string{"inbox.agent.machine"})); got != `{"token":"t"}` {
+		t.Fatalf("Without(multi-level) = %s, want {\"token\":\"t\"}", got)
+	}
+
+	alreadyEmpty, err := ParseObject([]byte(`{"token":"t","inbox":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(Without(alreadyEmpty, HubOnly)); got != `{"token":"t","inbox":{}}` {
+		t.Fatalf("Without(already empty) = %s, want explicit empty object preserved", got)
+	}
+}
+
+func TestMoveExceptHubOnlySkipsInboxWithOnlyHubKeys(t *testing.T) {
+	t.Run("fresh manager.json untouched and inbox stays eligible for later local migration", func(t *testing.T) {
+		home := t.TempDir()
+		hubPath := filepath.Join(home, "hub.json")
+		if err := os.WriteFile(hubPath, []byte(`{"token":"t","inbox":{"triage_ai":{"model":"stale"},"judge_ai":{"model":"stale"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file := DefaultFile(home)
+		rep, err := MoveExcept(home, file, HubOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Moved) != 0 || len(rep.Ignored) != 0 || rep.Backup != "" {
+			t.Fatalf("unexpected migration for hub-only inbox keys: %+v", rep)
+		}
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("manager.json should not be created when nothing moved: stat err=%v", err)
+		}
+
+		// When real local inbox settings later appear in hub.json, inbox must still migrate cleanly.
+		if err := os.WriteFile(hubPath, []byte(`{"token":"t","inbox":{"rules":"mine","triage_ai":{"model":"stale"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep, err = MoveExcept(home, file, HubOnly)
+		if err != nil || !slices.Equal(rep.Moved, []string{"inbox"}) || len(rep.Stale) != 0 {
+			t.Fatalf("later local inbox migration: rep=%+v err=%v", rep, err)
+		}
+		mine := readObject(t, file)
+		if got := compact(t, mine["inbox"]); got != `{"rules":"mine"}` {
+			t.Fatalf("migrated inbox = %s, want {\"rules\":\"mine\"}", got)
+		}
+	})
+
+	t.Run("existing manager.json inbox is not reported ignored against emptied hub inbox", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "hub.json"), []byte(`{"token":"t","inbox":{"triage_ai":{"model":"stale"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file := DefaultFile(home)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		initial := `{"inbox":{"rules":"mine"}}`
+		if err := os.WriteFile(file, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := MoveExcept(home, file, HubOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Moved) != 0 || len(rep.Ignored) != 0 || rep.Backup != "" {
+			t.Fatalf("hub-only inbox keys falsely conflicted with manager.json: %+v", rep)
+		}
+		if got, err := os.ReadFile(file); err != nil || string(got) != initial {
+			t.Fatalf("manager.json modified unexpectedly: %s (%v)", got, err)
+		}
+	})
 }

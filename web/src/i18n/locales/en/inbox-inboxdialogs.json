@@ -1,6 +1,4 @@
 {
-  "lark_sender_bot": "Reply in “{chat}” as the bot. Everyone in the chat can see it.",
-  "lark_sender_user": "Reply in “{chat}” as you. Everyone in the chat can see it.",
   "lark_sender_default": "Reply in “{chat}” using the configured sender. Everyone in the chat can see it.",
   "title_moment": "Comment on Moments post",
   "title_comment": "Comment on {title}",
@@ -28,5 +26,6 @@
   "target_new_agent": "New agent…",
   "target_new_agent_sub": "Pick a computer, folder and model",
   "last_time": "Last time",
-  "last_gone": "The agent this went to last time has ended, so it goes to the main conversation."
+  "last_gone": "The agent this went to last time has ended, so it goes to the main conversation.",
+  "last_conversation_gone": "The conversation you chose last time is unavailable. Main chat is selected."
 }

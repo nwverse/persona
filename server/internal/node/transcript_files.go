@@ -84,8 +84,8 @@ func (n *Node) knownSession(id string) bool {
 }
 
 // startingSession reports whether a session without a transcript may not have written its first line yet, so a read
-// of its history answers an empty page rather than not_found: it runs (a live agent, an assistant process, an external
-// start under way, a thread a Codex app-server has loaded: a new one has no rollout before its first message), waits
+// of its history answers an empty page rather than not_found: it runs (a live agent, an outside Claude process, an
+// assistant process, an external start under way, a thread a Codex app-server has loaded), waits
 // for its first message (a Codex waiting row too: its record names its pane until a thread takes it, also before a
 // host refresh lists it again after a reconnect), has a start in progress or one that failed within the time a failed
 // start stays listed (startFailedFor), or was started less than the start bound (startWait) ago: by its record, or by
@@ -106,8 +106,12 @@ func (n *Node) startingSession(id string) bool {
 		return true
 	}
 	st, ok := n.state.get(id)
-	return ok && (st.AwaitingFirstMessage || isCodexWaitID(id) && st.Pane != "" ||
-		!st.StartedAt.IsZero() && time.Since(st.StartedAt) < n.startWait())
+	if ok && (st.AwaitingFirstMessage || isCodexWaitID(id) && st.Pane != "" ||
+		!st.StartedAt.IsZero() && time.Since(st.StartedAt) < n.startWait()) {
+		return true
+	}
+	_, live := n.outsideClaude(id)
+	return live
 }
 
 // startsBegun is when the latest start of each session that startLog does not hold began: a synchronous start, and a
@@ -221,17 +225,23 @@ func (n *Node) findOwnTranscriptPath(id string, pass *codexListPass) string {
 			return p
 		}
 		if src.path != "" {
-			if _, err := pass.stat(src.path); err == nil {
-				return src.path
+			if resolved, err := resolveCodexRolloutPath(src.path, pass); err == nil {
+				if resolved != src.path {
+					n.cacheCodexSourcePath(id, src.path, resolved)
+				}
+				return resolved
 			}
 		}
 		if p := rolloutPathIn(src.home, src.thread, pass); p != "" {
+			if p != src.path {
+				n.cacheCodexSourcePath(id, src.path, p)
+			}
 			return p
 		}
 		return n.codexAppHistoryPath(src, pass) // the App's chat with no rollout: its history as written (codex_apphistory.go)
 	}
 	if strings.HasPrefix(id, "c0de-") {
-		return n.oldCodexTranscript(id)
+		return n.oldCodexTranscriptIn(id, pass)
 	}
 	// A migrated compatible-CLI conversation may retain its old rollout. Its paginated history is authoritative,
 	// even when a reader cached the rollout before migration.
@@ -417,14 +427,19 @@ func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 		f = transcript.NewFile(p)
 	}
 	n.mu.Lock()
+	created := false
 	if existing := n.files[id]; existing != nil {
 		f = existing
 	} else {
 		n.files[id] = f
+		created = true
 	}
 	n.used(id)
 	n.evictFiles()
 	n.mu.Unlock()
+	if created {
+		n.applyPersistedRewind(id, f)
+	}
 	return f, nil
 }
 

@@ -1,5 +1,35 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A folded task can still count in its own status bucket (#19908). The legacy To-dos list counts a carried step
+  with its parent, while Task Workspace counts each matching task in its own bucket. Derive workspace totals
+  from the bucket membership before folding so a filter or expansion cannot give the same board two totals.
+
+- A Claude Code `queued_command` absorbed mid-turn is delivery of that supervision send (#20091). The parser sets
+  `Item.Queued` on the user text item; a matching `relay_id` in its message-source block completes confirmation.
+  Do not require a non-queued user line, and do not read the attachment's `delivery_id` — that UUID is the runtime's,
+  not the `relay-` id. `assistant.send` returning `queued: true` is a different flag: no transcript item exists yet,
+  so the relay waits without spending confirmation retries (#19292). When confirmation is exhausted, keep the notice
+  with `keepRelayLater` for `nonOwnerCardTarget`. Do not push it; `relay_refusal` is none of the six card kinds.
+
+- A one-session absence check must not synchronously rebuild every host and historical directory (#20251).
+  `sessions.exists` reads only a fresh inventory already completed by the node and shares `proto.SessionNamesID` with
+  the manager, so runtime/host aliases and ambiguous forks keep exactly the `sessions.list` meaning. Missing or stale
+  inventory is an error, not absence; only an unsupported-method answer falls back to the old full-list probe.
+
+- A completed Agent can leave the live session inventory before its read-only result is accepted (#19860). Absence alone
+  never proves settlement: require a known current-connection list, a fresh node probe that omits both the session id
+  and every alias (any alias fork fails closed), no pending interaction, and a persisted closed turn or an exact
+  `turnDone` receipt. Keep supersession fixed to the actual live rows so a synthetic archived row cannot hide an older
+  active worker. The acceptance transaction's final guard must recheck current-list absence, connectivity and pending
+  interactions without RPC or database reads.
+
+- An Outbox-owned wake always waits in the relay queue, so the drain's recheck routes every one of them (#19003). The
+  recheck sends a signal of a ledger with no assignment source to its recorded supervisor, while dispatch sends it to
+  main, so the wake left main's queue for a side conversation. Compare a queued relay with the conversation dispatch
+  chose before moving it, and only for Outbox-owned relays: sending every such queued signal to main broke the
+  supervisor-timeout escalation and legacy side drains (#19050). A restart test can hide the misroute: a restored
+  digest that fires while the manager starts delivers first, and the test's own signal is then dropped as already told.
+
 - A terminal PR can leave the poll set at the same commit that records its new state (#18464). Save its previous state and wait evidence with that commit so a restart can still enqueue the wake. Treat the relay queue as proof of transport admission. A matching recipient transcript acknowledges the delivery.
 - A recovery reservation survives only when its delivery identity is stored before the node call (#18464). Reuse that identity after a crash and check the recipient's receipt before spending an attempt. In both owner and planned handoffs, commit the context snapshot while the predecessor still runs. Inject a PostgreSQL write failure at that boundary and verify that the stop never goes out.
 
@@ -90,6 +120,8 @@
 
 - Prove a reported PR's ownership before asking its repository provider (#9725). A provider-specific address is eligible when a successful native creation record names that exact plain URL; an unstructured CLI URL is not equivalent proof. Recheck the original address's report turn and active Agent after asynchronous resolution, even when the provider canonicalizes an alias. Share only provider metadata across pending reports, never their authorization.
 - A reply can name a dependency's merged or deployed PR (#9725). Use the same ownership proof or the task's recorded PR for progress, delivery judgment, and the receipt's PR field. If a reply describes several PRs, its merge or deploy words cannot establish the task PR's state. A separate check of the task PR can still establish delivery.
+- On admission retries, reserve a compatible destination before changing placement (#20989). Use the previous refusal and the current one to detect sustained resource pressure. Key the supervision notice to the saved queue episode so fluctuating readings and restarts cannot repeat it.
+- Keep a scheduler block from an otherwise compatible admission alternative until the ranked search ends (#21057). If no alternative can take the task, use the scheduler enforcer to return its coded refusal and write one audit entry. A temporary admission refusal would queue the task and lose the scheduler reason.
 - Deterministic task admission must use saved repository links, not advisory duplicate hints (#9725). Check the original title, goal and prompt before clipping, and recheck waiting cards before Start. Read associations without importing legacy metadata; a store failure is not proof that no match exists. A distinct-work override must identify every conflicting to-do and preserve its reason in the brief. Validate original URLs before discarding query parameters: canonicalization must not hide credentials from the repository parser or echo them in an error.
 - Saving an Agent's PR association is only half the feedback path (#9725). Inbox routing must read the same saved links, not only the legacy current PR or transcript preview, and its repository-scope check must retain that exact association. Import explicit work artifacts only for the session's current open task and a turn at or after its Agent link; reuse report receipts so retries cannot resurrect links the user removed. A final closeout's PR artifacts outrank incidental background links in the reply.
 - Inbox handoffs may continue an existing Agent without making a plan (#9725). Apply the same persisted-source inference to `agent_send` and `task_scope`; refuse ambiguity before sending or logging scope. Record the task backlink and Agent chain link, not the coding Agent as the item's processing conversation, and preserve the task's original Inbox source. After delivery or a queued receipt, save the association with a fresh bounded context independent of the send deadline and caller cancellation. Report a real association-save failure as partial success so it cannot cause a blind duplicate send.
@@ -630,6 +662,10 @@ blocked and again after the queue removal is durable. A pending card gets a fres
 wake against the current route before looking for an earlier send in the transcript, so the previous route's retry
 timer cannot delay the fresh wake.
 
+For the explicit handoff without a supervised to-do (#20059), check the current reviewer and release the route in
+one operation. Retire the wake for that route generation. A late delivery or retry may still refer to the old route
+after the owner can answer, so recheck it before registering another wake.
+
 ## One `todos` event per write, and nothing that copies every finished task on a timer (#5995)
 
 Every `{"type":"todos"}` makes every app read the whole `GET /api/v1/todos` (about 1 MB at ~500 to-dos), and one step of
@@ -1018,6 +1054,11 @@ side effects, commit the rows and their related records in PostgreSQL, then publ
 A split retry uses the existing child identities, and a merge's source closes only after its target's changes.
 Auto-seen checks both the completion and reopen timestamps. A reopen clears the previous round's seen and Undo marks.
 
+Lock the owning to-do and its prerequisites in the same ID order for dispatch claims and topology writes.
+Read the gates again after acquiring the locks. The read that selected the lock targets can still reflect the
+previous edge epoch while a reopen is committing. Keep the upstream ID when it is deleted so the wait can still be
+released explicitly. Check both active waits and previously settled waits after deletion, cancellation or a failed start.
+
 ## Reserve a conversation for replacement in the same step as the check that nothing goes in (#7315)
 
 The background supervisor is replaced when its rounds outgrow it, and the first version checked that no queued message
@@ -1280,6 +1321,17 @@ which its failure logs promise never to show (#7337), and its two tests went red
 shared by every purpose has to keep the strictest of their rules: an HTTP failure is logged as its status and the
 gateway's error code (`ai.LogReason`), and a code that is not a short identifier is left out too.
 
+## A busy pause is seconds: a request someone waits for sits it out (#20110)
+
+Clicking Translate answered 502 with the gate's raw "busy, retry in 5 seconds" text, worded by every client as its
+generic "try again later". A busy answer holds the connection for five seconds the first time (`ai/limit.go`), and
+an account shared with the Inbox's background work reaches its concurrency limit several times a day, so a person ran
+into a pause they would hardly have noticed. Background work is right to take a `PausedError` as "not now" and move
+on; a request someone is waiting for is not: the translate routes sit out a busy pause of up to ten seconds inside the
+request's deadline and send once more (`translateWaitingOut`), and a pause that remains is 429 `model_busy` with
+`Retry-After`, which the web's button waits out once more on its own. A used-up quota is never waited for
+(`server/internal/assistant/translate_busy_test.go`).
+
 ## A status read for a handover is not a routing fact (#18782)
 
 `sideConversationStatus` says a side conversation is "gone" when the machine's session list is complete and does
@@ -1296,3 +1348,27 @@ catches what a focused set cannot.
 One of the eight was the fixture gap of "A node's own session rows never carry the assistant mark" above: its side
 conversations had no `Cwd`, so the manager's own device layer read them as listed but not assistant conversations,
 which the hold rightly waits on. Give such sessions `fleetMachine.assistantCwd`.
+
+## Workspace paths are local to a computer (#20990)
+
+Compare paths together with their computer. A destination with the same absolute path can hold a separate
+checkout. Ask the original Node to attest its checkout and require every prior use to be stopped and released.
+Compare the attested head's revision when reserving the destination so a newer use blocks replacement. Keep
+the original checkout and operation available.
+
+- Failed-start events and the stuck watch describe the same incident (#21175). Share their initial wake in the
+  durable ledger and keep its escalation backstop. Recheck supervisor handling and replacement starts at delivery,
+  rather than waiting for the next watch pass to invalidate queued signals. A handled failed attempt is history.
+- Dispatch background notes can include a whole release checklist (#21175). A shared review reference there is not
+  evidence of shared functional scope: ground the existing-task quote in its title or goal. A `distinct_from`
+  declaration explains separation; its presence alone must not manufacture a duplicate match.
+
+## A section needs a way out that its rows can use (#20161)
+
+The canonical state table (#18506) put a delivery awaiting acknowledgement in Needs you. The acknowledgement is the
+seen receipt, and the clients offer it only in Just finished: Got it on the row, or opening the to-do. In Needs you a
+delivery had neither, and no time limit moved it, so accepted work the owner had not opened stayed there for days.
+The web then left it out of its attention count (#20264), and the badge stopped matching the section. A delivery now
+reads as closed and unseen (`spec/fixtures/todo-view/README.md`, `closed_unseen`): Just finished for its first 24
+hours, then Done. Before a state goes into a section, check that every client offers the action that moves it out
+there, or that time moves it out.

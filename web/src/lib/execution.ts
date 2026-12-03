@@ -5,9 +5,12 @@
 import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { api, ApiError, enc } from "./api";
+import { executionProviderId } from "./execution-id";
 import { modelName } from "./launcher-models";
+import type { LauncherHealthRecord } from "./machine-alerts";
 import type { PanelProvider } from "./model-panel";
 import type { ModelPick, Session } from "./types";
+export { EXECUTION_PROVIDER_PREFIX, executionProviderId, isExecutionProviderId, parseExecutionProviderId } from "./execution-id";
 
 // ── wire types (server/internal/proto/execspec.go) ───────────────────────────
 
@@ -73,6 +76,23 @@ export interface ChannelQuota {
   provider: string;
 }
 
+export type ChannelExtensionMode = "live" | "detached";
+export type ChannelExtensionHealthState = "live" | "cached_degraded";
+
+export interface ChannelExtensionSource {
+  extension_id: string;
+  contribution_id: string;
+  mode: ChannelExtensionMode;
+  snapshot_version?: string;
+  snapshot_hash?: string;
+  snapshot_etag?: string;
+  last_synced_at?: string;
+  health_state?: ChannelExtensionHealthState;
+  degraded_reason?: string;
+  degraded_since?: string;
+  last_error?: string;
+}
+
 export interface ChannelSupply {
   name: string;
   display_name?: string;
@@ -85,6 +105,7 @@ export interface ChannelSupply {
   models?: ChannelModel[];
   model_policy?: ModelPolicy;
   quota?: ChannelQuota;
+  extension_source?: ChannelExtensionSource;
   rev?: string;
 }
 
@@ -142,6 +163,7 @@ export interface ChannelConfig {
   models?: ChannelModel[];
   model_policy?: ModelPolicy;
   quota?: ChannelQuota;
+  extension_source?: ChannelExtensionSource;
   replace_launchers?: string[];
   rev?: string;
   updated?: string;
@@ -165,6 +187,60 @@ export interface LastGoodSpec {
   spec: ExecutionSpec;
   machine: string;
   at: string;
+}
+
+export type DiscoveredSourceKind = "runtime_socket" | "shell_path" | "desktop_app";
+
+export interface DiscoveredOptInEntry {
+  key?: string;
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  updated_at?: string;
+}
+
+export interface DiscoveredToolView {
+  key: string;
+  machine: string;
+  machine_name?: string;
+  online: boolean;
+  launcher: string;
+  display_name?: string;
+  agent?: string;
+  source: string;
+  source_kind: DiscoveredSourceKind;
+  enabled: boolean;
+  hidden?: boolean;
+  auto_grandfathered?: boolean;
+  reason?: string;
+  references?: string[];
+  updated_at?: string;
+}
+
+export interface DiscoveredMachineView {
+  machine: string;
+  name?: string;
+  online: boolean;
+  tools: DiscoveredToolView[];
+}
+
+export interface DiscoveredToolsResponse {
+  ok?: boolean;
+  version: number;
+  tools: DiscoveredToolView[];
+  machines: DiscoveredMachineView[];
+  entries: DiscoveredOptInEntry[];
+}
+
+export interface DiscoveredOptInUpdate {
+  machine: string;
+  source?: string;
+  launcher?: string;
+  enabled: boolean;
+  reason?: string;
 }
 
 /** A ModelPick with the two dimensions the hub takes besides the launcher (#17368). */
@@ -248,6 +324,43 @@ export function clearExecutionCatalogCache(): void {
 export const refreshExecutionChannelModels = (name: string, revision?: number) =>
   api<unknown>(`/execution/channels/${enc(name)}/refresh-models`, { method: "POST", json: revision !== undefined ? { revision } : {} });
 
+export const syncExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; changed?: boolean; health_state?: ChannelExtensionHealthState; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/sync-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+export const detachExecutionChannelExtension = (name: string, revision?: number) => {
+  clearExecutionCatalogCache();
+  return api<{ ok: boolean; revision: number; channel?: ChannelConfig }>(
+    `/execution/channels/${enc(name)}/detach-extension`,
+    { method: "POST", json: revision !== undefined ? { revision } : {} },
+  );
+};
+
+/** GET /execution/health (?machine=&channel=&state=): channel × computer health records. */
+export const executionHealth = (params?: { machine?: string; channel?: string; state?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  if (params?.state) query.state = params.state;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health", Object.keys(query).length ? { query } : {});
+};
+
+/** POST /execution/health/check (?machine=&channel=): trigger an immediate channel × computer health probe. */
+export const checkExecutionHealth = (params?: { machine?: string; channel?: string }) => {
+  const query: Record<string, string> = {};
+  if (params?.machine) query.machine = params.machine;
+  if (params?.channel) query.channel = params.channel;
+  return api<{ records?: LauncherHealthRecord[] }>("/execution/health/check", {
+    method: "POST",
+    timeout: 180_000,
+    ...(Object.keys(query).length ? { query } : {}),
+  });
+};
+
 export const executionChannels = () => api<ChannelCatalogView>("/execution/channels");
 
 /** PUT /execution/channels/{name}; `revision`: the catalog's revision the change was made on (409 when it moved). */
@@ -271,6 +384,18 @@ export const deleteExecutionChannel = (name: string, revision?: number) => {
 export const rollbackExecutionChannels = (revision?: number) => {
   clearExecutionCatalogCache();
   return api<{ ok: boolean; revision: number }>("/execution/channels/rollback", { method: "POST", json: revision !== undefined ? { revision } : {} });
+};
+
+/** GET /execution/discovered: auto-scanned external local tools per computer and their opt-in state. */
+export const executionDiscovered = (machine?: string) =>
+  api<DiscoveredToolsResponse>("/execution/discovered", machine ? { query: { machine } } : {});
+
+/** PUT /execution/discovered: toggle one or more discovered external tools and refresh the execution catalog. */
+export const saveExecutionDiscovered = (
+  payload: DiscoveredOptInUpdate | { updates: DiscoveredOptInUpdate[] } | { enabled: DiscoveredOptInEntry[] },
+) => {
+  clearExecutionCatalogCache();
+  return api<DiscoveredToolsResponse>("/execution/discovered", { method: "PUT", json: payload });
 };
 
 const conversationPath = (s: Pick<Session, "session_id">) => `/assistant/conversations/${enc(s.session_id)}/model`;
@@ -368,19 +493,76 @@ export function channelOptions(catalog: ExecutionCatalog | null | undefined, mac
 export const channelAllowsModelID = (channel: ChannelSupply | undefined): boolean =>
   !!channel && (channel.model_policy?.mode ?? (channel.models?.length ? "fixed" : "passthrough")) === "passthrough";
 
+const EDGE_TIER_RANK: Record<EdgeTier, number> = { native: 0, bridged_stable: 1, bridged_experimental: 2 };
+
+/** Resolves a passthrough catalog model's compatibility tier for `(channel, runtime)`:
+ *  prefers the hub-authoritative `catalog.verdicts` when present (dropping models where every verdict is blocked and
+ *  reading `v.tier` directly from the hub), and falls back to matching declared `model.edges` against the runtime's
+ *  protocols only when `catalog.verdicts` has no entry for that model. */
+function passthroughModelTier(
+  catalog: ExecutionCatalog,
+  channel: ChannelSupply,
+  runtime: string,
+  model: ChannelModel,
+): EdgeTier | null | undefined {
+  const verdicts = (catalog.verdicts ?? []).filter(
+    (v) => v.spec.channel === channel.name && v.spec.runtime === runtime && v.spec.model === model.canonical,
+  );
+  if (verdicts.length > 0) {
+    const runnable = verdicts.filter((v) => v.level !== "blocked");
+    if (runnable.length === 0) return null;
+    let best: EdgeTier | undefined;
+    for (const v of runnable) {
+      if (!v.tier) continue;
+      if (!best || EDGE_TIER_RANK[v.tier] < EDGE_TIER_RANK[best]) best = v.tier;
+    }
+    return best;
+  }
+  const protocols = catalog.runtimes.find((r) => r.runtime === runtime)?.protocols ?? [];
+  if (!model.edges?.length || !protocols.length) return undefined;
+  let best: ChannelEdge | undefined;
+  for (const e of model.edges) {
+    if (!protocols.includes(e.protocol)) continue;
+    if (
+      !best ||
+      EDGE_TIER_RANK[e.tier] < EDGE_TIER_RANK[best.tier] ||
+      (EDGE_TIER_RANK[e.tier] === EDGE_TIER_RANK[best.tier] &&
+        protocols.indexOf(e.protocol) < protocols.indexOf(best.protocol))
+    ) {
+      best = e;
+    }
+  }
+  return best ? best.tier : null;
+}
+
 /** Passthrough routes stay directly selectable even after discovery returns recommendations.
  * IDs identify picker rows only; submissions carry explicit dimensions, never these IDs as launchers. */
 export function passthroughModelProviders(catalog: ExecutionCatalog | null | undefined, machine?: string): PanelProvider[] {
+  if (!catalog) return [];
   return channelOptions(catalog, machine, undefined).filter((c) => c.kind === "managed" && channelAllowsModelID(c)).flatMap((c) =>
-    (c.runtimes ?? []).map((runtime): PanelProvider => ({
-      id: `execution:${encodeURIComponent(c.name)}:${encodeURIComponent(runtime)}`,
-      name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
-      engine: runtime,
-      runtime,
-      channel: c.name,
-      typable: true,
-      models: (c.models ?? []).map((m) => ({ id: m.canonical, name: modelLabel(catalog, m.canonical), efforts: m.efforts ?? [], ...(m.default_effort ? { defaultEffort: m.default_effort } : {}) })),
-    })),
+    (c.runtimes ?? []).map((runtime): PanelProvider => {
+      const models = (c.models ?? []).flatMap((m) => {
+        const tier = passthroughModelTier(catalog, c, runtime, m);
+        if (tier === null) return [];
+        const bridged = tier === "bridged_stable" || tier === "bridged_experimental" ? tier : undefined;
+        return [{
+          id: m.canonical,
+          name: modelLabel(catalog, m.canonical),
+          efforts: m.efforts ?? [],
+          ...(m.default_effort ? { defaultEffort: m.default_effort } : {}),
+          ...(bridged ? { edgeTier: bridged } : {}),
+        }];
+      });
+      return {
+        id: executionProviderId(c.name, runtime),
+        name: `${channelLabel(catalog, c.name)} · ${runtimeLabel(runtime)}`,
+        engine: runtime,
+        runtime,
+        channel: c.name,
+        typable: true,
+        models,
+      };
+    }),
   );
 }
 

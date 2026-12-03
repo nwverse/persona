@@ -46,6 +46,8 @@ type SessionCapabilities struct {
 	Fork              bool `json:"fork,omitempty"`
 	// AnswerQuestions permits asynchronous question replies without granting permission approvals.
 	AnswerQuestions bool `json:"answer_questions,omitempty"`
+	// EditInPlace explicitly advertises in-place message editing with collapsed read-only history branches (#18238).
+	EditInPlace bool `json:"edit_in_place,omitempty"`
 	// Close is independent of terminal access. Absent on older nodes, where clients retain terminal-only closing.
 	Close *bool `json:"close,omitempty"`
 	// Rename permits session.rename's title without a terminal (a runtime's session, #6294). Absent on older nodes,
@@ -66,6 +68,8 @@ type SessionCapabilities struct {
 	RewindCode *bool `json:"rewind_code,omitempty"`
 	// Takeover is advertised for eligible local, read-only Codex CLI and idle unowned Codex App threads.
 	Takeover *CodexTakeover `json:"takeover,omitempty"`
+	// ClaudeTakeover is the opt-in for the signed-in device's Claude takeover route. Older peers omit it.
+	ClaudeTakeover *ClaudeTakeover `json:"claude_takeover,omitempty"`
 }
 
 type CodexTakeover struct {

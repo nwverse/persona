@@ -11,7 +11,7 @@ vi.hoisted(() => {
 });
 import { setToken } from "../../lib/api";
 import { childCardKey } from "../../lib/child-cards";
-import { closePanel, getPanel } from "../../lib/panel";
+import { closePanel, getPanel, ReadOnlyFileContext } from "../../lib/panel";
 import { emptyTaskIndex } from "../../lib/tasks";
 import { reset, upsertSession } from "../../lib/store";
 import type { Item, Session } from "../../lib/types";
@@ -89,7 +89,7 @@ describe("ChildSessionCard: the two lines", () => {
     upsertSession(kid({ state: "unread", status: "idle" }));
     const h = html();
     expect(h).toContain("已完成");
-    expect(h).toContain(">1m 5s<");
+    expect(h).toContain(">1 分 5 秒<");
     expect(h).not.toContain("已运行");
   });
 
@@ -121,7 +121,7 @@ describe("ChildSessionCard: the two lines", () => {
     expect(childModelChip({ effort: "low" })).toBe("Low");
     expect(childModelChip({ model: "", effort: "turbo" })).toBe("");
     expect(childMeta(kid({ model: undefined, effort: undefined, started_at: undefined }), false)).toEqual({});
-    expect(childMeta(kid({ state: "idle", status: "idle" }), true)).toEqual({ harness: "Codex", model: "GPT-5.5 · High", took: "1m 5s" });
+    expect(childMeta(kid({ state: "idle", status: "idle" }), true)).toEqual({ harness: "Codex", model: "GPT-5.5 · High", took: "1 分 5 秒" });
     expect(childMeta(kid(), true)).toEqual({ harness: "Codex", model: "GPT-5.5 · High", since: T0 });
   });
 
@@ -229,5 +229,22 @@ describe("ChildSessionCard: opened in place", () => {
     act(() => btn!.click());
     expect(getPanel()).toEqual({ kind: "subagent", mid: "box", sid: "remote-kid", parentMid: "mac", parentSid: "p", from: "card" });
     closePanel();
+  });
+
+  it("hides View full in the read-only archive, where no writer chat panel exists", async () => {
+    upsertSession(kid());
+    act(() =>
+      root.render(
+        <ReadOnlyFileContext.Provider value={true}>
+          <ChatContext.Provider value={ctx()}>
+            <ChildSessionCard mid="m" sid="kid" scope="t:" />
+          </ChatContext.Provider>
+        </ReadOnlyFileContext.Provider>,
+      ),
+    );
+    act(() => head().click());
+    await flush();
+    expect(host.querySelector("[data-subagent-details]")).not.toBeNull();
+    expect(host.querySelector("[data-subagent-view-full]")).toBeNull();
   });
 });

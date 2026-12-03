@@ -92,12 +92,20 @@ See [External source bindings](../protocol/protocol.md#external-source-bindings)
 
 The Inbox forwarding option is saved as `inbox.todo_forward.enabled` in Assistant settings. Persona first matches a
 connector's exact object link to a registered task link, then to a task's current wait. A comment on a pull request
-or a change from another connector can reach the matched Agent while the task is parked. The next Agent turn ends
-the park. If the Agent has stopped or delivery fails, the matched task's supervisor gets the event. If neither
-delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
+or a change from another connector reaches the supervisor for verification while the matched task is parked.
+It does not restart the worker or end parking. Active work may receive relevant updates directly; a stopped Agent
+or failed delivery falls back to the supervisor. If neither delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
 
 After exact links, forwarding can also use a recent outbound message from a task's Agent in the same Lark chat.
 This follows the chat reply relay setting, mutes, and owner takeover. The Inbox's existing task judge comes last.
+For an explicit external wait, a notification's title or body can supply the same exact object URL when its
+connector metadata does not. A still-parked task's matching event goes to the supervisor with the original untrusted
+evidence; it does not restart the worker, end parking, or count as approval. Existing freshness, ambiguity,
+visibility, self-message and delivery-receipt guards still apply. Bare numbers without a provider/object identity
+are insufficient. Chat background history cannot supply a new event link; only the newest source messages qualify.
+A cached older mail body is not reused for a newer mailbox event. A connector must publish the relevant event into the Inbox before matching can occur; source
+filtering is separate from task routing.
+
 With forwarding enabled, a high-confidence match requires evidence from the task and a quote from the Inbox item.
 A lower-confidence match remains visible as a related task. The judgement belongs to that version of the event.
 
@@ -480,6 +488,36 @@ replies to my comments, and mentions of me in posts or comments. Likes and new f
 - App: Moments icon and label (Mentions for mentions of me, also in the Mentions filter). Opening shows post and comments (`LarkMomentsPostView`, `pushed`).
   DEBUG: `-openInboxItem <id>` opens an item for detail screenshots; mock includes `moment:mp1:mn1`.
 
+### Synthetic review conflicts
+
+The existing task review-status sweep also detects conflicts that the code host does not publish as notifications.
+For an owned open review attached to an open task, it adds an action item carrying the canonical review URL, head
+commit and the target branch tip observed by the host. The target tip is evidence for investigating the conflict;
+it does not identify a single causative commit. GitHub supplies these observations first. Other code hosts can
+implement the optional `reviewFactsHost` observation contract; state-only readers never invent ownership or conflicts.
+
+Each review URL and head has a durable notification receipt. Repeated polls, target-branch advances, restarts and
+re-observing a resolved head do not emit the same conflict again. A new head may emit its own conflict. Unknown
+ownership, missing commits, closed tasks and reference-only or removed delivery links do not emit events. Failed
+Inbox writes roll back and remain retryable through the existing durable review observation claim.
+
+These items use the existing Inbox task-link forwarding, visibility, mute and delivery receipts. Forwarding remains
+opt-in. While it owns a conflict wake, the older direct PR-event path does not send a second wake for that observation.
+No automation schedule or new delivery channel is added.
+
+Synthetic ingestion completes the same scoped-source admission step as an ordinary collection before persisting
+the item. Otherwise a captured event stays pending admission and is excluded from legacy forwarding. The item lives
+in the `inbox_items` database table, with its own review-conflict thread; it does not append a GitHub chat transcript
+under the knowledge-base data directory. A synthesized-event log proves ingestion, not delivery to an Agent.
+
+The scoped round starts before applying the synthetic connector activity. The hub has already tiered this action,
+so an extension-provided forge must admit it immediately instead of holding it in the plugin triage batch. Otherwise
+discarding that batch can leave no stored item even though the notification's head receipt was recorded.
+
+The sweep's minute tick does not refresh every PR every minute: the existing `deployRecheck` freshness window is
+ten minutes for both linked delivery discovery and PR observations. A live deduplication check must include fresh
+observations after that window, rather than infer repeated provider reads from several minute ticks.
+
 ## Connector: GitHub (2026-11-02)
 
 Connector activity needing me (`docs/plans/plan-connectors.md`) also enters the Inbox. A connector implements `connector.Inbox`, returning candidates (`InboxThing`, one per thread),
@@ -844,7 +882,7 @@ bound to that item (`handling` on the item; chat source `inbox`, `origin_ref` = 
 - **Concurrency, timeout, and 24-hour eligibility** keep existing settings. `inbox.agent.concurrency` (default 1) limits automatic admissions: existing `looking` chats count in `startInboxAgents`' running total, and queued new chats use the remaining slots. Scheduled follow-up checks, Agent-stopped wakes, and chat-connector replied/read wakes share this capacity. In one pass, conversations already `looking` plus admitted programmatic wakes cannot exceed the limit; every admitted wake counts immediately, including one that just woke its chat. Excess programmatic wakes remain pending for a later pass and are admitted in arrival order without losing or duplicating chain entries, handling state, or notification content. Wakes from a user's instruction, rejection, confirmation (including after handoff), or direct reply, and from new messages from the other party, bypass these slots and retain their existing behavior. A disabled AI twin still suppresses these programmatic wakes.
   Outside turns that restore an earlier `waiting` state described under "Following up", no suggestion after `timeout_minutes` (default 15), or a turn ending without one (after the first minute, chat no longer running), means failure: `handling.state = failed`, return to Needs you,
   no suggestion, and a `failed` chain entry. A waiting-backed turn ending with only a recap, timing out, or ending without a draft instead returns to `waiting`, filling a missing `check_at` with the default 24 hours, without counting a failure. Waiting on a sub-chat (`agent`) times out after four times that duration unless the sub-chat is known to be unsettled; an unreachable node has the same bounded timeout, not an indefinite wait.
-- **Retry failed handling.** On the web, **Try again** asks the item's manager to continue. `POST /api/v1/inbox/{id}/retry` records the request and the previous failure reason before waking the processing conversation. If that conversation is gone or was never created, its replacement receives the recap and handling chain. A linked Agent that is still working stays linked and keeps running. When it settles, its current stop report goes to the processing conversation, even if the chain already recorded the stop. If the node reports the Agent missing, processing resumes from the saved context. A concurrent retry sees the new state and does not start a second turn.
+- **Retry failed handling.** On the web, iPhone and iPad (#19152), **Try again** asks the item's manager to continue. `POST /api/v1/inbox/{id}/retry` records the request and the previous failure reason before waking the processing conversation. If that conversation is gone or was never created, its replacement receives the recap and handling chain. A linked Agent that is still working stays linked and keeps running. When it settles, its current stop report goes to the processing conversation, even if the chain already recorded the stop. If the node reports the Agent missing, processing resumes from the saved context. A concurrent retry sees the new state and does not start a second turn.
 - **Prompt and server policy** (`prompts/inbox/agent.md`, `assistant/inbox_policy.go`, `node/inbox_policy.go`): bound event ID, item content and source; on continuation, recap, chain, and intervening messages. Read-only investigation may run directly. Work that changes code or runs tests is submitted as an `agent` suggestion, not started directly.
   Direct sends (`lark_send` / `mail_send` / `agent_send`, every connector `Actions` tool), delegation (`agent_start`, `conversation_send`, task scheduling), and user interruptions through `ask_user` / `notify_user` are denied by the manager with an error directing the model to `inbox_suggest`. Connector `ReadTools`, the documented phone read-only catalog, read-only assistant investigation tools, `kb_update`, and `inbox_suggest` remain available; unknown tools fail closed.
   With no AI-twin-specific override, handling chats start in non-bypass `default` mode. An explicit `inbox.agent` permission override can select another supported mode; a caller cannot supply one, and clearing the override restores `default`. The manager writes this choice to the separate manager-only `inbox_permission_mode` field on starts, later sends and `assistant.model` answers, never trusting the caller-controlled `permission_mode` for this decision. A new node honors only that dedicated field: an older manager's missing field, Plan and unknown values stay in `default`, while an older node ignores the field and keeps its previous default clamp. A live process keeps its current mode; a stopped process reads the latest choice when it resumes. The manager passes `origin: inbox` and an explicit `origin_known: true` decision to the node before the first model call and again on every later `assistant.send`, `session.send` or `session.send_once` (including `deliverNotes` and the hub's send-once forwarding). Only that manager field attests an ordinary empty origin: a successful empty `assistant.model` response, an older manager's send, an older hub's answer, a missing origin-book entry before backfill and a manager origin-store read failure all leave a pre-upgrade record unknown. A successfully read current guest registration is the separate explicit-ordinary exception to a missing origin-book entry because guests do not share the assistant's origin book. The node records both fields in the existing `node_model` settings JSON, so `state.load` restores them before node-owned background-task recovery. For a pre-upgrade record without that decision, the node takes the manager's re-attestation from `assistant.model` before recovery or cold compaction; if an explicit decision is unavailable, it keeps lost tasks for the next connection and refuses the cold start rather than treating the record as ordinary and starting ordinary tools. The same boundary covers direct `assistant.send` and `session.send` continuations from an older manager, and model-error recovery or impossible-usage resend before they restart an old process. A known ordinary record retains the older-hub recovery and compaction fallback. The node repeats origin on MCP calls, including calls made by a native child Agent in the same process. Claude's explicit `mcp__persona` allowlist lets read-only investigation and `inbox_suggest` run without a permission prompt; Plan mode is rejected when saving the AI-twin setting and falls back to `default` for legacy records because it rejects MCP calls before consulting that allowlist. The Inbox-only built-in `Read` allow covers local files outside the working directory except the credential deny list below; `WebFetch`, `WebSearch`, `Bash`, `Write`, and `Edit` receive no bare allow and retain their normal permission flow. Inbox Claude processes omit the built-in cross-Agent `SendMessage` tool, which does not traverse the MCP origin guard, and never adopt a warm process started with the ordinary tool list; ordinary conversations keep `SendMessage` and warm-spare adoption. Process replacement compares the Inbox/ordinary tool-policy class, so changing between ordinary origin labels does not restart an identical process or reject its warm spare. Codex likewise accepts Persona's own MCP calls without asking. The manager/node origin policy, not the launcher's permission mode, is the outbound boundary. Owner-confirmed replies, Agents and to-dos execute through the separate internal `runTool` path, not the model-call guard.
@@ -894,7 +932,8 @@ conversation the item was handed to ("Item actions", Hand to AI), rejecting othe
 - A recap-only call with neither `kind` nor `follow` creates no suggestion. When the matter was already waiting on the other side or its Agent is still working, ending the turn with only that update returns `handling.state` to `waiting` or `agent`, respectively.
 - `title` names the matter (one line, clipped to 40 characters) and `summary` says where it stands and who is waited on for what (one line, clipped to 80); either may accompany a suggestion or a recap-only call. A non-blank accepted value sets `title_by=assistant`; blank values leave the item unchanged. Only chat events (a grouped event or a built-in chat) accept `title`, and only when they have no mail, document or company-feed block; a grouped event may still carry its connector block. Connector threads (including PRs / issues and iMessage), mail, documents and company-feed posts keep their own title: the tool ignores `title`, says why, and still writes `summary`.
 - A semantically new submission increments `suggestion.version` and invalidates the old suggestion; an equivalent waiting reply reuses it ("Reply-suggestion recovery" above). Producing a suggestion sets `handling.state = done`. Chain records "Manager suggests a reply / an Agent / advice awaiting your decision" (`handling`, linked to the handling chat); conclusions record `concluded`.
-- A mail reply suggestion also keeps its exact reply target internally (not in the listed suggestion). Opening mail marks it seen, and a later collection can consequently reduce a thread to an older unread UID; confirmation checks the bound target under the collection lock and returns `409 mail_reply_target_changed` instead of answering that different mail (#5471). A pre-upgrade mail suggestion has no bound target and is refused the same way rather than guessed; non-mail suggestions keep their legacy confirmation path. An FYI conclusion likewise remains open when its mail is read elsewhere: the item becomes `read`, but only **Got it** files it.
+- A mail reply suggestion keeps its exact reply target internally. Opening mail marks it seen, and a later collection can reduce a thread to an older unread UID. Confirmation checks the bound target under the collection lock and returns `409 mail_reply_target_changed` if the target changed (#5471). The same check refuses a pre-upgrade mail suggestion whose target is unknown. An FYI conclusion remains open when its mail is read elsewhere. The item becomes `read` and only **Got it** files it.
+- A non-mail reply suggestion is bound to the source position and reply destination it answered. The listed suggestion has optional `target_stale: true` when that binding no longer matches the item. It still carries the original text and version for review. The binding itself stays private. Confirmation rechecks it at send time (#19564).
 - Old `inbox_draft` (reply only) remains supported, equivalent to `kind: reply`, for chats started before the tool list changed.
 - `item` (an item id) is needed from a conversation the item was handed to (`assistant/inbox_handoff.go`); from the item's own handling chat it changes nothing. A tool error refuses an unknown item,
   one not handed to this conversation (only a conversation in its `handoffs` may write back) and one the user already filed ("answer in the chat instead"; a filed item is not reopened);
@@ -921,6 +960,8 @@ conversation the item was handed to ("Item actions", Hand to AI), rejecting othe
 - Responses: `200` item; `409 {"code":"suggestion_stale","error":"建议已更新","item":{…}}` ("Suggestion updated": version is no longer current or no suggestion exists; App shows the notice and redraws from the returned item,
   including the second tap on the same suggestion); `409 inbox_item_done`; `409 mail_reply_target_changed` (the message the reply suggestion answered is no longer the item's target; nothing was sent); `409 handoff_target_unavailable` (a `handoff` suggestion's target was archived, deleted or became ineligible before confirmation; nothing was sent); `400`; `403`: reply-only devices (Watch) may confirm only replies / conclusions, as text (no Agent creation, handoff, handback, rejection, instructions, document-status changes, or `/agent …` sends;
   hub allows the route for Watch, while the manager checks the actual suggestion); `502 assistant_in_doubt` (as `/reply`: it may already have sent; another confirmation cannot bypass the attempt outcome); a send that did not go out answers its reason ("Send failures": `409 inbox_cannot_reply`, `429 inbox_send_rate_limited`, `502`/`503 inbox_*`, `delivered: "none"`); other 502 errors.
+- `409 reply_target_changed` reports a non-mail target conflict before dispatch. It includes the current `item`, `delivered: "none"` and `retryable: false`. A still-current draft remains available for review and needs a fresh suggestion before it can be sent. Pending and unknown delivery receipts retain their existing meaning.
+- On the web, an outdated draft stays readable in Inbox, including edits already open when the conflict arrives. **Review new messages** opens its source, **Redraft** reads the current item and asks Persona for a new suggestion, and **Ignore draft** rejects the old one. The conversation card opens the same Inbox item for recovery.
 - **Direct reply**: `POST /api/v1/inbox/{id}/reply` without a card keeps an item with a processing conversation open in `waiting` with the default 24-hour follow, records `sent` then `waiting` (`via=user`), clears any remaining suggestion and its old-App draft mirror, and queues `NoteSent` without waking that conversation. Without a processing conversation it still files as replied; new messages arriving while the send is out keep the existing kept-open behavior. This mode does not change old-App card sends or replies confirmed in a handed-off conversation.
 - **Execution failure**: a confirmed reply retains its versioned attempt and the safe retry/unknown state above; it stays Needs you. Agent-start and other non-reply failures keep `handling.state = failed` without a suggestion and the existing `failed` chain entry.
 - **Persona's own sends are not your replies**: after Persona sends a reply, the next Lark-plugin round reports the chat's latest message as yours (`done: replied`). While the item awaits the other person's response and no new messages arrived (`last` unchanged),
@@ -1259,6 +1300,27 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
 
 ## Item actions (`Persona/Views/Inbox/InboxActions.swift`)
 
+- **What an item offers is the manager's** (#19151): every listed item carries `can_reply` and `can_draft`, its suggestion
+  `actions`, and the item's page `handoff` (presets and eligible destinations). The rules are `server/internal/assistant/inboxoffer` (a
+  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox_offers.go`; the wire shapes are
+  `schema/wire/inbox-offers.schema.json` and the shared cases `spec/fixtures/inbox-offers`. Fields are in
+  `docs/protocol/protocol.md` ("Item offers"). Decisions where the clients disagreed:
+  - Draft reply follows the iPhone's rule, the stricter one: answerable (a connector's thread only when its connector takes
+    replies), open and without a suggested reply waiting; the web offered it on done items and beside a waiting reply.
+    The manager adds the visibility quarantine and a reply-policy classification made for what the item holds now. A
+    mail's reply while the hub's mail module is off stays the clients' module rule (`module.mail`), as for every mail
+    surface: the manager does not see the hub's module switches.
+  - A hand-off suggestion's words can be edited (the web did, the iPhone did not): confirming sends the words to the
+    target conversation, and the confirm route takes edited `text` for it. Every card also offers `instruct`.
+  - Presets: one wording per language. English is both clients' asks with sentence-case titles (the hub's titles are in
+    sentence case, `docs/design/DESIGN_SYSTEM.md`). Simplified Chinese takes the iPhone's asks: shorter and as a person
+    would type them, where the web's 请…。 read as formal; Japanese takes the web's asks in the polite form, the neutral
+    register for Japanese product copy, where the iPhone's plain form read as casual. Titles are the iPhone's.
+  - Targets: the iPhone's rule (live, taking messages, on a computer that is online), not the web's (which did not check
+    that the Agent takes messages), bounded to the three that changed last plus a count; the web showed eight. They ride
+    on the item's page, which a hand-off starts from, rather than the list, which is not read again when an Agent
+    changes.
+
 - **AI Draft Reply**: `POST /api/v1/inbox/{id}/draft {instruction}`. The manager uses the Draft reply model in the user's voice (Lark short and conversational; mail matches the incoming language and formality). With nothing the hub can call directly for it (only launchers such as Claude Code default, no Direct API provider or keyed Messages launcher) it answers `503 model_unavailable`, localized and naming Settings › Model providers and Model configuration; the web shows where to set one up instead of a bare HTTP error. Other failures stay `502`.
   The draft knows "About me" as the user last edited it in the app (else `assistant.notes` of the manager's config; #5769).
 - **Extension context** (#5771): extensions with an `inbox_context` contribution add a short block (1 KB each) to both the triage and the
@@ -1311,6 +1373,12 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   Targets: **Persona (main chat)**, the default (#1194, every client): the item's own manager's main conversation (another manager's item goes to that manager's,
   found by asking it; with none yet, the message starts it), which then opens; **Persona (new chat)** starts a new conversation with the item's manager (iOS / Mac switch to the
   Persona tab); an Agent (latest 8) receives it in its session (navigate there). Only live, writable Agents on online computers are offered. The web, iOS, Mac and Android leave the item open by default for every target after the message arrives.
+  **Existing Persona conversations** (#20431, web) come from the item's manager. The bar menu and dialog show up to two
+  conversation choices and keep the rest under **More conversations…**. The bar uses its Undo window, and the dialog
+  sends on confirmation. Both keep the same outbox entry through uncertain delivery, record the conversation for
+  write-back, and offer **View** on the result without leaving the Inbox. A remembered conversation is selected while
+  it is offered, including in overflow. If it becomes unavailable, the picker explains the fallback to Main chat.
+  Web remembers destinations per source and manager.
   Apple sends an Agent hand-off as one pending outbox message: a wait for the connection keeps the same message and operation id through the outbox's retries, not a new send; the item is filed only at the terminal sent state, and a refusal keeps the sheet open with its reason (#1846). The filing intent and whether it was initiated are restored with the outbox, so delivery after an app relaunch still files the item once.
   On iPhone, iPad and the Mac, after a new chat or Agent (including New Agent) accepts the hand-off, the client records the session with `POST /api/v1/inbox/{id}/handoff` and body `{session: {machine_id, session_id}, kind: "conversation" | "agent", title, client_id}`, with no `text`. This only records and links the session; it sends no second message. A new chat uses the item's title; an Agent uses its session title when listed, with the item's title as the fallback. The main chat's original request already records itself and is not repeated. Any record failure, including an older hub's 400 / 404 / 405, is ignored without changing the successful hand-off or its UI.
   For this record-only form, the manager requires both session ids and `kind` `agent` or `conversation`, and rejects `text`. It appends the same `handoffs` receipt (the latest five; idempotent by `client_id`, otherwise derived from the item, session and kind) and one chain entry per kind and session: `agent` or `handling`, linked to that session with `via: user` and manager-written localized text (the title clipped to 40 characters, generic without one). It changes no processing state, files nothing and wakes no conversation. The recorded conversation can write back with `inbox_suggest` `item`; only `agent` entries participate in Agent-stopped reporting.

@@ -127,14 +127,15 @@ type Machine struct {
 	kick      chan struct{}
 	// deploying: the manager is sending this machine the hub's node build (deploy.go); deployErr: why the last try
 	// failed. deployRun ties each waiter to one run's outcome, including one the card does not retain.
-	deploying     bool
-	deployErr     string
-	deployPhase   string
-	deploySource  string
-	deployVersion string
-	deployRun     *deployRun
-	deployWatch   *nodeDeployWatch
-	updateHandoff bool // grace expired while waiting for idle: no new headless turns until the update settles
+	deploying            bool
+	deployErr            string
+	deployFailedInstance proto.NodeInstanceID
+	deployPhase          string
+	deploySource         string
+	deployVersion        string
+	deployRun            *deployRun
+	deployWatch          *nodeDeployWatch
+	updateHandoff        bool // grace expired while waiting for idle: no new headless turns until the update settles
 	// via is how the connection runs (local | ssh | tailcat | link | service | hub), path how tailcat's packets go.
 	via, path                  string
 	directFailed, switchedBack time.Time
@@ -326,7 +327,8 @@ func (m *Machine) snapshot() proto.Machine {
 	if m.online {
 		incompatible = compatOf(m.info).Incompatible
 	}
-	if m.online && version != "" && m.info.Version == version {
+	sameFailedInstance := m.deployFailedInstance != "" && m.info.Instance.Valid() && m.info.Instance.ID == m.deployFailedInstance
+	if m.online && version != "" && m.info.Version == version && !sameFailedInstance {
 		deployErr = ""
 	}
 	var updateManagedBy proto.UpdateManagedBy
@@ -608,6 +610,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		default:
 		}
 	}
+	reconnecting := m.expectedReload()
 	if p == nil && ctx.Err() == nil && (m.waitWarm(ctx) || m.waitFirst(ctx)) {
 		m.mu.Lock()
 		p, info, ready = m.peer, m.info, m.sessionsReady
@@ -830,9 +833,15 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		}
 	}
 	if ctx.Err() != nil {
+		if reconnecting && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return reconnectingNotSent(ctx.Err())
+		}
 		return rpc.NotSent(ctx.Err()) // waited for the connection or the resident handover: nothing went out
 	}
 	if p == nil {
+		if m.expectedReload() {
+			return fmt.Errorf("%s: %w", m.name(), apierr.ErrReconnecting)
+		}
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	}
 	if err := secretEnvRefusal(ctx, info, method, params); err != nil { // against the node it has, never one on its way
@@ -889,7 +898,11 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
 	}
-	return p.Call(ctx, method, params, out)
+	err := p.Call(ctx, method, params, out)
+	if err != nil && errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, context.Canceled) && (p.Lost() || m.expectedReload()) {
+		return reconnectingNotSent(err)
+	}
+	return err
 }
 
 // taskExecutionParams selects the protocol before the first send to the connected node.

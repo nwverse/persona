@@ -3,6 +3,7 @@ package larksync
 import (
 	"context"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -170,6 +171,23 @@ func (r *run) driveFile(ctx context.Context, w *driveWalk, f apiFile, mod int64)
 	})
 }
 
+// apiWikiSpace is one entry of GET /open-apis/wiki/v2/spaces.
+type apiWikiSpace struct {
+	SpaceID    string `json:"space_id"`
+	Name       string `json:"name"`
+	SpaceType  string `json:"space_type"`
+	Visibility string `json:"visibility"`
+}
+
+// skipWikiSpace reports whether sp is a team wiki space whose full-tree and incremental walks should be skipped.
+// Only personal wiki spaces ("person", "personal", "my_library", and legacy responses omitting space_type) are walked.
+// Team spaces — whether visibility is "public", "private", or omitted — are skipped so org-wide handbooks and team
+// wikis do not flood the knowledge base or exhaust the run budget; individual team wiki pages still enter via document
+// search (readDocSearch) when the owner opens/edits them or on demand via explicit links (links_queue / get_node).
+func skipWikiSpace(sp apiWikiSpace) bool {
+	return strings.EqualFold(strings.TrimSpace(sp.SpaceType), "team")
+}
+
 // apiNode is one node of GET /open-apis/wiki/v2/spaces/{space_id}/nodes.
 type apiNode struct {
 	NodeToken   string `json:"node_token"`
@@ -191,18 +209,22 @@ type wikiWalk struct {
 	over   bool
 }
 
-// readWiki walks every wiki space the owner can read, one resource per space ("wiki:<space_id>"), and reads every
-// node's document edited since the space's cursor (less an hour). A node's document is the same content as the
-// document it wraps: it is keyed by its obj_token and known by its node token too (an alias).
+// readWiki walks every personal wiki space the owner can read (skipping all team spaces where space_type is "team",
+// whether public or private, including any team space with a pre-existing cursor), one resource per space
+// ("wiki:<space_id>"), and reads every node's document edited since the space's cursor (less an hour). A node's
+// document is the same content as the document it wraps: it is keyed by its obj_token and known by its node token too
+// (an alias).
 func (r *run) readWiki(ctx context.Context) error {
 	var spaces []string
 	tok := ""
 	for range wikiSpacesPages {
+		if r.overBudget() {
+			r.partial = true
+			return nil
+		}
 		var data struct {
 			page
-			Items []struct {
-				SpaceID string `json:"space_id"`
-			} `json:"items"`
+			Items []apiWikiSpace `json:"items"`
 		}
 		q := map[string]string{"page_size": "50"}
 		if tok != "" {
@@ -212,15 +234,26 @@ func (r *run) readWiki(ctx context.Context) error {
 			return r.settle(ctx, larksyncwire.ResWiki, err)
 		}
 		for _, sp := range data.Items {
-			if sp.SpaceID != "" {
-				spaces = append(spaces, sp.SpaceID)
+			if sp.SpaceID == "" || skipWikiSpace(sp) {
+				continue
 			}
+			spaces = append(spaces, sp.SpaceID)
 		}
 		if !data.HasMore || data.PageToken == "" {
 			break
 		}
 		tok = data.PageToken
 	}
+	// Walk spaces that have not completed a full walk yet first, then oldest-cursor spaces first (stable on ties),
+	// so partial runs rotate across every personal space instead of re-walking the first spaces on every run.
+	sort.SliceStable(spaces, func(i, j int) bool {
+		ri, rj := larksyncwire.ResWiki+":"+spaces[i], larksyncwire.ResWiki+":"+spaces[j]
+		fi, fj := r.cursors[ri+fullSuffix] != "", r.cursors[rj+fullSuffix] != ""
+		if fi != fj {
+			return !fi
+		}
+		return parseUnix(r.cursors[ri]) < parseUnix(r.cursors[rj])
+	})
 	for _, space := range spaces {
 		if r.overBudget() {
 			r.partial = true

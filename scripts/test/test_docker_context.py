@@ -52,13 +52,18 @@ def web_outside_paths():
     return paths
 
 
-def stage_copies(name):
-    """The repo paths `COPY <path> /src/<path>` brings into the Dockerfile stage `name`."""
-    stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text())
+def stage_text(name):
+    """The Dockerfile stage `name`, from after its FROM up to the next FROM, with continued lines joined."""
+    stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text().replace("\\\n", " "))
     stage = next((s for s in stages if re.match(r"\S+(?: \S+)* AS " + name + r"\n", s)), None)
     if stage is None:
         raise AssertionError("the Dockerfile has no stage " + name)
-    return re.findall(r"(?m)^COPY (\S+) /src/(\S+)$", stage)
+    return stage
+
+
+def stage_copies(name):
+    """The repo paths `COPY <path> /src/<path>` brings into the Dockerfile stage `name`."""
+    return re.findall(r"(?m)^COPY (\S+) /src/(\S+)$", stage_text(name))
 
 
 def covered(path, prefixes):
@@ -90,6 +95,27 @@ class DockerContextTests(unittest.TestCase):
 
     def test_web_imports_from_outside_web_reach_the_web_stage(self):
         self.assert_reaches(web_outside_paths(), "web")
+
+    def test_build_limits_are_optional_build_args(self):
+        """Builds on small machines pass these with --build-arg instead of patching the Dockerfile; each is empty by
+        default (an empty value is the same as unset to Go and Node) and reaches the stage's environment."""
+        for stage, names in (("go-toolchain", ("GOFLAGS", "GOMAXPROCS", "GOMEMLIMIT")),
+                             ("web", ("NODE_OPTIONS", "UV_THREADPOOL_SIZE"))):
+            text = stage_text(stage)
+            for name in names:
+                with self.subTest(stage=stage, arg=name):
+                    self.assertRegex(text, r"(?m)^ARG " + name + r"=$")
+                    self.assertRegex(text, r"(?m)^ENV .*\b" + name + r"=\$\{" + name + r"\}")
+        self.assertRegex((ROOT / "Dockerfile").read_text(), r"(?m)^FROM go-toolchain AS build$")
+
+    def test_dockerfile_bundles_persona_node_with_version_sidecar(self):
+        """Images built without UPDATE_URL bundle persona-node alongside personad with matching .version sidecars."""
+        build = stage_text("build")
+        self.assertIn("./cmd/persona-node", build)
+        self.assertIn("persona-node-${os}-${arch}${ext}.version", build)
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        self.assertIn("/opt/persona/nodes/persona-node-linux-$TARGETARCH", dockerfile)
+        self.assertIn("/opt/persona/nodes/persona-node-linux-$TARGETARCH.version", dockerfile)
 
 
 if __name__ == "__main__":

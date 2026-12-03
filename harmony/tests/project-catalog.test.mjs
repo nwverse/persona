@@ -1,3 +1,4 @@
+import { WorkingPeerOrder } from '../entry/src/main/ets/core/WorkingPeerOrder.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
@@ -20,10 +21,34 @@ registerHooks({
   }
 });
 const { ProjectAgent, ProjectCatalog, ProjectWorktree, ProjectBrowserState, projectDirectory } = await import('../entry/src/main/ets/models/ProjectCatalog.ets');
-const { projectOutline, projectHosts, projectSearchAgents, worktreeSpaceCards } = await import('../entry/src/main/ets/models/ProjectOutline.ets');
+const { expandProjectSessions, ProjectLine, projectOutline, projectHosts, projectSearchAgents, worktreeSpaceCards } = await import('../entry/src/main/ets/models/ProjectOutline.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { SessionSpace, sessionSpace, worktreeForSessionSpace } = await import('../entry/src/main/ets/models/SessionSpace.ets');
 const { AgentSessionInfo,agentHeaderWords,sessionInfoPath } = await import('../entry/src/main/ets/models/AgentSessionInfo.ets');
+
+test('repository families expand only beneath a visible parent and keep stable child row identities', () => {
+  const agent = id => {
+    const data = { session_id: id, machine_id: 'sample', title: id };
+    return new ProjectAgent(ResourceRow.from(data, 'session'), data);
+  };
+  const parent = agent('parent'), child = agent('child'), other = agent('other');
+  const project = {}, tree = {};
+  const outline = () => [parent, other].map(row => {
+    const line = new ProjectLine('session', row.row.key(), project, 2, tree, row);
+    line.first = line.last = true;
+    return line;
+  });
+  const base = outline();
+  const opened = expandProjectSessions(base, row => row === parent ? [child] : []);
+  assert.deepEqual(opened.map(line => line.agent.row.id), ['parent', 'child', 'other']);
+  assert.equal(opened[1].tree, tree);
+  assert.equal(opened[1].level, 3);
+  assert.equal(opened[1].key, 'session/' + child.row.key());
+  assert.deepEqual(opened.map(line => line.last), [false, true, true]);
+  assert.equal(base[0].last, true, 'opening cannot change the cached parent used after collapse');
+  assert.equal(opened[2], base[1], 'unaffected rows preserve identity');
+  assert.deepEqual(expandProjectSessions(base, () => []), base);
+});
 
 test('legacy sessions keep their native brand mark without inventing a runtime or overriding an explicit provider', () => {
   for (const [fields, mark, runtime] of [
@@ -778,6 +803,26 @@ test('one mounted tab header keeps its arrow, spoken action and handler in sync 
   assert.match(builder,/rotate\(\{angle:this\.tabOpen\(key\)/);
 });
 
+test('Agent repositories retain running order after their worktree sorts by new activity', () => {
+  const catalog = new ProjectCatalog();
+  const machine = row('machine',{id:'m',name:'Machine',online:true});
+  const model = {scope:()=>'home',directoryMachines:[machine]};
+  const working = (id, minute) => session(id,{state:'working',status:'working',cwd:'/project',
+    updated_at:'2026-11-15T10:'+minute+':00Z',last_activity:'2026-11-15T10:'+minute+':00Z'});
+  let prior;
+  const listed = rows => {
+    const order = new WorkingPeerOrder('scope',prior);
+    const projects=catalog.agentDirectory(model,rows,true,'',()=>true,order,()=>20);
+    prior=order;
+    const agents=projects.flatMap(p=>p.trees).flatMap(t=>t.agents.map(a=>a.row.id));
+    const sessions=projects.flatMap(p=>p.trees).flatMap(t=>t.sessions.map(s=>s.id));
+    assert.deepEqual(agents,sessions);
+    return agents;
+  };
+  assert.deepEqual(listed([working('one','02'),working('two','01')]),['one','two']);
+  assert.deepEqual(listed([working('new','09'),working('two','08'),working('one','02')]),['one','two','new']);
+});
+
 test('Agents uses only its admitted inventory and exposes registered workspaces of known, admitted owners', () => {
   const parent=workspace('main',{is_main:true}), child=workspace('feature',{parent_source_id:'main'}),
     idle=workspace('demo',{title:'Demo release',source:'paseo',pinned_at:'2026-02-02T09:00:00Z'}),
@@ -905,7 +950,7 @@ test('the repository tree keeps matching workspace paths with no sessions and pr
 test('active project search follows the same fixed navigation field and separate scalable filter controls as compact Agents', () => {
   const source=readFileSync(new URL('../entry/src/main/ets/components/ProjectsPage.ets',import.meta.url),'utf8');
   const search=source.split('@Builder searchAndFilter()')[1].split('@Builder projectMenu(')[0];
-  assert.match(search,/\.height\(this\.compact \? 44 :/);
+  assert.match(search,/\.constraintSize\(\{minHeight:this\.compact \? 44 :/);
   assert.match(search,/\.margin\(this\.compact \? 0 :/);
   assert.match(search,/Row\(\{space:this\.searchMode \? 11 : 8\}\)/);
   assert.match(search,/\.width\(44\)\.height\(44\).*\n[^\n]*\.accessibilityText\(tr\('cancel'\)\)/);
@@ -938,4 +983,33 @@ test('the compact project quick bar opens the real grouping menu and restores a 
   assert.deepEqual(calls,[true,'observe','restore']);assert.equal(page.quick,'unread');
   assert.deepEqual([catalog.browser.query,catalog.browser.searchGrouping,catalog.browser.machine],['','machine','owner-scoped']);
   catalog.browser.clear();assert.deepEqual([catalog.browser.searchActive,catalog.browser.searchQuick,catalog.browser.searchGrouping,catalog.browser.machine],[false,'','','']);
+});
+
+test('worktrees pinned in Orca come first in the server pin order, their repository ahead of an older hub pin time (#19323)', () => {
+  const trip = { project_id: 'trip', project_name: 'Trip' };
+  const projects = projectDirectory([workspace('plain', trip), workspace('second', { ...trip, pin_order: 2 }),
+    workspace('main', { ...trip, is_main: true }), workspace('first', { ...trip, pin_order: 1 }), workspace('zero', { ...trip, pin_order: 0 }),
+    workspace('legacy', { source: 'paseo', project_id: 'notes', project_name: 'Notes', pinned_at: '2026-02-02T09:00:00Z' })], [], [machine]);
+  assert.deepEqual(projects.map(p => p.title), ['Trip', 'Notes']);
+  assert.deepEqual(projects[0].roots.map(t => t.sourceId), ['first', 'second', 'main', 'plain', 'zero']);
+  assert.deepEqual(projects[0].roots.map(t => t.pinnedAt > 0), [true, true, false, false, false]);
+  assert.ok(projects[1].roots[0].pinnedAt > 0);
+});
+
+test('split-pane width drives outline density and worktree headers outrank subordinate agent titles', () => {
+  const source = readFileSync(new URL('../entry/src/main/ets/components/ProjectsPage.ets', import.meta.url), 'utf8');
+  const methods = source.slice(source.indexOf('  private narrowOutline()'), source.indexOf('  private treeInset('));
+  const environment = { windowWidthPx: 2200, fontScale: 1 };
+  const Page = new Function('nativeEnvironment', 'PhoneStyle', 'return ' + stripTypeScriptTypes('class Page {' + methods + '}'))(environment, { page: 16 });
+  const page = new Page();
+  page.getUIContext = () => ({ px2vp: px => px / 3, vp2px: vp => vp * 3 });
+  page.paneWidthVp = 240;
+  assert.equal(page.narrowOutline(), true);
+  page.paneWidthVp = 340;
+  assert.equal(page.narrowOutline(), false);
+  assert.ok(page.spaceCardScale() >= 0.88 && page.spaceCardScale() < 1);
+  const treeBlock = source.slice(source.indexOf('  @Builder treeLine('), source.indexOf('  @Builder subsidiaryLine('));
+  assert.match(treeBlock, /Tokens\.typeSize\('secondary'/);
+  assert.match(treeBlock, /\.fontWeight\(FontWeight\.Medium\)/);
+  assert.match(source, /AgentDirectoryRowContent\(\{[\s\S]*subordinate:\s*true/);
 });

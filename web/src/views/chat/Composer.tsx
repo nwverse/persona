@@ -22,7 +22,7 @@ import { useComposition } from "../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "./composer-grow";
 import { INPUT_MAX } from "./dock";
 import { imageLimitsFor, pictureRoom } from "../../lib/image-limits";
-import { filesBusy, readyFiles, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
+import { filesBusy, getComposerFiles, readyFiles, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
 import { fromDraftImage, getComposerImages, moveComposerImages, setComposerImages, takeComposerImages, useComposerImages, type Attachment } from "../../lib/composer-images";
 import { activateComposer, addContext, getContexts, newContext, registerComposer, removeContext, useContexts, withContexts, type ContextRef, type ComposerHandle } from "../../lib/links";
 import { addQuote, getQuotes, onDraftEvent, parseQuotes, removeQuote, replaceNeedsConfirm, restoreQuotes, sendDraft, setQuotes, splitQuotes, storeDraft, useQuotes, withQuoteBlock, type CommentImagePicker, type DraftEvent, type DraftImage } from "../../lib/drafts";
@@ -52,7 +52,7 @@ import type { PlanMode } from "./PermissionPicker";
 import { useSendHistory } from "./useSendHistory";
 import { permissionsCommand, PERMISSIONS_COMMAND, requestPermissionPicker } from "../../lib/permissions-command";
 import { hasSlashSkillQuery, openPickerCommand, rankCommands } from "../../lib/composer-commands";
-import { escapeCancelsEdit, escapeCountsForEdit, upStartsEdit, type EditLastBox } from "../../lib/edit-last-key";
+import { escapeCountsForEdit, upStartsEdit, type EditLastBox } from "../../lib/edit-last-key";
 import { t } from "../../i18n";
 import type { ComposerAction } from "../../core/module-host";
 
@@ -87,15 +87,6 @@ export interface Outgoing {
   edit?: { clearDraft: string };
 }
 
-/** The box is editing the last message (#4503; ChatView.editLastMessage). */
-export interface EditingLast {
-  /** Runs before the edit is sent: the rewind to before the old message. False: it did not happen, the edit stays.
-   *  `clearDraft`: the old prompt the send asks the node to clear from Claude's box (#4605). */
-  commit: () => Promise<boolean | { clearDraft: string }>;
-  /** The edit was cancelled, or the box moved on to other words. */
-  cancel: () => void;
-}
-
 interface PastedBlock {
   id: string;
   text: string;
@@ -104,7 +95,9 @@ interface PastedBlock {
 interface ConfirmState {
   word: string;
   message: string;
-  onConfirm: () => void;
+  text: string;
+  draftKey: string;
+  draft: InlineDocument;
 }
 
 const PASTE_CHIP_CHARS = 800;
@@ -153,7 +146,6 @@ export const Composer = memo(function Composer({
   onStop,
   onSendNow,
   onEditLastMessage,
-  editingLast,
   loadingDraft,
   stopping,
   autoFocus,
@@ -169,6 +161,7 @@ export const Composer = memo(function Composer({
   blocked,
   action,
   top,
+  stopInBar,
 }: {
   draftKey: string;
   commentImagesRef?: Ref<CommentImagePicker | null>;
@@ -193,11 +186,9 @@ export const Composer = memo(function Composer({
   /** Ctrl/⌘+Enter while the agent works or waits: after the message is queued, hands the queue over now (the queue panel's
    *  Send now). Absent where the agent cannot take messages now; Ctrl/⌘+Enter then queues as Enter does. */
   onSendNow?: () => void | Promise<void>;
-  /** Starts editing the last Claude prompt in this box (↑ in it while empty, Esc twice; #4503, #2945). */
+  /** Starts editing the last editable message in place (↑ in an empty box, Esc twice; #4503, #2945, #18238). */
   onEditLastMessage?: () => void;
-  /** Set while the box edits the last message: a bar says so, Esc or × cancels, and a send rewinds first. */
-  editingLast?: EditingLast;
-  /** A rewind is fetching the draft: keep receiving draft events but prevent typing or sending until it finishes. */
+  /** An in-place edit or rewind is running: prevent typing or sending until it finishes. */
   loadingDraft?: boolean;
   /** A stop is on its way: the button shows it and takes no more presses. */
   stopping?: boolean;
@@ -229,8 +220,11 @@ export const Composer = memo(function Composer({
   /** A module's action (core/module-host.ts `composer.trailingAction`, ChatView useComposerAction): a primary one takes
    *  the send button's place, round, with an empty box and an idle agent; otherwise it is a plain icon before send / stop. */
   action?: ComposerAction;
-  /** First in the card, flush with its top and edges, a hairline under it: the chat's queued messages (QueuePanel.tsx,
-   *  cindy's pending queue, #5327). Keep it the same object while nothing in it changes, as `footer`. */
+  /** The running status bar above shows its own Interrupt (Esc), on a screen wide enough for it (`sm`, 640 px): the box
+   *  then draws no stop of its own (the owner, 2026-12-02), and a narrow screen keeps it, its only stop. */
+  stopInBar?: boolean;
+  /** A tab on the card's top edge, narrower than the card: the chat's queued messages (QueuePanel.tsx, cindy's pending
+   *  queue, #5327; a tab since 2026-12-02). Keep it the same object while nothing in it changes, as `footer`. */
   top?: React.ReactNode;
 }) {
   // Deferred saves and failed sends still belong to this account and conversation after unmount.
@@ -258,6 +252,11 @@ export const Composer = memo(function Composer({
   const filesReady = files.some((f) => f.file);
   const [pastedBlocks, setPastedBlocks] = useState<PastedBlock[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+  const pendingConfirmation = useRef<ConfirmState | null>(null);
+  const closeConfirmation = useCallback(() => {
+    pendingConfirmation.current = null;
+    setConfirmState(null);
+  }, []);
   const [dismissed, setDismissed] = useState(false);
   const [active, setActive] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -266,7 +265,9 @@ export const Composer = memo(function Composer({
   // the + panel (#5324): open while its search box has the keys
   const [plusOpen, setPlusOpen] = useState(false);
   const panel = useRef<ComposerPanelHandle>(null);
-  const [imagePreview, setImagePreview] = useState<{ id: string; closing?: boolean } | null>(null);
+  // `dock`: the composer's height where it sits, read before the stage lifts it (and the expanded box grows): the
+  // placeholder keeps exactly that room, so the chat above neither jumps when the stage opens nor when it goes
+  const [imagePreview, setImagePreview] = useState<{ id: string; closing?: boolean; dock?: number } | null>(null);
   const imageExpanded = Boolean(imagePreview && !imagePreview.closing);
   const dockSlot = useRef<HTMLDivElement>(null);
   const stageHandle = useRef<ComposerImageStageHandle | null>(null);
@@ -286,15 +287,14 @@ export const Composer = memo(function Composer({
   // an input method's composition (CJK): its Enter picks a candidate, and "/" or "@" typed in it opens no menu yet
   const ime = useComposition();
   const lastEscape = useRef<number | null>(null);
-  // the edit now, for the draft events' and the send's closures
-  const editNow = useRef(editingLast);
-  editNow.current = editingLast;
   useEffect(() => { lastEscape.current = null; }, [draftKey, working, disabled, onEditLastMessage]);
   const box = useRef<HTMLDivElement>(null);
   // The box grows to six lines, then scrolls; the dock's CSS cap protects exceptionally short viewports.
   // Cache only the measured height cap and overflow, shared by both widths; phones also offer Expand.
   const [dictating, setDictating] = useState(false);
   const compact = useMedia(COMPACT_COMPOSER);
+  // the status bar's Interrupt shows from `sm` up (RunningStatusBar)
+  const wideForBarStop = useMedia("(min-width: 640px)");
   const [grow, setGrow] = useState({ cap: 0, over: false });
   const [expanded, setExpanded] = useState(false);
   // the caret to put back in the box when the full editor closes
@@ -355,7 +355,7 @@ export const Composer = memo(function Composer({
     preloadComposerOverlay();
     setExpanded(false);
     if (stageHandle.current && imageExpanded) stageHandle.current.select(id);
-    else setImagePreview({ id });
+    else setImagePreview({ id, dock: box.current?.offsetHeight || undefined });
   };
   const removeAttachment = (id: string) => {
     if (!canWriteDraft()) return;
@@ -395,6 +395,7 @@ export const Composer = memo(function Composer({
     if (editingPrompt) return;
     const from = shownKey.current;
     shownKey.current = draftKey;
+    if (from !== draftKey) closeConfirmation();
     if (carryDraft && from !== draftKey && (doc.length || getComposerImages(from).length)) {
       // the same conversation re-addressed: what is being typed stays, saved under its new key only
       storeDraft(draftKey, skillDraft(getContexts(from), writeInlineDraft(doc)));
@@ -406,15 +407,15 @@ export const Composer = memo(function Composer({
     setPlusOpen(false);
     setImagePreview(null);
     setPastedBlocks([]);
-    // not on a touch screen alone: there the focus brings the keyboard up over the conversation just opened. Nor when
-    // the person already went to another field or a dialog by then.
-    if (!autoFocus || !hasFinePointer()) return;
+    // not on a touch screen alone or in headset spatial mode: there autoFocus ambushes the user with a floating virtual
+    // keyboard over the conversation just opened. Nor when the person already went to another field or a dialog by then.
+    if (!autoFocus || !hasFinePointer() || document.documentElement.classList.contains("is-spatial")) return;
     const timer = setTimeout(() => {
       const el = input.current;
       if (el && !focusTaken(document.activeElement, el.element)) el.focus({ preventScroll: true });
     }, 0);
     return () => clearTimeout(timer);
-  }, [draftKey, autoFocus]);
+  }, [draftKey, autoFocus, closeConfirmation]);
 
   // "Quote" / "Edit" / a queued message pulled back / an edited picture, from the chat (lib/drafts.ts)
   const draftNow = useRef(doc);
@@ -448,10 +449,7 @@ export const Composer = memo(function Composer({
         requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
         return;
       }
-      // other words in place of an edit's (Edit as new, a rewind's message): no longer an edit
-      const startsEdit = e.type === "replace" && Boolean(e.edit);
-      if (e.type === "replace" && !startsEdit) editNow.current?.cancel();
-      // "Edit" a message sent with files: they go back to their tiles (#8361), the words to the input
+      // "Edit as new" a message sent with files: they go back to their tiles (#8361), the words to the input
       const sentFiles = e.type === "replace" ? splitFileTags(e.text) : null;
       const overflow = sentFiles ? restoreFiles(draftKey, sentFiles.files) : [];
       // "Edit" a message sent with a quote: the quote goes back to the bar, the words to the input
@@ -477,7 +475,6 @@ export const Composer = memo(function Composer({
           label: t("chat-composer.undo"),
           run: () => {
             if (!canWriteDraft()) return;
-            if (startsEdit) editNow.current?.cancel();
             setQuotes(draftKey, kept.quotes);
             const previous = restoreSkills(skillDraft(kept.skills, kept.text));
             // the box went away or shows another conversation: the words go back to this one's stored draft
@@ -523,7 +520,6 @@ export const Composer = memo(function Composer({
         if (request === lastReplace) applyEvent(e);
       }, () => {
         if (request !== lastReplace || !canWriteDraft()) return;
-        if (e.edit) editNow.current?.cancel();
         toast(t("chat-composer.reference_load_failed"), "error");
       });
     });
@@ -653,46 +649,17 @@ export const Composer = memo(function Composer({
 
   const trackCaret = ([from, to]: InlineSelection) => setCaret(from === to ? from : -1);
 
-  // Editing the last message (#4503): the words the box got when it began, so an untouched edit counts as the history
-  // entry shown (↑ goes on to older messages, ↓ back to an empty box); each of those ends the edit, its quotes with it.
   const historyDraft = useMemo(() => skillDraft(contexts, writeInlineDraft(doc)), [contexts, doc]);
-  const editStart = useRef<string | null>(null);
-  if (!editingLast) editStart.current = null;
-  else if (editStart.current === null) editStart.current = historyDraft;
-  const leaveEdit = () => {
-    if (!editNow.current) return;
-    setQuotes(draftKey, []);
-    editNow.current.cancel();
-  };
   // ↑ / ↓ recall and Ctrl+R search of what was sent (useSendHistory.ts); desktop only
   const history = useSendHistory({
     draftKey,
     draft: historyDraft,
     editorText: draft,
-    setDraft: (text) => {
-      leaveEdit();
-      setDraft(restoreSkills(text));
-    },
+    setDraft: (text) => setDraft(restoreSkills(text)),
     setCaret,
     input,
     disabled: disabled || !!editor,
-    editing: editStart.current,
   });
-  // Esc or × while editing: the box as it was before, empty; nothing was asked of the computer
-  const cancelEdit = () => {
-    const edit = editNow.current;
-    if (!edit) return;
-    setDraft([]);
-    draftNow.current = [];
-    unsaved.current = null;
-    storeDraft(draftKey, "");
-    setQuotes(draftKey, []);
-    getContexts(draftKey).forEach((r) => removeContext(draftKey, r.id));
-    setComposerImages(draftKey, []);
-    setImagePreview(null);
-    edit.cancel();
-    requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-  };
   // what ↑ and Esc Esc may start an edit from (lib/edit-last-key.ts); the page's dialogs are looked up only for those keys
   const editBox = (): EditLastBox => ({
     offered: Boolean(onEditLastMessage),
@@ -836,7 +803,7 @@ export const Composer = memo(function Composer({
   // Claude's suggested next message (iOS SuggestionPill): while the box is empty and the agent waits for a message
   // (not working, not on a card); a tap fills it
   // in, "Send now" sends it as it is (the node drops it once the agent works again)
-  const pill = suggestion && suggestion !== sentPill && !editingLast && !blocked && !draft && !pastedBlocks.length && !atts.length && !contexts.length && !quote && !working && !needsYou && !disabled ? suggestion : null;
+  const pill = suggestion && suggestion !== sentPill && !blocked && !draft && !pastedBlocks.length && !atts.length && !contexts.length && !quote && !working && !needsYou && !disabled ? suggestion : null;
   const fillSuggestion = (text: string) => {
     setDraft([text]);
     setDismissed(true);
@@ -851,11 +818,12 @@ export const Composer = memo(function Composer({
   const typed = Boolean(draft.trim() || pastedBlocks.length || atts.length || files.length || contexts.length || quote);
   // the round button is Stop while the agent works and nothing is typed; with something typed Send queues it and a
   // second Stop sits left of the action (cindy's mainSlotIsStop / showSecondaryStop)
-  const showStop = working && !typed && onStop;
-  const secondStop = Boolean(working && typed && onStop && !blocked);
+  const barStops = Boolean(stopInBar) && wideForBarStop;
+  const showStop = working && !typed && onStop && !barStops;
+  const secondStop = Boolean(working && typed && onStop && !blocked && !barStops);
   const queues = Boolean(working || needsYou);
   // an empty box and an idle agent: a primary action takes the send button's place (it would be off anyway), as on iOS
-  const roundAction = Boolean(action?.primary) && !canSend && !showStop && !blocked && !disabled;
+  const roundAction = Boolean(action?.primary) && !canSend && !(working && onStop) && !blocked && !disabled;
 
   // `/model` alone opens the model panel (where the agent switches models), `/permissions` alone the permission menu
   // (#6476), from Enter and the send buttons alike. Where the chat has no such picker, the words are sent as typed.
@@ -912,17 +880,6 @@ export const Composer = memo(function Composer({
     }
     // Any message spends the suggestion shown: it stays on the hub until the agent starts (#4644).
     if (suggestion) setSentPill(suggestion);
-    // An edit of the last message: the rewind to before the old one first, the box kept as it is (read-only meanwhile).
-    // Refused or not possible: nothing changed on the computer, and the edit stays in the box (ChatView says why).
-    const edit = editNow.current;
-    let committed: Outgoing["edit"];
-    if (edit) {
-      const done = await edit.commit();
-      if (!done || !canWriteDraft()) return;
-      if (typeof done === "object") committed = done;
-      // the box went away or shows another conversation: the words wait in this one's stored draft
-      if (!mounted.current || keyNow.current !== draftKey) return;
-    }
     // The message shows at once, so the box empties at once too: waiting for the hub to
     // hand it to the agent (seconds when it starts up) left the same words in both places. A send that never went
     // (onSend false) puts them back; one that failed stays in the chat as a failed bubble.
@@ -945,7 +902,7 @@ export const Composer = memo(function Composer({
     // files after the words as <persona-file> tags, the words as typed (with none, a line saying to look at them)
     const said = !fullText.trim() && !images.length && sentFiles.length ? t("chat-composer.see_files") : fullText;
     const body = withFiles(withQuoteBlock(q, said, sent.length), sentFiles);
-    const quoteReply = !edit && q.some((x) => !x.comment);
+    const quoteReply = q.some((x) => !x.comment);
     const leading = [...refs.filter((r) => r.kind !== "skill" || !selected.some((s) => s.kind === "skill" && s.attrs?.ref === r.attrs?.ref)),
       ...selected.filter((r) => r.kind !== "file")];
     // Only scheduled prompts can execute leading file selections. Live chats keep their native @path, with the
@@ -955,7 +912,7 @@ export const Composer = memo(function Composer({
     const ok = await onSend({ text: wire, images,
       ...(commentImages.length || q.some((quote) => quote.comment?.image) ? { restoreCommentDraft: true } : {}),
       ...(now && queues ? { sendNow: true } : {}),
-      ...(quoteReply ? { quoteReply: true } : {}), ...(committed ? { edit: committed } : {}) }).catch((error) => {
+      ...(quoteReply ? { quoteReply: true } : {}) }).catch((error) => {
       settleImages(false);
       throw error;
     });
@@ -988,6 +945,24 @@ export const Composer = memo(function Composer({
     }
   };
 
+  const confirmCommand = (confirmation: ConfirmState) => {
+    if (pendingConfirmation.current !== confirmation) return;
+    closeConfirmation();
+    const { text } = confirmation;
+    if (draftKey !== confirmation.draftKey || draftNow.current !== confirmation.draft || !canWriteDraft()) return;
+    if (working || needsYou || disabled || blocked || loadingDraft || editor || dictating || ime.tracker.current.active) return;
+    if (!commands.some((command) => command.text === text && command.confirm)) return;
+
+    // The send path includes draft materials. Leave them in the box for a separate Send.
+    if (pastedBlocks.length || getComposerFiles(draftKey).length || getComposerImages(draftKey).length ||
+        getContexts(draftKey).length || getQuotes(draftKey).list.length || reading.current || commentReads.size || stageHandle.current) {
+      changeText(text);
+      input.current?.focus({ preventScroll: true });
+      return;
+    }
+    void submit([text]);
+  };
+
   const pick = (c: Command | MentionRow) => {
     if ("kind" in c) {
       setDismissed(true);
@@ -995,23 +970,21 @@ export const Composer = memo(function Composer({
       pickRow(c, { start: 0, end: draft.length, query: "" });
       return;
     }
-    const apply = () => {
-      // `/permissions` opens the permission menu at once; where the chat has no picker it goes in the box as any command
-      if (c.text === PERMISSIONS_COMMAND && requestPermissionPicker(draftKey)) {
-        setDraft([]);
-        setDismissed(true);
-        return;
-      }
-      changeText(c.text);
-      setDismissed(true);
-      input.current?.focus({ preventScroll: true });
-    };
+    setDismissed(true);
     if (c.confirm) {
       preloadComposerOverlay();
-      setConfirmState({ word: c.word, message: c.confirm, onConfirm: apply });
+      const confirmation = { word: c.word, message: c.confirm, text: c.text, draftKey, draft: doc };
+      pendingConfirmation.current = confirmation;
+      setConfirmState(confirmation);
       return;
     }
-    apply();
+    // `/permissions` opens the permission menu at once; where the chat has no picker it goes in the box as any command
+    if (c.text === PERMISSIONS_COMMAND && requestPermissionPicker(draftKey)) {
+      setDraft([]);
+      return;
+    }
+    changeText(c.text);
+    input.current?.focus({ preventScroll: true });
   };
 
   const MentionPanel = mention?.workspaces || mention?.repositories ? AssistantComposerPanel : ComposerPanel;
@@ -1043,7 +1016,7 @@ export const Composer = memo(function Composer({
     <>
       {imagePreview && (
         <>
-          <div ref={dockSlot} aria-hidden="true" data-composer-placeholder="" className="pointer-events-none shrink-0" />
+          <div ref={dockSlot} aria-hidden="true" data-composer-placeholder="" className="pointer-events-none shrink-0" style={{ height: imagePreview.dock }} />
           <Suspense fallback={null}>
             <ComposerOverlay
               imageStage={{
@@ -1100,6 +1073,14 @@ export const Composer = memo(function Composer({
 
       {pill && <Suspense fallback={null}><ComposerOverlay text={pill} onFill={() => fillSuggestion(pill)} onSend={suggestionRisky ? undefined : () => { setSentPill(pill); void submit([pill]); }} /></Suspense>}
 
+      {/* a tab on the card's top edge (the owner, 2026-12-02), its foot tucked under the card's edge: a surface beside
+          the card, so its top corners take the card's radius, and it is one radius narrower on each side, so its sides
+          rise where the card's corners end; nothing drawn yet (its chunk on the way), nothing shown either */}
+      {top && (
+        <div data-composer-top className="relative -mb-1 overflow-hidden border border-b-0 border-line bg-surface/95 pb-1 backdrop-blur-md empty:hidden" style={{ marginInline: "var(--radius-card)", borderRadius: "var(--radius-card) var(--radius-card) 0 0" }}>
+          {top}
+        </div>
+      )}
       <div
         className={cx(
           // a container: what sits in its bottom row (the model pill) takes its width modes from the card's own width
@@ -1109,26 +1090,6 @@ export const Composer = memo(function Composer({
         )}
       >
         {dragging && <Suspense fallback={null}><ComposerOverlay dropHint /></Suspense>}
-        {/* out to the card's border over its padding; nothing drawn yet (its chunk on the way), no gap either */}
-        {top && <div data-composer-top className="-mx-1.5 -mt-1.5 empty:hidden">{top}</div>}
-        {editingLast && (
-          <div role="status" data-testid="composer-editing" className="flex min-w-0 items-center gap-1.5 pt-0.5 pr-0.5 pl-2 text-[11.5px] whitespace-nowrap" style={{ animation: "fade-in 160ms ease-out both" }}>
-            <Icon name="pencil" size={12} stroke={2.2} className="shrink-0 text-accent-ink" />
-            <span className="shrink-0 font-medium text-ink-2">{t("rewind.editing")}</span>
-            {hasFinePointer() && <span className="min-w-0 truncate text-ink-3">{t("rewind.editing_hint")}</span>}
-            <span className="flex-1" />
-            <button
-              type="button"
-              aria-label={t("rewind.cancel_editing")}
-              title={t("rewind.cancel_editing")}
-              disabled={loadingDraft}
-              onClick={cancelEdit}
-              className="touch-hit flex size-6 shrink-0 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2"
-            >
-              <Icon name="x" size={12} stroke={2.4} />
-            </button>
-          </div>
-        )}
         {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
         <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
         {quote && (
@@ -1143,7 +1104,8 @@ export const Composer = memo(function Composer({
           />
         )}
         {(atts.length > 0 || files.length > 0) && (
-          <div data-composer-attachments className="flex flex-wrap items-center gap-2 px-0.5 pt-0.5 empty:hidden">
+          // on the card's 6 px padding, so a tile's control radius (8) is concentric with the card's (14)
+          <div data-composer-attachments className="flex flex-wrap items-center gap-2 empty:hidden">
             <AttachmentTiles
               attachments={atts}
               activeId={imageExpanded ? imagePreview?.id : undefined}
@@ -1155,7 +1117,7 @@ export const Composer = memo(function Composer({
           </div>
         )}
         {pastedBlocks.length > 0 && (
-          <div className="flex flex-col gap-1.5 px-0.5 pt-0.5">
+          <div className="flex flex-col gap-1.5">
             <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
               onRemove={(id) => setPastedBlocks((cur) => cur.filter((block) => block.id !== id))}
               onExpand={(id, text) => {
@@ -1221,6 +1183,27 @@ export const Composer = memo(function Composer({
               if (e.key === "Escape") e.stopPropagation();
               return;
             }
+            // Backspace in an empty box takes its last comment off (the owner, 2026-12-02), as a tag field drops its
+            // last tag. A held key's repeats stop at the typed text, so clearing words never eats a comment, and Undo
+            // puts the comment back where it was
+            if (e.key === "Backspace" && !e.repeat && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !editor && !draft) {
+              const list = getQuotes(draftKey).list;
+              const comments = list.filter((q) => q.comment);
+              const last = comments.at(-1);
+              if (last?.id) {
+                e.preventDefault();
+                const at = list.indexOf(last);
+                removeQuote(draftKey, last.id);
+                toast(t("chat-composer.comment_removed", { n: comments.length }), "ok", {
+                  label: t("chat-composer.undo"),
+                  run: () => {
+                    const now = getQuotes(draftKey).list;
+                    if (!now.some((q) => q.id === last.id)) setQuotes(draftKey, [...now.slice(0, at), last, ...now.slice(at)]);
+                  },
+                });
+                return;
+              }
+            }
             const send = !editor && enterSends(e, hasFinePointer());
             // Mod+Enter sends rather than choosing a slash/@ row; Mod+Alt/Shift falls through to the window unchanged.
             const modEnter = e.ctrlKey || e.metaKey;
@@ -1279,13 +1262,6 @@ export const Composer = memo(function Composer({
                 e.stopPropagation();
                 closeImagePreview();
               }
-              return;
-            }
-            // Esc while editing cancels it; kept from ChatView's interrupt on the window
-            if (escapeCancelsEdit(e, Boolean(editingLast))) {
-              e.preventDefault();
-              e.stopPropagation();
-              cancelEdit();
               return;
             }
             if (e.key === "Escape" && onEditLastMessage && escapeCountsForEdit(e, editBox())) {
@@ -1478,7 +1454,7 @@ export const Composer = memo(function Composer({
       )}
       {confirmState && (
         <Suspense fallback={null}>
-          <ComposerOverlay confirm={confirmState} onClose={() => setConfirmState(null)} />
+          <ComposerOverlay confirm={{ ...confirmState, onConfirm: () => confirmCommand(confirmState) }} onClose={closeConfirmation} />
         </Suspense>
       )}
       </div>

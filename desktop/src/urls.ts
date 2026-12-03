@@ -8,7 +8,9 @@ export interface HubAddress {
 export function parseHubAddress(input: string): HubAddress {
   const trimmed = input.trim();
   if (!trimmed || trimmed.length > 2048 || /[\u0000- \u007f]/.test(trimmed)) throw new Error("Enter the hub's web address.");
-  const withScheme = /^[a-z][a-z\d+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const hasScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)
+    || (/^[a-z][a-z\d+.-]*:/i.test(trimmed) && !/^[a-z][a-z\d.-]*:\d{1,5}(?:[/?#]|$)/i.test(trimmed));
+  const withScheme = hasScheme ? trimmed : `https://${trimmed}`;
   const url = new URL(withScheme);
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("The hub address must use HTTP or HTTPS.");
   if (!url.hostname || url.username || url.password || url.hash) throw new Error("The hub address cannot contain credentials or a fragment.");
@@ -21,11 +23,24 @@ export function parseHubAddress(input: string): HubAddress {
 export function inHub(hub: HubAddress, candidate: string | URL): boolean {
   let url: URL;
   try { url = typeof candidate === "string" ? new URL(candidate) : candidate; } catch { return false; }
-  return url.origin === hub.url.origin && url.pathname.startsWith(hub.url.pathname);
+  if (url.username || url.password || url.origin !== hub.url.origin) return false;
+  return url.pathname.startsWith(hub.url.pathname)
+    || (hub.prefix !== "" && url.pathname === hub.prefix.slice(0, -1));
 }
 
-/** Only the hub's main document may request microphone or camera access. */
-export function hubMediaPermission(hub: HubAddress | undefined, mainFrame: boolean, requestingURL: string | undefined): boolean {
+// display-capture: the page's screen share (display-capture.ts, #21411), the hub's top document only
+const HUB_MAIN_FRAME_PERMISSIONS = new Set(["media", "local-fonts", "display-capture"]);
+
+/** Hub session permissions: notifications resolve for the web preference (OS notifications come from Electron),
+ *  while device and local font access belong strictly to the configured hub's main document. */
+export function allowHubPermission(
+  hub: HubAddress | undefined,
+  permission: string,
+  mainFrame: boolean,
+  requestingURL: string | undefined,
+): boolean {
+  if (permission === "notifications") return true;
+  if (!HUB_MAIN_FRAME_PERMISSIONS.has(permission)) return false;
   return !!hub && mainFrame && !!requestingURL && inHub(hub, requestingURL);
 }
 
@@ -63,34 +78,60 @@ function pageRoute(path: string, query: URLSearchParams): string | undefined {
   return safeRoute(route) ? route : undefined;
 }
 
+function validSegment(value: string | null): value is string {
+  return !!value && value.trim() !== "" && value !== "." && value !== ".." && !/[\u0000-\u001f\u007f\\/]/.test(value);
+}
+
 /** Deep links are data, never automatic pairing or navigation to an arbitrary web origin. A page link is
  *  persona://open<path> (the route table's app link: the hub's web path after persona://open) or the first form,
  *  persona://open?route=<path>; the web app in the window opens the path (and refuses what is no page of it). */
 export function parseDeepLink(raw: string): DesktopDeepLink | undefined {
+  if (!raw || /[\u0000-\u001f\u007f\s]/.test(raw)) return undefined;
   let url: URL;
   try { url = new URL(raw); } catch { return undefined; }
   if (url.protocol !== "persona:" && url.protocol !== "jarvis:") return undefined;
-  if (url.username || url.password || url.port) return undefined;
-  if (url.host === "link") return { kind: "pair-link", url: raw };
-  if (url.host === "pair") return { kind: "pair-app", url: raw };
-  if (url.host !== "open" || url.hash) return undefined;
-  if (url.pathname) {
+  if (url.username || url.password || url.port || url.hash) return undefined;
+  if (url.host === "link") return (!url.pathname || url.pathname === "/") && url.search ? { kind: "pair-link", url: raw } : undefined;
+  if (url.host === "pair") return (!url.pathname || url.pathname === "/") && url.search ? { kind: "pair-app", url: raw } : undefined;
+  if (url.host !== "open") return undefined;
+  if (url.pathname && url.pathname !== "/") {
     const route = pageRoute(url.pathname, url.searchParams);
     return route ? { kind: "open", url: raw, route } : undefined;
   }
-  if (url.searchParams.size !== 1) return undefined;
-  // The first form carries a whole path with its query: the same keys go on as from the path form, so no `add=1`
-  // or token gets through it either (#10281). Its fragment is ignored, as the web's reading of it does.
-  const carried = url.searchParams.get("route");
-  if (!carried || !safeRoute(carried)) return undefined;
-  const inner = new URL(carried, "https://desktop.invalid/");
-  const route = pageRoute(inner.pathname, inner.searchParams);
-  return route ? { kind: "open", url: raw, route } : undefined;
+  if (url.searchParams.has("route")) {
+    if (url.searchParams.size !== 1) return undefined;
+    // The first form carries a whole path with its query: the same keys go on as from the path form, so no `add=1`
+    // or token gets through it either (#10281). Its fragment is ignored, as the web's reading of it does.
+    const carried = url.searchParams.get("route");
+    if (!carried || !safeRoute(carried)) return undefined;
+    const inner = new URL(carried, "https://desktop.invalid/");
+    const route = pageRoute(inner.pathname, inner.searchParams);
+    return route ? { kind: "open", url: raw, route } : undefined;
+  }
+  const machine = url.searchParams.get("machine");
+  const session = url.searchParams.get("session");
+  if (machine !== null || session !== null) {
+    if (!validSegment(machine) || !validSegment(session)) return undefined;
+    const rest = new URLSearchParams(url.searchParams);
+    rest.delete("machine");
+    rest.delete("session");
+    const route = pageRoute(`/s/${encodeURIComponent(machine)}/${encodeURIComponent(session)}`, rest);
+    return route ? { kind: "open", url: raw, route } : undefined;
+  }
+  if (url.pathname === "/") {
+    const route = pageRoute("/", url.searchParams);
+    return route ? { kind: "open", url: raw, route } : undefined;
+  }
+  return undefined;
 }
 
 export function hubRoute(hub: HubAddress, route: string): string {
+  const normalized = route.startsWith("/") ? route : `/${route}`;
+  if (!safeRoute(normalized)) throw new Error("Unsafe hub route.");
+  const inner = new URL(normalized, "https://desktop.invalid/");
   const target = new URL(hub.url);
-  const clean = route.replace(/^\/+/, "");
-  target.pathname = `${target.pathname}${clean}`;
+  target.pathname = `${target.pathname}${inner.pathname.replace(/^\/+/, "")}`;
+  target.search = inner.search;
+  target.hash = inner.hash;
   return target.href;
 }

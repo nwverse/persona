@@ -1,3 +1,4 @@
+import EventKit
 import SwiftUI
 
 /// The to-dos page's two views (#2029): the list, or the calendar of the to-dos that have a due date.
@@ -51,6 +52,7 @@ struct TodosModeBar<ListControls: View>: View {
     /// The calendar's options (Show Done): not for a calendar of open to-dos alone (To-dos' Upcoming, #10465).
     var options = true
     @StoredValue("todos.calendar.showDone") private var showDone = true
+    @StoredValue("todos.calendar.monthStyle") private var monthStyle = TodoCalendarMonthStyle.stacked
     /// A phone's calendar goes up and down its levels as the system Calendar does (#18857), with a menu for the day
     /// level's one day or few; a wider one keeps the segmented Day · Week · Month · Year, as the iPad's Calendar.
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -65,12 +67,35 @@ struct TodosModeBar<ListControls: View>: View {
     @ViewBuilder private var modeChoice: some View {
         if sizeClass == .compact {
             if mode == .day || mode == .week { dayLevelMenu }
+            if mode == .month { monthStyleMenu }
         } else {
+            if mode == .month { monthStyleMenu }
             SegmentedChoice(String(localized: "Calendar"), TodoCalendarMode.allCases.map { (value: $0, label: $0.label) }, selection: $mode)
                 .labelsHidden()
                 .fixedSize()
                 .accessibilityIdentifier("todo.calendar.mode")
         }
+    }
+
+    /// The month's style (#18857, the system Calendar's month menu): stacked lines, compact dots, or dots over a list.
+    private var monthStyleMenu: some View {
+        Menu {
+            Picker(String(localized: "Month"), selection: $monthStyle) {
+                ForEach(TodoCalendarMonthStyle.allCases, id: \.self) { style in
+                    Text(style.label).tag(style)
+                }
+            }
+        } label: {
+            HStack(spacing: Theme.Space.xs) {
+                Text(monthStyle.label)
+                    .lineLimit(1)
+                ThemedIcon(Theme.Icon.choices)
+                    .font(Theme.Font.label)
+            }
+        }
+        .menuStyle(.button)
+        .themedButton()
+        .accessibilityIdentifier("todo.calendar.monthStyle")
     }
 
     /// One day or a few (#18857, the system Calendar's Single Day · Multi-Day): a phone's day level.
@@ -187,9 +212,9 @@ extension TodoCalendarMode {
 }
 
 /// The to-dos as a calendar (#2029, docs/assistant/todos.md "Calendar"): a day, a week or a month of those with a due
-/// date, drawn as the list draws them (state, overdue, done, priority, reminder). Tapping one opens it, tapping the
-/// empty axis makes a new one due there; those without a due date are counted under it, a tap from the list. On iOS a
-/// to-do is moved by dragging it to another time or day (#2045, `TodoCalendarDrag.swift`).
+/// date, drawn as the list draws them (state, overdue, done, priority, reminder). Tapping one opens it, a finger held
+/// on the empty axis makes a new one due there (#18857); those without a due date are counted under it, a tap from the
+/// list. On iOS a to-do is moved by dragging it to another time or day (#2045, `TodoCalendarDrag.swift`).
 struct TodoCalendarView: View {
     @Environment(\.tabIsActive) private var inFront
     @Environment(\.locale) private var locale
@@ -207,25 +232,53 @@ struct TodoCalendarView: View {
     /// Where each to-do stands, for its colour: given by the V1 list from the hub's view (#10465, Upcoming's calendar);
     /// nil works it out from its Agents' sessions, as the to-dos page always has.
     var state: ((TodoItem) -> TaskState)? = nil
-    /// A tap on an empty slot: given by the V1 list, whose New To-Do saves on the device first (#10465); nil opens the
-    /// calendar's own sheet (`TodoQuickAddSheet`), as the to-dos page always has.
+    /// A finger held on an empty slot (#18857): given by the V1 list, whose New To-Do saves on the device first (#10465);
+    /// nil opens the calendar's own sheet (`TodoQuickAddSheet`), as the to-dos page always has.
     var add: ((TodoCalendarSlot) -> Void)? = nil
     /// A to-do's tick (#18857): given by the V1 list, whose tick has its own Undo and asks before stopping an Agent;
     /// nil marks it done or open again here with Undo in the toast, as the to-dos list's swipe does.
     var tick: ((TodoItem) -> Void)? = nil
+    /// The page's "+" taps: New To-Do due on the day shown, or over a day's card on its day (#21698; the page can't show
+    /// a sheet while the card is up).
+    var newToDo = 0
 
     @StoredValue("todos.calendar.showDone") private var showDone = true
+    @StoredValue("todos.calendar.monthStyle") private var monthStyle = TodoCalendarMonthStyle.stacked
+    /// The phone's calendar events, once turned on in Settings › Phone Data (#18857, `PhoneCalendarEvents`): read for the
+    /// range shown, again when the phone's calendar changes; never asked for here.
+    @StoredValue(PhoneCalendarEvents.enabledKey) private var showEvents = false
+    @State private var phoneEvents: [CalendarEntry] = []
+    @State private var calendarChanges = 0
+    /// An event tapped: what it is, read only.
+    @State private var shownEvent: CalendarEntry?
+    /// The month in sight while the months scroll: the Back above names its year (the anchor stays the picked day).
+    @State private var monthInSight: Date?
     @State private var adding: TodoCalendarSlot?
     /// A to-do whose due date is set from its "Change Due Date…" (#2045).
     @State private var rescheduling: TodoItem?
     /// A to-do is being dragged: a sideways move carries it, it doesn't turn the page.
     @State private var carrying = false
+    /// A new to-do is being placed or the axis pinched: the pages hold still too.
+    @State private var pageHeld = false
+    /// The levels' zoom (#18857): where the level below sits in the one above, and which way the change goes.
+    @State private var zoom = CalendarZoom()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Today's taps: the axis scrolls back to the moment even when today is already shown.
     @State private var todayTaps = 0
     /// Where the day's or the week's axis is scrolled, shared by its pages (#18857): a day turned in keeps the hours.
     @State private var axisY: CGFloat?
     /// The day level last shown, a day or a few days (a week on an iPad): what a day picked in the month opens in.
     @StoredValue("todos.calendar.dayLevel") private var dayLevel = TodoCalendarMode.day
+    /// A phone's month, Stacked and Compact (#21698): a day tapped opens its card, which lists it whole.
+    @State private var cardShown = false
+    @State private var card = CalendarDayPick(day: .now)
+    @State private var cardDetent: PresentationDetent = .medium
+    /// The card's top in the window at half height, measured once it is up: the months keep the picked week above it.
+    @State private var cardTop: CGFloat?
+    /// An Agent opened from a to-do's page in the card: opened once the card has gone.
+    @State private var cardAgent: SessionKey?
+    /// The page's "+" with the card up: New To-Do over it.
+    @State private var cardAdding: TodoCalendarSlot?
     #if DEBUG
     /// The `-openRescheduleTitled` sheet came up (then it isn't asked for again).
     @State private var debugRescheduleShown = false
@@ -240,33 +293,66 @@ struct TodoCalendarView: View {
             let wide = geo.size.width >= Theme.CalendarGrid.wide
             VStack(spacing: Theme.Space.flush) {
                 header(wide: wide)
-                content(wide: wide)
-                    .frame(maxHeight: .infinity)
+                // one level at a time, each zooming out of or into its place in the other (`CalendarZoom`)
+                ZStack {
+                    content(wide: wide)
+                        .id(mode)
+                        .transition(.calendarZoom(zoom))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
                     .background(Theme.CalendarGrid.ground)
                     .overlay(alignment: .top) {
                         Rectangle().fill(Theme.CalendarGrid.line).frame(height: pixel)
                     }
-                    #if os(iOS)
-                    // the month still turns on a swipe let go (the day and the week follow the finger: `CalendarPager`)
-                    .simultaneousGesture(paging(wide: wide), including: carrying || mode != .month ? .subviews : .all)
-                    #endif
                 undatedBar
             }
         }
         .onChange(of: mode, initial: true) { _, mode in
             if mode == .day || mode == .week { dayLevel = mode }
+            // the card is the month's
+            if mode != .month { cardShown = false }
         }
         #if DEBUG
         // `-calendarStartsAt day|week|month|year`: the UI tests' first level, as if picked (not the argument domain's
         // value of the stored mode, which a tap could not change)
         .onAppear {
-            guard !debugStarted, let level = UserDefaults.standard.string(forKey: "calendarStartsAt").flatMap(TodoCalendarMode.init) else { return }
+            guard !debugStarted else { return }
             debugStarted = true
-            mode = level
+            // `-calendarMonthStyle stacked|compact|list`: the month's style the tests start from
+            if let style = UserDefaults.standard.string(forKey: "calendarMonthStyle").flatMap(TodoCalendarMonthStyle.init) {
+                monthStyle = style
+            }
+            if let level = UserDefaults.standard.string(forKey: "calendarStartsAt").flatMap(TodoCalendarMode.init) { mode = level }
         }
         #endif
         .sheet(item: $adding) { slot in
             TodoQuickAddSheet(slot: slot)
+        }
+        .sheet(isPresented: $cardShown, onDismiss: cardGone) {
+            dayCard
+        }
+        .onChange(of: newToDo) {
+            if cardShown { cardAdding = TodoCalendarSlot(day: card.day, time: nil) } else { adding = TodoCalendarSlot(day: anchor, time: nil) }
+        }
+        // another assistant made current: the to-dos are its now, and one being written was the one before's
+        .onChange(of: AppModel.shared.assistantSwitches) {
+            adding = nil
+            cardShown = false
+        }
+        .sheet(item: $shownEvent) { event in
+            CalendarEventSheet(event: event)
+        }
+        .task(id: EventsRead(range: showEvents && mode != .year ? shownRange : nil, changes: calendarChanges)) {
+            guard showEvents, mode != .year else {
+                phoneEvents = []
+                return
+            }
+            let read = await PhoneCalendarEvents.shared.entries(in: shownRange)
+            if !Task.isCancelled { phoneEvents = read }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
+            if showEvents { calendarChanges += 1 }
         }
         .sheet(item: $rescheduling) { todo in
             TodoRescheduleSheet(todo: todo)
@@ -308,14 +394,33 @@ struct TodoCalendarView: View {
     /// turns a week), for a month the months around, for a year the years around.
     private var entries: [CalendarEntry] {
         let source = TodoEntrySource(todos: todos, state: state ?? sessionState, showDone: showDone)
-        let unit: TodoCalendarMode = mode == .day ? .week : mode
-        let pages = mode == .year ? TodoCalendarYear.around : 1
-        let before = TodoCalendar.range(unit, anchor: TodoCalendar.step(anchor, mode: unit, by: -pages, calendar: calendar), calendar: calendar)
-        let after = TodoCalendar.range(unit, anchor: TodoCalendar.step(anchor, mode: unit, by: pages, calendar: calendar), calendar: calendar)
-        return source.entries(in: DateInterval(start: before.start, end: after.end), calendar: calendar, now: .now)
+        let range = shownRange
+        let todos = source.entries(in: range, calendar: calendar, now: .now)
+        // the phone's events (#18857), read for this range in `.task` (a mode or day changed meanwhile: the ones in it)
+        guard showEvents, mode != .year else { return todos }
+        return todos + phoneEvents.filter { $0.start < range.end && ($0.end ?? $0.start) > range.start }
     }
 
-    /// What an empty slot's tap does: the caller's New To-Do, else the calendar's own sheet.
+    private var shownRange: DateInterval {
+        let unit: TodoCalendarMode = mode == .day ? .week : mode
+        let pages = switch mode {
+        case .year: TodoCalendarYear.around
+        case .month: Theme.CalendarGrid.monthSpan
+        default: 1
+        }
+        let before = TodoCalendar.range(unit, anchor: TodoCalendar.step(anchor, mode: unit, by: -pages, calendar: calendar), calendar: calendar)
+        let after = TodoCalendar.range(unit, anchor: TodoCalendar.step(anchor, mode: unit, by: pages, calendar: calendar), calendar: calendar)
+        return DateInterval(start: before.start, end: after.end)
+    }
+
+    /// What the phone's events are read for: the range shown (none for the year, which counts to-dos, or while they are
+    /// off), and the phone's calendar's changes counted.
+    private struct EventsRead: Equatable {
+        var range: DateInterval?
+        var changes: Int
+    }
+
+    /// What a finger held on an empty slot makes: the caller's New To-Do, else the calendar's own sheet.
     private func addAt(_ slot: TodoCalendarSlot) {
         if let add { add(slot) } else { adding = slot }
     }
@@ -323,7 +428,9 @@ struct TodoCalendarView: View {
     /// Each to-do's state from its Agents' sessions (every session read, so only without `state`).
     private var sessionState: (TodoItem) -> TaskState {
         let lookup = TodosLogic.makeSessionLookup(AppModel.shared.allSessions(inFront: inFront))
-        return { TodosLogic.todoStatus($0, lookup: lookup) }
+        let all = todos
+        let views = TodoStore.shared.views
+        return { TodosLogic.resolvedTodoStatus($0, in: all, lookup: lookup, views: views) }
     }
 
     @ViewBuilder private func content(wide: Bool) -> some View {
@@ -336,12 +443,13 @@ struct TodoCalendarView: View {
                                       turn: { turn(weeks: $0) })
                     .padding(.top, Theme.Space.s)
                 CalendarDateLine(day: anchor)
-                CalendarPager(enabled: !carrying, turn: { turn(by: $0, compact: compact) }) { i in
+                CalendarPager(enabled: !carrying && !pageHeld, turn: { turn(by: $0, compact: compact) }) { i in
                     let day = calendar.startOfDay(for: TodoCalendar.step(anchor, mode: .day, by: i, calendar: calendar))
                     TodoCalendarTimeline(
                         days: [day], entries: TodoCalendar.on(day, entries, calendar: calendar),
                         narrow: false, showsDayHeader: false, open: openEntry, pickDay: { go(to: $0) }, add: addAt,
-                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0)
+                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0,
+                        holdPage: { pageHeld = $0 })
                 }
             }
         case .week:
@@ -352,28 +460,81 @@ struct TodoCalendarView: View {
                                           shown: TodoCalendar.days(.week, anchor: anchor, calendar: calendar, compact: true),
                                           pick: { go(to: $0) }, turn: { turn(weeks: $0) })
                 }
-                CalendarPager(enabled: !carrying, turn: { turn(by: $0, compact: compact) }) { i in
+                CalendarPager(enabled: !carrying && !pageHeld, turn: { turn(by: $0, compact: compact) }) { i in
                     let around = TodoCalendar.step(anchor, mode: .week, by: i, calendar: calendar, compact: compact)
                     TodoCalendarTimeline(
                         days: TodoCalendar.days(.week, anchor: around, calendar: calendar, compact: compact), entries: entries,
                         narrow: false, showsDayHeader: true, open: openEntry, pickDay: { show(.day, $0) }, add: addAt,
-                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0)
+                        moves: moves, tick: tickEntry, refocus: todayTaps, axisY: $axisY, leads: i == 0,
+                        holdPage: { pageHeld = $0 })
                 }
             }
             .padding(.top, Theme.Space.s)
         case .month:
-            TodoCalendarMonth(anchor: anchor, entries: entries, wide: wide, open: openEntry, pickDay: { show(dayLevel, $0) },
-                              moves: moves)
+            // a phone's Stacked and Compact open a day's card (#21698); an iPad's month opens its day level
+            TodoCalendarMonth(anchor: anchor, entries: entries, wide: wide, style: monthStyle, refocus: todayTaps,
+                              open: openEntry, pickDay: { day, place in
+                                  if monthStyle == .list { go(to: day) } else if wide { zoomIn(dayLevel, day, from: place) } else {
+                                      showCard(CalendarDayPick(day: day, place: place))
+                                  }
+                              }, shown: { monthInSight = $0 }, tick: tickEntry, moves: moves,
+                              picked: cardShown ? card.day : nil,
+                              pickLine: wide ? nil : { day, e in
+                                  showCard(CalendarDayPick(day: day, focus: e.id,
+                                                           place: zoom.place(of: day, inMonthStyle: monthStyle, calendar: calendar)))
+                              },
+                              cover: cardShown && cardDetent == .medium ? cardTop : nil)
                 .padding(.top, Theme.Space.s)
-                .id(TodoCalendar.range(.month, anchor: anchor, calendar: calendar).start)
         case .year:
-            TodoCalendarYear(anchor: anchor, entries: entries, refocus: todayTaps) { month in show(.month, month) }
+            TodoCalendarYear(anchor: anchor, entries: entries, refocus: todayTaps) { month, place in zoomIn(.month, month, from: place) }
         }
+    }
+
+    // MARK: A day's card (#21698)
+
+    /// The card of a day of a phone's month: half the screen, the months above it still scrolled and tapped (another
+    /// day changes what it lists), dragged up to the whole screen, down to close.
+    private var dayCard: some View {
+        TodoCalendarDayCard(
+            day: card.day, entries: TodoCalendar.on(card.day, entries, calendar: calendar), todos: todos, focus: card.focus,
+            tick: tickEntry, reschedules: moves != nil,
+            showDay: {
+                let picked = card
+                cardShown = false
+                zoomIn(dayLevel, picked.day, from: picked.place)
+            },
+            close: { cardShown = false },
+            onOpenAgent: { key in
+                cardAgent = key
+                cardShown = false
+            },
+            detent: $cardDetent, adding: $cardAdding,
+            top: { y in if cardTop == nil, cardDetent == .medium { cardTop = y } })
+        .presentationDetents([.medium, .large], selection: $cardDetent)
+        .presentationDragIndicator(.visible)
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .presentationContentInteraction(.resizes)
+    }
+
+    /// A day tapped in a phone's month, or one of its lines: its card, open already or rising.
+    private func showCard(_ pick: CalendarDayPick) {
+        card = pick
+        cardShown = true
+    }
+
+    /// The card has gone: at half height again next time, measured again; an Agent opened in it opens now.
+    private func cardGone() {
+        cardDetent = .medium
+        cardTop = nil
+        guard let key = cardAgent else { return }
+        cardAgent = nil
+        openTodoAgentChat(key, in: AppModel.shared, push: nil)
     }
 
     private func openEntry(_ entry: CalendarEntry) {
         switch entry.source {
         case .todo(let id): open(id)
+        case .event: shownEvent = entry
         }
     }
 
@@ -415,8 +576,9 @@ struct TodoCalendarView: View {
         HStack(spacing: Theme.Space.s) {
             let title = TodoCalendar.title(mode, anchor: anchor, calendar: calendar, locale: locale, compact: !wide)
             if !wide {
-                // the year has its own name over its months
-                if let up = TodoCalendar.upTitle(mode, anchor: anchor, calendar: calendar, locale: locale) {
+                // the year has its own name over its months; the months' Back names the year of the one in sight
+                if let up = TodoCalendar.upTitle(mode, anchor: mode == .month ? monthInSight ?? anchor : anchor,
+                                                 calendar: calendar, locale: locale) {
                     Button(action: goUp) {
                         HStack(spacing: Theme.Space.xxs) {
                             ThemedIcon(Theme.Icon.back)
@@ -473,10 +635,33 @@ struct TodoCalendarView: View {
         .padding(.vertical, Theme.Space.xs)
     }
 
-    /// Up a level: a day's or a few days' month, a month's year.
+    /// Up a level: a day's or a few days' month, a month's year (the year of the month in sight), closing into its
+    /// place there.
     private func goUp() {
         guard let up = mode.up else { return }
-        withAnimation(Theme.Motion.layout) { mode = up }
+        let from = mode == .month ? monthInSight ?? anchor : anchor
+        zoom.anchor = up == .year ? zoom.place(ofMonth: from, calendar: calendar)
+            : zoom.place(of: from, inMonthStyle: monthStyle, calendar: calendar)
+        zoom.way = reduceMotion ? 0 : -1
+        withAnimation(Theme.Motion.layout) {
+            if mode == .month, let month = monthInSight { anchor = month }
+            monthInSight = nil
+            mode = up
+        } completion: {
+            zoom.way = 0
+        }
+    }
+
+    /// Down a level from the place tapped in the one shown: a year's month, a month's day.
+    private func zoomIn(_ level: TodoCalendarMode, _ day: Date, from place: UnitPoint) {
+        zoom.anchor = place
+        zoom.way = reduceMotion ? 0 : 1
+        withAnimation(Theme.Motion.layout) {
+            anchor = day
+            mode = level
+        } completion: {
+            zoom.way = 0
+        }
     }
 
     private func step(_ n: Int, wide: Bool) {
@@ -504,19 +689,6 @@ struct TodoCalendarView: View {
         }
     }
 
-    #if os(iOS)
-    /// The month's swipe: let go sideways, it turns the month; up and down is the grid scrolling. Never from the
-    /// screen's leading edge, the system's Back (#18857).
-    private func paging(wide: Bool) -> some Gesture {
-        DragGesture(minimumDistance: Theme.CalendarGrid.pageSlop, coordinateSpace: .global)
-            .onEnded { drag in
-                let dx = drag.translation.width
-                guard drag.startLocation.x > Theme.CalendarGrid.backEdge,
-                      abs(dx) > Theme.Size.tapTarget, abs(dx) > abs(drag.translation.height) * 2 else { return }
-                step(dx < 0 ? 1 : -1, wide: wide)
-            }
-    }
-    #endif
 
     // MARK: Without a due date
 

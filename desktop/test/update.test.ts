@@ -230,6 +230,30 @@ test("stopping cancels the schedule", async () => {
   assert.deepEqual(h.timers, []);
 });
 
+test("a stale check promise settling after a newer check started does not abort the newer check or download", async () => {
+  const h1 = harness();
+  h1.controller.start();
+  await h1.settle();
+  h1.controller.dispatch({ type: "current" });
+  h1.controller.check();
+  await h1.settle();
+  assert.deepEqual(h1.controller.state, { phase: "checking", manual: true });
+  h1.resolve(0);
+  await h1.settle();
+  assert.deepEqual(h1.controller.state, { phase: "checking", manual: true });
+
+  const h2 = harness();
+  h2.controller.start();
+  await h2.settle();
+  h2.controller.dispatch({ type: "current" });
+  h2.controller.check();
+  await h2.settle();
+  h2.controller.dispatch({ type: "available", version: "2.0.0" });
+  h2.reject(0);
+  await h2.settle();
+  assert.deepEqual(h2.controller.state, { phase: "downloading", version: "2.0.0", manual: true });
+});
+
 test("no run-time switch can point a packaged app at another update feed", async () => {
   const source = join(import.meta.dirname, "..", "..", "src");
   for (const name of (await readdir(source)).filter(file => /\.c?ts$/.test(file))) {
@@ -247,4 +271,8 @@ test("no run-time switch can point a packaged app at another update feed", async
   // Windows checkouts may carry CRLF line endings.
   assert.match(testOnly, /appId: com\.example\.persona\.update-test\r?\n/);
   assert.match(testOnly, /provider: generic\r?\n {2}url: http:\/\/127\.0\.0\.1:9\/\r?\n/);
+  const entry = await readFile(join(source, "..", "update-test", "main.mjs"), "utf8");
+  // The production updater supports the AppImage lifecycle too. A second check on the same singleton raced its
+  // controller and quit receipts; the test entry observes and quits, but never starts another update flow.
+  assert.doesNotMatch(entry, /checkForUpdates\s*\(/);
 });

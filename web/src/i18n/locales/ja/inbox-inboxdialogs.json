@@ -1,6 +1,4 @@
 {
-  "lark_sender_bot": "ボットとして「{chat}」に返信します。チャットの全員に表示されます。",
-  "lark_sender_user": "あなたとして「{chat}」に返信します。チャットの全員に表示されます。",
   "lark_sender_default": "設定した送信者で「{chat}」に返信します。チャットの全員に表示されます。",
   "title_moment": "Moments にコメント",
   "title_comment": "{title}にコメント",
@@ -28,5 +26,6 @@
   "target_new_agent": "新規エージェント…",
   "target_new_agent_sub": "コンピュータ、フォルダ、モデルを選びます",
   "last_time": "前回",
-  "last_gone": "前回渡したエージェントは終了しているため、今回はメインの会話に渡します。"
+  "last_gone": "前回渡したエージェントは終了しているため、今回はメインの会話に渡します。",
+  "last_conversation_gone": "前回のチャットは利用できないため、メインのチャットを選択しました。"
 }

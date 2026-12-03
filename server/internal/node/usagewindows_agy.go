@@ -56,8 +56,10 @@ type agyUsageLauncher struct {
 	path string
 }
 
+// isAgyWrapperLauncher: a per-account agy wrapper the usage poller asks through `<launcher> acp`. A remote-agent
+// launcher is none: `agy acp` takes no --remote-agent, and the built-in remote row is no command of its own.
 func isAgyWrapperLauncher(l proto.Launcher) bool {
-	return l.Agent == agyAgent && l.Name != "" && l.Name != agyAgent && (l.Source == "path" || l.Source == "zshrc")
+	return l.Agent == agyAgent && l.Name != "" && l.Name != agyAgent && !l.RemoteAgent && (l.Source == "path" || l.Source == "zshrc")
 }
 
 // agyUsageLaunchers uses the existing launcher discovery. A cached list without wrappers needs no background shell scan.
@@ -155,27 +157,67 @@ func replaceSingleAgyRuntimeUsage(accounts map[string]proto.UsageNodeAccount, ba
 	return true
 }
 
-// dedupeAgyUsage keeps the latest authenticated sample per account in the snapshot. A tied runtime sample wins.
+// dedupeAgyUsage keeps the newest sample per account, using an unambiguous email when a key is missing.
+// A tied runtime sample wins.
 func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
-	latest := make(map[string]string)
+	isAgySample := func(source string, account proto.UsageNodeAccount) bool {
+		return isAgyUsageProvider(account.Provider) &&
+			(strings.HasPrefix(source, "runtime:agy") || strings.HasPrefix(source, agyUsagePrefix))
+	}
+	emailKeys := make(map[string]string)
 	for source, account := range accounts {
-		if account.AccountKey == "" || !isAgyUsageProvider(account.Provider) ||
-			(!strings.HasPrefix(source, "runtime:agy") && !strings.HasPrefix(source, agyUsagePrefix)) {
+		if !isAgySample(source, account) || account.AccountKey == "" {
 			continue
 		}
-		previous, seen := latest[account.AccountKey]
+		if email := agyUsageEmail(account.Name); email != "" {
+			if key, seen := emailKeys[email]; seen && key != account.AccountKey {
+				emailKeys[email] = "" // The email cannot identify a unique keyed account.
+			} else {
+				emailKeys[email] = account.AccountKey
+			}
+		}
+	}
+
+	latest := make(map[string]string)
+	for source, account := range accounts {
+		if !isAgySample(source, account) {
+			continue
+		}
+		group := "key:" + account.AccountKey
+		if account.AccountKey == "" {
+			email := agyUsageEmail(account.Name)
+			key, seen := emailKeys[email]
+			if email == "" || seen && key == "" {
+				continue
+			}
+			if key == "" {
+				group = "email:" + email
+			} else {
+				group = "key:" + key
+				account.AccountKey = key
+				accounts[source] = account
+			}
+		}
+		previous, seen := latest[group]
 		if !seen {
-			latest[account.AccountKey] = source
+			latest[group] = source
 			continue
 		}
 		order := account.SampledAt.Compare(accounts[previous].SampledAt)
 		if order > 0 || order == 0 && source > previous {
 			delete(accounts, previous)
-			latest[account.AccountKey] = source
+			latest[group] = source
 		} else {
 			delete(accounts, source)
 		}
 	}
+}
+
+func agyUsageEmail(name string) string {
+	if !strings.Contains(name, "@") {
+		return ""
+	}
+	return strings.ToLower(cleanAgyText(name, 0))
 }
 
 // probeAgyWrapperUsage starts a private ACP worker, reads its quota and signed-in identity, then stops its process group.
@@ -195,8 +237,7 @@ func probeAgyWrapperUsage(ctx context.Context, launcher agyUsageLauncher) proto.
 	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
 		return empty
 	}
-	cmd := agyUsageCommand(ctx, launcher, logPath)
-	cmd.Dir = dir
+	cmd := agyUsageCommand(ctx, launcher, logPath, dir)
 	killGroupOnCancel(cmd)
 	msysCmdLine(cmd)
 	in, err := cmd.StdinPipe()
@@ -265,7 +306,9 @@ func probeAgyWrapperUsage(ctx context.Context, launcher agyUsageLauncher) proto.
 	}
 }
 
-func agyUsageCommand(ctx context.Context, launcher agyUsageLauncher, logPath string) *exec.Cmd {
+// agyUsageCommand runs the launcher's ACP worker in dir. Dir is set before the environment is read, so a changed
+// environment still carries PWD=dir.
+func agyUsageCommand(ctx context.Context, launcher agyUsageLauncher, logPath, dir string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if launcher.path != "" && runtime.GOOS != "windows" {
 		cmd = exec.CommandContext(ctx, launcher.path, "acp", "--log-file", logPath)
@@ -276,11 +319,24 @@ func agyUsageCommand(ctx context.Context, launcher agyUsageLauncher, logPath str
 		}
 		cmd = loginShell(ctx, command+" acp --log-file "+scriptPath(logPath))
 	}
+	cmd.Dir = dir
 	const configDir = "ANTIGRAVITY_CLI_CONFIG_DIR"
-	if dir := os.Getenv(configDir); dir != "" && !filepath.IsAbs(dir) {
-		if abs, err := filepath.Abs(dir); err == nil {
+	dataDir := os.Getenv(configDir)
+	if dataDir != "" && !filepath.IsAbs(dataDir) {
+		if abs, err := filepath.Abs(dataDir); err == nil {
+			dataDir = abs
 			cmd.Env = append(cmd.Environ(), configDir+"="+abs)
 		}
+	}
+	if dataDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return cmd
+		}
+		dataDir = filepath.Join(home, ".gemini", "antigravity-cli")
+	}
+	if env := cmd.Environ(); agyKeepsFileSignIn(env, dataDir) {
+		cmd.Env = append(env, agyFileSignInEnv+"=1")
 	}
 	return cmd
 }
@@ -444,17 +500,22 @@ var agyIdentityCache struct {
 	value   agyUserIdentity
 }
 
-// enrichLegacyAgyUsage backfills signed-in account name, subscription plan, and SHA-256 account_key from the local
-// Antigravity language-server HTTP endpoint when an older running companion (kept alive for an active turn) reports a
-// generic "Antigravity" sample without account identity. Updated companions already send name, plan, and account_key
-// directly, so this is a no-op for them.
-func enrichLegacyAgyUsage(a *proto.UsageAccount, accountKey *string, now time.Time) {
-	if !isAgyUsageProvider(a.Provider) || *accountKey != "" || !strings.EqualFold(strings.TrimSpace(a.Name), "Antigravity") {
-		return
+// enrichLegacyAgyUsage fills a legacy companion's missing account key from its email or local user status.
+// It returns true when local user status supplied the key for a generic sample.
+func enrichLegacyAgyUsage(a *proto.UsageAccount, accountKey *string, now time.Time) bool {
+	if !isAgyUsageProvider(a.Provider) || *accountKey != "" {
+		return false
+	}
+	if email := agyUsageEmail(a.Name); email != "" {
+		*accountKey = agyAccountKey(email)
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(a.Name), "Antigravity") {
+		return false
 	}
 	id, ok := cachedAgyUserStatus(now)
 	if !ok {
-		return
+		return false
 	}
 	if id.name != "" {
 		a.Name = id.name
@@ -462,9 +523,8 @@ func enrichLegacyAgyUsage(a *proto.UsageAccount, accountKey *string, now time.Ti
 	if a.Plan == "" && id.plan != "" {
 		a.Plan = id.plan
 	}
-	if id.accountKey != "" {
-		*accountKey = id.accountKey
-	}
+	*accountKey = id.accountKey
+	return id.accountKey != ""
 }
 
 func cachedAgyUserStatus(now time.Time) (agyUserIdentity, bool) {
@@ -606,15 +666,19 @@ func parseAgyUserStatusJSON(payload []byte) (agyUserIdentity, bool) {
 	if plan == "" {
 		plan = cleanAgyText(us.UserTier.ID, 128)
 	}
-	accountKey := ""
-	if rawEmail != "" {
-		sum := sha256.Sum256([]byte("agy:" + strings.ToLower(rawEmail)))
-		accountKey = hex.EncodeToString(sum[:])
-	}
+	accountKey := agyAccountKey(rawEmail)
 	if name == "" && accountKey == "" {
 		return agyUserIdentity{}, false
 	}
 	return agyUserIdentity{name: name, plan: plan, accountKey: accountKey}, true
+}
+
+func agyAccountKey(cleanEmail string) string {
+	if cleanEmail == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("agy:" + strings.ToLower(cleanEmail)))
+	return hex.EncodeToString(sum[:])
 }
 
 func cleanAgyText(s string, maxBytes int) string {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"net/url"
 	"path"
 	"regexp"
@@ -53,8 +54,11 @@ type ConnectorItem struct {
 	// connector_gate rule allow: the user confirms them on the phone whatever the rules say (a deny rule still denies).
 	// The user's own sends in the app are not gated, so not affected.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
-	PollSeconds   int      `json:"poll_seconds,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
+	// WritePolicies are the connector's promises about some of its write actions (connector.Manifest.WritePolicies,
+	// docs/extensions/connectors.md "Write policies"): reversible, the resource argument and a hub-guarded ledger.
+	WritePolicies []connectorwire.WritePolicy `json:"write_policies,omitempty"`
+	PollSeconds   int                         `json:"poll_seconds,omitempty"`
+	Kinds         []string                    `json:"kinds,omitempty"`
 	// KindDescriptions tell the models what each kind of its inbox things is (the "kind: ..." line in the inbox's prompts), by
 	// kind: a plugin's connector says it itself (a built-in one has prompts/inbox/kinds/<id>.md).
 	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
@@ -201,9 +205,118 @@ type ProviderItem struct {
 
 // Defined in the contract package extwire (docs/server/architecture.md "Contract packages"); the old names stay.
 type (
-	APIReceipt    = extwire.APIReceipt
-	ProviderModel = extwire.ProviderModel
+	APIReceipt       = extwire.APIReceipt
+	ProviderModel    = extwire.ProviderModel
+	ModelChannelItem = wire.ModelChannelItem
 )
+
+var (
+	modelChannelIDPattern   = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
+	modelChannelNamePattern = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
+)
+
+func validModelChannelURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" &&
+		u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
+func validateModelChannelItem(raw json.RawMessage) (string, error) {
+	var c ModelChannelItem
+	if err := strict(raw, &c); err != nil {
+		return "", err
+	}
+	id := c.ID.String()
+	if !modelChannelIDPattern.MatchString(id) {
+		return id, fmt.Errorf("model_channels id %q: a-z0-9_-", id)
+	}
+	if strings.TrimSpace(c.Name) == "" || utf8.RuneCountInString(c.Name) > 80 {
+		return id, fmt.Errorf("model_channels %s: name must be 1 to 80 characters", id)
+	}
+	if utf8.RuneCountInString(c.Description) > 300 {
+		return id, fmt.Errorf("model_channels %s: description at most 300 characters", id)
+	}
+	if c.DefaultChannelName != "" && !modelChannelNamePattern.MatchString(c.DefaultChannelName) {
+		return id, fmt.Errorf("model_channels %s: invalid default_channel_name %q", id, c.DefaultChannelName)
+	}
+	if len(c.Protocols) == 0 || len(c.Protocols) > 8 {
+		return id, fmt.Errorf("model_channels %s: protocols must list 1 to 8 protocols", id)
+	}
+	seenProto := map[string]bool{}
+	for _, p := range c.Protocols {
+		if !slices.Contains(wire.ModelChannelProtocols, p) || seenProto[p] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate protocol %q", id, p)
+		}
+		seenProto[p] = true
+	}
+	if !c.Dynamic && c.BaseURL == "" {
+		return id, fmt.Errorf("model_channels %s: static model channel requires base_url", id)
+	}
+	if c.BaseURL != "" && !validModelChannelURL(c.BaseURL) {
+		return id, fmt.Errorf("model_channels %s: base_url must be an http(s) URL without userinfo, query or fragment", id)
+	}
+	if len(c.Endpoints) > 8 {
+		return id, fmt.Errorf("model_channels %s: at most 8 endpoints", id)
+	}
+	seenEP := map[string]bool{}
+	for _, ep := range c.Endpoints {
+		if !seenProto[ep.Protocol] || seenEP[ep.Protocol] {
+			return id, fmt.Errorf("model_channels %s: endpoint protocol %q must be declared once in protocols", id, ep.Protocol)
+		}
+		seenEP[ep.Protocol] = true
+		if ep.BaseURL != "" && !validModelChannelURL(ep.BaseURL) {
+			return id, fmt.Errorf("model_channels %s: endpoint %s base_url must be an http(s) URL without userinfo, query or fragment", id, ep.Protocol)
+		}
+		if ep.API && ep.Protocol == wire.ModelChannelProtocolGeminiNative {
+			return id, fmt.Errorf("model_channels %s: direct api is not supported on %s", id, ep.Protocol)
+		}
+	}
+	if len(c.Models) > 256 {
+		return id, fmt.Errorf("model_channels %s: at most 256 models", id)
+	}
+	seenModel := map[string]bool{}
+	for _, m := range c.Models {
+		if m.ID == "" || seenModel[m.ID] {
+			return id, fmt.Errorf("model_channels %s: a model without an id, or twice", id)
+		}
+		seenModel[m.ID] = true
+	}
+	if c.Credential != nil {
+		if !slices.Contains(wire.ModelChannelCredentialModes, c.Credential.Mode) {
+			return id, fmt.Errorf("model_channels %s: credential.mode must be hub_managed or none", id)
+		}
+		if c.Credential.Mode == wire.ModelChannelCredentialModeNone && c.Credential.Required {
+			return id, fmt.Errorf("model_channels %s: credential.required cannot be true when mode is none", id)
+		}
+		if c.Credential.Auth != "" && !slices.Contains(wire.ModelChannelAuthModes, c.Credential.Auth) {
+			return id, fmt.Errorf("model_channels %s: credential.auth must be api_key or bearer", id)
+		}
+		if utf8.RuneCountInString(c.Credential.KeyHint) > 300 {
+			return id, fmt.Errorf("model_channels %s: credential.key_hint at most 300 characters", id)
+		}
+	}
+	if len(c.ConfigKeys) > 32 {
+		return id, fmt.Errorf("model_channels %s: at most 32 config_keys", id)
+	}
+	seenKey := map[string]bool{}
+	for _, k := range c.ConfigKeys {
+		if strings.TrimSpace(k) == "" || len(k) > 64 || seenKey[k] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate config_key %q", id, k)
+		}
+		seenKey[k] = true
+	}
+	if len(c.AdoptLaunchers) > 16 {
+		return id, fmt.Errorf("model_channels %s: at most 16 adopt_launchers", id)
+	}
+	seenAdopt := map[string]bool{}
+	for _, name := range c.AdoptLaunchers {
+		if !modelChannelNamePattern.MatchString(name) || seenAdopt[name] {
+			return id, fmt.Errorf("model_channels %s: invalid or duplicate adopt_launcher %q", id, name)
+		}
+		seenAdopt[name] = true
+	}
+	return id, nil
+}
 
 // APIItem is a contribution to api: a part of the app's API the plugin serves on its HTTP side, under /api/v1/<prefix>/
 // (docs/extensions/extensions.md "App endpoints").
@@ -459,6 +572,9 @@ var Points = map[string]Point{
 				return c.ID, fmt.Errorf("connector %s: confirm_always pattern %q is not a valid action pattern (path.Match)", c.ID, p)
 			}
 		}
+		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
+			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
 		if len(c.ArchiveSources) > 4 {
 			return c.ID, errors.New("connector " + c.ID + ": more than 4 archive_sources")
 		}
@@ -575,6 +691,7 @@ var Points = map[string]Point{
 		}
 		return p.ID, nil
 	}},
+	"model_channels": {Name: "model_channels", Namespace: "model_channel", Version: 1, Item: validateModelChannelItem},
 	"api": {Name: "api", Namespace: "api", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var a APIItem
 		if err := strict(raw, &a); err != nil {
@@ -878,6 +995,16 @@ var Points = map[string]Point{
 			return id, fmt.Errorf("text_lookup %s: languages only \"en\" for now", id)
 		}
 		return id, nil
+	}},
+	// code_intelligence: a provider the built-in file viewer asks where a name is defined, implemented and used, what it
+	// is and what a file holds (code_intel.status / definition / implementation / references / hover / symbols,
+	// code_intelligence.schema.json; docs/extensions/extensions.md "Code intelligence for the file viewer").
+	"code_intelligence": {Name: "code_intelligence", Namespace: "code_intel", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a CodeIntelligenceItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		return a.ID.String(), checkCodeIntelligence(a)
 	}},
 	"voice": {Name: "voice", Namespace: "voice", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var v VoiceItem

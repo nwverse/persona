@@ -162,7 +162,7 @@ const FEISHU_BOT_STATUS: FeishuBotStatus = {
   domain: "feishu",
   bot_name: "Persona Feishu",
   owner: { name: "Alice", paired_at: 1700000000 },
-  features: { main: true, cards: false, report_steps: true, answer_new_card: true, topic_cot: false, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false, all_cards: false, pushes: true, sync: true, reports: true, board: false, workbench: false, only_conclusions: false, agents: true },
+  features: { main: true, cards: false, agent_done: false, report_steps: true, answer_new_card: true, topic_cot: false, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false, all_cards: false, pushes: true, sync: true, reports: true, board: false, workbench: false, only_conclusions: false, agents: true },
   nudge_after: 15,
 };
 
@@ -1484,6 +1484,19 @@ describe("manager-owned integration links", () => {
     act(() => host.querySelector<HTMLButtonElement>(`[data-settings-row="${row}"]`)!.click());
     expect(onSettings).toHaveBeenCalledWith(destination, "work");
     expect(chosenManager()).toBeNull();
+  });
+
+  it("keeps /assistant/repositories count accurate regardless of whether task-workspace is active", async () => {
+    currentRepositories = [
+      { id: "repo_1", provider: "github" },
+      { id: "repo_2", provider: "gitlab" },
+    ];
+    await act(async () => root.render(<IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "github", manager: "assistant" }} />));
+    await flush();
+    const row = host.querySelector<HTMLElement>('[data-settings-row="saved-repositories-shortcut"]')!;
+    expect(row).not.toBeNull();
+    expect(requests).toContainEqual(expect.objectContaining({ url: "/api/v1/assistant/repositories", manager: "assistant" }));
+    expect(row.textContent).toContain(t("settings-integrations.saved_repositories_count", { count: 2 }));
   });
 });
 

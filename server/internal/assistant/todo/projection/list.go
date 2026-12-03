@@ -111,20 +111,43 @@ func ViewsAndWaits(list []Facts, now time.Time) ([]assistantwire.TodoSummary, []
 
 // VisitRows projects the list once and supplies each row's canonical section and wait's edge when present.
 func VisitRows(list []Facts, now time.Time, visit func(int, assistantwire.TodoSummary, *assistantwire.TodoWait, string, assistantwire.TodoBlockerID)) {
+	VisitReadRows(list, now, true, visit, nil)
+}
+
+// RowVisitor receives a row's view, wait, board section and blocker when present.
+type RowVisitor func(int, assistantwire.TodoSummary, *assistantwire.TodoWait, string, assistantwire.TodoBlockerID)
+
+// VisitReadRows supplies the to-do placements and, when requested, each row's
+// own placement for Core Tasks. Both use the same related execution evidence.
+func VisitReadRows(list []Facts, now time.Time, ranked bool, visit, visitOwn RowVisitor) {
 	related := relate(list)
 	routeLinkedInteractions(related)
 	placed := make([]placement, len(related))
 	for i := range related {
 		placed[i] = place(&related[i], now)
 	}
-	rank(related, placed, now)
-	for i, p := range placed {
-		var blocker assistantwire.TodoBlockerID
-		if p.blocker != nil {
-			blocker = p.blocker.ID
-		}
-		visit(i, p.TodoSummary, cloneWait(p.wait), p.boardSection, blocker)
+	if ranked {
+		rank(related, placed, now)
 	}
+	for i, p := range placed {
+		visitPlacement(visit, i, p)
+		if visitOwn != nil {
+			if len(related[i].Steps) > 0 {
+				own := related[i]
+				own.Steps = nil
+				p = place(&own, now)
+			}
+			visitPlacement(visitOwn, i, p)
+		}
+	}
+}
+
+func visitPlacement(visit RowVisitor, i int, p placement) {
+	var blocker assistantwire.TodoBlockerID
+	if p.blocker != nil {
+		blocker = p.blocker.ID
+	}
+	visit(i, p.TodoSummary, cloneWait(p.wait), p.boardSection, blocker)
 }
 
 // rank sets each placement's rank: its place among the rows of the same section, 0 first, by its section's rule
@@ -141,7 +164,7 @@ func VisitRows(list []Facts, now time.Time, visit func(int, assistantwire.TodoSu
 //   - Just finished and Done: the newest first.
 //   - Someday: the soonest back first, then the newest.
 func rank(list []Facts, placed []placement, now time.Time) {
-	bySection := map[string][]int{}
+	bySection := map[assistantwire.TodoListSection][]int{}
 	for i := range placed {
 		bySection[placed[i].Section] = append(bySection[placed[i].Section], i)
 	}
@@ -278,7 +301,7 @@ func soonest(a, b time.Time) int {
 }
 
 // compareRank orders two rows of section by its rule.
-func compareRank(section string, a, b rankKey) int {
+func compareRank(section assistantwire.TodoListSection, a, b rankKey) int {
 	switch section {
 	case assistantwire.TodoListSectionNeedsYou:
 		if a.criticalPath && b.criticalPath {
@@ -335,16 +358,13 @@ func isOpen(v assistantwire.TodoSummary) bool {
 // of Working and Waiting; and the rows of each section, every section named. A step its parent carries is counted
 // with its parent only. views[i] is list[i]'s.
 func Counts(list []Facts, views []assistantwire.TodoSummary) assistantwire.TodoCounts {
-	c := assistantwire.TodoCounts{Sections: make(map[string]int, len(assistantwire.TodoListSections))}
-	for _, s := range assistantwire.TodoListSections {
-		c.Sections[s] = 0
-	}
+	c := assistantwire.TodoCounts{}
 	for i, skip := range carried(list, views) {
 		v := views[i]
 		if skip {
 			continue
 		}
-		c.Sections[v.Section]++
+		c.Sections.Add(v.Section, 1)
 		if isOpen(v) {
 			c.Open++
 		}

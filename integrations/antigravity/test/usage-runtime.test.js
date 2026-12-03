@@ -110,8 +110,13 @@ test('recent terminal activity samples quota on demand and the quota-only worker
   assert.deepEqual(starts(), [pid])
 
   const now = Date.now.bind(Date)
-  t.mock.method(Date, 'now', () => now() + 6 * 60_000)
+  let advanceMs = 6 * 60_000
+  t.mock.method(Date, 'now', () => now() + advanceMs)
   writeFileSync(quotaFile, JSON.stringify({ buckets: [] }))
+  await refreshOnHubReconnect(node)
+  assert.equal(starts().length, 1, 'quota remains fresh at 6m without cold-booting sharedAcp')
+
+  advanceMs = 16 * 60_000
   await refreshOnHubReconnect(node)
   await until('stale quota is sampled again', () => node.last('usage.windows')?.windows?.length === 0)
   assert.equal(starts().length, 2)
@@ -270,4 +275,30 @@ test('a natively running conversation starts no ACP worker for quota', async (t)
   await new Promise((resolve) => setTimeout(resolve, 150))
   assert.deepEqual(starts(), [])
   assert.deepEqual(calls(), [])
+})
+
+test('availability checks explicitly query native quota while idle and debounce fresh samples', async (t) => {
+  const { node, home, calls } = await fixture(t, ['usage_windows'], { usageWindowsEveryMs: 0 })
+  await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK' })
+  assert.equal(calls().filter((c) => c.method === 'RetrieveUserQuotaSummary').length, 0)
+  const first = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(first.ok, true)
+  assert.equal(first.quota_refreshed, true)
+  const quota = calls().filter((c) => c.method === 'RetrieveUserQuotaSummary')
+  assert.equal(quota.length, 1)
+  assert.equal(quota[0].params.request.forceRefresh, true)
+  assert.equal(node.last('usage.windows').windows[0].used_percent, 25)
+  const second = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(second.ok, true)
+  assert.equal(calls().filter((c) => c.method === 'RetrieveUserQuotaSummary').length, 1)
+})
+
+test('a failed manual check still acknowledges quota and identifies its actual default model', async (t) => {
+  const { node, home } = await fixture(t, ['usage_windows'], { usageWindowsEveryMs: 0 })
+  writeFileSync(join(home, 'prompt-error'), 'Individual quota reached. Resets in 1h.')
+  const result = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(result.ok, false)
+  assert.equal(result.quota_refreshed, true)
+  assert.equal(result.model, 'test-model')
+  assert.match(result.error, /Individual quota reached/)
 })

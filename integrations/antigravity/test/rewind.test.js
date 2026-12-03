@@ -994,3 +994,113 @@ test('autonomous wake clears pending unpersisted tool-only settled state so late
   ].map((s) => JSON.stringify(s)).join('\n') + '\n')
   assert.equal((await refresh('after-wake-export')).status, 'unknown')
 })
+
+test('assistant conversation supports conversation-only rewind by target_item_id and expected_history (#18238)', async (t) => {
+  const { node, db, calls } = await fixture(t)
+  const assistantDir = join(node.dir ?? tmpdir(), '.persona', 'assistant')
+  mkdirSync(assistantDir, { recursive: true })
+  // Point the conversation summary to the assistant directory so isAssistant(RAW) is true.
+  const page0 = await node.peer.call('session.items', { session_id: SESSION })
+  const vis0 = visible(page0)
+  assert.equal(vis0.length, 4)
+
+  // Stale expected_history is rejected before any native revert call.
+  await assert.rejects(
+    node.peer.call('session.rewind', {
+      session_id: SESSION,
+      target_item_id: vis0[2].id,
+      expected_history: 'stale-history-token',
+      restore: 'conversation',
+      assistant: true,
+    }),
+    (e) => e.code === 'rewind_mismatch',
+  )
+  assert.equal(calls().filter((c) => c.method === 'RevertToCascadeStep').length, 0)
+
+  // Non-user assistant item is rejected with rewind_unsupported.
+  await assert.rejects(
+    node.peer.call('session.rewind', {
+      session_id: SESSION,
+      target_item_id: vis0[3].id,
+      restore: 'conversation',
+      assistant: true,
+    }),
+    (e) => e.code === 'rewind_unsupported',
+  )
+
+  // code_and_conversation is refused for assistant sessions.
+  await assert.rejects(
+    node.peer.call('session.rewind', {
+      session_id: SESSION,
+      target_item_id: vis0[2].id,
+      restore: 'code_and_conversation',
+      assistant: true,
+    }),
+    (e) => e.code === 'rewind_unsupported',
+  )
+
+  // Rewind to the second user message by target_item_id with assistant: true.
+  const res = await node.peer.call('session.rewind', {
+    session_id: SESSION,
+    target_item_id: vis0[2].id,
+    expected_history: page0.history,
+    restore: 'conversation',
+    reason: 'edit',
+    assistant: true,
+  })
+  assert.equal(res.prompt, 'Repeat')
+  assert.equal(res.code_restored, false)
+  assert.equal(res.input_cleared, true)
+  assert.equal(res.first_message, false)
+  assert.ok(res.history && res.history !== page0.history)
+
+  const page1 = await node.peer.call('session.items', { session_id: SESSION })
+  assert.deepEqual(texts(page1), ['Repeat', 'First answer'])
+
+  // Rewind to the first user message by target_item_id -> empty conversation, first_message: true.
+  const vis1 = visible(page1)
+  const resFirst = await node.peer.call('session.rewind', {
+    session_id: SESSION,
+    target_item_id: vis1[0].id,
+    expected_history: page1.history,
+    restore: 'conversation',
+    assistant: true,
+  })
+  assert.equal(resFirst.first_message, true)
+  const page2 = await node.peer.call('session.items', { session_id: SESSION })
+  assert.deepEqual(page2.items, [])
+  void db
+})
+
+test('committed_to_seq stays anchored during projected tail and clears monotonically on graduation vs rewind', async (t) => {
+  const { node, transcript, db, nativeFile, rewind } = await fixture(t, { promptPlan: [{ reply: 'Third answer' }] })
+  const idle = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(idle.committed_to_seq, undefined)
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Third' })
+  await until('the projected reply is visible', async () => texts(await node.peer.call('session.items', { session_id: SESSION })).includes('Third answer'))
+  const projected = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(projected.history, idle.history)
+  assert.equal(projected.committed_to_seq, idle.to_seq)
+  assert.ok(projected.to_seq > projected.committed_to_seq)
+
+  const turn = [{ step_index: 4, type: 'USER_INPUT', content: 'Third' }, { step_index: 5, type: 'PLANNER_RESPONSE', content: 'Third answer' }]
+    .map((step) => ({ ...step, status: 'DONE', created_at: later }))
+  appendFileSync(transcript, turn.map((step) => JSON.stringify(step)).join('\n') + '\n')
+  const snapshot = JSON.parse(readFileSync(nativeFile, 'utf8'))
+  snapshot.trajectory.steps.push(
+    { type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { source: 'CORTEX_STEP_SOURCE_USER_EXPLICIT' }, userInput: { items: [{ text: 'Third' }] } },
+    { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { source: 'MODEL' } },
+  )
+  writeFileSync(nativeFile, JSON.stringify(snapshot))
+  db.exec('UPDATE conversation_summaries SET step_count = 6')
+  await until('graduation rotates history', async () => (await node.peer.call('session.items', { session_id: SESSION })).history !== idle.history)
+  const graduated = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(graduated.committed_to_seq, undefined)
+  assert.ok(graduated.to_seq >= projected.committed_to_seq)
+
+  await rewind({ prompt: 'Third' })
+  const rewound = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(rewound.committed_to_seq, undefined)
+  assert.ok(rewound.to_seq < graduated.to_seq)
+})

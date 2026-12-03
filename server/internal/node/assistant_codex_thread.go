@@ -33,6 +33,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
+	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
+		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
+			return err
+		}
+	}
 	// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
 	if err := c.call(ctx, "skills/extraRoots/set", map[string]any{"extraRoots": []string{filepath.Join(cwd, ".claude", "skills")}}, nil); err != nil {
 		n.logger.Printf("assistant codex: skills root: %v", err)
@@ -43,7 +48,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	}
 	params := map[string]any{"cwd": cwd}
 	if c.p.agent == traexAgent {
-		mode = inboxPermissionMode(mode, "", false)
+		mode = traexPermissionMode(c.p.origin, mode)
 		if mode != proto.ModeBypass {
 			params["approvalsReviewer"] = "user"
 		}
@@ -61,8 +66,14 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err != nil {
 		return err
 	}
-	params["developerInstructions"] = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir),
-		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions))
+	memoryPrompt := ""
+	if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+		memoryPrompt = codexMemoryPrompt(c.memDir)
+	}
+	if dev := prompts.RenderCodexInstructions(memoryPrompt,
+		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions)); dev != "" {
+		params["developerInstructions"] = dev
+	}
 	var res struct {
 		Model          string          `json:"model"`
 		ServiceTier    json.RawMessage `json:"serviceTier"`
@@ -87,15 +98,20 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if res.Thread.ID == "" {
 		return errors.New("no thread id")
 	}
-	if c.p.agent == traexAgent {
-		if resume && res.Thread.ID != id {
+	if resume && res.Thread.ID != id {
+		if c.p.agent == traexAgent {
 			return errors.New("TRAE CLI returned a different thread on resume")
 		}
+		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
+			return missingSegmentGeneration(ctx)
+		}
+	}
+	if c.p.agent == traexAgent {
 		wantApproval, _ := codexPolicy(mode)
 		wantSandbox := codexSandboxPolicy(mode, "")["type"]
 		var approval string
 		if err := json.Unmarshal(res.ApprovalPolicy, &approval); err != nil || approval != wantApproval || res.Sandbox.Type != wantSandbox {
-			return errors.New("TRAE CLI did not attest the Inbox approval and sandbox policy")
+			return errors.New("TRAE CLI did not attest the requested approval and sandbox policy")
 		}
 	}
 	c.mu.Lock()
@@ -202,6 +218,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if turn != "" {
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
 		if err == nil {
+			if c.p != nil {
+				c.p.printed()
+			}
 			return nil
 		}
 		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
@@ -215,7 +234,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	c.p.mu.Unlock()
 	params := map[string]any{"threadId": thread, "input": input}
 	if c.p.agent == traexAgent {
-		mode = inboxPermissionMode(mode, "", false)
+		mode = traexPermissionMode(c.p.origin, mode)
 		if mode != proto.ModeBypass {
 			params["approvalsReviewer"] = "user"
 		}
@@ -240,6 +259,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err := c.call(ctx, "turn/start", params, &res); err != nil {
 		return err
 	}
+	if c.p != nil {
+		c.p.printed()
+	}
 	n.ttft.arm(c.p.id, sentAt, res.Turn.ID)
 	c.mu.Lock()
 	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
@@ -261,12 +283,11 @@ func (c *codexConn) interrupt(ctx context.Context) error {
 			return err
 		}
 	}
-	c.cleanBackgroundTerminals(ctx)
-	return nil
+	return c.cleanBackgroundTerminals(ctx)
 }
 
 // cleanBackgroundTerminals asks Codex to stop PTY-hosted background terminals before the thread stops or restarts.
-func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) {
+func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -276,14 +297,17 @@ func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) {
 	thread := c.threadID
 	c.mu.Unlock()
 	if thread == "" {
-		return
+		return nil
 	}
 	if err := c.call(ctx, "thread/backgroundTerminals/clean", map[string]any{"threadId": thread}, nil); err != nil {
 		c.p.ownerOr(c.n).logger.Printf("assistant codex %s: clean background terminals: %v", short(thread), err)
+		c.p.invalidateUpdateTasks()
+		return err
 	}
 	c.p.mu.Lock()
 	c.p.tasks = nil
 	c.p.mu.Unlock()
+	return nil
 }
 
 // compact asks Codex to compact the thread (the user's compaction, assistant_compact.go); it reports the end with
@@ -308,20 +332,15 @@ func (c *codexConn) compacted() {
 	}
 }
 
-// syncTasks reads the thread's background terminals (commands the model left running, Codex's background tasks) into
-// the process's task list: while there are some the process is not reaped, and a restart tells the conversation what
-// it lost (recoverAssistantTasks). Unlike Claude's, a finishing one does not start a turn by itself.
-func (c *codexConn) syncTasks(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+// readBackgroundTasks requires the app-server to return an explicit terminal inventory.
+func (c *codexConn) readBackgroundTasks(ctx context.Context) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	c.mu.Lock()
 	thread := c.threadID
 	c.mu.Unlock()
 	if thread == "" {
-		return
+		return nil, errors.New("no Codex thread for background inventory")
 	}
 	var res struct {
 		Data *[]struct {
@@ -329,19 +348,30 @@ func (c *codexConn) syncTasks(ctx context.Context) {
 		} `json:"data"`
 	}
 	if err := c.call(ctx, "thread/backgroundTerminals/list", map[string]any{"threadId": thread}, &res); err != nil {
+		return nil, err
+	}
+	if res.Data == nil {
+		return nil, errors.New("Codex background inventory is missing")
+	}
+	tasks := make([]string, 0, len(*res.Data))
+	for _, t := range *res.Data {
+		tasks = append(tasks, "后台命令："+unwrapShell(t.Command))
+	}
+	return tasks, nil
+}
+
+// syncTasks records the thread's background terminals so they keep it resident and a restart can report lost work.
+func (c *codexConn) syncTasks(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tasks, err := c.readBackgroundTasks(ctx)
+	if err != nil {
 		if !errors.Is(err, context.Canceled) {
-			c.p.ownerOr(c.n).logger.Printf("assistant codex %s: list background terminals: %v", short(thread), err)
+			c.p.ownerOr(c.n).logger.Printf("assistant codex %s: list background terminals: %v", short(c.p.id), err)
 		}
 		c.p.invalidateUpdateTasks()
 		return
-	}
-	if res.Data == nil {
-		c.p.invalidateUpdateTasks() // an absent or null list is unknown, never proof that a restart kills no work
-		return
-	}
-	tasks := []string{}
-	for _, t := range *res.Data {
-		tasks = append(tasks, "后台命令："+unwrapShell(t.Command))
 	}
 	c.p.mu.Lock()
 	c.p.tasks, c.p.tasksObserved = tasks, true

@@ -69,14 +69,53 @@ const flush = async () => {
   await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
-const grouping = () => host.querySelector<HTMLElement>('[role="radiogroup"][aria-label="Agent 分组"]')!;
-const segments = () => [...grouping().querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-const checked = () => segments().find((b) => b.getAttribute("aria-checked") === "true")?.getAttribute("aria-label");
+// the grouping is one menu button on the Agents title row naming the current one ("按机器 ⌄"); its menu lists the
+// groupings as radios
+const grouping = () => host.querySelector<HTMLButtonElement>(`button[aria-haspopup="menu"][aria-label^="${t("sidebar.grouping_header")}: "]`)!;
+const checked = () => grouping().textContent;
+/** Opens the grouping menu and returns its radios. */
+const openGrouping = async () => {
+  await act(async () => grouping().click());
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+};
+/** The groupings the menu offers and the one it checks, the menu closed again. */
+const offered = async () => {
+  const items = await openGrouping();
+  const shown = { labels: items.map((b) => b.textContent), checked: items.find((b) => b.getAttribute("aria-checked") === "true")?.textContent };
+  await act(async () => grouping().click());
+  expect(document.querySelector('[role="menuitemradio"]')).toBeNull();
+  return shown;
+};
+const choose = async (label: string) => {
+  const items = await openGrouping();
+  await act(async () => items.find((b) => b.textContent === label)!.click());
+  await flush();
+};
 // the Agents block's body: the segments, the quick filter and the groups (the personal agents' Loading... is elsewhere)
 const agentsBlock = () => grouping().closest<HTMLElement>("[data-sidebar-agents]")!;
 const render = async () => {
   act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
+};
+// Collapse all / Expand all is a row of the title row's ⋯ (2026-12-02; it was a button beside it)
+const listMenu = () => agentsBlock().querySelector<HTMLButtonElement>("[data-sidebar-agents-controls] [data-testid=agents-list-menu]");
+const menuOpen = () => document.body.querySelector('[role="menu"]') !== null;
+const isFoldRow = (r: Element) => r.textContent === t("sidebar.fold_all") || r.textContent === t("sidebar.open_all");
+/** The ⋯'s fold rows, the ⋯ opened for them (left open). */
+const foldRows = async () => {
+  if (!menuOpen()) await act(async () => listMenu()!.click());
+  return [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')].filter(isFoldRow);
+};
+const foldRow = async () => (await foldRows())[0] ?? null;
+const closeMenu = async () => {
+  if (menuOpen()) await act(async () => listMenu()!.click());
+  expect(menuOpen()).toBe(false);
+};
+/** Chooses the ⋯'s fold row, which must say `label`. */
+const chooseFold = async (label: string) => {
+  const row = (await foldRow())!;
+  expect(row.textContent).toBe(label);
+  await act(async () => { row.click(); await Promise.resolve(); });
 };
 
 beforeEach(() => {
@@ -109,17 +148,16 @@ describe("按待办 before the todos have loaded", () => {
     await refresh();
     Object.assign(getState(), { assistant: { machine_id: "mac", conversations: [], todos_v2: false } });
     await render();
-    const choose = (label: string) => segments().find((b) => b.getAttribute("aria-label") === label)!.click();
     expect(checked()).toBe("按待办");
     expect(v2TreeLoaded).not.toHaveBeenCalled();
 
-    await act(async () => choose("按机器"));
+    await choose("按机器");
+    expect(checked()).toBe("按机器");
     await act(async () => patchAssistant({ todos_v2: true }));
     await flush();
     expect(v2TreeLoaded).not.toHaveBeenCalled();
 
-    await act(async () => choose("按待办"));
-    await flush();
+    await choose("按待办");
     expect(v2TreeLoaded).toHaveBeenCalledTimes(1);
     expect(agentsBlock().querySelector('[data-tree-branch="todo:td1"]')).not.toBeNull();
   });
@@ -148,8 +186,9 @@ describe("按待办 before the todos have loaded", () => {
     expect(agentsBlock().textContent).toContain("改发布脚本");
     // the agent sits under its to-do; 没挂待办的 is listed (#6458) and holds none
     expect(agentsBlock().querySelector('[data-tree-branch="todo:td1"]')?.textContent).toContain("改发布脚本");
-    expect(agentsBlock().querySelector('[data-tree-branch="todo:none"] [data-tree-branch-row]')?.textContent).toMatch(/^未关联待办.*0 个 Agent$/);
-    expect(agentsBlock().querySelector('[data-tree-branch="todo:none"]')?.textContent).not.toContain("改发布脚本");
+    // 没挂待办的 is listed only while it holds an agent: no empty "0 Agents" group under every list
+    expect(agentsBlock().querySelector('[data-tree-branch="todo:none"]')).toBeNull();
+    expect(agentsBlock().textContent?.match(/改发布脚本/g)).toHaveLength(1);
   });
 
   it("draws the todos as soon as GET /todos answers, while GET /sessions is still on its way", async () => {
@@ -194,34 +233,33 @@ describe("group controls in every Agents view", () => {
     vi.stubGlobal("fetch", hub(() => json({ todos: [todo] })));
     await refresh();
     await render();
-    const action = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
     const disclosures = () => [...agentsBlock().querySelectorAll<HTMLButtonElement>("[data-sidebar-group-heading] button[aria-expanded]")].filter((b) => !b.closest("[data-sidebar-agents-controls]"));
     expect(disclosures().length).toBeGreaterThan(0);
-    expect(host.querySelectorAll("[data-sidebar-agents-controls] [data-testid=agents-fold-all]")).toHaveLength(1);
-    await act(async () => { action("全部折叠").click(); await Promise.resolve(); });
+    expect(await foldRows()).toHaveLength(1);
+    await chooseFold("全部折叠");
     expect(disclosures().every((b) => b.getAttribute("aria-expanded") === "false")).toBe(true);
     expect(grouping().closest("[inert]")).toBeNull();
     await flush();
-    await act(async () => { action("全部展开").click(); await Promise.resolve(); });
+    await chooseFold("全部展开");
     expect(disclosures().every((b) => b.getAttribute("aria-expanded") === "true")).toBe(true);
     await flush();
     const first = disclosures()[0]!;
-    await act(async () => { action("全部折叠").click(); await Promise.resolve(); });
+    await chooseFold("全部折叠");
     await flush();
     await act(async () => { first.click(); await Promise.resolve(); });
     await flush();
     expect(first.getAttribute("aria-expanded")).toBe("true");
-    expect(action("全部折叠")).not.toBeNull();
-    await act(async () => { action("全部折叠").click(); await Promise.resolve(); });
+    // one group open again: the row offers to fold
+    await chooseFold("全部折叠");
     expect(first.getAttribute("aria-expanded")).toBe("false");
   });
 });
 
 // Collapse all / Expand all act on the list under the controls only (#6447): the grouping tabs, the quick filters and
-// the title row's Filter (#6589: the list has no search field of its own) stay on screen while every group folds to its
-// heading; the chat-list view has no groups to fold to, so it has no button (a first fix folded the whole block there,
-// the controls with it).
-describe("the fold-all button keeps the Agents controls", () => {
+// the title row's ⋯ (holding the Filter since 2026-12-02; #6589: the list has no search field of its own) stay on screen
+// while every group folds to its heading; the chat-list view has no groups to fold to, so the ⋯ has no fold row (a
+// first fix folded the whole block there, the controls with it).
+describe("the ⋯'s fold-all row keeps the Agents controls", () => {
   /** On screen: not inside an inert box or a closed Collapse (0fr), the two ways the sidebar folds. */
   const onScreen = (el: Element | null | undefined) => {
     for (let e: Element | null = el ?? null; e; e = e.parentElement) {
@@ -232,9 +270,9 @@ describe("the fold-all button keeps the Agents controls", () => {
   const controls = () => ({
     tabs: onScreen(grouping()),
     filters: onScreen(agentsBlock().querySelector(`[role="radiogroup"][aria-label="${t("sidebar.quick_filters")}"]`)),
-    filter: onScreen(agentsBlock().querySelector("[data-sidebar-agents-controls] [data-testid=agent-filter-button]")),
+    menu: onScreen(listMenu()),
   });
-  const everyControl = { tabs: true, filters: true, filter: true };
+  const everyControl = { tabs: true, filters: true, menu: true };
   /** The agent's title, wherever the grouping draws it. */
   const agentShown = () => {
     const walk = document.createTreeWalker(agentsBlock(), NodeFilter.SHOW_TEXT);
@@ -243,12 +281,14 @@ describe("the fold-all button keeps the Agents controls", () => {
   };
   const headings = () => [...agentsBlock().querySelectorAll<HTMLButtonElement>("[data-sidebar-group-heading] button[aria-expanded]")]
     .filter((b) => !b.closest("[data-sidebar-agents-controls]") && onScreen(b));
-  const foldAll = () => host.querySelector<HTMLButtonElement>("[data-sidebar-agents-controls] [data-testid=agents-fold-all]");
-  /** The glyph an icon draws, and the one the button shows: corners in (Collapse all) or out (Expand all). */
+  /** The glyph an icon draws, and the one the row shows: corners in (Collapse all) or out (Expand all). */
   const glyph = (name: IconName) => renderToStaticMarkup(<Icon name={name} />).match(/ d="([^"]+)"/)?.[1];
-  const shows = () => foldAll()?.querySelector("path")?.getAttribute("d");
-  const press = async () => {
-    await act(async () => { foldAll()!.click(); await Promise.resolve(); });
+  /** The ⋯ opened: the fold row's label and icon, then the row chosen. */
+  const press = async (label: string, icon: IconName) => {
+    const row = (await foldRow())!;
+    expect(row.textContent).toBe(label);
+    expect(row.querySelector("path")?.getAttribute("d")).toBe(glyph(icon));
+    await act(async () => { row.click(); await Promise.resolve(); });
     await flush();
   };
 
@@ -259,10 +299,8 @@ describe("the fold-all button keeps the Agents controls", () => {
     await render();
     expect(controls()).toEqual(everyControl);
     expect(agentShown()).toBe(true);
-    expect(foldAll()!.getAttribute("aria-label")).toBe("全部折叠");
-    expect(shows()).toBe(glyph("foldToggle"));
 
-    await press();
+    await press("全部折叠", "foldToggle");
     expect(controls()).toEqual(everyControl);
     expect(headings().length).toBeGreaterThan(0);
     expect(headings().every((b) => b.getAttribute("aria-expanded") === "false")).toBe(true);
@@ -270,24 +308,24 @@ describe("the fold-all button keeps the Agents controls", () => {
     // by to-do, each to-do is one row, its agents folded under it (no project or repository level above it, #6458)
     if (mode === "todo") expect(agentsBlock().querySelector('[data-tree-branch="todo:td1"] [data-tree-branch-row]')?.textContent).toContain(todo.title);
     if (mode === "todo") expect(onScreen(agentsBlock().querySelector('[data-tree-branch="todo:td1"] [data-tree-branch-row]'))).toBe(true);
-    expect(foldAll()!.getAttribute("aria-label")).toBe("全部展开");
-    expect(shows()).toBe(glyph("unfoldToggle"));
 
-    await press();
+    await press("全部展开", "unfoldToggle");
     expect(controls()).toEqual(everyControl);
     expect(headings().every((b) => b.getAttribute("aria-expanded") === "true")).toBe(true);
     expect(agentShown()).toBe(true);
-    expect(shows()).toBe(glyph("foldToggle"));
+    expect((await foldRow())?.textContent).toBe("全部折叠");
+    await closeMenu();
   });
 
-  it("has no button in the chat-list view, whose rows stay under the controls", async () => {
+  it("has no fold row in the chat-list view, whose rows stay under the controls", async () => {
     localStorage.setItem("persona.agentGrouping", "machine");
     localStorage.setItem("persona.agentChatList", "1");
     vi.stubGlobal("fetch", hub(() => json({ todos: [todo] })));
     await refresh();
     await render();
     expect(host.querySelector("[data-testid=agent-chatlist-section]")).not.toBeNull();
-    expect(foldAll()).toBeNull();
+    expect(await foldRows()).toHaveLength(0);
+    await closeMenu();
     expect(controls()).toEqual(everyControl);
     expect(agentShown()).toBe(true);
   });
@@ -297,7 +335,9 @@ describe("按待办's 最近（未运行）", () => {
   it("has no ⓘ, its name saying what it holds, and is listed only with something in it (#6447)", async () => {
     localStorage.setItem("persona.agentGrouping", "todo");
     const gone: Session = { ...agent, session_id: "s2", title: "旧的发布检查", status: "offline", state: "offline" };
-    let sessions = [agent, gone];
+    // an agent on no to-do, so 没挂待办的 is listed (it is only with something in it)
+    const loose: Session = { ...agent, session_id: "s3", title: "看看日志" };
+    let sessions = [agent, loose, gone];
     vi.stubGlobal("fetch", vi.fn((url: string) => {
       if (new URL(url, "http://hub").pathname.endsWith("/api/v1/todos")) return json({ todos: [todo] });
       if (url.endsWith("/api/v1/sessions")) return json({ sessions });
@@ -317,11 +357,11 @@ describe("按待办's 最近（未运行）", () => {
     act(() => root.unmount());
     reset();
     root = createRoot(host);
-    sessions = [agent];
+    sessions = [agent, loose];
     await refresh();
     await render();
     expect(recent()).toBeNull();
-    expect(agentsBlock().querySelector('[data-tree-branch="todo:none"]')).not.toBeNull();
+    expect(agentsBlock().querySelector('[data-tree-branch="todo:none"] [data-tree-branch-row]')?.textContent).toMatch(/^未关联待办.*1 个 Agent/);
   });
 });
 
@@ -330,7 +370,7 @@ describe("a hub without todos (GET /todos 404)", () => {
     vi.stubGlobal("fetch", hub(() => json({ error: "not found" }, 404)));
     await refresh();
     await render();
-    expect(segments().map((b) => b.textContent)).toEqual(["机器", "仓库", "项目", "状态"]);
+    expect(await offered()).toEqual({ labels: ["按机器", "按仓库", "按项目", "按状态"], checked: "按机器" });
     expect(checked()).toBe("按机器");
     expect(agentsBlock().textContent).toContain("工作电脑");
     expect(agentsBlock().textContent).not.toContain("加载中…");
@@ -348,7 +388,7 @@ describe("a hub without todos (GET /todos 404)", () => {
     vi.stubGlobal("fetch", hub(() => json({ todos: [todo] })));
     await act(async () => { await refresh(); });
     await flush();
-    expect(segments()[0].getAttribute("aria-label")).toBe("按待办");
+    expect((await offered()).labels[0]).toBe("按待办");
     expect(checked()).toBe("按待办");
     expect(agentsBlock().textContent).toContain("天气 App 发 1.3 版");
   });
@@ -382,8 +422,8 @@ describe("relative-time Agents filters", () => {
 describe("stable machine, workspace and tab order (#11801)", () => {
   it("ignores activity during hover, focus, background updates and reloads", async () => {
     localStorage.setItem("persona.agentGrouping", "machine");
-    // A browser that used the removed activity sort gets the same stable placement.
-    localStorage.setItem("persona.agentSort", "updated");
+    // the stable placement is the Agents ⋯'s structural sort (priority, by the hub's rank, is the default)
+    localStorage.setItem("persona.agentSort", "structural");
     const placed = (id: string, machine_id: string, space: string, slot_index: number, hour: number): Session => ({
       machine_id, session_id: id, title: id, cwd: `/${space}`, status: "idle", state: "idle", updated_at: `2026-01-01T0${hour}:00:00Z`,
       space_id: space, space_name: space, space_index: space === "alpha" ? 0 : 1, slot_id: id, slot_index,
@@ -402,15 +442,25 @@ describe("stable machine, workspace and tab order (#11801)", () => {
     await render();
     const order = () => [...agentsBlock().querySelectorAll<HTMLAnchorElement>('a[href^="/t/"]')].map((a) => a.getAttribute("href"));
     const expected = ["/t/mac/alpha/a1", "/t/mac/alpha/a2", "/t/mac/beta/b1", "/t/pc/gamma/c1"];
+    // every workspace is idle, so each computer folds them under Idle spaces: open both for this visit
+    const idleNames = [1, 2].map((count) => t("sidebar.idle_spaces", { count }));
+    const idleSpaces = () => [...agentsBlock().querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].filter((b) => idleNames.includes(b.textContent ?? ""));
+    expect(idleSpaces().map((b) => b.textContent)).toEqual([t("sidebar.idle_spaces", { count: 2 }), t("sidebar.idle_spaces", { count: 1 })]);
+    for (const b of idleSpaces()) if (b.getAttribute("aria-expanded") === "false") await act(async () => b.click());
+    await flush();
     expect(order()).toEqual(expected);
 
     const hovered = agentsBlock().querySelector<HTMLAnchorElement>('a[href="/t/mac/alpha/a1"]')!;
     act(() => {
+      // the pointer over the sidebar (lib/sidebar-engaged.ts listens for pointerenter on its root), then over the row
+      hovered.closest("[data-sidebar-root]")!.dispatchEvent(new Event("pointerenter"));
       hovered.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
       hovered.focus();
       upsertSession({ ...sessions[0]!, state: "needs_you", status: "idle", updated_at: "2026-01-01T10:00:00Z" });
     });
     await flush();
+    // held still under the pointer and focus: the row's workspace stays where it is (under Idle spaces), its idle
+    // neighbour stays listed and the focused row keeps its element
     expect(order()).toEqual(expected);
     expect(document.activeElement).toBe(hovered);
 
@@ -419,6 +469,8 @@ describe("stable machine, workspace and tab order (#11801)", () => {
     root = createRoot(host);
     await refresh();
     await render();
+    // the Idle spaces opened on this visit stay open across the remount, in the same order
+    expect(idleSpaces().every((b) => b.getAttribute("aria-expanded") === "true")).toBe(true);
     expect(order()).toEqual(expected);
   });
 

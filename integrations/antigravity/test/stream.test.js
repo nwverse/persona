@@ -132,7 +132,9 @@ test('AGY companion clears TimerCondition-cancelled and expired one-shot timers 
   ])
 
   // 2) One-shot timer whose deadline + 60s grace passes with NO further transcript writes clears automatically.
-  const soonStart = new Date(Date.now() - 60_600).toISOString()
+  // Leave a full polling margin inside the grace window, even on a loaded CI runner; the row must first be observed
+  // running and then expire without another transcript write. The expiry assertions below stay unchanged.
+  const soonStart = new Date(Date.now() - 59_000).toISOString()
   append(
     { step_index: 4, type: 'PLANNER_RESPONSE', created_at: soonStart, tool_calls: [{ name: 'schedule', args: { DurationSeconds: 1 } }] },
     { step_index: 5, type: 'GENERIC', status: 'RUNNING', created_at: soonStart, content: `Created At: ${soonStart}\nTool is running as a background task with task id: ${taskID(3)}\nTask Description: Timer: 1s, Prompt: Quiet expiry` },
@@ -262,6 +264,108 @@ function nativeState(directory, status, stepCount, notFullyIdle = 0) {
 }
 
 const sessionStatus = (node) => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)?.status
+
+function subagentReceipt(index, child, at) {
+  const header = 'Created At: ' + at + '\nCompleted At: ' + at + '\n'
+  return { step_index: index, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: at,
+    content: header + header + 'Created the following subagent:\n' + JSON.stringify({
+      conversationId: child, logAbsoluteUri: 'file:///example/log', workspaceUris: [],
+    }, null, 2) }
+}
+
+test('parallel subagent receipts and native summaries keep the quiet parent prompt alive', async (t) => {
+  const logs = []
+  const { node, directory, promptCount } = await fixture(t, {
+    exportPollMs: 20, promptInactivityMs: 550, log: (line) => logs.push(line),
+  })
+  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  const one = '22222222-2222-4222-8222-222222222221'
+  const two = '22222222-2222-4222-8222-222222222222'
+  const unrelated = '22222222-2222-4222-8222-222222222223'
+  const put = (writes) => {
+    const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+      const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, 0, 1, '', '[]', ?)")
+      for (const [id, status] of writes) insert.run(id, 'CASCADE_RUN_STATUS_' + status, new Date().toISOString())
+    } finally { db.close() }
+  }
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run two reviews.' })
+  await promptCount(1)
+  put([[one, 'RUNNING'], [two, 'RUNNING'], [unrelated, 'RUNNING']])
+  const at = new Date().toISOString()
+  const steps = [
+    userStep(0, 'Run two reviews.'),
+    { ...replyStep(1, ''), created_at: at, tool_calls: [{ name: 'invoke_subagent' }, { name: 'invoke_subagent' }] },
+    subagentReceipt(2, one, at), subagentReceipt(3, two, at), replyStep(4, 'Waiting for both reviews.'),
+    { ...replyStep(5, ''), created_at: at, tool_calls: [{ name: 'read_file' }] },
+    subagentReceipt(6, unrelated, at),
+  ]
+  transcripts(directory, steps, steps)
+  const holds = () => logs.filter((line) => line.includes('keeping the wait')).length
+  await until('first inactivity check', () => holds() || row()?.turn_error)
+  assert.equal(row()?.turn_error, undefined, 'live children must keep the parent prompt open')
+  put([[one, 'IDLE']])
+  await until('second inactivity check', () => holds() > 1 || row()?.turn_error)
+  assert.equal(row()?.turn_error, undefined, 'the second child is still running')
+  put([[two, 'IDLE']])
+  await until('a stalled parent expires once both children are idle', () => row()?.turn_error?.includes('prompt inactive'))
+  assert.equal(holds(), 2, 'completed children must no longer extend the wait')
+})
+
+test('an exported subagent report renews the prompt inactivity window once', async (t) => {
+  const windowMs = 650
+  const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
+    exportPollMs: 20, promptInactivityMs: windowMs,
+  })
+  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  const send = 'Wait for a report.'
+  await node.peer.call('session.send', { session_id: SESSION, text: send })
+  await promptCount(1)
+  await chunk('Waiting for the review.')
+  const steps = [userStep(0, send), replyStep(1, 'Waiting for the review.')]
+  transcripts(directory, steps, steps)
+  await new Promise((resolve) => setTimeout(resolve, windowMs / 2))
+  const at = new Date().toISOString()
+  const report = { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: at,
+    content: 'The following is a <SYSTEM_MESSAGE> from the system.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=' + at +
+      ' sender=22222222-2222-4222-8222-222222222221 priority=MESSAGE_PRIORITY_HIGH content=Review complete.' }
+  const withReport = [...steps, report]
+  transcripts(directory, withReport, withReport)
+  await new Promise((resolve) => setTimeout(resolve, windowMs * 0.7))
+  assert.equal(row()?.turn_error, undefined, 'the original deadline must not expire after a newly exported report')
+  assert.equal(runtime.idle(), false, 'the native prompt is still pending')
+  await until('an unchanged report stops extending the watchdog', () => row()?.turn_error?.includes('prompt inactive'))
+  assert.equal(row()?.status === 'working', false)
+})
+
+test('foreground settlement does not disable recovery when background work ends silently', async (t) => {
+  const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
+    exportPollMs: 20, bgWaitGraceMs: 0, promptInactivityMs: 400,
+  })
+  const send = 'Start a background check.'
+  await node.peer.call('session.send', { session_id: SESSION, text: send })
+  await promptCount(1)
+  await chunk('The check has started.')
+  const at = new Date().toISOString()
+  const steps = [userStep(0, send),
+    { ...replyStep(1, ''), created_at: at, tool_calls: [{ name: 'run_command' }] },
+    { step_index: 2, type: 'GENERIC', status: 'RUNNING', created_at: at,
+      content: 'Tool is running as a background task with task id: ' + RAW + '/task-1' },
+    replyStep(3, 'The check has started.'),
+  ]
+  transcripts(directory, steps, steps)
+  const marker = join(directory, 'config/brain', RAW, '.persona-turn-completion')
+  await until('the foreground reply has settled', () => readFileSync(marker, 'utf8').trim())
+  assert.equal(runtime.idle(), false, 'foreground settlement must leave ACP prompt pending')
+
+  steps[2] = { ...steps[2], status: 'DONE', updated_at: new Date().toISOString() }
+  transcripts(directory, steps, steps)
+  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  await until('background completion appears on the session', () => row()?.background_ended?.length)
+  await until('a still-stuck prompt expires after its task finishes', () => row()?.turn_error?.includes('prompt inactive'), 1200)
+})
 
 test('autonomous wakes stream work and settle only once native work is idle and exported', async (t) => {
   const { node, directory, calls, update, chunk, runtime } = await fixture(t, { exportPollMs: 20 })
@@ -890,9 +994,9 @@ test('normal AGY pages recover the complete native reply through the same source
 
 test('live AGY items apply Persona page limits to the complete native reply', async (t) => {
   const { node, directory } = await fixture(t)
-  const complete = '## Report\n' + 'A detailed report row.\n'.repeat(2000) + 'Literal example: <truncated 7 bytes>.'
+  const complete = '## Report\n' + 'A detailed report row.\n'.repeat(2500) + 'Literal example: <truncated 7 bytes>.'
   transcripts(directory,
-    [userStep(0, 'Read the report.'), { ...replyStep(1, '## Report\n<truncated 40000 bytes>\nEnd.'), truncated_fields: ['content'] }],
+    [userStep(0, 'Read the report.'), { ...replyStep(1, '## Report\n<truncated 56000 bytes>\nEnd.'), truncated_fields: ['content'] }],
     [userStep(0, 'Read the report.'), replyStep(1, complete)])
   await until('the reply is pushed', () => node.last('session.items')?.to_seq === 2)
   const reply = node.last('session.items').items.find((item) => item.role === 'assistant' && item.kind === 'text')
@@ -1595,4 +1699,108 @@ test('runtime session.image reads only referenced local images and bounds file a
   const traversal = `agy-${RAW}/../${RAW}`
   await assert.rejects(fetch(imageItems[0].id, { session_id: traversal }), { code: 'not_found' })
   await assert.rejects(node.peer.call('session.items', { session_id: traversal }), { code: 'not_found' })
+})
+
+test('long conversation export rewrite emits a lightweight history-reset span instead of replaying full history', { timeout: 25_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 40, watchPollMs: 40 }, { assistant: true })
+  const prior = []
+  for (let i = 0; i < 10; i++) {
+    prior.push(
+      { ...userStep(i * 2, `Historical prompt ${i + 1}`), created_at: `2026-01-01T00:00:${String(i * 2).padStart(2, '0')}Z` },
+      { ...replyStep(i * 2 + 1, `Historical reply ${i + 1}`), created_at: `2026-01-01T00:00:${String(i * 2 + 1).padStart(2, '0')}Z` },
+    )
+  }
+  transcripts(directory, prior, prior)
+  await until('seed history pushed or settled', async () => (await node.peer.call('session.items', { session_id: SESSION, turns: 1 })).to_seq === 20)
+  // Align watcher cursor after initial seed write.
+  await until('initial watched seq synced to 20', () => node.last('session.items')?.to_seq === 20)
+  const idle = await node.peer.call('session.items', { session_id: SESSION, turns: 2 })
+  assert.equal(idle.to_seq, 20)
+  const pushedBefore = node.all('session.items').length
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Latest long-chat prompt.', assistant: true })
+  await promptCount(1)
+  await chunk('Latest long-chat reply.')
+  update({ end: true })
+  await until('settled synthetic reply pushed incrementally', () =>
+    node.all('session.items').slice(pushedBefore).some((b) => b.items.some((it) => it.text === 'Latest long-chat reply.')),
+  )
+  for (const batch of node.all('session.items').slice(pushedBefore)) {
+    assert.equal(batch.history, idle.history)
+    assert.ok(batch.from_seq >= 20, `expected incremental push from >=20, got ${batch.from_seq}`)
+  }
+
+  // Native export flushes all 22 steps (> REWRITE_INLINE_MAX_ITEMS): companion must emit a lightweight reset span, never from_seq: 0 with 22 items.
+  const flushed = [
+    ...prior,
+    { ...userStep(20, 'Latest long-chat prompt.'), created_at: '2026-01-01T00:01:00Z' },
+    { ...replyStep(21, 'Latest long-chat reply.'), created_at: '2026-01-01T00:01:01Z' },
+  ]
+  transcripts(directory, flushed, flushed)
+  await until('lightweight history-reset span emitted on native export', () => {
+    const latest = node.last('session.items')
+    return latest && latest.history !== idle.history && latest.to_seq === 22
+  })
+  const resetBatch = node.last('session.items')
+  assert.deepEqual(resetBatch.items, [], 'long-history rewrite must not replay unfolded history over WS')
+  assert.equal(resetBatch.from_seq, 22, 'lightweight history-reset span must anchor from_seq at to_seq')
+  assert.equal(resetBatch.to_seq, 22)
+
+  // Client reloads folded latest 2 turns via session.items and gets the canonical history & items.
+  const reloaded = await node.peer.call('session.items', { session_id: SESSION, turns: 2 })
+  assert.equal(reloaded.history, resetBatch.history)
+  assert.equal(reloaded.has_more, true)
+  assert.deepEqual(
+    reloaded.items.filter((it) => it.kind === 'text').map((it) => it.text),
+    ['Historical prompt 10', 'Historical reply 10', 'Latest long-chat prompt.', 'Latest long-chat reply.'],
+  )
+  assert.equal(reloaded.items.at(-1).kind, 'turn_duration')
+
+  // Subsequent incremental step continues normally under the new history.
+  const nextExport = [
+    ...flushed,
+    { ...userStep(22, 'Follow-up after reset.'), created_at: '2026-01-01T00:01:05Z' },
+  ]
+  transcripts(directory, nextExport, nextExport)
+  await until('incremental append after lightweight reset', () => node.last('session.items')?.to_seq === 23)
+  const incBatch = node.last('session.items')
+  assert.equal(incBatch.history, resetBatch.history)
+  assert.equal(incBatch.from_seq, 22)
+  assert.equal(incBatch.to_seq, 23)
+  assert.deepEqual(incBatch.items.map((it) => it.text), ['Follow-up after reset.'])
+})
+
+test('short conversation rewrite exceeding byte cap emits a lightweight history-reset span', { timeout: 25_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 40, watchPollMs: 40 }, { assistant: true })
+  const bigReply = 'R'.repeat(20 * 1024)
+  const prior = [
+    { ...userStep(0, 'First prompt'), created_at: '2026-01-01T00:00:00Z' },
+    { ...replyStep(1, bigReply), created_at: '2026-01-01T00:00:01Z' },
+    { ...userStep(2, 'Second prompt'), created_at: '2026-01-01T00:00:02Z' },
+    { ...replyStep(3, bigReply), created_at: '2026-01-01T00:00:03Z' },
+  ]
+  transcripts(directory, prior, prior)
+  await until('seed large short history synced', () => node.last('session.items')?.to_seq === 4)
+  const idle = await node.peer.call('session.items', { session_id: SESSION })
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Third prompt', assistant: true })
+  await promptCount(1)
+  await chunk('Third reply')
+  update({ end: true })
+  await until('third reply settled', () => node.last('session.items')?.items.some((it) => it.text === 'Third reply'))
+
+  const flushed = [
+    ...prior,
+    { ...userStep(4, 'Third prompt'), created_at: '2026-01-01T00:00:04Z' },
+    { ...replyStep(5, 'Third reply'), created_at: '2026-01-01T00:00:05Z' },
+  ]
+  transcripts(directory, flushed, flushed)
+  await until('oversized-bytes short rewrite emits lightweight reset', () => {
+    const latest = node.last('session.items')
+    return latest && latest.history !== idle.history && latest.to_seq === 6
+  })
+  const resetBatch = node.last('session.items')
+  assert.deepEqual(resetBatch.items, [])
+  assert.equal(resetBatch.from_seq, 6)
+  assert.equal(resetBatch.to_seq, 6)
 })

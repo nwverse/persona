@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,8 +40,8 @@ const (
 	reviewCancelled = "cancelled"
 )
 
-// maxReworkRounds is the strict circuit breaker for consecutive stalled/low-ROI rework rounds
-// (repeated_error, low_roi_edge, or legacy unspecified rework).
+// maxReworkRounds is the default strict circuit breaker for consecutive stalled/low-ROI rework rounds
+// (repeated_error, low_roi_edge, or legacy unspecified rework) when assistant.max_rework_rounds is unset.
 const maxReworkRounds = 2
 
 // maxTotalReworkRounds is the overall safety valve across all rework kinds (including external_input
@@ -161,12 +162,15 @@ type TaskReview struct {
 	FollowUpTodoID string `json:"follow_up_todo_id,omitempty"`
 	// A needs_user review's decision (#3804, decision.go): why only the owner can decide, what is to be decided, the
 	// option recommended, the options (the recommended first) and what waiting costs.
-	WhyOwner      string           `json:"why_owner,omitempty"`
-	Reason        string           `json:"reason,omitempty"`
-	Recommend     string           `json:"recommend,omitempty"`
-	Options       []DecisionOption `json:"options,omitempty"`
-	CostOfWaiting string           `json:"cost_of_waiting,omitempty"`
-	CanWait       bool             `json:"can_wait,omitempty"`
+	WhyOwner       string           `json:"why_owner,omitempty"`
+	Headline       string           `json:"headline,omitempty"`
+	Reason         string           `json:"reason,omitempty"`
+	EvidenceDetail string           `json:"evidence_detail,omitempty"`
+	VisualEvidence *visualEvidence  `json:"visual_evidence,omitempty"`
+	Recommend      string           `json:"recommend,omitempty"`
+	Options        []DecisionOption `json:"options,omitempty"`
+	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
+	CanWait        bool             `json:"can_wait,omitempty"`
 	// Deadline and Reversible: the needs_user decision's deadline and whether its recommendation can be undone, as the
 	// supervisor's task_review said them (decision_deadline.go); absent when it gave none, and on reviews from before
 	// they were kept.
@@ -181,6 +185,8 @@ type TaskReview struct {
 	// DueResends: how many times its parked_due was told again because no task_review followed the reminder.
 	DueResends        int                       `json:"due_resends,omitempty"`
 	DueDeliveredAt    time.Time                 `json:"due_delivered_at,omitzero"`
+	WatchStopped      bool                      `json:"watch_stopped,omitempty"`
+	WatchObservation  *parkWatchObservation     `json:"watch_observation,omitempty"`
 	DeployObservation parkDeploymentObservation `json:"deploy_observation,omitzero"`
 	// ParkEndedAt is recorded when this wait is replaced or resolved, so its time is excluded from stalled checks.
 	ParkEndedAt time.Time `json:"park_ended_at,omitzero"`
@@ -237,9 +243,10 @@ type OwnerWait struct {
 }
 
 type ReviewCheck struct {
-	Criterion string `json:"criterion"`
-	Met       bool   `json:"met"`
-	Evidence  string `json:"evidence,omitempty"`
+	Artifacts []assistantwire.CriterionArtifact `json:"artifacts,omitempty"`
+	Criterion string                            `json:"criterion"`
+	Met       bool                              `json:"met"`
+	Evidence  string                            `json:"evidence,omitempty"`
 }
 
 func (v *Supervision) clone() *Supervision {
@@ -252,12 +259,24 @@ func (v *Supervision) clone() *Supervision {
 	out.Reviews = make([]TaskReview, len(v.Reviews))
 	for i, r := range v.Reviews {
 		out.Reviews[i] = r
+		if r.WatchObservation != nil {
+			o := *r.WatchObservation
+			if o.Failure != nil {
+				failure := *o.Failure
+				o.Failure = &failure
+			}
+			out.Reviews[i].WatchObservation = &o
+		}
 		if r.Handoff != nil {
 			handoff := *r.Handoff
 			out.Reviews[i].Handoff = &handoff
 		}
 		out.Reviews[i].Checks = slices.Clone(r.Checks)
+		for j := range out.Reviews[i].Checks {
+			out.Reviews[i].Checks[j].Artifacts = slices.Clone(r.Checks[j].Artifacts)
+		}
 		out.Reviews[i].Options = slices.Clone(r.Options)
+		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
 		out.Reviews[i].Evidence = r.Evidence.clone()
 		if r.Automatic != nil {
 			a := *r.Automatic
@@ -387,9 +406,10 @@ func supervisionFromRow(r db.TodoSupervisionRow) *Supervision {
 		_ = json.Unmarshal(r.InvestigationFindings, v.Investigation)
 	}
 	if len(r.AutoReview) > 0 {
-		var a AutoReview
+		var a storedAutoReview
 		if json.Unmarshal(r.AutoReview, &a) == nil {
-			v.AutoReview = &a
+			a.workerSessionID = a.WorkerSessionID
+			v.AutoReview = &a.AutoReview
 		}
 	}
 	if len(r.Waits) > 0 {
@@ -439,14 +459,19 @@ func (v *Supervision) reworkBlocked(kind string) (blocked, safetyCap bool, count
 }
 
 func (v *Supervision) reworkBlockedForPolicy(kind string, modelLed bool) (blocked, safetyCap bool, count int) {
+	return v.reworkBlockedWithLimit(kind, modelLed, maxReworkRounds)
+}
+
+func (v *Supervision) reworkBlockedWithLimit(kind string, modelLed bool, stalledCap int) (blocked, safetyCap bool, count int) {
 	if v == nil {
 		return false, false, 0
 	}
 	if v.Round >= maxTotalReworkRounds {
 		return true, true, v.Round
 	}
+	limit := effectiveMaxReworkRounds(stalledCap)
 	if !modelLed && isStalledReworkKind(kind) {
-		if stalled := v.stalledReworkRounds(); stalled >= maxReworkRounds {
+		if stalled := v.stalledReworkRounds(); stalled >= limit {
 			return true, false, stalled
 		}
 	}
@@ -476,7 +501,7 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 		ownerWork = json.RawMessage("[]")
 	}
 	if v.AutoReview != nil {
-		auto, _ = json.Marshal(v.AutoReview)
+		auto, _ = json.Marshal(storedAutoReview{AutoReview: *v.AutoReview, WorkerSessionID: v.AutoReview.workerSessionID})
 	}
 	if v.Waits != nil {
 		waits, _ = json.Marshal(v.Waits)
@@ -538,6 +563,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 	if t, ok := s.todoNow(id); !ok || t.Supervision == nil {
 		return
 	}
+	s.clearDriftCheck(id)
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {

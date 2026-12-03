@@ -307,10 +307,29 @@ so a day's number is the same sum as today's tokens on the Machines page.
 - **Hours** (`GET /api/v1/usage/hours?days=N`, 1 to 7, default 7): each hour on the clock from the first day's midnight to the hour under way, with its day and hour on the clock
   (a day the clocks change has 23 or 25; the hour that comes twice is there twice), each machine's share of them, largest first (a machine no longer here has no name), each agent's share
   (`agents`, #9984; `''` for the rows stored before agents were kept apart: they leave the week a week after the update, and a node's first whole window after it re-sends its last 26 hours by agent), and their total.
+- **Today's pace** (`pace` on the hours, #21788; the web's Resources page): today so far (`today`) against the 7 days before it in the user's zone: their average up to this time of day
+  (`usual_by_now`), whole (`usual_day`) and in each hour on the clock (`usual_hours`, 24; an hour a clock change repeats adds to its hour), and `projected`, today's plus their average after
+  this time of day. One sum splits each of the 7 days at today's time of day; a row counts on the side its start is on. No `pace` without Postgres or with nothing used in the 7 days.
 - **Sums** (`db.UsageSpans`): Go works out the day or hour starts in the zone and Postgres sums the rows into them (`width_bucket` over the starts), every machine's together or each machine's or agent's apart,
   through the `machine_usage_ts` index. A row counts in the span its start is in: the minute and 10-minute rows of the last week fall exactly, while the hour rows split a day at the hour
   in a zone whose clock is not a whole hour from UTC.
 - Without Postgres (`stored: false`) both come from the buckets in memory, the last 26 hours.
+
+### One day by machine and model
+
+The Overview's look at yesterday in one request (`GET /api/v1/usage/day?date=YYYY-MM-DD`, hub feature `usage_day`;
+`devices/usage_day.go`, `devicewire/usage_day.go`): one calendar day in the user's zone, midnight to midnight
+(yesterday without `date`; any of the calendar's 371 days, today included), with every machine's tokens (`total`, the
+same sum as that day in **Days** above) and each machine's and each model's part, largest first.
+
+- **Sums**: one read of the rows by directory with their detail (`db.UsageDirSpans`, as a project's breakdown reads
+  them, "Token usage by project" below), which name the machine and the model of every row; Go adds them up both ways.
+  Without Postgres they come from memory, so only the last 26 hours have any.
+- **No cost**: the nodes meter tokens from the Agents' transcripts, and no amount a gateway or provider reported is
+  stored with them, so the day has no cost field. The only money a gateway reports is a launcher key's own spending
+  in its quota (`GET /api/v1/launchers/{name}/quota`'s `usage[].cost_usd`, today, this week or this month as the
+  quota extension reads it, kept a minute), which is by key, not by machine or model, and not kept by day. A day's
+  cost would have to be recorded from such reports first; it is never worked out from a price list.
 
 ### Token usage by project
 
@@ -493,7 +512,7 @@ Follow dataviz rules:
 - **States**: an older hub (404) says to deploy a newer one; a range or filter with no usage says so in the chart (with **Clear Filters**).
 - **Colors** (`UsageColor`, `apple/Shared/Design`): input blue, output orange, cache write violet, cache read teal, light and dark steps of the categorical palette, validated in the stacking order
   (adjacent pairs ΔE ≥ 24.7 light / 17.3 dark for color-blind readers). Light teal is under 3:1 on a light card, so the legend always writes the numbers.
-- **Numbers** use `TokenFormat` (`apple/Packages/PersonaWire/Sources/PersonaWire/TokenUsage.swift`): K / M / B, three significant digits, no trailing zeros, under 1,000 as is, a rounding to 1,000 moves up a unit (999,500 → 1M). The web uses the same rules.
+- **Numbers** use `TokenFormat` (`apple/Packages/PersonaWire/Sources/PersonaWire/TokenUsage.swift`): K / M / B / T, three significant digits, no trailing zeros, under 1,000 as is, a rounding to 1,000 moves up a unit (999,500 → 1M), in every language (`docs/design/DESIGN_SYSTEM.md`, "Token counts"; `spec/fixtures/token-count`). The web uses the same rules.
 - **Web** (`web/src/views/machines/UsageSection.tsx`, `web/src/lib/tokens.ts`): the same section on a machine's page, before Monitoring (the engine and the self-check moved after it),
   with the chart and the numbers on the left and **By Model** / **By Launcher** on the right on a wide screen; hovering a chart or ← → on it holds a moment in both, Esc lets go.
   The Machines list has **Today's tokens** across the top and a **Tokens** cell on each card, and uses up to three columns on a wide screen (it used to stop at 1000px).
@@ -609,6 +628,24 @@ hub's table, `confirm` and `destructive` actions need the user's confirmation be
 every write that passed the gate is audited; credentials stay in the extension. The whole contract (instances, actions and safety,
 bindings, start and reconnect, routes, audit, tools and what the web draws) is
 [machine-cloud-ops.md](../design/machine-cloud-ops.md).
+
+## Adding a computer over SSH
+
+Web **Machines → Add Computer → Advanced → Connect over SSH** and **Hub Admin → Computers → Advanced** are for
+users who already have key-based SSH access from the hub machine. Set up an alias in the SSH configuration of the
+account running the hub's built-in manager. The remote computer needs the node binary used by the existing SSH
+transport (`~/.persona/bin/personad` by default).
+
+The built-in manager runs `ssh -n -T -o BatchMode=yes -o ConnectTimeout=8 -o ClearAllForwardings=yes -- <alias> true`
+with a 12-second command context. It uses the SSH configuration and host key policy of that account. Only a localized,
+classified reason is sent to the client on failure. The test verifies SSH access. The machine becomes Online when the
+existing transport opens the node connection and the manager reports it.
+
+Add runs the test again and calls the normal live registration path only on success. It stores the entry in the
+manager's own list if it keeps one, or in `hub.json`, and starts connecting immediately. Test attempts record
+`ssh_test` with the outcome and successful registrations record `ssh_add` in the existing machine audit. No SSH
+diagnostics or credentials are recorded. The request shapes and roles are in
+[protocol.md](../protocol/protocol.md) "SSH computer setup".
 
 ## Renaming a computer
 

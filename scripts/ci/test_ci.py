@@ -163,6 +163,18 @@ class PathTests(unittest.TestCase):
         self.assertTrue(paths.select([".github/workflows/release.yml"])["image"])
         self.assertTrue(paths.select([".github/workflows/hub-image.yml"])["image"])
 
+    def test_cross_client_tracking_yaml_selects_scripts_only_while_spec_fixtures_keep_platform_lanes(self):
+        tracking_only = paths.select(["spec/cross-client-tracking.yaml"])
+        self.assertTrue(tracking_only["scripts"])
+        for lane in ("server", "web", "android", "apple", "core", "runtimes", "desktop", "image"):
+            self.assertFalse(tracking_only[lane], lane)
+
+        fixture = paths.select(["spec/fixtures/input-clip/cases.json"])
+        for lane in ("server", "android", "apple", "runtimes", "scripts", "image"):
+            self.assertTrue(fixture[lane], lane)
+
+        self.assertTrue(all(paths.select(["spec/cross-client-tracking.yaml"], all_platforms=True).values()))
+
 
 class PullRequestBaseTests(unittest.TestCase):
     """A PR is compared with the base branch as it is now, not where the PR was opened.
@@ -584,8 +596,13 @@ class AppleWorkflowTests(unittest.TestCase):
     def test_reusable_lane_uses_quoted_environment_not_script_interpolation(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/apple-test.yml').read_text()
-        self.assertIn('options: [ios, ios18, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic]', workflow)
+        self.assertIn('options: [ios, ios18, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.lane == 'ios18'", workflow)
+        # The PersonaVision smoke (#19557) runs only when its lane is picked: never in the main job, nor for CI's ios lane.
+        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
+        vision = workflow.split('\n  vision:\n', 1)[1].split('\n  ios-core-only:\n', 1)[0]
+        self.assertIn("    if: inputs.lane == 'vision'\n", vision)
+        self.assertIn('run: scripts/ci/apple.sh vision', vision)
         floor = workflow.split('\n  ios18:\n', 1)[1]
         for required in ('runs-on: macos-15', '/Applications/Xcode_26.3.app/Contents/Developer',
                          'run: scripts/ci/apple.sh ios18', 'timeout-minutes: 150'):

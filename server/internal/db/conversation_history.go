@@ -128,6 +128,9 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 			}
 		}
 		positions := map[int]int{}
+		// A row equal to the stored one is not written again: a sweep re-reading a page the database already holds
+		// (some runtimes answer every probe with their last items) otherwise rewrote each row, a dead tuple and WAL
+		// every time, about a hundred rows a second on a hub with a few such conversations open.
 		for _, row := range bounded {
 			raw, err := json.Marshal(row.Item)
 			if err != nil {
@@ -136,7 +139,9 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 			b.Queue(`INSERT INTO conversation_items(machine_id,session_id,item_id,seq,payload,complete,source_bytes,position)
 				VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(machine_id,session_id,item_id) DO UPDATE
 				SET seq=EXCLUDED.seq,payload=EXCLUDED.payload,complete=EXCLUDED.complete,source_bytes=EXCLUDED.source_bytes,position=EXCLUDED.position
-				WHERE NOT conversation_items.complete OR EXCLUDED.complete`,
+				WHERE (NOT conversation_items.complete OR EXCLUDED.complete)
+				AND (conversation_items.seq,conversation_items.payload,conversation_items.complete,conversation_items.source_bytes,conversation_items.position)
+					IS DISTINCT FROM (EXCLUDED.seq,EXCLUDED.payload,EXCLUDED.complete,EXCLUDED.source_bytes,EXCLUDED.position)`,
 				p.MachineID, p.SessionID, row.Item.ID, row.Item.Seq, raw, row.Complete, row.SourceBytes, positions[row.Item.Seq])
 			positions[row.Item.Seq]++
 		}
@@ -147,8 +152,10 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 		if err != nil {
 			return err
 		}
+		// Likewise the checkpoint: a page that proves nothing new leaves the row (and its updated_at) as it is.
 		_, err = tx.Exec(ctx, `UPDATE conversation_histories SET history=$3,revision=$4,coverage=$5,tail_seq=$6,updated_at=now()
-			WHERE machine_id=$1 AND session_id=$2`, p.MachineID, p.SessionID, p.History, p.Revision, raw, tail)
+			WHERE machine_id=$1 AND session_id=$2
+			AND (history,revision,coverage,tail_seq) IS DISTINCT FROM ($3::text,$4::bigint,$5::jsonb,$6::integer)`, p.MachineID, p.SessionID, p.History, p.Revision, raw, tail)
 		return err
 	})
 }
@@ -171,24 +178,43 @@ func (d *DB) ConversationHistoryStats(ctx context.Context) (ConversationHistoryS
 	return out, err
 }
 
+// conversationItemsQuery selects up to $6 rows of ($4,$5] from the newest or the oldest end, widened to whole
+// sequence groups: one runtime line can contain many blocks.
+//
+// The rows picked are always one contiguous run of sequence numbers, so the page is everything between the first
+// and last picked seq. The bounds are computed once (a materialized CTE read through scalar subqueries, which
+// Postgres runs as init plans) and the page is a single index range scan on conversation_items_sequence.
+//
+// It used to be `seq IN (SELECT seq FROM selected)` with the CTE inlined. When the table's statistics did not know a
+// conversation (a session created after the last ANALYZE: every new segment of a logical conversation after an
+// engine switch) or its newest sequence numbers (a busy conversation outgrowing the histogram), Postgres estimated a
+// handful of rows and chose a nested-loop semi join that re-ran the LIMIT subquery for every row in the range:
+// tens of millions of rows compared, 19 s for the newest 80 rows of a 30,000-line conversation and over the hub's
+// 29.5 s deadline for larger pages, so /items answered 502 before the node was ever asked (#19453).
+func conversationItemsQuery(newest bool) string {
+	order := "ASC"
+	if newest {
+		order = "DESC"
+	}
+	return fmt.Sprintf(`WITH bounds AS MATERIALIZED (
+		SELECT min(s.seq) AS lo, max(s.seq) AS hi FROM (
+			SELECT i.seq FROM conversation_items i JOIN conversation_histories h USING(machine_id,session_id)
+			WHERE i.machine_id=$1 AND i.session_id=$2 AND h.history=$3 AND i.seq>$4 AND i.seq<=$5
+			ORDER BY i.seq %s,i.position %s,i.item_id LIMIT $6
+		) s
+	) SELECT payload,complete,source_bytes FROM conversation_items i
+		WHERE i.machine_id=$1 AND i.session_id=$2 AND i.seq>$4 AND i.seq<=$5
+		AND i.seq>=(SELECT lo FROM bounds) AND i.seq<=(SELECT hi FROM bounds)
+		ORDER BY i.seq,i.position,i.item_id`, order, order)
+}
+
 // ConversationItems returns bounded ordered rows of the expected generation.
 // A changed generation is an error, never a mixture of old and new items.
 func (d *DB) ConversationItems(ctx context.Context, machine, session, history string, after, through, limit int, newest bool) ([]conversationlog.Item, error) {
 	if limit <= 0 || limit > 10000 {
 		return nil, errors.New("conversation item limit must be between 1 and 10000")
 	}
-	order := "ASC"
-	if newest {
-		order = "DESC"
-	}
-	// Include the entire boundary sequence group: one runtime line can contain many blocks.
-	query := fmt.Sprintf(`WITH selected AS (
-		SELECT i.seq FROM conversation_items i JOIN conversation_histories h USING(machine_id,session_id)
-		WHERE i.machine_id=$1 AND i.session_id=$2 AND h.history=$3 AND i.seq>$4 AND i.seq<=$5
-		ORDER BY i.seq %s,i.position %s,i.item_id LIMIT $6
-	) SELECT payload,complete,source_bytes FROM conversation_items i
-		WHERE i.machine_id=$1 AND i.session_id=$2 AND i.seq>$4 AND i.seq<=$5
-		AND i.seq IN (SELECT seq FROM selected) ORDER BY i.seq,i.position,i.item_id`, order, order)
+	query := conversationItemsQuery(newest)
 	var out []conversationlog.Item
 	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var current string
@@ -219,8 +245,55 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	return out, err
 }
 
+// ConversationItemsContaining returns up to limit durable items of the expected generation
+// in (after, through] whose stored JSON payload contains needle, ordered newest-first.
+// It scans conversation_items_sequence backwards without a join so Postgres cannot pick a
+// nested-loop semi-join when table statistics lag behind a new or busy conversation.
+func (d *DB) ConversationItemsContaining(ctx context.Context, machine, session, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+	if limit <= 0 || limit > 1000 {
+		return nil, errors.New("conversation item search limit must be between 1 and 1000")
+	}
+	if len(needle) == 0 || through <= after {
+		return nil, nil
+	}
+	var out []conversationlog.Item
+	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var current string
+		if err := tx.QueryRow(ctx, `SELECT history FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current); err != nil {
+			return err
+		}
+		if current != history {
+			return ErrConversationHistoryChanged
+		}
+		rows, err := tx.Query(ctx, `SELECT payload,complete,source_bytes FROM conversation_items
+			WHERE machine_id=$1 AND session_id=$2 AND seq>$3 AND seq<=$4 AND position($5::bytea in payload)>0
+			ORDER BY seq DESC,position DESC,item_id DESC LIMIT $6`,
+			machine, session, after, through, needle, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row conversationlog.Item
+			var raw []byte
+			if err := rows.Scan(&raw, &row.Complete, &row.SourceBytes); err != nil {
+				return err
+			}
+			if err := json.Unmarshal(raw, &row.Item); err != nil {
+				return err
+			}
+			out = append(out, row)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 func dropConversationHistoryTx(ctx context.Context, tx pgx.Tx, machine, session string) error {
-	_, err := tx.Exec(ctx, `DELETE FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session)
+	if _, err := tx.Exec(ctx, `DELETE FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM conversation_branches WHERE machine_id=$1 AND session_id=$2`, machine, session)
 	return err
 }
 

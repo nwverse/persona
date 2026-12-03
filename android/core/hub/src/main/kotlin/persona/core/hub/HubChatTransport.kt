@@ -32,12 +32,14 @@ class HubChatTransport internal constructor(
     private val resolveRetryMillis: Long = RESOLVE_RETRY_MILLIS,
     private val hierarchy: () -> Boolean = { false },
     private val crossMachineHierarchy: () -> Boolean = { false },
+    private val spaceOrder: () -> Boolean = { false },
 ) : ChatTransport {
     constructor(connection: OkHttpHubConnection) : this(
         { path, method, body, headers -> connection.request(path, method, body, headers) },
         { timeout -> withTimeoutOrNull(timeout) { connection.state.first { it == ConnectionState.Online } } != null },
         hierarchy = { "sessions_hierarchy" in connection.serverFeatures.value },
         crossMachineHierarchy = { SESSIONS_CROSS_MACHINE_HIERARCHY in connection.serverFeatures.value },
+        spaceOrder = { SESSIONS_SPACE_ORDER in connection.serverFeatures.value },
     )
 
     /** Fixed origins are only available to tests in this module. */
@@ -78,6 +80,7 @@ class HubChatTransport internal constructor(
             addQueryParameter("summary", if (complete) "0" else "1")
             addQueryParameter("limit", if (complete) "200" else "50")
             if (counts) addQueryParameter("counts", "1")
+            if (!counts && spaceOrder()) addQueryParameter("with_space_order", "1")
             if (hierarchy()) {
                 val cross = crossMachineHierarchy()
                 if (filter.parentSessionId != null) {
@@ -183,16 +186,21 @@ class HubChatTransport internal constructor(
 
     override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean): ResolveOutcome =
         resolveOutcome(interaction.id, resolution, handoffCard,
-            secretRunEnv = interaction.secretRun?.delivery == "env", createdAt = interaction.createdAt)
+            secretRunEnv = interaction.secretRun?.delivery == "env", createdAt = interaction.createdAt,
+            canQueueAnswer = interaction.canQueueAnswer == true)
 
-    private suspend fun resolveOutcome(id: String, resolution: Resolution, handoffCard: Boolean, secretRunEnv: Boolean, createdAt: String?): ResolveOutcome {
+    private suspend fun resolveOutcome(
+        id: String, resolution: Resolution, handoffCard: Boolean, secretRunEnv: Boolean, createdAt: String?,
+        canQueueAnswer: Boolean = false,
+    ): ResolveOutcome {
         val path = api("interactions", id, "resolve")
         val body = JsonCodec.encodeToString(resolution)
         val headers = ProtocolCompatibility.operationHeaders(newOpId()) +
             (if (handoffCard && resolution.allow == true) {
                 mapOf("X-Persona-Features" to if (secretRunEnv) "secret_run_env" else "secret_handoff")
             } else emptyMap()) +
-            (if (createdAt != null) mapOf("X-Persona-Interaction-Created-At" to createdAt) else emptyMap())
+            (if (createdAt != null) mapOf("X-Persona-Interaction-Created-At" to createdAt) else emptyMap()) +
+            (if (canQueueAnswer) mapOf("Prefer" to "respond-async") else emptyMap())
         val deadline = clockMillis() + resolveRetryMillis
         while (true) {
             try {
@@ -203,7 +211,15 @@ class HubChatTransport internal constructor(
                 throw cancelled
             } catch (error: Exception) {
                 val failure = HubFailure.from(error)
-                if (failure.status == 410) throw InteractionGoneException(field(failure.body, "status"))
+                if (failure.status == 409) when (failure.code) {
+                    // The hub accepted this answer even without the async preference (#21607).
+                    "answer_queued" -> return ResolveOutcome(status = AnswerDelivery.Queued.wire)
+                    AnswerDelivery.Unconfirmed.wire -> throw CodexAnswerUnconfirmedException()
+                }
+                if (failure.status == 410) {
+                    if (failure.code == AnswerDelivery.GONE_CODE) throw CodexAnswerGoneException()
+                    throw InteractionGoneException(field(failure.body, "status"))
+                }
                 if (failure.code == "prompt_changed") throw InteractionPromptChangedException()
                 val remaining = deadline - clockMillis()
                 if (!cutOff(failure) || remaining <= 0) throw error
@@ -265,6 +281,19 @@ class HubChatTransport internal constructor(
     override suspend fun fullItem(session: SessionKey, itemId: String): Item =
         get(api("sessions", session.machineId, session.sessionId, "items", itemId, "full"), ToolViewsHeader)
 
+    override suspend fun branch(session: SessionKey, branchId: String): ConversationBranch {
+        require(session.machineId.isNotBlank() && session.sessionId.isNotBlank() && branchId.isNotBlank())
+        val url = path("assistant", "conversations", session.machineId, session.sessionId, "branches", branchId)
+            .addQueryParameter("fold_work", "1")
+            .addQueryParameter("lazy_images", "1")
+            .build()
+        return send(url.encodedPath + "?" + url.encodedQuery, "GET", null, ToolViewsHeader).use { response ->
+            if (!response.isSuccessful) throw HubFailure.from(response)
+            try { JsonCodec.decodeFromString<ConversationBranch>(response.body!!.string()) }
+            catch (error: Exception) { throw HubFailure(HubError.Protocol, retryable = false, cause = error) }
+        }
+    }
+
     companion object {
         private val ToolViewsHeader = mapOf("X-Persona-Features" to ExtensionHubCapability.TOOL_VIEWS)
         private val MODE_CHANGE_KINDS = setOf("set", "restart_done", "restart_failed", "restart_dropped")
@@ -273,7 +302,7 @@ class HubChatTransport internal constructor(
         /** Between tries: a hub that answers 503 while it stops would otherwise be asked again at once. */
         const val RESOLVE_RETRY_PAUSE_MILLIS = 500L
 
-        /** The hub's 200 body; anything unreadable (an older hub's `{"ok":true}`, none at all) is a plain answer. */
+        /** The hub's 200 or 202 body. An older hub's `{"ok":true}` or empty body is a plain answer. */
         internal fun resolveOutcome(text: String?): ResolveOutcome {
             val body = text?.let { runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull() }
                 ?: return ResolveOutcome()

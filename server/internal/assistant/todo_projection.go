@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,6 +36,7 @@ type todoProjection struct {
 	waits        []*assistantwire.TodoWait
 	sections     []string
 	primaryWaits []*assistantwire.TodoPrimaryWait
+	tasks        []taskReadProjection
 	repos        map[string][]repository.TaskRepository
 	err          error
 }
@@ -51,6 +53,12 @@ func (s *Service) todoProjectionOf(ctx context.Context, list []listedTodo, now t
 // projectTodoRows is shared by list reads and view rechecks. For a subset, superseded supplies failed-start
 // relationships from the whole list that the subset might not contain.
 func (s *Service) projectTodoRows(ctx context.Context, list []listedTodo, now time.Time, superseded map[string]bool, cfg Settings, bounded bool) todoProjection {
+	return s.projectTodoReads(ctx, list, now, superseded, cfg, bounded, true)
+}
+
+// projectTodoReads uses the legacy placements for shared view tracking and builds
+// the flat summaries for Core reads and their revision.
+func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now time.Time, superseded map[string]bool, cfg Settings, bounded, legacy bool) todoProjection {
 	v2 := cfg.todosV2On()
 	var states map[string]assistantwire.TodoDisplayState
 	var reposByTodo map[string][]repository.TaskRepository
@@ -91,13 +99,35 @@ func (s *Service) projectTodoRows(ctx context.Context, list []listedTodo, now ti
 	p := todoProjection{facts: facts, repos: reposByTodo,
 		views: make([]assistantwire.TodoSummary, len(list)), waits: make([]*assistantwire.TodoWait, len(list)),
 		sections: make([]string, len(list)), primaryWaits: make([]*assistantwire.TodoPrimaryWait, len(list))}
-	projection.VisitRows(facts, now, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
+	var visitTask projection.RowVisitor
+	var gateCandidates []string
+	if cfg.tasksKernelOn() || !legacy {
+		p.tasks = make([]taskReadProjection, len(list))
+		manager := s.taskManagerID()
+		visitTask = func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
+			task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
+			p.tasks[i] = taskReadProjection{summary: task, nextChangeAt: view.NextChangeAt}
+			if !v2 && view.Section == assistantwire.TodoListSectionTodo && task.Phase == assistantwire.CoreTaskPhaseIdle {
+				gateCandidates = append(gateCandidates, facts[i].ID)
+			}
+		}
+	}
+	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
 		if v2 {
 			p.primaryWaits[i] = todoPrimaryWait(wait, blocker, reposByTodo[list[i].ID])
 		}
-	})
-	if v2 {
+	}, visitTask)
+	if len(gateCandidates) > 0 {
+		waits := s.readTaskGateWaits(ctx, gateCandidates)
+		for i := range p.tasks {
+			task := &p.tasks[i].summary
+			if wait := waits[task.ID.String()]; wait != nil {
+				task.Phase, task.Wait = assistantwire.CoreTaskPhaseWaiting, wait
+			}
+		}
+	}
+	if v2 && legacy {
 		for i := range p.views {
 			if p.views[i].Phase == assistantwire.TodoPhaseDone {
 				list[i].ActiveBlockers = nil
@@ -204,11 +234,18 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 	type candidateRead struct {
 		index     int
 		task      *PlanTask
+		planID    string
+		needsPlan bool
 		readiness todoReadiness
 		err       error
 	}
 	var ids []string
-	plans := make(map[string]planRead)
+	cachedPlans := make(map[string]planRead)
+	for i := range list {
+		if list[i].cachedPlanKnown {
+			cachedPlans[list[i].PlanID] = planRead{plan: list[i].cachedPlan}
+		}
+	}
 	var queued map[string]*PlanTask
 	var queuedErr error
 	loadedQueued := false
@@ -233,23 +270,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 				candidate.task, candidate.err = queued[row.ID], queuedErr
 			}
 			if v2 && candidate.task == nil && candidate.err == nil && row.PlanID != "" {
-				r, cached := plans[row.PlanID]
-				if !cached {
-					r.plan, r.err = s.loadPlan(ctx, row.PlanID)
-					plans[row.PlanID] = r
-				}
-				switch {
-				case r.err != nil && !errors.Is(r.err, errPlanNotFound):
-					candidate.err = r.err
-				case r.plan != nil && r.plan.State == planStarted:
-					for index := range r.plan.Tasks {
-						task := &r.plan.Tasks[index]
-						if task.TodoID == row.ID {
-							candidate.task = task
-							break
-						}
-					}
-				}
+				candidate.needsPlan, candidate.planID = true, row.PlanID
 			}
 		}
 		task := candidate.task
@@ -261,6 +282,49 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	knownPlans := make(map[string]bool, len(cachedPlans))
+	for id := range cachedPlans {
+		knownPlans[id] = true
+	}
+	var missingPlanIDs []string
+	for _, candidate := range candidates {
+		if candidate.needsPlan && !knownPlans[candidate.planID] {
+			knownPlans[candidate.planID] = true
+			missingPlanIDs = append(missingPlanIDs, candidate.planID)
+		}
+	}
+	batchPlans, planErr := s.taskPlanMap(ctx, missingPlanIDs)
+	if planErr != nil {
+		for i := range candidates {
+			if candidates[i].needsPlan {
+				candidates[i].err = errors.Join(candidates[i].err, planErr)
+			}
+		}
+	} else {
+		for id, plan := range batchPlans {
+			cachedPlans[id] = planRead{plan: plan}
+		}
+	}
+	for i := range candidates {
+		candidate := &candidates[i]
+		if !candidate.needsPlan || candidate.err != nil {
+			continue
+		}
+		r := cachedPlans[candidate.planID]
+		switch {
+		case r.err != nil && !errors.Is(r.err, errPlanNotFound):
+			candidate.err = r.err
+		case r.plan != nil && r.plan.State == planStarted:
+			row := &list[candidate.index]
+			for index := range r.plan.Tasks {
+				task := &r.plan.Tasks[index]
+				if task.TodoID == row.ID {
+					candidate.task = task
+					break
+				}
+			}
+		}
 	}
 	var rows []db.TodoBlockerRow
 	var readErr error
@@ -801,7 +865,11 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		f.Supervision = &projection.Supervision{State: v.State, Supervisor: v.Supervisor, PendingSince: v.PendingSince,
 			FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt}
 		if p := v.Parked; p != nil {
-			parked := &projection.Parked{Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn}
+			parked := &projection.Parked{WatchStopped: p.WatchStopped, Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn}
+			if receipt := v.parking(); receipt != nil && receipt.Handoff == nil && !receipt.DueAt.IsZero() && receipt.DueResends >= maxParkedDueResends {
+				parked.FollowUpAt = laterTime(receipt.DueAt, receipt.Until).Add(parkedDueResendAfter)
+			}
+
 			if p.Evidence != nil {
 				ev := &projection.ParkEvidence{
 					Kind:          p.Evidence.Kind,
@@ -809,6 +877,19 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 					URL:           p.Evidence.URL,
 					Wake:          p.Evidence.Wake,
 					InteractionID: p.Evidence.InteractionID,
+				}
+
+				if watch := p.Evidence.Watch; watch != nil {
+					projected := &assistantwire.TodoWaitWatch{Machine: watch.Machine, Command: watch.Command,
+						IntervalS: watch.Interval, TimeoutS: watch.Timeout, Trigger: assistantwire.TodoWaitWatchTrigger(watch.Trigger),
+						ExitCode: watch.ExitCode, Match: watch.Match, Risk: assistantwire.TodoWaitWatchRisk(watch.Risk)}
+					if o := p.WatchObservation; o != nil {
+						parked.WatchObservation = &assistantwire.TodoWaitWatchObservation{CheckedAt: o.CheckedAt.UTC(),
+							Failure: o.Failure, Failures: o.Failures, Hit: o.Hit,
+							Result: &assistantwire.TodoWaitWatchResult{ExitCode: o.Result.ExitCode,
+								OutputHash: o.Result.OutputHash, Summary: o.Result.Summary, Matched: o.Result.Matched}}
+					}
+					ev.Watch = projected
 				}
 				if c := p.Evidence.Contact; c != nil {
 					ev.Contact = &assistantwire.TodoWaitContact{

@@ -1,10 +1,12 @@
+import CoreGraphics
+import EventKit
 import Foundation
 import Testing
 @testable import Persona
 
 /// The to-dos' calendar (#2029): which to-dos it shows and on what day, the days of a day / week / month, side by side
-/// where blocks overlap, what a month's day fits, where a tap on the axis lands, where a dragged to-do lands and what
-/// moving it saves (#2045), and the headings.
+/// where blocks overlap, what a month's day fits, where a finger held on the axis lands, the axis's and the levels'
+/// zoom, where a dragged to-do lands and what moving it saves (#2045), and the headings.
 struct TodoCalendarTests {
     /// Monday-first, in a fixed time zone: Monday 2026-11-09 is "today" in these tests.
     private var cal: Calendar {
@@ -159,10 +161,14 @@ struct TodoCalendarTests {
         #expect(TodoCalendar.fit([], lines: 3).shown.isEmpty)
     }
 
-    @Test func aTapOnTheAxis() {
-        #expect(TodoCalendar.slot(day: at(9, 0), minutes: 15 * 60 + 44, snap: 30, calendar: cal) == at(9, 15, 30))
-        #expect(TodoCalendar.slot(day: at(9, 0), minutes: -5, snap: 30, calendar: cal) == at(9, 0))
-        #expect(TodoCalendar.slot(day: at(9, 0), minutes: 24 * 60 + 10, snap: 30, calendar: cal) == at(9, 23, 30))
+    /// A finger held on the empty axis (#18857): its quarter hour, down, within the day.
+    @MainActor @Test func aHoldOnTheAxis() {
+        let snap = Theme.CalendarGrid.snapMinutes
+        #expect(snap == 15)
+        #expect(TodoCalendar.slot(day: at(9, 0), minutes: 15 * 60 + 44, snap: snap, calendar: cal) == at(9, 15, 30))
+        #expect(TodoCalendar.slot(day: at(9, 0), minutes: 16 * 60 + 59, snap: snap, calendar: cal) == at(9, 16, 45))
+        #expect(TodoCalendar.slot(day: at(9, 0), minutes: -5, snap: snap, calendar: cal) == at(9, 0))
+        #expect(TodoCalendar.slot(day: at(9, 0), minutes: 24 * 60 + 10, snap: snap, calendar: cal) == at(9, 23, 45))
         #expect(TodoCalendar.minutes(at(9, 14, 20), in: at(9, 0), calendar: cal) == 14 * 60 + 20)
 
         // Today opens two hours before the moment, its line in the upper third (#18857), whatever is due earlier;
@@ -174,6 +180,99 @@ struct TodoCalendarTests {
         let week = TodoCalendar.days(.week, anchor: at(11, 0), calendar: cal)
         #expect(TodoCalendar.firstHour(days: week, timed: [entry("x", at(12, 7)), entry("y", at(20, 3))], now: at(1, 9), calendar: cal) == 6)
         #expect(TodoCalendar.firstHour(days: [at(11, 0)], timed: [], now: at(9, 14), calendar: cal) == TodoCalendar.morning)
+    }
+
+    /// The axis pinched (#18857): an hour the text's height times the zoom, 40–150 pt (the least grown with the text,
+    /// never less than the text's own); the moment between the fingers stays under them, within the day.
+    @Test func theAxisPinched() {
+        #expect(TodoCalendar.zoomedHour(52, zoom: 1, least: 40, most: 150) == 52)
+        #expect(TodoCalendar.zoomedHour(52, zoom: 2, least: 40, most: 150) == 104)
+        #expect(TodoCalendar.zoomedHour(52, zoom: 5, least: 40, most: 150) == 150)
+        #expect(TodoCalendar.zoomedHour(52, zoom: 0.5, least: 40, most: 150) == 40)
+        #expect(TodoCalendar.zoomedHour(160, zoom: 1, least: 58, most: 150) == 160)
+        #expect(TodoCalendar.zoomedHour(52, zoom: .nan, least: 40, most: 150) == 52)
+        #expect(TodoCalendar.zoomedHour(52, zoom: 0, least: 40, most: 150) == 52)
+        // 14:00 was 100 pt below the top: at 104 pt an hour it is still
+        #expect(TodoCalendar.pinchedScroll(minutes: 14 * 60, y: 100, hour: 104, visible: 500) == 14 * 104 - 100)
+        #expect(TodoCalendar.pinchedScroll(minutes: 30, y: 100, hour: 104, visible: 500) == 0)
+        #expect(TodoCalendar.pinchedScroll(minutes: 23 * 60 + 50, y: 10, hour: 40, visible: 500) == 24 * 40 - 500)
+        #expect(TodoCalendar.pinchedScroll(minutes: 12 * 60, y: 10, hour: 20, visible: 500) == 0)
+        // room under 24:00 for a line due at 23:59: half an hour's line and a margin
+        #expect(TodoCalendar.axisTail(hour: 52, rowMinutes: 30, margin: 16) == 42)
+        #expect(TodoCalendar.axisTail(hour: 150, rowMinutes: 30, margin: 16) == 91)
+    }
+
+    /// The levels' zoom (#18857): down, the level below comes small and the one above grows as it goes; up the other
+    /// way round; a fade (no scale) at rest or without a way.
+    @MainActor @Test func theLevelsZoom() {
+        let small = Theme.CalendarGrid.zoomIn, big = Theme.CalendarGrid.zoomOut
+        #expect(CalendarZoom.scale(way: 1, comes: true) == small)
+        #expect(CalendarZoom.scale(way: 1, comes: false) == big)
+        #expect(CalendarZoom.scale(way: -1, comes: true) == big)
+        #expect(CalendarZoom.scale(way: -1, comes: false) == small)
+        #expect(CalendarZoom.scale(way: 0, comes: true) == 1)
+        #expect(CalendarZoom.scale(way: 1, comes: nil) == 1)
+    }
+
+    /// Going up, where the level below sits in the one above: Wednesday 11 November in its month's third column, third
+    /// row (the 1st, a Sunday, alone in the first, Monday first); November in the year's second column, fourth row.
+    @MainActor @Test func placesGoingUp() {
+        let zoom = CalendarZoom()
+        let day = zoom.place(of: at(11, 9), inMonthStyle: .stacked, calendar: cal)
+        #expect(abs(day.x - 2.5 / 7) < 0.001)
+        #expect(abs(day.y - 3.0 / 7) < 0.001)
+        #expect(zoom.place(of: at(11, 9), inMonthStyle: .list, calendar: cal).y == 0.25)
+        let month = zoom.place(ofMonth: at(11, 9), calendar: cal)
+        #expect(abs(month.x - 1.5 / 3) < 0.001)
+        #expect(abs(month.y - 3.75 / 4.5) < 0.001)
+    }
+
+    // MARK: The phone's events (#18857)
+
+    private func event(_ id: String, _ start: Date, _ end: Date, allDay: Bool = false) -> CalendarEntry {
+        CalendarEntry(source: .event(id), title: id, start: start, end: end, allDay: allDay, state: .notStarted, stateLabel: "",
+                      done: false, overdue: false, highPriority: false, reminding: false)
+    }
+
+    /// An event is on every day it covers (a trip of three days, a release past midnight); a to-do on its own day.
+    @Test func eventsAreOnEveryDayTheyCover() {
+        let trip = event("trip", at(10, 0), at(13, 0), allDay: true)
+        let late = event("late", at(9, 23), at(10, 0, 30))
+        let todo = entry("todo", at(9, 23, 59))
+        let all = [trip, late, todo]
+        #expect(TodoCalendar.on(at(9, 0), all, calendar: cal).map(\.title) == ["late", "todo"])
+        #expect(TodoCalendar.on(at(10, 0), all, calendar: cal).map(\.title) == ["trip", "late"])
+        #expect(TodoCalendar.on(at(12, 0), all, calendar: cal).map(\.title) == ["trip"])
+        #expect(TodoCalendar.on(at(13, 0), all, calendar: cal).isEmpty)
+        #expect(trip.isEvent && !todo.isEvent && trip.id == "event:trip")
+    }
+
+    /// Overlapping events side by side, each group as wide as it needs: 9:00, 9:30 and 10:00 share two lanes (the third
+    /// takes the first's lane once it ended); a ten-minute event takes half an hour, as it is drawn.
+    @Test func eventsSideBySide() {
+        let placed = TodoCalendar.eventLanes([
+            event("a", at(9, 9), at(9, 10)), event("b", at(9, 9, 30), at(9, 10, 30)), event("c", at(9, 10), at(9, 11)),
+            event("d", at(9, 13), at(9, 13, 10)), event("e", at(9, 13, 20), at(9, 14)), event("f", at(9, 16), at(9, 17)),
+        ], minutes: 30)
+        let by = Dictionary(uniqueKeysWithValues: placed.map { ($0.entry.title, ($0.lane, $0.lanes)) })
+        #expect(by["a"]! == (0, 2) && by["b"]! == (1, 2) && by["c"]! == (0, 2))
+        #expect(by["d"]! == (0, 2) && by["e"]! == (1, 2))
+        #expect(by["f"]! == (0, 1))
+    }
+
+    /// An event read from the phone: its own start and end, all day or not, told apart from another occurrence by its
+    /// start; its calendar's color in sRGB.
+    @MainActor @Test func aPhoneEventBecomesAnEntry() throws {
+        let store = EKEventStore()
+        let e = EKEvent(eventStore: store)
+        e.title = "Stand-up"
+        e.startDate = at(9, 9)
+        e.endDate = at(9, 9, 30)
+        let entry = PhoneCalendarEvents.entry(e)
+        #expect(entry.isEvent && entry.title == "Stand-up" && entry.start == at(9, 9) && entry.end == at(9, 9, 30) && !entry.allDay)
+        #expect(entry.id.hasSuffix("@" + String(Int(at(9, 9).timeIntervalSince1970))))
+        let red = try #require(PhoneCalendarEvents.tint(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)))
+        #expect(abs(red.red - 1) < 0.01 && abs(red.green) < 0.01 && abs(red.blue) < 0.01)
     }
 
     // MARK: Moving one (#2045)
@@ -264,28 +363,31 @@ struct TodoCalendarTests {
         #expect(map.autoscroll(CGPoint(x: 150, y: 60), edge: 44) == 0)
     }
 
-    /// The month: the day under the finger with the scroll counted, none off the grid.
-    @Test func whichDayOfTheMonthAFingerIsOver() {
-        let map = MonthDropMap(grid: CGRect(x: 0, y: 100, width: 350, height: 500), scrolled: 0, cell: 100, rows: 5)
-        #expect(map.day(CGPoint(x: 10, y: 110)) == 0)
-        #expect(map.day(CGPoint(x: 349, y: 110)) == 6)
-        #expect(map.day(CGPoint(x: 120, y: 350)) == 2 * 7 + 2)
-        #expect(map.day(CGPoint(x: 120, y: 90)) == nil)
+    /// The months (#18857): the day under the finger from the month's grid in the scroll's content, with the scroll
+    /// counted; none on an empty place, off the months or out of sight.
+    @Test func whichDayOfTheMonthsAFingerIsOver() {
+        let november = TodoCalendar.monthGrid(at(9, 0), calendar: cal)
+        var map = MonthDropMap(viewport: CGRect(x: 0, y: 100, width: 350, height: 500), scrolled: 0, content: 1200)
+        // November 2026's grid 40 points into the content, weeks of 100: the 1st is a Sunday, the seventh place
+        map.blocks[november.days[0]] = MonthDropMap.Block(grid: CGRect(x: 0, y: 40, width: 350, height: 600), lead: november.lead,
+                                                          days: november.days, cell: 100)
+        #expect(map.day(CGPoint(x: 349, y: 145)) == november.days[0])
+        #expect(map.day(CGPoint(x: 10, y: 145)) == nil) // an empty place before the 1st
+        #expect(map.day(CGPoint(x: 120, y: 350)) == november.days[2 * 7 + 2 - november.lead])
+        #expect(map.day(CGPoint(x: 120, y: 120)) == nil) // the month's title
+        #expect(map.day(CGPoint(x: 120, y: 90)) == nil) // out of sight
         var scrolled = map
         scrolled.scrolled = 100
-        #expect(scrolled.day(CGPoint(x: 120, y: 350)) == 3 * 7 + 2)
-        #expect(scrolled.day(CGPoint(x: 120, y: 590)) == nil) // past the last week
-        // five weeks of 100 fit in 500: nothing to scroll
-        #expect(map.autoscroll(CGPoint(x: 120, y: 595), edge: 44) == 0)
-        // six don't (a phone on its side): down near the bottom or below it, up near the top or above it
-        var tall = map
-        tall.rows = 6
-        #expect(tall.scrollRange == 100)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 580), edge: 44) == 1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 700), edge: 44) == 1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 120), edge: 44) == -1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 50), edge: 44) == -1)
-        #expect(tall.autoscroll(CGPoint(x: 120, y: 350), edge: 44) == 0)
+        #expect(scrolled.day(CGPoint(x: 120, y: 350)) == november.days[3 * 7 + 2 - november.lead])
+        // 1200 of content in 500: down near the bottom or below it, up near the top or above it
+        #expect(map.scrollRange == 700)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 580), edge: 44) == 1)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 700), edge: 44) == 1)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 120), edge: 44) == -1)
+        #expect(map.autoscroll(CGPoint(x: 120, y: 350), edge: 44) == 0)
+        var short = map
+        short.content = 400
+        #expect(short.autoscroll(CGPoint(x: 120, y: 580), edge: 44) == 0)
     }
 
     /// A move is drawn at once and saved as `due_date` / `due_at`; a failed save puts only that to-do back.

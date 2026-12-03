@@ -159,10 +159,10 @@ describe("TokenUsagePage", () => {
 
   it("an hour clicked says its tokens", async () => {
     await show(<TokenUsage />);
-    const busy = [...host.querySelectorAll<HTMLElement>("span[title]")].find((s) => s.title.includes("9亿"))!;
+    const busy = [...host.querySelectorAll<HTMLElement>("span[title]")].find((s) => s.title.includes("900M"))!;
     expect(busy).toBeDefined();
     act(() => busy.click());
-    expect(host.textContent).toContain("9亿 token");
+    expect(host.textContent).toContain("900M token");
   });
 });
 
@@ -240,7 +240,7 @@ describe("By project (#16530)", () => {
     expect(page.querySelector('[title="关联的 worktree"]')).not.toBeNull();
     // a model by the name the model pickers use, its id on hover
     const model = page.querySelector<HTMLElement>('[title="claude-opus-5-5"]')!;
-    expect(model.textContent).toBe("opus 5.5");
+    expect(model.textContent).toBe("Opus 5.5");
     // a launcher by its display name (its own name on hover), one without by its name, none: opened in a terminal
     expect(hub.calls).toContain("/launchers");
     expect(page.querySelector<HTMLElement>('[title="claude-max"]')?.textContent).toBe("Anthropic 订阅");

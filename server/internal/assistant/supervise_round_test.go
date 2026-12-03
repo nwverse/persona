@@ -551,7 +551,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 			i18n.Args{"before": i18n.T(i18n.Default, "assistant-settings_tool.off"), "after": i18n.T(i18n.Default, "assistant-settings_tool.on")})
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
 				return
 			}

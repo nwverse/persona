@@ -495,6 +495,12 @@ can pass `{"day":"2026-01-02","approval":"<token>"}` to `kb.sent_markers`. The r
 line numbers and their provenance. Pass `next_after` back as `after` for the next page. Refresh the checkpoint
 after a selection or approval change. The host applies the selection and retention window on each request.
 
+Both calls report on the knowledge-ui module's importer. In a build without it (`persona_without_knowledge_ui`,
+`persona_core_only`) or with the module switched off, nothing is importing, and both answer `permission_denied` as
+for an unselected provider. Lines an import already wrote stay in the day files and are read like any other. The
+marks themselves are the core's: they come from the sent ledger and the day files, so an extension's `kb.day` with
+`sent.read` is marked with or without the module (`docs/extensions/extensions.md`, "Messages sent as the user").
+
 ### History import
 
 A chat source that can read a conversation backwards hands its older history to the knowledge base page by page: the live archive only reads forward from each connector's cursor,
@@ -962,7 +968,8 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
   cleared by `PUT /api/v1/assistant {"main":"-"}`). When requesting a snapshot per message, node passes the session id to `assistant.context`; main-chat snapshots start with "This is the main chat".
 - **AI twin**: Agent prompts end with this chat's profile and its first 3 projects (`<persona-context>`), requiring new conclusions to be written back to the project timeline through `kb_update`.
 - **Scheduled tasks** (morning briefing, evening review and user-created): every run's prompt ends with instructions to review important projects first, report by project and record new progress.
-- **Agent finishes**: after an Agent in herdr ends a turn (before notification decisions), its final words go into the timeline of the project owning its directory
+- **Agent finishes**: after an Agent in herdr ends a turn (before notification decisions), its final words go into the timeline of the project owning its directory,
+  or of the projects the session was placed in ("Placing Agent sessions in projects" below)
   ("Agent · Title · Machine", once per Agent within 30 minutes), triggering a summary rewrite. Once the hub decides the turn stopped, it sends `kb.agent_turn` to the manager,
   queuing it while disconnected (see "Who owns what" above).
 - **Task finishes** (#2820): when a task dispatched by the main chat completes (automatically or by user action), the assistant extracts a one-line conclusion and links from the Agent's final reply and adds them to the project timeline for the working directory ("To-do · Title";
@@ -1189,6 +1196,36 @@ An extension that curates (a daily and weekly pass: triage, sourced summaries, d
 - **Conflicts**: the user wins over any extension, an extension over the pipeline; between two extensions the first holder keeps the field. A `conflict` answer is a question for the user, not an error to retry: the extension puts it in its review queue (proposals, review and undo are the extension's, kept in its own data directory).
 - **Scheduling** is the extension's own: `on_startup` with its own timer, remembering the last pass in its data directory and catching up after a restart. **Model calls** for extensions are #6102.
 
+### Placing Agent sessions in projects (#19980)
+
+By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. That
+cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land in the one
+project that owns the directory. An extension that can tell what a session works on (from its content, a to-do, a
+ticket) says so with a **placement**:
+
+- `PUT /api/v1/kb/agent-projects/<machine>~<session>` with `{"projects": [...]}` (scope `kb.write`) names the projects,
+  each by slug, else by name or alias the way every other reference to a project is resolved (a name beats an alias,
+  then the most recently updated project); a merged project stands for the one it was merged into, however long the
+  chain of merges, and a project that does not exist is `404` and changes nothing. An empty list removes the
+  placement. The answer is `{id, projects}` with the slugs kept.
+- `GET /api/v1/kb/agent-projects` (scope `kb.read`) lists the placements, newest first
+  (`{items: [{machine_id, session_id, projects, updated}]}`).
+
+A placement replaces the directory answer for that session wherever the session is known: the timeline line of a
+finished turn ("Agent finishes" above), a project's Agents in `GET /api/v1/kb/projects/{id}` (a project without
+`dirs` lists Agents once a session is placed in it), and the project names in the Agent triage and delegate prompts.
+A session without a placement, or whose placed projects are all gone, gets the directory answer as before, so an
+install without such an extension behaves exactly as it did. Where only a directory is known (a new Agent's routing,
+`kb.projects` for a directory) the directory answer is used.
+
+A placement keeps naming its project through later merges: the sessions follow the project into the one it went
+into. Deleting a project takes it (and the projects merged into it) out of the placements, so a new project that
+later takes the slug does not inherit the sessions; the trash entry records what each placement lost (`placed`), and
+restoring the project gives it back, except to a session placed anew in between.
+
+The hub does not decide placements and makes no model call for them. They are kept in one file,
+`projects/.agent-projects.json` (a dot file: listings and search skip it), bounded to the newest 5000.
+
 ### Owner information and change notifications
 
 `kb.owner` returns `{name, aliases, handles:[{kind,value}]}`. Name comes from `assistant.owner`; aliases are edited by fully authorized users through existing
@@ -1225,6 +1262,27 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 | `GET /api/v1/kb/moments/{id}` | One archived Moments post (`post`, `markdown`: body + all comments), opened from a project's Related Moments |
 | `GET /api/v1/kb/chats/{id}/context` | What the knowledge base knows about a chat (`chat_id`, `chat_name`, `kind`, `summary`, first three projects as `projects: [{name, summary}]`), same context the hub puts in prompts; read-only, used by plugin /agent (#1484) |
 | `GET /api/v1/kb/chats/{id}/days/{day}` | All messages for a chat day (`messages[].n` is the file line number), and neighboring days with messages (`prev` / `next`) |
+| `GET /api/v1/kb/stats` | The knowledge base at a glance, for the Overview (hub feature `kb_stats`, full credentials only, `assistant/kb_stats.go`): see "Stats" below |
+
+### Stats
+
+`GET /api/v1/kb/stats` answers `{entries, disk, search_index}` (`assistantwire.KBStats`), worked out in the manager so
+every client shows the same numbers:
+
+- **`entries`**: how many entries each kind's list shows (`Engine.List`, as `GET /api/v1/kb/{kind}`: a person marked
+  ignored, a document, meeting or event without a title and a merged project are in none), one field per kind, and
+  `total`, their sum. A recording counts under `recordings` whether or not an imported meeting is its too.
+- **`disk`**: the size of the files in the data directory in bytes (`kb.Store.DiskUse`: what the files hold, not the
+  blocks they take; links are not followed). `bytes` leaves the search index out, since `.search/` is a cache worked
+  out from the files that can be removed at any time, and `index_bytes` is the index's own, so the two add up to the
+  directory. Notes directories outside it (`kb.extra_dirs`) and the history import's backups beside it
+  (`kb-backups/`) are not counted. The walk stats every file, about a second at a few hundred thousand files, so the
+  manager keeps a measure for 10 minutes (`kbStatsDiskEvery`) and says when it took it (`measured_at`); requests
+  during a walk wait for its answer.
+- **`search_index`**: `ready` once the index's first build finished (`kb.Store.SearchIndexReady`), and `updated_at`
+  when it last took in a change: the time its manifest was written, which an update does whenever it read, dropped
+  or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index
+  that is up to date with files that have not changed keeps the time of its last change.
 
 ## A chat's Inbox items
 

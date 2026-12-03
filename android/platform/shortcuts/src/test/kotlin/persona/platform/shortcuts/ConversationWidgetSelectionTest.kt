@@ -2,6 +2,7 @@ package persona.platform.shortcuts
 
 import android.appwidget.AppWidgetManager
 import android.content.Context
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
@@ -13,6 +14,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowBroadcastReceiver
 import org.xmlpull.v1.XmlPullParser
 import persona.core.contracts.Direction
 import persona.core.contracts.DirectionAgent
@@ -81,6 +85,7 @@ class ConversationWidgetSelectionTest {
     }
 
     @Test
+    @Config(shadows = [ShadowGlanceWidgetDeletion::class])
     fun receiversCleanUpOnDeletedAndMigrateOnRestored() {
         val bindingA = ConversationWidgetBinding("hub-a", "m1", "s1", "Alpha", ConversationWidgetKind.Assistant)
         val bindingB = ConversationWidgetBinding("hub-a", "m1", "s2", "Beta", ConversationWidgetKind.Agent)
@@ -100,6 +105,13 @@ class ConversationWidgetSelectionTest {
         assertEquals(bindingB, ConversationWidgetPrefs.read(context, 302, "hub-a"))
         askReceiver.onDeleted(context, intArrayOf(302))
         assertNull(ConversationWidgetPrefs.read(context, 302, "hub-a"))
+    }
+
+    @Implements(GlanceAppWidgetReceiver::class, isInAndroidSdk = false)
+    class ShadowGlanceWidgetDeletion : ShadowBroadcastReceiver() {
+        @Implementation protected fun onDeleted(context: Context, appWidgetIds: IntArray) {
+            // Direct callbacks have no broadcast PendingResult for Glance's asynchronous cleanup.
+        }
     }
 
     @Test

@@ -16,11 +16,12 @@ import { useStore } from "../../lib/store";
 import { Button, IconButton, Menu, useMenu, type MenuItem } from "../../ui/atoms";
 import { ChatView } from "../chat/ChatView";
 import { PanelHeader } from "../../ui/PanelHeader";
-import { NeedsYouBody, place, removeTaskNow, retryTaskNow, useRetrying, useTaskState, useTodo } from "./Tasks";
+import { place, useTodo } from "./Tasks";
+import { NeedsYouBody, removeTaskNow, retryTaskNow, useRetrying, useTaskState } from "./TaskRows";
 import { retryOnLauncherNow, useFailedStart } from "./FailedTaskRow";
 import { stateOf } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
-import { href, type Route } from "../../lib/router";
+import { href, navigate, type Route } from "../../lib/router";
 import { t } from "../../i18n";
 import { startInFlight, useFeed } from "../../lib/feed";
 import { TaskWorkspaceLine } from "./TaskWorkspace";
@@ -54,9 +55,11 @@ export function TaskPanel({ todoId, onClose }: { todoId: string; onClose: () => 
   }
   if (reviewState(todo) === "user_check") {
     return <>
-      <PanelHeader icon="todo" title={todo.title} subtitle={t("assistant-taskpanel.report")} onClose={onClose} />
+      <PanelHeader icon="todo" title={todo.title} subtitle={t("assistant-taskpanel.report")} actions={<PanelMore items={[
+        { key: "todo-detail", label: t("chat-chatview.todo_label", { title: todo.title }), icon: "todo", onSelect: () => navigate({ name: "todos", id: todo.id, manager: todo.manager }) },
+      ]} />} onClose={onClose} />
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <VerificationReport todo={todo} onOpenWorker={(mid, sid) => openPanel({ kind: "agent", mid, sid }, { push: true })} />
+        <VerificationReport allowDirectCompletion todo={todo} onOpenWorker={(mid, sid) => openPanel({ kind: "agent", mid, sid }, { push: true })} />
       </div>
     </>;
   }

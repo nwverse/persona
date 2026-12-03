@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // heldStore keeps the held messages (db.DB); a store without it holds none: a send fails as before.
@@ -350,7 +351,7 @@ func heldNotWritten(err error) bool {
 		return true
 	}
 	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == devicewire.CodeMachineOffline
+	return errors.As(err, &re) && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -968,7 +969,7 @@ func heldEchoState(ctx context.Context, m *Machine, session, id string) (proto.S
 		return proto.EchoUnknown, errOffline
 	}
 	var status proto.SessionEchoStatus
-	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: session, ClientMsgID: id}, &status)
+	err := m.call(ctx, proto.MethodSessionEchoStatus, proto.SessionEchoParams{SessionID: wireids.SessionID(session), ClientMsgID: wireids.ClientMsgID(id)}, &status)
 	if err != nil && !errors.Is(err, errEchoStatusUnsupported) {
 		return proto.EchoUnknown, err
 	}
@@ -1036,7 +1037,7 @@ func (d *Devices) heldDeliver(ctx context.Context, raw json.RawMessage, lang str
 	cctx, cancel := context.WithTimeout(ctx, heldSendTimeout)
 	defer cancel()
 	if p.Caller != nil && p.Caller.CredentialID != "" {
-		id := p.Caller.CredentialID
+		id := string(p.Caller.CredentialID)
 		d.held.mu.Lock()
 		revoked := d.held.revoked[id]
 		d.held.mu.Unlock()
@@ -1666,7 +1667,7 @@ func (d *Devices) heldUnshare(ctx context.Context, r *heldRow, receipt *devicewi
 	if store == nil || receipt == nil {
 		return
 	}
-	_ = store.SettleShareSubmission(ctx, receipt.Submission.ID, receipt.MachineID, r.SessionID, "failed")
+	_ = store.SettleShareSubmission(ctx, string(receipt.Submission.ID), receipt.MachineID, r.SessionID, "failed")
 }
 
 // heldRPCError is a Retry's or Delete's error for the assistant's routes: coded, in ctx's language.

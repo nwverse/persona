@@ -21,6 +21,7 @@ import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope, useScopedCounts } from "../lib/current-assistant";
+import { useRoster } from "../lib/managers";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
 import { runtimeIdentity } from "../lib/runtime-list";
@@ -31,8 +32,6 @@ import { useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
 import type { Session } from "../lib/types";
 import type { MenuItem } from "../ui/atoms";
 import { agentsFoldAction, setAgentsFolded } from "../lib/sidebar-api";
-import { SESSION_LIST_STYLE } from "../ui/list-metrics";
-import { FoldAllButton } from "../ui/FoldAllButton";
 import type { IconName } from "../ui/icons";
 import type { MenuNode } from "../lib/node-actions";
 import type { MenuAt } from "../ui/menu-model";
@@ -128,6 +127,8 @@ export function useNavPages() {
   const todosBadgeLabel = todosBadge ? t("sidebar.todos_badge_title", { count: todosBadge }) : undefined;
   const counts = useScopedCounts();
   const inbox = useInboxBadge();
+  const homeBadgeLabel = counts.badge ? t("sidebar.home_badge_title", { count: counts.badge }) : undefined;
+  const inboxBadgeLabel = inbox ? t("sidebar.inbox_badge_title", { count: inbox }) : undefined;
   const slotManager = useChosenManager() ?? undefined;
   const shown = useShownManager();
   const extensionPages = useExtensionSlot("nav_page", slotManager);
@@ -139,17 +140,22 @@ export function useNavPages() {
   const boardOn = board === true;
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
   const messagesHome = useMessagesHome();
+  const roster = useRoster();
+  const hubTasksKernel = useStore((s) => s.features.includes("tasks_contracts_v1") || s.assistant?.tasks_kernel === true);
+  const shownRosterEntry = roster?.managers.find((m) => m.id === shown);
+  const tasksKernelOn = shownRosterEntry ? shownRosterEntry.tasks_contracts_v1 === true : hubTasksKernel;
 
   const main = assistant?.main ? assistant.conversations.find((c) => c.session_id === assistant.main) : undefined;
   const page: Record<(typeof NAV_PAGES)[number], NavPage | false> = {
     // Overview: `grid`, a dashboard of cards (its Arrange button's glyph), outside the icons an extension's page can name;
     // `home` is the main chat's, as on iOS and Android (#16282)
-    home: { k: "home", to: { name: "home" }, icon: "grid", label: t("sidebar.nav_home"), short: t("sidebar.nav_home_short"), badge: counts.badge || undefined, badgeTone: "attention" },
-    inbox: { k: "inbox", to: { name: "inbox" }, icon: "inbox", label: t("sidebar.nav_inbox"), short: t("sidebar.nav_inbox_short"), badge: inbox || undefined, badgeTone: "attention", title: inbox ? t("sidebar.inbox_badge_title", { count: inbox }) : undefined },
+    home: { k: "home", to: { name: "home" }, icon: "grid", label: t("sidebar.nav_home"), short: t("sidebar.nav_home_short"), badge: counts.badge || undefined, badgeTone: "attention", badgeLabel: homeBadgeLabel, title: homeBadgeLabel },
+    inbox: { k: "inbox", to: { name: "inbox" }, icon: "inbox", label: t("sidebar.nav_inbox"), short: t("sidebar.nav_inbox_short"), badge: inbox || undefined, badgeTone: "attention", badgeLabel: inboxBadgeLabel, title: inboxBadgeLabel },
     messages: messagesHome && { k: "messages", to: { name: "messages", path: [] }, icon: "chat", label: t("sidebar.nav_messages"), short: t("sidebar.nav_messages_short") },
-    starred: stars != null && { k: "starred", to: { name: "starred" }, icon: "star", label: t("starred.title"), badge: stars || undefined, badgeLabel: t("starred.count", { count: stars }) },
+    starred: stars != null && { k: "starred", to: { name: "starred" }, icon: "star", label: t("starred.title"), badge: stars || undefined, badgeLabel: t("starred.count", { count: stars }), title: stars ? t("starred.count", { count: stars }) : undefined },
     "workspace-board": boardOn && { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: t("sidebar.nav_board"), short: t("sidebar.nav_board_short") },
     todos: todosSupported !== false && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: todosBadgeLabel, title: todosBadgeLabel },
+    tasks: tasksKernelOn && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks") },
     routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
     kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
     machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short"), hint: total ? `${online}/${total}` : undefined },
@@ -194,15 +200,12 @@ export function morePagesMenu(more: NavPage[], activeKey: string, onNavigate?: (
     ...more.map((p): MenuItem => ({
       key: p.k,
       label: p.label,
-      ...(p.navIconUrl
-        ? {
-            lead: (
-              <span className={p.k === activeKey ? "text-ink" : "text-ink-3"} style={pageIconStyle(p.color, p.k === activeKey)}>
-                <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} manager={p.manager} size={14} templateSize={15} />
-              </span>
-            ),
-          }
-        : { icon: p.icon }),
+      // its icon in its color (#10822), as in the list; the open one keeps the open row's ink
+      lead: (
+        <span className={p.k === activeKey ? "text-ink" : "text-ink-3"} style={pageIconStyle(p.color, p.k === activeKey)}>
+          <NavPageIcon icon={p.icon} navIconUrl={p.navIconUrl} manager={p.manager} size={14} templateSize={15} />
+        </span>
+      ),
       hint: p.badge !== undefined ? String(p.badge) : p.hint,
       checked: p.k === activeKey || undefined,
       onSelect: open(p.to),
@@ -217,12 +220,12 @@ export { GroupCount, Section, SidebarGroup } from "./SidebarSection";
 
 const FOLD_LABEL = { "open-block": "sidebar.open_all", "fold-groups": "sidebar.fold_all", "open-groups": "sidebar.open_all" } as const;
 
-/** The Agents title row's one fold control (#3222): it acts on the list under the controls, never on the grouping
- *  tabs, quick filters, search or Filter. Its action follows the group headings on screen, folded by hand, by the
- *  keyboard shortcut or by it, and the block's own fold under the Agents title (`block`, absent where the list cannot
- *  fold), so a click always changes something; a list without groups shows no button (#6447, lib/sidebar-api.ts
- *  `agentsFoldAction`). The row around it is its tooltip's box. */
-export function GroupFoldButton({ groups, onAction, block, flat }: { groups: React.RefObject<HTMLElement | null>; onAction: () => void; block?: { folded: boolean; toggle: () => void }; flat?: boolean }) {
+/** The Agents list's one fold control (#3222), a row of the title row's ⋯ (the owner, 2026-12-02): it acts on the
+ *  list under the controls, never on the grouping tabs, quick filters, search or Filter. Its action follows the group
+ *  headings on screen, folded by hand, by the keyboard shortcut or by it, and the block's own fold under the Agents
+ *  title (`block`, absent where the list cannot fold), so choosing it always changes something; a list without groups
+ *  has no row (#6447, lib/sidebar-api.ts `agentsFoldAction`). */
+export function useGroupFoldItem({ groups, onAction, block, flat }: { groups: React.RefObject<HTMLElement | null>; onAction: () => void; block?: { folded: boolean; toggle: () => void }; flat?: boolean }): MenuItem | null {
   const [seen, setSeen] = useState({ groups: 0, open: false });
   useEffect(() => {
     const root = groups.current;
@@ -240,12 +243,17 @@ export function GroupFoldButton({ groups, onAction, block, flat }: { groups: Rea
   }, [groups]);
   const action = agentsFoldAction({ blockFolded: Boolean(block?.folded), flat, groups: seen.groups, open: seen.open });
   if (!action) return null;
-  const run = () => {
-    if (action === "open-block") block?.toggle();
-    setAgentsFolded(action === "fold-groups");
-    onAction();
+  return {
+    key: "fold-all",
+    label: t(FOLD_LABEL[action]),
+    // corners in for Collapse all, out for Expand all (ui/FoldAllButton.tsx)
+    icon: action === "fold-groups" ? "foldToggle" : "unfoldToggle",
+    onSelect: () => {
+      if (action === "open-block") block?.toggle();
+      setAgentsFolded(action === "fold-groups");
+      onAction();
+    },
   };
-  return <FoldAllButton label={t(FOLD_LABEL[action])} expand={action !== "fold-groups"} onClick={run} className={SESSION_LIST_STYLE.foldButton} testId="agents-fold-all" />;
 }
 
 

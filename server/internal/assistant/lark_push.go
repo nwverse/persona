@@ -23,6 +23,10 @@ func (s *Service) feishuPushKeyed(ctx context.Context, machine, session, title, 
 }
 
 func (s *Service) feishuPushTold(ctx context.Context, machine, session, title, body, key string, r *copyReport) error {
+	return s.feishuPushToldFor(ctx, "", machine, session, title, body, key, r)
+}
+
+func (s *Service) feishuPushToldFor(ctx context.Context, notifID, machine, session, title, body, key string, r *copyReport) error {
 	if s.larkAbsent() {
 		r.skipped(channel.Feishu)
 		return nil
@@ -36,6 +40,7 @@ func (s *Service) feishuPushTold(ctx context.Context, machine, session, title, b
 		},
 		Delivered: func() {
 			s.markPushed(channel.Feishu, machine, session)
+			s.markNotificationFeishuCopied(notifID)
 			r.went(channel.Feishu, nil)
 		},
 	}
@@ -87,6 +92,10 @@ func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef,
 // feishuMirror selects a turn the Lark module may mirror. Core owns the conversation and privacy rules,
 // the live push ledger, the transcript and the claim that keeps a briefing to one card set.
 func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
+	s.feishuMirrorChecked(ctx, machine, session, false)
+}
+
+func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
 	if s.justMeNow(machine, session) {
 		return
 	}
@@ -107,6 +116,11 @@ func (s *Service) feishuMirror(ctx context.Context, machine, session string) {
 		return
 	}
 	if !(main && f.Sync || task != "" && (f.Pushes || hasThreadDelivery)) || f.Pushes && !hasThreadDelivery && s.pushedLately(channel.Feishu, machine, session) {
+		return
+	}
+	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
+	// callers still suppress normal finishes of quiet routines without double-querying on the hot path.
+	if !quietCleared && s.quietTaskTurn(ctx, machine, session) {
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
@@ -147,6 +161,9 @@ func (s *Service) larkMirror(machine, session, label string, main bool, answer, 
 		Main:       main,
 		Label:      label,
 		StillDue: func(ctx context.Context, pushes bool) bool {
+			if s.quietTaskTurn(ctx, machine, session) {
+				return false
+			}
 			if pushes && !isFeishuThreadDelivery(delivery) && s.pushedLately(channel.Feishu, machine, session) {
 				return false
 			}
@@ -174,24 +191,30 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 		if tab := sess.DisplayTabName(preferTab); tab != "" {
 			head = strings.Replace(head, pushTitle(sess), clip(oneLine(tab), 70), 1)
 		}
+		failed, blocked := doneAlertState(sess)
 		return assistantwire.LarkAgentDone{
-			Head: s.agentDoneHead(ctx, machine, session, head), Text: text, Place: place,
-			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine), AwaitsReply: sess.AwaitsReply,
+			Head: s.agentDoneHead(ctx, machine, session, head, failed, blocked), Text: text, Place: place,
+			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine),
+			AwaitsReply: sess.AwaitsReply, Failed: failed, Blocked: blocked,
 		}, true
 	})
 }
 
 // agentDoneHead includes the task's direction and title and keeps the status mark at the front.
-func (s *Service) agentDoneHead(ctx context.Context, machine, session, head string) string {
+func (s *Service) agentDoneHead(ctx context.Context, machine, session, head string, failed, blocked bool) string {
 	t, ok := s.taskOf(ctx, s.canonical(machine), session)
 	if !ok {
 		return head
 	}
 	mark := ""
-	for _, m := range []string{"⚠️", "⏳"} {
-		if rest, found := strings.CutPrefix(head, m); found {
-			mark, head = m+" ", strings.TrimSpace(rest)
-			break
+	switch {
+	case failed:
+		if rest, found := strings.CutPrefix(head, "⚠️"); found {
+			mark, head = "⚠️ ", strings.TrimSpace(rest)
+		}
+	case blocked:
+		if rest, found := strings.CutPrefix(head, "⏳"); found {
+			mark, head = "⏳ ", strings.TrimSpace(rest)
 		}
 	}
 	label := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + clip(oneLine(t.Title), 70)
