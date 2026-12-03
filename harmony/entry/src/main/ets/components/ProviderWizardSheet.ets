@@ -12,6 +12,8 @@ import {
   buildLauncherSavePayload,
   buildPresetSavePayload,
   buildProbePayload,
+  choosableScopeMachines,
+  cloneScopeState,
   defaultProviderScopeState,
   deriveProxyMode,
   extractUrlHost,
@@ -43,6 +45,7 @@ import {
   ScopeMachineInfo,
   scopeStateFromLauncher,
   SECRET_REFERENCES_FEATURE,
+  toggleScopeMachine,
   validateProxyServer,
   WizardStep
 } from '../core/ProviderWizard';
@@ -126,6 +129,7 @@ export struct ProviderWizardSheet {
   @Local private customEnv: string = '';
   @Local private clearEnv: boolean = false;
   @Local private scopeState: ProviderScopeState = defaultProviderScopeState();
+  @Local private fallbackMachines: ScopeMachineInfo[] = [];
   @Local private viaMachine: string = '';
 
   // Import step
@@ -208,6 +212,21 @@ export struct ProviderWizardSheet {
     } else {
       this.importMachineId = this.workspace.selectedMachine || this.machineInfos()[0]?.id || '';
     }
+    if (this.workspace.machineRows.length === 0 && this.model.machines.length === 0 && (this.model.connected || this.model.demo)) {
+      this.loadFallbackMachines().catch(() => undefined);
+    }
+  }
+
+  private async loadFallbackMachines(): Promise<void> {
+    try {
+      const res = await this.model.repo().call('/api/v1/machines');
+      this.fallbackMachines = Wire.rows(res, 'machines').map((item: Record<string, Object>): ScopeMachineInfo => ({
+        id: Wire.text(item, 'id'),
+        name: Wire.text(item, 'name', Wire.text(item, 'id')),
+        trust: Wire.text(item, 'trust'),
+        pending: Wire.bool(item, 'pending') || Wire.bool(item, 'pending_confirm') || Wire.text(item, 'trust') === 'pending'
+      })).filter((m: ScopeMachineInfo): boolean => !!m.id);
+    } catch (_) { /* Fallback machine list stays empty if offline/unavailable. */ }
   }
 
   private isNew(): boolean {
@@ -228,15 +247,25 @@ export struct ProviderWizardSheet {
   }
 
   private machineInfos(): ScopeMachineInfo[] {
-    return this.workspace.machineChoices().map((row: ResourceRow): ScopeMachineInfo => {
-      const data = row.data();
-      return {
-        id: row.id,
-        name: row.title || row.id,
-        trust: Wire.text(data, 'trust'),
-        pending: Wire.bool(data, 'pending')
-      };
-    });
+    const sourceRows = this.workspace.machineRows.length > 0 ? this.workspace.machineRows : this.model.machines;
+    if (sourceRows.length > 0) {
+      return sourceRows.map((row: ResourceRow): ScopeMachineInfo => {
+        const data = row.data();
+        const trust = Wire.text(data, 'trust');
+        const pending = Wire.bool(data, 'pending') || Wire.bool(data, 'pending_confirm') || trust === 'pending';
+        return {
+          id: row.id,
+          name: row.title || row.id,
+          trust: trust,
+          pending: pending
+        };
+      });
+    }
+    return this.fallbackMachines;
+  }
+
+  private choosableMachines(): ScopeMachineInfo[] {
+    return choosableScopeMachines(this.machineInfos(), this.scopeState.machines);
   }
 
   private selectedPreset(): LauncherPreset | undefined {
@@ -785,6 +814,63 @@ export struct ProviderWizardSheet {
     }.width('100%')
   }
 
+  @Builder private scopeSelectorSection() {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('pw_scope_share'))
+        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+      Select(SCOPE_SHARES.map((s: 'all' | 'selected' | 'none'): SelectOption => ({
+        value: s === 'all' ? tr('pw_scope_all') : s === 'selected' ? tr('pw_scope_selected') : tr('pw_scope_none')
+      })))
+        .attributeModifier(SelectStyles.inline)
+        .value(this.scopeState.share === 'all' ? tr('pw_scope_all') : this.scopeState.share === 'selected' ? tr('pw_scope_selected') : tr('pw_scope_none'))
+        .onSelect((idx: number) => {
+          const nextShare = SCOPE_SHARES[idx] || 'all';
+          this.scopeState = cloneScopeState(this.scopeState, {
+            share: nextShare,
+            machines: nextShare === 'selected' ? this.scopeState.machines : []
+          });
+        })
+        .id('wizard.scope.share')
+
+      if (this.scopeState.share === 'selected') {
+        ForEach(this.choosableMachines(), (m: ScopeMachineInfo) => {
+          Row({ space: Tokens.spaceS }) {
+            Toggle({
+              type: ToggleType.Checkbox,
+              isOn: this.scopeState.machines.includes(m.id)
+            })
+              .onChange((checked: boolean) => {
+                Haptics.selection();
+                const isSelected = this.scopeState.machines.includes(m.id);
+                if (checked !== isSelected) {
+                  this.scopeState = toggleScopeMachine(this.scopeState, m.id);
+                }
+              })
+              .id('wizard.scope.machine.' + m.id)
+            Text(m.name)
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink)
+              .layoutWeight(1)
+          }.width('100%').constraintSize({ minHeight: Tokens.touch })
+        }, (m: ScopeMachineInfo) => m.id)
+
+        if (this.scopeProblem()) {
+          Text(this.scopeProblem())
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .id('wizard.scope.problem')
+        }
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
   @Builder private probeResultCard(result: LauncherProbeResult) {
     Column({ space: 4 }) {
       Text(result.ok ? tr('pw_connected') : tr('pw_connection_failed'))
@@ -940,6 +1026,14 @@ export struct ProviderWizardSheet {
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
               .fontColor(Colors.secondary)
+          }
+          .width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceL)
+          .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+        }
+
+        if (this.scopeShown()) {
+          Column({ space: Tokens.spaceS }) {
+            this.scopeSelectorSection()
           }
           .width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceL)
           .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
@@ -1379,17 +1473,7 @@ export struct ProviderWizardSheet {
               .onChange((v: string) => { this.maxContext = v.replace(/[^0-9]/g, ''); })
 
             if (this.scopeShown()) {
-              Text(tr('pw_scope_share')).fontSize(Tokens.typeSize('caption', this.env.isCompactSlab)).fontColor(Colors.secondary)
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              Select(SCOPE_SHARES.map((s: 'all' | 'selected' | 'none'): SelectOption => ({
-                value: s === 'all' ? tr('pw_scope_all') : s === 'selected' ? tr('pw_scope_selected') : tr('pw_scope_none')
-              })))
-                .attributeModifier(SelectStyles.inline)
-                .value(this.scopeState.share === 'all' ? tr('pw_scope_all') : this.scopeState.share === 'selected' ? tr('pw_scope_selected') : tr('pw_scope_none'))
-                .onSelect((idx: number) => {
-                  this.scopeState.share = SCOPE_SHARES[idx] || 'all';
-                })
+              this.scopeSelectorSection()
             }
 
             // Sealed credentials (Password input, never persisted locally or logged)

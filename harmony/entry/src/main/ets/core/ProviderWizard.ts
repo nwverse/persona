@@ -711,6 +711,56 @@ export function defaultProviderScopeState(): ProviderScopeState {
   };
 }
 
+export interface ScopeStatePatch {
+  readonly share?: ScopeShare;
+  readonly machines?: string[];
+  readonly work?: string[];
+  readonly delivery?: ScopeDelivery;
+  readonly ownService?: ScopeOwnService;
+}
+
+export function cloneScopeState(scope: ProviderScopeState, patch: ScopeStatePatch = {}): ProviderScopeState {
+  return {
+    share: patch.share !== undefined ? patch.share : scope.share,
+    machines: patch.machines !== undefined ? patch.machines.slice() : scope.machines.slice(),
+    work: patch.work !== undefined ? patch.work.slice() : scope.work.slice(),
+    delivery: patch.delivery !== undefined ? patch.delivery : scope.delivery,
+    ownService: patch.ownService !== undefined ? patch.ownService : scope.ownService,
+    keys: scope.keys,
+    keyRefs: scope.keyRefs,
+    remove: scope.remove.slice()
+  };
+}
+
+export function toggleScopeMachine(scope: ProviderScopeState, machineId: string): ProviderScopeState {
+  const exists = scope.machines.includes(machineId);
+  const next = exists
+    ? scope.machines.filter((id: string): boolean => id !== machineId)
+    : scope.machines.concat([machineId]);
+  return cloneScopeState(scope, { machines: next });
+}
+
+export function choosableScopeMachines(
+  all: readonly ScopeMachineInfo[],
+  chosen: readonly string[]
+): ScopeMachineInfo[] {
+  const out: ScopeMachineInfo[] = [];
+  const seen = new Set<string>();
+  for (const m of all) {
+    if ((!m.pending || chosen.includes(m.id)) && !seen.has(m.id)) {
+      seen.add(m.id);
+      out.push(m);
+    }
+  }
+  for (const id of chosen) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push({ id: id, name: id });
+    }
+  }
+  return out;
+}
+
 export function scopeStateFromLauncher(view: LauncherView | undefined): ProviderScopeState | undefined {
   if (!view || !view.share) return undefined;
   const rawShare = view.share;

@@ -203,6 +203,26 @@ export interface ModelProfileDraft {
   tiers: ModelProfileTierDraft[];
 }
 
+export interface ProfileDraftPatch {
+  readonly name?: string;
+  readonly description?: string;
+  readonly purposeOrder?: string[];
+  readonly purposes?: Record<string, ModelProfilePurposeDraft>;
+  readonly launchers?: Record<string, ModelProfileLauncherModels>;
+  readonly tiers?: ModelProfileTierDraft[];
+}
+
+export function cloneProfileDraft(draft: ModelProfileDraft, patch: ProfileDraftPatch = {}): ModelProfileDraft {
+  return {
+    name: patch.name !== undefined ? patch.name : draft.name,
+    description: patch.description !== undefined ? patch.description : draft.description,
+    purposeOrder: patch.purposeOrder !== undefined ? patch.purposeOrder.slice() : draft.purposeOrder.slice(),
+    purposes: patch.purposes !== undefined ? patch.purposes : draft.purposes,
+    launchers: patch.launchers !== undefined ? patch.launchers : draft.launchers,
+    tiers: patch.tiers !== undefined ? patch.tiers : draft.tiers
+  };
+}
+
 export interface ProfileApplyDrift {
   readonly targetChanges: readonly string[];
   readonly activeDrift: readonly string[];

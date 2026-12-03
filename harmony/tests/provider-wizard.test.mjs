@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import {
   ANTHROPIC_OFFICIAL_URL,
@@ -17,7 +17,11 @@ import {
   buildLauncherSavePayload,
   formatAssignSummary,
   parseLauncherQuota,
-  parseLauncherView
+  parseLauncherView,
+  defaultProviderScopeState,
+  cloneScopeState,
+  toggleScopeMachine,
+  choosableScopeMachines
 } from '../entry/src/main/ets/core/ProviderWizard.ts';
 
 const stubs = new Map([
@@ -56,7 +60,10 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'pw-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'pw-stub:arkts', shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
-      return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
+      const etsUrl = new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets', context.parentURL);
+      if (existsSync(etsUrl)) return { url: etsUrl.href, shortCircuit: true };
+      const tsUrl = new URL(specifier + '.ts', context.parentURL);
+      if (existsSync(tsUrl)) return { url: tsUrl.href, shortCircuit: true };
     }
     return next(specifier, context);
   },
@@ -387,4 +394,24 @@ test('ProviderWizardSheet, ModelLaunchersDirectory, AdminWorkspacePage invariant
       assert.ok(names.has(k), `${locale}/element/provider_wizard.json missing key ${k}`);
     }
   }
+
+  // Review regression guards: top-level @Local scopeState reassignment and selected-machine picker UI
+  assert.doesNotMatch(wizardSrc, /this\.scopeState\.share\s*=[^=]/);
+  assert.ok(wizardSrc.includes('wizard.scope.share'));
+  assert.ok(wizardSrc.includes('wizard.scope.machine.'));
+  assert.ok(wizardSrc.includes('wizard.scope.problem'));
+
+  const s0 = defaultProviderScopeState();
+  const s1 = cloneScopeState(s0, { share: 'selected' });
+  assert.notEqual(s1, s0);
+  assert.equal(s1.share, 'selected');
+  const s2 = toggleScopeMachine(s1, 'm1');
+  assert.deepEqual(s2.machines, ['m1']);
+  const s3 = toggleScopeMachine(s2, 'm1');
+  assert.deepEqual(s3.machines, []);
+  const choosable = choosableScopeMachines(
+    [{ id: 'm1', name: 'Mac', pending: false }, { id: 'm2', name: 'Pending', pending: true }],
+    ['m2', 'm3']
+  );
+  assert.deepEqual(choosable.map((m) => m.id), ['m1', 'm2', 'm3']);
 });

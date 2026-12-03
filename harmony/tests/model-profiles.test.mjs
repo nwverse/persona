@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import {
   MAX_PROFILES,
@@ -23,7 +23,8 @@ import {
   describeProfileChange,
   hubSupportsPermissionMode,
   showsPurposePermissionMode,
-  showsTierPermissionMode
+  showsTierPermissionMode,
+  cloneProfileDraft
 } from '../entry/src/main/ets/core/ModelProfiles.ts';
 
 const stubs = new Map([
@@ -62,7 +63,10 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'mp-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'mp-stub:arkts', shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
-      return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
+      const etsUrl = new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets', context.parentURL);
+      if (existsSync(etsUrl)) return { url: etsUrl.href, shortCircuit: true };
+      const tsUrl = new URL(specifier + '.ts', context.parentURL);
+      if (existsSync(tsUrl)) return { url: tsUrl.href, shortCircuit: true };
     }
     return next(specifier, context);
   },
@@ -440,4 +444,23 @@ test('ModelProfilesSection UI IDs, SettingsPage wiring, and 4-locale resources a
       assert.ok(names.has(k), `${locale}/element/model_profiles.json missing key ${k}`);
     }
   }
+
+  // Review regression guards: 409 conflict reload updates editRevision, top-level @Local draft reassignment, and onWillDismiss clears errors
+  assert.match(sectionSrc, /const token = `\$\{this\.profile\.id\}:\$\{this\.revision\}:\$\{this\.syncKey\}`/);
+  assert.match(sectionSrc, /private loadEditDraft\([\s\S]*?this\.editRevision = this\.revision;/);
+  assert.doesNotMatch(sectionSrc, /this\.draft\.(name|description|purposes|tiers)\s*=/);
+  assert.match(sectionSrc, /onWillDismiss:[\s\S]*?this\.clearErrors\(\)/);
+
+  const baseDraft = {
+    name: 'A',
+    description: 'B',
+    purposeOrder: ['assistant'],
+    purposes: { assistant: { included: true, provider: '', model: '', effort: '', permissionMode: '' } },
+    launchers: {},
+    tiers: []
+  };
+  const updatedDraft = cloneProfileDraft(baseDraft, { name: 'A2' });
+  assert.notEqual(updatedDraft, baseDraft);
+  assert.equal(updatedDraft.name, 'A2');
+  assert.equal(baseDraft.name, 'A');
 });

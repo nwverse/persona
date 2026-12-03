@@ -8,6 +8,7 @@ import { Tokens } from '../design/Tokens';
 import {
   buildCaptureInput,
   candidateProvidersForPurpose,
+  cloneProfileDraft,
   computeApplyDrift,
   DescribedProfileChange,
   describeProfileChange,
@@ -707,14 +708,20 @@ export struct ModelProfilesSection {
         height: SheetSize.LARGE,
         showClose: false,
         onWillDismiss: (dismiss: DismissSheetAction) => {
-          if (!this.busyAction) dismiss.dismiss();
+          if (!this.busyAction) {
+            this.clearErrors();
+            dismiss.dismiss();
+          }
         }
       })
       .bindSheet($$this.createSheetOpen, this.createSheetBuilder(), {
         height: SheetSize.MEDIUM,
         showClose: false,
         onWillDismiss: (dismiss: DismissSheetAction) => {
-          if (!this.busyAction) dismiss.dismiss();
+          if (!this.busyAction) {
+            this.clearErrors();
+            dismiss.dismiss();
+          }
         }
       })
     }
@@ -770,7 +777,7 @@ export struct ModelProfileSheet {
   @Monitor('profile', 'revision', 'syncKey')
   syncDraftWhenReloaded(): void {
     if (this.mode === 'edit' && this.profile) {
-      const token = `${this.profile.id}:${this.editRevision}:${this.syncKey}`;
+      const token = `${this.profile.id}:${this.revision}:${this.syncKey}`;
       if (token !== this.syncedToken) {
         this.loadEditDraft(this.profile);
       }
@@ -778,9 +785,10 @@ export struct ModelProfileSheet {
   }
 
   private loadEditDraft(p: ModelProfile): void {
-    const loaded = profileToDraft(p, this.purposes.map((item: ModelPurposeInfo): string => item.id));
-    this.initialDraft = loaded;
-    this.draft = profileToDraft(p, this.purposes.map((item: ModelPurposeInfo): string => item.id));
+    this.editRevision = this.revision;
+    const purposeIds = this.purposes.map((item: ModelPurposeInfo): string => item.id);
+    this.initialDraft = profileToDraft(p, purposeIds);
+    this.draft = profileToDraft(p, purposeIds);
     this.syncedToken = `${p.id}:${this.editRevision}:${this.syncKey}`;
     this.draftTick++;
   }
@@ -807,7 +815,7 @@ export struct ModelProfileSheet {
     };
     updater(current);
     nextPurposes[purposeId] = current;
-    this.draft.purposes = nextPurposes;
+    this.draft = cloneProfileDraft(this.draft, { purposes: nextPurposes });
     this.draftTick++;
   }
 
@@ -829,7 +837,7 @@ export struct ModelProfileSheet {
       if (copy.id === tierId) updater(copy);
       return copy;
     });
-    this.draft.tiers = nextTiers;
+    this.draft = cloneProfileDraft(this.draft, { tiers: nextTiers });
     this.draftTick++;
   }
 
@@ -1264,7 +1272,7 @@ export struct ModelProfileSheet {
               .constraintSize({ minHeight: Tokens.controlTouch })
               .enabled(!this.busyAction)
               .onChange((v: string) => {
-                this.draft.name = v;
+                this.draft = cloneProfileDraft(this.draft, { name: v });
                 this.draftTick++;
               })
               .id('model-profile-name-field')
@@ -1279,7 +1287,7 @@ export struct ModelProfileSheet {
               .constraintSize({ minHeight: Tokens.controlTouch })
               .enabled(!this.busyAction)
               .onChange((v: string) => {
-                this.draft.description = v;
+                this.draft = cloneProfileDraft(this.draft, { description: v });
                 this.draftTick++;
               })
               .id('model-profile-description-field')
@@ -1471,7 +1479,8 @@ export struct ModelProfileSheet {
                   .constraintSize({ minHeight: Tokens.controlBar })
                   .onClick(() => {
                     Haptics.tap();
-                    this.draft.tiers = this.draft.tiers.filter((t: ModelProfileTierDraft): boolean => t.id !== tier.id);
+                    const nextTiers = this.draft.tiers.filter((t: ModelProfileTierDraft): boolean => t.id !== tier.id);
+                    this.draft = cloneProfileDraft(this.draft, { tiers: nextTiers });
                     this.draftTick++;
                   })
                 Divider().strokeWidth(Tokens.divider).color(Colors.divider)
@@ -1497,7 +1506,8 @@ export struct ModelProfileSheet {
                   speed: '',
                   description: ''
                 };
-                this.draft.tiers = this.draft.tiers.concat([nextTier]);
+                const nextTiers = this.draft.tiers.concat([nextTier]);
+                this.draft = cloneProfileDraft(this.draft, { tiers: nextTiers });
                 this.draftTick++;
               })
               .id('model-profile-add-tier')
