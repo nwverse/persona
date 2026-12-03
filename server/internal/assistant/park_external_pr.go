@@ -38,7 +38,14 @@ func externalParkPRURL(r *TaskReview) string {
 			r.WaitingOn == parkSomeoneElse && r.Evidence.Kind == "merge_review" && r.Evidence.PREvent == prEventMerged) {
 		return ""
 	}
-	return githubParkPRURL(r.Evidence.URL)
+	if source := githubParkPRURL(r.Evidence.URL); source != "" {
+		return source
+	}
+	source := triageNormalizePRURL(r.Evidence.URL)
+	if parkSourceURL(source) && otherReviewLink(source) {
+		return source
+	}
+	return ""
 }
 
 func parkPREvent(r *TaskReview) string {

@@ -47,6 +47,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
 
 - Synthetic Git tests must remove inherited repository-locator variables from each child process environment (#1161): `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` can redirect a command even when it uses `git -C` with a temporary fixture. Use independent test Git metadata, not the reviewed worktree's refs or index. If a test accidentally writes to that worktree, verify its branch, HEAD, index and protected files after restoring only the test's changes; report the write rather than claiming an entirely read-only review. This occurred during the Sentry source review: a local test commit changed refs/index; those changes were restored and protected source/diff hashes remained unchanged. No push occurred. Never prune the shared repository to hide test objects.
 
+- An explicitly reported delivery PR can originate from a child clone while the session keeps a non-Git cwd
+  (#21201). Resolve that URL and the authenticated author independently; automatic report discovery must still require
+  checkout/native-action proof, so deployment reports cannot adopt other tasks' PRs merely by mentioning them.
+
 - Multiple agents working in this repo at once: each uses its own simulator (`SIM=<udid> scripts/app/sim.sh`); when someone else's unfinished files do not compile, build your own changes in a `git worktree`;
   commits stage only your own files / hunks.
 - mock hub ports collide too (2026-10-31: another lane's `mock_hub.py` held 18794, your own mock with `MOCK_DRAWER=1` could not start, the tests connected to someone else's mock
@@ -104,6 +108,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   Resident processes a script starts along the way (mock hub) must have the whole background group's output redirected: `( cd … && exec python3 … ) > log 2>&1 < /dev/null &`.
   Written as `(cd … && python3 … > log 2>&1 &)`, the background shell layer still holds the script's stdout, so `script | tail` never sees the end,
   and the session waiting on it is never woken even long after the script finished (2026-11-01, stalled for almost 6 hours).
+
+- A displayed overdue wait is not proof of a supervisor wake (#21220). Progress-only runtime waits need the same
+  deadline signal identity as blocked reports. Non-native external URLs require a watch or explicit recheck; use
+  registered code-host adapters for merge events and retain command-watch approval and risk controls.
 - macOS sed does not understand `\b`; for whole-word replacement use `perl -pi -e 's/\bFoo\b/Bar/g'`.
 - When the temp disk is too small for Go builds, point `GOTMPDIR` at a **short physical directory outside the repo**, and give `GOCACHE` a cache of this lane's own (#2469). `go test` passes that temp directory to tests: putting it in the worktree makes fixtures that are "not in a repo" look like a real repo to Git, which may even try a real fetch/push; a path that is too long makes Unix sockets fail with `bind: invalid argument`. Do not hide a long directory behind a short symlink: Git's canonical root and the fixture's logical path diverge, and directory-rejection tests may change their result. Keep the failure record, rerun in a suitable directory, and do not delete the shared cache or raise test baselines.
 - Server tests used to all connect to the same `persona_test` database: several lanes and deploys running at once wiped each other, migrated each other's tables, and tests randomly failed on empty or someone else's data (#545, #556, #583).

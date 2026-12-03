@@ -72,15 +72,14 @@ import type { StarredSnapshot } from '../core/StarredMessages';
 import { starredStore } from '../models/StarredStore';
 import { LinkReader } from '../components/LinkReader';
 import { readerLink, readerHost } from '../platform/ReaderLink';
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { DevicePage } from '../components/DevicePage';
 import { deviceFeatures } from '../models/DeviceFeatures';
 import { SessionTools } from '../components/SessionTools';
 import { SessionWorkspace } from '../models/SessionWorkspace';
 import { sessionModeAvailable } from '../models/SessionModes';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { ComposeListItemV2, ContentItemV2, KeyboardAvoidMode, TextModifier, SymbolGlyphModifier, CapsuleSegmentButtonV2, SegmentButtonV2Items, ColorMetrics, LengthMetrics, uiMaterial, window } from '@kit.ArkUI';
-import { ConfigurationConstant } from '@kit.AbilityKit';
+import { ComposeListItemV2, ContentItemV2, KeyboardAvoidMode, TextModifier, SymbolGlyphModifier, CapsuleSegmentButtonV2, SegmentButtonV2Items, ColorMetrics, LengthMetrics, uiMaterial, window, IconTypeV2 } from '@kit.ArkUI';
 import { ClientModel, client } from '../models/ClientModel';
 import { ResourceRow, HubProfile, Wire } from '../models/Wire';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -98,10 +97,10 @@ import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { nativeLookTheme } from '../design/LookTheme';
 import { deviceLookInterfaceTint, deviceLookSelectedFilterInk, deviceLookSurface, usesSystemStyleColors } from '../core/DeviceLook';
 import { phoneInterfaceStyleID } from '../core/PhoneInterfaceStyle';
-import { IconTypeV2 } from '@kit.ArkUI';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
+import type { RelatedReadingPosition } from '../core/ConversationReading';
 import { ButtonStyles } from '../design/Controls';
 import { AgentWorkspace } from '../models/AgentWorkspace';
 import { AgentTaskGrouping } from '../models/AgentTaskGrouping';
@@ -2309,7 +2308,7 @@ struct Index {
   private openRow(row: ResourceRow, root: boolean = true): void {
     const name = NavigationContext.destination(row);
     this.chatReady = false; this.detailRoute = '';
-    if (row.kind === 'session') { this.stack.clear(); this.tool = 0; }
+    if (row.kind === 'session') { this.relatedAnchors.clear(); this.stack.clear(); this.tool = 0; }
     const target = this.routeTarget(row, root || !this.stack.size()), data = target.data();
     const handoff = target.kind === 'inbox' && Wire.bool(data, 'open_handoff');
     if (Wire.has(data, 'open_handoff')) { data['open_handoff'] = false; target.raw = JSON.stringify(data); }
@@ -2317,10 +2316,39 @@ struct Index {
     if (handoff) this.pendingInboxHandoff = this.childKey(name, param);
     this.stack.pushPath({ name: name, param: param }); this.savePath();
   }
+  private async openMachineChat(param: Object, agent: ResourceRow, name: string = 'settings'): Promise<void> {
+    const source = this.childKey(name, param), machine = name === 'machine_settings' || name === 'machine_agents' ? this.routeRow(param) : NavigationContext.from(name, param as string).row;
+    const stack = this.stack, top = stack.size() - 1;
+    if (this.activeChild !== source || top < 0 || stack.getParamByIndex(top) !== param ||
+      agent.kind !== 'session' || agent.machine !== machine.id || (agent.group && machine.group && agent.group !== machine.group) ||
+      (agent.manager && machine.manager && agent.manager !== machine.manager)) return;
+    const root = this.model, generation = root.connectionGeneration(), scope = root.scope(), intent = ++this.navigationIntent;
+    const current = (): boolean => this.activeChild === source && this.stack === stack && stack.size() === top + 1 &&
+      stack.getParamByIndex(top) === param && this.navigationIntent === intent && root.owns(generation, scope);
+    try {
+      const view = await root.viewFor(machine);
+      const viewGeneration = view.connectionGeneration(), viewScope = view.scope(), pairing = view.pairingRevision();
+      const admitted = (): boolean => current() && view.owns(viewGeneration, viewScope) && view.pairingRevision() === pairing;
+      if (!admitted() || (agent.group && agent.group !== view.profile.id) || (agent.manager && agent.manager !== view.profile.manager)) return;
+      const session = view.sessions.find((row: ResourceRow) => row.kind === 'session' && row.machine === machine.id &&
+        row.id === agent.id && (row.session || row.id) === (agent.session || agent.id) &&
+        (!row.group || row.group === view.profile.id) && (!row.manager || row.manager === view.profile.manager));
+      if (!session) { this.getUIContext().getPromptAction().showToast({ message: tr('request_updated') }); return; }
+      const target = this.routeTarget(session, false);
+      target.group = view.profile.id; target.manager = view.profile.manager;
+      if (view.selected.key() !== target.key() || view.draftLoading) await view.select(target, false, admitted);
+      if (!admitted() || view.selected.key() !== target.key() || view.draftLoading) return;
+      const next = JSON.stringify(target);
+      if (this.detailModel !== view) this.detailModel.hideConversation();
+      this.detailModel = view;
+      this.markDetailReady(this.childKey('session', next));
+      stack.pushPath({ name: 'session', param: next }); this.savePath();
+    } catch (error) { if (current()) root.reportError(error as Error); }
+  }
   private async openLinkedResource(row: ResourceRow, beforePush?: (destination:string) => boolean): Promise<void> {
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), source = this.activeChild;
     try {
-      if (!['inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(row.kind)) await this.model.viewFor(row);
+      if (!['inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(row.kind)) await this.model.viewFor(row, row.kind === 'session');
       if (!this.model.owns(generation, scope) || this.activeChild !== source) return;
       const target = this.routeTarget(row, false), name = NavigationContext.destination(target), data = target.data();
       if (beforePush && !beforePush(name)) return;
@@ -2331,6 +2359,25 @@ struct Index {
       if (handoff) this.pendingInboxHandoff = this.childKey(name, param);
       this.stack.pushPath({ name: name, param: param }); this.savePath();
     } catch (error) { if (this.model.owns(generation, scope) && this.activeChild === source) this.model.reportError(error as Error); }
+  }
+  private relatedAnchors = new Map<string,RelatedReadingPosition>();
+  private takeRelatedAnchor(name: string, param: Object): RelatedReadingPosition | undefined {
+    const key = this.childKey(name,param), anchor = this.relatedAnchors.get(key);
+    this.relatedAnchors.delete(key); return anchor;
+  }
+  private openRelated(name: string, param: Object, row: ResourceRow, anchor?: RelatedReadingPosition): void {
+    const key = this.childKey(name,param);
+    if (this.activeChild !== key || !this.targetReady(name,param)) return;
+    const current = this.detailModel.selected;
+    if (row.machine !== current.machine || row.manager !== this.detailModel.profile.manager || row.group !== this.detailModel.profile.id) return;
+    const routes = this.stack.getAllPathName();
+    for (let i=routes.length-2;i>=0;i--) {
+      if (routes[i] === 'session' && this.routeRow(this.stack.getParamByIndex(i) as string).key() === row.key()) {
+        this.stack.popToIndex(i); this.savePath(); return;
+      }
+    }
+    if (anchor) this.relatedAnchors.set(key,anchor);
+    this.openLinkedResource(row);
   }
   private openFrom(name: string, param: Object, row: ResourceRow): void {
     if (this.activeChild === this.childKey(name, param)) { if (!row.group) row.group = NavigationContext.from(name, param as string).row.group || this.model.profile.id; this.openLinkedResource(row); }
@@ -2345,7 +2392,7 @@ struct Index {
     this.stack.pushPath({ name: 'computer', param: param }); this.savePath();
   }
   private selectedComputer(): ResourceRow | undefined {
-    return this.detailModel.machines.find((row: ResourceRow) => row.id === this.detailModel.selected.machine);
+    return this.detailModel.selectedScreenMachine();
   }
   private async handoffResource(row: ResourceRow): Promise<void> {
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), source = this.activeChild;
@@ -3277,27 +3324,30 @@ struct Index {
         action:()=>{ if (valid()) { this.directionPermissionsTarget=JSON.stringify([owner.scope(),owner.selected.key()]);
           this.directionPermissionsVisible=true; } }});
     }
+    if (computer) sheets.push({ title: tr('session_computer_screen'), identity: 'session.mode.computer_screen', group:'workspace', symbol:$r('sys.symbol.display'), action: () => {
+      if (!valid()) return;
+      const current = this.selectedComputer();
+      if (current && current.key() === computer.key()) this.openComputer(current);
+    } });
     if (!this.wide() && owner.selected.machine && (name === 'session' || name === 'tools')) {
       if (name === 'tools') sheets.push({title: tr('session_back_to_chat'), identity: 'session.mode.chat', group:'workspace', symbol:Symbols.persona,
         action: () => { if (valid()) this.phoneBack(); }});
-      const labels = ['files', 'git', 'terminal', 'session_tools_terminal_screen', 'preview'];
-      const identities = ['files', 'git', 'terminal', 'terminal_screen', 'preview'];
-      const symbols: Resource[] = [Symbols.folder, $r('sys.symbol.arrow_triangle_merge'), $r('sys.symbol.code'), $r('sys.symbol.display'), $r('sys.symbol.eye')];
-      for (const pick of [2, 1, 0, 3, 4]) {
-        if (pick === 3 && computer) continue;
-        sheets.push({title: tr(labels[pick]), identity:'session.mode.' + identities[pick], group:'workspace', symbol:symbols[pick], action: () => {
+      const tabs: Map<string, number> = new Map<string, number>([['terminal', 2], ['git', 1], ['files', 0], ['preview', 4]]);
+      const symbols: Map<string, Resource> = new Map<string, Resource>([['terminal', $r('sys.symbol.code')],
+        ['git', $r('sys.symbol.arrow_triangle_merge')], ['files', Symbols.folder], ['preview', $r('sys.symbol.eye')]]);
+      tabs.forEach((pick: number, label: string) => {
+        sheets.push({title: tr(label), identity:'session.mode.' + label, group:'workspace', symbol:symbols.get(label), action: () => {
           if (!valid()) return;
           if (name === 'tools') owner.selectWorkspaceTab(pick);
           else this.openTools('', pick);
         }});
-      }
+      });
     }
     const main = this.model.mainActivityRow();
     if (main && name === 'conversation' && owner.target(owner.selected) === this.model.target(main)) {
       sheets.push({ title: tr('background_activity'), identity: 'background-activity-menu', group:'workspace', symbol:$r('sys.symbol.bolt'), action: () => { if (valid()) this.openActivity(); } });
     }
     if (owner.isChat() && owner.selected.machine) sheets.push({ title: tr('interaction_history'), group:'workspace', symbol:$r('sys.symbol.clock'), action: () => { if (valid()) this.openHistory(); } });
-    if (computer) sheets.push({ title: tr('computer_screen_open'), group:'workspace', symbol:$r('sys.symbol.display'), action: () => { if (valid()) this.openComputer(computer); } });
     if (owner.selected.machine && (this.wide() || name === 'conversation')) sheets.push({ title: tr('workspace'), group:'workspace', symbol:Symbols.apps, action: () => { if (valid()) this.openTools(); } });
     const canEdit = owner.connected && !owner.demo;
     if (owner.selected.kind !== 'session' || canEdit && sessionModeAvailable(owner.selected, 'permission_mode')) sheets.push({ title: tr('permissions'), group:'controls', symbol:$r('sys.symbol.checkmark_shield'), action: () => { if (valid()) this.openSettings('session_permissions', true); } });
@@ -3489,7 +3539,7 @@ struct Index {
     AgentListPage({ projectCatalog:this.projectCatalog,
       onRepositoryOpen:(kind:string,key:string) => this.openAgentRepositoryRoute(kind,key),
       onRepositoryChanged:(tree:ProjectWorktree,change:WorktreeChange) => { this.worktreeChanged(tree,change,'agent_repositories',():boolean => this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo' && (this.wide() || !this.stack.size())).catch((err:Error) => this.model.reportError(err)); },
-      onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, dismissSearchRevision: this.dismissSearchRevision, closeSpaceDismissRevision: this.closeSpaceDismissRevision, onCloseSpaceOpenChange: (open: boolean) => { this.closeSpaceSheetOpen = open; }, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1, selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
+      onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, dismissSearchRevision: this.dismissSearchRevision, closeSpaceDismissRevision: this.closeSpaceDismissRevision, onCloseSpaceOpenChange: (open: boolean) => { this.closeSpaceSheetOpen = open; }, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1 && (this.wide() || this.rail() || !this.phoneTop), selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
       onOpen: (row: ResourceRow) => this.openRow(row), onVisible: (row: ResourceRow, ratio: number) => {
         this.rowVisibility.set(this.model.scope() + row.key(), ratio); if (row.key() === this.detailModel.selected.key()) this.visibilityEpoch++;
       } })
@@ -4054,7 +4104,7 @@ struct Index {
   private loadAgentModels(): void {
     const machine = this.chosenAgentMachine(), launcher = this.effectiveLauncher(), form = this.agentFormRevision, owner = this.agentModel;
     if (!launcher || !machine || !this.agentOwnsMachine(machine)) return;
-    this.launchChoices.loadModels(owner,machine.id,launcher).then(() => {
+    this.launchChoices.loadModels(owner,machine.id,launcher,Wire.text(this.chosenLauncher(),'agent_type',Wire.text(this.chosenLauncher(),'agent')) === 'codex').then(() => {
       if (form === this.agentFormRevision && owner === this.agentModel && this.chosenAgentMachine()?.key() === machine.key() &&
           this.effectiveLauncher() === launcher) this.updateAgentEfforts();
     });
@@ -4524,7 +4574,7 @@ struct Index {
     } catch (_) { /* Older nodes support entering the existing launcher name directly. */ }
   }
   private agentDraftKey(): string { return 'new-agent:' + (this.agentWorktree?.key || this.agentTodo?.id || 'standalone'); }
-  private async prepareAgent(todo?: ResourceRow, tree?: ProjectWorktree, keepForward: boolean = false, atDestination?: () => boolean): Promise<void> {
+  private async prepareAgent(todo?: ResourceRow, tree?: ProjectWorktree, keepForward: boolean = false, atDestination?: () => boolean, computer?: ResourceRow): Promise<void> {
     if (!keepForward) this.chatForward.clearNew();
     const revision = ++this.agentFormRevision, generation = this.model.connectionGeneration(), scope = this.model.scope();
     const current = (): boolean => revision === this.agentFormRevision && this.model.owns(generation,scope) && (!atDestination || atDestination());
@@ -4533,7 +4583,7 @@ struct Index {
     this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.agentModelId = ''; this.agentEffort = '';
     this.machineIntent++; this.switchingAgentMachine = false; this.agentMachineKey = ''; this.agentPreset = ''; this.projectCatalog.startError = false; this.readerShown = false; this.creatingAgent = false; this.newTask = ''; this.directory = ''; this.launcher = ''; this.agentTodo = todo; this.agentWorktree = undefined; this.pickedAgentTree = '';
     try {
-      let owner = todo ? await this.model.viewFor(todo) : this.model;
+      let owner = computer ? await this.model.viewFor(computer) : todo ? await this.model.viewFor(todo) : this.model;
       if (tree) {
         const machine = this.model.directoryMachines.find((row: ResourceRow) => row.group === tree.group && row.manager === tree.manager && row.id === tree.machine);
         if (!tree.canStart || !machine || !this.agentMachineOnline(machine)) throw new Error('request_updated');
@@ -4563,6 +4613,11 @@ struct Index {
         if (m) this.agentMachineKey = this.machineKey(m);
       }
       this.sheetKind = 'newagent'; this.showSheet = true;
+      if (computer) {
+        const index = this.agentMachines().findIndex((candidate: ResourceRow) => this.sameMachine(candidate, computer));
+        if (index < 0) throw new Error('request_updated');
+        this.agentMachineKey = this.machineKey(this.agentMachines()[index]);
+      }
       const first = this.chosenAgentMachine();
       if (first && first.group && (first.group !== owner.profile.id || first.manager !== owner.profile.manager)) this.pickAgentMachine(first,true);
       else { this.loadAgentLaunchers(); this.loadRecentSetups(); }
@@ -4710,7 +4765,7 @@ struct Index {
     const keepContent = this.targetReady(name, param);
     if (!keepContent) { this.chatReady = false; this.detailRoute = ''; }
     try {
-      let row = descriptor.row; const view = await this.model.viewFor(row);
+      let row = descriptor.row; const view = await this.model.viewFor(row, name === 'session');
       if (['session', 'conversation'].includes(row.kind) && !row.machine) {
         let resolved = view.conversations.concat(view.sessions).find((item: ResourceRow) => item.id === row.id || item.session === row.session && !!row.session);
         if (!resolved && view.connected) { await view.refresh(); resolved = view.conversations.concat(view.sessions).find((item: ResourceRow) => item.id === row.id || item.session === row.session && !!row.session); }
@@ -4719,10 +4774,15 @@ struct Index {
       if (revision !== this.routeRevision || this.activeChild !== key || !this.model.owns(generation, scope)) return;
       if (this.detailModel !== view) this.detailModel.hideConversation();
       this.detailModel = view;
-      if (row.key() !== view.selected.key()) await view.select(row);
-      else if (name === 'session' || name === 'conversation') { if (view.connected) view.showConversation(row); }
-      if (revision !== this.routeRevision || this.activeChild !== key || !this.model.owns(generation, scope) || view.selected.key() !== row.key()) return;
-      this.markDetailReady(key);
+      const ownsRoute = (): boolean => revision === this.routeRevision && this.activeChild === key && this.model.owns(generation, scope);
+      const ready = (): void => {
+        if (ownsRoute() && view.selected.key() === row.key() && !this.targetReady(name,param)) this.markDetailReady(key);
+      };
+      if (row.key() !== view.selected.key()) {
+        await view.select(row, true, ownsRoute, name === 'session' ? ready : undefined);
+      } else if (name === 'session' || name === 'conversation') { if (view.connected) view.showConversation(row); }
+      if (!ownsRoute() || view.selected.key() !== row.key()) return;
+      ready();
       if (name === 'assistant' || name === 'settings' && descriptor.page === 'voice') view.watchDecisions(true);
     } catch (error) { if (revision === this.routeRevision && this.activeChild === key && this.model.owns(generation, scope)) this.model.reportError(error as Error); }
   }
@@ -4825,7 +4885,9 @@ struct Index {
       if (['projects','project','project_tree','machine_projects'].includes(name)) {
         this.projectPage(name, param as string)
       } else if (name === 'session' || name === 'conversation') {
-        if (this.targetReady(name, param)) Conversation({ readingHeader:this.agentReadingHeader,headerOwner:this.activeChild===this.childKey(name,param) ? this.readingHeaderOwner : '', onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, liftHost:this.messageLift, forwardState:this.chatForward, onForwardOrigin:(row:ResourceRow,item:string):void => this.openPickedChat(row,item), searchPresented:this.chatSearchShown, searchHitId:this.searchHitFor(param), decisionTool:this.decisionToolFor(param), model: this.detailModel, onPlace: (kind: string) => { if (this.activeChild === this.childKey(name, param)) this.openSpace(kind); }, admission: (): boolean => this.activeChild === this.childKey(name, param) && this.targetReady(name, param), onOpenFile: (path: string) => this.openTools(path), active: this.activeChild === this.childKey(name, param), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), showContextMenu: this.mainDestination(name, param) || this.hideChatTitle(name, param), onOpenCard: (itemId: string, kind: string) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.openAssistantCard(itemId, kind); }, onLongDraftHeader: (floating: boolean) => {
+        if (this.targetReady(name, param)) Conversation({ onRelated:(row:ResourceRow,anchor?:RelatedReadingPosition) => this.openRelated(name,param,row,anchor), takeReturnAnchor:() => this.takeRelatedAnchor(name,param), onOpenComputer:(row:ResourceRow) => {
+          if (this.activeChild === this.childKey(name,param) && this.targetReady(name,param) && this.selectedComputer()?.key() === row.key()) this.openComputer(row);
+        }, readingHeader:this.agentReadingHeader,headerOwner:this.activeChild===this.childKey(name,param) ? this.readingHeaderOwner : '', onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, liftHost:this.messageLift, forwardState:this.chatForward, onForwardOrigin:(row:ResourceRow,item:string):void => this.openPickedChat(row,item), searchPresented:this.chatSearchShown, searchHitId:this.searchHitFor(param), decisionTool:this.decisionToolFor(param), model: this.detailModel, onPlace: (kind: string) => { if (this.activeChild === this.childKey(name, param)) this.openSpace(kind); }, admission: (): boolean => this.activeChild === this.childKey(name, param) && this.targetReady(name, param), onOpenFile: (path: string) => this.openTools(path), active: this.activeChild === this.childKey(name, param), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), showContextMenu: this.mainDestination(name, param) || this.hideChatTitle(name, param), onOpenCard: (itemId: string, kind: string) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.openAssistantCard(itemId, kind); }, onLongDraftHeader: (floating: boolean) => {
           const child = this.childKey(name, param);
           if (floating && this.activeChild === child && this.targetReady(name, param)) this.longDraftIdentity = child;
           else if (!floating && this.longDraftIdentity === child) this.longDraftIdentity = '';
@@ -4866,8 +4928,8 @@ struct Index {
           }})
       } else if (name === 'machine_settings') {
         if (!this.routeRow(param).id || this.targetReady(name,param)) SettingsPage({model:this.routeRow(param).id ? this.detailModel : this.model, initialMachine:this.routeRow(param).id ? this.routeRow(param) : undefined,
-          page:'machines',active:this.activeChild === this.childKey(name,param),onComputer:(row:ResourceRow) => this.openComputer(row),
-          onChat:(row:ResourceRow) => this.openFrom(name,param,row)})
+          onNewSession:(row:ResourceRow) => { void this.prepareAgent(undefined, undefined, false, () => this.activeChild === this.childKey(name,param), row); }, page:'machines',active:this.activeChild === this.childKey(name,param),onComputer:(row:ResourceRow) => this.openComputer(row),
+          onChat:(row:ResourceRow) => { if (this.routeRow(param).id) void this.openMachineChat(param,row,name); else this.openFrom(name,param,row); }})
         else this.targetLoading(name,param)
       } else if (name === 'computer') {
         if (this.targetReady(name, param)) ComputerScreenPage({ model: this.detailModel, row: this.routeRow(param), active: this.activeChild === this.childKey(name, param),
@@ -4948,7 +5010,7 @@ struct Index {
         SshSettingsPage({ tunnel: this.settingsModel(param).ssh, active: this.activeChild === this.childKey(name, param),
           onSaved: (): void => { const owner = this.settingsModel(param); if (this.activeChild === this.childKey(name, param)) owner.selectProfile(owner.profile, true); } })
       } else if (name === 'settings') {
-        if (!NavigationContext.from(name, param as string).scoped || this.targetReady(name, param)) SettingsPage({ model: phoneAppearancePage(this.settingsKind(param)) || this.settingsKind(param) === 'phone_agent_layout' ? this.model : this.settingsModel(param), phoneAppearanceRoute:this.settingsKind(param).startsWith('phone_look_') ? this.settingsKind(param) : '', agentLayoutOnly:this.settingsKind(param) === 'phone_agent_layout', agentWorkspace: this.agentWorkspace, onChat: (row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openLinkedResource(row); }, active: this.activeChild === this.childKey(name, param), page: this.settingsKind(param) === 'phone_agent_layout' || phoneAppearancePage(this.settingsKind(param)) ? 'appearance' : this.settingsKind(param), onDetail: (page: string, row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openSettingsDetail(page, row); }, onExtension: (extensionId: string, uiId: string, title: string) => { if (this.activeChild === this.childKey(name, param)) this.openExtension(this.settingsModel(param), extensionId, uiId, title); }, onBack: () => { if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); } }, onComputer: (row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openComputer(row); }, onOpen: (page: string) => this.openSettings(page, NavigationContext.from(name, param as string).scoped) })
+        if (!NavigationContext.from(name, param as string).scoped || this.targetReady(name, param)) SettingsPage({ model: phoneAppearancePage(this.settingsKind(param)) || this.settingsKind(param) === 'phone_agent_layout' ? this.model : this.settingsModel(param), onNewSession:(row:ResourceRow) => { void this.prepareAgent(undefined, undefined, false, () => this.activeChild === this.childKey(name,param), row); }, phoneAppearanceRoute:this.settingsKind(param).startsWith('phone_look_') ? this.settingsKind(param) : '', agentLayoutOnly:this.settingsKind(param) === 'phone_agent_layout', agentWorkspace: this.agentWorkspace, onChat: (row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openLinkedResource(row); }, active: this.activeChild === this.childKey(name, param), page: this.settingsKind(param) === 'phone_agent_layout' || phoneAppearancePage(this.settingsKind(param)) ? 'appearance' : this.settingsKind(param), onDetail: (page: string, row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openSettingsDetail(page, row); }, onExtension: (extensionId: string, uiId: string, title: string) => { if (this.activeChild === this.childKey(name, param)) this.openExtension(this.settingsModel(param), extensionId, uiId, title); }, onBack: () => { if (this.activeChild === this.childKey(name, param)) { this.stack.pop(); this.savePath(); } }, onComputer: (row: ResourceRow) => { if (this.activeChild === this.childKey(name, param)) this.openComputer(row); }, onOpen: (page: string) => this.openSettings(page, NavigationContext.from(name, param as string).scoped) })
         else this.targetLoading(name, param)
       }
       }.width('100%').height('100%')
