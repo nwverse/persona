@@ -4,7 +4,7 @@
 // a task, quick results, the action bar above the composer and the route chip. The trays' rows, a row's actions, the
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
-import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState, Component, type ErrorInfo, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, Component, type ErrorInfo, type ReactNode } from "react";
 import { assistantEntries } from "../../lib/assistant-entries";
 import {  type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
@@ -85,7 +85,6 @@ export const FinishedTasks = lazyPage(() => import("./ParkedTaskRow").then((m) =
 import {} from "../../lib/times";
 import { useStoreRows } from "../../lib/store-rows";
 import { decisionCards, decisionKey, type DecisionCard } from "../../lib/decision-pager";
-import { useDecisionPager } from "./decision-dock";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
 import type { WaitReason } from "../../lib/state-labels";
 import { waitOf } from "../../lib/todo-wait-reason";
@@ -526,8 +525,7 @@ function TaskHandoffs({ item }: { item: FeedItem }) {
  *  under Finished (#10922), everything finished on the board (All). */
 const NO_ASKS: Interaction[] = [];
 const NO_DECISIONS: readonly DecisionCard[] = [];
-const LazyDecisionPager = lazyPage(() => import("./DecisionPager").then((module) => module.DecisionPager));
-const LazyDecisionEntry = lazyPage(() => import("./DecisionPager").then((module) => module.DecisionEntry));
+const LazyDecisionDock = lazyPage(() => import("./DecisionPager").then((module) => module.DecisionDock));
 const LazyAssistantTray = lazyPage(() => import("./AssistantTrayContents").then((module) => module.AssistantTrayContents));
 
 export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownAsks = NO_ASKS, turnAsks = NO_ASKS,
@@ -542,11 +540,17 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
   const bar = useRef<HTMLDivElement>(null);
   const lastOwn = useRef<string | null>(null);
+  const clearTray = useCallback(() => {
+    setTrayNow(null);
+    setExpanded(false);
+    setOpenRows(new Set());
+  }, []);
   const setTray = (next: AssistantTray | null) => {
+    if (!next) { clearTray(); return; }
     setTrayNow(next);
     setExpanded(false);
     setOpenRows(new Set());
-    if (next) entryButtons.current[next]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    entryButtons.current[next]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
   const toggleRow = (key: string) => setOpenRows((rows) => {
     const next = new Set(rows);
@@ -555,28 +559,12 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   });
   const [board, setBoard] = useState(false);
   const [showShelved, setShowShelved] = useState(false);
+  const [entrySlot, setEntrySlot] = useState<HTMLSpanElement | null>(null);
+  const [pagerShown, setPagerShown] = useState(false);
   const trayId = useId();
   const decisionId = useId();
   const cards = useMemo(() => decisionCards(turnAsks, taskDecisions), [turnAsks, taskDecisions]);
-  const pager = useDecisionPager(cards);
-  const focusedDecision = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (!focusDecision) focusedDecision.current = undefined;
-    else if (focusedDecision.current !== focusDecision && pager.reveal(focusDecision)) {
-      focusedDecision.current = focusDecision;
-      setTrayNow(null);
-    }
-  }, [focusDecision, pager]);
-  const showPager = !sourceOpen && pager.count > 0 && (inCall || !tray && !pager.collapsed);
-  const decisionPanel = showPager && (
-    <Suspense fallback={<div className="flex h-11 shrink-0 items-center justify-center"><Loading /></div>}>
-      <LazyDecisionPager pager={pager} id={decisionId} items={turnItems} conversation={conversation} openSource={(card, target) => {
-        const otherConversation = Boolean(card.interaction.session_id && card.interaction.session_id !== conversation);
-        if (card.taskTitle === undefined && !otherConversation && !inCall) pager.collapse();
-        openDecisionSource(card, target);
-      }} inCall={inCall} />
-    </Suspense>
-  );
+  const revealDecision = useRef<((id: string) => boolean) | null>(null);
   const manager = useShownManager();
   const plans = useFeed((s) => s.plans);
   const feed = useFeed((s) => s.feeds[conversation] ?? EMPTY_FEED);
@@ -633,7 +621,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   };
   const openOwn = (id: string, keepBar = false) => {
     setTray(null);
-    if (pager.reveal(id)) return;
+    if (revealDecision.current?.(id)) return;
     requestAnimationFrame(() => {
       if (scrollOwn(id, keepBar)) return;
       const dock = bar.current?.closest("[data-chat-dock]");
@@ -697,63 +685,81 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     setTray(null);
     entry?.focus();
   };
-  if (inCall) return decisionPanel;
+  const trayPanel = tray && (
+    <Suspense fallback={<Loading />}>
+      <LazyAssistantTray tray={tray} id={trayId} label={tray === "verify" && criterionReview ? labels.needs : labels[tray]} expanded={expanded}
+        toggleExpanded={() => setExpanded((value) => !value)} openBoard={() => setBoard(true)} close={() => setTray(null)}
+        conversation={conversation} entries={entries} waiting={waiting} directWaiting={directWaiting}
+        needsCount={counts.needs} ownAsks={direct?.ownAsks ?? countedOwnAsks} openRows={openRows} toggleRow={toggleRow}
+        openOwn={openOwn} showShelved={showShelved} toggleShelved={() => setShowShelved((value) => !value)} />
+    </Suspense>
+  );
+  const capsules = (
+    <>
+      {stackedAsks.length > 0 && (
+        <button type="button" data-next-own-ask onClick={openNextOwn} className={cx(DOCK_CAPSULE, "gap-2 bg-field font-medium text-ink hover:bg-hover")}>
+          <span className="whitespace-nowrap">{t("assistant-tasks.next_unanswered")}</span>
+          <span className="tabular-nums text-ink-2">{stackedAsks.length}</span>
+        </button>
+      )}
+      {entryKeys.map((key) => {
+        const open = tray === key;
+        // An empty entry is drawn quiet (grey), Needs you and In progress alike, and still opens its "nothing here" line.
+        const quiet = !counts[key];
+        return (
+          <button
+            key={key}
+            ref={(el) => void (entryButtons.current[key] = el)}
+            type="button"
+            data-tray-entry={key}
+            aria-expanded={open}
+            aria-controls={open ? trayId : undefined}
+            onClick={() => setTray(open ? null : key)}
+            // what waits on you stands out while anything does: the neutral raised surface, never a status tint
+            className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-ink text-surface" : quiet ? "bg-field text-ink-3 hover:bg-hover" : key === "needs" ? "bg-surface text-ink shadow-hairline hover:bg-hover" : key === "verify" || key === "review" || key === "parked" || key === "finished" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover")}
+          >
+            {/* In progress is the sidebar's Working mark (shape and color), so the same state reads the same in both */}
+            {key === "running" && !quiet && !open ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3" : TRAY_DOT[key])} />}
+            <span>{labels[key]}</span>
+            {counts[key] > 0 && <span className={cx("tabular-nums", !open && "text-ink-2")}>{counts[key]}</span>}
+          </button>
+        );
+      })}
+    </>
+  );
+  const boardNode = board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>;
+  if (inCall) {
+    if (!cards.length) return null;
+    return (
+      <Suspense fallback={<div className="flex h-11 shrink-0 items-center justify-center"><Loading /></div>}>
+        <LazyDecisionDock cards={cards} focusDecision={focusDecision} clearTray={clearTray} decisionId={decisionId}
+          turnItems={turnItems} conversation={conversation} openDecisionSource={openDecisionSource} inCall
+          sourceOpen={sourceOpen} trayOpen={Boolean(tray)} capsule={DOCK_CAPSULE} revealRef={revealDecision} />
+      </Suspense>
+    );
+  }
   return (
-    // shrinks with the dock (ChatView's DOCK_MAX): an open tray gives up its height and scrolls inside, instead of
-    // standing taller than the dock and leaving its bottom (a card's answer row) and the entries under the composer;
-    // closed it is the capsules alone, which never give way to the cards over them (#10347, #11794)
-    <div ref={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !showPager ? "shrink-0" : "shrink")} data-assistant-actionbar onKeyDownCapture={onTrayKey}>
-      {decisionPanel}
-      {tray && (
-        <Suspense fallback={<Loading />}>
-          <LazyAssistantTray tray={tray} id={trayId} label={tray === "verify" && criterionReview ? labels.needs : labels[tray]} expanded={expanded}
-            toggleExpanded={() => setExpanded((value) => !value)} openBoard={() => setBoard(true)} close={() => setTray(null)}
-            conversation={conversation} entries={entries} waiting={waiting} directWaiting={directWaiting}
-            needsCount={counts.needs} ownAsks={direct?.ownAsks ?? countedOwnAsks} openRows={openRows} toggleRow={toggleRow}
-            openOwn={openOwn} showShelved={showShelved} toggleShelved={() => setShowShelved((value) => !value)} />
+    // shrinks with the dock (ChatView's DOCK_MAX): an open tray or decision pager gives up its height and scrolls
+    // inside, instead of standing taller than the dock and leaving its bottom (a card's answer row) and the entries
+    // under the composer; closed it is the capsules alone, which never give way to the cards over them (#10347, #11794)
+    <div ref={bar} className={cx("flex min-h-0 flex-col gap-2", !tray && !(cards.length > 0 && pagerShown) ? "shrink-0" : "shrink")} data-assistant-actionbar onKeyDownCapture={onTrayKey}>
+      {cards.length > 0 && (
+        <Suspense fallback={null}>
+          <LazyDecisionDock cards={cards} focusDecision={focusDecision} clearTray={clearTray} decisionId={decisionId}
+            turnItems={turnItems} conversation={conversation} openDecisionSource={openDecisionSource} inCall={false}
+            sourceOpen={sourceOpen} trayOpen={Boolean(tray)} capsule={DOCK_CAPSULE} revealRef={revealDecision}
+            entrySlot={entrySlot} onShownChange={setPagerShown} />
         </Suspense>
       )}
+      {trayPanel}
       {/* The entries are the dock's old "All" / task capsules (DOCK_CAPSULE), content-wide at the leading edge; the
           open tray is the selected capsule. The scroller pads by the focus ring's width and takes it back, as the
           dock's did, so a large font scrolls sideways instead of clipping the ring. */}
       <div className="scrollbar-none -my-1 flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto py-1">
-        {pager.count > 0 && <Suspense fallback={null}>
-          <LazyDecisionEntry pager={pager} expanded={showPager} controls={decisionId} capsule={DOCK_CAPSULE} onToggle={() => {
-            if (showPager) pager.collapse();
-            else { setTray(null); pager.open(); }
-          }} />
-        </Suspense>}
-        {stackedAsks.length > 0 && (
-          <button type="button" data-next-own-ask onClick={openNextOwn} className={cx(DOCK_CAPSULE, "gap-2 bg-field font-medium text-ink hover:bg-hover")}>
-            <span className="whitespace-nowrap">{t("assistant-tasks.next_unanswered")}</span>
-            <span className="tabular-nums text-ink-2">{stackedAsks.length}</span>
-          </button>
-        )}
-        {entryKeys.map((key) => {
-          const open = tray === key;
-          // An empty entry is drawn quiet (grey), Needs you and In progress alike, and still opens its "nothing here" line.
-          const quiet = !counts[key];
-          return (
-            <button
-              key={key}
-              ref={(el) => void (entryButtons.current[key] = el)}
-              type="button"
-              data-tray-entry={key}
-              aria-expanded={open}
-              aria-controls={open ? trayId : undefined}
-              onClick={() => setTray(open ? null : key)}
-              // what waits on you stands out while anything does: the neutral raised surface, never a status tint
-              className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-ink text-surface" : quiet ? "bg-field text-ink-3 hover:bg-hover" : key === "needs" ? "bg-surface text-ink shadow-hairline hover:bg-hover" : key === "verify" || key === "review" || key === "parked" || key === "finished" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover")}
-            >
-              {/* In progress is the sidebar's Working mark (shape and color), so the same state reads the same in both */}
-              {key === "running" && !quiet && !open ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3" : TRAY_DOT[key])} />}
-              <span>{labels[key]}</span>
-              {counts[key] > 0 && <span className={cx("tabular-nums", !open && "text-ink-2")}>{counts[key]}</span>}
-            </button>
-          );
-        })}
+        <span ref={setEntrySlot} className="contents" />
+        {capsules}
       </div>
-      {board && <Suspense fallback={null}><TaskBoard open conversation={conversation} onClose={() => setBoard(false)} /></Suspense>}
+      {boardNode}
     </div>
   );
 });

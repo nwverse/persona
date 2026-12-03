@@ -800,6 +800,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
 	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.CreatedAt.IsZero() && prepared != nil {
 		ix.CreatedAt = time.Now().UTC()
 	}
@@ -2542,6 +2543,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // nowhere else, and the tool gets its name for people when the catalog has one. Manager-owned permission cards have no
 // computer terminal to hand back to, so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
