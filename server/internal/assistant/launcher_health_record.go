@@ -390,12 +390,15 @@ func (s *Service) forgetLauncherFailures(ctx context.Context, launcher string) {
 	}
 }
 
-// usageLimitResetText reads an absolute reset, or agy's duration from the turn's own timestamp.
+// usageLimitResetText reads an absolute reset, or a quota line's duration from the turn's own timestamp.
 func usageLimitResetText(text string, at time.Time) (time.Time, bool) {
 	if reset, ok := transcript.UsageLimitReset(text, at); ok {
 		return reset, true
 	}
-	if kind, _ := proto.CLIErrorKind(text); kind != proto.CLIErrorQuota {
+	// Only a recognized usage-limit error may carry a relative "resets in …": the classifier accepts both the CLI's
+	// quota line and non-CLI quota wording such as "Individual quota reached". Ordinary text that happens to say
+	// "resets in" is not a limit and stays unread.
+	if classifyLauncherError(text) != errKindUsageLimit {
 		return time.Time{}, false
 	}
 	m := individualQuotaReset.FindStringSubmatch(text)
