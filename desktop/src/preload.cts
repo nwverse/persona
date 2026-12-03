@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge, DesktopDictationEvent, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopNotification, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome } from "../../spec/desktop-bridge";
+import type { DesktopBridge, DesktopDictationEvent, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome } from "../../spec/desktop-bridge";
 
 // Fixed, self-contained CommonJS capabilities; no arbitrary IPC, tokens, socket messages or Node access.
 // The annotation makes every version-1 capability, including its signature, a compile-time requirement.
@@ -59,6 +59,13 @@ const api = Object.freeze({
     const listener = (_event: Electron.IpcRendererEvent, action: DesktopLiveAction) => callback(action);
     ipcRenderer.on("desktop:live-action", listener);
     return () => { ipcRenderer.removeListener("desktop:live-action", listener); };
+  },
+  ring(ring: DesktopRing) { ipcRenderer.send("desktop:ring", ring); },
+  stopRing(id: string) { ipcRenderer.send("desktop:ring-stop", id); },
+  onRingAction(callback: (id: string, action: DesktopRingAction) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, id: string, action: DesktopRingAction) => callback(id, action);
+    ipcRenderer.on("desktop:ring-action", listener);
+    return () => { ipcRenderer.removeListener("desktop:ring-action", listener); };
   },
 } satisfies DesktopBridge);
 

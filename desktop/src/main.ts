@@ -31,6 +31,7 @@ import { HubWindowLifecycle, installHubBadgeReset } from "./hub-window-lifecycle
 import { desktopPresence } from "./presence.js";
 import { NotchIsland, installIslandProtocol } from "./island.js";
 import { DesktopLiveState, liveMenu } from "./live.js";
+import { DesktopRinger } from "./ring.js";
 import type { LiveLabels } from "./live.js";
 import type { DesktopLive, DesktopLiveAction } from "../../spec/desktop-bridge.js";
 import { ISLAND_SCHEME } from "./island-page.js";
@@ -349,6 +350,28 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   const admin = new AdminWindow(() => createAdminWindow(owner));
   secureHubWindow(current, url => { admin.open(url); });
   closeToTray(current, () => quitting);
+  // A call ringing in this window's page (ring.ts, #21403): its notification's Answer and Decline, the Dock bouncing
+  // (the taskbar flashing elsewhere), and the window shown in front without taking the keyboard.
+  const ringer = new DesktopRinger({
+    notify: (n, on) => {
+      const note = new Notification({ title: n.title, body: n.body, actions: n.buttons.map(text => ({ type: "button" as const, text })), timeoutType: "never", urgency: "critical" });
+      note.on("action", (details, index) => on.action(typeof details?.actionIndex === "number" ? details.actionIndex : index));
+      note.on("click", on.click);
+      note.show();
+      return { close: () => note.close() };
+    },
+    attention: () => {
+      if (process.platform === "darwin" && app.dock) {
+        const id = app.dock.bounce("critical");
+        return () => app.dock?.cancelBounce(id);
+      }
+      if (!current.isDestroyed()) current.flashFrame(true);
+      return () => { if (!current.isDestroyed()) current.flashFrame(false); };
+    },
+    showInactive: () => { if (!current.isDestroyed()) current.showInactive(); },
+    focus: () => { if (!current.isDestroyed()) { current.show(); current.focus(); } },
+    send: (id, action) => { if (!current.isDestroyed()) current.webContents.send("desktop:ring-action", id, action); },
+  });
   const removeIPC = installDesktopIPC(current, {
     // The partition is immutable, so derive authorization from this window's actual origin, never a later global hub.
     hub: () => {
@@ -376,6 +399,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     }),
     windowChrome: readWindowChrome,
     live: { set: value => live.set(value), clear: () => live.clear() },
+    ring: { ring: value => ringer.ring(value), stop: id => ringer.stop(id), stopAll: () => ringer.stopAll() },
     setSurfaceStyle: style => {
       surfaceStyle = style;
       applySurfaceStyle(current, style);

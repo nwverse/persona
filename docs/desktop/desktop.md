@@ -155,13 +155,26 @@ The app acts on it while its window is closed to the tray.
   installer of a downloaded update) see `defaultPrevented` and do nothing; the update installs at the quit that goes.
   Restart to update asks the same question before it closes any window (`updater.ts`), so Cancel there keeps the call
   and restarts nothing.
+- **Incoming calls** (#21403, `desktop/src/ring.ts`; bridge `ring`, `stopRing`, `onRingAction`): a call that rings while
+  the page is not in front (the window closed to the tray, hidden, or another app in front) rings the app instead of
+  posting the page's notification (`web/src/views/assistant/IncomingCall.tsx`). The app shows a notification with Answer
+  and Decline, makes the Dock bounce (`critical`, until the ring stops; the taskbar flashes on Windows), and shows the
+  window in front with `showInactive`: it does not take the keyboard, so a person typing in another app keeps typing
+  there (the approved design's "window to the front", the main session's choice B, 2026-12-03). Answer or a click on the
+  notification gives the window the keyboard; Answer and Decline then do what the card's own buttons do (report it,
+  open the conversation and start the voice call, or decline). Every way the ring ends (answered here or on another
+  device, declined, missed, the page gone) takes the notification and the bounce away. An app from before posts the
+  page's notification as it always did. macOS shows an app's notifications as banners unless the person chooses Alerts
+  for Persona in System Settings › Notifications: a banner shows Answer and Decline under Options when the pointer is
+  over it, an alert keeps them as buttons. The app does not change that setting.
 - **Microphone prompt**: macOS asks with "Persona uses the microphone for dictation, calls and recording meetings."
   (`electron-builder.yml`); the dictation helper keeps its own.
-- **Not yet**: an incoming call as a notification with buttons, the island's call and recording rows, a tab's or the
-  screen's sound for meetings in the app, and the system's own sound.
+- **Not yet**: the island's call, incoming call and recording rows, a tab's or the screen's sound for meetings in the
+  app, and the system's own sound.
 - **Tests**: `desktop/test/live.test.ts` (the shape kept, the tray's section in three languages, the menu, the power
   blocker), `desktop/test/ipc-lifecycle.test.ts` (the page's state reaches the app, a quit kept on ends nothing, a
-  navigation clears it), `web/src/lib/desktop-live.test.ts`.
+  navigation clears it), `web/src/lib/desktop-live.test.ts`; for incoming calls `desktop/test/ring.test.ts` and
+  `web/src/views/assistant/IncomingCall.test.tsx`.
 
 ## Packaging and verification
 

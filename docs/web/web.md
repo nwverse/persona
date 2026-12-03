@@ -3661,7 +3661,10 @@ An urgent call rings this page too when the owner lets the computers ring ([urge
 "Who rings"; Settings › Notifications › **Urgent Calls** › **Ring Computers Too**, the manager's `ring_computers`,
 `views/settings/UrgentCallRingSettings.tsx`, shown only where the hub has it and the device may change it). The page
 declares `urgent_call_ring` (`CLIENT_FEATURES` in `lib/api.ts`: its `client_hello` and its Web Push subscription), so the
-hub counts it, and pushes a browser with no page open a `kind: "call"` notification.
+hub counts it, and pushes a browser with no page open a `kind: "call"` notification. In the desktop app the call rings
+the app instead of the page's notification when the page is not in front: its notification has Answer and Decline, the
+Dock bounces and the window comes to the front without taking the keyboard
+([desktop.md](../desktop/desktop.md) "Calls and meetings", #21403).
 
 - **The card** (`views/assistant/IncomingCall.tsx`, its own chunk; `IncomingCallHost.tsx` in `App` is all the first screen
   has): when the manager's `urgent_call` event says `ringing`, or a call notification's link opened the page

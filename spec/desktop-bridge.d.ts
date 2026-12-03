@@ -78,6 +78,19 @@ export interface DesktopLive {
 /** A tray entry the page acts on. */
 export type DesktopLiveAction = "call" | "start-meeting" | "mute" | "unmute" | "hang-up" | "stop-recording";
 
+/** A call ringing in the page (#21403): its id, what the notification says and its buttons' words, in the user's
+ *  language. */
+export interface DesktopRing {
+  readonly id: string;
+  readonly title: string;
+  readonly body: string;
+  readonly answer: string;
+  readonly decline: string;
+}
+
+/** What the person did with a ringing call's notification: its Answer or Decline, or a click on it (open). */
+export type DesktopRingAction = "answer" | "decline" | "open";
+
 /** Window frame state for the macOS unified titlebar (#16607). */
 export interface DesktopWindowChrome {
   readonly unifiedTitlebar: boolean;
@@ -143,4 +156,11 @@ export interface DesktopBridge {
   setLive?(live: DesktopLive): void;
   /** The tray entries the user picked, for the page to act on. Absent in shells before it. */
   onLiveAction?(callback: (action: DesktopLiveAction) => void): () => void;
+  /** A call rings (#21403): a notification with Answer and Decline, the Dock bouncing (the taskbar flashing on Windows),
+   *  and the window shown in front without taking the keyboard. Absent in shells before it. */
+  ring?(ring: DesktopRing): void;
+  /** The call `id` stopped ringing (answered here or elsewhere, declined, missed): its notification and bounce go. */
+  stopRing?(id: string): void;
+  /** What the person did with a ringing call's notification, for the page to answer or decline as its own buttons do. */
+  onRingAction?(callback: (id: string, action: DesktopRingAction) => void): () => void;
 }

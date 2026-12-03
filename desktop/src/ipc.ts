@@ -74,6 +74,8 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   readonly setThemeSource: (theme: DesktopThemeSource) => void;
   /** What the page keeps live (live.ts, #21379): what it sent, and nothing once its document is gone. */
   readonly live: { readonly set: (value: unknown) => void; readonly clear: () => void };
+  /** Calls ringing in the page (ring.ts, #21403): rung, stopped, and all stopped once its document is gone. */
+  readonly ring: { readonly ring: (value: unknown) => void; readonly stop: (id: unknown) => void; readonly stopAll: () => void };
 }): () => void {
   const authorized = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => {
     if (window.isDestroyed()) return false;
@@ -82,14 +84,14 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   };
   const dictation = new DesktopDictation(event => { if (!window.isDestroyed()) window.webContents.send("desktop:dictation-event", event); }, dictationHelperPath(app.getAppPath()));
   // A document that goes (navigated away, crashed, closed) takes its dictation and its calls and recordings with it.
-  const cleanupDictation = () => { dictation.cancel(); deps.live.clear(); };
+  const cleanupDictation = () => { dictation.cancel(); deps.live.clear(); deps.ring.stopAll(); };
   const onNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => { if (isMainFrame && !isInPlace) cleanupDictation(); };
   window.webContents.on("did-start-navigation", onNavigation);
   window.webContents.on("render-process-gone", cleanupDictation);
   window.on("closed", cleanupDictation);
   const onQuit = (event: Electron.Event) => { if (!event.defaultPrevented) cleanupDictation(); }; // kept on: nothing ends
   app.on("before-quit", onQuit);
-  const names = ["desktop:dictation-supported", "desktop:dictation-stop", "desktop:dictation-cancel", "desktop:notification-permission", "desktop:badge", "desktop:notify", "desktop:notifications-clear", "desktop:notification-close", "desktop:presence", "desktop:open-local-settings", "desktop:island-state", "desktop:page-started", "desktop:notification-listening", "desktop:window-chrome", "desktop:surface-style", "desktop:theme-source", "desktop:live"];
+  const names = ["desktop:dictation-supported", "desktop:dictation-stop", "desktop:dictation-cancel", "desktop:notification-permission", "desktop:badge", "desktop:notify", "desktop:notifications-clear", "desktop:notification-close", "desktop:presence", "desktop:open-local-settings", "desktop:island-state", "desktop:page-started", "desktop:notification-listening", "desktop:window-chrome", "desktop:surface-style", "desktop:theme-source", "desktop:live", "desktop:ring", "desktop:ring-stop"];
   const handlers = ["desktop:dictation-start", "desktop:login-get", "desktop:login-set", "desktop:island-get", "desktop:island-set"];
   const releaseOwnership = ipcOwner.install();
   for (const name of names) ipcMain.removeAllListeners(name);
@@ -169,6 +171,12 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   });
   listen("desktop:live", (event: Electron.IpcMainEvent, value: unknown) => {
     if (authorized(event)) deps.live.set(value);
+  });
+  listen("desktop:ring", (event: Electron.IpcMainEvent, value: unknown) => {
+    if (authorized(event)) deps.ring.ring(value);
+  });
+  listen("desktop:ring-stop", (event: Electron.IpcMainEvent, id: unknown) => {
+    if (authorized(event)) deps.ring.stop(id);
   });
   listen("desktop:theme-source", (event: Electron.IpcMainEvent, value: unknown) => {
     if (!authorized(event)) return;
