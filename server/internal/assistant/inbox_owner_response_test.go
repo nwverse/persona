@@ -159,6 +159,20 @@ func TestOwnerReplyPromisingWorkKeepsTheItemOpen(t *testing.T) {
 	if agent != nil && agent.TodoID != "" {
 		t.Fatalf("a to-do was created without the owner: %+v", agent)
 	}
+
+	// The connector reports the same reply on every collect: the offered to-do keeps the item open.
+	collectAndAdmit(h)
+	h.inbox.mu.Lock()
+	h.inbox.settleAsked = map[string]time.Time{}
+	h.inbox.mu.Unlock()
+	h.settleAndWait()
+	h.inbox.mu.Lock()
+	g, open = currentSuggestion(it), it.open()
+	h.inbox.mu.Unlock()
+	if !open || g == nil || g.Kind != SuggestTodo || len(m.asked()) != 1 {
+		t.Fatalf("the same reply again filed or re-asked a committed item: open %v, suggestion %+v, asks %d", open, g,
+			len(m.asked()))
+	}
 }
 
 // A reply that resolves the request files it as replied; reopened by hand, the same reply never files it again or

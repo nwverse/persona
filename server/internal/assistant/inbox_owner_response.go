@@ -36,7 +36,16 @@ import (
 func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing) bool {
 	r := t.OwnerResponse
 	if t.Done != connector.DoneReplied || r == nil || r.Kind != connectorwire.OwnerResponseReply || r.Position == "" ||
-		!ownerResponseJudged(open) {
+		!open.open() {
+		return false
+	}
+	if held := open.OwnerResponse; held != nil && held.Position == r.Position && open.Tier == TierAction &&
+		!conversationHandles(open) {
+		// The connector reports the same reply on every collect. Once it is held, the settle pass owns it: a
+		// committed verdict leaves a to-do suggestion on the item, and the repeat must not file it past that.
+		return true
+	}
+	if !ownerResponseJudged(open) {
 		return false
 	}
 	if r.Position == open.SettledOf {
@@ -78,6 +87,17 @@ func (b *inboxBook) keepOwnerResponse(it *InboxItem, r *connectorwire.OwnerRespo
 // you", not handled by a conversation, no suggestion waiting. Under b.mu.
 func ownerResponseJudged(it *InboxItem) bool {
 	return it.open() && it.Tier == TierAction && !it.handled() && currentSuggestion(it) == nil
+}
+
+// conversationHandles: a processing conversation (the AI twin) works on it; a suggestion alone does not count.
+func conversationHandles(it *InboxItem) bool {
+	if h := it.Handling; h != nil {
+		switch h.State {
+		case HandlingLooking, HandlingAgent, HandlingWaiting:
+			return true
+		}
+	}
+	return false
 }
 
 // ownerResponseCandidate: an item the settle pass should judge now. Under b.mu.
