@@ -482,7 +482,9 @@ These checks are `testing/conformance.mjs`: the end-to-end tests for DSH (`integ
 
 ## Assistant (optional)
 
-A runtime can be the backend of the "Persona" tab's assistant, the AI twin, Lark `/agent`, and scheduled tasks (all of which go through node's `assistant.send`), alongside Claude Code and Codex:
+A runtime can be the backend of the "Persona" tab's assistant, Lark `/agent`, and scheduled tasks (all of which go through node's `assistant.send`), alongside Claude Code and Codex.
+Three things stay off a third-party runtime, whatever it declares: the Inbox's AI twin and guest conversations (`origin: inbox` / guest) run only on the Claude, Codex or TRAE command lines or the verified built-in Antigravity companion, and are refused with `inbox_launcher_unsupported` / `launcher_incompatible` elsewhere; the purposes the manager calls a model for directly (Inbox triage, judging and drafts, the knowledge base) need an API provider or a command-line launcher; and a main chat supervises the Agents it hands work to only when its runtime declares `caps.supervision_policy` (otherwise set `assistant.supervise` to a Claude or Codex launcher). A runtime's launcher also has to be switched on under Settings › discovered tools before a picker offers it.
+A runtime becomes one this way:
 `createRuntime(…, {assistant: true})` (the driver must have `start` and `send`) declares `caps.assistant` in hello; its launcher in `launchers.list` then carries
 `assistant: true`, the App's assistant launchers include it (`Launcher.runsAssistant`), and the hub accepts it as `assistant.launcher`. The assistant layer stays in node
 (`server/internal/node/assistant_runtime.go`, which names no runtime in code): chat state, the live snapshot sent with each message, permission mode, shared memory,

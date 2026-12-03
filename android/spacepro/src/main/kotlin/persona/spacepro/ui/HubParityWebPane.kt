@@ -55,7 +55,8 @@ import com.pico.spatial.ui.design.Text
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import persona.spacepro.R
-import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.remote.HubScreenPage
+import persona.spacepro.remote.HubTlsPin
 import persona.spacepro.state.HubWebAccess
 import persona.spacepro.state.HubWebDestination
 import persona.spacepro.state.SpatialAppController
@@ -96,9 +97,9 @@ fun hubWebDestinationIconRes(destination: HubWebDestination): Int = when (destin
  * Extensions Market, and full Hub Settings).
  *
  * Security posture mirrors [RemoteScreenWindow]:
- * - Blocks public cleartext HTTP origins via [RfbProtocol.isAllowedHubScreenUrl].
- * - Verifies SPKI TLS fingerprint via [RfbProtocol.verifyPinnedHubTls] before loading `#token=`.
- * - Locks navigations to the paired hub origin via [RfbProtocol.isSameHubOrigin].
+ * - Blocks public cleartext HTTP origins via [HubScreenPage.isAllowedHubUrl].
+ * - Verifies SPKI TLS fingerprint via [HubTlsPin.verifyPinnedHubTls] before loading `#token=`.
+ * - Locks navigations to the paired hub origin via [HubScreenPage.isSameHubOrigin].
  * - Keeps bearer token strictly in the URL fragment (`#token=`), which Persona web consumes and strips immediately.
  */
 @Composable
@@ -345,7 +346,7 @@ private fun VerifiedHubParityWebView(
     modifier: Modifier = Modifier,
 ) {
     val hubUrl = access.hubUrl
-    val allowedUrl = RfbProtocol.isAllowedHubScreenUrl(hubUrl)
+    val allowedUrl = HubScreenPage.isAllowedHubUrl(hubUrl)
     val expectedPin = access.hubFingerprint?.takeIf(String::isNotBlank)
     val pinForPreflight = if (
         allowedUrl &&
@@ -378,7 +379,7 @@ private fun VerifiedHubParityWebView(
         }
         pinState = HubWebPinState.Checking
         val ok = withContext(Dispatchers.IO) {
-            RfbProtocol.verifyPinnedHubTls(hubUrl, pinForPreflight)
+            HubTlsPin.verifyPinnedHubTls(hubUrl, pinForPreflight)
         }
         pinState = if (ok) HubWebPinState.Verified else HubWebPinState.Failed
     }
@@ -553,7 +554,7 @@ private fun createHubParityWebViewClient(
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val targetUrl = request.url?.toString()
         // Strictly restrict navigations to the paired hub origin so credentials never leave the hub.
-        return !RfbProtocol.isSameHubOrigin(targetUrl, allowedHubUrl)
+        return !HubScreenPage.isSameHubOrigin(targetUrl, allowedHubUrl)
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
@@ -563,7 +564,7 @@ private fun createHubParityWebViewClient(
 
     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
         val cert = error.certificate?.x509Certificate
-        val pinned = cert != null && RfbProtocol.matchesSpkiFingerprint(cert.publicKey.encoded, hubFingerprint)
+        val pinned = cert != null && HubTlsPin.matchesSpki(cert.publicKey.encoded, hubFingerprint)
         if (pinned) {
             handler.proceed()
         } else {

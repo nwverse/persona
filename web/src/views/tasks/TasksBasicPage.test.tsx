@@ -893,25 +893,30 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(location.pathname).toBe("/s/mac-studio/sess_abc");
 
-    // Loop 1 mutations: Mark done, Quiet, Seen, Re-check, and Delete confirmation dialog
-    const doneBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_complete")))!;
+    // Loop 1 mutations: Mark done in sticky bar; Quiet, Re-check, and Delete in ⋯ overflow menu; deprecated Mark seen removed
+    expect(host.textContent).not.toMatch(/Mark seen|标记已读|既読にする/);
+
+    const doneBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-toggle-done"]')!;
     act(() => doneBtn.click());
     await flush();
     expect(requests.some((r) => r.method === "PATCH" && r.url === "/api/v1/tasks/todo_cold_51")).toBe(true);
 
-    const quietBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_quiet_on")))!;
-    act(() => quietBtn.click());
-    await flush();
+    const clickMenuAction = async (label: string) => {
+      const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
+      act(() => moreBtn.click());
+      await flush();
+      const item = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes(label),
+      )!;
+      expect(item).toBeTruthy();
+      act(() => item.click());
+      await flush();
+    };
+
+    await clickMenuAction(t("tasks-core.action_quiet_on"));
     expect(requests.some((r) => r.method === "PUT" && r.url === "/api/v1/tasks/todo_cold_51/quiet")).toBe(true);
 
-    const seenBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_mark_seen")))!;
-    act(() => seenBtn.click());
-    await flush();
-    expect(requests.some((r) => r.method === "PUT" && r.url === "/api/v1/tasks/todo_cold_51/seen")).toBe(true);
-
-    const checkBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_done_check")))!;
-    act(() => checkBtn.click());
-    await flush();
+    await clickMenuAction(t("tasks-core.action_done_check"));
     expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/done-check")).toBe(true);
 
     // Loop 5 clear external run
@@ -920,10 +925,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(requests.some((r) => r.method === "DELETE" && r.url === "/api/v1/tasks/todo_cold_51/external-run")).toBe(true);
 
-    // Delete uses in-app confirmation Dialog (never window.confirm)
-    const deleteBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_delete")))!;
-    act(() => deleteBtn.click());
-    await flush();
+    // Delete via ⋯ overflow menu uses in-app confirmation Dialog (never window.confirm)
+    await clickMenuAction(t("tasks-core.action_delete"));
     const dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     const confirmDeleteBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_delete")))!;
@@ -1137,9 +1140,14 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(imageFetches).toBe(1);
     expect(revokeSpy).toHaveBeenCalledTimes(0);
 
-    // Triggering a mutation reloads detail with a new images array reference; existing blob URL must NOT be revoked or re-fetched.
-    const quietBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.action_quiet_on")))!;
-    act(() => quietBtn.click());
+    // Triggering a mutation via ⋯ menu reloads detail with a new images array reference; existing blob URL must NOT be revoked or re-fetched.
+    const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
+    act(() => moreBtn.click());
+    await flush();
+    const quietItem = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes(t("tasks-core.action_quiet_on")),
+    )!;
+    act(() => quietItem.click());
     await flush();
 
     expect(imageFetches).toBe(1);
@@ -1239,5 +1247,51 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     const extSection = host.querySelector('[data-testid="task-external-run-section"]')!;
     expect(extSection.querySelectorAll("a").length).toBe(0);
+  });
+
+  it("hides redundant assistant name in single-assistant hubs, shows it in multi-assistant hubs, and omits deprecated mark-seen", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_single_mgr", manager: "asuna", events: [] });
+        return json(makeRichDetail({ id: "todo_single_mgr", manager: "asuna", images: [] }));
+      }),
+    );
+
+    // 1. Single-assistant roster: must hide redundant "Assistant: Asuna"
+    setRoster({
+      default: "asuna",
+      managers: [{ id: "asuna", name: "Asuna", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    });
+    act(() => root.render(<TaskDetailView taskId="todo_single_mgr" manager="asuna" />));
+    await flush();
+
+    expect(host.querySelector('[data-testid="task-detail-manager"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-meta"]')?.textContent).not.toContain("Asuna");
+    // Deprecated mark-seen button must not appear in sticky bar or overflow menu
+    expect(host.textContent).not.toMatch(/Mark seen|标记已读|既読にする/);
+    const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
+    act(() => moreBtn.click());
+    await flush();
+    const menuLabels = [...document.body.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent ?? "");
+    expect(menuLabels.some((lbl) => lbl.includes(t("tasks-core.action_done_check")))).toBe(true);
+    expect(menuLabels.some((lbl) => lbl.includes(t("tasks-core.action_quiet_on")))).toBe(true);
+    expect(menuLabels.some((lbl) => lbl.includes(t("tasks-core.action_delete")))).toBe(true);
+    expect(menuLabels.some((lbl) => /Mark seen|Mark unseen|标记已读|标为未读|既読にする|未読にする/.test(lbl))).toBe(false);
+
+    // Close menu and switch to multi-assistant roster: assistant name must now show
+    act(() => moreBtn.click());
+    act(() => {
+      setRoster({
+        default: "asuna",
+        managers: [
+          { id: "asuna", name: "Asuna", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+          { id: "team-mgr", name: "Team", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true },
+        ],
+      });
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-manager"]')?.textContent).toContain("Asuna");
   });
 });

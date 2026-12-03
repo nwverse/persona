@@ -898,6 +898,7 @@ func (n *Node) echoed(id string, f *transcript.File, items []proto.Item) []proto
 	if f != nil && n.isAssistantSession(id) {
 		items = f.FoldBackgroundPlaceholders(items)
 	}
+	markTextLang(items) // the reply's language, for the apps (text_lang.go)
 	return items
 }
 

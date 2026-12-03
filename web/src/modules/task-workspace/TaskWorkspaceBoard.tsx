@@ -1,25 +1,30 @@
-// Multi-bucket Task Workspace board (`tasks.page` slot, #19908 P4-6).
-// Talks to `GET /api/v1/modules/task-workspace/board` (plus directions/repositories catalogs for
-// stable filter options), aligns with `todos_v2` status buckets while excluding pure personal errands,
-// supports Direction / Repository / Stale filtering, degrades gracefully on 404/offline, and opens
-// Core `/tasks/:id` (`TaskDetailView`) on click.
+// Dual-pane Task Workspace (`tasks.page` slot, #19908 P4-6/P4-14b).
+// Left rail stays focused on task navigation & lightweight scope entry (full direction-tree
+// refactor belongs to P4-14c). Right pane is a dual-mode canvas:
+// - Workspace Mode (default / "All workspace" / Direction scope): spacious Global or Direction
+//   Workspace canvas with the 5 governance tabs (Overview | Decisions | Conflicts | Merge train | Organize)
+//   automatically filtered by the selected direction scope.
+// - Specific Task Mode (when any task is selected): Core TaskDetailView aligned with todos_v2.
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { TasksPageSlotProps } from "../../core/module-host";
 import { getCachedTaskDetail, taskCompositeKey, type TaskSummary } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
+import { navigate } from "../../lib/router";
 import { parseTodoBoardSectionKey, type TodoBoardEntry, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import { Button, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import {
   buildDirectionOptions,
   buildRepositoryOptions,
+  collectDirectionScopedTaskIds,
   DEFAULT_STALE_HOURS,
   fetchWorkspaceBoard,
   fetchWorkspaceDirections,
   fetchWorkspaceRepositories,
   fetchWorkspaceWriteConflicts,
+  filterWriteConflictsByTasks,
   getCachedWorkspaceSnapshot,
   isWorkspaceManagerOfflineError,
   isWorkspaceModuleUnavailableError,
@@ -28,16 +33,10 @@ import {
   type WorkspaceRepositoryItem,
   type WorkspaceWriteConflict,
 } from "./api";
-import {
-  WorkspaceConflictsPanel,
-  WorkspaceDecisionsPanel,
-  WorkspaceMaintenancePanel,
-  WorkspaceMergeTrainPanel,
-  type WorkspaceTaskOption,
-} from "./TaskWorkspaceGovernance";
+import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
+import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
-
-type CockpitView = "board" | "decisions" | "conflicts" | "mergetrain" | "maintenance";
+import { WorkspaceScopeContext, type WorkspaceScopeContextValue } from "./WorkspaceScopeContext";
 
 type BucketTone = "attention" | "ai" | "green" | "orange" | "muted";
 
@@ -118,7 +117,7 @@ export function TaskWorkspaceBoard({
   const [boardError, setBoardError] = useState<unknown>(null);
   const [localRefresh, setLocalRefresh] = useState(0);
 
-  // Filters
+  // Filters & active direction scope
   const [directionFilter, setDirectionFilter] = useState("");
   const [repositoryFilter, setRepositoryFilter] = useState("");
   const [staleOnly, setStaleOnly] = useState(false);
@@ -129,13 +128,15 @@ export function TaskWorkspaceBoard({
   // Closed buckets collapse by default; user toggles are preserved while on the board.
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, cancelled: true });
 
-  // Progressive-disclosure cockpit view (defaults to the focused Board view).
-  const [cockpitView, setCockpitView] = useState<CockpitView>("board");
+  // Right-pane workspace canvas tab & narrow-viewport canvas drawer flag
+  const [canvasTab, setCanvasTab] = useState<WorkspaceCanvasTab>("overview");
+  const [narrowCanvasOpen, setNarrowCanvasOpen] = useState(false);
   const [writeConflicts, setWriteConflicts] = useState<WorkspaceWriteConflict[]>([]);
   const [conflictsLoading, setConflictsLoading] = useState(false);
   const [conflictsError, setConflictsError] = useState<unknown>(null);
   const [conflictsReload, setConflictsReload] = useState(0);
   const [liveDecisionCount, setLiveDecisionCount] = useState<number | null>(null);
+  const [liveMergeTrainCount, setLiveMergeTrainCount] = useState<number | null>(null);
 
   const hasActiveFilters = Boolean(directionFilter || repositoryFilter || staleOnly);
   const scopeMatches = boardState.scope === currentScope;
@@ -153,13 +154,26 @@ export function TaskWorkspaceBoard({
     setDirectionFilter("");
     setRepositoryFilter("");
     setStaleOnly(false);
-    setCockpitView("board");
+    setCanvasTab("overview");
+    setNarrowCanvasOpen(false);
     setWriteConflicts([]);
     setConflictsError(null);
     setLiveDecisionCount(null);
+    setLiveMergeTrainCount(null);
   }, [owner, manager, currentScope]);
 
-  // Fetch active write-scope conflicts so the toolbar badge reflects live conflicts without opening a drawer.
+  // Clear live tab counters whenever direction scope changes so board counts reflect the new scope immediately.
+  useEffect(() => {
+    setLiveDecisionCount(null);
+    setLiveMergeTrainCount(null);
+  }, [directionFilter]);
+
+  // Close narrow workspace canvas whenever a specific task is opened.
+  useEffect(() => {
+    if (selectedId) setNarrowCanvasOpen(false);
+  }, [selectedId]);
+
+  // Fetch active write-scope conflicts so the workspace canvas badge reflects live conflicts without opening a drawer.
   useEffect(() => {
     const ac = new AbortController();
     setConflictsLoading(true);
@@ -322,10 +336,20 @@ export function TaskWorkspaceBoard({
     return board.status_groups.filter((g) => g.total_count > 0 || g.entries.length > 0);
   }, [board]);
 
+  const scopedTaskIds = useMemo(
+    () => collectDirectionScopedTaskIds(directionFilter, board, unfilteredSnap?.board),
+    [directionFilter, board, unfilteredSnap?.board],
+  );
+
+  const scopedConflicts = useMemo(
+    () => filterWriteConflictsByTasks(writeConflicts, scopedTaskIds),
+    [writeConflicts, scopedTaskIds],
+  );
+
   const workspaceTaskOptions = useMemo<WorkspaceTaskOption[]>(() => {
     const seen = new Set<string>();
     const options: WorkspaceTaskOption[] = [];
-    const sourceBoard = unfilteredSnap?.board ?? board;
+    const sourceBoard = directionFilter ? board : (unfilteredSnap?.board ?? board);
     for (const group of sourceBoard?.status_groups ?? []) {
       for (const entry of group.entries) {
         if (seen.has(entry.todo_id)) continue;
@@ -339,23 +363,57 @@ export function TaskWorkspaceBoard({
         });
       }
     }
-    for (const item of tasks) {
-      if (seen.has(item.id)) continue;
-      seen.add(item.id);
-      options.push({
-        id: item.id,
-        title: item.title,
-        directionLabel: directionByTask.get(item.id)?.label,
-      });
+    if (!directionFilter) {
+      for (const item of tasks) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        options.push({
+          id: item.id,
+          title: item.title,
+          directionLabel: directionByTask.get(item.id)?.label,
+        });
+      }
     }
     return options;
-  }, [unfilteredSnap?.board, board, tasks, resolveTaskTitle, directionByTask]);
+  }, [directionFilter, unfilteredSnap?.board, board, tasks, resolveTaskTitle, directionByTask]);
 
-  const pendingDecisionCount = liveDecisionCount ?? board?.pending_decisions?.length ?? 0;
+  const boardPendingDecisionCount = useMemo(() => {
+    const items = board?.pending_decisions ?? [];
+    if (!scopedTaskIds) return items.length;
+    return items.filter((item) => scopedTaskIds.has(item.todo_id)).length;
+  }, [board, scopedTaskIds]);
+
+  const pendingDecisionCount = liveDecisionCount ?? boardPendingDecisionCount;
+
+  const activeDirectionLabel = useMemo(() => {
+    if (!directionFilter) return undefined;
+    return directionOptions.find((opt) => opt.id === directionFilter)?.label ?? directionFilter;
+  }, [directionFilter, directionOptions]);
 
   const resolveBoardTaskTitle = useCallback(
     (id: string) => resolveTaskTitle(id, id),
     [resolveTaskTitle],
+  );
+
+  const openWorkspaceScope = useCallback(
+    (nextDirectionId: string) => {
+      setDirectionFilter(nextDirectionId);
+      if (selectedId) {
+        navigate({ name: "tasks" });
+      }
+      if (narrow) {
+        setNarrowCanvasOpen(true);
+      }
+    },
+    [selectedId, narrow],
+  );
+
+  const scopeContextValue = useMemo<WorkspaceScopeContextValue>(
+    () => ({
+      activeDirectionId: directionFilter,
+      openWorkspaceScope,
+    }),
+    [directionFilter, openWorkspaceScope],
   );
 
   const handleRefresh = useCallback(() => {
@@ -483,11 +541,53 @@ export function TaskWorkspaceBoard({
     );
   };
 
-  const showBoardPane = !narrow || !selectedId;
-  const showDetailPane = !narrow || Boolean(selectedId);
   const activeError = scopeMatches ? boardError : null;
   const unavailable = isWorkspaceModuleUnavailableError(activeError);
   const offline = isWorkspaceManagerOfflineError(activeError);
+
+  const showBoardPane = !narrow || (!selectedId && !narrowCanvasOpen);
+  const showRightPane = !narrow || Boolean(selectedId) || narrowCanvasOpen;
+
+  const rightPaneElement = selectedId ? (
+    <WorkspaceScopeContext.Provider value={scopeContextValue}>
+      {detailPane}
+    </WorkspaceScopeContext.Provider>
+  ) : unavailable ? (
+    detailPane
+  ) : (
+    <TaskWorkspaceCanvas
+      manager={manager}
+      owner={owner}
+      canWrite={canWrite}
+      loading={isColdLoading}
+      board={board}
+      activeTab={canvasTab}
+      onSelectTab={setCanvasTab}
+      directionFilter={directionFilter}
+      directionLabel={activeDirectionLabel}
+      onSelectDirection={openWorkspaceScope}
+      scopedTaskIds={scopedTaskIds}
+      scopedConflicts={scopedConflicts}
+      conflictsLoading={conflictsLoading}
+      conflictsError={conflictsError}
+      pendingDecisionCount={pendingDecisionCount}
+      mergeTrainCount={liveMergeTrainCount}
+      refreshTick={refreshTick + localRefresh}
+      taskById={taskById}
+      hydratedTitles={hydratedTitles}
+      directionByTask={directionByTask}
+      directionOptions={directionOptions}
+      workspaceTaskOptions={workspaceTaskOptions}
+      resolveTitle={resolveBoardTaskTitle}
+      onSelectTask={onSelectTask}
+      onRefresh={handleRefresh}
+      onRefreshConflicts={() => setConflictsReload((n) => n + 1)}
+      onDecisionCountChange={setLiveDecisionCount}
+      onMergeTrainCountChange={setLiveMergeTrainCount}
+      onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
+      onNewTask={canWrite ? onNewTask : undefined}
+    />
+  );
 
   return (
     <div className="tw-shell @container" data-testid="task-workspace-board">
@@ -535,80 +635,51 @@ export function TaskWorkspaceBoard({
 
             {composerSlot}
 
+            {/* Lightweight Workspace Scope entry bar (minimal handoff; full left direction tree is P4-14c) */}
             {!unavailable && (
-              <nav className="tw-cockpit-bar" role="tablist" aria-label={t("task-workspace.cockpit_nav_label")} data-testid="tw-cockpit-bar">
+              <div
+                className="tw-scope-bar"
+                role="navigation"
+                aria-label={t("task-workspace.scope_nav_label")}
+                data-testid="tw-scope-bar"
+              >
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={cockpitView === "board"}
-                  data-testid="tw-tab-board"
-                  onClick={() => setCockpitView("board")}
-                  className="tw-cockpit-tab"
+                  data-testid="tw-scope-all"
+                  data-active={!selectedId && !directionFilter ? "true" : "false"}
+                  aria-current={!selectedId && !directionFilter ? "page" : undefined}
+                  onClick={() => openWorkspaceScope("")}
+                  className="tw-scope-pill"
                 >
-                  <Icon name="grid" size={12} className="shrink-0" />
-                  <span>{t("task-workspace.tab_board")}</span>
+                  <Icon name="layers" size={12} className="shrink-0" />
+                  <span>{t("task-workspace.scope_all")}</span>
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={cockpitView === "decisions"}
-                  data-testid="tw-tab-decisions"
-                  onClick={() => setCockpitView("decisions")}
-                  className="tw-cockpit-tab"
-                >
-                  <Icon name="checklist" size={12} className="shrink-0" />
-                  <span>{t("task-workspace.tab_decisions")}</span>
-                  {pendingDecisionCount > 0 && (
-                    <span className="tw-tab-badge" data-tone="attention" data-testid="tw-tab-decisions-count">
-                      {pendingDecisionCount}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={cockpitView === "conflicts"}
-                  data-testid="tw-tab-conflicts"
-                  onClick={() => setCockpitView("conflicts")}
-                  className="tw-cockpit-tab"
-                >
-                  <Icon name="warning" size={12} className="shrink-0" />
-                  <span>{t("task-workspace.tab_conflicts")}</span>
-                  {writeConflicts.length > 0 && (
-                    <span className="tw-tab-badge" data-tone="orange" data-testid="tw-tab-conflicts-count">
-                      {writeConflicts.length}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={cockpitView === "mergetrain"}
-                  data-testid="tw-tab-mergetrain"
-                  onClick={() => setCockpitView("mergetrain")}
-                  className="tw-cockpit-tab"
-                >
-                  <Icon name="merge" size={12} className="shrink-0" />
-                  <span>{t("task-workspace.tab_mergetrain")}</span>
-                </button>
-                {canWrite && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={cockpitView === "maintenance"}
-                    data-testid="tw-tab-maintenance"
-                    onClick={() => setCockpitView("maintenance")}
-                    className="tw-cockpit-tab"
-                  >
-                    <Icon name="sliders" size={12} className="shrink-0" />
-                    <span>{t("task-workspace.tab_maintenance")}</span>
-                  </button>
-                )}
-              </nav>
+                {directionOptions.map((opt) => {
+                  const active = !selectedId && directionFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`tw-scope-dir-${opt.id}`}
+                      data-active={active ? "true" : "false"}
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => openWorkspaceScope(opt.id)}
+                      className="tw-scope-pill"
+                      title={opt.label}
+                    >
+                      <Icon name="target" size={11} className="shrink-0 text-ink-3" />
+                      <span className="truncate">{opt.label}</span>
+                      {opt.count !== undefined && (
+                        <span className="text-ink-3 tabular-nums">{opt.count}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             )}
 
-            {!unavailable && cockpitView === "board" && (
-              <div className="tw-filters" role="region" aria-label={t("task-workspace.title")}>
+            {!unavailable && (
+              <div className="tw-filters" role="region" aria-label={t("task-workspace.filters_label")}>
                 <select
                   aria-label={t("task-workspace.filter_direction")}
                   data-testid="tw-filter-direction"
@@ -676,54 +747,14 @@ export function TaskWorkspaceBoard({
               </div>
             )}
 
-            {cockpitView === "board" && staleOnly && staleHoursInvalid && (
+            {staleOnly && staleHoursInvalid && (
               <p role="alert" className="border-b border-line bg-inset px-4 py-1.5 text-submeta text-red">
                 {t("task-workspace.filter_stale_invalid")}
               </p>
             )}
 
             <div className="tw-scroll">
-              {!unavailable && cockpitView === "decisions" ? (
-                <WorkspaceDecisionsPanel
-                  manager={manager}
-                  owner={owner}
-                  canWrite={canWrite}
-                  refreshTick={refreshTick + localRefresh}
-                  resolveTitle={resolveBoardTaskTitle}
-                  onSelectTask={onSelectTask}
-                  onMutated={handleRefresh}
-                  onCountChange={setLiveDecisionCount}
-                />
-              ) : !unavailable && cockpitView === "conflicts" ? (
-                <WorkspaceConflictsPanel
-                  manager={manager}
-                  owner={owner}
-                  conflicts={writeConflicts}
-                  loading={conflictsLoading}
-                  error={conflictsError}
-                  resolveTitle={resolveBoardTaskTitle}
-                  onSelectTask={onSelectTask}
-                  onRefresh={() => setConflictsReload((n) => n + 1)}
-                />
-              ) : !unavailable && cockpitView === "mergetrain" ? (
-                <WorkspaceMergeTrainPanel
-                  manager={manager}
-                  owner={owner}
-                  refreshTick={refreshTick + localRefresh}
-                  resolveTitle={resolveBoardTaskTitle}
-                  onSelectTask={onSelectTask}
-                />
-              ) : !unavailable && cockpitView === "maintenance" ? (
-                <WorkspaceMaintenancePanel
-                  manager={manager}
-                  owner={owner}
-                  canWrite={canWrite}
-                  taskOptions={workspaceTaskOptions}
-                  directionOptions={directionOptions}
-                  onSelectTask={onSelectTask}
-                  onMutated={handleRefresh}
-                />
-              ) : isColdLoading ? (
+              {isColdLoading ? (
                 <div className="flex h-48 items-center justify-center" data-testid="tw-loading">
                   <Loading />
                 </div>
@@ -780,25 +811,6 @@ export function TaskWorkspaceBoard({
                 </div>
               ) : (
                 <div className="flex flex-col gap-3" data-testid="tw-buckets">
-                  {writeConflicts.length > 0 && (
-                    <button
-                      type="button"
-                      className="tw-conflict-strip"
-                      data-testid="tw-board-conflict-banner"
-                      onClick={() => setCockpitView("conflicts")}
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <Icon name="warning" size={13} className="shrink-0 text-orange" />
-                        <span className="truncate font-medium">
-                          {t("task-workspace.conflicts_banner_text", { count: writeConflicts.length })}
-                        </span>
-                      </span>
-                      <span className="shrink-0 font-medium text-accent-ink">
-                        {t("task-workspace.conflicts_banner_action")}
-                      </span>
-                    </button>
-                  )}
-
                   {Boolean(activeError) && (
                     <div
                       className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-inset px-3 py-2 text-submeta text-ink-2"
@@ -863,7 +875,7 @@ export function TaskWorkspaceBoard({
           </section>
         )}
 
-        {showDetailPane && detailPane}
+        {showRightPane && rightPaneElement}
       </div>
     </div>
   );

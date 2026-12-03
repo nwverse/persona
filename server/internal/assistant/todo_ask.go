@@ -55,6 +55,7 @@ type listedTodo struct {
 	Todo
 	stateSection           string
 	taskSummary            *assistantwire.TaskSummary
+	hasChildren            bool
 	blockerReadFailed      bool
 	cachedPlan             *TaskPlan
 	cachedPlanKnown        bool
