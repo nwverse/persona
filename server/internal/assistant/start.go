@@ -1893,6 +1893,12 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 					p["model"] = model
 				}
 			}
+			// And the effort it runs, so follow-up turns do not silently clear it to "".
+			if e, _ := p["effort"].(string); strings.TrimSpace(e) == "" {
+				if effort := strings.TrimSpace(c.Effort); effort != "" {
+					p["effort"] = effort
+				}
+			}
 		}
 	}
 	if proto.IsExternalLauncher(l) {
