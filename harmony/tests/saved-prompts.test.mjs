@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import {
   BUILT_IN_QUICK_TEMPLATES,
   cleanSavedPromptName,
@@ -259,6 +260,168 @@ test('PhoneSettingsNavigation, UI sheets, and stores follow Wave 21/22 ArkUI com
   assert.match(storeSrc, /assistant_saved_prompts/);
   assert.match(storeSrc, /409/);
   assert.match(storeSrc, /pasteboard/);
+  assert.match(sheetSrc, /toastCenter\.error\(/);
+});
+
+test('SavedPromptsStore falls back cleanly to local mode on 404/405/501 during save, move, and remove, and interpolates {max} on text errors', async () => {
+  const stringMap = new Map(
+    readResourceJson('base', 'saved_prompts.json').string.map((entry) => [entry.name, entry.value])
+  );
+  const toasts = [];
+  class MockHttpFailure extends Error {
+    constructor(status, code = 'request_failed') {
+      super(code);
+      this.status = status;
+      this.code = code;
+      this.userMessage = '';
+    }
+  }
+  const storeStubs = new Map([
+    [
+      '@kit.BasicServicesKit',
+      'export const pasteboard = { MIMETYPE_TEXT_PLAIN: "text/plain", createData: (m, t) => ({ m, t }), getSystemPasteboard: () => ({ setDataSync: () => {} }) };'
+    ],
+    [
+      '../design/Strings',
+      `export const tr = (k) => (${JSON.stringify(Object.fromEntries(stringMap))}[k] || k);\nexport const trError = (k) => k;`
+    ],
+    [
+      '../platform/Haptics',
+      'export class Haptics { static tap() {} static selection() {} static success() {} static error() {} static attention() {} }'
+    ],
+    [
+      '../platform/HubTransport',
+      'export class HttpFailure extends Error { constructor(status, code = "request_failed") { super(code); this.status = status; this.code = code; this.userMessage = ""; } }'
+    ],
+    ['./HubRepository', 'export const segment = encodeURIComponent;'],
+    [
+      './ToastCenter',
+      'export const toastCenter = { _log: [], success(m) { this._log.push(["success", m]); }, error(m) { this._log.push(["error", m]); }, show(m) { this._log.push(["info", m]); } };'
+    ],
+    ['./Wire', 'export class Wire { static parse(s) { try { return JSON.parse(s || "{}"); } catch (_) { return {}; } } static text(r, k) { return typeof r?.[k] === "string" ? r[k] : ""; } }']
+  ]);
+
+  registerHooks({
+    resolve(spec, ctx, next) {
+      if (ctx.parentURL?.endsWith('/SavedPromptsStore.ets')) {
+        if (storeStubs.has(spec)) {
+          return { url: 'saved-prompts-stub:' + spec, shortCircuit: true };
+        }
+        if (spec.startsWith('.')) {
+          const target = new URL(spec, ctx.parentURL);
+          const ext = existsSync(new URL(target.href + '.ts')) ? '.ts' : '.ets';
+          return { url: target.href + ext, shortCircuit: true };
+        }
+      }
+      return next(spec, ctx);
+    },
+    load(url, ctx, next) {
+      if (url.startsWith('saved-prompts-stub:')) {
+        return { format: 'module', source: storeStubs.get(url.slice('saved-prompts-stub:'.length)), shortCircuit: true };
+      }
+      if (url.endsWith('/SavedPromptsStore.ets')) {
+        const src = readFileSync(new URL(url), 'utf8')
+          .replace(/@ObservedV2\s*/g, '')
+          .replace(/@Trace\s+/g, '');
+        return { format: 'module', source: stripTypeScriptTypes(src, { mode: 'transform' }), shortCircuit: true };
+      }
+      return next(url, ctx);
+    }
+  });
+
+  const { SavedPromptsStore } = await import('../entry/src/main/ets/models/SavedPromptsStore.ets');
+  const { HttpFailure } = await import('../platform/HubTransport'.replace('../platform/HubTransport', 'saved-prompts-stub:../platform/HubTransport'));
+  const { toastCenter } = await import('saved-prompts-stub:./ToastCenter');
+
+  function makeMockModel(handler) {
+    let cached = '';
+    return {
+      demo: false,
+      connected: true,
+      draft: '',
+      profile: { id: 'hub-1', manager: 'default' },
+      scope: () => 'hub-1:default',
+      connectionGeneration: () => 1,
+      owns: () => true,
+      isChat: () => true,
+      operationBlocked: () => false,
+      updateDraft: () => {},
+      observeEvents: () => () => {},
+      captureView: () => ({
+        valid: () => true,
+        read: async () => cached,
+        write: async (val) => { cached = val; },
+        clearIfUnchanged: async () => {}
+      }),
+      repo: () => ({
+        call: handler
+      }),
+      getCached: () => cached
+    };
+  }
+
+  // 1. Validate text error interpolates {max} = 8000
+  const storeErr = new SavedPromptsStore();
+  const modelOk = makeMockModel(async () => ({ prompts: [] }));
+  await storeErr.refresh(modelOk);
+  const badSave = await storeErr.save(modelOk, undefined, 'validname', '   ');
+  assert.equal(badSave, false);
+  assert.equal(storeErr.error.includes('{max}'), false);
+  assert.equal(storeErr.error.includes('8000'), true);
+
+  // 2. 404 on POST save() falls back cleanly to local mode without isPending deadlock
+  const storeSave404 = new SavedPromptsStore();
+  const modelSave404 = makeMockModel(async (path, method) => {
+    if (method === 'GET') return { prompts: [] };
+    throw new HttpFailure(404, 'not_found');
+  });
+  await storeSave404.refresh(modelSave404);
+  assert.equal(storeSave404.mode, 'hub');
+  const saved404 = await storeSave404.save(modelSave404, undefined, 'review', 'Check diff');
+  assert.equal(saved404, true);
+  assert.equal(storeSave404.mode, 'local');
+  assert.equal(storeSave404.prompts.length, 1);
+  assert.equal(storeSave404.prompts[0].name, 'review');
+  assert.equal(storeSave404.isPending('__new__'), false);
+
+  // 3. 405 on PUT .../order move() falls back cleanly to local mode
+  const storeMove405 = new SavedPromptsStore();
+  const modelMove405 = makeMockModel(async (path, method) => {
+    if (method === 'GET') {
+      return {
+        prompts: [
+          { id: 'sp1', name: 'first', text: 'First text' },
+          { id: 'sp2', name: 'second', text: 'Second text' }
+        ]
+      };
+    }
+    throw new HttpFailure(405, 'method_not_allowed');
+  });
+  await storeMove405.refresh(modelMove405);
+  assert.equal(storeMove405.mode, 'hub');
+  const moved405 = await storeMove405.move(modelMove405, 'sp2', -1);
+  assert.equal(moved405, true);
+  assert.equal(storeMove405.mode, 'local');
+  assert.deepEqual(storeMove405.prompts.map((p) => p.id), ['sp2', 'sp1']);
+  assert.equal(storeMove405.isPending('sp2'), false);
+
+  // 4. 501 on DELETE remove() falls back cleanly to local mode
+  const storeRemove501 = new SavedPromptsStore();
+  const modelRemove501 = makeMockModel(async (path, method) => {
+    if (method === 'GET') {
+      return { prompts: [{ id: 'sp1', name: 'first', text: 'First text' }] };
+    }
+    throw new HttpFailure(501, 'not_implemented');
+  });
+  await storeRemove501.refresh(modelRemove501);
+  assert.equal(storeRemove501.mode, 'hub');
+  toastCenter._log.length = 0;
+  const removed501 = await storeRemove501.remove(modelRemove501, 'sp1');
+  assert.equal(removed501, true);
+  assert.equal(storeRemove501.mode, 'local');
+  assert.equal(storeRemove501.prompts.length, 0);
+  assert.equal(storeRemove501.isPending('sp1'), false);
+  assert.equal(toastCenter._log.some(([kind]) => kind === 'error'), false);
 });
 
 test('4-locale saved_prompts.json files share identical unique keys, placeholders, and non-empty translations', () => {

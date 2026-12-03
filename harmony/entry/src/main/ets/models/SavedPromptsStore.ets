@@ -1,4 +1,5 @@
 import { pasteboard } from '@kit.BasicServicesKit';
+import type { SavedPrompt } from '../core/SavedPrompts';
 import {
   decodeSavedPromptsCache,
   DEMO_SAVED_PROMPTS,
@@ -7,10 +8,11 @@ import {
   normalizeSavedPromptText,
   parseSavedPromptResponse,
   parseSavedPromptsResponse,
+  SAVED_PROMPT_NAME_MAX,
+  SAVED_PROMPT_TEXT_MAX,
   SAVED_PROMPTS_CACHE_KEY,
   SAVED_PROMPTS_MAX,
   SAVED_PROMPTS_PATH,
-  SavedPrompt,
   savedPromptsConcernsManager,
   swapSavedPromptOrder,
   validateSavedPromptName,
@@ -261,13 +263,15 @@ export class SavedPromptsStore {
     const id = (editingId || '').trim();
     const nameCheck = validateSavedPromptName(rawName, this.prompts, id);
     if (!nameCheck.valid) {
-      this.error = tr(nameCheck.errorKey).replace('{name}', nameCheck.value).replace('{max}', '32');
+      this.error = tr(nameCheck.errorKey)
+        .replace('{name}', nameCheck.value)
+        .replace('{max}', String(SAVED_PROMPT_NAME_MAX));
       Haptics.error();
       return false;
     }
     const textCheck = validateSavedPromptText(rawText);
     if (!textCheck.valid) {
-      this.error = tr(textCheck.errorKey);
+      this.error = tr(textCheck.errorKey).replace('{max}', String(SAVED_PROMPT_TEXT_MAX));
       Haptics.error();
       return false;
     }
@@ -289,42 +293,7 @@ export class SavedPromptsStore {
 
     try {
       if (model.demo || this.mode === 'local' || !model.connected) {
-        const now = new Date().toISOString();
-        let next: SavedPrompt[];
-        if (id) {
-          const existing = this.prompts.find((p: SavedPrompt) => p.id === id);
-          if (!existing) {
-            this.error = tr('failed');
-            Haptics.error();
-            return false;
-          }
-          const updated: SavedPrompt = {
-            id: existing.id,
-            name: nameCheck.value,
-            text: textCheck.value,
-            created_at: existing.created_at || now,
-            updated_at: now
-          };
-          next = this.prompts.map((p: SavedPrompt) => (p.id === id ? updated : p));
-        } else {
-          const created: SavedPrompt = {
-            id: 'local-sp-' + String(Date.now()) + '-' + String(this.prompts.length + 1),
-            name: nameCheck.value,
-            text: textCheck.value,
-            created_at: now,
-            updated_at: now
-          };
-          next = this.prompts.concat([created]);
-        }
-        if (!this.matchesScope(model, epoch)) return false;
-        this.mode = 'local';
-        this.prompts = next;
-        this.state = 'ready';
-        this.error = '';
-        await this.writeCache(lease, next);
-        Haptics.success();
-        toastCenter.success(tr('saved_prompts_saved_toast'));
-        return true;
+        return await this.saveLocally(model, epoch, lease, id, nameCheck.value, textCheck.value);
       }
 
       const path = id ? SAVED_PROMPTS_PATH + '/' + segment(id) : SAVED_PROMPTS_PATH;
@@ -366,8 +335,7 @@ export class SavedPromptsStore {
       if (!this.matchesScope(model, epoch)) return false;
       const errObj = error as Object;
       if (errObj instanceof HttpFailure && ([405, 501].includes(errObj.status) || (!id && errObj.status === 404))) {
-        this.mode = 'local';
-        return await this.save(model, editingId, rawName, rawText);
+        return await this.saveLocally(model, epoch, lease, id, nameCheck.value, textCheck.value);
       }
       this.error = this.formatFailure(errObj, 'failed');
       Haptics.error();
@@ -377,6 +345,52 @@ export class SavedPromptsStore {
         this.setPending(pendingKey, false);
       }
     }
+  }
+
+  private async saveLocally(
+    model: ClientModel,
+    epoch: number,
+    lease: ClientViewLease,
+    id: string,
+    cleanName: string,
+    cleanText: string
+  ): Promise<boolean> {
+    const now = new Date().toISOString();
+    let next: SavedPrompt[];
+    if (id) {
+      const existing = this.prompts.find((p: SavedPrompt) => p.id === id);
+      if (!existing) {
+        this.error = tr('failed');
+        Haptics.error();
+        return false;
+      }
+      const updated: SavedPrompt = {
+        id: existing.id,
+        name: cleanName,
+        text: cleanText,
+        created_at: existing.created_at || now,
+        updated_at: now
+      };
+      next = this.prompts.map((p: SavedPrompt) => (p.id === id ? updated : p));
+    } else {
+      const created: SavedPrompt = {
+        id: 'local-sp-' + String(Date.now()) + '-' + String(this.prompts.length + 1),
+        name: cleanName,
+        text: cleanText,
+        created_at: now,
+        updated_at: now
+      };
+      next = this.prompts.concat([created]);
+    }
+    if (!this.matchesScope(model, epoch)) return false;
+    this.mode = 'local';
+    this.prompts = next;
+    this.state = 'ready';
+    this.error = '';
+    await this.writeCache(lease, next);
+    Haptics.success();
+    toastCenter.success(tr('saved_prompts_saved_toast'));
+    return true;
   }
 
   async move(model: ClientModel, id: string, direction: -1 | 1): Promise<boolean> {
@@ -393,11 +407,7 @@ export class SavedPromptsStore {
 
     try {
       if (model.demo || this.mode === 'local' || !model.connected) {
-        this.prompts = reordered;
-        this.error = '';
-        await this.writeCache(lease, reordered);
-        Haptics.selection();
-        return true;
+        return await this.moveLocally(model, epoch, lease, reordered);
       }
 
       const path = SAVED_PROMPTS_PATH + '/order';
@@ -425,6 +435,9 @@ export class SavedPromptsStore {
     } catch (error) {
       if (!this.matchesScope(model, epoch)) return false;
       const errObj = error as Object;
+      if (this.isUnsupportedStatus(errObj)) {
+        return await this.moveLocally(model, epoch, lease, reordered);
+      }
       Haptics.error();
       if (errObj instanceof HttpFailure && errObj.status === 409) {
         toastCenter.error(tr('saved_prompts_order_conflict'));
@@ -440,6 +453,21 @@ export class SavedPromptsStore {
     }
   }
 
+  private async moveLocally(
+    model: ClientModel,
+    epoch: number,
+    lease: ClientViewLease,
+    reordered: SavedPrompt[]
+  ): Promise<boolean> {
+    if (!this.matchesScope(model, epoch)) return false;
+    this.mode = 'local';
+    this.prompts = reordered;
+    this.error = '';
+    await this.writeCache(lease, reordered);
+    Haptics.selection();
+    return true;
+  }
+
   async remove(model: ClientModel, id: string): Promise<boolean> {
     this.configureIfNeeded(model);
     if (!id || this.isPending(id)) return false;
@@ -452,13 +480,7 @@ export class SavedPromptsStore {
 
     try {
       if (model.demo || this.mode === 'local' || !model.connected) {
-        const next = this.prompts.filter((p: SavedPrompt) => p.id !== id);
-        this.prompts = next;
-        this.error = '';
-        await this.writeCache(lease, next);
-        Haptics.success();
-        toastCenter.success(tr('saved_prompts_deleted_toast'));
-        return true;
+        return await this.removeLocally(model, epoch, lease, id);
       }
 
       const path = SAVED_PROMPTS_PATH + '/' + segment(id);
@@ -483,14 +505,35 @@ export class SavedPromptsStore {
       return true;
     } catch (error) {
       if (!this.matchesScope(model, epoch)) return false;
+      const errObj = error as Object;
+      if (this.isUnsupportedStatus(errObj)) {
+        return await this.removeLocally(model, epoch, lease, id);
+      }
       Haptics.error();
-      toastCenter.error(this.formatFailure(error as Object, 'failed'));
+      toastCenter.error(this.formatFailure(errObj, 'failed'));
       return false;
     } finally {
       if (epoch === this.scopeEpoch) {
         this.setPending(id, false);
       }
     }
+  }
+
+  private async removeLocally(
+    model: ClientModel,
+    epoch: number,
+    lease: ClientViewLease,
+    id: string
+  ): Promise<boolean> {
+    if (!this.matchesScope(model, epoch)) return false;
+    const next = this.prompts.filter((p: SavedPrompt) => p.id !== id);
+    this.mode = 'local';
+    this.prompts = next;
+    this.error = '';
+    await this.writeCache(lease, next);
+    Haptics.success();
+    toastCenter.success(tr('saved_prompts_deleted_toast'));
+    return true;
   }
 
   copyPromptText(text: string): boolean {

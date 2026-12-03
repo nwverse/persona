@@ -21,6 +21,7 @@ import {
 } from '../core/SavedPrompts';
 import { ClientModel } from '../models/ClientModel';
 import { savedPromptsStore, SavedPromptsStore } from '../models/SavedPromptsStore';
+import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
@@ -163,7 +164,12 @@ export struct SavedPromptsSheet {
 
   private async saveTemplateCopy(tpl: SavedPromptTemplate): Promise<void> {
     const uniqueName = nextUniqueSavedPromptName(tpl.name, this.store.prompts);
-    await this.store.save(this.model, undefined, uniqueName, tr(tpl.textKey));
+    const ok = await this.store.save(this.model, undefined, uniqueName, tr(tpl.textKey));
+    if (!ok && this.mounted) {
+      toastCenter.error(
+        this.store.error || tr('saved_prompts_save_failed').replace('{error}', tr('failed'))
+      );
+    }
   }
 
   private confirmDelete(prompt: SavedPrompt): void {
