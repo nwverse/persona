@@ -33,11 +33,18 @@ func NewControlledDatabase(target Target, identity string, from, to int64) Contr
 	return ControlledDatabase{target, identity, from, to}
 }
 
+// ControlledProgram names a saved preimage and its restore target. An empty source means the target was absent.
+type ControlledProgram struct{ target, source string }
+
+func NewControlledProgram(target, source string) ControlledProgram {
+	return ControlledProgram{target, source}
+}
+
 // ControlledBackup holds the recovery material for one stopped cutover, relative to the installation home.
 type ControlledBackup struct {
 	home, destination      string
 	fromVersion, toVersion string
-	files, previous        []string
+	files                  []string
 	lang                   i18n.Lang
 	standalone             bool
 }
@@ -94,8 +101,16 @@ type controlledManifest struct {
 	ToVersion        string               `json:"to_version"`
 	Databases        []controlledDatabase `json:"databases"`
 	Files            []FileEntry          `json:"files"`
+	AbsentRuntime    []string             `json:"absent_runtime,omitempty"`
 	PreviousPrograms []string             `json:"previous_programs"`
+	Programs         []controlledProgram  `json:"programs"`
 	NextSteps        []string             `json:"next_steps"`
+}
+
+// Path refers to a checksummed member in Files. An empty path means the target did not exist before the switch.
+type controlledProgram struct {
+	Path   string `json:"path,omitempty"`
+	Target string `json:"target"`
 }
 
 type controlledDatabase struct {
@@ -111,9 +126,9 @@ type controlledDatabase struct {
 }
 
 // Save verifies that every affected database is stopped, then publishes the complete backup with one rename.
-// The caller owns writer admission until the candidate commits or the installer claims rollback.
-func (a ControlledBackup) Save(ctx context.Context, destination string, previous []string, databases []ControlledDatabase, progress func(percent int)) error {
-	a.destination, a.previous = destination, previous
+// The caller holds the backup-directory lock and owns writer admission until the candidate commits or the installer claims rollback.
+func (a ControlledBackup) Save(ctx context.Context, destination string, programs []ControlledProgram, databases []ControlledDatabase, progress func(percent int)) error {
+	a.destination = destination
 	if len(databases) == 0 {
 		return errors.New("controlled backup requires an affected database")
 	}
@@ -122,6 +137,9 @@ func (a ControlledBackup) Save(ctx context.Context, destination string, previous
 	}
 	root := filepath.Dir(a.destination)
 	if err := PrepareControlledBackupRoot(root); err != nil {
+		return err
+	}
+	if err := removeAbandonedControlledBackups(root); err != nil {
 		return err
 	}
 	b := newPostgresBackend()
@@ -140,7 +158,20 @@ func (a ControlledBackup) Save(ctx context.Context, destination string, previous
 		}
 		budget += size
 	}
-	if !ControlledBackupSpace(root, budget) {
+	for _, program := range programs {
+		if program.source == "" {
+			continue
+		}
+		info, err := os.Stat(program.source)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			return fmt.Errorf("previous program %s is not executable", filepath.Base(program.target))
+		}
+		budget += info.Size()
+	}
+	if !controlledBackupSpace(root, budget) {
 		return errors.New("insufficient space or permissions for the controlled backup")
 	}
 	if err := checkControlledWriters(ctx, b, databases); err != nil {
@@ -152,7 +183,19 @@ func (a ControlledBackup) Save(ctx context.Context, destination string, previous
 	}
 	defer os.RemoveAll(staging)
 	m := controlledManifest{Format: 1, Created: time.Now().UTC(), FromVersion: a.fromVersion, ToVersion: a.toVersion,
-		PreviousPrograms: a.previous, NextSteps: a.recoverySteps()}
+		NextSteps: a.recoverySteps()}
+	for i, program := range programs {
+		entry := controlledProgram{Target: program.target}
+		if program.source != "" {
+			name := filepath.Join("programs", fmt.Sprintf("%d-%s", i+1, filepath.Base(program.target)))
+			if err := copyFile(program.source, filepath.Join(staging, name)); err != nil {
+				return fmt.Errorf("archive previous program %s: %w", filepath.Base(program.target), err)
+			}
+			entry.Path = filepath.ToSlash(name)
+			m.PreviousPrograms = append(m.PreviousPrograms, filepath.Join(a.destination, name))
+		}
+		m.Programs = append(m.Programs, entry)
+	}
 	for i, d := range databases {
 		entry, err := a.dump(ctx, b, d, staging, maintenance[i], i+1)
 		if err != nil {
@@ -163,7 +206,8 @@ func (a ControlledBackup) Save(ctx context.Context, destination string, previous
 			progress((i + 1) * 90 / len(databases))
 		}
 	}
-	if err := a.copyMaterial(staging); err != nil {
+	m.AbsentRuntime, err = a.copyMaterial(staging)
+	if err != nil {
 		return err
 	}
 	m.Files, err = manifestFiles(staging)
@@ -204,6 +248,13 @@ func PrepareControlledBackupRoot(root string) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
+	if err := checkControlledBackupRoot(root); err != nil {
+		return err
+	}
+	return secretkey.SyncDir(filepath.Dir(root))
+}
+
+func checkControlledBackupRoot(root string) error {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return err
@@ -211,7 +262,30 @@ func PrepareControlledBackupRoot(root string) error {
 	if !info.IsDir() || info.Mode().Perm() != 0o700 {
 		return errors.New("controlled backup directory must be private (0700)")
 	}
-	return secretkey.SyncDir(filepath.Dir(root))
+	return nil
+}
+
+// Only the process holding the directory lock can stage a backup here. Any staging directory already
+// present when that process starts work was abandoned before publication.
+func removeAbandonedControlledBackups(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".partial-") {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+			return fmt.Errorf("remove abandoned controlled backup: %w", err)
+		}
+		removed = true
+	}
+	if removed {
+		return secretkey.SyncDir(root)
+	}
+	return nil
 }
 
 func checkControlledWriters(ctx context.Context, b *postgresBackend, databases []ControlledDatabase) error {
@@ -301,34 +375,36 @@ func (a ControlledBackup) restoreEnvironment(target Target, staging, maintenance
 
 func quoteShell(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 
-func (a ControlledBackup) copyMaterial(staging string) error {
+func (a ControlledBackup) copyMaterial(staging string) ([]string, error) {
+	var absent []string
 	for _, path := range a.files {
 		rel, err := filepath.Rel(a.home, path)
 		if err != nil || !filepath.IsLocal(rel) {
-			return errors.New("controlled backup material must be inside the installation home")
+			return nil, errors.New("controlled backup material must be inside the installation home")
 		}
 		info, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			continue // encryption and rotation keys are conditional on the installation's history
+			absent = append(absent, filepath.ToSlash(rel))
+			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("controlled backup material is not a regular file: %s", path)
+			return nil, fmt.Errorf("controlled backup material is not a regular file: %s", path)
 		}
 		in, err := os.Open(path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		out := filepath.Join(staging, "runtime", rel)
 		err = writeControlledFile(out, func(w io.Writer) error { _, err := io.Copy(w, in); return err })
 		in.Close()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return absent, nil
 }
 
 func writeControlledFile(path string, write func(io.Writer) error) error {

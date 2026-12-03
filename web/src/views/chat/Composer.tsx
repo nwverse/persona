@@ -161,6 +161,7 @@ export const Composer = memo(function Composer({
   blocked,
   action,
   top,
+  stopInBar,
 }: {
   draftKey: string;
   commentImagesRef?: Ref<CommentImagePicker | null>;
@@ -219,8 +220,11 @@ export const Composer = memo(function Composer({
   /** A module's action (core/module-host.ts `composer.trailingAction`, ChatView useComposerAction): a primary one takes
    *  the send button's place, round, with an empty box and an idle agent; otherwise it is a plain icon before send / stop. */
   action?: ComposerAction;
-  /** First in the card, flush with its top and edges, a hairline under it: the chat's queued messages (QueuePanel.tsx,
-   *  cindy's pending queue, #5327). Keep it the same object while nothing in it changes, as `footer`. */
+  /** The running status bar above shows its own Interrupt (Esc), on a screen wide enough for it (`sm`, 640 px): the box
+   *  then draws no stop of its own (the owner, 2026-12-02), and a narrow screen keeps it, its only stop. */
+  stopInBar?: boolean;
+  /** A tab on the card's top edge, narrower than the card: the chat's queued messages (QueuePanel.tsx, cindy's pending
+   *  queue, #5327; a tab since 2026-12-02). Keep it the same object while nothing in it changes, as `footer`. */
   top?: React.ReactNode;
 }) {
   // Deferred saves and failed sends still belong to this account and conversation after unmount.
@@ -261,7 +265,9 @@ export const Composer = memo(function Composer({
   // the + panel (#5324): open while its search box has the keys
   const [plusOpen, setPlusOpen] = useState(false);
   const panel = useRef<ComposerPanelHandle>(null);
-  const [imagePreview, setImagePreview] = useState<{ id: string; closing?: boolean } | null>(null);
+  // `dock`: the composer's height where it sits, read before the stage lifts it (and the expanded box grows): the
+  // placeholder keeps exactly that room, so the chat above neither jumps when the stage opens nor when it goes
+  const [imagePreview, setImagePreview] = useState<{ id: string; closing?: boolean; dock?: number } | null>(null);
   const imageExpanded = Boolean(imagePreview && !imagePreview.closing);
   const dockSlot = useRef<HTMLDivElement>(null);
   const stageHandle = useRef<ComposerImageStageHandle | null>(null);
@@ -287,6 +293,8 @@ export const Composer = memo(function Composer({
   // Cache only the measured height cap and overflow, shared by both widths; phones also offer Expand.
   const [dictating, setDictating] = useState(false);
   const compact = useMedia(COMPACT_COMPOSER);
+  // the status bar's Interrupt shows from `sm` up (RunningStatusBar)
+  const wideForBarStop = useMedia("(min-width: 640px)");
   const [grow, setGrow] = useState({ cap: 0, over: false });
   const [expanded, setExpanded] = useState(false);
   // the caret to put back in the box when the full editor closes
@@ -347,7 +355,7 @@ export const Composer = memo(function Composer({
     preloadComposerOverlay();
     setExpanded(false);
     if (stageHandle.current && imageExpanded) stageHandle.current.select(id);
-    else setImagePreview({ id });
+    else setImagePreview({ id, dock: box.current?.offsetHeight || undefined });
   };
   const removeAttachment = (id: string) => {
     if (!canWriteDraft()) return;
@@ -399,9 +407,9 @@ export const Composer = memo(function Composer({
     setPlusOpen(false);
     setImagePreview(null);
     setPastedBlocks([]);
-    // not on a touch screen alone: there the focus brings the keyboard up over the conversation just opened. Nor when
-    // the person already went to another field or a dialog by then.
-    if (!autoFocus || !hasFinePointer()) return;
+    // not on a touch screen alone or in headset spatial mode: there autoFocus ambushes the user with a floating virtual
+    // keyboard over the conversation just opened. Nor when the person already went to another field or a dialog by then.
+    if (!autoFocus || !hasFinePointer() || document.documentElement.classList.contains("is-spatial")) return;
     const timer = setTimeout(() => {
       const el = input.current;
       if (el && !focusTaken(document.activeElement, el.element)) el.focus({ preventScroll: true });
@@ -810,11 +818,12 @@ export const Composer = memo(function Composer({
   const typed = Boolean(draft.trim() || pastedBlocks.length || atts.length || files.length || contexts.length || quote);
   // the round button is Stop while the agent works and nothing is typed; with something typed Send queues it and a
   // second Stop sits left of the action (cindy's mainSlotIsStop / showSecondaryStop)
-  const showStop = working && !typed && onStop;
-  const secondStop = Boolean(working && typed && onStop && !blocked);
+  const barStops = Boolean(stopInBar) && wideForBarStop;
+  const showStop = working && !typed && onStop && !barStops;
+  const secondStop = Boolean(working && typed && onStop && !blocked && !barStops);
   const queues = Boolean(working || needsYou);
   // an empty box and an idle agent: a primary action takes the send button's place (it would be off anyway), as on iOS
-  const roundAction = Boolean(action?.primary) && !canSend && !showStop && !blocked && !disabled;
+  const roundAction = Boolean(action?.primary) && !canSend && !(working && onStop) && !blocked && !disabled;
 
   // `/model` alone opens the model panel (where the agent switches models), `/permissions` alone the permission menu
   // (#6476), from Enter and the send buttons alike. Where the chat has no such picker, the words are sent as typed.
@@ -1007,7 +1016,7 @@ export const Composer = memo(function Composer({
     <>
       {imagePreview && (
         <>
-          <div ref={dockSlot} aria-hidden="true" data-composer-placeholder="" className="pointer-events-none shrink-0" />
+          <div ref={dockSlot} aria-hidden="true" data-composer-placeholder="" className="pointer-events-none shrink-0" style={{ height: imagePreview.dock }} />
           <Suspense fallback={null}>
             <ComposerOverlay
               imageStage={{
@@ -1064,6 +1073,14 @@ export const Composer = memo(function Composer({
 
       {pill && <Suspense fallback={null}><ComposerOverlay text={pill} onFill={() => fillSuggestion(pill)} onSend={suggestionRisky ? undefined : () => { setSentPill(pill); void submit([pill]); }} /></Suspense>}
 
+      {/* a tab on the card's top edge (the owner, 2026-12-02), its foot tucked under the card's edge: a surface beside
+          the card, so its top corners take the card's radius, and it is one radius narrower on each side, so its sides
+          rise where the card's corners end; nothing drawn yet (its chunk on the way), nothing shown either */}
+      {top && (
+        <div data-composer-top className="relative -mb-1 overflow-hidden border border-b-0 border-line bg-surface/95 pb-1 backdrop-blur-md empty:hidden" style={{ marginInline: "var(--radius-card)", borderRadius: "var(--radius-card) var(--radius-card) 0 0" }}>
+          {top}
+        </div>
+      )}
       <div
         className={cx(
           // a container: what sits in its bottom row (the model pill) takes its width modes from the card's own width
@@ -1073,8 +1090,6 @@ export const Composer = memo(function Composer({
         )}
       >
         {dragging && <Suspense fallback={null}><ComposerOverlay dropHint /></Suspense>}
-        {/* out to the card's border over its padding; nothing drawn yet (its chunk on the way), no gap either */}
-        {top && <div data-composer-top className="-mx-1.5 -mt-1.5 empty:hidden">{top}</div>}
         {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
         <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
         {quote && (
@@ -1089,7 +1104,8 @@ export const Composer = memo(function Composer({
           />
         )}
         {(atts.length > 0 || files.length > 0) && (
-          <div data-composer-attachments className="flex flex-wrap items-center gap-2 px-0.5 pt-0.5 empty:hidden">
+          // on the card's 6 px padding, so a tile's control radius (8) is concentric with the card's (14)
+          <div data-composer-attachments className="flex flex-wrap items-center gap-2 empty:hidden">
             <AttachmentTiles
               attachments={atts}
               activeId={imageExpanded ? imagePreview?.id : undefined}
@@ -1101,7 +1117,7 @@ export const Composer = memo(function Composer({
           </div>
         )}
         {pastedBlocks.length > 0 && (
-          <div className="flex flex-col gap-1.5 px-0.5 pt-0.5">
+          <div className="flex flex-col gap-1.5">
             <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
               onRemove={(id) => setPastedBlocks((cur) => cur.filter((block) => block.id !== id))}
               onExpand={(id, text) => {

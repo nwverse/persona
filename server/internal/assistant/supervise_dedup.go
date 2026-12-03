@@ -33,6 +33,14 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 		sum := sha256.Sum256([]byte(g.Key))
 		return string(key), hex.EncodeToString(sum[:])
 	}
+	if g.Kind == sigIdle && g.Handoff {
+		// Each handoff wake carries its own event identity independent of the worker's
+		// last transcript or rendered entry, so ordinary idle turns cannot suppress it
+		// and ackSupervisionDedupLocked resolves the exact same key without re-rendering.
+		key, _ := json.Marshal([]string{g.Todo, g.Kind, "handoff", g.Key})
+		sum := sha256.Sum256(key)
+		return string(key), hex.EncodeToString(sum[:])
+	}
 	if g.todoV2Wake() {
 		// Keep the latest round in each to-do, repository, or peer slot. Rendered wording can change on retries.
 		key, _ := json.Marshal(g.id())
@@ -289,7 +297,7 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 			continue
 		}
 		stable := g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
-			g.Kind == sigTodoReady || g.todoV2Wake() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.inboxForwardFailed()
+			g.Kind == sigTodoReady || g.todoV2Wake() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.inboxForwardFailed() || g.Kind == sigIdle && g.Handoff
 		if !stable {
 			// Unmarked legacy deliveries retain their established acknowledgment path.
 			t, ok := s.todoNow(g.Todo)
@@ -340,7 +348,7 @@ func (s *Service) forgetSupervision(ctx context.Context, signals []superviseSign
 	}
 	next := maps.Clone(history)
 	for _, g := range signals {
-		if g.Kind == sigAllStopped || g.externalPRReview() {
+		if g.Kind == sigAllStopped || g.externalPRReview() || (g.Kind == sigIdle && g.Handoff) {
 			key, _ := digestFingerprint(prompts.SuperviseEntry{}, g)
 			if seen, ok := next[key]; ok && seen.Key == g.Key {
 				delete(next, key)
