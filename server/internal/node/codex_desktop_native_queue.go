@@ -153,7 +153,7 @@ func codexQueueCommand(ctx context.Context, cli, home string, args ...string) (*
 
 func codexQueueApp(cli string) string {
 	for dir := filepath.Dir(cli); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-		if strings.HasSuffix(dir, ".app") {
+		if name := filepath.Base(dir); name == "Codex.app" || name == "ChatGPT.app" {
 			return dir
 		}
 	}
@@ -185,17 +185,18 @@ func codexQueueDesktopProcess(pid int, app string) bool {
 	return false
 }
 
-func codexQueueDesktopWriter(ctx context.Context, app string, src codexSource) bool {
-	if runtime.GOOS != "darwin" {
+var codexQueueDesktopWriter = func(ctx context.Context, app string, src codexSource) bool {
+	if !rolloutUUID(src.thread) || !codexWriterLockHeldOS(src) {
 		return false
 	}
 	lock := filepath.Join(src.home, "thread-writer-locks", src.thread+".lock")
-	if _, err := os.Stat(lock); err != nil {
-		return false
+	lsof := "lsof"
+	if runtime.GOOS == "darwin" {
+		lsof = "/usr/sbin/lsof"
 	}
 	probe, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
-	out, _ := exec.CommandContext(probe, "/usr/sbin/lsof", "-nP", "-t", "--", lock).Output()
+	out, _ := exec.CommandContext(probe, lsof, "-nP", "-t", "--", lock).Output()
 	for _, field := range strings.Fields(string(out)) {
 		pid, _ := strconv.Atoi(field)
 		if codexQueueDesktopProcess(pid, app) {
@@ -205,29 +206,39 @@ func codexQueueDesktopWriter(ctx context.Context, app string, src codexSource) b
 	return false
 }
 
+func codexQueueThreadCLI(ctx context.Context, cli string, src codexSource) string {
+	for _, candidate := range bundledCodexCLIs() {
+		if app := codexQueueApp(candidate); app != "" && app != codexQueueApp(cli) && codexQueueDesktopWriter(ctx, app, src) {
+			if _, err := codexQueueHelp(ctx, candidate, src.home); err == nil {
+				return candidate
+			}
+		}
+	}
+	return cli
+}
+
+func codexQueueCanOpen(cli, home string) bool {
+	userHome, err := os.UserHomeDir()
+	return runtime.GOOS == "darwin" && codexQueueApp(cli) != "" && err == nil &&
+		canonicalCodexHome(home, userHome) == canonicalCodexHome(filepath.Join(userHome, ".codex"), userHome)
+}
+
+func (p *codexListPass) desktopQueueAvailable(src codexSource) bool {
+	cli := p.desktopQueueCLI(src.home)
+	return cli != "" && (codexQueueCanOpen(cli, src.home) || codexQueueDesktopWriter(context.Background(), "", src))
+}
+
 // Target the same bundle as the sender CLI even when a second app handles codex:// links.
 var openCodexQueueThread = func(ctx context.Context, cli string, src codexSource) error {
-	app := codexQueueApp(cli)
-	if runtime.GOOS != "darwin" || app == "" {
-		// A PATH CLI has no known bundle owner. Its queue targets CODEX_HOME directly.
-		return nil
-	}
 	// A loaded thread already has an owner to drain the queue. Only open a window
 	// when necessary, so a phone send to another loaded chat leaves the Mac's focus alone.
-	if codexQueueDesktopWriter(ctx, app, src) {
+	if codexQueueLegacyOwner(ctx, "", src) {
 		return nil
 	}
-	userHome, err := os.UserHomeDir()
-	if err != nil {
-		return err
+	if !codexQueueCanOpen(cli, src.home) {
+		return errors.New("no desktop owner for this Codex thread")
 	}
-	defaultHome := filepath.Join(userHome, ".codex")
-	if src.home != defaultHome && src.home != realPath(defaultHome) {
-		// A bundle launch cannot select another profile in an already running app. Persist there without
-		// opening the default profile's window; the actual owner will drain this home's queue.
-		return nil
-	}
-	return exec.CommandContext(ctx, "/usr/bin/open", "-a", app, "codex://threads/"+src.thread).Run()
+	return exec.CommandContext(ctx, "/usr/bin/open", "-a", codexQueueApp(cli), "codex://threads/"+src.thread).Run()
 }
 
 func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSource, input []map[string]any) (deliveryErr error) {
@@ -250,9 +261,10 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 		id = newUUID()
 		ctx = context.WithValue(ctx, sendTraceKey{}, id)
 	}
+	cli = codexQueueThreadCLI(ctx, cli, src)
 	s, err := startCodexStdio(ctx, cli, src.home, os.TempDir())
 	if err != nil {
-		return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err)
+		return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err, false)
 	}
 	defer s.close()
 
@@ -262,7 +274,7 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 	if err != nil {
 		// Listing is read-only: no message was submitted even if its response was lost.
 		s.close()
-		return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err)
+		return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err, false)
 	}
 	if err := openCodexQueueThread(ctx, cli, src); err != nil && !pending {
 		return refusal("codex_read_only", fmt.Sprintf("Could not open the conversation in the Codex app: %v", err), nil)
@@ -283,7 +295,7 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 		if errors.As(err, &rejected) {
 			if rejected.Code == -32601 { // Method missing is a confirmed non-delivery, safe to fall back.
 				s.close()
-				return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err)
+				return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err, true)
 			}
 			return refusal("codex_read_only", err.Error(), nil)
 		}
@@ -297,7 +309,12 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 	return nil
 }
 
-func (n *Node) fallbackCodexDesktopQueue(ctx context.Context, cli string, src codexSource, input []map[string]any, nativeErr error) error {
+func (n *Node) fallbackCodexDesktopQueue(ctx context.Context, cli string, src codexSource, input []map[string]any, nativeErr error, opened bool) error {
+	if !opened {
+		if err := openCodexQueueThread(ctx, cli, src); err != nil {
+			return refusal("codex_read_only", err.Error(), nil)
+		}
+	}
 	err := n.enqueueCodexDesktopCLI(ctx, cli, src, input)
 	if err == nil {
 		return nil
@@ -420,6 +437,9 @@ func codexQueueReceipt(output, thread, clientID string) bool {
 			r = ack.Result.QueuedSubmission
 		}
 		return r.ID != "" && (r.Thread == "" || r.Thread == thread) && (clientID == "" || r.ClientID == clientID)
+	}
+	if clientID != "" {
+		return false
 	}
 	switch strings.ToLower(output) {
 	case "queued", "message queued", "message queued.":
