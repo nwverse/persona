@@ -37,6 +37,13 @@ object SpatialTokens {
     val MetaFontSize = 14.sp
     val SubTitleFontSize = 18.sp
     val TitleFontSize = 22.sp
+
+    /** Width, height and depth of the 3D voice orb's `SpatialView` stage inside the volume window. */
+    val OrbStage = 200.dp
+
+    /** Flat voice orb shown when the 3D scene cannot load, and its microphone glyph. */
+    val OrbFallbackSize = 72.dp
+    val OrbFallbackIcon = 32.dp
 }
 
 fun Modifier.spatialHitTarget(): Modifier =

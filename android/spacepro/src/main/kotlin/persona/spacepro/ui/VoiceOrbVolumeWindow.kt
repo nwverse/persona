@@ -14,25 +14,36 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.pico.spatial.core.ecs.resource.ResourceLoadingException
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Icon
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.foundation.content.SpatialView
+import com.pico.spatial.ui.foundation.layout.requiredDepth
 import persona.spacepro.R
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.voice.VoiceOrbState
+import persona.spacepro.voice.VoiceOrbVisuals
 
 /**
  * Volumetric Spatial Voice Orb container (`Form.Volumetric`, `persona_voice_orb_window`).
  * Provides a compact floating voice-command orb and quick 1-tap hands-free prompts linked to Persona Assistant.
+ * The orb is a 3D scene ([VoiceOrbScene]) whose look per state comes from [VoiceOrbVisuals]; when the engine cannot
+ * load it the window shows the flat orb instead of an empty stage.
  */
 @Composable
 fun VoiceOrbVolumeWindow(
@@ -61,23 +72,7 @@ fun VoiceOrbVolumeWindow(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(72.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (state.voiceListening) SpatialAccents.AttentionAmberContainer
-                        else SpatialAccents.UserBubbleSurface,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_spacepro_voice),
-                    contentDescription = stringResource(R.string.spacepro_voice_orb_title),
-                    modifier = Modifier.size(32.dp),
-                    tint = if (state.voiceListening) SpatialAccents.AttentionAmber else PicoTheme.colorScheme.labelPrimary,
-                )
-            }
+            VoiceOrb3D(orb = state.voiceOrb)
 
             Text(
                 text = stringResource(R.string.spacepro_voice_orb_title),
@@ -147,5 +142,57 @@ fun VoiceOrbVolumeWindow(
                 }
             }
         }
+    }
+}
+
+/** The 3D orb: built once in `initial`, restyled in `update` only when the state's visual changes. */
+@Composable
+private fun VoiceOrb3D(orb: VoiceOrbState, modifier: Modifier = Modifier) {
+    val visual = remember(orb) { VoiceOrbVisuals.of(orb) }
+    val scene = remember { VoiceOrbScene() }
+    var sceneFailed by remember { mutableStateOf(false) }
+    DisposableEffect(scene) {
+        onDispose { scene.close() }
+    }
+    if (sceneFailed) {
+        VoiceOrbFlatFallback(listening = orb.isListening, modifier = modifier)
+        return
+    }
+    val description = stringResource(R.string.spacepro_voice_orb_title)
+    SpatialView(
+        modifier = modifier
+            .size(SpatialTokens.OrbStage)
+            .requiredDepth(SpatialTokens.OrbStage)
+            .semantics { contentDescription = description },
+        update = { _, _ -> if (!sceneFailed) scene.apply(visual) },
+        initial = { content, _ ->
+            try {
+                content.addEntity(scene.create(visual))
+            } catch (e: ResourceLoadingException) {
+                sceneFailed = true
+            }
+        },
+    )
+}
+
+/** The flat orb from Phase 1, kept for when the 3D scene cannot load. */
+@Composable
+private fun VoiceOrbFlatFallback(listening: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .size(SpatialTokens.OrbFallbackSize)
+            .clip(CircleShape)
+            .background(
+                if (listening) SpatialAccents.AttentionAmberContainer
+                else SpatialAccents.UserBubbleSurface,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_spacepro_voice),
+            contentDescription = stringResource(R.string.spacepro_voice_orb_title),
+            modifier = Modifier.size(SpatialTokens.OrbFallbackIcon),
+            tint = if (listening) SpatialAccents.AttentionAmber else PicoTheme.colorScheme.labelPrimary,
+        )
     }
 }
