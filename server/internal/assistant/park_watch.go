@@ -148,21 +148,31 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		ask.Machine = s.conversationMachine(ctx, ask.Session, "")
 	}
 	s.loadAskLater(ctx)
+	// Finding a pending card and raising a new one is one step: two asks of the same command never raise two cards.
+	s.parkWatchAsking.Lock()
+	defer s.parkWatchAsking.Unlock()
 	s.questions.mu.Lock()
-	pending := ""
+	pending, own := "", false
 	for id, q := range s.questions.m {
 		if !q.later || q.ix.ToolName != "park_watch" || !time.Now().Before(q.ix.ExpiresAt) {
 			continue
 		}
 		var other parkWatchPermission
 		if json.Unmarshal(q.ix.ToolInput, &other) == nil && other.Machine == w.Machine && other.Command == w.Command {
-			pending = id
-			break
+			mine := q.ix.SessionID == ask.Session && q.ix.MachineID == ask.Machine
+			if pending == "" || mine {
+				pending, own = id, mine
+			}
 		}
 	}
 	s.questions.mu.Unlock()
 	if pending != "" {
-		return parkWatchPendingError(pending)
+		if !own {
+			// Another task or conversation asked for the same command on the same computer: wait on its card, which only
+			// its asker may withdraw.
+			return fmt.Errorf("watch pending approval %s, asked for the same command on this computer elsewhere; not parked; retry after it is approved", pending)
+		}
+		return parkWatchPendingError(pending, ask.Agent)
 	}
 	scope := parkWatchScopeOwner
 	if parkWatchReviewable(w.Command) {
@@ -183,7 +193,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		// No reviewer exists apart from the conversation that asked: the owner decides, as before reviewers.
 		input.WhyOwner = whyPriority
 		ix.MachineID, ix.SessionID, ix.DecisionClass = ask.Machine, ask.Session, proto.DecisionDirection
-		ix.Summary = s.parkWatchSummary(ctx, ask, w, parkWatchScopeOwner)
+		ix.Summary = s.parkWatchSummary(ctx, ask, w, "")
 	default:
 		return errors.New("watch approval has no reachable supervisor; not parked")
 	}
@@ -195,10 +205,15 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		return fmt.Errorf("watch approval could not be published; not parked: %w", err)
 	}
 	s.logf("watch approval %s: asked by %s on computer %s, reviewer %q, scope %s", id, short(ask.Session), ix.MachineID, reviewer, input.Scope)
-	return parkWatchPendingError(id)
+	return parkWatchPendingError(id, ask.Agent)
 }
 
-func parkWatchPendingError(id string) error {
+// parkWatchPendingError says the watch waits on card id. A supervising conversation may withdraw its own card; an
+// Agent's card is its supervisor's to decline, as the Agent has no withdraw tool.
+func parkWatchPendingError(id string, agent bool) error {
+	if agent {
+		return fmt.Errorf("watch pending approval %s by your supervisor; not parked; retry after approval", id)
+	}
 	return fmt.Errorf("watch pending approval %s; not parked; retry after approval, or withdraw it with ask_user_withdraw (interaction_id %s) if it is no longer needed", id, id)
 }
 

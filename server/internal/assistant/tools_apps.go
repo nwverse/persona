@@ -631,13 +631,13 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		return "", errors.New("allow is required for a permission or plan card: true allows the tool (approves the plan), false denies it")
 	}
 	if *allow {
-		// A watch command's own scope (parkWatchReviewable) already says whether it is the reviewer's to allow: the
-		// task's words on its card (a reply it waits for) are not an action the command takes.
-		reviewedWatch := false
-		if in, ok := parkWatchReviewInput(ix); ok {
-			reviewedWatch = in.Scope == parkWatchScopeReviewer
+		// A watch command is checked by what it runs: the task's own words on its card (a reply it waits for) are not an
+		// action the command takes.
+		checked := ix
+		if _, ok := parkWatchReviewInput(ix); ok {
+			checked.Summary = ""
 		}
-		if why := userApproval(ix); why != "" && !reviewedWatch && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
+		if why := userApproval(checked); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
 			if todo == "" {
 				return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (interaction_id %s), with your recommendation", ix.ID, why, ix.ID)
 			}

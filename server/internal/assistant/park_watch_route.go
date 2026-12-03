@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -54,8 +55,22 @@ func (s *Service) reviewerMachine(ctx context.Context, id string) string {
 }
 
 // parkWatchReviewVerbs mark a query; parkWatchWriteVerbs mark a command that changes something. A reviewable command
-// names a query and nothing that changes anything.
+// names a query and nothing that changes anything. parkWatchUnreviewable are programs that run other code or change
+// local files whatever their arguments say; parkWatchWriteFlags name an option that writes, runs or sends something.
 var (
+	parkWatchUnreviewable = map[string]bool{"sh": true, "bash": true, "zsh": true, "fish": true, "dash": true, "ksh": true,
+		"csh": true, "tcsh": true, "pwsh": true, "powershell": true, "cmd": true, "python": true, "python2": true,
+		"python3": true, "node": true, "nodejs": true, "deno": true, "bun": true, "ruby": true, "perl": true, "php": true,
+		"lua": true, "tclsh": true, "osascript": true, "env": true, "xargs": true, "find": true, "awk": true, "gawk": true,
+		"sed": true, "tee": true, "touch": true, "mkdir": true, "rmdir": true, "cp": true, "mv": true, "ln": true,
+		"dd": true, "truncate": true, "install": true, "make": true, "npm": true, "npx": true, "pnpm": true, "yarn": true,
+		"pip": true, "pip3": true, "uv": true, "go": true, "cargo": true, "docker": true, "podman": true, "ssh": true,
+		"scp": true, "rsync": true, "nohup": true, "nice": true, "timeout": true, "watch": true, "time": true,
+		"sudo": true, "doas": true, "su": true, "eval": true, "exec": true, "source": true, "open": true, "xdg-open": true}
+	parkWatchWriteFlagPrefixes = []string{"out", "exec", "write", "upload", "delete", "save", "dest", "script", "eval", "hook"}
+	parkWatchWriteFlagWords    = map[string]bool{"file": true, "data": true, "form": true, "post": true, "put": true,
+		"request": true, "method": true, "command": true, "cmd": true, "run": true, "config": true, "editor": true}
+
 	parkWatchReviewVerbs = map[string]bool{"get": true, "list": true, "status": true, "view": true, "show": true,
 		"describe": true, "info": true, "inspect": true, "checks": true, "ls": true, "search": true, "query": true,
 		"log": true, "logs": true, "diff": true, "cat": true}
@@ -79,16 +94,40 @@ func parkWatchReviewable(command string) bool {
 		return false
 	}
 	stages, problem := parkWatchWords(command)
-	if problem != "" || len(stages) != 1 || len(stages[0]) < 2 {
+	if problem != "" || len(stages) != 1 || len(stages[0]) < 2 || parkWatchUnreviewable[strings.ToLower(path.Base(stages[0][0]))] {
 		return false
 	}
-	read := false
+	read, positional := false, 0
 	for _, word := range stages[0][1:] {
-		verb := strings.ToLower(strings.SplitN(strings.TrimLeft(word, "-"), "=", 2)[0])
-		if parkWatchWriteVerbs[verb] {
+		// Every argument is one plain word: a quoted program or a spaced value is not a query's argument.
+		if !parkWatchMatch(`[a-zA-Z0-9_./:@%+~=,-]+`, word) {
 			return false
 		}
-		read = read || parkWatchReviewVerbs[verb]
+		name := strings.ToLower(strings.SplitN(strings.TrimLeft(word, "-"), "=", 2)[0])
+		if strings.HasPrefix(word, "-") {
+			for _, w := range parkWatchWriteFlagPrefixes {
+				if strings.HasPrefix(name, w) {
+					return false
+				}
+			}
+			for _, w := range strings.Split(name, "-") {
+				if parkWatchWriteFlagWords[w] {
+					return false
+				}
+			}
+			if name == "o" || name == "x" || name == "d" || name == "f" || name == "e" || name == "c" {
+				return false // short forms of output, request, data, file, exec and command options
+			}
+			continue
+		}
+		if parkWatchWriteVerbs[name] {
+			return false
+		}
+		positional++
+		// The query verb names the operation: the program's first or second word (`tool get`, `tool jobs get`).
+		if positional <= 2 && parkWatchReviewVerbs[name] {
+			read = true
+		}
 	}
 	return read
 }

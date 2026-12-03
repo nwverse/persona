@@ -101,15 +101,16 @@ func TestParkWatchReadOnlyQueryIsReviewedByTheSupervisorFirst(t *testing.T) {
 	e, st := parkWatchRouteEnv(t)
 	ctx := t.Context()
 	const command = "custom-cli jobs get 42"
-	if _, err := e.s.parkAgentWatch(ctx, e.todo, "mac", "worker-1", agentWatch(command), "Waiting for CI", time.Now()); err == nil || !strings.Contains(err.Error(), "pending approval") {
-		t.Fatalf("unapproved watch: %v", err)
+	if _, err := e.s.parkAgentWatch(ctx, e.todo, "mac", "worker-1", agentWatch(command), "Waiting for CI", time.Now()); err == nil ||
+		!strings.Contains(err.Error(), "pending approval") || strings.Contains(err.Error(), "ask_user_withdraw") {
+		t.Fatalf("unapproved watch (an Agent has no withdraw tool): %v", err)
 	}
 	ix := pendingWatchCard(t, e)
 	if ix.SessionID != "worker-1" || ix.MachineID != "mac" || ix.DecisionClass.Valid() || questionOwnerSource(ix) != "" {
 		t.Fatalf("card raised as the owner's, or not as the asker's: %+v", ix)
 	}
 	waitFor(t, "the supervisor reviews the watch", func() bool { return hasRelayFrom(e.s, "lead1", "park_watch_approval", "interaction_id="+ix.ID) })
-	if _, err := e.s.parkAgentWatch(ctx, e.todo, "mac", "worker-2", agentWatch(command), "Waiting for CI", time.Now()); err == nil || !strings.Contains(err.Error(), ix.ID) {
+	if _, err := e.s.parkAgentWatch(ctx, e.todo, "mac", "worker-2", agentWatch(command), "Waiting for CI", time.Now()); err == nil || !strings.Contains(err.Error(), ix.ID) || strings.Contains(err.Error(), "withdraw") {
 		t.Fatalf("the same command on the same computer did not wait on the card already up: %v", err)
 	}
 	if e.pushesOf(ix.ID) != 0 || !e.lastShown(ix.ID).Delegating {
@@ -218,8 +219,8 @@ func TestParkWatchAskerWithdrawsItsOwnCard(t *testing.T) {
 	ev["kind"] = "watch"
 	delete(ev, "url")
 	ev["watch"] = map[string]any{"machine": "mac", "command": "custom-cli jobs get 9", "trigger": "changed", "interval_s": 60, "timeout_s": 10}
-	if _, err := runJSON(t, e.s, "lead1", "task_review", a); err == nil {
-		t.Fatal("unapproved watch parked")
+	if _, err := runJSON(t, e.s, "lead1", "task_review", a); err == nil || !strings.Contains(err.Error(), "ask_user_withdraw") {
+		t.Fatalf("unapproved watch does not say how to withdraw it: %v", err)
 	}
 	ix := pendingWatchCard(t, e)
 	if _, err := runJSON(t, e.s, "conv1", "ask_user_withdraw", map[string]any{"interaction_id": ix.ID}); err == nil {
@@ -285,7 +286,31 @@ func TestParkWatchWithoutAnyReviewerKeepsTheOwnerCard(t *testing.T) {
 	if ix.SessionID != "side-conv" || ix.DecisionClass != proto.DecisionDirection || questionOwnerSource(ix) == "" {
 		t.Fatalf("owner card = %+v", ix)
 	}
+	if !strings.Contains(ix.Summary, "custom-cli jobs get 3") || ix.Summary != e.s.parkWatchSummary(t.Context(),
+		parkWatchAsk{Todo: e.todo}, &parkWatch{Machine: "mac", Command: "custom-cli jobs get 3"}, "") {
+		t.Fatalf("owner card says a reviewer checks it first:\n%s", ix.Summary)
+	}
 	if _, reviewed := parkWatchReviewInput(ix); reviewed {
 		t.Fatal("an owner card was taken for a reviewed one")
+	}
+}
+
+// Only a plain query is the reviewer's: a program that runs other code or writes files, a quoted program, an option
+// that writes or sends, or a query word that is not the operation keeps the command the owner's.
+func TestParkWatchReviewableIsOnlyAPlainQuery(t *testing.T) {
+	for _, command := range []string{"custom-cli jobs get 42", "custom-cli status", "custom-cli jobs list --owner me --format json",
+		"gh pr checks 42 --repo example/project", "kubectl get pods -n app"} {
+		if !parkWatchReviewable(command) {
+			t.Errorf("%q is a read-only query", command)
+		}
+	}
+	for _, command := range []string{"touch status", "mkdir logs", `python3 -c "import os; os.system('x')" status`,
+		"git diff --output=README.md", "find . -name logs -execdir touch x +", "custom-cli jobs list | head -n 5",
+		"custom-cli jobs get 42 --log-file out.txt", "custom-cli jobs get 42 -o out.txt", "custom-cli deploy status",
+		"custom-cli some thing status", "env custom-cli status", "curl -q -s https://example.org/status",
+		"custom-cli jobs get 42 --data x", "custom-cli jobs delete 42"} {
+		if parkWatchReviewable(command) {
+			t.Errorf("%q must stay the owner's", command)
+		}
 	}
 }
