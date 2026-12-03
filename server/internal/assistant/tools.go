@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -913,7 +914,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Worktree          struct {
 				Branch string `json:"branch"`
 			} `json:"worktree"`
-			Ultracode bool `json:"ultracode"`
+			Ultracode bool   `json:"ultracode"`
+			AgyMode   string `json:"agy_mode"`
 			// Attachments: the user's pictures and files, by their paths on this conversation's computer (#2437).
 			Attachments []string `json:"attachments"`
 			// SecretEnv: environment variables the Agent gets from secret providers, by reference, after the user
@@ -931,6 +933,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if a.PermissionMode = strings.TrimSpace(a.PermissionMode); a.PermissionMode != "" && !slices.Contains(proto.PermissionModes, a.PermissionMode) {
 			return "", fmt.Errorf("invalid permission_mode %q; no agent was started", a.PermissionMode)
+		}
+		if a.AgyMode = strings.TrimSpace(a.AgyMode); !agentprompt.ValidAgyMode(a.AgyMode) {
+			return "", fmt.Errorf("invalid agy_mode %q; must be empty, %q, %q or %q; no agent was started", a.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+		}
+		if a.AgyMode != "" {
+			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == OriginInbox {
+				return "", fmt.Errorf("agy_mode is not allowed in %s conversations; no agent was started", agyRestrictionLabel(orig, guest))
+			}
 		}
 		if a.Host = strings.TrimSpace(a.Host); checkStartHostName(a.Host) != nil {
 			return "", fmt.Errorf("%w; no agent was started", checkStartHostName(a.Host))
@@ -1125,6 +1135,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			where += " · ultracode"
 		}
+		if a.AgyMode != "" && fit.agent == agentprompt.Antigravity {
+			where += " · agy_mode=" + a.AgyMode
+		}
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
 			return "", err
 		} else if !ok {
@@ -1195,6 +1208,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.applyOmpStartDefaults(sctx, am, own, fit, params); err != nil {
 			return "", err
 		}
+		prompt = agentprompt.ApplyAgyMode(fit.agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.agent, prompt)
 		}

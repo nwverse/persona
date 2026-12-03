@@ -867,7 +867,11 @@ func (s *Service) snapshotPlans(ctx context.Context, loc *time.Location, now tim
 			if len(sp.Titles) == 3 {
 				break
 			}
-			sp.Titles = append(sp.Titles, clip(oneLine(t.Title), 30))
+			title := clip(oneLine(t.Title), 30)
+			if t.AgyMode != nil && *t.AgyMode != "" {
+				title += " [agy:" + *t.AgyMode + "]"
+			}
+			sp.Titles = append(sp.Titles, title)
 		}
 		out = append(out, sp)
 	}
