@@ -1061,7 +1061,7 @@ func TestNotifyJudgmentRefusesWhatTheHubRefuses(t *testing.T) {
 		{"task_review for a task nobody supervises here", behaviourCall{Tool: "task_review", Args: map[string]any{"todo_id": "zz", "verdict": "accepted"}}, "no task"},
 		{"task_review with an unknown verdict", behaviourCall{Tool: "task_review", Args: map[string]any{"todo_id": "t", "verdict": "maybe"}}, "verdict must be"},
 		{"ask_user repeating a question text", behaviourCall{Tool: "ask_user", Args: map[string]any{"decision_scope": "owner", "why_owner": "priority",
-			"questions": []any{two("Which?"), two(" Which? ")}}}, "same text|duplicate_question"},
+			"questions": []any{two("Which?"), two(" Which? ")}}}, "same text|题干完全一样|duplicate_question"},
 		{"ask_user with a reversible default on a personal action", behaviourCall{Tool: "ask_user", Args: map[string]any{"decision_scope": "owner", "owner_action": "login",
 			"deadline": "2h", "reversible": true, "questions": []any{two("Which?")}}}, "cannot take a default"},
 	} {
