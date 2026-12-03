@@ -49,7 +49,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Icon
-import com.pico.spatial.ui.design.IconButton
 import com.pico.spatial.ui.design.LinearProgressIndicator
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
@@ -142,7 +141,7 @@ fun HubParityWebPane(
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             if (canGoBack) {
-                IconButton(
+                SpatialSecondaryIconButton(
                     onClick = { webViewRef?.goBack() },
                     modifier = Modifier.spatialCompactHitTarget(),
                 ) {
@@ -168,7 +167,7 @@ fun HubParityWebPane(
                 color = SpatialAccents.WorkingGreen,
                 size = 8.dp,
             )
-            IconButton(
+            SpatialSecondaryIconButton(
                 onClick = { reloadNonce++ },
                 modifier = Modifier.spatialCompactHitTarget(),
             ) {

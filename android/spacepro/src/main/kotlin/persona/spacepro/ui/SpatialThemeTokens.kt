@@ -49,6 +49,8 @@ import com.pico.spatial.ui.design.defaultColorScheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.design.Icon
+import com.pico.spatial.ui.design.IconButton
+import com.pico.spatial.ui.design.IconButtonDefaults
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.platform.HandController
 import com.pico.spatial.ui.platform.HandControllerHapticType
@@ -194,6 +196,23 @@ internal fun Modifier.spatialControlFocus(radius: Dp = SpatialTokens.ControlRadi
     var focused by remember { mutableStateOf(false) }
     return onFocusChanged { focused = it.isFocused }
         .then(if (focused) Modifier.border(2.dp, SpatialAccents.FocusInk, RoundedCornerShape(radius)) else Modifier)
+}
+
+@Composable
+internal fun SpatialSecondaryIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier,
+    content: @Composable () -> Unit,
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = modifier.spatialControlFocus(SpatialTokens.PillRadius),
+        colors = IconButtonDefaults.iconButtonColors(
+            containerColor = SpatialAccents.ReadingInset,
+            contentColor = PicoTheme.colorScheme.labelPrimary,
+        ),
+        content = content,
+    )
 }
 
 @Composable

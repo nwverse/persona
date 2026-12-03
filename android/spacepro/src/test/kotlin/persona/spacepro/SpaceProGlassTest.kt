@@ -46,5 +46,14 @@ class SpaceProGlassTest {
         }
     }
 
+    @Test
+    fun secondaryNavigationAndStopRemainLegibleOnTheLightButton() {
+        val button = SpatialAccents.ReadingInset
+        assertTrue(button.luminance() > .85f)
+        assertTrue(contrast(button, spatialWindowColors.labelPrimary) >= 7f)
+        assertTrue(contrast(button, SpatialAccents.DangerRed) >= 4.5f)
+        assertTrue(contrast(button, SpatialAccents.FocusInk) >= 3f)
+    }
+
     private fun contrast(surface: Color, ink: Color) = (surface.luminance() + .05f) / (ink.luminance() + .05f)
 }

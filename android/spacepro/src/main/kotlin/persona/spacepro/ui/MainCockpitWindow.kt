@@ -52,7 +52,6 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Divider
 import com.pico.spatial.ui.design.Icon
-import com.pico.spatial.ui.design.IconButton
 import com.pico.spatial.ui.design.LocalContentColor
 import com.pico.spatial.ui.design.NumberBadge
 import com.pico.spatial.ui.design.PicoTheme
@@ -505,7 +504,7 @@ private fun CockpitContextPane(
                                 if (machinePending > 0) {
                                     CountPill(count = machinePending, accent = SpatialAccents.AttentionAmber)
                                 }
-                                IconButton(
+                                SpatialSecondaryIconButton(
                                     onClick = { onOpenRemoteScreen(machine) },
                                     modifier = Modifier.spatialCompactHitTarget(),
                                 ) {
@@ -703,7 +702,7 @@ private fun CockpitTitleBar(
         leadingActions = when (activeSlot) {
             MainContentSlot.Settings -> {
                 {
-                    IconButton(onClick = onCloseSettings, modifier = Modifier.spatialIconTarget()) {
+                    SpatialSecondaryIconButton(onClick = onCloseSettings, modifier = Modifier.spatialIconTarget()) {
                         Icon(
                             painter = painterResource(R.drawable.ic_spacepro_close),
                             contentDescription = stringResource(R.string.spacepro_close),
@@ -714,7 +713,7 @@ private fun CockpitTitleBar(
             }
             MainContentSlot.WebParity -> {
                 {
-                    IconButton(onClick = onCloseWebDestination, modifier = Modifier.spatialIconTarget()) {
+                    SpatialSecondaryIconButton(onClick = onCloseWebDestination, modifier = Modifier.spatialIconTarget()) {
                         Icon(
                             painter = painterResource(R.drawable.ic_spacepro_back),
                             contentDescription = stringResource(R.string.spacepro_web_back),
@@ -760,7 +759,7 @@ private fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
             modifier = Modifier.weight(1f),
             maxLines = 2,
         )
-        IconButton(onClick = onDismiss, modifier = Modifier.spatialIconTarget()) {
+        SpatialSecondaryIconButton(onClick = onDismiss, modifier = Modifier.spatialIconTarget()) {
             Icon(
                 painter = painterResource(R.drawable.ic_spacepro_close),
                 contentDescription = stringResource(R.string.spacepro_close),

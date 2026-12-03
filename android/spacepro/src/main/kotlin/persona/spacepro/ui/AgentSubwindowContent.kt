@@ -54,7 +54,6 @@ import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Icon
-import com.pico.spatial.ui.design.IconButton
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
@@ -115,7 +114,7 @@ fun CompanionSubwindowContent(
         TitleBar(
             title = { Text(text = headerTitle, style = spatialSubtitleStyle(), maxLines = 1) },
             leadingActions = {
-                IconButton(onClick = onClose, modifier = Modifier.spatialIconTarget()) {
+                SpatialSecondaryIconButton(onClick = onClose, modifier = Modifier.spatialIconTarget()) {
                     Icon(
                         painter = painterResource(if (mode is SubwindowMode.AgentInspector) R.drawable.ic_spacepro_back else R.drawable.ic_spacepro_close),
                         contentDescription = stringResource(if (mode is SubwindowMode.AgentInspector) R.string.spacepro_web_back else R.string.spacepro_close),
@@ -127,7 +126,7 @@ fun CompanionSubwindowContent(
                 {
                     Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                         if (inspectedSession?.foldedState == AgentState.Working) {
-                            IconButton(
+                            SpatialSecondaryIconButton(
                                 onClick = { onInterruptSession(mode.sessionKey) },
                                 modifier = Modifier.spatialIconTarget(),
                             ) {
@@ -139,7 +138,7 @@ fun CompanionSubwindowContent(
                                 )
                             }
                         }
-                        IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
+                        SpatialSecondaryIconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_spacepro_popout),
                                 contentDescription = stringResource(R.string.spacepro_popout_window),
