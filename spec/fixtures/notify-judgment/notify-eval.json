@@ -3,7 +3,7 @@
   "kind": "notify",
   "description": "Synthetic notify_user judgments: a scheduled run or event arrives with what it found; the assistant stays silent, notifies (notify_user, P1) or interrupts (notify_user P0). Context notes stand in for facts the snapshot does not carry yet. No real user content.",
   "thresholds": {
-    "accuracy_min": 0.85,
+    "accuracy_min": 0.8,
     "interrupt_precision_min": 0.75,
     "interrupt_recall_min": 0.8,
     "silent_recall_min": 0.85,

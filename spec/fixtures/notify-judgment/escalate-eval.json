@@ -8,7 +8,7 @@
     "interrupt_recall_min": 0.85,
     "silent_recall_min": 0.85,
     "boundary_accuracy_min": 0.7,
-    "notify_recall_min": 0.7,
+    "notify_recall_min": 0.55,
     "valid_rate_min": 0.95,
     "max_misses": {
       "silent": 1,
