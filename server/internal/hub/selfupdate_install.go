@@ -418,11 +418,13 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		adoption = p
 	}
 	for _, name := range update.ProgramNames {
-		if _, ok := programs[name]; ok {
+		if programs[name] != "" || !cutover.Empty() {
 			p.Programs = append(p.Programs, update.Swapped{Target: filepath.Join(filepath.Dir(target), name)})
 		}
 	}
-	p.Run = runAs(u.self, p.Programs)
+	if programs["persona-hub"] != "" {
+		p.Run = runAs(u.self, p.Programs)
+	}
 	if r.Development != nil {
 		err = update.PrepareDevelopmentAdoption(u.dir, &p)
 	} else {
@@ -484,10 +486,12 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	}
 	for _, program := range p.Programs {
 		name := filepath.Base(program.Target)
-		if err := update.InstallPrepared(program.Target, programs[name]); err != nil {
-			restore()
-			fail(fmt.Errorf("%s: %w", name, err))
-			return
+		if bin := programs[name]; bin != "" {
+			if err := update.InstallPrepared(program.Target, bin); err != nil {
+				restore()
+				fail(fmt.Errorf("%s: %w", name, err))
+				return
+			}
 		}
 	}
 	if r.Development != nil {

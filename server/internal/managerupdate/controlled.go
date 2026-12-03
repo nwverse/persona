@@ -146,11 +146,24 @@ func AdmitManagerStartup(ctx context.Context, dir string, build update.Build, ur
 		return false, err
 	}
 	targets := func(part string) (backup.Target, error) { return backup.ControlledTarget(part, url) }
+	_, _, previous := status.Intent().RecoveryMaterial()
+	if len(previous) != 1 {
+		return false, state.ManagerRecoveryError()
+	}
+	target := status.Intent().ManagerPreviousTarget()
+	if target == "" {
+		if privateManagerCandidate(dir, status.Intent()) {
+			// Older package intents omitted the installed launcher's path. Its supervisor can safely roll back.
+			return false, state.ManagerRecoveryError()
+		}
+		target = status.Intent().ManagerProgramPath()
+	}
+	programs := []update.Swapped{{Target: target, Prev: previous[0]}}
 	// The cutover belongs to the candidate process, beyond the request and Hub connection that authorized the
 	// package. Its supervisor can still stop it and claim rollback before it acquires may_commit.
 	ctx, cancel := context.WithTimeout(ctx, controlledStartupWait-upgrade.CutoverStartupReserve)
 	defer cancel()
-	if err := state.ExecuteCutover(ctx, status.AttemptID(), standaloneRegistry(), standaloneCompatibility, targets, archive, nil, nil, nil); err != nil {
+	if err := state.ExecuteCutover(ctx, status.AttemptID(), standaloneRegistry(), standaloneCompatibility, targets, archive, programs, nil, nil, nil); err != nil {
 		return false, fmt.Errorf("standalone Manager cutover: %w", err)
 	}
 	return true, nil
@@ -196,12 +209,13 @@ func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.
 		return cutover, err
 	}
 	from := launcher.Version
-	var previous string
+	var previous update.Swapped
 	if current := s.Current; current != nil {
 		if err := current.check(dir); err != nil {
 			return cutover, err
 		}
-		from, previous = current.Target.Version, current.binary(dir)
+		from = current.Target.Version
+		previous = update.Swapped{Target: current.binary(dir), Prev: current.binary(dir)}
 	} else {
 		exe, replaced, err := installedManagerPreimage(ctx, launcher)
 		if err != nil {
@@ -225,14 +239,18 @@ func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.
 			if err := writeJSON(developmentStatePath(dir), s); err != nil {
 				return cutover, err
 			}
-			previous = s.Current.binary(dir)
+			previous = update.Swapped{Target: s.Current.binary(dir), Prev: s.Current.binary(dir)}
 		} else {
+			installed, err := os.Executable()
+			if err != nil {
+				return cutover, err
+			}
 			preimage, err := os.MkdirTemp(filepath.Dir(candidate.binary(dir)), "previous-")
 			if err != nil {
 				return cutover, err
 			}
-			previous = filepath.Join(preimage, "persona-manager")
-			if err := copyExclusive(exe, previous); err != nil {
+			previous = update.Swapped{Target: installed, Prev: filepath.Join(preimage, "persona-manager")}
+			if err := copyExclusive(exe, previous.Prev); err != nil {
 				return cutover, err
 			}
 			if err := secretkey.SyncDir(filepath.Dir(preimage)); err != nil {

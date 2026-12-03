@@ -129,7 +129,7 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 								}
 							}
 						}
-						if err := state.ExecuteCutover(ctx, status.AttemptID(), referenceManagerRegistry("complete"), referenceManagerCompatibility, targets, archive, nil, atCommit, nil); err != nil {
+						if err := state.ExecuteCutover(ctx, status.AttemptID(), referenceManagerRegistry("complete"), referenceManagerCompatibility, targets, archive, []update.Swapped{{Target: p.Binary, Prev: filepath.Join(txDir(p), "previous")}}, nil, atCommit, nil); err != nil {
 							t.Fatal(err)
 						}
 						loaded = true
@@ -221,7 +221,7 @@ func TestManagerCutoverBindsTheServingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	prior, next := update.Build{Version: "previous", Number: 1}, update.Build{Version: "next", Number: 2, Commit: strings.Repeat("b", 40)}
-	if _, err := beginManagerCutover(dir, plan, next, prior.Version, exe, strings.Repeat("a", 64), exe); err != nil {
+	if _, err := beginManagerCutover(dir, plan, next, prior.Version, exe, strings.Repeat("a", 64), update.Swapped{Target: exe, Prev: exe}); err != nil {
 		t.Fatal(err)
 	}
 	if ack, err := ObserveManagerShutdown(dir, prior, actual); err == nil || ack != nil {
