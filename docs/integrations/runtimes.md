@@ -540,7 +540,7 @@ A runtime that declares `caps.assistant` must:
 OpenCode's companion follows the same dedicated-worker boundary as agy: Assistant conversations use separate ACP process trees, ordinary Agents share a process, and only dedicated worker PIDs are reported. Idle retirement revokes the MCP URL and PID; resume uses `session/resume` and replays acknowledged options. Its plugin path cannot isolate a server process and rejects ambiguous same-directory tool ownership. Its separate instruction channel is advertised only after a pinned version and effective-config startup self-check; prefer advertised ACP systemPrompt append, otherwise use process-local instructions. The plugin always lacks that capability. See `docs/integrations/opencode.md`.
 
 6. **Optional supervision policy channel (`supervisionPolicy: true` → `caps.supervision_policy`)** (#11173): only declare this if the runtime can apply `supervision_instructions` on an authoritative channel separate from user message text, persisting across compaction and isolated per session (never rewriting shared `~/.persona/assistant/AGENTS.md` and never leaking policy into concurrent ordinary chats). The runtime must refuse a policy change while the session is busy with `code: "busy"`, clear its per-session policy when `supervision_instructions` is `""` or the session closes, and fail closed with `code: "assistant_supervision_runtime"` (never sending the prompt) if the policy cannot be applied. Runtimes that do not declare `caps.supervision_policy` never receive `supervision_instructions` and keep the existing refusal boundary for supervision deliveries (`docs/assistant/assistant.md` "Role-scoped supervision instructions (#8251)").
-7. **Optional remote assistant runtime (`caps.remote_agent`, `nwverse/persona#13305`)**: runtimes that back the assistant remotely (cloud APIs or sandboxed extensions without local filesystem access to `memory_dir`) declare `caps.remote_agent: true` alongside `caps.assistant: true`. The node advertises two additional MCP tools (`memory_read` and `memory_write`, implemented in `server/internal/node/assistant_runtime_memory.go`) in `mcp.tools {assistant: true}`, executes them in `mcp.call` scoped to the assistant shared memory directory (`memory_read` returns empty content when the memory directory or note does not exist yet; `memory_write` is refused in `plan` mode; both are refused for guest or non-assistant sessions), instructs the model in `runtime_instructions.md` to read/write shared memory via those tools, and enforces confirm-writes posture on command gates (converting configured write allow rules to confirm, ignoring `larkAlways`, and omitting `AlwaysKeys` even under `bypassPermissions`).
+7. **Optional remote assistant runtime (`remoteAgent: true` → `caps.remote_agent`, `nwverse/persona#13305`)**: runtimes that back the assistant remotely (cloud APIs or sandboxed extensions without local filesystem access to `memory_dir`) declare `caps.remote_agent: true` alongside `caps.assistant: true`. The node advertises two additional MCP tools (`memory_read` and `memory_write`, implemented in `server/internal/node/assistant_runtime_memory.go`) in `mcp.tools {assistant: true}`, executes them in `mcp.call` scoped to the assistant shared memory directory (`memory_read` returns empty content when the memory directory or note does not exist yet; `memory_write` is refused in `plan` mode; both are refused for guest or non-assistant sessions), instructs the model in `runtime_instructions.md` to read/write shared memory via those tools, and enforces confirm-writes posture on command gates (converting configured write allow rules to confirm, ignoring `larkAlways`, and omitting `AlwaysKeys` even under `bypassPermissions`).
 
 The assistant launcher's entry in `launchers` may also carry `assistant_for`: the name of an Agent launcher on the same computer that runs the same agent with the same
 account but can't run the assistant itself (a Paseo provider; the Grok companion's `--assistant-for grok`, `integrations/grok/README.md`). The person setting the runtime up
@@ -777,6 +777,12 @@ opens the new exchange with the resumed step, because a client may already hold 
 cards take their description from `toolSummary`, else `Role`, else `TypeName`, and their prompt from `Subagents`,
 else `Prompt`. Panes read by the node (`server/internal/node/agytranscript.go`) do not map these yet.
 
+The companion may have delivered the foreground reply while agy still holds the ACP prompt open for background work.
+The prompt watchdog checks the loaded worker's background tasks and native subagent summaries. A newly exported
+background report counts as activity even when agy emits no matching ACP notification. The report gives agy time
+to resume the prompt. The next model step still comes from agy. If the prompt stays inactive, the companion replaces
+the worker only when it can do so without stopping other work on that process.
+
 CLI companion sessions and herdr panes show images from exported tool results. Conversation pages carry only image
 references; Persona loads the bytes when an image is shown. It accepts PNG, JPEG, GIF and WebP up to 1,152 KiB from
 the result's inline data or local file. The Desktop companion still omits these images.
@@ -889,7 +895,7 @@ AGY process must also use the proxy for outbound IP traffic. Other runtimes, she
 channels retain their own networking. On systems without this macOS enforcement, an explicit setting returns an error.
 
 To run an additional companion instance alongside the default `agy` companion (for example, a wrapped `agy` executable or separate configuration directory), pass a distinct `--runtime <id>` (default `agy`), and optionally `--launcher <name>` (default `<runtime>`), `--display-name <label>` (default `Antigravity`), `--prefix <prefix>` (default `<runtime>-`), and `--assistant-for <launcher>` to point a non-assistant Agent launcher at this companion in the main-chat picker. Custom runtime IDs keep `agent: "agy"` and do not cause the node's built-in `agy` companion to yield.
-The companion always sends `companion_source`, `companion_hash` and `companion_version` in hello. `--companion-source` / `--source` override the source; otherwise `--parent-stdin` selects `builtin`, and standalone launches select `external`. Media-guard hooks prefer executable Homebrew or PATH Node.js paths outside `/Cellar/`, preserving symlinks across upgrades.
+The companion always sends `companion_source`, `companion_hash` and `companion_version` in hello. `--companion-source` / `--source` override the source; otherwise `--parent-stdin` selects `builtin`, and standalone launches select `external`. When the node carries an embedded `persona-antigravity-runtime` package and supervises companions, an external `agy` companion whose `companion_hash` differs from (or is omitted compared to) the node's built-in package hash does not displace the built-in companion: if `runtime.hello` advertises self-update support for `persona-antigravity-runtime` with a differing hash (installed in the runtime package store without `--no-update`), the node accepts `runtime.hello` in update-only mode (`hub: false`, not registered as the active `agy` runtime) with the package `update` offer and serves `runtime.package` on that connection so the companion can install the node's version and restart onto the matching hash; otherwise (no `package`, `--no-update`, direct checkout launch, or unrelated package) the node refuses registration with `runtime_conflict` so the built-in companion keeps precedence. Media-guard hooks prefer executable Homebrew or PATH Node.js paths outside `/Cellar/`, preserving symlinks across upgrades.
 Models come from authenticated `agy models` discovery and ACP session metadata. The companion discovers the catalog once
 at startup. `models({launcher})` reuses the cache within its five-minute TTL. Discovery runs again on demand after the TTL
 expires or when the picker requests `models({launcher, refresh: true})` (`caps.models` and `launchers.models`, #15253).
@@ -930,15 +936,22 @@ session still receives its own workspace directory, and a fresh `persona-agy-*/n
 node's usage probe. The launch path is released with the worker. Session creation, shared Agent workers, Inbox and
 Guest workers, and launches that cannot safely reserve the stable path use a fresh temporary launch directory.
 
-Before any cold ACP start, or native CLI model discovery, the companion waits for other active turns,
-permissions and native RUNNING conversations in its data directory to settle, polling every 250 ms for at most
-12 seconds. `PERSONA_AGY_COLD_START_GATE_MS` / `coldStartGateMs` overrides the window (0 disables it, maximum
-15 seconds). Concurrent requests to one worker share its startup; stopping cancels the wait without spawning.
-Waiting cold starts do not block each other indefinitely, and the deadline never resets. Existing turn receipt
-and working-state publication continue before execution; structured `agy_cold_start_gate` logs distinguish waiting,
-idle release and timeout. At timeout the start proceeds even if work remains: this reduces agy restart-revival
-collisions but cannot guarantee mutual exclusion. External CLI starts and other companions still require an
-upstream live-process lock. Shared Agent workers retain their existing five-minute idle deadline.
+Before any cold ACP start, or native CLI model discovery, the companion waits for other recently started active turns
+and native RUNNING conversations in its data directory to settle (idle pending permission prompts never block cold
+starts), polling every 250 ms for at most 3 seconds by default (`PERSONA_AGY_COLD_START_GATE_MS` / `coldStartGateMs`
+overrides the window; 0 disables it, maximum 15 seconds). Turns already running longer than the courtesy window do not
+delay new starts, concurrent cold starts coalesce onto one deadline, and after a busy stretch hits the courtesy timeout,
+further cold starts skip the wait until activity goes idle again. Concurrent requests to one worker share its startup
+with caller refcounting; stopping, `rpc.cancel`, or `timeout_ms` expiry aborts only once the last caller leaves without
+spawning, and any undelivered session created during a cancel race window is cancelled, closed without cold-spawning,
+persisted closed, and retired if its shared worker is otherwise idle. Existing turn receipt and working-state publication continue before execution; structured
+`agy_cold_start_gate` logs distinguish waiting, idle release, timeout and `skipped_sustained`. At timeout the start
+proceeds even if work remains: this reduces agy restart-revival collisions but cannot guarantee mutual exclusion.
+External CLI starts and other companions still require an upstream live-process lock. Shared Agent workers retain their
+existing five-minute idle deadline, scale their default cap `PERSONA_AGY_SHARED_MAX` from available system memory
+(1 worker per 2 GiB, clamped to 1–64, fallback 4), fail fast with `agy_pool_full` after `PERSONA_AGY_SHARED_ADMISSION_WAIT_MS`
+(default 5 seconds) when all slots stay busy, and cut over live to an updated `agy` binary (`runtime.binary_update`)
+while active turns finish on their existing workers.
 
 A sign-in with another account while the CLI stays signed in triggers neither of those, and an `agy acp` process keeps
 the account it read at startup and writes it back at every hourly token refresh (#17860). Each native OAuth ACP process
@@ -1067,6 +1080,31 @@ normal page limits to complete native records and serves larger items through th
 scope includes `:full` to invalidate previously cached compact pages. Parsed files are cached by file identity, size
 and nanosecond modification/change times, bounded to 16 files and 64 MiB of source data. Files modified within the
 last second bypass the cache because rapid same-size writes can share a filesystem timestamp tick.
+
+#### Antigravity remote agents
+
+`agy --remote-agent [--project <id or name>]` runs a conversation in a hosted remote project instead of on this
+computer. The companion supports it as a **separate instance**, never inside the local one:
+`companion.mjs --remote-agent [--remote-project <id or name>]` (code: `integrations/antigravity/lib/remote-agent.js`).
+
+- The instance has its own runtime id, launcher, session prefix and agy config directory (`agy-remote`, `agy-remote`,
+  `agyr-`, `~/.gemini/antigravity-cli-remote`, signed in on its own; `--runtime`, `--launcher`, `--prefix` and `--agy-dir`
+  override them, but never with the local companion's `agy` id or launcher, a prefix overlapping `agy-`, or its config
+  directory, since both instances would then list the same conversations under different postures) and declares
+  `remoteAgent: true`.
+  `caps.remote_agent` is per connection and the node latches it on every session the connection lists, so one
+  connection carries one posture: the remote instance gets the remote posture (no `assistant_environment`, no
+  `inbox_policy` or `guest_isolation`, `memory_read` / `memory_write`, writes always confirmed, no always-allow keys)
+  while the local `agy` companion keeps its local one. The instance requires the node's `remote_agent` feature.
+- It starts only when the agy it would run (`--agy-bin`, else `~/.local/bin/agy`, the runtime's default) lists
+  `--remote-agent` in `agy acp --help`, and then runs
+  `agy acp --remote-agent [--project <p>]`; when the flag is missing or the probe cannot run it exits with status 2
+  before it says hello. Up to at least agy 1.5.22 the flag exists only on the interactive top-level command
+  (`agy acp` rejects it, and `agy --remote-agent -p` answers "does not support --print yet"), so on those versions the
+  instance always refuses to start and nothing changes for anyone.
+- Not covered yet: listing and reading remote conversations without a local brain directory, remote-aware file links
+  and media, a project picker, and the node starting the instance itself. `agy --remote-control` (Google's own web
+  console) stays out of scope, and a daemon (`--listen`) can never be a remote agent (daemons never get `remote_agent`).
 
 #### Compatibility probe and live smoke (#16311)
 

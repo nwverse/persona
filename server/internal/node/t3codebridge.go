@@ -40,6 +40,9 @@ import (
 //     ceiling (approval-required), which would refuse sends to threads in the default full-access mode.
 //   - A start with no first message opens a session that waits for one: that message starts the thread, which goes on
 //     under the same session id (t3codebridge_waiting.go).
+//   - A new thread runs with the provider and model the bridge picks from the start's launcher and model and what T3
+//     Code offers, not only its project's default model, which a project may not have (t3codebridge_models.go), and
+//     with the thinking effort and permission mode the start picked, never in a broader mode (t3codebridge_modes.go).
 //   - A message with pictures goes through T3 Code's MCP attachment tools instead, sent with a full-access session the
 //     bridge signs in for that message and revokes after (t3codebridge_pictures.go).
 //
@@ -47,7 +50,7 @@ import (
 //     where T3 Code takes the bridge's answer (t3codebridge_questions.go).
 //
 // What T3 Code does not let the bridge do stays in T3 Code: approvals (its MCP tools cannot answer one), answers in a
-// thread above the bridge's mode ceiling, rewinds, worktree management and mode changes.
+// thread above the bridge's mode ceiling, rewinds, worktree management and changing a running thread's mode or effort.
 
 // t3codeRuntimeID is the runtime id the T3 Code bridge registers with (and its sessions' space kind and host).
 const t3codeRuntimeID = proto.EngineT3Code
@@ -368,6 +371,7 @@ type t3codeBridge struct {
 	threads  map[string]t3codeThreadListed // T3 thread id -> last listed
 	asks     map[string]*t3codeAsk         // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
 	waiting  map[string]*t3codeWaiting     // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
+	efforts  map[string]*t3codeEffort      // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
 	pushed   string                        // last marshalled sessions list
 
 	firstMu sync.Mutex // one first message to a waiting session at a time (t3codebridge_waiting.go)
@@ -378,6 +382,9 @@ type t3codeProject struct {
 	ID            string `json:"id"`
 	Title         string `json:"title"`
 	WorkspaceRoot string `json:"workspaceRoot"`
+	// DefaultModelSelection is the model a thread started in it runs with when its start names none; nil when the
+	// project has none (t3codebridge_models.go).
+	DefaultModelSelection *t3codeModelSelection `json:"defaultModelSelection"`
 }
 
 // t3codeThreadListed is a thread as t3_thread_list answers it (OrchestratorMcpThreadListItem, the fields the bridge
@@ -399,6 +406,8 @@ type t3codeThreadListed struct {
 	// pending is how many approvals and questions the thread waits on (its read's pendingRequestCount), read for live
 	// threads only; nil when not read or from a server that does not count them.
 	pending *int
+	// effort is the thinking effort Persona started the thread with, which T3 Code does not list; "" when not known.
+	effort string
 }
 
 func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *t3codeBridge {
@@ -412,6 +421,7 @@ func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *
 		threads:  map[string]t3codeThreadListed{},
 		asks:     map[string]*t3codeAsk{},
 		waiting:  map[string]*t3codeWaiting{},
+		efforts:  map[string]*t3codeEffort{},
 	}
 }
 
@@ -479,6 +489,9 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 	b.mu.Lock()
 	opened := b.openedLocked()
 	for _, th := range threads {
+		if e := b.efforts[th.ThreadID]; e != nil {
+			th.effort, e.listed = e.level, true
+		}
 		row, sid := mapT3CodeThread(th, projects[th.ProjectID])
 		if sid == "" {
 			continue
@@ -491,6 +504,11 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 		byID[th.ThreadID] = th
 	}
 	out = append(out, b.waitingRowsLocked(threadOf, byID)...)
+	for tid, e := range b.efforts {
+		if _, ok := byID[tid]; !ok && e.listed { // listed once and no more (archived, deleted)
+			delete(b.efforts, tid)
+		}
+	}
 	b.threadOf, b.projects, b.threads = threadOf, projects, byID
 	b.mu.Unlock()
 	if raw, err := json.Marshal(out); err == nil && string(raw) != b.pushed {
@@ -587,6 +605,8 @@ func t3codeAgent(instance string) string {
 		return "opencode"
 	case strings.Contains(s, "gemini"):
 		return "gemini"
+	case strings.Contains(s, "antigravity"):
+		return agyAgent
 	case s == "pi" || strings.HasPrefix(s, "pi-") || strings.HasSuffix(s, "-pi"):
 		return "pi"
 	case strings.Contains(s, "cursor"):
@@ -673,6 +693,9 @@ func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (map[string]any, st
 	}
 	if mode := t3codeMode(th.RuntimeMode, th.InteractionMode); mode != "" {
 		row["permission_mode"] = mode
+	}
+	if th.effort != "" {
+		row["effort"] = th.effort
 	}
 	return row, sid
 }

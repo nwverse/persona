@@ -84,6 +84,9 @@ type assistantProc struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	exited     chan struct{}
+	// exitDone closes once the exit-watcher goroutine finishes post-exit notifications (recordAssistantExitError,
+	// emitDelta, notifySessions), after exited has already closed.
+	exitDone chan struct{}
 	// reaped is set as soon as Wait returns, before the process group is swept and exited closes: the system may give
 	// its pid to another process from then on, so it no longer names this conversation (attributable).
 	reaped atomic.Bool
@@ -131,10 +134,14 @@ type assistantProc struct {
 	// instructions is the digest of the CLAUDE.md / AGENTS.md in cwd when it started (instructionsDigest): the agent
 	// reads them only at start, so once the hub rewrites them (new prompts, assistant.prepare) the next idle message
 	// resumes the conversation in a fresh process (instructionsStale).
-	instructions    string
-	canBypass       bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
-	busy            bool
-	turnInterrupted bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
+	instructions string
+	// noAskSkills and noAsk: the assistant's skills its no-ask rules came from (--allowedTools, assistantTools) and what
+	// those rules were (assistantskills.NoAskKey) when it started: they too are read only at start, so once a granted
+	// skill comes, changes or goes, the next idle message resumes it in a fresh process (instructionsStale).
+	noAskSkills, noAsk string
+	canBypass          bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
+	busy               bool
+	turnInterrupted    bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
 	finalMessage  bool
@@ -726,7 +733,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				onRuntime = runtimeOwned || n.runtimeAssistant(id)
 			}
 		}
-		// A deliberate conversation choice wins. For Claude Code, a stopped/new process follows the manager's current
+		// A deliberate conversation choice wins. For Claude Code and TRAE, a stopped/new process follows the manager's current
 		// default; legacy AppMode/transcript evidence is used only when an older manager supplied no default. Other
 		// agents always keep that legacy precedence, and a live process keeps its mode until a later stopped resume.
 		if st.AppModeExplicit {
@@ -744,7 +751,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if defaultAgent == "" {
 				defaultAgent, _ = n.assistantAgent(ctx, launcherOr(requestedLauncher, "claude"))
 			}
-			if defaultAgent == "claude" {
+			if defaultAgent == "claude" || defaultAgent == traexAgent {
 				mode = requested.DefaultPermissionMode
 			}
 		}
@@ -1013,10 +1020,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", err
 	}
 	if agent == traexAgent {
-		if origin != originInbox || !originKnown {
+		if !traexAssistantOrigin(origin, originKnown) || (!resume && origin != originInbox && !requested.OriginKnown) {
 			return "", errTraexAssistantOrigin
 		}
-		mode = inboxPermissionMode(mode, "", false)
+		mode = traexPermissionMode(origin, mode)
 	}
 	if startTier != "" && agent != "codex" {
 		return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")

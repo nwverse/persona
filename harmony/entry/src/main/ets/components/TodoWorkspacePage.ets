@@ -32,6 +32,10 @@ import { detailLines, rowSummary, TodoWaitDetailModel, TodoWaitInput, TodoWaitLa
 import { TodoStageBar, TodoStagePill } from './TodoStageBar';
 import { TodoDecisionsSection } from './TodoDecisionsSection';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
+import { isChineseLunarLocale, lunarDayCellLabel, lunarFullDateLine, lunarYearHeading, type LunarCellLabel } from '../core/TodoCalendarLunar';
+import { CALENDAR_BACK_EDGE_VP, TODO_CALENDAR_MODES, clampCalendarPinchScale, evaluateCalendarPagerSwipe,
+  evaluateCalendarPinchStep, todoCalendarShiftAnchor, todoCalendarUpMode } from '../core/TodoCalendarMath';
+import { TodoCalendarYearView } from './TodoCalendarYearView';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
 
@@ -90,6 +94,13 @@ export struct TodoWorkspacePage {
   @Local listClockStyle:string = 'locale';
   private clockTimer:number = -1;
   private weekStart:number = 1;
+  @Local private calendarPanOffset: number = 0;
+  @Local private calendarPinchScale: number = 1;
+  @Local private calendarYearRefocus: number = 0;
+  private calendarContentWidth: number = 0;
+  private calendarPanActive: boolean = false;
+  private calendarPanStartX: number = 0;
+  private calendarPinchCommitted: boolean = false;
   @Local lineageRowBindings: BoundRow<ResourceRow>[] = [];
   @Local relatedTodoBindings: BoundRow<TodoWorkspaceItem>[] = [];
   @Local spaceBindings: BoundRow<TodoWorkspaceSpace>[] = [];
@@ -385,12 +396,12 @@ export struct TodoWorkspacePage {
 
   private waitRowSummary(todo: TodoWorkspaceItem): TodoWaitRowSummary | undefined {
     const input = this.waitInput(todo);
-    return input ? rowSummary(input, this.clock, this.todoWaitLabels()) : undefined;
+    return input ? rowSummary(input, this.clock, this.todoWaitLabels(), this.dateLocale()) : undefined;
   }
 
   private waitDetailModel(todo: TodoWorkspaceItem): TodoWaitDetailModel | undefined {
     const input = this.waitInput(todo);
-    return input ? detailLines(input, this.clock, this.todoWaitLabels()) : undefined;
+    return input ? detailLines(input, this.clock, this.todoWaitLabels(), this.dateLocale()) : undefined;
   }
 
   private listCompact(): boolean {
@@ -412,6 +423,7 @@ export struct TodoWorkspacePage {
             .fontSize(Tokens.typeSize('caption', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', nativeEnvironment.fontScale, this.listCompact()))
             .fontColor(Colors.ink)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -420,6 +432,7 @@ export struct TodoWorkspacePage {
               .fontSize(Tokens.typeSize('caption', this.listCompact()))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', nativeEnvironment.fontScale, this.listCompact()))
               .fontFeature(Tokens.tabularNumerals)
               .fontColor(this.waitRowSummary(todo)!.isDue ? Colors.working : Colors.secondary)
               .maxLines(2)
@@ -747,7 +760,7 @@ export struct TodoWorkspacePage {
 
   @Builder advancedMenu() {
     Menu() {
-      MenuItem({ content: tr('new_agent') }).enabled(!this.workspace.saving && !this.workspace.targetGone)
+      MenuItem({ content: tr('agent_new_session') }).enabled(!this.workspace.saving && !this.workspace.targetGone)
         .onClick(() => this.onCreateAgent(this.workspace.todoResource(this.workspace.selected)))
     }
   }
@@ -1008,7 +1021,7 @@ export struct TodoWorkspacePage {
         Text(tr(binding.value.phone.statusKey)).fontSize(Tokens.typeSize('label', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontWeight(600).maxLines(1)
           .lineHeight(this.phoneMeasure(14.3,21.7)+'vp').fontColor(this.phoneStateInk(binding.value.phone.shownState)).id('todos.status.'+binding.value.lead.id)
-        if (binding.value.phone.showAgentMetadata && binding.value.phone.activeAgents) Text(this.leadMetadata(binding.value))
+        if (binding.value.phone.showAgentMetadata && binding.value.phone.activeAgents && this.leadMetadata(binding.value)) Text('· ' + this.leadMetadata(binding.value))
           .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
           .lineHeight(this.phoneMeasure(15.7,23.4)+'vp').fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
         if (binding.value.phone.showAgentMetadata && binding.value.phone.lead && binding.value.phone.activeAgents>1) Text('+'+String(binding.value.phone.activeAgents-1))
@@ -1016,10 +1029,11 @@ export struct TodoWorkspacePage {
           .fontFeature(Tokens.tabularNumerals)
           .lineHeight(this.phoneMeasure(15.7,23.4)+'vp').fontColor(Colors.secondary).maxLines(1)
         if (binding.value.phone.reviewKey) Text(this.phoneReviewCaption(binding.value))
-          .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
-          .fontFeature(Tokens.tabularNumerals)
-          .lineHeight(this.phoneMeasure(14.3,21.7)+'vp').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-          .fontColor(this.phoneReviewInk(binding.value.phone.reviewTone)).padding({left:6,right:6,top:1,bottom:1})
+          .fontSize(Tokens.typeSize('badge', this.listCompact())).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
+          .fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium)
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+          .fontColor(this.phoneReviewInk(binding.value.phone.reviewTone))
+          .padding({left:Tokens.spaceS,right:Tokens.spaceS,top:Tokens.spaceXxs+1,bottom:Tokens.spaceXxs+1})
           .backgroundColor(binding.value.phone.reviewTone==='caution' ? $r('app.color.todo_review_caution_fill') :
             binding.value.phone.reviewTone==='positive' ? $r('app.color.todo_review_positive_fill') :
               binding.value.phone.reviewTone==='danger' ? $r('app.color.todo_review_danger_fill') : $r('app.color.todo_review_neutral_fill'))
@@ -1058,23 +1072,22 @@ export struct TodoWorkspacePage {
         Span(parts.slice(1).join('{count}'))
       }
     }.fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium)
-      .fontFeature(Tokens.proportionalNumerals).letterSpacing(/[\u3400-\u9fff]/.test(parts.join('')) ? this.phoneMeasure(0,-0.2)+'vp' : 0)
+      .fontFeature(Tokens.proportionalNumerals)
       .fontColor(Colors.secondary).maxLines(1)
   }
   @Builder phoneRowWords(binding:BoundRow<TodoWorkspaceGroup>) {
     Column({space:4}) {
-      Row({space:5}) {
+      Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Baseline,space:{main:LengthMetrics.vp(5)}}) {
         Text(binding.value.lead.title).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
-          .letterSpacing(/[\u3400-\u9fff]/.test(binding.value.lead.title) ? this.phoneMeasure(-0.35,-0.96)+'vp' : 0)
-          .lineHeight(this.phoneMeasure(20.3,28.3)+'vp').fontColor(this.rowClosed(binding.value.lead) ? Colors.secondary : Colors.ink)
+          .lineHeight(Tokens.typeLineHeightVp('cardTitle', nativeEnvironment.fontScale, this.listCompact())).fontColor(this.rowClosed(binding.value.lead) ? Colors.secondary : Colors.ink)
           .decoration({type:this.rowClosed(binding.value.lead) ? TextDecorationType.LineThrough : TextDecorationType.None})
-          .layoutWeight(1).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+          .layoutWeight(1).maxLines(nativeEnvironment.fontScale >= 1.3 ? 3 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
         if (this.since(binding.value.lead)) Text(this.since(binding.value.lead))
           .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
           .fontFeature(Tokens.tabularNumerals)
-          .letterSpacing(this.phoneMeasure(0,-0.45)+'vp').lineHeight(this.phoneMeasure(14.3,21.7)+'vp').fontColor(Colors.secondary).margin({top:5}).maxLines(1)
-      }.width('100%').alignItems(VerticalAlign.Top)
+          .lineHeight(Tokens.typeLineHeightVp('label', nativeEnvironment.fontScale, this.listCompact())).fontColor(Colors.secondary).flexShrink(0).maxLines(1)
+      }.width('100%')
       if (binding.value.phone.canFileSeen && this.workspace.supportsSeen()) {
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{cross:LengthMetrics.vp(4)}}) {
           this.phoneStatusWords(binding)
@@ -1130,9 +1143,10 @@ export struct TodoWorkspacePage {
             else Column({space:4}) {
               Row({space:5}) {
                 Text(binding.value.lead.title).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
-                  .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(FontWeight.Medium).layoutWeight(1)
+                  .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .lineHeight(Tokens.typeLineHeightVp('cardTitle', nativeEnvironment.fontScale, this.listCompact())).fontWeight(FontWeight.Medium).layoutWeight(1)
                   .fontColor(this.rowClosed(binding.value.lead) ? Colors.secondary : Colors.ink)
-                  .decoration({type:this.rowClosed(binding.value.lead) ? TextDecorationType.LineThrough : TextDecorationType.None}).maxLines(2)
+                  .decoration({type:this.rowClosed(binding.value.lead) ? TextDecorationType.LineThrough : TextDecorationType.None}).maxLines(nativeEnvironment.fontScale >= 1.3 ? 3 : 2)
                 if (nativeEnvironment.fontScale<1.5 && this.since(binding.value.lead))
                   Text(this.since(binding.value.lead)).fontSize(Tokens.typeSize('badge', this.listCompact()))
                     .minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
@@ -1198,8 +1212,8 @@ export struct TodoWorkspacePage {
         }
         if (this.todoColumns() === 1 && this.phoneList && !this.hubMode() && section.rows[section.rows.length-1]!==binding) Divider().strokeWidth(0.5).color(Colors.divider).margin({left:20})
       }.width('100%').backgroundColor(Colors.surface).borderRadius(this.todoColumns() === 1 && this.phoneList && !this.hubMode() ?
-        {topLeft:section.rows[0]===binding ? 26 : 0,topRight:section.rows[0]===binding ? 26 : 0,
-          bottomLeft:section.rows[section.rows.length-1]===binding ? 26 : 0,bottomRight:section.rows[section.rows.length-1]===binding ? 26 : 0} : PhoneStyle.cardRadius)
+        {topLeft:section.rows[0]===binding ? PhoneStyle.cardRadius : 0,topRight:section.rows[0]===binding ? PhoneStyle.cardRadius : 0,
+          bottomLeft:section.rows[section.rows.length-1]===binding ? PhoneStyle.cardRadius : 0,bottomRight:section.rows[section.rows.length-1]===binding ? PhoneStyle.cardRadius : 0} : PhoneStyle.cardRadius)
         .border(this.todoColumns() === 1 && this.phoneList && !this.hubMode() ?
           {width:{left:PhoneStyle.surfaceEdgeWidth(0.5),right:PhoneStyle.surfaceEdgeWidth(0.5),
             top:section.rows[0]===binding ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
@@ -1365,10 +1379,51 @@ export struct TodoWorkspacePage {
       .sort((a:TodoWorkspaceItem,b:TodoWorkspaceItem) => Number(!!a.dueAt)-Number(!!b.dueAt) || a.due-b.due || Number(a.isDone())-Number(b.isDone()) || a.title.localeCompare(b.title));
   }
   private moveCalendar(delta:number):void {
+    this.workspace.setCalendar(true,this.workspace.calendarMode,todoCalendarShiftAnchor(this.workspace.calendarMode,this.workspace.calendarAnchor,delta));
+  }
+  private calendarUpMode():string | undefined {
+    return todoCalendarUpMode(this.workspace.calendarMode);
+  }
+  private calendarPeriodLabel():string {
     const date=new Date(this.workspace.calendarAnchor);
-    if (this.workspace.calendarMode==='month') { date.setDate(1); date.setMonth(date.getMonth()+delta); }
-    else date.setDate(date.getDate()+delta*(this.workspace.calendarMode==='week' ? 7 : 1));
-    this.workspace.setCalendar(true,this.workspace.calendarMode,date.getTime());
+    if (this.workspace.calendarMode==='year') return String(date.getFullYear());
+    if (this.workspace.calendarMode==='month') {
+      try { return date.toLocaleDateString(this.dateLocale(),{year:'numeric',month:'long'}); } catch (_) {}
+    }
+    return date.toLocaleDateString(this.dateLocale());
+  }
+  private calendarLunarHeader():string {
+    const locale=this.dateLocale();
+    if (!isChineseLunarLocale(locale)) return '';
+    const date=new Date(this.workspace.calendarAnchor);
+    if (this.workspace.calendarMode==='year') return lunarYearHeading(date.getFullYear(),locale);
+    return lunarFullDateLine(date.getFullYear(),date.getMonth()+1,date.getDate(),locale);
+  }
+  private resetCalendarToday():void {
+    Haptics.selection();
+    this.workspace.setCalendar(true,this.workspace.calendarMode,Date.now());
+    if (this.workspace.calendarMode==='year') this.calendarYearRefocus++;
+  }
+  private isTodayDay(dayMs:number):boolean {
+    return todoDayKey(new Date(dayMs))===todoDayKey(new Date(this.clock));
+  }
+  private lunarDayLabel(dayMs:number):LunarCellLabel | undefined {
+    const date=new Date(dayMs);
+    return lunarDayCellLabel(date.getFullYear(),date.getMonth()+1,date.getDate(),this.dateLocale());
+  }
+  @Builder lunarDaySubLabel(label:LunarCellLabel | undefined) {
+    if (label) {
+      Text(label.text)
+        .fontSize(Tokens.typeSize('label', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('label'))
+        .maxFontScale(Tokens.typeMaxScale('label'))
+        .fontWeight(label.kind==='month' ? FontWeight.Bold : FontWeight.Normal)
+        .fontColor(label.kind==='festival' || label.isStatutoryHoliday ? Colors.danger
+          : label.kind==='solarTerm' ? Colors.link
+          : label.kind==='month' ? Colors.ink : Colors.secondary)
+        .maxLines(1)
+        .textOverflow({overflow:TextOverflow.Ellipsis})
+    }
   }
   private calendarCreate(hour:number = -1,day:number=this.workspace.calendarAnchor):void {
     if (Date.now()<this.ignoreClickUntil) return;
@@ -1502,15 +1557,24 @@ export struct TodoWorkspacePage {
         Column({space:2}) {
           if (!month) Text(new Date(day).toLocaleDateString(this.dateLocale(),{weekday:'short'}))
             .fontSize(Tokens.typeSize('badge', this.listCompact())).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontColor(Colors.secondary)
-          Text(String(new Date(day).getDate()))
-            .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-            .fontFeature(Tokens.tabularNumerals).fontColor(Colors.ink)
+          Stack() {
+            if (this.isTodayDay(day)) Circle().width(26).height(26).fill(Colors.danger)
+            Text(String(new Date(day).getDate()))
+              .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontWeight(this.isTodayDay(day) ? FontWeight.Bold : FontWeight.Normal)
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(this.isTodayDay(day) ? Colors.onAction : Colors.ink)
+          }.width(26).height(26)
           if (month) {
+            this.lunarDaySubLabel(this.lunarDayLabel(day))
             ForEach(this.agendaItems(day).slice(0,3),(item:TodoWorkspaceItem)=>{ this.calendarItem(item,true) },(item:TodoWorkspaceItem)=>item.id + ':' + item.title + ':' + String(item.isDone()) + ':' + item.dueAt + ':' + item.dueDate + ':' + item.updatedAt)
             if (this.agendaItems(day).length>3) Text('+'+String(this.agendaItems(day).length-3))
               .fontSize(Tokens.typeSize('badge', this.listCompact())).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
               .fontFeature(Tokens.tabularNumerals).fontColor(Colors.link)
-          } else if (this.agendaItems(day).length) Circle().width(4).height(4).fill(Colors.link)
+          } else {
+            this.lunarDaySubLabel(this.lunarDayLabel(day))
+            if (this.agendaItems(day).length) Circle().width(4).height(4).fill(Colors.link)
+          }
         }.width('14.28%').constraintSize({minHeight:month ? 70 : 46}).padding(2).borderRadius(Tokens.radiusBadge)
           .backgroundColor(this.selectedDrop(day,-2) || todoDayKey(new Date(day))===todoDayKey(new Date(this.workspace.calendarAnchor)) ? Colors.selection : Color.Transparent)
           .onClick(()=>this.openDay(day)).accessibilityText(new Date(day).toLocaleDateString(this.dateLocale()))
@@ -1544,25 +1608,47 @@ export struct TodoWorkspacePage {
       Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(5),cross:LengthMetrics.vp(5)}}) {
         this.modePicker()
         Blank().flexGrow(1)
-        ForEach(['day','week','month'],(mode:string) => {
+        ForEach(TODO_CALENDAR_MODES,(mode:string) => {
           Button(tr('phone_calendar_'+mode),{type:ButtonType.Capsule}).constraintSize({minHeight:32})
             .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.navigationTextMaxScale).fontColor(this.workspace.calendarMode===mode ? Colors.link : Colors.secondary)
             .padding({left:6,right:6}).backgroundColor(this.workspace.calendarMode===mode ? Colors.selection : Color.Transparent)
-            .accessibilitySelected(this.workspace.calendarMode===mode).onClick(() => this.workspace.setCalendar(true,mode)).id('todos.calendar.mode.'+mode)
+            .responseRegion({x:0,y:-6,width:'100%',height:Tokens.controlBar})
+            .accessibilitySelected(this.workspace.calendarMode===mode).onClick(() => { Haptics.selection(); this.workspace.setCalendar(true,mode); }).id('todos.calendar.mode.'+mode)
         },(mode:string) => mode)
+      }.width('100%')
+      if (this.calendarUpMode()) Row() {
+        Button({type:ButtonType.Capsule}) {
+          Row({space:Tokens.spaceXs}) {
+            SymbolGlyph(Symbols.collapse).fontSize(Tokens.cappedFontVp('caption', nativeEnvironment.fontScale, this.listCompact())).fontColor([Colors.link]).accessibilityLevel('no')
+            Text(tr('phone_calendar_up').replace('{period}',tr('phone_calendar_'+this.calendarUpMode()!)))
+              .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.link).maxLines(1)
+          }
+        }.constraintSize({minHeight:32}).padding({left:10,right:10}).backgroundColor(Colors.control)
+          .responseRegion({x:0,y:-6,width:'100%',height:Tokens.controlBar})
+          .onClick(() => { const up=this.calendarUpMode(); if (up) { Haptics.selection(); this.workspace.setCalendar(true,up); } }).id('todos.calendar.up')
       }.width('100%')
       Row({space:5}) {
         Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.collapse).fontSize('16vp').fontColor([Colors.link]) }
-          .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('back')).onClick(() => this.moveCalendar(-1)).id('todos.calendar.prev')
+          .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('phone_calendar_prev')).onClick(() => { Haptics.selection(); this.moveCalendar(-1); }).id('todos.calendar.prev')
         Button({buttonStyle:ButtonStyleMode.TEXTUAL}) {
-          Text(new Date(this.workspace.calendarAnchor).toLocaleDateString(this.dateLocale()))
-            .fontSize(Tokens.typeSize('buttonPrimary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonPrimary'))
-            .maxFontScale(Tokens.typeMaxScale('buttonPrimary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.ink)
-        }.layoutWeight(1)
-          .accessibilityText(tr('flow_todo_today')).onClick(() => this.workspace.setCalendar(true,this.workspace.calendarMode,Date.now())).id('todos.calendar.today')
+          Column({space:2}) {
+            Text(this.calendarPeriodLabel())
+              .fontSize(Tokens.typeSize('buttonPrimary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonPrimary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonPrimary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.ink)
+              .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            if (this.calendarLunarHeader()) {
+              Text(this.calendarLunarHeader())
+                .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+                .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).id('todos.calendar.lunar.header')
+            }
+          }
+        }.layoutWeight(1).constraintSize({minHeight:Tokens.controlBar})
+          .accessibilityText(tr('flow_todo_today')).onClick(() => this.resetCalendarToday()).id('todos.calendar.today')
         Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.expand).fontSize('16vp').fontColor([Colors.link]) }
-          .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('phone_calendar_'+this.workspace.calendarMode)+' +1').onClick(() => this.moveCalendar(1)).id('todos.calendar.next')
+          .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('phone_calendar_next')).onClick(() => { Haptics.selection(); this.moveCalendar(1); }).id('todos.calendar.next')
         if (!this.phoneList) Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.plus).fontSize('18vp').fontColor([Colors.link]) }
           .attributeModifier(ButtonStyles.chrome).accessibilityText(tr('add')).onClick(() => this.calendarCreate()).id('todos.calendar.add')
       }.width('100%')
@@ -1576,17 +1662,113 @@ export struct TodoWorkspacePage {
           .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(()=>this.workspace.undoCalendarMove()).id('todos.calendar.undo')
       }.width('100%')
-      if (this.workspace.calendarMode!=='month') this.calendarStrip()
-      Scroll(this.calendarScroll) { Column() {
-        if (this.workspace.calendarMode==='month') this.calendarStrip(true)
-        else this.calendarTimeline()
-        Button({buttonStyle:ButtonStyleMode.TEXTUAL}) {
-          Text(tr('flow_todo_no_due')+' '+String(this.workspace.items.filter((i:TodoWorkspaceItem)=>!Number.isFinite(i.due)).length))
-            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
-            .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-            .fontFeature(Tokens.tabularNumerals).fontColor(Colors.link)
-        }.onClick(() => this.workspace.setCalendar(false))
-      }.width('100%').alignItems(HorizontalAlign.Start) }.layoutWeight(1).width('100%').enableScrollInteraction(!this.liftedId).id('todos.calendar.scroll')
+      Column() {
+        if (this.workspace.calendarMode==='year') {
+          TodoCalendarYearView({
+            anchor: this.workspace.calendarAnchor,
+            items: this.workspace.calendarRows(),
+            clock: this.clock,
+            weekStart: this.weekStart,
+            locale: this.dateLocale(),
+            compact: this.listCompact(),
+            refocusRevision: this.calendarYearRefocus,
+            onSelectMonth: (monthStartMs:number) => {
+              Haptics.selection();
+              this.workspace.setCalendar(true,'month',monthStartMs);
+            }
+          }).layoutWeight(1).width('100%')
+        } else {
+          if (this.workspace.calendarMode!=='month') this.calendarStrip()
+          Scroll(this.calendarScroll) { Column() {
+            if (this.workspace.calendarMode==='month') this.calendarStrip(true)
+            else this.calendarTimeline()
+            Button({buttonStyle:ButtonStyleMode.TEXTUAL}) {
+              Text(tr('flow_todo_no_due')+' '+String(this.workspace.items.filter((i:TodoWorkspaceItem)=>!Number.isFinite(i.due)).length))
+                .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .fontFeature(Tokens.tabularNumerals).fontColor(Colors.link)
+            }.onClick(() => this.workspace.setCalendar(false))
+          }.width('100%').alignItems(HorizontalAlign.Start) }.layoutWeight(1).width('100%').enableScrollInteraction(!this.liftedId).id('todos.calendar.scroll')
+        }
+      }.layoutWeight(1).width('100%').clip(true)
+        .translate({x:this.calendarPanOffset})
+        .scale({x:this.calendarPinchScale,y:this.calendarPinchScale})
+        .animation(this.calendarPanActive ? undefined : Motion.layout(nativeEnvironment.reduceMotion))
+        .onAreaChange((_:Area,area:Area)=>{this.calendarContentWidth=Number(area.width);})
+        .parallelGesture(GestureGroup(GestureMode.Parallel,
+          PinchGesture({fingers:2})
+            .onActionStart(() => { this.calendarPinchCommitted = false; })
+            .onActionUpdate((ev:GestureEvent) => {
+              if (this.liftedId) return;
+              this.calendarPinchScale = nativeEnvironment.reduceMotion ? 1 : clampCalendarPinchScale(ev.scale);
+              if (!this.calendarPinchCommitted) {
+                const next = evaluateCalendarPinchStep(this.workspace.calendarMode, ev.scale);
+                if (next) {
+                  this.calendarPinchCommitted = true;
+                  Haptics.selection();
+                  Motion.run(this.getUIContext(), Motion.layout(nativeEnvironment.reduceMotion), () => {
+                    this.workspace.setCalendar(true, next);
+                    this.calendarPinchScale = 1;
+                  });
+                }
+              }
+            })
+            .onActionEnd(() => {
+              this.calendarPinchCommitted = false;
+              Motion.run(this.getUIContext(), Motion.release(nativeEnvironment.reduceMotion), () => { this.calendarPinchScale = 1; });
+            })
+            .onActionCancel(() => {
+              this.calendarPinchCommitted = false;
+              Motion.run(this.getUIContext(), Motion.release(nativeEnvironment.reduceMotion), () => { this.calendarPinchScale = 1; });
+            }),
+          PanGesture({direction:PanDirection.Horizontal,distance:12})
+            .onActionStart((ev:GestureEvent) => {
+              if (this.liftedId || this.workspace.calendarMode==='year' || !ev.fingerList.length) {
+                this.calendarPanActive = false;
+                return;
+              }
+              const startX = ev.fingerList[0].globalX;
+              if (startX <= CALENDAR_BACK_EDGE_VP) {
+                this.calendarPanActive = false;
+                return;
+              }
+              this.calendarPanStartX = startX;
+              this.calendarPanActive = true;
+            })
+            .onActionUpdate((ev:GestureEvent) => {
+              if (!this.calendarPanActive || this.liftedId || this.workspace.calendarMode==='year') {
+                this.calendarPanOffset = 0;
+                return;
+              }
+              if (Math.abs(ev.offsetY) > Math.abs(ev.offsetX) && Math.abs(this.calendarPanOffset) < 4) {
+                this.calendarPanActive = false;
+                this.calendarPanOffset = 0;
+                return;
+              }
+              this.calendarPanOffset = nativeEnvironment.reduceMotion ? 0 : ev.offsetX;
+            })
+            .onActionEnd((ev:GestureEvent) => {
+              if (!this.calendarPanActive) { this.calendarPanOffset = 0; return; }
+              this.calendarPanActive = false;
+              const step = evaluateCalendarPagerSwipe({
+                startX: this.calendarPanStartX,
+                offsetX: ev.offsetX,
+                offsetY: ev.offsetY,
+                velocityX: ev.velocityX,
+                width: this.calendarContentWidth > 0 ? this.calendarContentWidth : 360,
+                disabled: !!this.liftedId || this.workspace.calendarMode==='year'
+              });
+              if (step !== 0) {
+                Haptics.selection();
+                this.moveCalendar(step);
+              }
+              Motion.run(this.getUIContext(), Motion.layout(nativeEnvironment.reduceMotion), () => { this.calendarPanOffset = 0; });
+            })
+            .onActionCancel(() => {
+              this.calendarPanActive = false;
+              Motion.run(this.getUIContext(), Motion.release(nativeEnvironment.reduceMotion), () => { this.calendarPanOffset = 0; });
+            })
+        ))
     }.width('100%').height('100%').padding({left:16,right:16,top:7,bottom:8}).backgroundColor(Colors.grouped).id('todos.calendar')
   }
   @Builder groupMenu() {
@@ -1716,7 +1898,7 @@ export struct TodoWorkspacePage {
         .backgroundColor($r('app.color.todo_notice_fill'))
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(nativeEnvironment.dark),radius:Tokens.radiusCard})
         .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark)).id('todos.due.hidden')
-    }.width('100%').padding({left:32,right:32,top:this.phoneMeasure(10,8),bottom:this.hiddenWaitingCount ? 8 : this.phoneMeasure(10.3,8)})
+    }.width('100%').padding({left:this.todoSidePadding(),right:this.todoSidePadding(),top:this.phoneMeasure(10,8),bottom:this.hiddenWaitingCount ? 8 : this.phoneMeasure(10.3,8)})
   }
   @Builder listContent() {
     Column() {
@@ -1861,6 +2043,10 @@ export struct TodoWorkspacePage {
       : this.detailFooterHeight() + 28;
     return footerSpan + 32 + this.footerInset;
   }
+  private detailFooterFogHeight(): number {
+    const footerSpan = this.stackFooter() ? this.detailFooterHeight() * 2 : this.detailFooterHeight();
+    return footerSpan + 26 + this.footerInset;
+  }
   private footerWords(handoff:boolean):string {
     if (handoff) return tr('todo_detail_hand_to_agent');
     return tr(this.workspace.selected.isDone() && !this.workspace.selected.startError ? 'reopen' : 'todo_detail_done');
@@ -1933,7 +2119,8 @@ export struct TodoWorkspacePage {
                 .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
                 .fontWeight(600).fontColor(Colors.secondary).layoutWeight(1)
               Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.edit).fontSize('16vp').fontColor([Colors.link]) }
-                .padding(0).width(Tokens.controlBar).height(Tokens.controlBar).backgroundColor(Color.Transparent).accessibilityText(tr('edit')).id('todo.notes.edit')
+                .padding(0).width(28).height(28).responseRegion(ButtonStyles.touchRegion(28))
+                .backgroundColor(Color.Transparent).accessibilityText(tr('edit')).id('todo.notes.edit')
                 .enabled(this.workspace.detailEditable() && !this.workspace.saving).onClick(() => this.workspace.beginEdit(this.workspace.selected))
             }.width('100%')
             if (this.workspace.selected.notes) MarkdownText({text:this.workspace.selected.notes,chatReply:true,onLink:(address:string) => this.onLink(address)})
@@ -2021,12 +2208,12 @@ export struct TodoWorkspacePage {
       if (this.workspace.selected.id) {
         Row()
           .width('100%')
-          .height(this.detailBottomReserve())
+          .height(this.detailFooterFogHeight())
           .linearGradient({
             direction: GradientDirection.Bottom,
             colors: [
               [Colors.groupedTransparent, 0],
-              [Colors.grouped, 0.28],
+              [Colors.grouped, 0.48],
               [Colors.grouped, 1]
             ]
           })

@@ -398,10 +398,12 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			text += strings.Join(missing, "\n")
 		}
 	}
-	s.deliver(Notification{Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
+	notifID := "ntf_" + randomHex(8)
+	s.deliver(Notification{ID: notifID, Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
 		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()})
 	if s.taskSessionRep(machine, id) {
 		entry := notificationEntry{
+			id:        notifID,
 			kind:      assistantwire.NotificationKindRoutinePush,
 			source:    "routine_done",
 			title:     head,
@@ -535,7 +537,7 @@ func doneAlertState(sess proto.Session) (failed, blocked bool) {
 	turnErr := strings.TrimSpace(sess.TurnError)
 	turnKind := strings.TrimSpace(sess.TurnErrorKind)
 	switch {
-	case turnErr != "" && turnKind == proto.TurnErrorStopped:
+	case turnErr != "" && (turnKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)):
 		return false, false
 	case turnErr != "":
 		return true, false
@@ -592,8 +594,8 @@ func doneAlertIn(l i18n.Lang, sess proto.Session, redact bool) (head, text strin
 	if e := strings.TrimSpace(sess.TurnError); e != "" && sess.TurnErrorKind == proto.TurnErrorUsageLimit {
 		// Not "the model service failed": the subscription's limit, which the user goes on from after it resets.
 		head, text = "⚠️ "+title, i18n.T(l, "push.usage_limit", i18n.Args{"error": e})
-	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorStopped {
-		head, text = title, e // the owner's own Stop (silent_turns.go): not news of a failure, nor of a finished turn
+	} else if e != "" && (sess.TurnErrorKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)) {
+		head, text = title, e // the owner's own Stop (silent_turns.go) or a clean local worker exit (#21106): not a model failure
 	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorNoOutput {
 		head, text = "⚠️ "+title, e // the hub's sentence for it, in l: it says the turn had no output (silent_turns.go)
 	} else if e != "" {
@@ -646,9 +648,18 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 		p.pushed = true
 	}
 	s.fleet.mu.Unlock()
+	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
+	if level == "" {
+		level = cardPushLevel(ix)
+		if ix.ToolName != cardAskUser {
+			// The owner-turn source is Service ask state, not part of proto.Interaction. Keep such six-class cards P0.
+			if cat := cardCategoryOf(src); cat >= cardCatDirection && cat <= cardCatInPerson {
+				level = assistantwire.LevelP0
+			}
+		}
+	}
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return
