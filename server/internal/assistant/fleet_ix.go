@@ -955,6 +955,12 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	if ix.Kind == proto.IxElicitation && !s.elicitationReachable(ix) {
 		return proto.Resolution{Dismiss: true}, nil
 	}
+	if !again && prepared != nil && prepared.op.Durable != nil {
+		if durable, ok := s.persistPreparedApproval(ctx, ix, prepared.op); ok {
+			prepared.durable = durable
+			ix.Resumable = true
+		}
+	}
 	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1)}
 	if restoredHandoff != nil {
 		p.restoreStandaloneHandoff(*restoredHandoff)
@@ -2835,6 +2841,9 @@ type staleInteractionStore interface {
 
 func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInteractionStore) {
 	store := s.store()
+	// Fail-close any durable prepared approvals interrupted mid-execution before
+	// ExpireStaleInteractions can mislabel an expired-while-executing card as cancelled.
+	s.reconcileInterruptedPreparedApprovals(ctx)
 	resumable, cancelled, err := func() (out []proto.Interaction, cancelled []proto.Interaction, err error) {
 		defer guard(&err) // a test's store may not keep the table
 		return st.ExpireStaleInteractions(ctx)
@@ -2853,6 +2862,7 @@ func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInterac
 		}
 	}
 	for _, ix := range cancelled {
+		s.finishExpiredDurableIfPresent(ctx, ix)
 		s.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 	}
 	if recStore, ok := s.store().(interactionRecorder); ok && len(cancelled) > 0 {
@@ -2959,6 +2969,12 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 				continue
 			}
 		}
+		durableSnap, durableErr := s.readDurableApprovalForRestore(ctx, store, ix)
+		if durableErr != nil {
+			retry = append(retry, ix)
+			s.logf("read restored durable approval %s: %v", ix.ID, durableErr)
+			continue
+		}
 		releaseAdmission := s.lockInteractionAdmission(ix.ID)
 		s.fleet.mu.Lock()
 		m := s.ixMapLocked()
@@ -2977,6 +2993,10 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 			releaseAdmission()
 			continue
 		}
+		var (
+			promoteDeadline time.Time
+			restoredP       *pending
+		)
 		if rec != nil && rec.Status == "pending" && sameDurableApprovalOccurrence(ix, rec.Interaction) {
 			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
 			p.restoreStandaloneHandoff(rec.Interaction)
@@ -2985,6 +3005,16 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 				releaseAdmission()
 				continue
 			}
+			keepDurable, promote, cleanupState := s.prepareRestoredDurableLocked(p, rec.Interaction, durableSnap)
+			if !keepDurable {
+				cleanupIx := rec.Interaction
+				s.fleet.mu.Unlock()
+				releaseAdmission()
+				s.finalizeUnrestoredDurable(ctx, cleanupIx, durableSnap, cleanupState)
+				continue
+			}
+			promoteDeadline = promote
+			restoredP = p
 			m[ix.ID] = p
 			handed[ix.ID] = p.handedToOwner
 			if p.prepared == nil {
@@ -2994,6 +3024,13 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		}
 		s.fleet.mu.Unlock()
 		releaseAdmission()
+		if restoredP != nil && durableSnap.found && !durableSnap.hasJournal {
+			if !promoteDeadline.IsZero() {
+				_ = s.updateInteractionDeadline(ctx, restoredP.ix.ID, restoredP.ix.CreatedAt, promoteDeadline)
+				_ = s.updatePreparedApprovalExpiry(ctx, restoredP, promoteDeadline)
+			}
+			_ = s.startApprovalJournal(ctx, restoredP.ix, restoredP.ix.ExpiresAt)
+		}
 	}
 	var unrouted []proto.Interaction
 	for _, ix := range back {

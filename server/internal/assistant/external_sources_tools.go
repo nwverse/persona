@@ -170,12 +170,15 @@ func (s *Service) writeExternalSources(ctx context.Context, call ToolCall, store
 	}
 	l := s.lang(ctx)
 	now := time.Now().UTC()
-	outcome, err := s.waitPreparedCard(ctx, proto.Interaction{
+	card := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Kind: proto.IxPermission, ToolName: externalSourcesWriteTool, Summary: change.summary,
 		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(settingCardWait),
-	}, approvalops.Operation{
-		Denied: i18n.T(l, "assistant-external_sources.declined"),
+	}
+	deniedText := i18n.T(l, "assistant-external_sources.declined")
+	outcome, err := s.waitPreparedCard(ctx, card, approvalops.Operation{
+		Denied:  deniedText,
+		Durable: buildExternalSourcesDurable(call, in, change.before, card, deniedText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			if !s.externalSourceToolCaller(ctx, call.MachineID, call.SessionID) {
 				return "", approvalops.ErrStale
