@@ -1,20 +1,31 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import {
+  buildMemoryCardPatch,
+  filterMemoryCards
+} from '../core/MemoryDreaming';
+import type { MemoryCardEntry } from '../core/MemoryDreaming';
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
+import { PersonaSheetHeader, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { ClientModel } from '../models/ClientModel';
 import { AdminManager, AdminMemory, AdminSnapshot, AdminWorkspace } from '../models/AdminWorkspace';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { MemoryDreamingCard } from './MemoryDreamingCard';
+import { ModelLaunchersDirectory } from './ModelLaunchersDirectory';
 
 const LAUNCHER_KINDS: string[] = ['api', 'launcher'];
 const LAUNCHER_APIS: string[] = ['messages', 'responses', 'chat'];
 const LAUNCHER_AUTHS: string[] = ['api_key', 'bearer'];
+const MEMORY_FILTER_CATEGORIES: string[] = ['all', 'user', 'feedback', 'project', 'reference', 'uncategorized'];
+const MEMORY_EDIT_CATEGORIES: string[] = ['', 'user', 'feedback', 'project', 'reference'];
 
 @ComponentV2
 export struct AdminWorkspacePage {
@@ -28,14 +39,22 @@ export struct AdminWorkspacePage {
   private focusedInstallation: string = '';
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenMachine: (row: ResourceRow) => void = (_row: ResourceRow) => {};
+  @Event onOpenPage: (page: string) => void = (_page: string) => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local workspace: AdminWorkspace = new AdminWorkspace();
   @Local newManagerName: string = '';
   @Local activePage: boolean = false;
+  @Local private memoryCategory: string = 'all';
+  @Local private memoryQuery: string = '';
+  @Local private cardSheetOpen: boolean = false;
+  @Local private editingCard: MemoryCardEntry | undefined = undefined;
+  @Local private cardEditTitle: string = '';
+  @Local private cardEditCategory: string = '';
+  @Local private cardEditBody: string = '';
   private routeRevision: number = 0;
 
   aboutToAppear(): void { this.syncRoute(); }
-  aboutToDisappear(): void { this.activePage = false; this.routeRevision++; this.workspace.hide(); }
+  aboutToDisappear(): void { this.activePage = false; this.cardSheetOpen = false; this.routeRevision++; this.workspace.hide(); }
 
   @Monitor('refreshRevision') refreshChanged(): void { if (this.activePage) this.workspace.refresh().catch(() => undefined); }
   @Monitor('active') activeChanged(): void { this.syncRoute(); }
@@ -645,12 +664,295 @@ export struct AdminWorkspacePage {
           .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
           .fontColor(Colors.secondary).width('100%').id('admin.assistant.recent_task_chats.help')
       }.width('100%').alignItems(HorizontalAlign.Start)
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: Tokens.inset }) {
+          SymbolGlyph($r('sys.symbol.book')).fontSize('20vp').fontColor([Colors.working]).accessibilityLevel('no')
+          Text(tr('admin_memory')).layoutWeight(1)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(Colors.ink)
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+        }.width('100%').constraintSize({ minHeight: 48 }).padding({ left: Tokens.inset, right: Tokens.inset })
+      }
+      .buttonStyle(ButtonStyleMode.TEXTUAL)
+      .width('100%')
+      .backgroundColor(Colors.surface)
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.env.dark))
+      .onClick(() => { Haptics.tap(); this.onOpenPage('memory'); })
+      .id('admin.assistant.open_memory')
     }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  private memoryCategoryLabel(category: string): string {
+    if (category === 'all') return tr('memory_cat_all');
+    if (category === 'user') return tr('memory_cat_user');
+    if (category === 'feedback') return tr('memory_cat_feedback');
+    if (category === 'project') return tr('memory_cat_project');
+    if (category === 'reference') return tr('memory_cat_reference');
+    if (category === '' || category === 'uncategorized') return tr('memory_cat_uncategorized');
+    return tr('memory_cat_other');
+  }
+
+  private memoryCategoryTone(category: string): PersonaStatusTone {
+    if (category === 'user') return 'ai';
+    if (category === 'feedback') return 'working';
+    if (category === 'project') return 'teal';
+    if (category === 'reference') return 'unread';
+    return 'neutral';
+  }
+
+  private filteredCards(): MemoryCardEntry[] {
+    return filterMemoryCards(this.workspace.memoryCards, this.memoryCategory, this.memoryQuery);
+  }
+
+  private openCardEditor(card: MemoryCardEntry): void {
+    this.workspace.selectMemory(card.name);
+    this.editingCard = card;
+    this.cardEditTitle = card.title;
+    this.cardEditCategory = card.category;
+    this.cardEditBody = card.body;
+    this.cardSheetOpen = true;
+  }
+
+  private cardHasChanges(): boolean {
+    const card = this.editingCard;
+    if (!card || !card.editable) return false;
+    return !!buildMemoryCardPatch(card.revision, { title: card.title, category: card.category, body: card.body }, {
+      title: this.cardEditTitle,
+      category: this.cardEditCategory,
+      body: this.cardEditBody
+    });
+  }
+
+  private saveCardDraft(): void {
+    const card = this.editingCard;
+    if (!card || !card.editable || !this.writeAllowed()) return;
+    const snapshot = this.workspace.capture('/api/v1/assistant/memory/' + encodeURIComponent(card.name));
+    this.workspace.patchMemoryCard(snapshot, card.name, card, {
+      title: this.cardEditTitle,
+      category: this.cardEditCategory,
+      body: this.cardEditBody
+    }).then((ok: boolean) => {
+      if (ok) {
+        this.cardSheetOpen = false;
+        toastCenter.success(tr('memory_card_saved'));
+      }
+    }).catch(() => undefined);
+  }
+
+  @Builder private memoryCardSheet() {
+    Column({ space: Tokens.section }) {
+      PersonaSheetHeader({
+        title: this.editingCard ? this.editingCard.title : tr('memory_card_edit'),
+        closeIdentity: 'admin.memory.card.close',
+        trailingLabel: this.editingCard?.editable ? tr('save') : '',
+        trailingIdentity: 'admin.memory.card.save',
+        showDivider: true,
+        onClose: () => { this.cardSheetOpen = false; },
+        onTrailing: () => { if (this.cardHasChanges()) this.saveCardDraft(); }
+      })
+      if (this.editingCard) {
+        Scroll() {
+          Column({ space: Tokens.gap }) {
+            if (!this.editingCard.editable) {
+              Text(tr('memory_card_read_only'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            Text(tr('memory_card_title_label'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+            TextInput({ text: this.cardEditTitle, placeholder: tr('memory_card_title_label') })
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink)
+              .placeholderColor(Colors.secondary)
+              .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+              .enabled(this.editingCard.editable && this.editingCard.edit_metadata && this.writeAllowed())
+              .backgroundColor(Colors.surface)
+              .borderRadius(Tokens.radiusControl)
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .constraintSize({ minHeight: Tokens.controlTouch })
+              .onChange((value: string) => { this.cardEditTitle = value; })
+              .id('admin.memory.card.title')
+
+            Text(tr('memory_card_category_label'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+            Select(MEMORY_EDIT_CATEGORIES.map((cat: string): SelectOption => ({ value: this.memoryCategoryLabel(cat) })))
+              .attributeModifier(SelectStyles.inline)
+              .selected(Math.max(0, MEMORY_EDIT_CATEGORIES.indexOf(this.cardEditCategory)))
+              .value(this.memoryCategoryLabel(this.cardEditCategory))
+              .enabled(this.editingCard.editable && this.editingCard.edit_metadata && this.writeAllowed())
+              .onSelect((index: number) => { this.cardEditCategory = MEMORY_EDIT_CATEGORIES[index] ?? ''; })
+              .id('admin.memory.card.category')
+
+            Text(tr('memory_card_body_label'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+            TextArea({ text: this.cardEditBody, placeholder: tr('admin_memory_content') })
+              .height(200)
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontColor(Colors.ink)
+              .placeholderColor(Colors.secondary)
+              .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+              .enabled(this.editingCard.editable && this.writeAllowed())
+              .backgroundColor(Colors.surface)
+              .borderRadius(Tokens.radiusControl)
+              .padding(Tokens.spaceM)
+              .onChange((value: string) => { this.cardEditBody = value; })
+              .id('admin.memory.card.body')
+          }
+          .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.page })
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }.layoutWeight(1).width('100%')
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(Colors.grouped)
   }
 
   @Builder private memoryContent() {
     Column({ space: Tokens.section }) {
+      if (this.workspace.memoryDreamingSupported) {
+        MemoryDreamingCard({
+          dreamingEnabled: this.workspace.memoryDreaming,
+          saving: this.workspace.memoryDreamingSaving,
+          canWrite: this.writeAllowed(),
+          errorMessage: this.workspace.memoryDreamingError ? trError(this.workspace.memoryDreamingError) : '',
+          onToggle: (next: boolean) => {
+            this.workspace.setMemoryDreaming(this.workspace.capture('/api/v1/assistant'), next).catch(() => false);
+          }
+        })
+      }
+
       Column({ space: Tokens.gap }) {
+        this.title('memory_cards_title')
+        Search({ value: this.memoryQuery, placeholder: tr('memory_cards_search') })
+          .textFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .constraintSize({ minHeight: 40 })
+          .borderRadius(Tokens.radiusCapsule)
+          .backgroundColor(Colors.control)
+          .onChange((value: string) => { this.memoryQuery = value; })
+          .id('admin.memory.cards.search')
+        Scroll() {
+          Row({ space: Tokens.spaceS }) {
+            ForEach(MEMORY_FILTER_CATEGORIES, (cat: string) => {
+              Button(this.memoryCategoryLabel(cat), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: 32 })
+                .padding({ left: 12, right: 12 })
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontWeight(this.memoryCategory === cat ? FontWeight.Medium : FontWeight.Normal)
+                .backgroundColor(this.memoryCategory === cat ? Colors.action : Colors.control)
+                .fontColor(this.memoryCategory === cat ? Colors.onAction : Colors.ink)
+                .onClick(() => { Haptics.selection(); this.memoryCategory = cat; })
+                .id('admin.memory.filter.' + cat)
+            }, (cat: string) => cat)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+
+        if (this.filteredCards().length > 0) {
+          Column({ space: Tokens.spaceS }) {
+            ForEach(this.filteredCards(), (card: MemoryCardEntry) => {
+              Button({ type: ButtonType.Normal }) {
+                Column({ space: 4 }) {
+                  Row({ space: Tokens.spaceS }) {
+                    Text(card.title)
+                      .layoutWeight(1)
+                      .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('cardTitle'))
+                      .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.ink)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (card.isDreamingNote) {
+                      PersonaStatusPill({ tone: 'ai', label: tr('memory_dreaming_badge') })
+                    }
+                    PersonaStatusPill({
+                      tone: this.memoryCategoryTone(card.category),
+                      label: this.memoryCategoryLabel(card.category || 'uncategorized')
+                    })
+                  }.width('100%').alignItems(VerticalAlign.Center)
+                  if (card.description || card.body) {
+                    Text(card.description || card.body.split('\n')[0] || '')
+                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontColor(Colors.secondary)
+                      .maxLines(2)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                      .textAlign(TextAlign.Start)
+                  }
+                  if (card.updated_at) {
+                    Text(card.updated_at)
+                      .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontFeature(Tokens.tabularNumerals)
+                      .fontColor(Colors.tertiary)
+                      .width('100%')
+                      .textAlign(TextAlign.Start)
+                  }
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+                .padding(Tokens.spaceM)
+              }
+              .buttonStyle(ButtonStyleMode.TEXTUAL)
+              .width('100%')
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusCard)
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCard })
+              .onClick(() => { Haptics.tap(); this.openCardEditor(card); })
+              .id('admin.memory.card.' + card.name)
+            }, (card: MemoryCardEntry) => card.name + ':' + card.updated_at + ':' + card.revision)
+          }.width('100%')
+        } else if (!this.workspace.loading && !this.workspace.error) {
+          Text(tr(this.workspace.memoryCards.length ? 'memory_cards_empty' : 'admin_memory_empty'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceL)
+        .backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+        .id('admin.memory.cards')
+
+      Column({ space: Tokens.gap }) {
+        this.title('memory_raw_editor_title')
         if (this.workspace.memoryRows.length) {
 
           Select(this.options(this.memoryNames())).attributeModifier(SelectStyles.inline).selected(this.memoryIndex()).value(this.selectedOptionValue(this.memoryNames(), this.memoryIndex()))
@@ -1076,6 +1378,12 @@ export struct AdminWorkspacePage {
 
   @Builder private launcherContent() {
     Column({ space: Tokens.section }) {
+      ModelLaunchersDirectory({
+        model: this.model,
+        workspace: this.workspace,
+        onRefresh: () => { this.workspace.refresh().catch(() => undefined); }
+      })
+
       Column({ space: Tokens.gap }) {
         if (this.workspace.launchers.length) Select(this.options(this.launcherLabels())).attributeModifier(SelectStyles.inline).selected(this.launcherIndex())
           .value(this.selectedOptionValue(this.launcherLabels(), this.launcherIndex()))
@@ -1451,5 +1759,11 @@ export struct AdminWorkspacePage {
           .width('100%')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
     }.width('100%').height('100%')
+      .bindSheet($$this.cardSheetOpen, this.memoryCardSheet(), {
+        height: SheetSize.LARGE,
+        showClose: false,
+        dragBar: true,
+        backgroundColor: Colors.sheetBackground
+      })
   }
 }

@@ -599,6 +599,7 @@ inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/modules/personal-todos/items/{id}
 todos.write          PATCH /api/v1/tasks/{id}
 -                    PATCH /api/v1/tasks/{id}/decisions/{did}
+-                    PATCH /api/v1/tasks/{id}/links
 todos.write          PATCH /api/v1/todos/{id}
 -                    PATCH /api/v1/todos/{id}/decisions/{did}
 -                    POST /api/v1/a2a/{mid}/{sid}/rpc

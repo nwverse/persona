@@ -39,7 +39,8 @@ class HubScreenPageTest {
     fun allowsHttpsAndPrivateHttpOnly() {
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
         assertTrue(HubScreenPage.isAllowedHubUrl("https://hub.example.com"))
-        assertTrue(HubScreenPage.isAllowedHubUrl("http://$lanHost:18660"))
+        // Cleartext only to loopback, as pairing allows (#21352); a LAN hub uses its TLS port.
+        assertFalse(HubScreenPage.isAllowedHubUrl("http://$lanHost:18660"))
         assertTrue(HubScreenPage.isAllowedHubUrl("http://127.0.0.1:18660"))
         assertFalse(HubScreenPage.isAllowedHubUrl("http://public.example.com:18660"))
     }

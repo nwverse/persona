@@ -22,6 +22,7 @@ import (
 // operation.
 type preparedApproval struct {
 	op           approvalops.Operation
+	durable      *approvalops.Durable // non-nil once persisted in prepared_approvals (#21461)
 	caller       context.Context
 	outcome      approvalops.Outcome
 	result       proto.Resolution
@@ -191,7 +192,7 @@ func (s *Service) awaitPrepared(ctx context.Context, p *pending, auxiliary bool)
 		s.fleet.mu.Lock()
 		settled := p.claimed || p.prepared.terminal
 		orphaned := false
-		if !settled && !auxiliary && p.ix.Resumable && s.fleet.interactions[p.ix.ID] == p {
+		if !settled && !auxiliary && p.ix.Resumable && p.prepared.durable == nil && s.fleet.interactions[p.ix.ID] == p {
 			orphaned = s.orphanLocked(p)
 		}
 		s.fleet.mu.Unlock()
@@ -279,7 +280,7 @@ func (s *Service) expirePreparedGen(p *pending, gen uint64) {
 		return
 	}
 	orphaned := false
-	if p.ix.Resumable && !a.clarified && !p.claimed &&
+	if p.ix.Resumable && a.durable == nil && !a.clarified && !p.claimed &&
 		s.fleet.interactions[p.ix.ID] == p && a.caller.Err() != nil {
 		// The disconnect and initial-wait callbacks can race. Start the same
 		// reconnect grace here when the caller has gone but awaitPrepared has not
@@ -336,16 +337,20 @@ func (s *Service) detachPreparedGen(p *pending, gen uint64, expireOnError bool) 
 		attempt := &clarifyAttempt{done: make(chan struct{}), first: true}
 		a.attempt = attempt
 		ix := p.ix
+		hasDurable := a.durable != nil
 		s.fleet.mu.Unlock()
 
 		deadline := time.Now().Add(approvalWaitingWindow).UTC()
 		var waitingUntil time.Time
-		if ix.Detachable && ix.Resumable {
+		if ix.Resumable && (ix.Detachable || hasDurable) {
 			waitingUntil = deadline
 		}
 		err := s.startApprovalJournal(context.Background(), ix, waitingUntil)
 		if err == nil {
 			err = s.updateInteractionDeadline(context.Background(), ix.ID, ix.CreatedAt, deadline)
+			if err == nil && hasDurable {
+				err = s.updatePreparedApprovalExpiry(context.Background(), p, deadline)
+			}
 			if err != nil {
 				// approvalJournalStarted succeeded, so balance its new entry before
 				// this card expires. A failed start already removed that entry.

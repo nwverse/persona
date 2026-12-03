@@ -64,6 +64,7 @@ const (
 	cardTodoRemind         = "todo_remind"          // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"         // health_water.go: the water reminders the owner switched on
 	cardPageAlert          = "page_alert"           // pages_alert.go: a watch page's alert rule newly tripped
+	cardExternalWatch      = "external_watch"       // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
 	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
@@ -90,6 +91,8 @@ const (
 	cardDeviceControl      = "device_control"       // extmgr: iPhone, computer or browser control asked on the phone
 	cardExtensionApproval  = "extension_approval"   // extmgr: any other approval of an extension in this process
 	cardNotifyUser         = "notify_user"          // tools.go: notify_user
+	cardNotifyScheduled    = "notify_scheduled"     // tools.go: notify_user from an owner-subscribed scheduled or watch task
+	cardNotifyOwnerAsked   = "notify_owner_asked"   // tools.go: notify_user verified by a one-time owner_quote in the conversation
 	cardUrgentCall         = "urgent_call"          // urgent_call_tool.go
 	cardDecisionDeadline   = "decision_deadline"    // decision_deadline.go: an ask_user decision past its deadline
 	cardScheduleFailed     = "schedule_failed"      // schedule.go: a scheduled run failed
@@ -176,12 +179,15 @@ var cardCategories = map[string]int{
 	cardTodoRemind:        cardCatSubscribed, // a reminder the owner set
 	cardHealthWater:       cardCatSubscribed, // a reminder the owner switched on
 	cardPageAlert:         cardCatSubscribed, // a watch page alert the owner switched on
+	cardExternalWatch:     cardCatSubscribed, // an external source watch rule the owner created
 	cardMinutesReady:      cardCatSubscribed, // the minutes of a recording the owner made
 	cardWeeklyReview:      cardCatSubscribed, // the weekly review the owner scheduled
 	cardDayRecap:          cardCatSubscribed, // the recap the owner subscribed to
 	cardBriefFallback:     cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
 	cardAgentDone:         cardCatSubscribed, // the owner's own "done" pushes setting
 	cardAgentCardsToOwner: cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
+	cardNotifyScheduled:   cardCatSubscribed, // an owner-subscribed scheduled or watch task's notify_user
+	cardNotifyOwnerAsked:  cardCatSubscribed, // a one-time notify_user verified against the owner's own request in chat
 
 	// 0, none of the six: a bug each time it reaches the owner.
 	cardConfirmOutbound:    cardCatNone, // work handed to another Agent: nobody outside sees it, the owner's identity is not used
@@ -217,6 +223,31 @@ var cardCategories = map[string]int{
 
 // cardCategoryOf is source's kind, 0 for none of the six or a source the table does not know.
 func cardCategoryOf(source string) int { return cardCategories[source] }
+
+// cardGateClass derives the default decision-rights gate class from a server-assigned card source
+// and notification metadata (never from untrusted model self-report).
+func cardGateClass(source string, n Notification) assistantwire.PushGateClass {
+	if n.GateClass.Valid() {
+		return n.GateClass
+	}
+	cat := cardCategoryOf(source)
+	if cat >= cardCatDirection && cat <= cardCatInPerson {
+		return assistantwire.PushGateDecision
+	}
+	if source == cardAskUser || n.Kind == assistantwire.NotifyDecide {
+		return assistantwire.PushGateDecision
+	}
+	if n.Kind == assistantwire.NotifyInput && n.Interaction != nil && n.Interaction.ToolName == cardAskUser {
+		return assistantwire.PushGateDecision
+	}
+	if cat == cardCatSubscribed || n.Kind == assistantwire.NotifyDone || n.Kind == assistantwire.NotifyHealthWater {
+		return assistantwire.PushGateSubscribed
+	}
+	if n.Level == assistantwire.LevelP0 || n.Kind == assistantwire.NotifyReply {
+		return assistantwire.PushGateUrgent
+	}
+	return assistantwire.PushGateSilent
+}
 
 // cardPushLevel derives a card's push level from its existing ledger category and ask_user decision rights.
 // Owner decisions interrupt, except a priority question, which can wait. Subscribed alerts and non-owner cards are P1.

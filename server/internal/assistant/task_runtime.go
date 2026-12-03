@@ -163,7 +163,8 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 		if source == "" && ciPRURL.MatchString(wait.Target.Ref) && sameReplyPR(deliveryPR, wait.Target.Ref) {
 			source = wait.Target.Ref
 		}
-		if !ciPRURL.MatchString(source) && githubIssueURL(source) == "" {
+		// A local deployment wait is observed too: the serving-commit observer wakes it (report_wait_deployment.go).
+		if !ciPRURL.MatchString(source) && githubIssueURL(source) == "" && runtimeDeploymentWait(wait) == nil {
 			return errors.New("external wait requires an explicit until recheck time or a blocked report with a command watch")
 		}
 	}

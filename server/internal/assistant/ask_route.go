@@ -1362,7 +1362,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d proto.Delegate, esc escalation) (string, error) {
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
-	if self == "" || p == nil || p.claimed || p.told || p.answerDelivery != "" || p.route == nil || !time.Now().Before(p.ix.ExpiresAt) ||
+	if self == "" || p == nil || p.claimed || p.told || !p.answerDelivery.IsOpen() || p.route == nil || !time.Now().Before(p.ix.ExpiresAt) ||
 		p.ix.SessionID == self || p.route.at() != self {
 		s.fleet.mu.Unlock()
 		return "", fmt.Errorf("interaction %s is not a pending card held by you", id)
