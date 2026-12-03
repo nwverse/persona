@@ -116,6 +116,16 @@ runs; Persona Link builds it the same way each time, so its grant lasts until th
 `com.nwverse.<program>` instead of `a.out`. That gives the builds a readable name and nothing more: their DR is still the
 cdhash. Builds made elsewhere (the Docker image, Linux release workers) keep `a.out`.
 
+A self-built hub that builds its own node on Linux and redeploys that darwin binary to Mac nodes therefore always
+ships the Go linker's ad-hoc `a.out` signature: every overnight redeploy installs a program whose cdhash TCC has
+never seen, so Full Disk Access, Accessibility and folder grants are asked for again on every Mac without this
+setting. `node-signing.json` with a certificate from that Mac's login keychain is the only way such a Linux-built
+deployment keeps the grants across updates — the signing happens on the Mac node itself when it installs the new
+executable ([#21415](https://github.com/nwverse/persona/issues/21415)). The node reports the state in `node.info`'s
+optional `signing` field (`ad_hoc`, `configured`, `suggest`, `identities`; see
+[protocol.md](../protocol/protocol.md) "Mac code signing state") so the app can point the owner at this setting when
+a usable identity exists and the running build is still ad-hoc.
+
 ## Official releases: options for the maintainers
 
 The `darwin-cli-sign` job in `release.yml` signs `personad`, `persona-node`,

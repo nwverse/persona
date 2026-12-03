@@ -173,8 +173,8 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 		missing = append(missing, "evidence.reply (person_reply only: larkcli source, brand, app_id, account_open_id, person_open_id, chat_id, thread_id and request_message_id matching the sent topic link)")
 	}
 	if e.PREvent != "" && (!(e.Kind == parkExternalEvent && externalPREvent(e.PREvent) ||
-		e.Kind == "merge_review" && e.PREvent == prEventMerged) || githubParkPRURL(e.URL) == "") {
-		missing = append(missing, "evidence.pr_event (GitHub PR URL: merged for an exact merge wait; terminal and terminal_or_review for external_event only)")
+		e.Kind == "merge_review" && e.PREvent == prEventMerged) || githubParkPRURL(e.URL) == "" && (!otherReviewLink(e.URL) || e.PREvent == prEventTerminalOrReview)) {
+		missing = append(missing, "evidence.pr_event (PR/MR URL: merged or terminal states; terminal_or_review requires GitHub, otherwise use watch)")
 	}
 	if d := e.Deploy; d != nil {
 		d.Commit = strings.ToLower(strings.TrimSpace(d.Commit))

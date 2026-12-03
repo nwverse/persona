@@ -1291,6 +1291,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			phase = assistantwire.TaskPhaseWorking
 		}
 	}
+	if !blocked && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil && a.Wait.WaitingOn == assistantwire.WaitExternal {
+		// Keep the reporter/deadline for progress waits too. The report remains
+		// progress; only its eventual due signal uses the blocked-wait path.
+		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
+	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
 			repair, _ := json.Marshal(map[string]any{"id": t.ID, "role": "delivery", "urls": []string{a.PR}})

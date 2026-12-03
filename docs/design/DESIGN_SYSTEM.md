@@ -521,7 +521,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   dark 28 px circle (`ink` fill, `surface` icon, 40% when it can't be pressed): a filled plane for Send (**Queue message**
   while the Agent works or needs you), a 10 px square for Stop (never red), round voice in an idle empty box, the main
   conversation's not-ready button as a pill in the same fill. With something typed while the Agent works, a second Stop
-  sits left of voice. No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
+  sits left of voice. Where the running status bar above shows **Interrupt Esc** (an Agent chat, from `sm`, 640 px, up),
+  the box draws neither Stop (the owner, 2026-12-02: two stops for one action); a narrow screen, where the bar hides its
+  Interrupt, and Persona's conversations, which have no bar, keep them. No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
   picker the `leading` one, in an Agent chat and in a Persona chat (#5033; the new-chat page has no picker). The card is the
   `composer` container whose width sets the pill's and the picker's modes ("Model pill and unified model panel" in 3.8).
 - Web + / @ panel (#5324, `ComposerPanel.tsx`): one panel for both entries, 480 px and never wider than the composer
@@ -3914,15 +3916,20 @@ card, "Hidden" under its name. The greeting and its summary are not part of it a
 
 ## Arranging conversations in place (#12017)
 
-The Assistant's ordinary conversations use the same progressive-disclosure pattern in the sidebar's Recent and in All
-chats. **Arrange chats** lives in an existing row/display menu, so an untouched list has no extra handles or buttons.
-While arranging, each row keeps its own content, made `inert`; a grip starts an HTML drag onto another row, and named
-**Move up / Move down** `IconButton`s provide the same action to keyboard and touch users. The edit heading explains
-that the order is shared, with **Use activity time** (Reset with Undo) and **Done**. The main conversation and the
-Directions group stay fixed; a new or not-yet-loaded conversation remains visible in a deterministic place rather than
-being discarded. Android uses the same edit state and actions with its native long-press drag pattern. With no saved
+The Assistant's ordinary conversations are moved in place in the sidebar's Recent and in All chats, with no mode and
+no handles on an untouched list (the owner, 2026-12-02; an **Arrange chats** mode reached from the row menu came
+before). With a mouse or a pen, press a row and hold it still for 300 ms: it lifts (half faded, the pointer a closed
+hand), a 2 px accent line on the row under the pointer shows where it lands (above that row when it moves up, below
+when it moves down), and the release saves the whole order; Escape or a release away from the rows puts it back, a
+press that moves sooner is an ordinary click or drag, and the click that ends a move never opens the row
+(`web/src/views/assistant/hold-arrange.ts`, loaded on the first pointer over the list). A finger's long press keeps
+opening the row's menu, where **Move up / Move down** (with "Or press and hold a row, then drag it" as their tooltip)
+do the same for touch and keyboard users, and **Use activity time** (Reset with Undo) appears once the order is the
+user's own: in the row menu in Recent, in the display options in All chats. The main conversation, the built-in
+supervisor and the Directions group stay fixed; a new or not-yet-loaded conversation remains visible in a deterministic place rather than
+being discarded. Android uses its native long-press drag pattern. With no saved
 choice, the existing activity-time groups and rows are exactly as before. This is presentation only: it neither pins a
-conversation nor changes supervision. The shared row and edit heading add no color, spacing or elevation tokens.
+conversation nor changes supervision. The lifted row and the drop line add no color, spacing or elevation tokens.
 
 ## Choosing conversation tag filters (#12018)
 
@@ -5329,6 +5336,16 @@ own model). The everyday answer is the first page; each later page is one step m
 - **When a Settings tab becomes pages**: when it holds several ideas a person must tell apart to change one thing,
   and the in-page outline only helps them jump between those ideas. A tab that is long but about one idea keeps the
   outline (`SettingsChapter`).
+- **Settings as one long page (web desktop, 2026-12-02)**: every category is a section of one scroll, the sidebar is its
+  table of contents (the category being read, then its chapters), and a panel on the right explains the setting under
+  the pointer or the focus where the content column and the panel both fit (scroller 900 px and up). Who it serves:
+  anyone changing a setting, who can now read every option in order instead of guessing which category holds it. A
+  section draws its content as it comes near and keeps it, so nothing is lost by scrolling away, the same promise as
+  the pages above. The phone keeps its list of categories and a page each.
+- **One field look in Settings**: every select, text, number and time box is 32 px high, `rounded-control`, `bg-field`
+  with `shadow-inset-field`, `text-meta`, and the accent ring on focus (`settingsInputClass` across a row,
+  `settingsFieldClass` sized by its content, 44 px on touch); switches are `Switch`, choices of two to four are
+  `Segmented`, checkboxes take the accent color. A prose box (About me) and a path box (mono) keep their own size.
 
 ## Integrations & Extensions in web Settings
 
