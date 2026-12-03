@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // ui/use-panel-motion.ts: an opening per panel shown, never another for a panel already in its place whose motion was
-// turned off and on again (the session overview hidden while a detail it opened takes the side panel).
+// turned off and on again (the session overview hidden while a detail it opened takes the side panel); motion turned off
+// partway settles the panel at once.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -33,9 +34,10 @@ afterEach(() => {
 });
 
 function Panel({ value, enabled }: { value: string | null; enabled: boolean }) {
-  const p = usePanelMotion(value, { enabled, side: "right", push: true, page: () => null, float: () => {} });
-  return p.shown == null ? null : <aside ref={p.ref}>{p.shown}</aside>;
+  const p = usePanelMotion(value, { enabled, side: "right", push: true, page: () => null, float: (el, over) => el.toggleAttribute("data-over", over) });
+  return p.shown == null ? null : <aside ref={p.ref} data-floating={p.floating || undefined} data-leaving={p.leaving || undefined}>{p.shown}</aside>;
 }
+const aside = () => host.querySelector("aside");
 const show = (value: string | null, enabled = true) => act(() => root.render(<Panel value={value} enabled={enabled} />));
 
 it("opens a panel once, and not again when its motion is turned off and on while it stays", () => {
@@ -56,4 +58,24 @@ it("opens again after it went, and turns back when opened while it goes", () => 
   act(() => calls.closed.at(-1)!());
   show("files");
   expect(calls.open).toBe(3);
+});
+
+it("puts a panel in the page's flow at once when its motion is turned off while it opens", () => {
+  show("files"); // opening: drawn over the page until its motion ends
+  act(() => aside()!.toggleAttribute("data-over", true));
+  expect(aside()!.hasAttribute("data-floating")).toBe(true);
+  show("files", false); // maximized within the opening
+  expect(aside()!.hasAttribute("data-floating")).toBe(false);
+  expect(aside()!.hasAttribute("data-over")).toBe(false);
+  show("files", true);
+  expect(calls.open).toBe(1);
+  expect(aside()!.hasAttribute("data-floating")).toBe(false);
+});
+
+it("drops a panel at once when its motion is turned off while it goes", () => {
+  show("files");
+  show(null);
+  expect(aside()!.hasAttribute("data-leaving")).toBe(true);
+  show(null, false);
+  expect(aside()).toBeNull();
 });

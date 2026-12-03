@@ -58,6 +58,15 @@ export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions):
     if (shown == null || !el || !moves) {
       motion.current?.motion.stop();
       motion.current = null;
+      // turned off partway (maximized, or the overview hidden, within a motion): it settles at once, back in the page's
+      // flow when shown, gone when going, as it would have without motion
+      if (shown != null && el) {
+        if (leaving) setHeld(null);
+        else {
+          if (current.current.push) current.current.float(el, false);
+          setFloating(false);
+        }
+      }
       opened.current = shown != null && el && !leaving ? el : null;
       return;
     }
