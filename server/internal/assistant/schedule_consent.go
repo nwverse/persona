@@ -119,6 +119,9 @@ func (s *Service) recurringCallUnattended(ctx context.Context, machine, session 
 	if s.roundUnderWay(machine, session) || s.cleanRoundSession(session) {
 		return true
 	}
+	if _, waking := s.activeExternalWatchWake(machine, session, time.Now()); waking {
+		return true
+	}
 	if s.handedOver(session) {
 		return true
 	}
