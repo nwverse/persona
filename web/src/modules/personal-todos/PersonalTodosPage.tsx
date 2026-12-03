@@ -5,8 +5,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ModulePageProps } from "../../core/module-host";
 import { formatDate, t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { stripBase } from "../../lib/base";
 import { useShownManager } from "../../lib/manager-choice";
-import { href, onLinkClick } from "../../lib/router";
+import { href, navigate, onLinkClick } from "../../lib/router";
 import { Button, Dialog, IconButton, Loading, Menu, Pill, cx, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Empty, Field, Segmented, fieldClass, inputClass, textareaClass } from "../../views/assistant/parts";
@@ -15,7 +16,6 @@ import {
   buildDueFields,
   checklistProgress,
   clearPersonalTodoSomeday,
-  collectSections,
   createPersonalTodo,
   delegatedTaskRoute,
   deletePersonalTodo,
@@ -37,12 +37,26 @@ import {
   type ReminderImportResult,
 } from "./api";
 import { handoffRecordLabel } from "./handoff";
+import { InlineTodoQuickAdd } from "./InlineTodoQuickAdd";
 import { PersonalCalendarView } from "./PersonalCalendarView";
+import { PersonalTodoBoardView } from "./PersonalTodoBoardView";
 import { PersonalTodoDrawer } from "./PersonalTodoDrawer";
 import { PersonalTodoHandOffToasts } from "./PersonalTodoHandOff";
+import {
+  buildListSectionGroups,
+  buildSectionColumns,
+  dedupeSections,
+  isViewMode,
+  orderedSectionNames,
+  readSavedSections,
+  resolveInitialView,
+  saveSavedSections,
+  saveView,
+  validateSectionName,
+  type PersonalTodoViewMode,
+} from "./sections";
 import "./personal-todos.css";
 
-type ViewMode = "list" | "calendar";
 type ListFilter = "active" | "someday" | "done";
 
 function formatDueBadge(item: PersonalTodo): string | null {
@@ -73,9 +87,11 @@ function formatShortDateTime(iso: string | null | undefined): string {
 export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   const manager = useShownManager();
   const now = useNow(60_000);
-  const [view, setView] = useState<ViewMode>(() => (path[0] === "calendar" ? "calendar" : "list"));
+  const pathSegment = path[0];
+  const [view, setView] = useState<PersonalTodoViewMode>(() => resolveInitialView(path));
   const [filter, setFilter] = useState<ListFilter>("active");
   const [items, setItems] = useState<PersonalTodo[]>([]);
+  const [savedSections, setSavedSections] = useState<string[]>(() => readSavedSections(manager));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [refreshSeq, setRefreshSeq] = useState(0);
@@ -103,6 +119,43 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   const scopeGen = useRef(0);
   const loadSeq = useRef(0);
   const loadAbort = useRef<AbortController | null>(null);
+  const moveSeqRef = useRef<Map<string, number>>(new Map());
+  const savedSectionsRef = useRef(savedSections);
+  savedSectionsRef.current = savedSections;
+
+  useEffect(() => {
+    if (isViewMode(pathSegment)) {
+      setView(pathSegment);
+      saveView(pathSegment);
+    }
+  }, [pathSegment]);
+
+  const handleChangeView = useCallback((next: PersonalTodoViewMode) => {
+    setView(next);
+    saveView(next);
+    if (typeof location !== "undefined" && stripBase(location.pathname).startsWith("/personal-todos")) {
+      navigate(
+        {
+          name: "module",
+          module: "personal-todos",
+          base: "personal-todos",
+          path: next === "list" ? [] : [next],
+        },
+        true,
+      );
+    }
+  }, []);
+
+  const updateSavedSections = useCallback(
+    (updater: (prev: string[]) => string[]) => {
+      setSavedSections((prev) => {
+        const next = dedupeSections(updater(prev));
+        saveSavedSections(manager, next);
+        return next;
+      });
+    },
+    [manager],
+  );
 
   const load = useCallback(async () => {
     loadAbort.current?.abort();
@@ -125,6 +178,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
 
   useEffect(() => {
     setItems([]);
+    setSavedSections(readSavedSections(manager));
     setError("");
     setSelectedId(null);
     setFetchedSelected(null);
@@ -132,6 +186,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
     setDeletingId(null);
     setCreating(false);
     setImportOpen(false);
+    moveSeqRef.current.clear();
     void load();
     return () => {
       scopeGen.current++;
@@ -171,7 +226,10 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
     return items.find((x) => x.id === selectedId) ?? (fetchedSelected?.id === selectedId ? fetchedSelected : null);
   }, [selectedId, items, fetchedSelected]);
 
-  const existingSections = useMemo(() => collectSections(items), [items]);
+  const existingSections = useMemo(
+    () => orderedSectionNames(items, savedSections),
+    [items, savedSections],
+  );
 
   const counts = useMemo(() => {
     let active = 0;
@@ -198,6 +256,18 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
       return !isItemDone(item) && !isItemSomeday(item, now);
     });
   }, [items, filter, now]);
+
+  const defaultSectionLabel = t("personal-todos.section_default");
+
+  const boardColumns = useMemo(
+    () => buildSectionColumns(visibleItems, items, savedSections, defaultSectionLabel),
+    [visibleItems, items, savedSections, defaultSectionLabel],
+  );
+
+  const listGroups = useMemo(
+    () => buildListSectionGroups(visibleItems, existingSections, defaultSectionLabel),
+    [visibleItems, existingSections, defaultSectionLabel],
+  );
 
   const openDrawerFor = useCallback((item: PersonalTodo, focusHandoff = false) => {
     setSelectedId(item.id);
@@ -381,12 +451,180 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
   };
 
   const handleAddForCalendarDay = (day: string) => {
-    setView("list");
+    handleChangeView("list");
     setFilter("active");
     setQuickDueDate(day);
     setShowQuickDetails(true);
     requestAnimationFrame(() => quickInputRef.current?.focus());
   };
+
+  const handleInlineCreate = useCallback(
+    async (title: string, section: string): Promise<boolean> => {
+      const trimmed = title.trim();
+      if (!trimmed) return false;
+      const gen = scopeGen.current;
+      const sec = section.trim();
+      try {
+        const created = await createPersonalTodo({
+          title: trimmed,
+          ...(sec ? { section: sec } : {}),
+        });
+        if (scopeGen.current !== gen) return false;
+        upsertItem(created);
+        setFilter("active");
+        bumpRefresh();
+        toast(t("personal-todos.board_quick_created_toast", { title: created.title }), "ok", {
+          label: t("personal-todos.board_view_details"),
+          run: () => openDrawerFor(created, false),
+        });
+        return true;
+      } catch (err) {
+        if (scopeGen.current === gen) toast(errorText(err), "error");
+        return false;
+      }
+    },
+    [bumpRefresh, openDrawerFor, upsertItem],
+  );
+
+  const handleMoveSection = useCallback(
+    async (item: PersonalTodo, targetSection: string) => {
+      if (item.schedule_only) return;
+      const fromSection = item.section?.trim() ?? "";
+      const toSection = targetSection.trim();
+      if (fromSection === toSection) return;
+
+      const gen = scopeGen.current;
+      const seq = (moveSeqRef.current.get(item.id) ?? 0) + 1;
+      moveSeqRef.current.set(item.id, seq);
+
+      // Retain the source custom section in local order so emptying a column never makes it vanish mid-drag.
+      if (fromSection) {
+        updateSavedSections(() => existingSections);
+      }
+
+      // Immediate optimistic local update
+      const optimistic: PersonalTodo = { ...item, section: toSection || undefined };
+      upsertItem(optimistic);
+
+      try {
+        const saved = await editPersonalTodo(item.id, { section: toSection });
+        if (scopeGen.current !== gen || moveSeqRef.current.get(item.id) !== seq) return;
+        upsertItem(saved);
+        toast(
+          t("personal-todos.board_moved_toast", { section: toSection || t("personal-todos.section_default") }),
+          "ok",
+        );
+      } catch (err) {
+        if (scopeGen.current !== gen || moveSeqRef.current.get(item.id) !== seq) return;
+        setItems((prev) =>
+          prev.map((x) => (x.id === item.id ? { ...x, section: fromSection || undefined } : x)),
+        );
+        setFetchedSelected((cur) =>
+          cur?.id === item.id ? { ...cur, section: fromSection || undefined } : cur,
+        );
+        toast(t("personal-todos.board_move_failed", { error: errorText(err) }), "error");
+      }
+    },
+    [existingSections, updateSavedSections, upsertItem],
+  );
+
+  const handleCreateSection = useCallback(
+    (name: string): boolean => {
+      const check = validateSectionName(name, existingSections);
+      if (!check.ok) return false;
+      updateSavedSections(() => [...existingSections, check.value]);
+      return true;
+    },
+    [existingSections, updateSavedSections],
+  );
+
+  const handleRenameSection = useCallback(
+    async (oldName: string, newName: string): Promise<boolean> => {
+      const check = validateSectionName(newName, existingSections, oldName);
+      if (!check.ok) return false;
+      const nextName = check.value;
+      const gen = scopeGen.current;
+      const prevSaved = savedSectionsRef.current;
+      const affected = items.filter((it) => (it.section?.trim() ?? "") === oldName && !it.schedule_only);
+
+      // Optimistic in-place rename preserving column position.
+      updateSavedSections(() => existingSections.map((s) => (s === oldName ? nextName : s)));
+      if (affected.length > 0) {
+        const affectedIds = new Set(affected.map((it) => it.id));
+        setItems((prev) =>
+          prev.map((x) => (affectedIds.has(x.id) ? { ...x, section: nextName } : x)),
+        );
+        setFetchedSelected((cur) =>
+          cur && affectedIds.has(cur.id) ? { ...cur, section: nextName } : cur,
+        );
+      }
+
+      if (affected.length === 0) {
+        toast(t("personal-todos.section_renamed_toast", { name: nextName }), "ok");
+        return true;
+      }
+
+      const settled = await Promise.allSettled(
+        affected.map((it) => editPersonalTodo(it.id, { section: nextName })),
+      );
+      if (scopeGen.current !== gen) return false;
+
+      const updatedById = new Map<string, PersonalTodo>();
+      const failedIds = new Set<string>();
+      let firstError: unknown = null;
+
+      settled.forEach((res, idx) => {
+        const orig = affected[idx]!;
+        if (res.status === "fulfilled") {
+          updatedById.set(orig.id, res.value);
+        } else {
+          failedIds.add(orig.id);
+          if (firstError === null) firstError = res.reason;
+        }
+      });
+
+      setItems((prev) =>
+        prev.map((x) => {
+          const saved = updatedById.get(x.id);
+          if (saved) return saved;
+          if (failedIds.has(x.id)) return { ...x, section: oldName };
+          return x;
+        }),
+      );
+      setFetchedSelected((cur) => {
+        if (!cur) return cur;
+        const saved = updatedById.get(cur.id);
+        if (saved) return saved;
+        if (failedIds.has(cur.id)) return { ...cur, section: oldName };
+        return cur;
+      });
+
+      if (failedIds.size === 0) {
+        toast(t("personal-todos.section_renamed_toast", { name: nextName }), "ok");
+        return true;
+      }
+
+      if (updatedById.size === 0) {
+        updateSavedSections(() => prevSaved);
+      } else {
+        // Partial failure: keep both names visible so neither succeeded nor failed items vanish.
+        updateSavedSections((cur) => (cur.includes(oldName) ? cur : [...cur, oldName]));
+      }
+      toast(t("personal-todos.section_rename_failed", { error: errorText(firstError) }), "error");
+      return false;
+    },
+    [existingSections, items, updateSavedSections],
+  );
+
+  const handleDeleteEmptySection = useCallback(
+    (name: string) => {
+      const hasAny = items.some((it) => (it.section?.trim() ?? "") === name);
+      if (hasAny) return;
+      updateSavedSections((prev) => prev.filter((s) => s !== name));
+      toast(t("personal-todos.section_deleted_toast", { name }), "ok");
+    },
+    [items, updateSavedSections],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-page" data-testid="personal-todos-page">
@@ -412,15 +650,16 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          <Segmented<ViewMode>
+          <Segmented<PersonalTodoViewMode>
             compact
             label={t("personal-todos.view_mode")}
             value={view}
             options={[
               { v: "list", label: t("personal-todos.view_list") },
+              { v: "board", label: t("personal-todos.view_board") },
               { v: "calendar", label: t("personal-todos.view_calendar") },
             ]}
-            onChange={setView}
+            onChange={handleChangeView}
           />
           <Button
             tone="secondary"
@@ -462,14 +701,26 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 sm:px-6"
+          className={cx(
+            "flex min-h-0 min-w-0 flex-1 flex-col px-4 py-4 sm:px-6",
+            view === "board" ? "overflow-hidden" : "overflow-y-auto",
+          )}
           onClick={(e) => {
             if (selectedItem && e.target === e.currentTarget) {
               closeDrawer();
             }
           }}
         >
-          <div className={cx("mx-auto flex w-full flex-1 flex-col gap-4", view === "calendar" ? "max-w-5xl" : "max-w-3xl")}>
+          <div
+            className={cx(
+              "mx-auto flex w-full flex-1 flex-col gap-4",
+              view === "board"
+                ? "min-h-0 max-w-none"
+                : view === "calendar"
+                  ? "max-w-5xl"
+                  : "max-w-3xl",
+            )}
+          >
             {view === "calendar" ? (
               <PersonalCalendarView
                 manager={manager}
@@ -478,6 +729,59 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
                 onToggleEntryDone={(entry) => void handleToggleCalendarEntryDone(entry)}
                 onAddForDay={handleAddForCalendarDay}
               />
+            ) : view === "board" ? (
+              <>
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+                  <Segmented<ListFilter>
+                    compact
+                    label={t("personal-todos.filter_label")}
+                    value={filter}
+                    options={[
+                      { v: "active", label: `${t("personal-todos.filter_active")} (${counts.active})` },
+                      { v: "someday", label: `${t("personal-todos.filter_someday")} (${counts.someday})` },
+                      { v: "done", label: `${t("personal-todos.filter_done")} (${counts.done})` },
+                    ]}
+                    onChange={setFilter}
+                  />
+                </div>
+
+                {error && (
+                  <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-card bg-surface px-4 py-3 text-meta text-red shadow-card">
+                    <span>{t("personal-todos.load_failed", { error })}</span>
+                    <Button size="sm" tone="secondary" icon="retry" onClick={() => void load()}>
+                      {t("personal-todos.retry")}
+                    </Button>
+                  </div>
+                )}
+
+                {loading && items.length === 0 ? (
+                  <div className="flex flex-1 items-center justify-center rounded-card bg-surface py-12 shadow-card">
+                    <Loading />
+                  </div>
+                ) : (
+                  <PersonalTodoBoardView
+                    columns={boardColumns}
+                    allSections={existingSections}
+                    now={now}
+                    manager={manager}
+                    selectedId={selectedItem?.id ?? null}
+                    confirmDeleteId={confirmDeleteId}
+                    deletingId={deletingId}
+                    onOpenDetails={(item, focusHandoff) => openDrawerFor(item, Boolean(focusHandoff))}
+                    onToggleDone={(item) => void handleToggleDone(item)}
+                    onSomedayToggle={(item) => void handleSomedayToggle(item)}
+                    onRestore={(item) => void handleRestore(item)}
+                    onRequestDelete={(id) => setConfirmDeleteId(id)}
+                    onCancelDelete={() => setConfirmDeleteId(null)}
+                    onConfirmDelete={(item) => void handleDelete(item)}
+                    onMoveSection={handleMoveSection}
+                    onCreateTodo={handleInlineCreate}
+                    onCreateSection={handleCreateSection}
+                    onRenameSection={handleRenameSection}
+                    onDeleteEmptySection={handleDeleteEmptySection}
+                  />
+                )}
+              </>
             ) : (
               <>
                 <form
@@ -645,6 +949,67 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
                           ? t("personal-todos.empty_someday_body")
                           : t("personal-todos.empty_active_body")}
                     </Empty>
+                  </div>
+                ) : listGroups ? (
+                  <div className="flex flex-col gap-3.5" data-testid="personal-todos-list">
+                    {listGroups.map((group) => (
+                      <section
+                        key={group.key}
+                        data-testid="personal-todos-list-section"
+                        data-section={group.section}
+                        className="flex flex-col gap-1.5"
+                      >
+                        <div
+                          data-testid="personal-todos-list-section-header"
+                          className="flex items-center gap-1.5 px-1"
+                        >
+                          <Icon
+                            name={group.isDefault ? "inbox" : "tag"}
+                            size={12}
+                            stroke={2}
+                            className="shrink-0 text-ink-3"
+                          />
+                          <h2 className="truncate text-label font-semibold text-ink-2">
+                            {group.label}
+                          </h2>
+                          <span className="text-submeta text-ink-3 tabular-nums">
+                            {group.items.length}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
+                          {group.items.map((item) => (
+                            <PersonalTodoRow
+                              key={item.id}
+                              item={item}
+                              now={now}
+                              manager={manager}
+                              selected={selectedItem?.id === item.id}
+                              confirmingDelete={confirmDeleteId === item.id}
+                              deleting={deletingId === item.id}
+                              onToggleDone={() => void handleToggleDone(item)}
+                              onOpenDetails={() => openDrawerFor(item, false)}
+                              onOpenHandOff={() => openDrawerFor(item, true)}
+                              onSomedayToggle={() => void handleSomedayToggle(item)}
+                              onRestore={() => void handleRestore(item)}
+                              onRequestDelete={() => setConfirmDeleteId(item.id)}
+                              onCancelDelete={() => setConfirmDeleteId(null)}
+                              onConfirmDelete={() => void handleDelete(item)}
+                            />
+                          ))}
+                          {filter === "active" && (
+                            <div className="px-3 py-1.5">
+                              <InlineTodoQuickAdd
+                                section={group.section}
+                                sectionLabel={group.label}
+                                variant="list"
+                                testIdPrefix="list-section"
+                                onCreate={handleInlineCreate}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </section>
+                    ))}
                   </div>
                 ) : (
                   <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card" data-testid="personal-todos-list">
