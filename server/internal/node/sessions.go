@@ -123,7 +123,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			if last, ok := n.lastCodexRow(id); ok {
 				base = last
 			}
-			out = append(out, unavailableCodexRow(base))
+			out = append(out, n.unavailableCodexRow(base))
 			if pass != nil {
 				if pass.unavailable == nil {
 					pass.unavailable = map[string]bool{}
@@ -650,6 +650,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
 			fillGitPlace(s)            // project, worktree and branch for the apps' tree (gitplace.go)
 			s.CanFork = n.forkable(*s) // "Branch to New Chat" (fork.go)
+			n.claudeTakeoverRow(s)
 		}
 		if j != i {
 			out[j] = *s
