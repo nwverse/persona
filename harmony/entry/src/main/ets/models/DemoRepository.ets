@@ -239,6 +239,9 @@ export class DemoRepository extends HubRepository {
   private directionsData: DemoRecord[] = [];
   private lnModeEnabled: boolean = true;
   private pushInterceptsData: DemoRecord[] = [];
+  private assistantNotificationsData: DemoRecord[] = [];
+  private registeredDevices: Set<string> = new Set();
+  private devicePrefsMap: Map<string, DemoRecord> = new Map();
   private ownerReplyApproval: boolean = false;
   private persistentOwnerActionCards: boolean = false;
   private ownerReplyApprovalPhrases: string[] = ['发', '同意'];
@@ -566,6 +569,96 @@ export class DemoRepository extends HubRepository {
         [todayAt(0, 5), 'P2', 'ln_p2_silent', 'Background build cache scan completed cleanly', DEMO_MANAGER, ['Nightly artifact retention check passed']]
       )
     ];
+    this.assistantNotificationsData = [
+      demoRecord(
+        ['id', 'kind', 'source', 'title', 'body', 'at', 'machine_id', 'session_id', 'todo_id', 'held', 'held_reason', 'push_level', 'ack'],
+        [
+          'demo-notif-1',
+          'notify_user',
+          'agent',
+          'Release audit plan is waiting for sign-off',
+          'Review the pre-release checklist and approve to proceed.',
+          todayAt(0, 16),
+          DEMO_MACHINE,
+          'demo-agent-review',
+          'demo-todo-release',
+          true,
+          'ln_dedup_12h',
+          'P1',
+          demoRecord(['state'], ['unhandled'])
+        ]
+      ),
+      demoRecord(
+        ['id', 'kind', 'source', 'title', 'body', 'at', 'machine_id', 'session_id', 'conversation_title', 'held', 'held_reason', 'ack'],
+        [
+          'demo-notif-2',
+          'notify_user',
+          'assistant',
+          'Release checklist notes',
+          'Summarized pending verification checks in Release checklist.',
+          todayAt(0, 12),
+          DEMO_MACHINE,
+          'demo-recent-review',
+          'Release checklist',
+          true,
+          'decision_gate_not_owner_action',
+          demoRecord(['state'], ['unhandled'])
+        ]
+      ),
+      demoRecord(
+        ['id', 'kind', 'source', 'title', 'body', 'at', 'task_id', 'task_title', 'run_id', 'run_status', 'delivery_failed', 'delivery_outcome', 'delivery_reason', 'fallback_channel', 'fallback_status', 'fallback_reason', 'ack'],
+        [
+          'demo-notif-3',
+          'routine_push',
+          'schedule',
+          'Daily release digest',
+          'All 42 host suites passed; Push registration token expired, delivered via Feishu.',
+          todayAt(0, 9),
+          'demo-task-daily',
+          'Daily release digest',
+          'demo-run-1',
+          'done',
+          true,
+          'refused',
+          'push_registration_expired',
+          'feishu',
+          'sent',
+          'Delivered via Feishu DM',
+          demoRecord(['state'], ['unhandled'])
+        ]
+      ),
+      demoRecord(
+        ['id', 'kind', 'source', 'title', 'body', 'at', 'machine_id', 'session_id', 'conversation_title', 'ack'],
+        [
+          'demo-notif-4',
+          'notify_user',
+          'assistant',
+          'Yesterday release build finished',
+          'Archive bundle completed for v2.3.',
+          new Date(now.getTime() - 24 * 3600 * 1000).toISOString(),
+          DEMO_MACHINE,
+          this.mainId,
+          'Main conversation',
+          demoRecord(['state', 'at'], ['handled', todayAt(0, 1)])
+        ]
+      )
+    ];
+    this.registeredDevices = new Set(['demo-device']);
+    this.devicePrefsMap = new Map();
+    this.devicePrefsMap.set('demo-device', demoRecord(
+      ['input', 'done', 'live_activity', 'lock_details', 'mute_while_desktop', 'muted_managers', 'quiet', 'long_turn_seconds', 'done_delay_seconds'],
+      [
+        true,
+        'long',
+        true,
+        false,
+        false,
+        [],
+        demoRecord(['enabled', 'start', 'end', 'tz'], [false, '23:00', '07:00', 'UTC']),
+        60,
+        60
+      ]
+    ));
     this.ownerReplyApproval = false;
     this.persistentOwnerActionCards = false;
     this.ownerReplyApprovalPhrases = ['发', '同意'];
@@ -978,6 +1071,7 @@ export class DemoRepository extends HubRepository {
     if (resource === 'launchers') return this.launchersRoute(parts, query, verb, input);
     if (resource === 'assistant') return this.assistant(parts, query, verb, input, operationId);
     if (resource === 'push') return this.pushRoute(parts, verb, input);
+    if (resource === 'devices') return this.devicesRoute(parts, verb, input);
     if (resource === 'managers') return this.managers(parts, verb);
     if (resource === 'workspaces') return this.workspacesRoute(parts, verb);
     if (resource === 'machines') return this.machinesRoute(parts, query, verb, input);
@@ -1306,6 +1400,26 @@ export class DemoRepository extends HubRepository {
         ['main', 'machine_id', 'manager', 'default_permission_mode', 'next_suggestions', 'memory_dreaming', 'owner_reply_approval', 'persistent_owner_action_cards', 'owner_reply_approval_phrases', 'leaders', 'conversations'],
         [this.mainId, DEMO_MACHINE, DEMO_MANAGER, this.defaultChatPermission, this.nextSuggestionsEnabled, this.memoryDreamingEnabled, this.ownerReplyApproval, this.persistentOwnerActionCards, this.ownerReplyApprovalPhrases.slice(), this.leaderIds.slice(), cloneRecords(convs)]
       );
+    }
+    if (parts.length === 2 && parts[1] === 'notifications' && method === 'GET') {
+      const limitRaw = Number(query['limit'] || '150');
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 150;
+      return demoRecord(['notifications'], [cloneRecords(this.assistantNotificationsData.slice(0, limit))]);
+    }
+    if (parts.length === 4 && parts[1] === 'notifications' && parts[3] === 'ack' && method === 'POST') {
+      const targetId = parts[2];
+      const existing = this.assistantNotificationsData.find((n: DemoRecord) => Wire.text(n, 'id') === targetId);
+      if (!existing) throw new HttpFailure(404, 'notification_not_found');
+      const nextState = Wire.text(body, 'state');
+      if (nextState !== 'handled' && nextState !== 'unhandled') throw new HttpFailure(400, 'demo_invalid_input');
+      const updated = cloneRecord(existing);
+      updated['ack'] = nextState === 'handled'
+        ? demoRecord(['state', 'at'], ['handled', new Date().toISOString()])
+        : demoRecord(['state'], ['unhandled']);
+      this.assistantNotificationsData = this.assistantNotificationsData.map((n: DemoRecord) =>
+        Wire.text(n, 'id') === targetId ? updated : n
+      );
+      return demoRecord(['notification'], [cloneRecord(updated)]);
     }
     if (parts.length >= 2 && parts[1] === 'memory') {
       return this.demoMemoryRoute(parts, query, method, body);
@@ -1903,6 +2017,89 @@ export class DemoRepository extends HubRepository {
     }
     if (parts.length === 2 && parts[1] === 'intercepts' && method === 'GET') {
       return demoRecord(['intercepts'], [cloneRecords(this.pushInterceptsData)]);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private defaultDemoDevicePrefs(): DemoRecord {
+    return demoRecord(
+      ['input', 'done', 'live_activity', 'lock_details', 'mute_while_desktop', 'muted_managers', 'quiet', 'long_turn_seconds', 'done_delay_seconds'],
+      [true, 'long', true, false, false, [], demoRecord(['enabled', 'start', 'end', 'tz'], [false, '23:00', '07:00', 'UTC']), 60, 60]
+    );
+  }
+
+  private devicesRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+    if (parts.length === 1 && method === 'POST') {
+      const deviceId = nonEmpty(Wire.text(body, 'device_id'), 256);
+      this.registeredDevices.add(deviceId);
+      if (!this.devicePrefsMap.has(deviceId)) {
+        this.devicePrefsMap.set(deviceId, this.defaultDemoDevicePrefs());
+      }
+      return demoRecord(['ok'], [true]);
+    }
+    if (parts.length === 3 && parts[2] === 'prefs') {
+      const deviceId = nonEmpty(parts[1], 256);
+      if (!this.devicePrefsMap.has(deviceId)) {
+        this.devicePrefsMap.set(deviceId, this.defaultDemoDevicePrefs());
+      }
+      const current = this.devicePrefsMap.get(deviceId)!;
+      if (method === 'GET') {
+        return cloneRecord(current);
+      }
+      if (method === 'PUT') {
+        const next = cloneRecord(current);
+        const allowed = ['input', 'done', 'live_activity', 'lock_details', 'mute_while_desktop', 'muted_managers', 'quiet'];
+        if (Object.keys(body).some((k: string) => !allowed.includes(k))) {
+          throw new HttpFailure(400, 'demo_invalid_input');
+        }
+        if (Wire.has(body, 'input')) {
+          if (typeof body['input'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
+          next['input'] = body['input'] === true;
+        }
+        if (Wire.has(body, 'done')) {
+          const doneVal = Wire.text(body, 'done');
+          if (!['off', 'long', 'always'].includes(doneVal)) throw new HttpFailure(400, 'demo_invalid_input');
+          next['done'] = doneVal;
+        }
+        if (Wire.has(body, 'live_activity')) {
+          if (typeof body['live_activity'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
+          next['live_activity'] = body['live_activity'] === true;
+        }
+        if (Wire.has(body, 'lock_details')) {
+          if (typeof body['lock_details'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
+          next['lock_details'] = body['lock_details'] === true;
+        }
+        if (Wire.has(body, 'mute_while_desktop')) {
+          if (typeof body['mute_while_desktop'] !== 'boolean') throw new HttpFailure(400, 'demo_invalid_input');
+          next['mute_while_desktop'] = body['mute_while_desktop'] === true;
+        }
+        if (Wire.has(body, 'muted_managers')) {
+          const rawMuted = body['muted_managers'];
+          if (!Array.isArray(rawMuted)) throw new HttpFailure(400, 'demo_invalid_input');
+          const filtered: string[] = [];
+          for (const item of rawMuted as Object[]) {
+            if (typeof item !== 'string') throw new HttpFailure(400, 'demo_invalid_input');
+            const trimmed = item.trim();
+            if (trimmed === DEMO_MANAGER && !filtered.includes(trimmed)) {
+              filtered.push(trimmed);
+            }
+          }
+          next['muted_managers'] = filtered;
+        }
+        if (Wire.has(body, 'quiet')) {
+          const rawQ = body['quiet'];
+          if (!rawQ || typeof rawQ !== 'object' || Array.isArray(rawQ)) throw new HttpFailure(400, 'demo_invalid_input');
+          const qObj = Wire.record(rawQ);
+          const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+          const start = Wire.text(qObj, 'start').trim();
+          const end = Wire.text(qObj, 'end').trim();
+          if (!hhmm.test(start) || !hhmm.test(end)) throw new HttpFailure(400, 'demo_invalid_input');
+          const tz = Wire.text(qObj, 'tz').trim() || Wire.text(Wire.object(next, 'quiet'), 'tz', 'UTC');
+          next['quiet'] = demoRecord(['enabled', 'start', 'end', 'tz'], [qObj['enabled'] === true, start, end, tz]);
+        }
+        this.devicePrefsMap.set(deviceId, next);
+        return cloneRecord(next);
+      }
     }
     throw new HttpFailure(404, 'demo_unsupported');
   }
