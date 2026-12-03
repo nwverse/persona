@@ -71,7 +71,9 @@ const {
   HTMLExecutionBudget,
   buildSandboxedHTMLDocument,
   clampHTMLCardHeight,
+  encodeHtmlUtf8Base64,
   isAllowedSandboxSubresourceUrl,
+  isSandboxInitialLoadUrl,
   parseHTMLCardBridgeMessage
 } = await import('../entry/src/main/ets/core/AssistantHTMLCard.ts');
 
@@ -338,4 +340,16 @@ test('DemoRepository wires HTML view blocks, /html-actions, and security boundar
   ]) {
     assert.ok(htmlCardSrc.includes(marker), `missing ${marker} in AssistantHTMLCard.ets`);
   }
+
+  assert.ok(htmlCardSrc.includes("loadData(encodeHtmlUtf8Base64(doc), 'text/html', 'base64')"));
+  assert.ok(htmlCardSrc.includes('isSandboxInitialLoadUrl'));
+  assert.ok(htmlCardSrc.includes('.onPageEnd('));
+
+  const sampleDoc = buildSandboxedHTMLDocument('<div style="color:#FFFFFF">测试🎉 100%</div>', 'nonce-1', false);
+  const b64 = encodeHtmlUtf8Base64(sampleDoc);
+  assert.equal(Buffer.from(b64, 'base64').toString('utf8'), sampleDoc);
+  assert.equal(isSandboxInitialLoadUrl('about:blank'), true);
+  assert.equal(isSandboxInitialLoadUrl('data:text/html;charset=utf-8;base64,PGI+'), true);
+  assert.equal(isSandboxInitialLoadUrl('https://example.com'), false);
+  assert.equal(isSandboxInitialLoadUrl('javascript:alert(1)'), false);
 });
