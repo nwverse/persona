@@ -135,20 +135,24 @@ func (s *Service) pushStreak(t Task, count int, last ScheduleRun) bool {
 	}
 	notifID := "ntf_" + randomHex(8)
 	n.ID = notifID
-	s.push(withCard(ctx, cardScheduleStreak), n)
-	s.recordNotification(ctx, notificationEntry{
-		id:        notifID,
-		kind:      assistantwire.NotificationKindRoutinePush,
-		source:    cardScheduleStreak,
-		title:     n.Title,
-		body:      n.Body,
-		machineID: n.DeviceID,
-		sessionID: n.SessionID,
-		taskID:    t.ID,
-		taskTitle: name,
-		runID:     last.ID,
-		runStatus: assistantwire.NotificationRunStatusFailed,
-		space:     t.Space,
-	})
+	res, err := s.pushResult(withCard(ctx, cardScheduleStreak), n)
+	if err == nil {
+		s.recordNotification(ctx, notificationEntry{
+			id:         notifID,
+			kind:       assistantwire.NotificationKindRoutinePush,
+			source:     cardScheduleStreak,
+			title:      n.Title,
+			body:       n.Body,
+			machineID:  n.DeviceID,
+			sessionID:  n.SessionID,
+			taskID:     t.ID,
+			taskTitle:  name,
+			runID:      last.ID,
+			runStatus:  assistantwire.NotificationRunStatusFailed,
+			space:      t.Space,
+			held:       res.Held,
+			heldReason: res.Reason,
+		})
+	}
 	return true
 }

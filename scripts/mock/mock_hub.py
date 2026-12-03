@@ -3206,7 +3206,7 @@ if os.environ.get("MOCK_TODO_TRIAGE") == "1":
 
 
 # MOCK_TODO_LIST=1|calm|failed (#3712, #3740): only these to-dos, for the To-dos list's header, filter and sort
-# screenshots. Every section has rows; due dates fall today, later this week, later this month, before today (an open PR,
+# screenshots; MOCK_TODO_SEEN_OPEN=1 adds a seen, unclosed finished turn (#19378). Every section has rows; due dates fall today, later this week, later this month, before today (an open PR,
 # overdue) and nowhere; two are high priority, two low; a fix and its regression test share issue #412 (one row,
 # "1 related"). The selected-cache decision waits on the owner (an ask). calm: nothing needs the owner. failed: also three
 # closed to-dos whose agent never started (#3713), one in the same plan as a to-do that really finished.
@@ -3222,12 +3222,12 @@ def _todo_list_fixture(variant):
         d = today + timedelta(days=n)
         return (min(d, cap) if cap else d).isoformat()
 
-    def agent(n, title, cwd, state, minutes, last, **kw):
+    def agent(n, title, cwd, state, minutes, last, machine="macbook", **kw):
         sid = f"c3d5e7f9-0000-4000-8000-{3712000 + n:012d}"
         status = {"working": "working", "needs_you": "blocked", "unread": "done", "idle": "idle"}[state]
         space = cwd.rstrip("/").rsplit("/", 1)[-1]
-        SESSIONS.append(sess("macbook", sid, title, cwd, status, state, space, 7, "1", 1, minutes, last, **kw))
-        return {"machine_id": "macbook", "session_id": sid, "linked_at": ago(minutes=minutes + 30), "released_at": None,
+        SESSIONS.append(sess(machine, sid, title, cwd, status, state, space, 7, "1", 1, minutes, last, **kw))
+        return {"machine_id": machine, "session_id": sid, "linked_at": ago(minutes=minutes + 30), "released_at": None,
                 "title": title, "cwd": cwd, "agent": "claude", "start_error": "", "source": "spawned", "via": ""}
 
     def todo(tid, title, minutes, agents=(), **kw):
@@ -3262,6 +3262,11 @@ def _todo_list_fixture(variant):
         todo(f"tl_stale_{i}", title, 60 * 24 * (3 + i), [agent(20 + i, title, p, "idle", 60 * 24 * (3 + i), "先到这里。")])
     for i, (title, days) in enumerate([("换一套设置页图标", 2), ("整理发布说明", 3), ("博客迁移到 Astro", 4), ("接入支付回调", 5)]):
         todo(f"tl_done_{i}", title, 60 * 24 * days, done_at=ago(days=days), **({"due_date": day(-8)} if i == 0 else {}))
+    if os.environ.get("MOCK_TODO_SEEN_OPEN") == "1":
+        # #19378: a finished turn the owner has seen (seen_at after its last move) on a to-do nobody closed: Check and
+        # close, open, with the ordinary empty tick (before #19378: Done). On studio: the apps list its session there.
+        todo("tl_seen_open", "账单导出加日期筛选", 90, [agent(9, "账单导出", p, "unread", 90, "日期筛选加好了，导出的文件也核对过。",
+             machine="studio")], seen_at=ago(minutes=30))
     if variant == "failed":
         failed = dict(done_at=ago(hours=12), start_error="rpc: connection closed", agents=[])
         todo("tl_failed_rce", "修复控制台远程执行漏洞", 60 * 12, plan_id="plan_tl_rce", **failed)
@@ -18957,18 +18962,19 @@ def fold_hierarchy(rows):
     ancestor on its machine is another listed row gets folded_under that ancestor, which gets children (its descendants by
     their own state). A tab's worker (tab_leads) has its lead as its parent and gets folded_as "worker" too; the lead's
     children count its workers. Orphans and cycles fold nowhere.
-    With side folding (#7944, SIDE_FOLD) a row that is no child and no Assistant row, whose parent_agent_id names another
-    listed non-Assistant row on its machine, has that row as its parent (before any tab lead): it gets folded_as "side"
+    With side folding (#7944, SIDE_FOLD) a row that is no child, whose parent_agent_id names another listed row of its own
+    kind on its machine (Agent under Agent, an assistant side chat under its assistant chat), has that row as its parent (before any tab lead): it gets folded_as "side"
     when that is its own step up, and a row that folds through a side without being one names the nearest in folded_side.
     The topmost row's children count the sides apart too (sides, sides_working, sides_needs_you, sides_unread)."""
     by = {(r["machine_id"], r["session_id"]): r for r in rows}
 
     def side_parent(r):
-        if not SIDE_FOLD or is_child_row(r) or r.get("assistant"):
+        # A side folds under a row of its own kind: an Agent's under an Agent, an assistant side chat under its chat.
+        if not SIDE_FOLD or is_child_row(r):
             return None
         p = r.get("parent_agent_id")
         row = by.get((r["machine_id"], p)) if p and p != r["session_id"] else None
-        return row if row is not None and not row.get("assistant") else None
+        return row if row is not None and bool(row.get("assistant")) == bool(r.get("assistant")) else None
     side_of = {(r["machine_id"], r["session_id"]): p for r in rows if (p := side_parent(r)) is not None}
     lead = tab_leads(rows, frozenset(side_of))
 
@@ -26535,6 +26541,7 @@ MOCK_HELP = [
     "MOCK_TURN_USAGE=1|multi|unpriced  What a finished exchange cost, after the reply's time: \"菜谱搜索按用时排序\" on Opus 5.5 (1), with a Sonnet 5.5 subagent (multi), or on Haiku 5.5 without a price (unpriced: its tokens); the main conversation's last exchange the same (#5426)",
     "MOCK_CF_ACCESS=<client id>:<client secret>  The hub behind Cloudflare Access: /api/ requests without those two CF-Access-Client-* headers get a 302 to an Access login (no token) or Access's 403 page (wrong token) (#3502)",
     "MOCK_TODO_PROJECTS=1  To-dos filed under the example knowledge-base projects (#7077: the detail's Project, Group By › Project)",
+    "MOCK_TODO_SEEN_OPEN=1  (with MOCK_TODO_LIST) One more to-do: its Agent finished a turn the owner has seen, and nobody closed it (Check and close, #19378)",
     "MOCK_KB_CORRECTIONS=1  Knowledge base: the lists links are held in, so links can be removed, and confirmed facts on one person (#6997)",
     "MOCK_KB_TOPICS_OFF=1  Knowledge points by topic starts off (the assistant's kb_topics), for the off state of the map (#7251)",
     "MOCK_KB_TOPICS=1  Knowledge base: five topics of knowledge points from the example projects and chats (Topics tab, a topic's page, the knowledge map)",

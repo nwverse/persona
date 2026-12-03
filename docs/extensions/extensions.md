@@ -144,6 +144,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `agent_filters` (version 1) | — | `id`, `title?` (≤ 40 characters), `when?` (name of a boolean field in the config), `agents?` (`claude` / `codex`), `originators?`, `added_dirs?`, `first_message_prefixes?` (at least one kind) | Declarative is enough | Which Agent sessions on your computers stay out of Agents, see "Agent filters" below |
 | `tunnels` (version 1) | — | `id`, `name` (1–40 characters, the row title in App settings) | Pure declaration; `configuration` must have a required `string` field `target_host`; `target_port` and `ssh_port`, if present, must be `integer` | When the phone cannot reach the hub address, connect through the App's built-in tunnel core; see "In-App tunnels" below |
 | `routine_facts` (version 1) | `routine_facts.` | `id`, `title` (1–80 characters) | RPC runtime, permission `routine_facts` | Facts and report sections for scheduled briefings, collected with the contribution ID, local date and report language; see "Facts and report sections for scheduled routines" below |
+| `inbox_scopes` (version 1) | `inbox_scope.` | `id`, `name` (1–40 characters) | RPC runtime | Named sets of connector channels the Inbox can be narrowed to, asked with `inbox_scope.list` and `inbox_scope.channels`; see "Inbox scopes" below |
 | `messaging` (version 1, #2138) | — | `id` (`^[a-z][a-z0-9_]{0,31}$`, also the source id in API paths and events), `name`, `icon?`, `capabilities?`, `composer_modes?`, `settings_ui?` (an `extension_page` from the same extension), `links?` | `runtime.http`, with `on_startup` in `activation_events` | The App's **Messages** entry: conversations, chats and sending all go through `/api/v1/messaging/<id>/…`, drawn by the App with shared native messaging components; see [extension-messaging.md](extension-messaging.md) |
 | `error_reports` (version 1, #5533) | `error_reports.` | `id`, `sources?` (`hub` / `manager` / `web` / `android` / `ios` / `mac` / `watch` / `vision`; omitted means all) | Process speaks the protocol, `on_startup`, permission `error_reports` | The hub's and the devices' errors and crashes, scrubbed, given to the program as `error_reports.deliver`; see "Error reports" below |
 | `auth_relay` (version 1, #5644) | `auth_relay.` | `id`, `name?`, `hosts` (exact lowercase host names, 1–16), `paths` (exact paths, 1–16; a trailing `/` is ignored) | Process speaks the protocol, permission `auth_relay`; **starts off** at install and when an upgrade adds it, whatever `off_by_default` says | Authorization links the user's Agents stop at, on these hosts and paths and printed by the Agent's own command, handed to the program as `auth_relay.complete` to complete with the account it is signed in with; see [auth-relay.md](../operations/auth-relay.md) |
@@ -1100,6 +1101,38 @@ up to 80 characters and a plain-text body of up to 1,600 characters. An empty ob
 Collect from a local snapshot when possible. The host calls up to eight sources in extension ID and contribution
 ID order, concurrently, with a shared two-second deadline and a 32 KiB limit on each response.
 Late or invalid responses are omitted from that run. Rendering an existing briefing uses its saved content.
+
+### Inbox scopes
+
+An extension that knows which conversations an Agent handles can let the owner narrow the Inbox to them. It names
+channels; the manager filters the list and never hands the extension an item (`docs/assistant/inbox.md`, "Channels and scopes").
+
+```json
+{
+  "contributes": {
+    "inbox_scopes": [{ "id": "agents", "name": "Agents" }]
+  }
+}
+```
+
+Use an RPC runtime. A host that supports this contract advertises `inbox_scopes: 1` in
+`initialize.hub.extension_points`. The host makes two calls, each with the manifest contribution ID:
+
+- `inbox_scope.list` `{contribution}` → `{scopes?: [{id, name, session?}]}`: the scopes offered now, at most 64. `id` is
+  the extension's own (1 to 128 bytes, no `/`), `name` 1 to 80 characters. `session: {machine_id, session_id}` names the
+  Agent session a scope stands for, so an app with that session selected can choose the scope.
+- `inbox_scope.channels` `{contribution, scope}` → `{channels?: [{source, id?}]}`: what the scope covers, at most 256
+  entries. `source` is a connector's id; `id` is a channel's id as that connector's things carry it
+  (`docs/protocol/connector-protocol.md`), and without one the entry is every item of the source. Answer the error
+  `not_found` for a scope that no longer exists.
+
+Both calls have a two-second deadline and a 64 KiB limit, and the host keeps an answer for 15 seconds. An answer that
+does not hold to the schema, a duplicate scope id or a late answer leaves the provider out of the scope list, and makes
+a scoped Inbox request fail with `scope_unavailable` instead of showing an empty list. Answer from a local snapshot.
+A contribution's `id` must be unique among all installed extensions' `inbox_scopes`, as for every point. The point needs no permission: the extension receives only its own ids, and the owner picks a scope explicitly.
+
+The TypeScript SDK dispatches by contribution ID (`inboxScopes: { agents: { list, channels } }`); a Go extension
+registers `ext.Program.InboxScopes`.
 
 ### Memory sources
 
@@ -2824,7 +2857,7 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   | `auth?` | How the credential is added to the request (#1317): `{header, value}`, where `${name}` in `value` is replaced with that credential from `env`, e.g. `{"header": "X-Api-Key", "value": "${FEED_TOKEN}"}`; if omitted, a gate with exactly one `secret` (which is in `env`) and a `base_env` uses `Authorization: Bearer ${<secret>}`. `{"env": true}`: the script needs the credential itself, so it is put into the assistant's environment as before (the assistant can read it; not recommended). The header cannot be `Host`, `Content-Type`, `Origin`, `Cookie` or others managed by the proxy or transport |
   | `socket_env?` | (#12904) The one of `env` holding the extension's unix socket on the manager's machine: the gate is **relayed**, so it works when the assistant runs on another computer than the hub. Needs `base_env` (the address the script calls when it is given one; the extension's `assistant.credentials` leaves it empty) and one `secret` (or an `auth` header saying how the token goes). The node's proxy gives the process its address in `base_env` and neither the socket nor the token, holds each call to `rules` as for any proxied gate, and sends it to the manager (`gate.relay`), which asks the extension for its credentials, dials the socket, puts the token on the call and returns the answer (bodies up to 8 MiB each way). The hub gives such a gate no `auth`, so a node from before keeps putting the socket and token into the process (it works only on the hub's machine, as before); the script should call `$<base_env>` when it is set and the socket otherwise |
 
-  - **Credentials**: the hub only gives them to the node running the assistant (`assistant.lark`; the node normally asks at most once a minute, and asks again after an explicit invalidation) by calling the extension's `assistant.credentials {contribution}` → `{env}`; only names declared in `env` are kept, never written to disk or logs.
+  - **Credentials**: the hub only gives them to the node running the assistant (`assistant.lark`; the node normally asks at most once a minute, and asks again after an explicit invalidation) by calling the extension's `assistant.credentials {contribution}` → `{env}`; only names declared in `env` are kept, never written to disk or logs. For a relayed gate on a non-default assistant computer, the manager instead sends only the gate metadata with no `env` values or `auth`; `gate.relay` obtains the credentials and socket on the manager at call time.
     **Credentials never enter the assistant's process** (#1317, `node/gateproxy.go`): the node starts a loopback-only proxy locally and gives each assistant process its own address (`http://127.0.0.1:<port>/<random string>`, invalid once the process ends),
     put into `base_env`; the variables used by `secret` and `auth` are not given, and the rest of `env` is given as usual. The command wrapper (`~/.persona/assistant-bin/<command>`, running the script in the skill directory) requests `$<base_env><path>` as usual;
     the proxy appends the path to the real API address, adds the credential per `auth`, forwards only the headers scripts commonly use (`Accept`, `Content-Type`, those in `headers`…; the request's own `Authorization` and `Cookie` are removed), and replaces `Origin` with the API's own.

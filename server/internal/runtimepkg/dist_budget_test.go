@@ -177,7 +177,14 @@ func TestDistBudget(t *testing.T) {
 	// in runtime-sdk (3,571 B total), bringing the generated packages to 381,860 B.
 	// Saying which Antigravity rows are conversations Persona neither started nor continued (`agy_native`), and
 	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
-	const budget = 382_035
+	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
+	// Acknowledging cancellations before native session creation adds 106 B.
+	// Antigravity bounded sign-in grace replacement, auth-generation worker cutover, stale-process token reversion guard, and darwin active-file Keychain bypass add 2,501 B (382,450 B -> 384,951 B).
+	// Antigravity transcript admission, watched retention, and bounded single-flight reads add 1,644 B in map.js (384,948 B -> 386,592 B).
+	// The previous budget had 3 B of headroom, so increase it by 1,641 B.
+	// An explicit switch for the Antigravity Assistant Bash command gate in Full access adds 57 B in the merged
+	// build (388,364 B).
+	const budget = 388_364
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

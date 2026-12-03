@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +22,11 @@ const assistantHome = "/home/u/.persona/assistant"
 // the main conversation conv1 supervises it and no leader is configured), its agents s1 and s2 on mac.
 type routeEnv struct {
 	*fleetTest
-	todo   Todo
-	agents []proto.Session // mac's sessions
+	todo        Todo
+	agents      []proto.Session // mac's sessions
+	raiseCtx    context.Context
+	raiseCancel context.CancelFunc
+	raiseWG     sync.WaitGroup
 }
 
 func newRouteEnv(t *testing.T, st Store, leaders bool) *routeEnv {
@@ -44,6 +48,7 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 	}
 	s, f := ft.s, ft.f
 	shortSupervise(t, s)
+	stopHolds(t, s)
 	noDirectionsTimers(s)
 	askHoldFor = time.Hour // tests move cards up by hand (askTick)
 	ctx := context.Background()
@@ -82,7 +87,22 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 			t.Fatal(err)
 		}
 	}
-	return &routeEnv{fleetTest: ft, todo: todoNow(s, todo.ID), agents: agents}
+	raiseCtx, raiseCancel := context.WithCancel(context.Background())
+	env := &routeEnv{fleetTest: ft, todo: todoNow(s, todo.ID), agents: agents, raiseCtx: raiseCtx, raiseCancel: raiseCancel}
+	t.Cleanup(func() {
+		env.raiseCancel()
+		env.raiseWG.Wait()
+		s.fleet.mu.Lock()
+		for _, p := range s.fleet.interactions {
+			if p.orphaned != nil {
+				p.orphaned.Stop()
+				p.orphaned = nil
+			}
+		}
+		s.fleet.mu.Unlock()
+		waitAnsweredCardHooks(t, s)
+	})
+	return env
 }
 
 func askQuestion(id, session string) proto.Interaction {
@@ -96,14 +116,30 @@ func askPermission(id, session string) proto.Interaction {
 		ToolInput: []byte(`{"command":"git push origin feat/x"}`), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
 }
 
-// raise asks ix as a hook would; the channel has its answer once it has one.
+// raise asks ix as a hook would; the channel has its answer once it has one. It waits for registration and
+// announcement to finish (or an early return) so callers see the settled initial route before asserting or exiting.
 func (e *routeEnv) raise(ix proto.Interaction) <-chan proto.Resolution {
+	e.t.Helper()
 	out := make(chan proto.Resolution, 1)
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	ctx := e.raiseCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.raiseWG.Add(1)
 	go func() {
-		res, _ := e.s.waitInteraction(context.Background(), ix)
+		defer e.raiseWG.Done()
+		defer close(done)
+		res, _ := e.s.waitInteractionReady(ctx, ix, nil, ready)
 		out <- res
 	}()
-	e.waitPendingID(ix.ID)
+	select {
+	case <-ready:
+	case <-done:
+	case <-time.After(5 * time.Second):
+		e.t.Fatalf("timed out waiting for card %s", ix.ID)
+	}
 	return out
 }
 
