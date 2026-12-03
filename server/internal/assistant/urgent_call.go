@@ -13,8 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Urgent calls (docs/assistant/urgent-call.md, #8734): when a matter can't wait, the assistant rings the owner's iPhone
@@ -64,6 +66,15 @@ type urgentCallSettings struct {
 	DailyCap     int          `json:"daily_cap"`
 	Quiet        *urgentQuiet `json:"quiet"`
 	RetryMinutes int          `json:"retry_minutes"`
+	// RingComputers: a call rings the computers too (the Persona pages open that ring, the browsers with Web Push
+	// that do), besides the phones; nil is on (the default, and every setting saved before it). A client that does not
+	// know it leaves it out of what it saves, and the saved value stays (putUrgentSettings).
+	RingComputers *bool `json:"ring_computers,omitempty"`
+}
+
+// ringsComputers: the computers ring too (on unless the owner turned it off).
+func (set urgentCallSettings) ringsComputers() bool {
+	return set.RingComputers == nil || *set.RingComputers
 }
 
 func defaultUrgentCallSettings() urgentCallSettings {
@@ -248,6 +259,8 @@ func (s *Service) writeUrgentSettings(w http.ResponseWriter, r *http.Request, se
 			today = countedMatters(calls)
 		}
 	}
+	on := set.ringsComputers()
+	set.RingComputers = &on // said either way, so a client shows the switch as it is
 	apierr.WriteJSON(w, map[string]any{"settings": set, "builtin": builtinUrgentRules, "today": today, "can_write": fullRole(r)})
 }
 
@@ -280,6 +293,9 @@ func (s *Service) putUrgentSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	before, _ := s.urgentSettings(r.Context())
+	if set.RingComputers == nil {
+		set.RingComputers = before.RingComputers // a client that does not know it keeps what was saved
+	}
 	if err := st.PutSetting(r.Context(), urgentCallSettingsKey, set); err != nil {
 		urgentErr(w, 503, "store")
 		return
@@ -420,7 +436,8 @@ func (s *Service) postUrgentCallState(w http.ResponseWriter, r *http.Request) {
 	}
 	report := callReport{state: body.State, seconds: min(max(body.Seconds, 0), callSecondsMax),
 		outcome: clipRunesTo(strings.TrimSpace(body.Outcome), callOutcomeMax), transcript: clipRunesTo(strings.TrimSpace(body.Transcript), callTranscriptMax)}
-	c, err := s.reportCall(r.Context(), st, r.PathValue("id"), report, time.Now())
+	now := time.Now()
+	c, err := s.reportCall(r.Context(), st, r.PathValue("id"), report, now)
 	switch {
 	case errors.Is(err, errCallNotFound):
 		urgentErr(w, 404, "not_found")
@@ -429,6 +446,9 @@ func (s *Service) postUrgentCallState(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		urgentErr(w, 503, "store")
 	default:
+		if reviewOfCall(c) != "" { // a review meeting's call is on the device that answered it (live_calls.go)
+			s.reviewCallLive(r.Context(), c, body.State, wireids.DeviceID(r.Header.Get(extwire.HeaderDevice)), now)
+		}
 		apierr.WriteJSON(w, urgentCallView(c))
 	}
 }

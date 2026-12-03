@@ -23,6 +23,7 @@ import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
 import { hostedManagerAttention, hostedManagersForMachine, offlineManagerOf, useRoster, type Manager } from "../lib/managers";
 import { useMachineMetrics } from "../lib/machine-metrics";
+import { BUILTIN_MANAGER, chooseManager } from "../lib/manager-choice";
 import { offlineHandoffAgents } from "../lib/machine-handoff";
 import { onHubEvent, useStore } from "../lib/store";
 import { useFullAgentSessions } from "../lib/sessions";
@@ -283,7 +284,10 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         </div>
       </FleetScroll>
       <AlertSheetHost sheet={sheet} machines={machines} metrics={metrics} sessions={full.sessions} known={known} records={records} launcherIssues={launcherIssues} roster={roster} onKind={openAlert} onClose={() => setSheet(null)} onReconnect={reconnect} />
-      <AddComputer open={!!adding} again={adding?.again} onClose={() => setAdding(null)} />
+      <AddComputer open={!!adding} again={adding?.again} onClose={() => setAdding(null)} onSSHAdded={() => {
+        if (roster) chooseManager(BUILTIN_MANAGER);
+        if (view !== "cards") chooseView("cards");
+      }} />
       {helping && <HelpDialog topic="add_computer" machine="" step={null} onClose={() => setHelping(false)} onAction={() => {}} />}
     </div>
   );
@@ -372,7 +376,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
           {needsYou !== undefined && needsYou > 0 && (
             <a href={href(waiting)} onClick={(e) => onLinkClick(e, waiting)}
               className="inline-flex min-h-11 shrink-0 items-center rounded-control focus-visible:outline-accent">
-              <span className="whitespace-nowrap rounded-full bg-field px-2 py-1 text-submeta font-medium text-attention">
+              <span className="whitespace-nowrap rounded-full bg-field px-2 py-1 text-submeta font-medium text-status-needs-ink">
                 {stateCount("needs_you", needsYou)}
               </span>
             </a>

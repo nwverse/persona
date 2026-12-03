@@ -1,9 +1,11 @@
-// Package knowledgeuihost is the seam between the core and the knowledge pages' module (internal/modules/knowledge-ui,
-// docs/architecture/core-and-modules.md "Knowledge UI"): what the core asks of the module (Layer) and what the module
+// Package knowledgeuihost is the seam between the core and the knowledge history import's module
+// (internal/modules/knowledge-history, docs/architecture/core-and-modules.md "Knowledge history import"): what the core asks of the module (Layer) and what the module
 // asks of the core (Host), each in terms both sides name (the standard library, the knowledge base, the contracts).
 // The composition root (internal/modules/all) provides the module in the init of its file, under the module's build
 // constraint; without it nothing is provided and the core runs with no such layer: no history import, its tools and
-// its chat lists, and knowledge base days without the marks of what the owner sent from Persona.
+// its chat lists, and no checkpoint for an installed import provider to read. The marks of what the owner sent from
+// Persona on a knowledge base day are the core's (internal/assistant/kbsent): the sent-as-user ledger and
+// the day files they are read from both are.
 //
 // The module is provided while the program initializes, before main runs, and only read afterwards.
 package knowledgeuihost
@@ -22,11 +24,20 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// ModuleID is the module's id (its module.json): the kernel's switch turns it off by this name.
-const ModuleID = "knowledge-ui"
+// ModuleID is the module's id (its module.json): the kernel's switch turns it off by this name, and by PagesModuleID
+// (modapi.ImpliedOff).
+const ModuleID = "knowledge-history"
+
+// PagesModuleID is the knowledge pages' client-only module (modapi.ClientModules), the id the history import had
+// until #16266: switching it off switches the import off too.
+const PagesModuleID = "knowledge-ui"
 
 // Layer is what the core asks of the knowledge pages' module.
 type Layer interface {
+	// ProviderCheckpoint is the import's durable progress for the chat an installed provider's binding names
+	// (kb.import_checkpoint, kb.sent_markers; docs/assistant/knowledge.md "Reading a selected import from an
+	// extension"): false unless the owner's approved plan lists that exact chat and still covers what the selection
+	// reads of it.
 	ProviderCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool)
 	// Tool runs one of the history import's assistant tools (kb_history_plan, kb_history_status, kb_history_stop,
 	// kb_history_resume).
@@ -42,8 +53,6 @@ type Layer interface {
 	ChatsProblem(err error, l i18n.Lang) (problem, text string)
 	// Need is what the import reads of chat c of the connector now, by the selection.
 	Need(sel *kb.Selection, ret kb.Retention, connector string, c connectorwire.HistoryChat) kb.ReadPlan
-	// Day is the day p names with the lines the owner sent from Persona marked.
-	Day(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error)
 }
 
 // Host is what the module asks of the core: the same methods as the module's own Host.
@@ -73,12 +82,6 @@ type Host interface {
 	HistoryPage(ctx context.Context, id string, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error)
 	HistoryAnchors(ctx context.Context, id string, q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error)
 	ArchiveMedia(ctx context.Context, id, ref string) (connectorwire.Media, error)
-	// HasSentLedger: the store keeps the ledger of what was written as the owner; SentAsUsersForArchive reads one
-	// connector's rows of it in [since, until), oldest first.
-	HasSentLedger() bool
-	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error)
-	// DayStart is the start of the day now is in, in now's zone.
-	DayStart(now time.Time) time.Time
 }
 
 var port = moduleswitch.NewPort[func(Host) Layer]("knowledgeuihost")

@@ -363,7 +363,7 @@ class AssistantDrawerShotsTest {
                         AssistantDrawer("", {}, groups, active = active, hasMain = false,
                             onEnd = {}, onMain = {}, onOpen = { openedChats += it }, onInfo = {}, onNew = {}, onSettings = {},
                             onArchive = {}, onRename = {}, onDiagnostics = {}, onLeader = {}, onOpenAgent = { openedAgents += it },
-                            found = found, shadedPlace = shadedPlace, arranger = arranger)
+                            found = found, fullWindowSearch = !compact, shadedPlace = shadedPlace, arranger = arranger)
                     }
                 }
             }
@@ -395,6 +395,9 @@ class AssistantDrawerShotsTest {
         openedAgents.clear()
         androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
         rule.waitForIdle()
+        rule.onNodeWithText(boundDirectionName).assertIsSelected()
+        rule.onNodeWithText(targetlessDirectionName).assert(!isSelected())
+        rule.onAllNodes(isSelected()).assertCountEquals(1)
         rule.onAllNodesWithContentDescription("对话操作").assertCountEquals(1)
         rule.onNodeWithText(boundDirectionName).performTouchInput { click() }
         assertEquals(listOf(outsideTarget), openedAgents)
@@ -469,6 +472,7 @@ class AssistantDrawerShotsTest {
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)
         var fontScale by mutableFloatStateOf(1f)
+        var fullWindowSearch by mutableStateOf(false)
         rule.setContent {
             val density = LocalDensity.current
             val configuration = Configuration(LocalConfiguration.current).apply {
@@ -483,7 +487,7 @@ class AssistantDrawerShotsTest {
                         Box(Modifier.testTag("shot").width(400.dp).height(1400.dp).background(PersonaTheme.palette.background)) {
                             AssistantDrawer("", {}, groups, active = null, hasMain = false,
                                 onEnd = null, onMain = {}, onOpen = {}, onInfo = {}, onNew = {}, onSettings = {},
-                                onOpenAgent = {})
+                                onOpenAgent = {}, fullWindowSearch = fullWindowSearch)
                         }
                     }
                 }
@@ -509,13 +513,23 @@ class AssistantDrawerShotsTest {
             fontScale = scale
             androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
             rule.waitForIdle()
-            // Only the real conversation has a read state; outside rows show tree counts/running, never a fabricated Seen.
-            rule.onAllNodesWithText("已看").assertCountEquals(if (s == AppStyle.Glass) 0 else 1)
+            // Narrow non-merged drawer renders compact single-line rows across all three styles (no StatusLabel line).
+            rule.onAllNodesWithText("已看").assertCountEquals(0)
             val font = if (scale > 1f) "large" else "default"
             val name = "drawer-directions-outside-${s.name.lowercase()}-${if (d) "dark" else "light"}-$font"
             val bitmap = capture(name)
             if (scale == 1f) standard[s to d] = bitmap
             else assertFalse("large text must change $name", standard.getValue(s to d).sameAs(bitmap))
+        }
+        // Wide mode (fullWindowSearch = true) retains StatusLabel for the real conversation only, never outside rows.
+        fontScale = 1f
+        dark = false
+        fullWindowSearch = true
+        for (s in listOf(AppStyle.Brief, AppStyle.Board)) {
+            style = s
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            rule.waitForIdle()
+            rule.onAllNodesWithText("已看").assertCountEquals(1)
         }
     }
 
@@ -563,6 +577,14 @@ class AssistantDrawerShotsTest {
         for (s in AppStyle.entries) for (d in listOf(false, true)) {
             style = s; dark = d
             androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            rule.waitForIdle()
+            val leadLeft = rule.onNodeWithText("增长", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+            val taskLeft = rule.onNodeWithText("上线支付", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+            val agentLeft = rule.onNodeWithText("Agent 甲", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+            val subAgentLeft = rule.onNodeWithText("子 Agent", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot.left
+            assertTrue("$s/$d task title ($taskLeft) must sit deeper than lead title ($leadLeft)", taskLeft > leadLeft)
+            assertTrue("$s/$d agent title ($agentLeft) must sit deeper than task title ($taskLeft)", agentLeft > taskLeft)
+            assertTrue("$s/$d sub-agent title ($subAgentLeft) must sit deeper than agent title ($agentLeft)", subAgentLeft > agentLeft)
             capture("drawer-direction-open-${s.name.lowercase()}-${if (d) "dark" else "light"}")
         }
     }

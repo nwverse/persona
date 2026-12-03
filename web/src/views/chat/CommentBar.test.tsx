@@ -5,14 +5,15 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { onJumpToComment, rangeFor } from "../../lib/comment-marks";
 import { textQuote, parseCommentBlock } from "../../lib/comments";
 import { addQuote, getQuotes, removeQuote, setQuotes, withQuoteBlock } from "../../lib/drafts";
-import { t } from "../../i18n";
+import { currentLanguage, initI18n, t } from "../../i18n";
+import { Toasts } from "../../ui/atoms";
 import { GutterNumber, LineBox, useLinePick } from "../session/files/LineComment";
 import { ChatActionsContext } from "./chat-actions";
 import { CommentBar, placeCommentBar, placePaneDockedBar, type CommentBarBounds } from "./CommentBar";
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
 import { preloadCommentsPopover } from "./CommentCard";
-import { QuoteBars } from "./Quote";
+import { QuoteBars } from "./ComposerQuoteBars";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,6 +59,105 @@ describe("inline comment floating bar and compact composer chip (#11585)", () =>
     document.getSelection()?.removeAllRanges();
     setQuotes(draftKey, []);
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const barButton = (label: string) => document.querySelector<HTMLButtonElement>(`[data-comment-bar] button[aria-label="${label}"]`);
+  const translationPreview = () => document.querySelector<HTMLElement>("[data-comment-translation]");
+
+  it.each([
+    ["en", "Press C to focus comment"],
+    ["zh-Hans", "按 C 键聚焦评论"],
+    ["ja", "C キーでコメント欄にフォーカス"],
+  ] as const)("names the comment input's C shortcut in %s", async (lang, expected) => {
+    const previous = currentLanguage();
+    try {
+      await initI18n(lang);
+      await act(async () => root.render(<CommentBar anchor={{ x: 200, top: 100, bottom: 120 }} shortcutHint="C" onSave={() => {}} onCancel={() => {}} />));
+      const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+      const shortcut = document.querySelector<HTMLElement>("[data-comment-shortcut]")!;
+      expect(shortcut.title).toBe(expected);
+      expect(shortcut.parentElement).toBe(input.parentElement);
+      expect(input.getAttribute("aria-keyshortcuts")).toBe("C");
+      act(() => input.focus());
+      expect(document.querySelector("[data-comment-shortcut]")).toBeNull();
+    } finally {
+      await initI18n(previous);
+    }
+  });
+
+  it("copies the original selection with feedback and hides quick actions while editing a note", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const source = "  selected words\n";
+    const translate = vi.fn();
+    const onSave = vi.fn();
+    act(() => root.render(<><CommentBar selectionText={source} onTranslateSelection={translate} onSave={onSave} onCancel={() => {}} /><Toasts /></>));
+    const copy = barButton(t("chat-comments.copy_selection"))!;
+    const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    await act(async () => copy.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(source);
+    expect(document.body.textContent).toContain(t("ui-atoms.copied"));
+    expect(document.activeElement).not.toBe(input);
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => input.focus());
+    expect(barButton(t("chat-comments.copy_selection"))).toBeNull();
+    expect(barButton(t("chat-comments.translate_selection"))).toBeNull();
+    act(() => { setInputValue(input, " "); input.blur(); });
+    expect(barButton(t("chat-comments.copy_selection"))).toBeNull();
+    expect(barButton(t("chat-comments.translate_selection"))).toBeNull();
+  });
+
+  it("loads, retries and copies an inline translation and repositions the taller bar", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    let fail!: (error: Error) => void;
+    const translate = vi.fn<NonNullable<React.ComponentProps<typeof CommentBar>["onTranslateSelection"]>>()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }))
+      .mockResolvedValueOnce("A translated excerpt.");
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.querySelector("[data-comment-translation]") ? this.textContent?.includes("A translated excerpt.") ? 185 : 96 : 44;
+    });
+    const onSave = vi.fn();
+    act(() => root.render(<CommentBar anchor={{ x: 400, top: 390, bottom: 410 }} bounds={{ left: 80, right: 760, top: 80, bottom: 540 }} selectionText="Source" onTranslateSelection={translate} onSave={onSave} onCancel={() => {}} />));
+    const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
+    expect(bar.style.top).toBe("418px");
+    act(() => barButton(t("chat-comments.translate_selection"))!.click());
+    expect(translationPreview()?.querySelector('[role="status"]')?.textContent).toBe(t("chat-messageactions.translating"));
+    await act(async () => fail(new Error("Temporary failure")));
+    expect(translationPreview()?.querySelector('[role="alert"]')?.textContent).toBe(t("chat-messageactions.translation_failed"));
+    const retry = translationPreview()?.querySelectorAll("button");
+    await act(async () => Array.from(retry ?? []).find((button) => button.textContent === t("chat-chatview.retry"))!.click());
+    expect(translate).toHaveBeenCalledTimes(2);
+    expect(translationPreview()?.textContent).toContain("A translated excerpt.");
+    expect(bar.style.top).toBe("197px");
+    expect(bar.style.maxHeight).toBe("444px");
+    await act(async () => barButton(t("chat-comments.copy_translation"))!.click());
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("A translated excerpt.");
+    act(() => barButton(t("common.close"))!.click());
+    expect(translationPreview()).toBeNull();
+    expect(bar.style.top).toBe("418px");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("closes an in-flight translation when the comment input takes focus", async () => {
+    let finish!: (text: string) => void;
+    let active!: () => boolean;
+    const translate = (current: () => boolean) => {
+      active = current;
+      return new Promise<string>((resolve) => { finish = resolve; });
+    };
+    act(() => root.render(<CommentBar selectionText="Source" onTranslateSelection={translate} onSave={() => {}} onCancel={() => {}} />));
+    act(() => barButton(t("chat-comments.translate_selection"))!.click());
+    expect(active()).toBe(true);
+    const input = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    act(() => input.focus());
+    expect(active()).toBe(false);
+    expect(translationPreview()).toBeNull();
+    await act(async () => finish("Late translation"));
+    act(() => input.blur());
+    expect(barButton(t("chat-comments.translate_selection"))).not.toBeNull();
+    expect(translationPreview()).toBeNull();
   });
 
   it("clamps floating bar position inside the viewport and flips above when near the bottom", () => {

@@ -39,12 +39,18 @@ export interface MenuItem {
   tag?: string;
   /** How many things wait behind the row (an assistant's agents and inbox items), as a count at its end; 0: none. */
   badge?: number;
+  /** The badge's color: "needs" (the default) is the Needs-you system blue for things waiting for you; "neutral" is a
+   *  plain count with no call to act (starred messages), so it never borrows the Needs-you color. */
+  badgeTone?: "needs" | "neutral";
   /** What a screen reader says for `badge` ("3 things waiting for you"); the number alone without it. */
   badgeLabel?: string;
   /** The whole row is drawn faded (an offline assistant) yet chosen like any other, unlike `disabled`. */
   dim?: boolean;
   state?: StatusMarkState;
   checked?: boolean;
+  /** The row is the page on screen (a list of places, as the pinned Agents' menu): drawn in the sidebar's current-row
+   *  shade, aria-current. */
+  current?: boolean;
   /** The row is one choice of a set and `checked` marks the chosen one (permission mode, effort, model): it is a
    *  menuitemradio with aria-checked, so screen readers say which is selected. A row that sets only `checked` (an
    *  on/off toggle, a filter) stays a plain menuitem. */

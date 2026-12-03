@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -87,6 +88,15 @@ func relayFailureOf(err error) relayFailure {
 	}
 	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) { // machine_offline or transport proved nothing went out
 		return relayFailedNotNow
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy {
+		var status struct {
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(re.Data, &status) == nil && status.Reason == logicalSwitchingReason {
+			return relayFailedNotNow
+		}
 	}
 	code, coded := relayErrCode(err)
 	switch {
@@ -255,6 +265,9 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 	case msg.Tool == noticeTool && (msg.State == "needs" || msg.State == "failed"):
 		what = "the push it stood for goes out"
 		return false, func(ctx context.Context) { s.quietNoticeRefused(ctx, msg) }
+	case msg.Tool == pushDeliveryFailedTool:
+		what = "it leaves the queue; push delivery failure already recorded"
+		return false, nil
 	case msg.Tool == chatReplyTool:
 		// The chat's later batches wait the gap as after one that went in, and the owner is pushed once for this
 		// conversation until a chat reply goes into it again (chatReplyRefused).
@@ -279,6 +292,7 @@ func (s *Service) moveRelay(to string, msg relayMsg) bool {
 		return false
 	}
 	msg.TriedAt, msg.Looks, msg.LookAfter = time.Time{}, 0, time.Time{} // no try of it went to to
+	msg.DoubtedAt, msg.ConfirmFails, msg.DeliveryQueued = time.Time{}, 0, false
 	id := relayMsgID(to, msg)
 	q := b.st.Queue[to]
 	if slices.ContainsFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }) {
@@ -396,11 +410,26 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 	}
 	switch msg.State {
 	case "needs":
-		ix, ok := s.pendingIx(msg.Card)
+		ix, ok := s.pendingUnroutedIx(msg.Card)
 		if msg.Card == "" {
-			ix, ok = s.newestTaskCard(t)
+			ix, ok = s.newestUnroutedTaskCard(t)
 		}
-		if ok && !s.muted(ix.MachineID, ix.SessionID) {
+		if !ok {
+			return
+		}
+		if ix.Kind == proto.IxPermission && s.handNonOwnerCard(ix) {
+			return
+		}
+		if !s.muted(ix.MachineID, ix.SessionID) {
+			if esc, wasEsc := s.escalatedCardOf(ctx, ix); wasEsc {
+				if esc.inApp {
+					return
+				}
+				if esc.explicit {
+					s.notifyInteractionWithEscalation(s.withTask(ix), s.machineName(ix.MachineID), s.linkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
+					return
+				}
+			}
 			s.notifyInteraction(s.withTask(ix), s.machineName(ix.MachineID), s.linkCovers(ix))
 		}
 	case "failed":
@@ -414,8 +443,22 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 	}
 }
 
-// newestTaskCard is the card raised last among those task t's agents wait on; false when none waits.
-func (s *Service) newestTaskCard(t Todo) (proto.Interaction, bool) {
+// pendingUnroutedIx returns a still-pending card that is neither claimed nor held by a supervisor route.
+func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
+	if id == "" {
+		return proto.Interaction{}, false
+	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id]
+	if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+		return proto.Interaction{}, false
+	}
+	return p.ix, true
+}
+
+// newestUnroutedTaskCard is the newest pending card of task t's agents not held by a supervisor route.
+func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
 	want := map[string]map[string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil {
@@ -428,11 +471,17 @@ func (s *Service) newestTaskCard(t Todo) (proto.Interaction, bool) {
 	}
 	var newest proto.Interaction
 	found := false
-	for _, list := range s.pendingOf(want) {
-		for _, ix := range list {
-			if !found || ix.CreatedAt.After(newest.CreatedAt) {
-				newest, found = ix, true
-			}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+			continue
+		}
+		if !want[p.ix.MachineID][p.ix.SessionID] {
+			continue
+		}
+		if !found || p.ix.CreatedAt.After(newest.CreatedAt) {
+			newest, found = p.ix, true
 		}
 	}
 	return newest, found

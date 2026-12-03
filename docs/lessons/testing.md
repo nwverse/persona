@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
+  A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
+  inside the numbered row loop so both failures identify the damaged line without an incomplete report.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -503,6 +507,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `TRUNCATE` gives every table it names new files, whether it had a row or not, so clearing two dozen mostly empty tables before each test cost more than many of the tests. Check the tables the cascade reaches in one statement and truncate only those with a row (`db.truncateNonEmpty`). Don't replace it with `DELETE`: it does not cascade, and `devices` has a `BEFORE DELETE` trigger (`devices_guarded_delete`, hub 0435) that refuses an unguarded delete with "push retirement requires a guarded writer".
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
+- pgx cancels a statement whose context ends: it sends Postgres a cancel request over a new connection, then closes the old one. A cleanup that must return by a deadline should stop waiting there, not cancel. A cancelled `DROP DATABASE` that was waiting on a checkpoint is lost, while Postgres finishes a statement whose client has gone (`client_connection_check_interval` 0). Until #20956, 9 of 11 run databases a hub deploy left behind were drops cancelled at the 30 s deadline (`dbtest.dropAll`).
 
 ## An edit a watcher must see once is written whole (2026-11-13, #2174)
 
@@ -620,6 +625,15 @@ Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helpe
 ## Keep service proxy routing out of server fixtures (2026-11-08, #1175)
 
 - Server test children must not inherit service proxy routing (#1175). An ambient HTTPS proxy redirected a local Git clone and synthetic voice DNS fixtures, and remained visible outside an extension sandbox. A local rejecting proxy reproduced all four failures; isolating only the test child's upper/lowercase HTTP, HTTPS, ALL and NO proxy variables made the unchanged fixtures pass. `server_test_env.clean_environment` removes that routing at launch; explicit fixture proxy setup still works. Preserve the parent's route for toolchain resolution, dependency preparation and publishing, rather than changing production proxy settings or increasing test deadlines.
+
+## Keep the Manager's cutover declaration in the package manifest (#21005)
+
+The Hub's local package index records the verified program identities and hashes. It omits the release's
+`hub_preflight` declaration. A standalone Manager that reads that index can stage the new executable without
+learning its predecessor generation, then fail its database compatibility check. The
+[isolated cutover drill](../operations/testing.md#controlled-upgrade-cutover-drill) uses the immutable package
+directory supported by the private release publisher. It makes the complete release manifest and the matching
+program visible through that directory after the Hub confirms.
 
 ## A shell proxy sends the mock suites' loopback calls away (2026-11-18, #10465)
 

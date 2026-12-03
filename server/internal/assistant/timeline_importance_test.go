@@ -397,3 +397,273 @@ func TestTimelineImportanceRetriesDegradationAndRewindIsolation(t *testing.T) {
 		t.Fatalf("unexpected event type: %q", assistantwire.TimelineHighlightsChanged)
 	}
 }
+
+func TestTimelineImportanceOmittedMarksTreatedAsEmpty(t *testing.T) {
+	ctx := t.Context()
+
+	// Direct parsers: omitted "marks" must parse cleanly as empty marks, not invalid JSON.
+	marks, reason, err := parseTimelineSingleResponse(`{}`)
+	if err != nil {
+		t.Fatalf("parseTimelineSingleResponse({}): %v", err)
+	}
+	if len(marks) != 0 || reason != "" {
+		t.Fatalf("parseTimelineSingleResponse({}) = (%v, %q), want empty", marks, reason)
+	}
+
+	known := map[proto.UserInputItemID]bool{"t1": true, "t2": true}
+	parsed, err := parseTimelineBatchResponse(`{"results":[{"id":"t1"},{"id":"t2","marks":["decision"],"reason":"Locked scope"}]}`, known)
+	if err != nil {
+		t.Fatalf("parseTimelineBatchResponse omitted marks: %v", err)
+	}
+	if len(parsed) != 2 {
+		t.Fatalf("parsed batch entries = %d, want 2", len(parsed))
+	}
+	if len(filterModelImportanceMarks(parsed["t1"].Marks)) != 0 {
+		t.Fatalf("t1 marks = %v, want empty", parsed["t1"].Marks)
+	}
+	if !slices.Equal(filterModelImportanceMarks(parsed["t2"].Marks), []string{proto.MarkDecision}) {
+		t.Fatalf("t2 marks = %v, want [decision]", parsed["t2"].Marks)
+	}
+
+	// Production single & batch judges: omitted "marks" returns empty marks and caches both batch rows.
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, &highlightRichStore{memHistoryStore: newMemHistoryStore()})
+	s.timelineImportanceChat = &stubTimelineChatModel{
+		fn: func(_ int, req ai.Request) (ai.Reply, error) {
+			if strings.Contains(req.Messages[0].Content, `"turns":[`) {
+				return ai.Reply{Text: `{"results":[{"id":"t1"},{"id":"t2","marks":["decision"],"reason":"Locked scope"}]}`}, nil
+			}
+			return ai.Reply{Text: `{}`}, nil
+		},
+	}
+
+	turns := []timelineTurnMaterial{
+		{item: "t1", seq: 1, ask: "ok", answer: "continuing", hash: "h1"},
+		{item: "t2", seq: 3, ask: "Lock Postgres only.", answer: "Locked.", hash: "h2"},
+	}
+	sMarks, sReason, err := s.judgeTimelineTurnSingle(ctx, turns[0], nil)
+	if err != nil {
+		t.Fatalf("judgeTimelineTurnSingle omitted marks: %v", err)
+	}
+	if len(sMarks) != 0 || sReason != "" {
+		t.Fatalf("judgeTimelineTurnSingle omitted marks = (%v, %q), want empty", sMarks, sReason)
+	}
+
+	rows, err := s.judgeTimelineTurnsBatch(ctx, wireids.MachineID("m"), wireids.SessionID("s"), "hist", "fp", turns, []int{0, 1}, nil)
+	if err != nil {
+		t.Fatalf("judgeTimelineTurnsBatch omitted marks: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("judgeTimelineTurnsBatch rows = %d, want 2", len(rows))
+	}
+	if rows[0].ItemID != "t1" || len(rows[0].Marks) != 0 || rows[0].Reason != "" {
+		t.Fatalf("rows[0] = %+v, want t1 with empty marks/reason", rows[0])
+	}
+	if rows[1].ItemID != "t2" || !slices.Equal(rows[1].Marks, []string{proto.MarkDecision}) {
+		t.Fatalf("rows[1] = %+v, want t2 with [decision]", rows[1])
+	}
+}
+
+func TestTimelineImportanceBackfillDoesNotLoopOnUnreachableOrEmptyTurns(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC)
+
+	rich := &highlightRichStore{memHistoryStore: newMemHistoryStore()}
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: "loop-chat", Assistant: true, Status: proto.StatusIdle, Rev: 300})
+	s := newServiceOn(t, f, rich)
+
+	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full", `{"timeline_highlights":true,"expected_timeline_highlights":false}`)
+	if w.Code != 200 {
+		t.Fatalf("enable toggle: %d %s", w.Code, w.Body.String())
+	}
+
+	// Build a dense conversation where:
+	// - Turn 1 is followed by 2,100 tool items (pushing Turn 1 outside the 10-page/2,000-item backfill read window).
+	// - Turn 2 is an image-only user message with empty assistant text (skipped by extractTimelineImportanceTurns).
+	// - Turn 3 is a normal text turn that the batch model omits from its response.
+	// - Turn 4 is a normal text turn that the batch model marks as conclusion.
+	var items []proto.Item
+	seq := 0
+	seq++
+	items = append(items, proto.Item{ID: "u1_old#0", Seq: seq, TS: t0, Role: "user", Kind: proto.KindText, Text: "Old unreachable turn"})
+	for k := 0; k < 2100; k++ {
+		seq++
+		items = append(items, proto.Item{
+			ID: fmt.Sprintf("tool_%d#0", k), Seq: seq, TS: t0.Add(time.Duration(k+1) * time.Millisecond),
+			Role: "assistant", Kind: proto.KindToolUse, ToolUseID: fmt.Sprintf("tu_%d", k), ToolName: "Read",
+		})
+	}
+	seq++
+	items = append(items, proto.Item{ID: "u2_img#0", Seq: seq, TS: t0.Add(time.Minute), Role: "user", Kind: proto.KindImage})
+	seq++
+	items = append(items, proto.Item{ID: "u3_omit#0", Seq: seq, TS: t0.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, Text: "Turn omitted by model"})
+	seq++
+	items = append(items, proto.Item{ID: "a3_omit#0", Seq: seq, TS: t0.Add(2*time.Minute + time.Second), Role: "assistant", Kind: proto.KindText, Text: "Ordinary reply 3."})
+	seq++
+	items = append(items, proto.Item{ID: "u4_ok#0", Seq: seq, TS: t0.Add(3 * time.Minute), Role: "user", Kind: proto.KindText, Text: "Summarize root cause"})
+	seq++
+	items = append(items, proto.Item{ID: "a4_ok#0", Seq: seq, TS: t0.Add(3*time.Minute + time.Second), Role: "assistant", Kind: proto.KindText, Text: "Root cause confirmed and fixed."})
+
+	if err := rich.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "loop-chat", History: "h-loop", Revision: 300,
+		FromSeq: 0, ThroughSeq: seq, Tail: true, Items: items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := &stubTimelineChatModel{
+		fn: func(_ int, req ai.Request) (ai.Reply, error) {
+			var in timelineBatchInput
+			if err := json.Unmarshal([]byte(req.Messages[0].Content), &in); err != nil {
+				return ai.Reply{}, err
+			}
+			// Deliberately omit u3_omit#0 from the batch response and only return u4_ok#0.
+			var out timelineBatchOutput
+			for _, turn := range in.Turns {
+				if turn.Turn == "u4_ok#0" {
+					out.Results = append(out.Results, timelineBatchItemOutput{Turn: turn.Turn, Marks: []string{proto.MarkConclusion}, Reason: "Confirmed root cause."})
+				}
+			}
+			raw, _ := json.Marshal(out)
+			return ai.Reply{Text: string(raw)}, nil
+		},
+	}
+	s.timelineImportanceChat = stub
+
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
+	b.helloOnce.Do(func() { close(b.helloed) })
+	b.svc = s
+
+	hiReq, _ := json.Marshal(devicewire.NodeCall{
+		MachineID: "server", Method: DeviceSessionItems,
+		Params: json.RawMessage(`{"session_id":"loop-chat","user_inputs":true,"meta_only":true,"highlights":true}`),
+	})
+
+	// First read triggers backfill once.
+	out1, err := b.request(ctx, devicewire.MethodReadCall, hiReq)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	var idx1 proto.UserInputIndex
+	raw1, _ := json.Marshal(out1)
+	if err := json.Unmarshal(raw1, &idx1); err != nil {
+		t.Fatal(err)
+	}
+	if !idx1.HighlightsPending {
+		t.Fatalf("expected highlights_pending=true on first read")
+	}
+	s.timelineImportanceWorkers.wg.Wait()
+	if stub.callCount() != 1 {
+		t.Fatalf("expected 1 batch call, got %d", stub.callCount())
+	}
+
+	// Second read MUST settle with highlights_pending=false and enqueue ZERO further jobs (no infinite loop!).
+	out2, err := b.request(ctx, devicewire.MethodReadCall, hiReq)
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	var idx2 proto.UserInputIndex
+	raw2, _ := json.Marshal(out2)
+	if err := json.Unmarshal(raw2, &idx2); err != nil {
+		t.Fatal(err)
+	}
+	if idx2.HighlightsPending {
+		t.Fatalf("expected highlights_pending=false after unreachable/empty/omitted turns are skipped, got true")
+	}
+	s.timelineImportanceWorkers.wg.Wait()
+	if stub.callCount() != 1 {
+		t.Fatalf("second read must not trigger extra model calls, got %d", stub.callCount())
+	}
+	if !slices.Equal(idx2.Inputs[len(idx2.Inputs)-1].Marks, []string{proto.MarkConclusion}) {
+		t.Fatalf("expected u4_ok#0 conclusion mark, got %+v", idx2.Inputs[len(idx2.Inputs)-1])
+	}
+}
+
+func TestTimelineImportanceBackfillSettlesWhenAllTurnsImageOnly(t *testing.T) {
+	ctx := t.Context()
+	t0 := time.Date(2026, 12, 2, 7, 30, 0, 0, time.UTC)
+
+	rich := &highlightRichStore{memHistoryStore: newMemHistoryStore()}
+	f := newFakeHub().withMachine()
+	f.setSessions("server", proto.Session{SessionID: "img-chat", Assistant: true, Status: proto.StatusIdle, Rev: 10})
+	s := newServiceOn(t, f, rich)
+
+	w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", s.managerIdentity(), "full", `{"timeline_highlights":true,"expected_timeline_highlights":false}`)
+	if w.Code != 200 {
+		t.Fatalf("enable toggle: %d %s", w.Code, w.Body.String())
+	}
+	if err := rich.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "img-chat", History: "h-img", Revision: 10,
+		FromSeq: 0, ThroughSeq: 1, Tail: true,
+		Items: []proto.Item{{ID: "img1#0", Seq: 1, TS: t0, Role: "user", Kind: proto.KindImage}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubTimelineChatModel{
+		fn: func(_ int, _ ai.Request) (ai.Reply, error) {
+			return ai.Reply{Text: `{"results":[]}`}, nil
+		},
+	}
+	s.timelineImportanceChat = stub
+
+	b := NewBusHub(BusOptions{Hub: "http://127.0.0.1:1", Token: "test-only", Devices: &fakeDevices{}})
+	b.helloOnce.Do(func() { close(b.helloed) })
+	b.svc = s
+
+	hiReq, _ := json.Marshal(devicewire.NodeCall{
+		MachineID: "server", Method: DeviceSessionItems,
+		Params: json.RawMessage(`{"session_id":"img-chat","user_inputs":true,"meta_only":true,"highlights":true}`),
+	})
+	out1, err := b.request(ctx, devicewire.MethodReadCall, hiReq)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	var idx1 proto.UserInputIndex
+	raw1, _ := json.Marshal(out1)
+	_ = json.Unmarshal(raw1, &idx1)
+	if !idx1.HighlightsPending {
+		t.Fatal("expected highlights_pending=true on first read")
+	}
+	s.timelineImportanceWorkers.wg.Wait()
+
+	out2, err := b.request(ctx, devicewire.MethodReadCall, hiReq)
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	var idx2 proto.UserInputIndex
+	raw2, _ := json.Marshal(out2)
+	_ = json.Unmarshal(raw2, &idx2)
+	if idx2.HighlightsPending {
+		t.Fatal("expected highlights_pending=false on second read after image-only turn skipped")
+	}
+	if stub.callCount() != 0 {
+		t.Fatalf("expected 0 model calls for image-only chat, got %d", stub.callCount())
+	}
+}
+
+func TestExtractTurnPayloadSkipsTaskPlanAndNonOwnerDecisionCards(t *testing.T) {
+	turn := []proto.Item{
+		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Start work"},
+		{ID: "tp#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c1", ToolName: "mcp__persona__task_plan"},
+		{ID: "tpr#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: "Queued 1 task(s) for dispatch without asking."},
+		{ID: "au#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2", ToolName: "mcp__persona__ask_user"},
+		{ID: "aur#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c2", Text: "The designated supervisor answered as the assistant:\n- Branch → main\n"},
+		{ID: "a1#0", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Dispatched."},
+	}
+	_, _, card := extractTurnPayload(turn)
+	if card != "" {
+		t.Fatalf("expected empty card summary for task_plan and supervisor-answered ask_user, got %q", card)
+	}
+
+	ownerTurn := []proto.Item{
+		{ID: "u2#0", Seq: 7, Role: "user", Kind: proto.KindText, Text: "Confirm target"},
+		{ID: "au2#0", Seq: 8, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c3", ToolName: "mcp__persona__ask_user"},
+		{ID: "aur2#0", Seq: 9, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c3", Text: "The user answered:\n- Target → Production\n"},
+		{ID: "a2#0", Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "Proceeding with Production."},
+	}
+	_, _, ownerCard := extractTurnPayload(ownerTurn)
+	if !strings.Contains(ownerCard, "ask_user: The user answered:") {
+		t.Fatalf("expected owner-answered ask_user card summary, got %q", ownerCard)
+	}
+}

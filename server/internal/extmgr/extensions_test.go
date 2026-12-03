@@ -108,6 +108,10 @@ func TestMain(m *testing.M) {
 		serveRoutineForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "inbox_scopes" {
+		serveInboxScopesForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "modelchannel" {
 		serveModelChannelExtensionForTest()
 		return
@@ -118,6 +122,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "offload" { // extension_offload_test.go
 		serveOffloadExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "codeintel" { // code_intelligence_test.go
+		serveCodeIntelExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "cloud" { // extension_cloud_test.go

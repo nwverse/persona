@@ -193,6 +193,14 @@ class RegistryTests(unittest.TestCase):
                 items = hd.sent.pop()[1]["view"]["sections"][0]["items"]
                 self.assertFalse(any(i.get("type") == "map" for i in items))
 
+            ht = FakeHandler(extension_map_mock.TILES)
+            self.assertTrue(r.http(ht, "GET", extension_map_mock.TILES))
+            tiles = ht.sent.pop()[1]
+            self.assertEqual((tiles["tiles"], tiles["coords"]), ("/api/v1/map-tiles/{z}/{x}/{y}?v=mock", "wgs84"))
+            hz = FakeHandler(extension_map_mock.TILES + "/2/0/0")
+            self.assertTrue(r.http(hz, "GET", extension_map_mock.TILES + "/2/0/0"))
+            self.assertEqual(hz.sent.pop()[0], 404)
+
             folded = ns["fold_work"](ns["ITEMS"][extension_map_mock.ASK_MAP])
             fold_row = next(row for row in folded if row.get("kind") == "fold")
             self.assertEqual(fold_row["fold"]["tool_views"][0]["tool"], "mcp__amap__maps_direction_driving")
@@ -428,6 +436,7 @@ class RegistryTests(unittest.TestCase):
 # goldens): mock_hub.py then has the domain a second time, the module's routes answer first, the old copy's state goes
 # its own way, and nothing fails. A domain that moves out of mock_hub.py lists its names here.
 MOVED = {
+    "quiet_run_mock": ("#21047", ()),  # MOCK_QUIET_RUN: its help line stays out of mock_hub.py
     "health_intake_mock": ("#13176", ("HEALTH_INTAKE_ENABLED", "HEALTH_INTAKE_LOCK", "HEALTH_INTAKE_ENTRIES",
                                       "health_intake_seed", "health_intake_snapshot", "health_intake_route")),
     "desktops_mock": ("#11053", ("DESKTOPS", "DESKTOP_LOG", "DESKTOP_LOCK", "desktop_registration", "desktops_state",

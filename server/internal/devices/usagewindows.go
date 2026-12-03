@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Subscription rate-limit windows across machines (#2432, docs/server/usage-windows.md). Every node collects its agents'
@@ -277,7 +278,7 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 		for n, sample := range a.accounts { // legacy nodes answer in a fixed order, sorted by where they read the data
 			acct := sample.UsageAccount
 			// what a node says of where it came from is not taken: it is this machine, by the name it has now
-			acct.Local, acct.Machines, acct.Sources, acct.Problem, acct.Ref = true, []string{name}, nil, "", ""
+			acct.Local, acct.Machines, acct.MachineIDs, acct.Sources, acct.Problem, acct.Ref = true, []string{name}, []wireids.MachineID{wireids.MachineID(id)}, nil, "", ""
 			acct.Origin = id + "/" + strconv.Itoa(n)
 			acct.CodexAccountKey, acct.Details = sample.AccountKey, sample.Details
 			if acct.Provider == "codex" && sample.SourceKey != "" {
@@ -307,15 +308,16 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 // mergeUsageAccounts makes one account of the samples that are the same account, drops what has run out and orders
 // the result for the sidebar.
 //
-// Codex samples are grouped by their account key and use the newest snapshot's windows. Samples without a key
-// stand on their own. Other providers group by a plan window length and reset second (or, for accounts with only
-// per-model windows, by model scope, window length and reset second across distinct reporting sources), except when a
-// gateway reports distinct accounts. Pure-local samples whose active plan windows unambiguously match a pass-through
-// extension row (Pass) of the same canonical provider (except Antigravity, reconciled per window on display) are
-// folded into that extension row so the same subscription is not shown twice. Their windows are taken per length (and
-// model) from the newest sample. Expired windows and accounts with no live window are dropped. Samples older than
-// usageHubMaxAge are dropped, and the remaining samples are marked stale according to their source. Accounts show
-// where they were seen and the gateway's name when available. The most used accounts come first, stale ones last.
+// Codex samples and verified local Antigravity samples are grouped by their (provider, account key) and use the
+// newest snapshot's windows. Codex samples without a key stand on their own. Other providers (and unkeyed
+// Antigravity samples) group by a plan window length and reset second (or, for accounts with only per-model windows,
+// by model scope, window length and reset second across distinct reporting sources), except when a gateway reports
+// distinct accounts. Pure-local samples whose active plan windows unambiguously match a pass-through extension row
+// (Pass) of the same canonical provider (except Antigravity, reconciled per window on display) are folded into that
+// extension row so the same subscription is not shown twice. Their windows are taken per length (and model) from the
+// newest sample. Expired windows and accounts with no live window are dropped. Samples older than usageHubMaxAge are
+// dropped, and the remaining samples are marked stale according to their source. Accounts show where they were seen
+// and the gateway's name when available. The most used accounts come first, stale ones last.
 func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAccount {
 	var live, passed []proto.UsageAccount
 	for _, a := range in {
@@ -344,10 +346,11 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			}
 			wins = append(wins, w)
 		}
-		// Keep an identified Codex snapshot for grouping even with no live windows. Its expiry must not revive an
-		// older snapshot of that account. A prepaid balance has no window at all: keep it unless it has also aged out
-		// above (a failed first read has no Balance but is still a balance sample, so its row can say so).
-		if len(wins) == 0 && (a.Provider != "codex" || a.CodexAccountKey == "") && !isBalanceSample(a) {
+		// Keep an identified Codex or local Antigravity snapshot for grouping even with no live windows. Its expiry
+		// must not revive an older snapshot of that account. A prepaid balance has no window at all: keep it unless
+		// it has also aged out above (a failed first read has no Balance but is still a balance sample, so its row
+		// can say so).
+		if len(wins) == 0 && (a.Provider != "codex" || a.CodexAccountKey == "") && !isIdentifiedAntigravitySample(a) && !isBalanceSample(a) {
 			continue
 		}
 		a.Windows = wins
@@ -384,24 +387,11 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		}
 		return k
 	}
-	// A reset second that two accounts a collector named (Details.Email) share cannot say which of them an unnamed
-	// sample is (Claude's windows often reset on the hour).
-	namedAt, sharedNamed := map[key]string{}, map[key]bool{}
-	for _, a := range live {
-		email := usageDetailsEmail(a)
-		if email == "" || a.Provider == "codex" {
-			continue
-		}
-		for _, w := range a.Windows {
-			if w.ResetsAt == nil || strings.TrimSpace(w.Model) != "" {
-				continue
-			}
-			k := planKey(a, w)
-			if e, ok := namedAt[k]; ok && e != email {
-				sharedNamed[k] = true
-			}
-			namedAt[k] = email
-		}
+	// A reset second that two distinct identified accounts share cannot say which of them an unnamed
+	// sample is (e.g. Claude's windows resetting on the hour, or two Antigravity seats sharing a reset).
+	// Built after antigravityRep below so superseded keyed Antigravity snapshots do not pollute plan buckets.
+	isUnnamedSample := func(a proto.UsageAccount) bool {
+		return a.CodexAccountKey == "" && antigravityAccountIdentity(a) == "" && usageDetailsEmail(a) == ""
 	}
 	seen := map[key]int{}
 	codexAccounts := map[string]int{}
@@ -456,6 +446,55 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			delete(compMembers, left)
 		}
 	}
+	// Verified local Antigravity snapshots with the same (provider, account_key) are always one account across
+	// machines, quota rollovers, and plan/tier changes. Keep each key's freshest representative for optional
+	// rolling-upgrade matching with unkeyed legacy samples so superseded snapshots cannot attract unrelated rows.
+	antigravityByKey := map[string]int{}
+	antigravityRep := map[string]int{}
+	for i, a := range live {
+		if !isIdentifiedAntigravitySample(a) {
+			continue
+		}
+		j, ok := antigravityByKey[a.CodexAccountKey]
+		if !ok {
+			antigravityByKey[a.CodexAccountKey] = i
+			antigravityRep[a.CodexAccountKey] = i
+			continue
+		}
+		if antigravitySampleBefore(a, live[antigravityRep[a.CodexAccountKey]]) {
+			antigravityRep[a.CodexAccountKey] = i
+		}
+		if left, right := find(i), find(j); left != right {
+			parent[left] = right
+			refs[right] = append(refs[right], refs[left]...)
+			delete(refs, left)
+			compMembers[right] = append(compMembers[right], compMembers[left]...)
+			delete(compMembers, left)
+		}
+	}
+	isSupersededKeyedAntigravity := func(i int) bool {
+		a := live[i]
+		return isIdentifiedAntigravitySample(a) && antigravityRep[a.CodexAccountKey] != i
+	}
+	planBuckets, sharedNamed := map[key][]int{}, map[key]bool{}
+	for i, a := range live {
+		if a.Provider == "codex" || isSupersededKeyedAntigravity(i) || isUnnamedSample(a) {
+			continue
+		}
+		for _, w := range a.Windows {
+			if w.ResetsAt == nil || strings.TrimSpace(w.Model) != "" {
+				continue
+			}
+			k := planKey(a, w)
+			for _, prev := range planBuckets[k] {
+				if sameProviderAccountConflict(live[prev], a) {
+					sharedNamed[k] = true
+					break
+				}
+			}
+			planBuckets[k] = append(planBuckets[k], i)
+		}
+	}
 	var modelOnlyInfos []modelOnlyInfo
 	for i, a := range live {
 		if a.Provider == "codex" {
@@ -466,6 +505,9 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 					codexAccounts[account] = i
 				}
 			}
+			continue
+		}
+		if isSupersededKeyedAntigravity(i) {
 			continue
 		}
 		if a.Details != nil && a.Details.Email == "" {
@@ -482,7 +524,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		// An unnamed sample with a reset second two named accounts share could be either of them: on all its keys it
 		// groups only with other such samples, so neither it nor one grouped with it reaches a named account.
 		ambiguous := false
-		if usageDetailsEmail(a) == "" && len(sharedNamed) > 0 {
+		if isUnnamedSample(a) && len(sharedNamed) > 0 {
 			for _, w := range a.Windows {
 				if w.ResetsAt != nil && strings.TrimSpace(w.Model) == "" && sharedNamed[planKey(a, w)] {
 					ambiguous = true
@@ -515,14 +557,19 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			for _, mi := range compMembers[left] {
 				for _, mj := range compMembers[right] {
 					a, b := live[mi], live[mj]
-					if provider == antigravityUsageProvider && a.Local && b.Local && sameMachineOtherOrigin(a.Origin, b.Origin) {
-						infoA, _ := buildModelOnlyInfo(mi, provider, a)
-						infoB, _ := buildModelOnlyInfo(mj, provider, b)
-						if modelOnlyConflict(infoA, infoB) {
-							conflict = true
-						}
-					} else if sameProviderAccountConflict(a, b) {
+					if sameProviderAccountConflict(a, b) {
 						conflict = true
+					} else if provider == antigravityUsageProvider {
+						if antigravityMemberIdentityConflict(a, b) {
+							conflict = true
+						} else if a.Local && b.Local && sameMachineOtherOrigin(a.Origin, b.Origin) &&
+							!isSupersededKeyedAntigravity(mi) && !isSupersededKeyedAntigravity(mj) {
+							infoA, _ := buildModelOnlyInfo(mi, provider, a)
+							infoB, _ := buildModelOnlyInfo(mj, provider, b)
+							if modelOnlyConflict(infoA, infoB) {
+								conflict = true
+							}
+						}
 					}
 				}
 			}
@@ -536,8 +583,8 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			delete(compMembers, left)
 		}
 	}
-	mergeModelOnlyAccounts(modelOnlyInfos, parent, find)
-	mergeIdenticalAntigravityAccounts(live, parent, find)
+	mergeModelOnlyAccounts(live, modelOnlyInfos, parent, find)
+	mergeIdenticalAntigravityAccounts(live, parent, find, isSupersededKeyedAntigravity)
 	groups := map[int][]proto.UsageAccount{}
 	var order []int
 	for i, a := range live {
@@ -553,6 +600,9 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		members := groups[r]
 		sort.SliceStable(members, func(i, j int) bool {
 			a, b := members[i], members[j]
+			if canonicalUsageProvider(a.Provider) == antigravityUsageProvider && canonicalUsageProvider(b.Provider) == antigravityUsageProvider {
+				return antigravitySampleBefore(a, b)
+			}
 			if a.Provider == "codex" && a.SampledAt.Equal(b.SampledAt) {
 				return a.Origin < b.Origin
 			}
@@ -581,7 +631,18 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		}
 		bySlot := map[slot]proto.UsageWindow{}
 		provider := canonicalUsageProvider(newest.Provider)
+		hasAccountKey := acct.CodexAccountKey != ""
+		if !hasAccountKey {
+			for _, m := range members {
+				if m.CodexAccountKey != "" {
+					hasAccountKey = true
+					break
+				}
+			}
+		}
+		latestSnapshotOnly := acct.Provider == "codex" || (provider == antigravityUsageProvider && hasAccountKey)
 		var sources, machines []string
+		var machineIDs []wireids.MachineID
 		for i, m := range members {
 			if acct.CodexAccountKey == "" && m.CodexAccountKey != "" {
 				acct.CodexAccountKey = m.CodexAccountKey
@@ -591,7 +652,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			}
 			if acct.Plan == "" && m.Plan != "" { // the newest sample that knows the plan names the account
 				acct.Plan = m.Plan
-				if naming < 0 {
+				if naming < 0 && (provider != antigravityUsageProvider || antigravityAccountIdentity(acct) == "") {
 					acct.Name = m.Name
 				}
 			}
@@ -601,7 +662,12 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			acct.Local = acct.Local || m.Local
 			sources = append(sources, m.Sources...)
 			machines = append(machines, m.Machines...)
-			if acct.Provider == "codex" && i > 0 {
+			if len(m.MachineIDs) > 0 {
+				machineIDs = append(machineIDs, m.MachineIDs...)
+			} else if id := localOriginMachineID(m); id != "" {
+				machineIDs = append(machineIDs, id)
+			}
+			if latestSnapshotOnly && i > 0 {
 				continue // older snapshots may describe different quota windows
 			}
 			for _, w := range m.Windows {
@@ -632,7 +698,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		if acct.Windows == nil {
 			acct.Windows = []proto.UsageWindow{} // a JSON list, not null: clients filter it as one
 		}
-		acct.Sources, acct.Machines = uniqueSorted(sources), uniqueSorted(machines)
+		acct.Sources, acct.Machines, acct.MachineIDs = uniqueSorted(sources), uniqueSorted(machines), uniqueSortedMachineIDs(machineIDs)
 		acct.HasAccountDetails = acct.Details != nil
 		acct.Ref, acct.Origin = firstOf(members, func(m proto.UsageAccount) string { return m.Ref }), firstOf(members, func(m proto.UsageAccount) string { return m.Origin })
 		// Row IDs predate provider aliases and are stored by clients that pin accounts.
@@ -921,12 +987,15 @@ func mergeLocalIntoPassed(out, passed []proto.UsageAccount, now time.Time) []pro
 		p := &passed[pi]
 		extReading := usageAccountReading(*p, now)
 		machines := slices.Clone(p.Machines)
+		machineIDs := slices.Clone(p.MachineIDs)
 		for _, li := range matchedLocals {
 			consumed[li] = true
 			machines = append(machines, out[li].Machines...)
+			machineIDs = append(machineIDs, out[li].MachineIDs...)
 		}
 		p.Local = true
 		p.Machines = uniqueSorted(machines)
+		p.MachineIDs = uniqueSortedMachineIDs(machineIDs)
 		if p.Details == nil { // the seat a collector named: the dialog's details still name it (the locals never conflict here)
 			for _, li := range matchedLocals {
 				if d := out[li].Details; d != nil && d.Email != "" {
@@ -1014,6 +1083,31 @@ func sameMachineOtherOrigin(a, b string) bool {
 	return okA && okB && ma != "" && ma == mb && a != b
 }
 
+func localOriginMachineID(a proto.UsageAccount) wireids.MachineID {
+	if !a.Local || len(a.Sources) > 0 || a.Origin == "" {
+		return ""
+	}
+	id, _, ok := strings.Cut(a.Origin, "/")
+	if !ok || id == "" || strings.ContainsAny(id, ":#") {
+		return ""
+	}
+	return wireids.MachineID(id)
+}
+
+func uniqueSortedMachineIDs(list []wireids.MachineID) []wireids.MachineID {
+	if len(list) == 0 {
+		return nil
+	}
+	out := slices.Clone(list)
+	slices.Sort(out)
+	out = slices.Compact(out)
+	out = slices.DeleteFunc(out, func(id wireids.MachineID) bool { return id == "" })
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // usageWindowModelKey normalizes a per-model window's scope for cross-machine deduplication and slot merging.
 func usageWindowModelKey(provider, model string) string {
 	model = strings.TrimSpace(model)
@@ -1074,16 +1168,27 @@ func buildModelOnlyInfo(index int, provider string, a proto.UsageAccount) (model
 	return info, len(info.resets) > 0
 }
 
+// antigravityMemberIdentityConflict reports whether two samples cannot belong to the same account based on
+// explicit identity, gateway source ref, or distinct local origins on the same machine without a matching
+// account key or explicit Antigravity identity. Unlike modelOnlyConflict, it never inspects window reset times,
+// so superseded keyed snapshots still enforce same-machine and identity isolation.
+func antigravityMemberIdentityConflict(a, b proto.UsageAccount) bool {
+	if sameProviderAccountConflict(a, b) {
+		return true
+	}
+	if a.Ref != "" && b.Ref != "" && sameSourceOtherAccount(a.Ref, b.Ref) {
+		return true
+	}
+	if a.Local && b.Local && a.Origin != "" && b.Origin != "" && sameMachineOtherOrigin(a.Origin, b.Origin) &&
+		(a.CodexAccountKey == "" || a.CodexAccountKey != b.CodexAccountKey) &&
+		!sameAntigravityAccountIdentity(a, b) {
+		return true
+	}
+	return false
+}
+
 func modelOnlyConflict(a, b modelOnlyInfo) bool {
-	if sameProviderAccountConflict(a.sample, b.sample) {
-		return true
-	}
-	if a.ref != "" && b.ref != "" && sameSourceOtherAccount(a.ref, b.ref) {
-		return true
-	}
-	if a.local && b.local && a.origin != "" && b.origin != "" && sameMachineOtherOrigin(a.origin, b.origin) &&
-		(a.sample.CodexAccountKey == "" || a.sample.CodexAccountKey != b.sample.CodexAccountKey) &&
-		!sameAntigravityAccountIdentity(a.sample, b.sample) {
+	if antigravityMemberIdentityConflict(a.sample, b.sample) {
 		return true
 	}
 	for slot, ra := range a.resets {
@@ -1098,13 +1203,38 @@ func modelOnlyConflict(a, b modelOnlyInfo) bool {
 	return false
 }
 
+func modelOnlyComponentConflict(live []proto.UsageAccount, a, b int, find func(int) int) bool {
+	rootA, rootB := find(a), find(b)
+	if rootA == rootB {
+		return false
+	}
+	for mi := range live {
+		if find(mi) != rootA {
+			continue
+		}
+		sa := live[mi]
+		for mj := range live {
+			if find(mj) != rootB {
+				continue
+			}
+			if antigravityMemberIdentityConflict(sa, live[mj]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // mergeModelOnlyAccounts groups model-only accounts (samples with no plan window) across distinct sources only when
 // matches are unambiguous and every shared model-pool reset signature agrees. Any sample matching mutually conflicting
 // candidates, or any component containing an internal conflict, conservatively stays separate instead of performing a
 // first-hit union that could overwrite another account's healthy model pool.
-func mergeModelOnlyAccounts(infos []modelOnlyInfo, parent []int, find func(int) int) {
+func mergeModelOnlyAccounts(live []proto.UsageAccount, infos []modelOnlyInfo, parent []int, find func(int) int) {
 	if len(infos) < 2 {
 		return
+	}
+	pairConflict := func(u, v int) bool {
+		return modelOnlyConflict(infos[u], infos[v]) || modelOnlyComponentConflict(live, infos[u].index, infos[v].index, find)
 	}
 	type winKey struct {
 		provider string
@@ -1136,9 +1266,29 @@ func mergeModelOnlyAccounts(infos []modelOnlyInfo, parent []int, find func(int) 
 		adj[u][v] = struct{}{}
 		adj[v][u] = struct{}{}
 	}
+	ambiguous := make([]bool, len(infos))
+	isUnnamed := func(a proto.UsageAccount) bool {
+		return a.CodexAccountKey == "" && antigravityAccountIdentity(a) == "" && usageDetailsEmail(a) == ""
+	}
 	for _, group := range byWindow {
 		if len(group) < 2 {
 			continue
+		}
+		sharedDistinctIdentity := false
+		for a := 0; a < len(group) && !sharedDistinctIdentity; a++ {
+			for b := a + 1; b < len(group); b++ {
+				if sameProviderAccountConflict(infos[group[a]].sample, infos[group[b]].sample) {
+					sharedDistinctIdentity = true
+					break
+				}
+			}
+		}
+		if sharedDistinctIdentity {
+			for _, u := range group {
+				if isUnnamed(infos[u].sample) {
+					ambiguous[u] = true
+				}
+			}
 		}
 		for a := 0; a < len(group); a++ {
 			for b := a + 1; b < len(group); b++ {
@@ -1146,13 +1296,12 @@ func mergeModelOnlyAccounts(infos []modelOnlyInfo, parent []int, find func(int) 
 				if _, exists := adj[u][v]; exists {
 					continue
 				}
-				if !modelOnlyConflict(infos[u], infos[v]) {
+				if !pairConflict(u, v) {
 					addEdge(u, v)
 				}
 			}
 		}
 	}
-	ambiguous := make([]bool, len(infos))
 	for u, neighbors := range adj {
 		if len(neighbors) < 2 {
 			continue
@@ -1163,7 +1312,7 @@ func mergeModelOnlyAccounts(infos []modelOnlyInfo, parent []int, find func(int) 
 		}
 		for i := 0; i < len(list) && !ambiguous[u]; i++ {
 			for j := i + 1; j < len(list); j++ {
-				if modelOnlyConflict(infos[list[i]], infos[list[j]]) {
+				if pairConflict(list[i], list[j]) {
 					ambiguous[u] = true
 					break
 				}
@@ -1193,7 +1342,7 @@ func mergeModelOnlyAccounts(infos []modelOnlyInfo, parent []int, find func(int) 
 		conflict := false
 		for i := 0; i < len(comp) && !conflict; i++ {
 			for j := i + 1; j < len(comp); j++ {
-				if modelOnlyConflict(infos[comp[i]], infos[comp[j]]) {
+				if pairConflict(comp[i], comp[j]) {
 					conflict = true
 					break
 				}
@@ -1211,8 +1360,9 @@ func mergeModelOnlyAccounts(infos []modelOnlyInfo, parent []int, find func(int) 
 
 // mergeIdenticalAntigravityAccounts joins local Antigravity samples that explicitly identify the same
 // signed-in account (matching AccountKey or signed-in email/name) even when every window is currently untouched (no
-// ResetsAt yet), while refusing any union whose existing components conflict.
-func mergeIdenticalAntigravityAccounts(live []proto.UsageAccount, parent []int, find func(int) int) {
+// ResetsAt yet), while refusing any union whose existing components conflict. Keys and member lists are sorted
+// deterministically so merging never depends on map iteration or machine report order.
+func mergeIdenticalAntigravityAccounts(live []proto.UsageAccount, parent []int, find func(int) int, isSuperseded func(int) bool) {
 	byIdentity := map[string][]int{}
 	for i, a := range live {
 		if canonicalUsageProvider(a.Provider) != antigravityUsageProvider || !a.Local || len(a.Sources) > 0 {
@@ -1225,10 +1375,19 @@ func mergeIdenticalAntigravityAccounts(live []proto.UsageAccount, parent []int, 
 			byIdentity["id:"+id] = append(byIdentity["id:"+id], i)
 		}
 	}
-	for _, group := range byIdentity {
+	keys := make([]string, 0, len(byIdentity))
+	for k := range byIdentity {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		group := byIdentity[k]
 		if len(group) < 2 {
 			continue
 		}
+		sort.SliceStable(group, func(i, j int) bool {
+			return antigravitySampleBefore(live[group[i]], live[group[j]])
+		})
 		for i := 1; i < len(group); i++ {
 			left, right := find(group[0]), find(group[i])
 			if left == right {
@@ -1239,11 +1398,18 @@ func mergeIdenticalAntigravityAccounts(live []proto.UsageAccount, parent []int, 
 				if find(mi) != left {
 					continue
 				}
-				infoA, _ := buildModelOnlyInfo(mi, antigravityUsageProvider, live[mi])
 				for mj := range live {
 					if find(mj) != right {
 						continue
 					}
+					if antigravityMemberIdentityConflict(live[mi], live[mj]) {
+						conflict = true
+						break
+					}
+					if isSuperseded != nil && (isSuperseded(mi) || isSuperseded(mj)) {
+						continue
+					}
+					infoA, _ := buildModelOnlyInfo(mi, antigravityUsageProvider, live[mi])
 					infoB, _ := buildModelOnlyInfo(mj, antigravityUsageProvider, live[mj])
 					if modelOnlyConflict(infoA, infoB) {
 						conflict = true

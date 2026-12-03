@@ -35,11 +35,14 @@ type Options struct {
 	// RestoreUpdate puts back what ran before the update to build (the pending marker's binaries, selfupdate.go): its
 	// new slot could not take over (cause), or did not confirm it in time (cause nil). It says which binary to run
 	// now; ok false when no such update is under way (confirmed, or rolled back meanwhile).
-	// A restoration error is fatal: never fall back to a path whose files may be mixed.
+	// A restoration error is fatal unless ErrUpdateCommitted identifies the live serving build.
 	RestoreUpdate func(build int64, cause error) (binary string, ok bool, err error)
 	// Admission checks the install journal before starting a program or accepting a switch.
-	AdmitStart  func(binary string) error
+	// AdmitStart also reports whether a cold start needs the controlled maintenance window.
+	AdmitStart  func(binary string) (controlled bool, err error)
 	AdmitSwitch func(Msg) error
+	// ClaimActivationRollback fences commit before a failed activation can stop the candidate.
+	ClaimActivationRollback func(build int64, controlled bool) error
 
 	// Budgets (zero: the defaults), for the tests.
 	HoldMax, StandbyWait, ReleaseWait, ActivateWait, ConfirmWait time.Duration
@@ -93,7 +96,9 @@ func Run(ctx context.Context, o Options) error {
 	if err := os.MkdirAll(o.RunDir, 0o700); err != nil {
 		return err
 	}
-	e := &edge{o: o, ctx: ctx, gate: make(chan struct{}), held: true, reqs: make(chan switchReq)}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	e := &edge{o: o, ctx: runCtx, gate: make(chan struct{}), held: true, reqs: make(chan switchReq)}
 	e.logf("hub edge %s: holding %d port(s), starting the hub (%s)", o.Version, len(o.Listeners), o.Binary)
 	p, err := e.startActive(o.Binary)
 	if err != nil {
@@ -109,13 +114,22 @@ func Run(ctx context.Context, o Options) error {
 	} else {
 		defer ctl.Close()
 	}
-	return e.supervise()
+	err = e.supervise()
+	cancel()
+	return err
 }
 
 func orDefault(d *time.Duration, def time.Duration) {
 	if *d <= 0 {
 		*d = def
 	}
+}
+
+func (e *edge) activationWait(controlled bool) time.Duration {
+	if controlled {
+		return max(e.o.ActivateWait, ControlledActivateWait)
+	}
+	return e.o.ActivateWait
 }
 
 func (e *edge) logf(format string, args ...any) { e.o.Logf(format, args...) }

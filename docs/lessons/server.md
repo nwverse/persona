@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## The usage poller shares the extension manager's startup (2026-12-02, #19908)
+
+The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
+`Started` channel, which publishes the registry once initialization is complete. The Hub child restart test exercises
+the startup and shutdown concurrently under the race detector.
+
 ## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
 
 - A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
@@ -2554,6 +2560,9 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 - Stopping HTTP and manager admission does not stop the Hub's final event-log handoff. Use a writer acknowledgement
   after the final writes and the pool close. Require it again in the candidate, since the Edge can time out and kill
   the previous slot. The disposable PostgreSQL drill restores the event log and a Manager row written on shutdown.
+- A standalone Manager cannot follow a package until the Hub confirms it. Waiting for that Manager's machines
+  before clearing the Hub's pending marker can deadlock the switch. The Hub's controlled confirmation retains
+  its built-in dependencies. Each standalone Manager supervises its own stopped database and confirms afterward.
 
 ## Read the migration receipt after waiting for the lock (#19841)
 
@@ -2563,8 +2572,14 @@ A repeatable-read transaction can take its snapshot while waiting in `pg_advisor
 
 A watchdog can read a pre-commit attempt just as the candidate is about to commit. The two paths take the same
 install journal lock and persist either the rollback claim or `may_commit` before acting. A subsequent process
-can resume the winning transition by attempt ID. Keep the local recovery checklist beside the journal so the
-operator still has the backup and program locations if the journal cannot be read.
+can resume the winning transition by attempt ID. Record the local recovery instructions in the same atomic write
+as the rollback fence. Inspection can then report the last durable phase without touching the journal.
+
+## Preserve the confirmation record across resolution (#21947)
+
+A controlled Hub restart can come between the database commit and the built-in Manager's ready handshake.
+Keep the matching candidate's pending record while it waits. Claim it by renaming it to the adoption receipt
+before resolving the attempt, so a restart during finalization can still publish the packages and record history.
 
 ## Notification choices must bind to complete, current options (#5113)
 
@@ -3202,6 +3217,23 @@ must not reach branch -D merely because the checkout is gone. Test a real first 
 second removal failure, refusal of the non-force retry with the local commit still referenced, and
 successful explicit force. A branch already deleted before its receipt is a separate recovery case.
 
+## A deployment handover ack dropped during the hub switch is not "waiting until idle" (#21400)
+
+- `personad hub sync-local-node` runs after the new hub slot is up and sends one SIGHUP. The resident
+  asks the hub to acknowledge the handover while that slot is still accepting the node connection, so
+  the ack fails with the wire message `rpc: connection closed`. The node logs `handover was not
+  acknowledged; keeping the current node` and used to return to its loop. The reload receipt then
+  records that inode pair, so a second sync of the same files does not signal again. The hub only
+  logged that an update is offered. The process keeps the previous executable (`(deleted)` on its
+  path). An operator note that the node switches once no conversation is busy does not describe this:
+  the attempt was abandoned.
+- A node with the retry waits until the connection has served `node.configure` or `sessions.list` and
+  runs the same idle drain again. A node still on the older executable gets another request from the
+  hub slot, throttled (10 seconds, then 30, then 5 minutes), while its executable inode differs. The
+  hub log says the handover was not taken and the time of the next request. `sync-local-node` stays
+  one signal so the deploy is not held open. Busy conversations still wait inside Prepare. Windows
+  has no resident SIGHUP.
+
 
 When compressed tool guidance meets a changed continuation contract, retain the upstream effective
 criteria, owner-authorized scope changes and stale scope-revision check. Regenerate tool snapshots
@@ -3274,6 +3306,12 @@ wrapped network errors, which carry addresses, stream query parameters and certi
   (`docker rm --force`) after the client exits or is killed; then check with `docker container inspect` that it is gone.
 - `backup verify` passing says nothing about tasks, approvals or outboxes: the drill's `--checks verify-only` passes a
   restore whose approval was resolved afterwards, which the read-only acceptance fails.
+
+## Keep a controlled cutover backup with its programs (#21497)
+
+An ordinary update can replace a completed cutover's `.prev` files. Archive the predecessor executables and their
+restore targets alongside the database dumps, and verify recovery after a real same-generation update. A Manager
+snapshot also records an absent package selection so recovery clears a selection written by the newer launcher.
 
 ## A new screenshot is not an old resolved exchange (#9124)
 

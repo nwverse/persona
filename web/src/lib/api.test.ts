@@ -61,6 +61,7 @@ describe("readable hub errors", () => {
   it("declares client features including counts_view and tool_views on REST requests unless overridden", async () => {
     expect(CLIENT_FEATURES).toContain("counts_view");
     expect(CLIENT_FEATURES).toContain("tool_views");
+    expect(CLIENT_FEATURES).toContain("urgent_call_ring"); // the hub rings this page and this browser for urgent calls (#20818)
     const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("{}", { status: 200 })));
     vi.stubGlobal("fetch", fetch);
     await api("/sessions/m/s/items", { token: "test-token" });

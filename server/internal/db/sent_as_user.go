@@ -17,7 +17,7 @@ import (
 
 // The ledger of what was written as the user (migrations/0420_sent_as_user.sql, docs/extensions/connectors.md "Sent as the user").
 
-// SentAsUser is one write that went out through a connector's gate (connectorwire.SentAsUser, which the knowledge-ui
+// SentAsUser is one write that went out through a connector's gate (connectorwire.SentAsUser, which the knowledge-history
 // module reads too).
 type SentAsUser = connectorwire.SentAsUser
 

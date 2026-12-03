@@ -54,6 +54,45 @@ export interface DesktopIslandState {
   readonly summary: string;
 }
 
+/** A call going on in the page (#21379): who it is with, in the user's language, and whether its microphone is off. */
+export interface DesktopLiveCall {
+  readonly name: string;
+  readonly muted: boolean;
+  /** When it started (epoch ms), for the island's clock (#21418); absent from pages before it. */
+  readonly since?: number;
+}
+
+/** A meeting the page records (#21379): its name and whether it is paused. */
+export interface DesktopLiveRecording {
+  readonly name: string;
+  readonly paused: boolean;
+}
+
+/** What the page keeps live and what it can start (#21379, docs/desktop/desktop.md "Calls and meetings"): the shell
+ *  keeps the computer awake while a call or a recording is live, offers their actions in the tray and asks before
+ *  quitting. `offers`: the tray's Call Persona and Start Meeting, while the page can act on them. */
+export interface DesktopLive {
+  readonly call?: DesktopLiveCall;
+  readonly recording?: DesktopLiveRecording;
+  readonly offers: { readonly call: boolean; readonly meeting: boolean };
+}
+
+/** A tray entry the page acts on. */
+export type DesktopLiveAction = "call" | "start-meeting" | "mute" | "unmute" | "hang-up" | "stop-recording" | "pause-recording" | "resume-recording";
+
+/** A call ringing in the page (#21403): its id, what the notification says and its buttons' words, in the user's
+ *  language. */
+export interface DesktopRing {
+  readonly id: string;
+  readonly title: string;
+  readonly body: string;
+  readonly answer: string;
+  readonly decline: string;
+}
+
+/** What the person did with a ringing call's notification: its Answer or Decline, or a click on it (open). */
+export type DesktopRingAction = "answer" | "decline" | "open";
+
 /** Window frame state for the macOS unified titlebar (#16607). */
 export interface DesktopWindowChrome {
   readonly unifiedTitlebar: boolean;
@@ -75,12 +114,37 @@ export type DesktopDictationEvent =
   | { readonly type: "done"; readonly text: string }
   | { readonly type: "error"; readonly code: DesktopDictationErrorCode; readonly message?: string };
 
+/** On-device meeting transcription error codes emitted by the macOS native helper. */
+export type DesktopMeetingTranscriptionErrorCode =
+  | "not-allowed"
+  | "speech-denied"
+  | "audio-capture"
+  | "model-unavailable"
+  | "unavailable"
+  | "failed";
+
+/** Streaming events from the macOS on-device meeting transcription helper (seconds relative to recording start). */
+export type DesktopMeetingTranscriptionEvent =
+  | { readonly type: "ready" }
+  | { readonly type: "level"; readonly rms: number }
+  | { readonly type: "interim"; readonly start: number; readonly end: number; readonly text: string }
+  | { readonly type: "line"; readonly start: number; readonly end: number; readonly text: string }
+  | { readonly type: "error"; readonly code: DesktopMeetingTranscriptionErrorCode; readonly message?: string }
+  | { readonly type: "ended" };
+
 export interface DesktopBridge {
   dictationSupported?(): boolean;
   startDictation?(options?: { readonly lang?: string }): Promise<{ readonly ok: boolean; readonly error?: DesktopDictationErrorCode }>;
   stopDictation?(): void;
   cancelDictation?(): void;
   onDictationEvent?(callback: (event: DesktopDictationEvent) => void): () => void;
+  /** On-device meeting transcription helper on macOS; absent in older shells and non-macOS builds. */
+  meetingTranscribeSupported?(): boolean;
+  startMeetingTranscription?(options?: { readonly lang?: string }): Promise<{ readonly ok: boolean; readonly error?: DesktopMeetingTranscriptionErrorCode }>;
+  pauseMeetingTranscription?(paused: boolean): void;
+  stopMeetingTranscription?(): void;
+  cancelMeetingTranscription?(): void;
+  onMeetingTranscriptionEvent?(callback: (event: DesktopMeetingTranscriptionEvent) => void): () => void;
   readonly version: 1;
   readonly platform: string;
   readonly deviceName: string;
@@ -115,4 +179,18 @@ export interface DesktopBridge {
   setSurfaceStyle?(style: DesktopSurfaceStyle): void;
   /** Syncs Electron nativeTheme.themeSource with the web theme so macOS vibrancy and window backing match (#16776). */
   setThemeSource?(theme: DesktopThemeSource): void;
+  /** What the page keeps live (#21379); the shell keeps the latest. Absent in shells before it. */
+  setLive?(live: DesktopLive): void;
+  /** The tray entries the user picked, for the page to act on. Absent in shells before it. */
+  onLiveAction?(callback: (action: DesktopLiveAction) => void): () => void;
+  /** The app shares the screen with the page's getDisplayMedia (#21411), and whether the system's sound comes with it
+   *  (Windows; macOS gives the picture only). Absent in shells before it, which share nothing. */
+  displayCapture?(): { readonly sound: boolean };
+  /** A call rings (#21403): a notification with Answer and Decline, the Dock bouncing (the taskbar flashing on Windows),
+   *  and the window shown in front without taking the keyboard. Absent in shells before it. */
+  ring?(ring: DesktopRing): void;
+  /** The call `id` stopped ringing (answered here or elsewhere, declined, missed): its notification and bounce go. */
+  stopRing?(id: string): void;
+  /** What the person did with a ringing call's notification, for the page to answer or decline as its own buttons do. */
+  onRingAction?(callback: (id: string, action: DesktopRingAction) => void): () => void;
 }

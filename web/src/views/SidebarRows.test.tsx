@@ -118,7 +118,9 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(pending).not.toContain("data-row-age");
     expect(mark(pending)).toBeUndefined();
     expect(time(pending)).toBeUndefined();
-    expect(pending).toMatch(/text-attention tabular-nums[^"]*">2<\/span><\/a>/);
+    expect(pending).toContain("text-status-needs-ink tabular-nums");
+    expect(pending).toContain('title="2 个需要你"');
+    expect(pending).toContain("<span aria-hidden=\"true\">2</span><span class=\"sr-only\">2 个需要你</span>");
     // a question you have seen and not answered: Awaiting reply in green, no time
     const awaiting = render({ ...lark, view: { phase: "done", reason: { kind: "asks" }, rank: 31 } });
     expect(awaiting).toMatch(new RegExp(`text-green[^"]*">${stateName("awaits_reply")}</span></a>`));
@@ -181,12 +183,12 @@ describe("an agent's row with 「Agent 行显示详情」 (#2430)", () => {
   });
   it("is byte for byte the same as before while the setting is off", () => {
     expect(render(detailed)).toBe(render(session)); // the model and context change nothing
-    expect(render(detailed)).not.toContain("opus 5.5");
+    expect(render(detailed)).not.toContain("Opus 5.5");
   });
   it("adds a second line with folder, model and labelled context used when on", () => {
     setAgentDetails(true);
     const html = render(detailed);
-    expect(html).toContain("opus 5.5");
+    expect(html).toContain("Opus 5.5");
     expect(html).toContain("上下文 39%");
     expect(html).toContain("code");
   });
@@ -211,7 +213,7 @@ describe("an agent's row with 「Agent 行显示详情」 (#2430)", () => {
     setAgentDetails(true);
     const plain = { ...session, cwd: "" };
     expect(render(plain)).not.toContain("flex-col");
-    expect(render(detailed, { showState: false })).not.toContain("opus 5.5");
+    expect(render(detailed, { showState: false })).not.toContain("Opus 5.5");
   });
 });
 
@@ -257,9 +259,9 @@ describe("Persona's main row", () => {
   });
   it("carries its waiting count as a badge on the icon and in its name", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} waiting={2} />);
-    expect(link(html)).toContain(`aria-label="${t("sidebar.main_chat")} 2"`);
+    expect(link(html)).toContain(`aria-label="${t("sidebar.main_waiting_badge_title", { count: 2 })}"`);
     expect(link(html)).toContain('data-main-waiting="2"');
-    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-attention[^"]*">2<\/span>/);
+    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
   });
   it("has no ⋯ of its own when the main conversation is there: its menu is a right click or the menu key", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} onMenu={() => {}} />);

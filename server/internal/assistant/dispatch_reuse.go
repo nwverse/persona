@@ -4,27 +4,46 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // dispatchOverlap keeps the full tool guidance while allowing a task card or HTTP start response to name the
 // existing task in plain language.
 type dispatchOverlap struct {
 	error
-	todoID    string
-	todoTitle string
+	todoID       string
+	todoTitle    string
+	taskIndex    int
+	certainty    assistantwire.PlanOverlapCertainty
+	todoState    assistantwire.PlanOverlapTodoState
+	hardIdentity bool
 }
 
 func (e dispatchOverlap) Unwrap() error { return e.error }
 
+func (e dispatchOverlap) certaintyOrDefault() assistantwire.PlanOverlapCertainty {
+	if e.certainty == assistantwire.PlanOverlapCertaintyConfirmed || e.certainty == assistantwire.PlanOverlapCertaintySuspected {
+		return e.certainty
+	}
+	return assistantwire.PlanOverlapCertaintySuspected
+}
+
 // checkDispatchReuse requires a choice for an exact match or a high-confidence overlap before dispatch.
 func (s *Service) checkDispatchReuse(ctx context.Context, self string, task PlanTask, request *BriefRequest) error {
-	if task.ReuseTodo != "" || strings.TrimSpace(task.Continues) != "" || self == "" {
+	return s.checkDispatchReuseAt(ctx, self, "", 0, task, request)
+}
+
+func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID string, taskIndex int, task PlanTask, request *BriefRequest) error {
+	if task.Skipped || task.ReuseTodo != "" || strings.TrimSpace(task.Continues) != "" || self == "" {
 		return nil
 	}
 	if request == nil && task.InboxItem == "" && task.Title == "" && task.Goal == "" && task.Prompt == "" {
@@ -43,30 +62,32 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 	s.todos.mu.RLock()
 	var eligible []Todo
 	for _, todo := range s.todos.todos {
+		if todo.Cancelled() || todo.failedStart() || (excludePlanID != "" && todo.PlanID == excludePlanID) {
+			continue
+		}
 		if todo.Origin == self || todo.Supervision != nil && todo.Supervision.Supervisor == self {
 			eligible = append(eligible, copyTodoLocked(todo))
 		}
 	}
 	s.todos.mu.RUnlock()
 
-	// Declaring a conflict, or repeating the exact title of current work, is
-	// deterministic evidence. Neither needs a model to rediscover the overlap.
+	// Repeating the exact title of current work is deterministic evidence.
+	// A separation declaration alone does not establish overlapping scope.
 	remaining := eligible[:0]
 	for _, todo := range eligible {
-		declared := false
-		for _, d := range task.DistinctFrom {
-			if strings.TrimSpace(d.TodoID) == todo.ID {
-				declared = true
-				break
-			}
-		}
-		sameTitle := strings.TrimSpace(task.Title) != "" && strings.EqualFold(strings.TrimSpace(task.Title), strings.TrimSpace(todo.Title)) &&
-			!todo.Cancelled() && (todo.DoneAt == nil || time.Since(*todo.DoneAt) <= dispatchRecentClose) && s.reusableDispatchAgent(ctx, todo)
-		if !declared && !sameTitle {
+		titleMatch := strings.TrimSpace(task.Title) != "" && sameNormalizedTitle(task.Title, todo.Title)
+		activeSameTitle := titleMatch && todo.DoneAt == nil && s.todoHasActiveAgent(ctx, todo)
+		reusableSameTitle := titleMatch && (todo.DoneAt == nil || time.Since(*todo.DoneAt) <= dispatchRecentClose) && s.reusableDispatchAgent(ctx, todo)
+		sameTitle := activeSameTitle || reusableSameTitle
+		if !sameTitle {
 			remaining = append(remaining, todo)
 			continue
 		}
-		if err := s.checkMatchedDispatchReuse(ctx, task, todo, false); err != nil {
+		certainty := assistantwire.PlanOverlapCertaintySuspected
+		if sameTitle && todo.DoneAt == nil && sameOriginOrDirection(self, task, todo) && s.effectiveScopeMatches(ctx, self, task, todo) {
+			certainty = assistantwire.PlanOverlapCertaintyConfirmed
+		}
+		if err := s.checkMatchedDispatchReuseAt(ctx, taskIndex, task, todo, false, certainty, false); err != nil {
 			return err
 		}
 	}
@@ -75,6 +96,8 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 	eligible = remaining
 
 	var exact, bound []Todo
+	boundCertainty := map[wireids.TodoID]assistantwire.PlanOverlapCertainty{}
+	boundHard := map[wireids.TodoID]bool{}
 	for _, todo := range eligible {
 		explicit := false
 		for _, token := range tokens {
@@ -102,8 +125,20 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 				sameRequest = brief.Request.Conversation == request.Conversation && brief.Request.MessageID == request.MessageID
 			}
 		}
-		if sameRequest || task.InboxItem != "" && todo.InboxItem == task.InboxItem {
+		sameInbox := task.InboxItem != "" && todo.InboxItem == task.InboxItem
+		if sameRequest || sameInbox {
 			bound = append(bound, todo)
+			id := wireids.TodoID(todo.ID)
+			if sameInbox {
+				boundCertainty[id] = assistantwire.PlanOverlapCertaintyConfirmed
+				boundHard[id] = true
+			} else if sameRequest && sameNormalizedTitle(task.Title, todo.Title) {
+				if boundCertainty[id] == "" {
+					boundCertainty[id] = assistantwire.PlanOverlapCertaintyConfirmed
+				}
+			} else if boundCertainty[id] == "" {
+				boundCertainty[id] = assistantwire.PlanOverlapCertaintySuspected
+			}
 		}
 	}
 	if len(exact) == 0 {
@@ -111,8 +146,15 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 	}
 	var todo Todo
 	similar := false
+	certainty := assistantwire.PlanOverlapCertaintySuspected
+	hardIdentity := false
 	if len(exact) == 1 {
 		todo = exact[0]
+		id := wireids.TodoID(todo.ID)
+		if c, ok := boundCertainty[id]; ok {
+			certainty = c
+		}
+		hardIdentity = boundHard[id]
 	} else {
 		// Several IDs can be mentioned for context. Still check whether the proposed work overlaps a task.
 		var found bool
@@ -122,14 +164,19 @@ func (s *Service) checkDispatchReuse(ctx context.Context, self string, task Plan
 		}
 		similar = true
 	}
-	return s.checkMatchedDispatchReuse(ctx, task, todo, similar)
+	return s.checkMatchedDispatchReuseAt(ctx, taskIndex, task, todo, similar, certainty, hardIdentity)
 }
 
-func (s *Service) checkMatchedDispatchReuse(ctx context.Context, task PlanTask, todo Todo, similar bool) error {
+func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool) error {
 	for _, reason := range task.DistinctFrom {
 		if strings.TrimSpace(reason.TodoID) == todo.ID && strings.TrimSpace(reason.Reason) != "" {
-			if !s.reusableDispatchAgent(ctx, todo) || s.dispatchSeparation(ctx, task, todo, reason.Reason) {
+			if (ownerStarts(ctx) && strings.TrimSpace(reason.Reason) == ownerOverlapOverrideReason) ||
+				(!s.todoHasActiveAgent(ctx, todo) && !s.reusableDispatchAgent(ctx, todo)) {
 				return nil
+			}
+			separate, err := s.dispatchSeparation(ctx, task, todo, reason.Reason)
+			if err != nil || separate {
+				return err
 			}
 			break
 		}
@@ -155,8 +202,12 @@ func (s *Service) checkMatchedDispatchReuse(ctx context.Context, task PlanTask, 
 			"(different functional scope or independent validation). Already deployed, awaiting user_check, or new requirements alone do not separate work. "+
 			"For follow-up requirements use task_scope with the full expanded done_when, then agent_send "+
 			"(resume=true and resume_why if stopped) to the original session. Nothing was dispatched", todo.ID, todo.Title, match, target),
-		todoID:    todo.ID,
-		todoTitle: todo.Title,
+		todoID:       todo.ID,
+		todoTitle:    todo.Title,
+		taskIndex:    taskIndex,
+		certainty:    certainty,
+		todoState:    s.todoOverlapState(ctx, todo),
+		hardIdentity: hardIdentity,
 	}
 }
 
@@ -182,19 +233,23 @@ func (s *Service) reusableDispatchAgent(ctx context.Context, t Todo) bool {
 }
 
 // Validate the explanation semantically; uncertainty keeps the original Agent.
-func (s *Service) dispatchSeparation(ctx context.Context, task PlanTask, todo Todo, reason string) bool {
+func (s *Service) dispatchSeparation(ctx context.Context, task PlanTask, todo Todo, reason string) (bool, error) {
 	judgeCtx, cancel := context.WithTimeout(ctx, dispatchSimilarityTimeout)
 	defer cancel()
 	raw, _ := json.Marshal(map[string]string{"existing": todo.Title, "proposed": task.Title + "\n" + task.Goal + "\n" + stripContext(task.Prompt), "reason": reason})
 	var result struct {
-		Separate bool   `json:"separate"`
+		Separate *bool  `json:"separate"`
 		Evidence string `json:"evidence"`
 	}
-	if err := s.purposeModelFor("inbox.judge", "dispatch_reuse").JSON(judgeCtx, prompts.RenderDispatchSeparation(), string(raw), &result); err != nil {
-		return false
+	err := s.purposeModelFor("inbox.judge", "dispatch_reuse").JSON(judgeCtx, prompts.RenderDispatchSeparation(), string(raw), &result)
+	if err != nil || result.Separate == nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(judgeCtx.Err(), context.DeadlineExceeded) {
+			return false, i18n.Err("assistant-tasks.automatic_start_timeout")
+		}
+		return false, i18n.Err("assistant-tasks.automatic_start_unavailable")
 	}
 	quote := strings.TrimSpace(result.Evidence)
-	return result.Separate && len([]rune(quote)) >= 4 && strings.Contains(reason, quote)
+	return *result.Separate && len([]rune(quote)) >= 4 && strings.Contains(reason, quote), nil
 }
 
 func sessionIDPrefix(token, session string) bool {

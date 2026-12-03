@@ -404,6 +404,13 @@ func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.In
 		e.discardUnusedWorktree(ctx, r)
 		return code
 	}
+	// The local files a task needs that Git does not hold (.env), from the main checkout of a computer's own
+	// repository; a mirror has none (worktree_include.go). Never a reason for the workspace to fail.
+	if e.n != nil && r.Input.Local != nil {
+		if src := worktreeMainCheckout(ctx, r.CommonDir); src != "" {
+			e.n.copyLocalFiles(ctx, src, r.Path)
+		}
+	}
 	r.State = "ready"
 	if err = e.save(); err != nil {
 		return "persistence_failed"
@@ -574,8 +581,11 @@ func (e *workspaceExecutor) checkRegistration(ctx context.Context, r *taskworksp
 	return ""
 }
 func (e *workspaceExecutor) inspect(ctx context.Context, r *taskworkspace.Instance) string {
-	if !e.owned(e.journal.Plan.RootPath) || !e.owned(r.Path) {
-		return "identity_mismatch"
+	if code := e.ownershipProblem(e.journal.Plan.RootPath); code != "" {
+		return code
+	}
+	if code := e.ownershipProblem(r.Path); code != "" {
+		return code
 	}
 	if code := e.checkRegistration(ctx, r); code != "" {
 		return code
@@ -598,12 +608,20 @@ func (e *workspaceExecutor) inspect(ctx context.Context, r *taskworkspace.Instan
 	return ""
 }
 
-// workspaceListed reports whether `git worktree list --porcelain` names path,
-// in any spelling that is the same directory.
+// workspaceListed reports whether Git registered the guarded checkout, including
+// registration through a parent alias. Only Git's listing is resolved here;
+// the actual checkout and metadata paths retain their separate no-link checks.
 func workspaceListed(fields []string, path string) bool {
 	return slices.ContainsFunc(fields, func(field string) bool {
 		listed, ok := strings.CutPrefix(strings.TrimSpace(field), "worktree ")
-		return ok && workspaceSamePath(listed, path)
+		if !ok {
+			return false
+		}
+		if workspaceSamePath(listed, path) {
+			return true
+		}
+		resolved, err := filepath.EvalSymlinks(listed)
+		return err == nil && workspaceSamePath(resolved, path)
 	})
 }
 
@@ -699,7 +717,7 @@ func (e *workspaceExecutor) cleanup(ctx context.Context, req taskworkspace.Reque
 			if !r.Removed && r.State == "ready" {
 				if _, err := os.Lstat(r.Path); errors.Is(err, os.ErrNotExist) && e.sameGitDir(r) {
 					fields, err := workspaceWorktreeList(ctx, r.CommonDir)
-					if err == nil && !slices.Contains(fields, "worktree "+r.Path) {
+					if err == nil && !workspaceStillListed(fields, r.Path) {
 						r.Removed = true
 					}
 				}

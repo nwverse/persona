@@ -189,7 +189,10 @@ type syncBinding struct {
 	// them among the binding's missing scopes. A run without such a gap or a new authorization clears them.
 	SkippedScopes []string `json:"skipped_scopes,omitempty"`
 	// Failures counts the consecutive failed runs (the circuit, failBackoff).
-	Failures int `json:"failures,omitempty"`
+	Failures        int                      `json:"failures,omitempty"`
+	OutageSince     time.Time                `json:"outage_since,omitzero"`
+	FullSync        connectorwire.SyncHealth `json:"full_sync,omitzero"`
+	IncrementalSync connectorwire.SyncHealth `json:"incremental_sync,omitzero"`
 	// BackfillVersion records the highest completed one-time data repair version for this binding (backfillVersion).
 	BackfillVersion int `json:"backfill_version,omitempty"`
 	// LinksBackfillVersion records the highest completed one-time dropped-links remediation version (linksBackfillVersion).
@@ -457,6 +460,12 @@ func (s *Service) load(ctx context.Context) (syncState, error) {
 // change reads the settings, lets fn change them and writes back the keys it changed. fn returning an error
 // writes nothing. It returns the state as written.
 func (s *Service) change(ctx context.Context, fn func(st *syncState) error) (syncState, error) {
+	return s.changeAnd(ctx, fn, nil)
+}
+
+// changeAnd is change that runs after (still holding s.mu, never across I/O) only once every changed setting has been
+// persisted, so in-memory runtime transitions stay atomic with settings updates.
+func (s *Service) changeAnd(ctx context.Context, fn func(st *syncState) error, after func()) (syncState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, err := s.loadLocked(ctx)
@@ -467,8 +476,22 @@ func (s *Service) change(ctx context.Context, fn func(st *syncState) error) (syn
 	if err := fn(&st); err != nil {
 		return before, err
 	}
+	at := s.clock()
+	for i := range st.bindings {
+		binding := &st.bindings[i]
+		old := before.binding(binding.Key)
+		var prior []connectorwire.SyncIncident
+		if old != nil {
+			prior = before.bindingIncidents(*old, at)
+		}
+		binding.OutageSince = time.Time{}
+		binding.OutageSince = connectorwire.SyncOutageStart(prior, st.bindingIncidents(*binding, at), at)
+	}
 	if !s.host.HasSettings() {
 		s.last, s.haveLast = st.clone(), true
+		if after != nil {
+			after()
+		}
 		return st, nil
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -489,6 +512,9 @@ func (s *Service) change(ctx context.Context, fn func(st *syncState) error) (syn
 		}
 	}
 	s.last, s.haveLast = st.clone(), true
+	if after != nil {
+		after()
+	}
 	return st, nil
 }
 
