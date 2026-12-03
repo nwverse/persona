@@ -717,10 +717,11 @@ final class LiveConnection {
     /// background), so `HubLink.api` and `VoiceDeps.live` target that hub without opening the main WebSocket while
     /// suspended.
     func adoptRoute(_ picked: ServerConfig) {
-        guard state == .idle, picked != config else { return }
+        let resolved = credential?(picked) ?? picked
+        guard state == .idle, resolved != config else { return }
         cursor = EventCursor()
-        config = picked
-        onRoute?(picked)
+        config = resolved
+        onRoute?(resolved)
     }
 
     private func finishRoute(_ result: Result<ServerConfig?, Error>) {

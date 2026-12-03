@@ -167,6 +167,10 @@ func (s *Service) announce(ix proto.Interaction) {
 		s.tellUser(s.tellApps(ix), true)
 		return
 	}
+	// A watch command's approval goes to its internal reviewer before anything else could answer it (park_watch_route.go).
+	if s.routeParkWatchCard(ix) {
+		return
+	}
 	// Standing authorizations answer first, as for any session: hiding a folder changes what is shown, not what the
 	// user already approved.
 	if s.approveStandingInteraction(ix) {
