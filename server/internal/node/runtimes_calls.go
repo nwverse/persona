@@ -288,7 +288,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	caps := h.hello.Caps
 	h.mu.Unlock()
 	call := func(m string, p any) (json.RawMessage, error) {
-		ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+		timeout := runtimeCallTimeout
+		if m == "session.send" || m == proto.MethodSessionSendUnseen || m == "session.modes" {
+			timeout = runtimeSendCallTimeout(h)
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		var out json.RawMessage
 		err := h.peer.Call(ctx, m, p, &out)
@@ -601,7 +605,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err := validModes(p.PermissionMode, p.Effort); err != nil {
 			return nil, err, true
 		}
-		isInbox := n.assistantOrigin(p.SessionID) == originInbox
+		isInbox := n.assistantOrigin(p.SessionID) == originInbox && n.guestOf(p.SessionID) == nil
 		if isInbox && (p.PermissionMode == "auto" || p.PermissionMode == proto.ModePlan) {
 			return nil, fmt.Errorf("Antigravity Inbox does not support %s mode", p.PermissionMode), true
 		}
@@ -618,13 +622,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				), true
 			}
 			st, _ := n.state.get(p.SessionID)
+			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
 			modeToken := randHex(16)
-			n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher, n.runtimeAssistantCwd(p.SessionID, "", st), p.SessionID)
+			n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher, cwd, p.SessionID)
 			defer n.runtimes.endOriginStart(modeToken)
 			modeParams["assistant"] = true
 			modeParams["origin"] = originInbox
 			modeParams["origin_token"] = modeToken
-			modeParams["inbox_policy"] = n.inboxRuntimePolicy()
+			modeParams["inbox_policy"] = n.inboxRuntimePolicy(cwd)
 		}
 		out, err := call("session.modes", modeParams)
 		var res struct {

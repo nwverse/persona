@@ -732,8 +732,16 @@ func autoContinueSource() *proto.MessageSource {
 }
 
 func (s *Service) workSendWait(machine, sid string) time.Duration {
-	if row, ok := s.nodeSession(machine, sid); ok && row.CanRefreshTerminalLauncher() {
-		return proto.LauncherRefreshSendWait
+	if row, ok := s.nodeSession(machine, sid); ok {
+		if row.CanRefreshTerminalLauncher() {
+			return proto.LauncherRefreshSendWait
+		}
+		if row.Agent == "agy" {
+			return 2 * time.Minute
+		}
+	}
+	if strings.HasPrefix(sid, "agy-") {
+		return 2 * time.Minute
 	}
 	return 30 * time.Second
 }
