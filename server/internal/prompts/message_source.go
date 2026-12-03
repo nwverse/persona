@@ -14,7 +14,12 @@ var sourceKindRe = lazyre.New(`\bkind="message-source"`)
 var sideConversationContextRe = lazyre.New(`<persona-context\b[^>]*\bkind\s*=\s*["']side-conversation["'][^>]*>`)
 var sideConversationMarkerRe = lazyre.New(`<persona-side-conversation\s*/>`)
 var relayTitleRe = lazyre.New(`\btitle="来自对话「(.*?)」"`)
-var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 Persona 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`)
+
+// relayBodyRe is the relay template's own sentence, exactly (assistant/relay.md). The product word is the one part
+// that may differ: a relay written before the cutover names the product as it was called then (#22100), and without
+// this a relay from before the rename would have no provenance at all and read as the owner's own words. Everything
+// else stays exact, so words a model wrote into its text cannot pass for a relay.
+var relayBodyRe = lazyre.New(`^这条消息不是用户本人发的，是 (?:Persona|` + compat.ProductName + `) 的另一段对话（([^\s（）]+)）用 (conversation_send|conversation_new) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$`) // i18n-ignore: the exact template the conversations hold
 
 type messageSourceMetadata struct {
 	proto.MessageSource
