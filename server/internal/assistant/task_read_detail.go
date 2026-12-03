@@ -143,13 +143,11 @@ func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 }
 
 func (s *Service) readTaskRecords(ctx context.Context, id string, out *taskDetails) error {
-	if st, ok := s.taskLinkStore(); ok {
-		links, err := listTaskLinkRecords(ctx, st, id)
-		if err != nil {
-			return err
-		}
-		out.Links = links
+	links, err := s.listTaskLinks(ctx, id)
+	if err != nil {
+		return err
 	}
+	out.Links = links
 	gates, err := s.readTaskGates(ctx, id)
 	if err != nil {
 		return err
