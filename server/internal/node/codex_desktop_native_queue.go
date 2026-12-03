@@ -245,10 +245,13 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 		return refusal("codex_read_only", err.Error(), nil)
 	}
 	args := []string{"queue"}
-	if codexQueueHasFlag(help, "--resume") {
-		args = append(args, "--resume", src.thread)
-	} else {
+	if codexQueueHasFlag(help, "--thread") {
 		args = append(args, "--thread", src.thread)
+		if codexQueueHasFlag(help, "--resume") {
+			args = append(args, "--resume") // In this form resume is a switch, not the thread ID option.
+		}
+	} else {
+		args = append(args, "--resume", src.thread)
 	}
 	var texts []string
 	for _, item := range input {

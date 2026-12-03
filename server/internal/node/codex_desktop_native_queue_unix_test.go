@@ -105,7 +105,7 @@ done
 func TestCodexNativeQueueUsesSourceHomeAndCLIFallback(t *testing.T) {
 	const thread = "018f0000-0000-4000-8000-000000000005"
 	const clientID = "mobile-send-42"
-	for _, method := range []string{"native", "missing list", "missing add", "legacy CLI"} {
+	for _, method := range []string{"native", "missing list", "missing add", "legacy CLI", "thread CLI with resume switch"} {
 		t.Run(method, func(t *testing.T) {
 			n := remoteTestNode(t)
 			home := filepath.Join(filepath.Dir(unavailableCodexBus(t, false)), "other profile")
@@ -123,7 +123,7 @@ func TestCodexNativeQueueUsesSourceHomeAndCLIFallback(t *testing.T) {
 			list := `{"id":2,"result":{"data":[]}}`
 			add := `printf '%s\n' '{"id":3,"result":{"queuedSubmission":{"id":"ack","clientUserMessageId":"` + clientID + `"}}}'`
 			help := "Usage: codex queue --resume <THREAD> [PROMPT] --client-user-message-id <ID>"
-			if method == "missing list" || method == "legacy CLI" {
+			if method == "missing list" || method == "legacy CLI" || method == "thread CLI with resume switch" {
 				list = `{"id":2,"error":{"code":-32601,"message":"queue list unavailable"}}`
 			}
 			if method == "missing add" {
@@ -131,6 +131,9 @@ func TestCodexNativeQueueUsesSourceHomeAndCLIFallback(t *testing.T) {
 			}
 			if method == "legacy CLI" {
 				help = "Usage: codex queue --thread <THREAD> --message <TEXT>"
+			}
+			if method == "thread CLI with resume switch" {
+				help = "Usage: codex queue --thread <THREAD> --message <TEXT>\nOptions:\n --resume"
 			}
 			cli := fakeCodexQueueFallbackCLI(t, home, list, add, help, 0, "queued")
 			withBundledCodex(t, cli)
@@ -161,14 +164,17 @@ func TestCodexNativeQueueUsesSourceHomeAndCLIFallback(t *testing.T) {
 			}
 			args, _ := os.ReadFile(filepath.Join(home, "cli-args"))
 			flag := "--resume"
-			if method == "legacy CLI" {
+			if method == "legacy CLI" || method == "thread CLI with resume switch" {
 				flag = "--thread"
 			}
 			if !strings.Contains(string(args), flag+"\n"+thread+"\n") || !strings.Contains(string(args), "hello\nsecond line") {
 				t.Fatalf("changed CLI destination/input: %s", args)
 			}
-			if method != "legacy CLI" && !strings.Contains(string(args), "--client-user-message-id\n"+clientID+"\n") {
+			if method != "legacy CLI" && method != "thread CLI with resume switch" && !strings.Contains(string(args), "--client-user-message-id\n"+clientID+"\n") {
 				t.Fatalf("lost fallback client receipt ID: %s", args)
+			}
+			if method == "thread CLI with resume switch" && (!strings.Contains(string(args), "--resume\n") || strings.Contains(string(args), "--resume\n"+thread)) {
+				t.Fatalf("resume switch consumed the thread ID: %s", args)
 			}
 		})
 	}
