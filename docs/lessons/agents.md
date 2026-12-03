@@ -1621,6 +1621,10 @@ so both the immediate recovery and the next request must check all loaded sessio
 
 ## Active Antigravity turns can exhaust the transcript cache (#21350)
 
+An async prefix check is not a cache lease. If eviction wins while the check waits, return the validated snapshot to its
+caller without putting it back outside the admission path. Watched and live exports can exceed the ordinary raw-byte quota
+but still share the global parsed-history limit. Reapply the ordinary quota when neither protection remains (#21696).
+
 Measure transcript bytes read as well as disk I/O. Repeated reads from the page cache still spend CPU on parsing and
 hashing. Share one export snapshot within a poll, and reuse wake detection while its steps are unchanged. Give active
 exports priority within the parsed-history weight limit so the session inventory cannot evict them on each refresh.
