@@ -22,6 +22,7 @@ import persona.spacepro.state.TerminalGeometry
 import persona.spacepro.state.TerminalKeyMapper
 import persona.spacepro.state.TerminalKeyMapper.Input
 import persona.spacepro.state.TerminalSnapshot
+import persona.spacepro.state.WorkspaceMode
 import persona.spacepro.voice.VoiceEffect
 import persona.spacepro.voice.VoiceOrbEvent
 import persona.spacepro.voice.VoiceOrbReducer
@@ -304,6 +305,7 @@ class SpaceProPhase1Test {
     @Test
     fun twoVisiblePanelsDoNotResizeBackAndForth() {
         val controller = SpatialAppController()
+        controller.seedTestStateForTest(SpatialUiState(workspaceMode = WorkspaceMode.Demo))
         // Demo terminal (no hub): a typed key draws the session's grid at its current size.
         controller.sendTerminalKeys(sessionKey, listOf("enter"))
         fun cols() = controller.state.value.terminalSnapshots.getValue(sessionKey).cols
@@ -376,6 +378,7 @@ class SpaceProPhase1Test {
     @Test
     fun demoKeyboardTypingStaysOnOnePromptLine() {
         val controller = SpatialAppController()
+        controller.seedTestStateForTest(SpatialUiState(workspaceMode = WorkspaceMode.Demo))
         for (ch in "ls") controller.sendTerminalKeys(sessionKey, emptyList(), ch.toString())
         val typed = controller.state.value.terminalSnapshots.getValue(sessionKey).lines.map(String::trimEnd)
         assertTrue(typed.toString(), typed.contains("$ ls"))

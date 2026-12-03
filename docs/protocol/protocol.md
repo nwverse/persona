@@ -8393,6 +8393,6 @@ The node's `launchers.check` optionally accepts `refresh_quota: true`, forwarded
 
 | Method and path | Role | Behavior |
 | --- | --- | --- |
-| `POST /api/v1/todos/{id}/criteria/review` | Full device only | Body `{criterion, revision, action: "pass" or "return", reason?}`. Return requires a nonempty reason. Answers `{todo, delivery: "none" or "sent" or "failed"}`; 409 rejects superseded evidence. The hub keeps a `todo_answer` operation receipt for `X-Persona-Op-Id`, so a lost response is not a second Agent send. |
+| `POST /api/v1/todos/{id}/criteria/review` | Full device only | Body `{criterion, revision, action: "pass" or "return", reason?}`. Return requires a nonempty reason. Answers `{todo, delivery: "none" or "sent" or "failed", supervisor_notified?}`; `supervisor_notified: true` is included when failed return delivery handed off to the task's supervisor (exiting `user_check` when active). 409 rejects superseded evidence. The hub keeps a `todo_answer` operation receipt for `X-Persona-Op-Id`, so a lost response is not a second Agent send. |
 
 The hub lists `todo_criterion_review` only while every owning manager announces that capability; extensions cannot add it. Optional criterion `review` affordances alone do not establish hub route support. No feature means read-only cards. The generated criterion evidence contract is in `schema/wire/criterion-evidence.schema.json`; source revisions, live observations and action revisions remain distinct. See `docs/assistant/todos.md` ("Reviewing one acceptance criterion") for scope and freshness.

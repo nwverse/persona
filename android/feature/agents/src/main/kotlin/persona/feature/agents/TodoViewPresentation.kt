@@ -54,7 +54,9 @@ import persona.core.contracts.generated.TodoListSection
 import persona.core.contracts.generated.TodoReason
 import persona.core.contracts.hasActiveStepView
 import persona.core.designsystem.ContentTokens
+import persona.core.designsystem.Haptic
 import persona.core.designsystem.JCard
+import persona.core.designsystem.rememberHaptics
 import persona.core.designsystem.JDirectionCounts
 import persona.core.designsystem.localizedTitle
 import persona.core.designsystem.JIcon
@@ -272,6 +274,7 @@ internal fun LazyListScope.todoViewListSections(
     onSwipeDone: (Todo, Boolean) -> Unit,
     onRestore: (String) -> Unit,
     onSeen: (Todo, Long) -> Unit,
+    bulk: TodoBulkState? = null,
 ) {
     val directionRows = if (tree == null) emptyList() else {
         val placed = projection.sections.values.flatten()
@@ -282,13 +285,19 @@ internal fun LazyListScope.todoViewListSections(
         for ((direction, rows) in directionRows) {
             val foldKey = directionFoldKey(direction.id)
             val folded = !forceOpenSections && (foldKey in toggled)
+            val sectionIds = rows.map { it.todo.id }
             item(key = "direction:${direction.id}") {
+                val title = direction.localizedTitle
                 JSectionHeader(
-                    direction.localizedTitle,
+                    title,
                     onClick = { onToggleSection(foldKey) },
                     open = !folded,
                     action = {
-                        JDirectionCounts(direction)
+                        if (bulk != null && bulk.selecting) {
+                            TodoBulkSectionToggle("direction-${direction.id}", title, sectionIds, bulk)
+                        } else {
+                            JDirectionCounts(direction)
+                        }
                         Spacer(Modifier.width(Tokens.Space.s))
                         JIcon(
                             if (folded) PersonaIcons.expand else PersonaIcons.collapse,
@@ -319,6 +328,7 @@ internal fun LazyListScope.todoViewListSections(
                     onSeen = if (seenOn && row.section == TodoListSection.JustFinished && !row.seen && row.todo.seenCanFile) {
                         { onSeen(row.todo, row.last) }
                     } else null,
+                    bulk = bulk,
                 )
             }
         }
@@ -333,9 +343,11 @@ internal fun LazyListScope.todoViewListSections(
         val awaitingOnly = section == TodoListSection.JustFinished && rows.all { row ->
             row.view?.reason == TodoReason.FinishedUnseen && !row.closed && row.todo.delivery?.state == "live"
         }
+        val sectionIds = rows.map { it.todo.id }
         item(key = "view-section:${section.raw}") {
+            val sectionTitle = section.sectionLabel(awaitingOnly)
             JSectionHeader(
-                section.sectionLabel(awaitingOnly),
+                sectionTitle,
                 Modifier.testTag(section.sectionTestTag()),
                 count = rest.listed(section),
                 status = section.headerStatus,
@@ -344,6 +356,9 @@ internal fun LazyListScope.todoViewListSections(
                 sub = section == TodoListSection.CanWait,
                 open = !folded,
                 action = {
+                    if (bulk != null && bulk.selecting) {
+                        TodoBulkSectionToggle(section.raw, sectionTitle, sectionIds, bulk)
+                    }
                     JIcon(
                         if (folded) PersonaIcons.expand else PersonaIcons.collapse,
                         null,
@@ -375,6 +390,7 @@ internal fun LazyListScope.todoViewListSections(
                     onSeen = if (seenOn && section == TodoListSection.JustFinished && !row.seen && row.todo.seenCanFile) {
                         { onSeen(row.todo, row.last) }
                     } else null,
+                    bulk = bulk,
                 )
                 if (open && row.members.size > 1) {
                     for (member in row.members.drop(1)) {
@@ -407,9 +423,14 @@ internal fun TodoViewRow(
     onSwipeDone: (Todo, Boolean) -> Unit,
     onRestore: () -> Unit,
     onSeen: (() -> Unit)?,
+    bulk: TodoBulkState? = null,
 ) {
     val todo = row.todo
     val res = agentResources()
+    val haptics = rememberHaptics()
+    val selecting = bulk?.selecting == true
+    val bulkSelected = selecting && bulk?.isSelected(todo.id) == true
+    val bulkError = if (selecting) bulk?.rowError(todo.id) else null
     val zone = ZoneId.systemDefault()
     val locale = LocalConfiguration.current.locales[0]
     val nowMs = now.toEpochMilli()
@@ -433,15 +454,37 @@ internal fun TodoViewRow(
     val lastMoved = if (row.last > 0L) Instant.ofEpochMilli(row.last) else todo.updated ?: todo.created
 
     JSwipeActions(
-        start = if (finished) {
+        start = if (selecting) null else if (finished) {
             SwipeAction(stringResource(R.string.agents_todo_reopen), PersonaIcons.undo, Status.Working, { onSwipeDone(todo, false) })
         } else {
             SwipeAction(stringResource(R.string.agents_todo_done_action), PersonaIcons.done, Status.Working, { onSwipeDone(todo, true) })
         },
     ) {
-        JCard(modifier = Modifier.fillMaxWidth().swipeActionSemantics().testTag("todo-view-row-${todo.id}"), onClick = onOpen) {
+        JCard(
+            modifier = Modifier.fillMaxWidth().swipeActionSemantics().testTag("todo-view-row-${todo.id}"),
+            onClick = if (selecting) ({ bulk?.toggle(todo.id); Unit }) else onOpen,
+            onLongClick = when {
+                selecting -> ({ bulk?.toggle(todo.id); Unit })
+                bulk?.enabled == true -> ({
+                    haptics(Haptic.Selection)
+                    bulk.enter(listOf(todo.id))
+                })
+                else -> null
+            },
+        ) {
             Column(Modifier.padding(Tokens.Space.m), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                TodoViewRowHeader(row = row, restStatus = restStatus, onDone = onDone)
+                TodoViewRowHeader(
+                    row = row,
+                    restStatus = restStatus,
+                    onDone = onDone,
+                    selecting = selecting,
+                    bulkSelected = bulkSelected,
+                    bulkFailed = bulkError != null,
+                    onBulkToggle = { bulk?.toggle(todo.id) },
+                )
+                if (bulkError != null) {
+                    TodoBulkErrorLine(todo.id, bulkError)
+                }
                 if (todo.kind == "concern") {
                     val label = stringResource(R.string.agents_todo_concern)
                     JTag(label, Modifier.padding(start = Tokens.Space.xxl).clearAndSetSemantics { contentDescription = label })
@@ -478,28 +521,40 @@ private fun TodoViewRowHeader(
     row: TodoProjectedRow,
     restStatus: persona.core.domain.tasks.TodoRestStatus?,
     onDone: (Todo, Boolean) -> Unit,
+    selecting: Boolean = false,
+    bulkSelected: Boolean = false,
+    bulkFailed: Boolean = false,
+    onBulkToggle: () -> Unit = {},
 ) {
     val todo = row.todo
     val finished = row.closed
     val tickName = stringResource(R.string.agents_todo_done_action)
     val tickLabel = stringResource(if (finished) R.string.agents_todo_reopen else R.string.agents_todo_done_action)
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
-        Box(
-            Modifier.size(Tokens.Space.Standard.xl).clip(CircleShape)
-                .clickable(onClickLabel = tickLabel, role = Role.Checkbox) { onDone(todo, !finished) }
-                .semantics {
-                    contentDescription = tickName
-                    toggleableState = ToggleableState(finished)
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            when {
-                todo.isCancelled || row.view?.reason == TodoReason.Canceled ->
-                    JIcon(PersonaIcons.end, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.ink3)
-                finished ->
-                    JIcon(PersonaIcons.successFilled, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.done.dot)
-                else ->
-                    Box(Modifier.size(ContentTokens.statusIcon).border(ContentTokens.optionOutline, PersonaTheme.palette.ink3, CircleShape))
+        if (selecting) {
+            TodoBulkCheckBox(
+                selected = bulkSelected,
+                failed = bulkFailed,
+                onToggle = onBulkToggle,
+            )
+        } else {
+            Box(
+                Modifier.size(Tokens.Space.Standard.xl).clip(CircleShape)
+                    .clickable(onClickLabel = tickLabel, role = Role.Checkbox) { onDone(todo, !finished) }
+                    .semantics {
+                        contentDescription = tickName
+                        toggleableState = ToggleableState(finished)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    todo.isCancelled || row.view?.reason == TodoReason.Canceled ->
+                        JIcon(PersonaIcons.end, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.ink3)
+                    finished ->
+                        JIcon(PersonaIcons.successFilled, null, size = ContentTokens.statusIcon, selected = true, tint = PersonaTheme.palette.done.dot)
+                    else ->
+                        Box(Modifier.size(ContentTokens.statusIcon).border(ContentTokens.optionOutline, PersonaTheme.palette.ink3, CircleShape))
+                }
             }
         }
         Text(

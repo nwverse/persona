@@ -30,6 +30,57 @@ export function isAllowedSandboxSubresourceUrl(rawUrl: string): boolean {
   return lower === 'about:blank' || lower.startsWith('data:') || lower.startsWith('blob:');
 }
 
+export function isSandboxInitialLoadUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  const lower = rawUrl.trim().toLowerCase();
+  return lower === 'about:blank' || lower.startsWith('data:text/html');
+}
+
+const B64_ALPHABET: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** Encode an HTML document as UTF-8 Base64 so ArkWeb `loadData` never truncates at `#` or `%` in inline CSS/HTML. */
+export function encodeHtmlUtf8Base64(text: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        const cp = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        bytes.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f)
+        );
+        i++;
+      } else {
+        bytes.push(0xef, 0xbf, 0xbd);
+      }
+    } else {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+    const b1 = hasB1 ? bytes[i + 1] : 0;
+    const b2 = hasB2 ? bytes[i + 2] : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    out += B64_ALPHABET.charAt((triplet >> 18) & 0x3f);
+    out += B64_ALPHABET.charAt((triplet >> 12) & 0x3f);
+    out += hasB1 ? B64_ALPHABET.charAt((triplet >> 6) & 0x3f) : '=';
+    out += hasB2 ? B64_ALPHABET.charAt(triplet & 0x3f) : '=';
+  }
+  return out;
+}
+
 function asRecord(value: Object | null | undefined): Record<string, Object> | undefined {
   if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
     return undefined;

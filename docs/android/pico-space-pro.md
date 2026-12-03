@@ -18,10 +18,10 @@ Both tracks preserve Persona's highest-priority product rules and follow PICO OS
   - `>= 24 dp/px` separation between destructive `Deny`/`Disconnect` and `Allow`/`Approve` (`SpatialTokens.DestructiveGap` / `--sp-destructive-gap`) so gaze-pinch errors cannot trigger accidental approvals.
   - Single-layer Cloud Crystal glass (`baseplate_visibility: "hidden"`), concentric corner radii (`28 dp/px` window outer − `12 dp/px` inset = `16 dp/px` card), `>= 17 sp/px` Medium+ body typography, max 1 primary filled CTA per panel, zero dual stacked headers, zero `autoFocus` virtual-keyboard ambush in headset mode, and 1-tap voice/approval quick-reply chips.
 - **Multi-window spatial cockpit (`android/spacepro`)**:
-  - **Main window (`persona_main_window`, `Form.Planar`)**: Viewpoint-following `TabBar` (`Assistant` / `Agents`), 316 dp `SideNavigation` rail (main chat, pinned directions, recent chats, Settings entry), and main conversation or Agents canvas.
+  - **Main window (`persona_main_window`, `Form.Planar`)**: Assistant and Agents share a navigation rail. Choose a recent conversation to continue reading or writing in the main window. Session tools and connection settings open on demand.
   - **Companion `Subwindow` (`SubwindowPlacement.Right`, 360 dp)**: Native single-layer glass panel for inspecting an Agent's live terminal (`ScrollbackGrid`), chat, and pending approvals without leaving the cockpit.
   - **Floating Needs You capsule (`Toolbar`)**: Bottom Z-elevated segmented toolbar surfacing the actionable oldest-first **Needs You** queue (mirror cards and supervisor-held cards excluded) plus quick access to PICO OS 6 hooks.
-  - **Detached Agent window (`persona_agent_window`, `Form.Planar`)**: Pop-out `WindowContainer` (960 × 680 dp) launched from any Agent row or subwindow for parallel live terminal + approval monitoring.
+  - **Detached Agent window (`persona_agent_window`, `Form.Planar`)**: Open a separate `WindowContainer` (960 × 680 dp) from the session details to keep its terminal or approvals visible.
 
 ### Capabilities extending beyond visionOS
 
@@ -33,6 +33,14 @@ Compared with `docs/apple/vision.md`, PICO OS 6 grants hardware and windowing ho
 | Floating remote screen | Sample-buffer PiP is unavailable on visionOS | Independent `WindowContainer` (`persona_remote_screen_window`, 1120 × 700 dp) in `android/spacepro/src/main/kotlin/persona/spacepro/ui/RemoteScreenWindow.kt` with hub `/screen/<machine>` streaming and RFB/VNC framing helpers in `android/spacepro/src/main/kotlin/persona/spacepro/remote/RfbProtocol.kt` |
 | System hooks & spatial orb | Limited to App Intents without a volumetric companion orb | `android/spacepro/src/main/kotlin/persona/spacepro/hooks/PicoOsHooks.kt` declares safe navigation and local-demo PICO OS 6 entry functions, reachable today as intent actions and not yet registered as an Android App Functions service (`persona.open_assistant`, `persona.open_agents`, `persona.review_needs_you`, `persona.open_agent_window`, `persona.open_remote_screen`, `persona.start_qr_pairing`, `persona.enter_demo`) and opens the volumetric `VoiceOrbVolumeWindow` (`Form.Volumetric`, 520 × 420 × 360 dp) |
 | Offline Demo Mode | Available through shared demo hub | Built-in **No hub? Try the demo** flow powered by `android/core/demo`, showcasing Assistant, Agents, Needs You approvals, interactive demo terminal, and floating windows with zero hub setup |
+
+## Connect a computer and open an Agent session
+
+Connect the headset to your computer with ADB, start the Persona hub and run
+`scripts/spacepro-auto-pair.sh --help` for the pairing options. A returning headset restores its saved connection. Open
+**Agents** and choose a session on the connected computer to read its conversation. Start a new session to see the
+runtimes available on that computer. To switch hubs or recover a connection, open **Settings → Connection**.
+For hands-free input, grant microphone access when you open voice input.
 
 ## Native module architecture (`android/spacepro`)
 

@@ -10,6 +10,9 @@ import kotlinx.coroutines.launch
 internal class PairingJobs(private val lifecycleLock: Any) {
     private var current: Job? = null
 
+    val hasAttempt: Boolean
+        get() = synchronized(lifecycleLock) { current != null }
+
     fun start(scope: CoroutineScope, handshake: suspend (Job) -> Unit) {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val attempt = coroutineContext.job
@@ -26,10 +29,8 @@ internal class PairingJobs(private val lifecycleLock: Any) {
         job.start()
     }
 
-    fun whileCurrent(attempt: Job, action: () -> Unit) {
-        synchronized(lifecycleLock) {
-            if (current === attempt && attempt.isActive) action()
-        }
+    fun <T> whileCurrent(attempt: Job, action: () -> T): T? = synchronized(lifecycleLock) {
+        if (current === attempt && attempt.isActive) action() else null
     }
 
     fun cancel() {
