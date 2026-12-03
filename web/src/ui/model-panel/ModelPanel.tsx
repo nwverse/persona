@@ -39,7 +39,7 @@ import { effortTitle } from "../../lib/session-actions";
 import { Flyout, type FlyoutMode } from "./Flyout";
 import { LauncherRow } from "./LauncherRow";
 import { Row } from "./Row";
-import { usePanelStore } from "./store";
+import { useModelGroupRules, usePanelStore } from "./store";
 
 export interface ModelPanelProps {
   /** The element it opens from (the pill); the panel opens above it, right edges aligned. */
@@ -134,6 +134,8 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
   const [query, setQuery] = useState("");
   // families unfolded during this opening ("Earlier versions"); a new opening starts folded again
   const [openFamilies, setOpenFamilies] = useState<ReadonlySet<string>>(() => new Set());
+  // the user's own model groups (Settings › Models › Connections), before the series the panel recognizes by itself
+  const groupRules = useModelGroupRules();
   const searching = query.trim() !== "";
   // reference prices per one million tokens are an Agents detail: a Persona chat says what a reply cost only in plain
   // words (docs/web/web.md "What it cost", super rules 0 and 4), so its panel draws none, not even "Price unknown"
@@ -153,8 +155,9 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
       overrides: store.overrides,
       presets,
       openFamilies,
+      groupRules,
     }),
-    [providers, state, query, store.favorites, store.recent, store.overrides, presets, openFamilies],
+    [providers, state, query, store.favorites, store.recent, store.overrides, presets, openFamilies, groupRules],
   );
   const sections = useMemo(() => launcherSections(input), [input]);
   const quick = useMemo(() => quickPicks(input), [input]);
@@ -172,9 +175,10 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
             overrides: store.overrides,
             openFamilies,
             recommended,
+            groupRules,
           })
         : null,
-    [dualView, view, providers, state, query, store.favorites, store.recent, store.overrides, openFamilies, recommended],
+    [dualView, view, providers, state, query, store.favorites, store.recent, store.overrides, openFamilies, recommended, groupRules],
   );
   const toggleLauncher = (id: string) => {
     setFly(null);
