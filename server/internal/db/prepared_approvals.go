@@ -175,20 +175,30 @@ func (d *DB) ScanPreparedApprovalsByState(ctx context.Context, state string, vis
 	if err != nil {
 		return fmt.Errorf("scan prepared approvals (%s): %w", state, err)
 	}
-	defer rows.Close()
+	type preparedApprovalRow struct {
+		id                   string
+		createdAt, expiresAt time.Time
+		envelope             []byte
+	}
+	// Read every row and close them before visiting: visit may write to the database, and must not run while this
+	// read holds its connection (archguard db-rows-callback).
+	var found []preparedApprovalRow
 	for rows.Next() {
-		var (
-			id        string
-			createdAt time.Time
-			expiresAt time.Time
-			envelope  []byte
-		)
-		if err := rows.Scan(&id, &createdAt, &expiresAt, &envelope); err != nil {
+		var r preparedApprovalRow
+		if err := rows.Scan(&r.id, &r.createdAt, &r.expiresAt, &r.envelope); err != nil {
+			rows.Close()
 			return fmt.Errorf("scan prepared approval row: %w", err)
 		}
-		if err := visit(id, createdAt.UTC(), expiresAt.UTC(), envelope); err != nil {
+		found = append(found, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range found {
+		if err := visit(r.id, r.createdAt.UTC(), r.expiresAt.UTC(), r.envelope); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
 }
