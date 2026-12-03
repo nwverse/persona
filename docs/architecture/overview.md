@@ -255,6 +255,111 @@ Implementation references for the table:
   [`node/task_workspace_delete_guard.go`](../../server/internal/node/task_workspace_delete_guard.go)
   and [storage/recovery boundaries below](#4-state-and-storage).
 
+### Sandboxes and capability profiles
+
+**Current boundary.** The optional Agent sandbox is off by default. On Linux it
+uses bubblewrap user/mount namespaces with a default-allow host filesystem view,
+masking selected Persona secrets. It does not unshare the network or PID
+namespace and keeps the user's home, SSH and development tools. macOS uses
+`sandbox-exec` with the documented exclusions. Coverage depends on the start
+path: externally started runtimes and several native starts are not wrapped.
+This is not an existing per-task networkless container, private HOME or
+worktree-only writable filesystem. Read the authoritative limitations before
+relying on it: [Agent sandbox](../server/agent-sandbox.md),
+[`sandbox/agent_bwrap.go`](../../server/internal/extension/sandbox/agent_bwrap.go),
+[`node/agentsandbox.go`](../../server/internal/node/agentsandbox.go) and
+[`node/managed.go`](../../server/internal/node/managed.go).
+
+There are useful existing credential mechanisms, with different scopes:
+
+- Authenticated command gates can keep credentials in the node and add them at a
+  local proxy, checking rules and confirmation; some successful writes are
+  reported to the manager ledger. This is not coverage of every credential use.
+  See [`node/gateproxy.go`](../../server/internal/node/gateproxy.go).
+- Managed execution-channel keys are encrypted in manager storage. A secret
+  provider can also stage a one-use, short-lived start ticket; that path passes
+  real values into the Agent environment, and the Agent may write them to its
+  files. It is not a guarantee that all secrets stay outside the Agent. See
+  [`execution_channel_credentials.go`](../../server/internal/assistant/execution_channel_credentials.go),
+  [`node/secretenv.go`](../../server/internal/node/secretenv.go) and
+  [secret providers](../extensions/secret-providers.md).
+- Launcher profiles/settings and scoped MCP integrations already exist, but
+  they are not a universal signed, task-specific capability profile. Extension
+  MCP commands may read their own credentials. See
+  [`node/launcherenv.go`](../../server/internal/node/launcherenv.go),
+  [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go) and
+  [launchers](../integrations/launchers.md).
+
+**Suggested direction, not an implemented contract.** Build on those boundaries
+rather than treating the current sandbox as stronger than it is:
+
+1. **Credential broker.** Keep each owner's credentials encrypted at the owning
+   control-plane service; issue task/session-bound, expiring grants with target,
+   action and data scopes. An outside-sandbox proxy adds the real upstream token
+   only for an allowed destination. The Agent gets a placeholder or scoped
+   capability, not that token. Use upstream short-lived credentials where
+   supported; otherwise the broker protects the long-lived token. Audit each use
+   with task/session/turn, grant, target, approval and result, without logging
+   secrets. Revoke on expiry or session replacement; reconcile uncertain writes
+   before retry. All business writes still pass the owning service's gates.
+2. **Capability profile.** Have the owning service sign a versioned task profile
+   covering engine/model, MCP/tool allowlists, skills, approved hook digests,
+   network destinations, credential scopes and isolation level. The node verifies
+   binding, expiry and required support before launch. It renders private
+   `CLAUDE_CONFIG_DIR` / `CODEX_HOME` configuration and mounts trusted config
+   read-only. Keep history/cache/native state in separate writable task storage;
+   if an engine needs a writable config-home layout, mount exact config files
+   read-only or use a constrained overlay and test resume. A read-only whole
+   home must not silently break session persistence.
+3. **Controlled tool boundary.** Expose owning-service tools through scoped local
+   sockets/MCP bridges and recheck grants on every call. Run third-party MCP
+   outside the Agent sandbox as separate, independently confined processes with
+   narrow grants, not with the control plane's full environment or credentials.
+   Permit only control-plane-signed hooks at pinned content digests; disable
+   repository-supplied Git and Agent hooks and unapproved config discovery.
+   Signed hooks do not replace service-side approval. Network allowlists must
+   reject arbitrary URLs and cross-target redirects that could leak tokens.
+
+The following is a proposed mapping of existing components, not a new API or
+claim that a general profile issuer/broker has shipped:
+
+```text
++--------------------------------------------------------------------------+
+| Owning managers: server/internal/assistant/ + devices/ + extmgr/            |
+| Proposed: encrypted owner credentials, task grants, signed profiles, audit |
++--------------------------------------------------------------------------+
+                  | verified task profile / scoped grants
+                  v
++--------------------------------------------------------------------------+
+| server/internal/node/ + server/internal/extension/sandbox/                 |
+| Proposed: render private config, select isolation, proxy scoped sockets   |
+| Third-party MCP outside Agent sandbox: separate confinement and grants    |
++--------------------------------------------------------------------------+
+                  | read-only config + narrow tool/model sockets
+                  v
++--------------------------------------------------------------------------+
+| Agent via node/managed.go or node/runtimehost.go                           |
+| Proposed: isolated task HOME/worktree; approved skills/hooks; no raw keys |
++--------------------------------------------------------------------------+
+```
+
+Paths `devices/`, `extmgr/` and `node/` in this diagram are relative to
+`server/internal/`. The isolation tiers below are **suggested profiles**, not
+existing selectable sandbox levels:
+
+| Tier | Intended work and required boundary |
+| --- | --- |
+| Light | Read-only queries: minimal mounts and tools, no business writes, no unapproved local configuration and only approved network/proxy destinations. Read-only access still requires owner/data authorization. |
+| Code | Changes to code: bubblewrap plus a private worktree and HOME, read-only trusted config, narrow sockets, no repository hooks or host credentials, default-deny egress with explicitly allowed proxy routes. Git operations needing hidden metadata go through a controlled host action. |
+| Strong | Untrusted code or work on behalf of another team member: one task per container or VM, separate OS user/UID, storage, grants and network policy. No privileged container or host container socket; choose a VM when a shared kernel is outside the trust boundary. |
+
+A service selects the minimum acceptable tier; the Agent cannot lower it. If the
+machine/runtime cannot enforce the profile, refuse or place elsewhere rather
+than silently weaken it. Stop and confirm execution, revoke grants, reconcile
+writes and retain required events before releasing resources or deleting task
+state. These remain design requirements; this documentation update does not
+implement them or report runtime isolation tests.
+
 The detailed [runtime integration guide](../integrations/runtimes.md) covers
 capabilities, session ownership, local sockets, daemon connections and admission.
 The [launcher guide](../integrations/launchers.md) covers how an Agent program,
