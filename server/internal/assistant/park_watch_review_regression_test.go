@@ -179,7 +179,7 @@ func TestParkWatchPendingApprovalRoutesToReviewerAndRequiresRetry(t *testing.T) 
 	st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
 	s.setStore(func() Store { return st })
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "supervisor-box" })
-	w := &parkWatch{Machine: "execution-box", Command: "custom-cli get jobs", Trigger: "changed"}
+	w := &parkWatch{Machine: "execution-box", Command: "kubectl get jobs", Trigger: "changed"}
 	for i := 0; i < 2; i++ {
 		err := s.approveParkWatch(t.Context(), parkWatchAsk{Todo: task, Session: "conv1"}, w)
 		if err == nil || !strings.Contains(err.Error(), "pending approval") || !strings.Contains(err.Error(), "not parked") {

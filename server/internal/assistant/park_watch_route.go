@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,82 +54,71 @@ func (s *Service) reviewerMachine(ctx context.Context, id string) string {
 	return s.canonical(s.conversationMachine(ctx, id, ""))
 }
 
-// parkWatchReviewVerbs mark a query; parkWatchWriteVerbs mark a command that changes something. A reviewable command
-// names a query and nothing that changes anything. parkWatchUnreviewable are programs that run other code or change
-// local files whatever their arguments say; parkWatchWriteFlags name an option that writes, runs or sends something.
-var (
-	parkWatchUnreviewable = map[string]bool{"sh": true, "bash": true, "zsh": true, "fish": true, "dash": true, "ksh": true,
-		"csh": true, "tcsh": true, "pwsh": true, "powershell": true, "cmd": true, "python": true, "python2": true,
-		"python3": true, "node": true, "nodejs": true, "deno": true, "bun": true, "ruby": true, "perl": true, "php": true,
-		"lua": true, "tclsh": true, "osascript": true, "env": true, "xargs": true, "find": true, "awk": true, "gawk": true,
-		"sed": true, "tee": true, "touch": true, "mkdir": true, "rmdir": true, "cp": true, "mv": true, "ln": true,
-		"dd": true, "truncate": true, "install": true, "make": true, "npm": true, "npx": true, "pnpm": true, "yarn": true,
-		"pip": true, "pip3": true, "uv": true, "go": true, "cargo": true, "docker": true, "podman": true, "ssh": true,
-		"scp": true, "rsync": true, "nohup": true, "nice": true, "timeout": true, "watch": true, "time": true,
-		"sudo": true, "doas": true, "su": true, "eval": true, "exec": true, "source": true, "open": true, "xdg-open": true}
-	parkWatchWriteFlagPrefixes = []string{"out", "exec", "write", "upload", "delete", "save", "dest", "script", "eval", "hook"}
-	parkWatchWriteFlagWords    = map[string]bool{"file": true, "data": true, "form": true, "post": true, "put": true,
-		"request": true, "method": true, "command": true, "cmd": true, "run": true, "config": true, "editor": true}
+// parkWatchQuery is one program's read-only queries a reviewer may approve: its subcommand paths and the options they
+// may carry. Anything else, a program not listed included, stays the owner's: what a program does with arguments it
+// does not know cannot be read from their words. Operators approve their own tools with park_watch.read_only_commands.
+type parkWatchQuery struct {
+	subcommands [][]string
+	options     []string
+}
 
-	parkWatchReviewVerbs = map[string]bool{"get": true, "list": true, "status": true, "view": true, "show": true,
-		"describe": true, "info": true, "inspect": true, "checks": true, "ls": true, "search": true, "query": true,
-		"log": true, "logs": true, "diff": true, "cat": true}
-	parkWatchWriteVerbs = map[string]bool{"create": true, "update": true, "delete": true, "remove": true, "set": true,
-		"put": true, "post": true, "patch": true, "apply": true, "approve": true, "merge": true, "deploy": true,
-		"publish": true, "run": true, "exec": true, "execute": true, "cancel": true, "stop": true, "restart": true,
-		"enable": true, "disable": true, "edit": true, "write": true, "send": true, "add": true, "push": true,
-		"commit": true, "login": true, "logout": true, "auth": true, "token": true, "install": true, "uninstall": true,
-		"upgrade": true, "reset": true, "revert": true, "drop": true, "truncate": true, "del": true, "mv": true,
-		"cp": true, "sync": true, "upload": true, "download": true, "import": true, "export": true, "trigger": true,
-		"rerun": true, "retry": true, "close": true, "reopen": true, "comment": true, "review": true, "lock": true,
-		"unlock": true, "archive": true, "transfer": true, "rename": true, "fork": true, "clone": true, "init": true,
-		"build": true, "start": true, "sign": true, "kill": true, "rm": true}
-)
+var parkWatchQueries = map[string]parkWatchQuery{
+	"gh": {subcommands: [][]string{{"pr", "view"}, {"pr", "checks"}, {"pr", "list"}, {"pr", "status"}, {"run", "view"},
+		{"run", "list"}, {"issue", "view"}, {"issue", "list"}, {"release", "view"}, {"release", "list"}, {"repo", "view"}},
+		options: []string{"--repo", "-R", "--json", "--limit", "-L", "--state", "-s", "--branch", "-b", "--status",
+			"--workflow", "-w", "--author", "-A", "--label", "-l", "--head", "-H", "--base", "-B", "--required", "--attempt"}},
+	"kubectl": {subcommands: [][]string{{"get"}, {"describe"}, {"logs"}, {"top", "pod"}, {"top", "node"}},
+		options: []string{"-n", "--namespace", "-l", "--selector", "-o", "--output", "--context", "--tail", "--since",
+			"-A", "--all-namespaces", "--field-selector", "-c", "--container", "--no-headers"}},
+	"git": {subcommands: [][]string{{"status"}, {"log"}, {"show"}, {"diff"}, {"rev-parse"}, {"ls-remote"}, {"describe"}},
+		options: []string{"--oneline", "-n", "--max-count", "--porcelain", "--short", "--stat", "--name-only",
+			"--name-status", "--no-patch", "--no-decorate", "--exit-code", "--quiet", "--heads", "--tags", "--refs",
+			"--abbrev-ref", "--verify", "--always"}},
+	"systemctl": {subcommands: [][]string{{"status"}, {"is-active"}, {"is-failed"}, {"show"}},
+		options: []string{"--user", "--no-pager", "--property", "-p"}},
+	"docker": {subcommands: [][]string{{"ps"}, {"inspect"}, {"logs"}, {"images"}},
+		options: []string{"-a", "--all", "--filter", "--tail", "-n", "--since", "-q", "--quiet", "--no-trunc"}},
+}
 
 // parkWatchReviewable reports whether command is a read-only query its internal reviewer may approve: one plain
-// command (no pipeline, no shell syntax) that names a query verb and no verb that changes anything. Commands that need
-// no approval at all, or are refused outright, are not reviewable.
+// command (no pipeline, shell syntax or quoted argument) that is a listed program's read-only subcommand with only its
+// listed options. Commands that need no approval at all, or are refused outright, are not reviewable.
 func parkWatchReviewable(command string) bool {
 	if risk, _ := classifyParkWatchCommand(command); risk != "high" {
 		return false
 	}
 	stages, problem := parkWatchWords(command)
-	if problem != "" || len(stages) != 1 || len(stages[0]) < 2 || parkWatchUnreviewable[strings.ToLower(path.Base(stages[0][0]))] {
+	if problem != "" || len(stages) != 1 {
 		return false
 	}
-	read, positional := false, 0
-	for _, word := range stages[0][1:] {
-		// Every argument is one plain word: a quoted program or a spaced value is not a query's argument.
+	words := stages[0]
+	q, ok := parkWatchQueries[words[0]]
+	if !ok {
+		return false
+	}
+	for _, word := range words[1:] {
 		if !parkWatchMatch(`[a-zA-Z0-9_./:@%+~=,-]+`, word) {
 			return false
 		}
-		name := strings.ToLower(strings.SplitN(strings.TrimLeft(word, "-"), "=", 2)[0])
-		if strings.HasPrefix(word, "-") {
-			for _, w := range parkWatchWriteFlagPrefixes {
-				if strings.HasPrefix(name, w) {
-					return false
-				}
-			}
-			for _, w := range strings.Split(name, "-") {
-				if parkWatchWriteFlagWords[w] {
-					return false
-				}
-			}
-			if name == "o" || name == "x" || name == "d" || name == "f" || name == "e" || name == "c" {
-				return false // short forms of output, request, data, file, exec and command options
-			}
-			continue
+	}
+	rest := []string(nil)
+	for _, sub := range q.subcommands {
+		if len(words) > len(sub) && slices.Equal(words[1:1+len(sub)], sub) || len(words) == 1+len(sub) && slices.Equal(words[1:], sub) {
+			rest = words[1+len(sub):]
+			ok = true
+			break
 		}
-		if parkWatchWriteVerbs[name] {
+		ok = false
+	}
+	if !ok {
+		return false
+	}
+	for _, word := range rest {
+		if strings.HasPrefix(word, "-") && !slices.Contains(q.options, strings.SplitN(word, "=", 2)[0]) {
 			return false
 		}
-		positional++
-		// The query verb names the operation: the program's first or second word (`tool get`, `tool jobs get`).
-		if positional <= 2 && parkWatchReviewVerbs[name] {
-			read = true
-		}
 	}
-	return read
+	return true
 }
 
 // parkWatchSummary is the card's first screen: the direction and task it is for, the computer and the exact command,

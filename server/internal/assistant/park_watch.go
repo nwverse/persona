@@ -148,6 +148,13 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		ask.Machine = s.conversationMachine(ctx, ask.Session, "")
 	}
 	s.loadAskLater(ctx)
+	// Who reviews it may start the background supervisor: known before the lock below, which only covers finding and
+	// raising the card.
+	scope := parkWatchScopeOwner
+	if parkWatchReviewable(w.Command) {
+		scope = parkWatchScopeReviewer
+	}
+	reviewer := s.parkWatchReviewer(ctx, ask)
 	// Finding a pending card and raising a new one is one step: two asks of the same command never raise two cards.
 	s.parkWatchAsking.Lock()
 	defer s.parkWatchAsking.Unlock()
@@ -174,11 +181,6 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		}
 		return parkWatchPendingError(pending, ask.Agent)
 	}
-	scope := parkWatchScopeOwner
-	if parkWatchReviewable(w.Command) {
-		scope = parkWatchScopeReviewer
-	}
-	reviewer := s.parkWatchReviewer(ctx, ask)
 	input := parkWatchPermission{Machine: w.Machine, Command: w.Command}
 	id := "ix_" + randomHex(6)
 	now := time.Now().UTC()
