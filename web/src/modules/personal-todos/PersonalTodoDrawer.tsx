@@ -41,6 +41,10 @@ import { PersonalTodoHandOffBar } from "./PersonalTodoHandOff";
 
 type SaveState = "idle" | "saving" | "saved" | "error";
 
+const DATE_INPUT_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_INPUT_RE = /^(\d{2}:\d{2})(?::\d{2})?$/;
+const DATETIME_LOCAL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
+
 function formatDueSummary(item: PersonalTodo): string | null {
   if (item.due_at) {
     const ms = Date.parse(item.due_at);
@@ -89,16 +93,21 @@ export function PersonalTodoDrawer({
   onDelete: (item: PersonalTodo) => void;
   deleting: boolean;
 }) {
-  useEscapeClose(true, onClose);
+  const flushRef = useRef<() => void>(() => {});
+  const handleClose = useCallback(() => {
+    flushRef.current();
+    onClose();
+  }, [onClose]);
+
+  useEscapeClose(true, handleClose);
 
   return (
     <>
       <div
         data-testid="personal-todo-drawer-backdrop"
         aria-hidden
-        onMouseDown={(e) => {
-          e.preventDefault();
-          onClose();
+        onMouseDown={() => {
+          handleClose();
         }}
         className="personal-todo-backdrop"
       />
@@ -116,7 +125,8 @@ export function PersonalTodoDrawer({
           manager={manager}
           existingSections={existingSections}
           focusHandoffSeq={focusHandoffSeq}
-          onClose={onClose}
+          flushRef={flushRef}
+          onClose={handleClose}
           onItemChange={onItemChange}
           onToggleDone={onToggleDone}
           onDelete={onDelete}
@@ -133,6 +143,7 @@ function PersonalTodoDrawerContent({
   manager,
   existingSections,
   focusHandoffSeq,
+  flushRef,
   onClose,
   onItemChange,
   onToggleDone,
@@ -144,6 +155,7 @@ function PersonalTodoDrawerContent({
   manager: string;
   existingSections: string[];
   focusHandoffSeq: number;
+  flushRef: { current: () => void };
   onClose: () => void;
   onItemChange: (item: PersonalTodo, opts?: { refreshCalendar?: boolean }) => void;
   onToggleDone: (item: PersonalTodo) => void;
@@ -187,6 +199,12 @@ function PersonalTodoDrawerContent({
   const sectionInputRef = useRef<HTMLInputElement>(null);
   const addStepInputRef = useRef<HTMLInputElement>(null);
   const handoffFieldRef = useRef<HTMLTextAreaElement>(null);
+  const dueDateInputRef = useRef<HTMLInputElement>(null);
+  const dueTimeInputRef = useRef<HTMLInputElement>(null);
+  const remindAtInputRef = useRef<HTMLInputElement>(null);
+  const dueDateTypedRef = useRef(false);
+  const dueTimeTypedRef = useRef(false);
+  const remindAtTypedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -263,10 +281,11 @@ function PersonalTodoDrawerContent({
 
   const markError = useCallback((err: unknown) => {
     inFlightRef.current = Math.max(0, inFlightRef.current - 1);
-    if (!mountedRef.current) return;
     const msg = errorText(err);
-    setSaveState("error");
-    setSaveError(msg);
+    if (mountedRef.current) {
+      setSaveState("error");
+      setSaveError(msg);
+    }
     toast(t("personal-todos.save_failed", { error: msg }), "error");
   }, []);
 
@@ -283,19 +302,16 @@ function PersonalTodoDrawerContent({
         latestItemRef.current = next;
         onItemChange(next, { refreshCalendar: false });
       }
-      markSaving();
+      if (mountedRef.current) markSaving();
       writeQueueRef.current = writeQueueRef.current.then(async () => {
         try {
           const saved = await editPersonalTodo(targetId, patch);
-          if (!mountedRef.current) return;
           latestItemRef.current = saved;
           onItemChange(saved, opts);
-          markSaved();
+          if (mountedRef.current) markSaved();
         } catch (err) {
-          if (mountedRef.current) {
-            latestItemRef.current = before;
-            onItemChange(before, { refreshCalendar: false });
-          }
+          latestItemRef.current = before;
+          onItemChange(before, { refreshCalendar: false });
           markError(err);
         }
       });
@@ -306,35 +322,38 @@ function PersonalTodoDrawerContent({
   // ---- Field commit handlers ----
 
   const commitTitle = () => {
-    if (item.schedule_only) return;
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
     const trimmed = titleDraft.trim();
     if (!trimmed) {
-      setTitleDraft(item.title);
+      setTitleDraft(cur.title);
       return;
     }
-    if (trimmed === item.title) {
+    if (trimmed === cur.title) {
       setTitleDraft(trimmed);
       return;
     }
-    commitPatch({ title: trimmed }, (cur) => ({ ...cur, title: trimmed }));
+    commitPatch({ title: trimmed }, (prev) => ({ ...prev, title: trimmed }));
   };
 
   const commitNotes = () => {
     setNotesEditing(false);
-    if (item.schedule_only) return;
-    const prev = item.notes ?? "";
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
+    const prev = cur.notes ?? "";
     if (notesDraft === prev) return;
-    commitPatch({ notes: notesDraft }, (cur) => ({ ...cur, notes: notesDraft }));
+    commitPatch({ notes: notesDraft }, (existing) => ({ ...existing, notes: notesDraft }));
   };
 
   const commitSection = (rawValue: string) => {
     setSectionEditing(false);
-    if (item.schedule_only) return;
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
     const trimmed = rawValue.trim().slice(0, PERSONAL_TODO_SECTION_MAX);
-    const prev = item.section ?? "";
+    const prev = cur.section ?? "";
     setSectionDraft(trimmed);
     if (trimmed === prev) return;
-    commitPatch({ section: trimmed }, (cur) => ({ ...cur, section: trimmed || undefined }));
+    commitPatch({ section: trimmed }, (existing) => ({ ...existing, section: trimmed || undefined }));
   };
 
   const commitPriority = (next: PersonalTodoPriority) => {
@@ -388,6 +407,8 @@ function PersonalTodoDrawerContent({
   };
 
   const handleClearDue = () => {
+    dueDateTypedRef.current = false;
+    dueTimeTypedRef.current = false;
     setDueDateDraft("");
     setDueTimeDraft("");
     commitPatch({ due_date: null }, (cur) => ({ ...cur, due_date: undefined, due_at: null }), {
@@ -395,18 +416,22 @@ function PersonalTodoDrawerContent({
     });
   };
 
+  const handleClearRemind = () => {
+    remindAtTypedRef.current = false;
+    setRemindAtDraft("");
+    if (!latestItemRef.current.remind_at) return;
+    commitPatch({ remind_at: null }, (cur) => ({ ...cur, remind_at: null }), { refreshCalendar: true });
+  };
+
   const commitCustomDue = (nextDate: string, nextTime: string) => {
     const trimmedDate = nextDate.trim();
+    if (!DATE_INPUT_RE.test(trimmedDate)) return;
     const trimmedTime = nextTime.trim();
-    if (!trimmedDate) {
-      if (item.due_date || item.due_at) {
-        handleClearDue();
-      }
-      return;
-    }
-    const patch = buildDueFields(trimmedDate, trimmedTime);
-    const curSplit = splitDueFields(item);
-    if (curSplit.date === trimmedDate && curSplit.time === trimmedTime) return;
+    const timeMatch = TIME_INPUT_RE.exec(trimmedTime);
+    const normalizedTime = timeMatch ? timeMatch[1]! : "";
+    const curSplit = splitDueFields(latestItemRef.current);
+    if (curSplit.date === trimmedDate && curSplit.time === normalizedTime) return;
+    const patch = buildDueFields(trimmedDate, normalizedTime);
     commitPatch(
       patch,
       (cur) => ({
@@ -418,22 +443,64 @@ function PersonalTodoDrawerContent({
     );
   };
 
-  const commitRemindAt = (rawVal: string) => {
-    const trimmed = rawVal.trim();
-    const currentLocal = toDateTimeLocalValue(item.remind_at);
-    if (trimmed === currentLocal) return;
-    if (!trimmed) {
-      if (item.remind_at) {
-        commitPatch({ remind_at: null }, (cur) => ({ ...cur, remind_at: null }), { refreshCalendar: true });
-      }
+  const commitDueDateInput = (el: HTMLInputElement, valueOverride?: string) => {
+    dueDateTypedRef.current = false;
+    const trimmed = (valueOverride ?? el.value).trim();
+    const saved = splitDueFields(latestItemRef.current);
+    // Half-typed or empty date inputs restore the saved schedule instead of clearing it.
+    if (el.validity.badInput || !trimmed || !DATE_INPUT_RE.test(trimmed)) {
+      setDueDateDraft(saved.date);
+      setDueTimeDraft(saved.time);
       return;
     }
+    const timeCandidate = dueTimeDraft.trim();
+    const timeValid = TIME_INPUT_RE.test(timeCandidate) && !dueTimeInputRef.current?.validity.badInput;
+    const resolvedTime = timeValid ? timeCandidate.slice(0, 5) : saved.time;
+    commitCustomDue(trimmed, resolvedTime);
+  };
+
+  const commitDueTimeInput = (el: HTMLInputElement, valueOverride?: string) => {
+    dueTimeTypedRef.current = false;
+    const trimmed = (valueOverride ?? el.value).trim();
+    const saved = splitDueFields(latestItemRef.current);
+    // Half-typed or empty time inputs restore the saved time instead of clearing the schedule.
+    if (el.validity.badInput || !trimmed || !TIME_INPUT_RE.test(trimmed)) {
+      setDueTimeDraft(saved.time);
+      return;
+    }
+    const dateCandidate = dueDateDraft.trim();
+    const dateValid = DATE_INPUT_RE.test(dateCandidate) && !dueDateInputRef.current?.validity.badInput;
+    const resolvedDate = dateValid ? dateCandidate : saved.date;
+    if (!resolvedDate) {
+      setDueTimeDraft(saved.time);
+      return;
+    }
+    commitCustomDue(resolvedDate, trimmed.slice(0, 5));
+  };
+
+  const commitRemindAtValue = (rawVal: string) => {
+    const trimmed = rawVal.trim();
+    if (!DATETIME_LOCAL_RE.test(trimmed)) return;
+    const currentLocal = toDateTimeLocalValue(latestItemRef.current.remind_at);
+    if (trimmed === currentLocal) return;
     const parsed = new Date(trimmed);
     if (Number.isNaN(parsed.getTime())) return;
     const iso = parsed.toISOString();
     commitPatch({ remind_at: iso }, (cur) => ({ ...cur, remind_at: iso, reminded_at: null }), {
       refreshCalendar: true,
     });
+  };
+
+  const commitRemindAtInput = (el: HTMLInputElement, valueOverride?: string) => {
+    remindAtTypedRef.current = false;
+    const trimmed = (valueOverride ?? el.value).trim();
+    const saved = toDateTimeLocalValue(latestItemRef.current.remind_at);
+    // Half-typed or empty datetime-local inputs restore the saved reminder; explicit clear uses the button.
+    if (el.validity.badInput || !trimmed || !DATETIME_LOCAL_RE.test(trimmed) || Number.isNaN(new Date(trimmed).getTime())) {
+      setRemindAtDraft(saved);
+      return;
+    }
+    commitRemindAtValue(trimmed);
   };
 
   // ---- Inline checklist ----
@@ -474,12 +541,42 @@ function PersonalTodoDrawerContent({
 
   const commitStepRename = (stepId: string) => {
     setEditingStepId(null);
-    if (item.schedule_only) return;
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
+    const curSteps = cur.checklist ?? [];
     const trimmed = editingStepDraft.trim();
-    const existing = steps.find((s) => s.id === stepId);
+    const existing = curSteps.find((s) => s.id === stepId);
     if (!existing || !trimmed || trimmed === existing.title) return;
-    const nextSteps = steps.map((s) => (s.id === stepId ? { ...s, title: trimmed } : s));
+    const nextSteps = curSteps.map((s) => (s.id === stepId ? { ...s, title: trimmed } : s));
     commitChecklist(nextSteps);
+  };
+
+  // Flush any uncommitted in-place edits before closing via backdrop, Escape, or the close button.
+  flushRef.current = () => {
+    commitTitle();
+    if (notesEditing) commitNotes();
+    if (sectionEditing) commitSection(sectionDraft);
+    if (editingStepId) commitStepRename(editingStepId);
+    if (customDueOpen) {
+      const saved = splitDueFields(latestItemRef.current);
+      const trimmedDate = dueDateDraft.trim();
+      const dateValid = DATE_INPUT_RE.test(trimmedDate) && !dueDateInputRef.current?.validity.badInput;
+      const trimmedTime = dueTimeDraft.trim();
+      const timeValid = TIME_INPUT_RE.test(trimmedTime) && !dueTimeInputRef.current?.validity.badInput;
+      if (dateValid) {
+        commitCustomDue(trimmedDate, timeValid ? trimmedTime.slice(0, 5) : saved.time);
+      } else if (timeValid && saved.date) {
+        commitCustomDue(saved.date, trimmedTime.slice(0, 5));
+      }
+      const trimmedRemind = remindAtDraft.trim();
+      if (
+        trimmedRemind &&
+        DATETIME_LOCAL_RE.test(trimmedRemind) &&
+        !remindAtInputRef.current?.validity.badInput
+      ) {
+        commitRemindAtValue(trimmedRemind);
+      }
+    }
   };
 
   const filteredSections = useMemo(() => {
@@ -489,6 +586,8 @@ function PersonalTodoDrawerContent({
 
   const linkedTasks = item.linked_tasks ?? [];
   const handoffs = item.handoffs ?? [];
+  // Hub stores handoffs oldest-first; show newest at the top in the drawer.
+  const recentHandoffs = useMemo(() => [...handoffs].reverse(), [handoffs]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -895,15 +994,36 @@ function PersonalTodoDrawerContent({
                     {t("personal-todos.due_date_label")}
                   </span>
                   <input
+                    ref={dueDateInputRef}
                     type="date"
                     value={dueDateDraft}
                     data-testid="drawer-due-date"
+                    onPointerDown={() => {
+                      dueDateTypedRef.current = false;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitDueDateInput(e.currentTarget);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        dueDateTypedRef.current = false;
+                        const saved = splitDueFields(latestItemRef.current);
+                        setDueDateDraft(saved.date);
+                        setDueTimeDraft(saved.time);
+                      } else if (e.key !== "Tab") {
+                        dueDateTypedRef.current = true;
+                      }
+                    }}
                     onChange={(e) => {
                       const nextDate = e.target.value;
                       setDueDateDraft(nextDate);
-                      if (!nextDate) setDueTimeDraft("");
-                      commitCustomDue(nextDate, nextDate ? dueTimeDraft : "");
+                      if (!dueDateTypedRef.current && nextDate && DATE_INPUT_RE.test(nextDate) && !e.currentTarget.validity.badInput) {
+                        commitDueDateInput(e.currentTarget, nextDate);
+                      }
                     }}
+                    onBlur={(e) => commitDueDateInput(e.currentTarget)}
                     className={inputClass}
                   />
                 </label>
@@ -913,15 +1033,35 @@ function PersonalTodoDrawerContent({
                     {t("personal-todos.due_time_label")}
                   </span>
                   <input
+                    ref={dueTimeInputRef}
                     type="time"
                     value={dueTimeDraft}
-                    disabled={!dueDateDraft}
+                    disabled={!dueDateDraft && !item.due_date && !item.due_at}
                     data-testid="drawer-due-time"
+                    onPointerDown={() => {
+                      dueTimeTypedRef.current = false;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitDueTimeInput(e.currentTarget);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        dueTimeTypedRef.current = false;
+                        setDueTimeDraft(splitDueFields(latestItemRef.current).time);
+                      } else if (e.key !== "Tab") {
+                        dueTimeTypedRef.current = true;
+                      }
+                    }}
                     onChange={(e) => {
                       const nextTime = e.target.value;
                       setDueTimeDraft(nextTime);
-                      commitCustomDue(dueDateDraft, nextTime);
+                      if (!dueTimeTypedRef.current && nextTime && TIME_INPUT_RE.test(nextTime) && !e.currentTarget.validity.badInput) {
+                        commitDueTimeInput(e.currentTarget, nextTime);
+                      }
                     }}
+                    onBlur={(e) => commitDueTimeInput(e.currentTarget)}
                     className={inputClass}
                   />
                 </label>
@@ -931,14 +1071,11 @@ function PersonalTodoDrawerContent({
                     <span className="text-submeta font-medium text-ink-2">
                       {t("personal-todos.remind_at_label")}
                     </span>
-                    {remindAtDraft && (
+                    {(remindAtDraft || item.remind_at) && (
                       <button
                         type="button"
                         data-testid="drawer-remind-clear"
-                        onClick={() => {
-                          setRemindAtDraft("");
-                          commitRemindAt("");
-                        }}
+                        onClick={handleClearRemind}
                         className="text-submeta font-medium text-ink-3 hover:text-ink"
                       >
                         {t("personal-todos.clear_reminder")}
@@ -946,14 +1083,34 @@ function PersonalTodoDrawerContent({
                     )}
                   </div>
                   <input
+                    ref={remindAtInputRef}
                     type="datetime-local"
                     value={remindAtDraft}
                     data-testid="drawer-remind-at"
+                    onPointerDown={() => {
+                      remindAtTypedRef.current = false;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitRemindAtInput(e.currentTarget);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        remindAtTypedRef.current = false;
+                        setRemindAtDraft(toDateTimeLocalValue(latestItemRef.current.remind_at));
+                      } else if (e.key !== "Tab") {
+                        remindAtTypedRef.current = true;
+                      }
+                    }}
                     onChange={(e) => {
                       const nextVal = e.target.value;
                       setRemindAtDraft(nextVal);
-                      commitRemindAt(nextVal);
+                      if (!remindAtTypedRef.current && nextVal && DATETIME_LOCAL_RE.test(nextVal) && !e.currentTarget.validity.badInput) {
+                        commitRemindAtInput(e.currentTarget, nextVal);
+                      }
                     }}
+                    onBlur={(e) => commitRemindAtInput(e.currentTarget)}
                     className={inputClass}
                   />
                 </label>
@@ -1190,7 +1347,7 @@ function PersonalTodoDrawerContent({
                 <span>{t("personal-todos.handoff_history_title")}</span>
               </span>
               <div className="flex flex-col gap-1">
-                {handoffs.map((entry, idx) => {
+                {recentHandoffs.map((entry, idx) => {
                   const route = handoffRecordRoute(entry, manager);
                   const label = handoffRecordLabel(entry);
                   return (

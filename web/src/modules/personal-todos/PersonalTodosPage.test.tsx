@@ -906,10 +906,310 @@ describe("PersonalTodosPage", () => {
     // Backdrop click closes drawer
     act(() => {
       host.querySelector<HTMLElement>('[data-testid="personal-todo-drawer-backdrop"]')!.dispatchEvent(
-        new MouseEvent("mousedown", { bubbles: true }),
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
       );
     });
     await settle();
     expect(host.querySelector('[data-testid="personal-todo-drawer"]')).toBeNull();
+  });
+
+  it("shows the newest hand-off on the row badge and orders drawer hand-offs newest first", async () => {
+    const itemWithHistory = makeItem({
+      id: "todo_hist1",
+      title: "Book winter trip",
+      handoffs: [
+        { machine_id: "m1", session_id: "main-1", kind: "main", at: "2026-12-03T09:00:00Z" },
+        { machine_id: "m1", session_id: "conv-1", kind: "conversation", title: "Weekend errands", at: "2026-12-03T10:00:00Z" },
+        { machine_id: "m1", session_id: "agent-1", kind: "agent", title: "Travel helper", at: "2026-12-03T11:00:00Z" },
+      ],
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: [itemWithHistory] });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_hist1/handoff" && method === "GET") {
+        return Response.json(makeOffers());
+      }
+      return Response.json({});
+    });
+
+    act(() => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+
+    // Row badge displays the newest hand-off (last element) plus count of earlier hand-offs
+    const rowBadge = host.querySelector<HTMLButtonElement>('[data-testid="personal-todo-handoff-badge"]')!;
+    expect(rowBadge).not.toBeNull();
+    expect(rowBadge.textContent).toContain("Travel helper");
+    expect(rowBadge.textContent).toContain("+2");
+    expect(rowBadge.textContent).not.toContain("Main chat");
+
+    // Open drawer -> Recent hand-offs lists newest first without mutating the wire array
+    act(() => rowBadge.click());
+    await settle();
+    const drawerItems = [...host.querySelectorAll<HTMLElement>('[data-testid="drawer-handoff-item"]')].map(
+      (el) => el.textContent ?? "",
+    );
+    expect(drawerItems).toHaveLength(3);
+    expect(drawerItems[0]).toContain("Travel helper");
+    expect(drawerItems[1]).toContain("Weekend errands");
+    expect(drawerItems[2]).toContain("Main chat");
+    expect(itemWithHistory.handoffs?.[0]?.kind).toBe("main");
+  });
+
+  it("flushes uncommitted title, notes, section, and checklist step edits when closing via backdrop without preventing default", async () => {
+    const store: PersonalTodo[] = [
+      makeItem({
+        id: "todo_flush1",
+        title: "Original title",
+        notes: "Original notes",
+        section: "Home",
+        checklist: [{ id: "step_a", title: "Original step", done: false }],
+      }),
+    ];
+    const patches: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: store });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_flush1/handoff" && method === "GET") {
+        return Response.json(makeOffers());
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_flush1" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push(body);
+        const cur = { ...store[0]! };
+        if (typeof body.title === "string") cur.title = body.title;
+        if (typeof body.notes === "string") cur.notes = body.notes;
+        if (typeof body.section === "string") cur.section = body.section || undefined;
+        if (Array.isArray(body.checklist)) cur.checklist = body.checklist as PersonalTodo["checklist"];
+        store[0] = cur;
+        return Response.json({ item: cur });
+      }
+      return Response.json({});
+    });
+
+    act(() => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+
+    const clickBackdrop = () => {
+      const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      act(() => {
+        host.querySelector<HTMLElement>('[data-testid="personal-todo-drawer-backdrop"]')!.dispatchEvent(ev);
+      });
+      return ev;
+    };
+
+    // 1. Edit title without blurring -> backdrop mousedown does not preventDefault and flushes PATCH
+    act(() => host.querySelector<HTMLElement>('[data-item-id="todo_flush1"]')!.click());
+    await settle();
+    const titleInput = host.querySelector<HTMLTextAreaElement>('[data-testid="drawer-title-input"]')!;
+    act(() => {
+      titleInput.focus();
+      setControlValue(titleInput, "Flushed title");
+    });
+    await settle();
+    const titleEv = clickBackdrop();
+    await settle();
+    expect(titleEv.defaultPrevented).toBe(false);
+    expect(host.querySelector('[data-testid="personal-todo-drawer"]')).toBeNull();
+    expect(patches).toContainEqual({ title: "Flushed title" });
+    expect(host.textContent).toContain("Flushed title");
+
+    // 2. Edit notes without blurring -> backdrop flushes PATCH
+    act(() => host.querySelector<HTMLElement>('[data-item-id="todo_flush1"]')!.click());
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-notes-view"]')!.click());
+    await settle();
+    const notesInput = host.querySelector<HTMLTextAreaElement>('[data-testid="drawer-notes-input"]')!;
+    act(() => {
+      notesInput.focus();
+      setControlValue(notesInput, "Flushed notes");
+    });
+    await settle();
+    clickBackdrop();
+    await settle();
+    expect(patches).toContainEqual({ notes: "Flushed notes" });
+    expect(host.textContent).toContain("Flushed notes");
+
+    // 3. Edit section without blurring -> backdrop flushes PATCH
+    act(() => host.querySelector<HTMLElement>('[data-item-id="todo_flush1"]')!.click());
+    await settle();
+    const sectionBtn = host.querySelector<HTMLButtonElement>('[data-testid="drawer-section-chip"] button')!;
+    act(() => sectionBtn.click());
+    await settle();
+    const sectionInput = host.querySelector<HTMLInputElement>('[data-testid="drawer-section-input"]')!;
+    act(() => {
+      sectionInput.focus();
+      setControlValue(sectionInput, "Errands");
+    });
+    await settle();
+    clickBackdrop();
+    await settle();
+    expect(patches).toContainEqual({ section: "Errands" });
+    expect(host.querySelector('[data-testid="personal-todo-section-badge"]')?.textContent).toContain("Errands");
+
+    // 4. Rename checklist step without blurring -> backdrop flushes PATCH
+    act(() => host.querySelector<HTMLElement>('[data-item-id="todo_flush1"]')!.click());
+    await settle();
+    const stepBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-step-id="step_a"] button')].find(
+      (b) => b.textContent === "Original step",
+    )!;
+    act(() => stepBtn.click());
+    await settle();
+    const stepInput = host.querySelector<HTMLInputElement>('[data-testid="drawer-checklist-step-input"]')!;
+    act(() => {
+      stepInput.focus();
+      setControlValue(stepInput, "Flushed step");
+    });
+    await settle();
+    clickBackdrop();
+    await settle();
+    expect(patches.at(-1)).toEqual({
+      checklist: [{ id: "step_a", title: "Flushed step", done: false }],
+    });
+  });
+
+  it("ignores empty/half-typed date, time, and reminder changes, restores saved values on blur, and commits typed changes on Enter/blur", async () => {
+    const initialDue = new Date(2026, 11, 15, 14, 30, 0).toISOString();
+    const initialRemind = new Date(2026, 11, 14, 9, 0, 0).toISOString();
+    const store: PersonalTodo[] = [
+      makeItem({
+        id: "todo_sched1",
+        title: "Submit tax form",
+        due_at: initialDue,
+        remind_at: initialRemind,
+      }),
+    ];
+    const patches: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: store });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_sched1/handoff" && method === "GET") {
+        return Response.json(makeOffers());
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_sched1" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push(body);
+        const cur = { ...store[0]! };
+        if (body.due_date === null) {
+          cur.due_date = undefined;
+          cur.due_at = null;
+        } else if (typeof body.due_date === "string") {
+          cur.due_date = body.due_date;
+          cur.due_at = null;
+        } else if (typeof body.due_at === "string") {
+          cur.due_at = body.due_at;
+          cur.due_date = undefined;
+        }
+        if (body.remind_at === null) cur.remind_at = null;
+        else if (typeof body.remind_at === "string") cur.remind_at = body.remind_at;
+        store[0] = cur;
+        return Response.json({ item: cur });
+      }
+      return Response.json({});
+    });
+
+    act(() => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+
+    act(() => host.querySelector<HTMLElement>('[data-item-id="todo_sched1"]')!.click());
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-due-other"]')!.click());
+    await settle();
+
+    const dateInput = host.querySelector<HTMLInputElement>('[data-testid="drawer-due-date"]')!;
+    const timeInput = host.querySelector<HTMLInputElement>('[data-testid="drawer-due-time"]')!;
+    const remindInput = host.querySelector<HTMLInputElement>('[data-testid="drawer-remind-at"]')!;
+
+    expect(dateInput.value).toBe("2026-12-15");
+    expect(timeInput.value).toBe("14:30");
+    expect(remindInput.value).toBe("2026-12-14T09:00");
+
+    // 1. Half-typed empty date onChange + blur -> NO PATCH, restores saved date & time
+    act(() => {
+      dateInput.focus();
+      dateInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+      setControlValue(dateInput, "");
+    });
+    await settle();
+    expect(patches).toHaveLength(0);
+    act(() => dateInput.blur());
+    await settle();
+    expect(patches).toHaveLength(0);
+    expect(dateInput.value).toBe("2026-12-15");
+    expect(timeInput.value).toBe("14:30");
+
+    // 2. Half-typed empty time onChange + blur -> NO PATCH, restores saved time
+    act(() => {
+      timeInput.focus();
+      timeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+      setControlValue(timeInput, "");
+    });
+    await settle();
+    expect(patches).toHaveLength(0);
+    act(() => timeInput.blur());
+    await settle();
+    expect(patches).toHaveLength(0);
+    expect(timeInput.value).toBe("14:30");
+
+    // 3. Half-typed empty reminder onChange + blur -> NO PATCH, restores saved reminder
+    act(() => {
+      remindInput.focus();
+      remindInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+      setControlValue(remindInput, "");
+    });
+    await settle();
+    expect(patches).toHaveLength(0);
+    act(() => remindInput.blur());
+    await settle();
+    expect(patches).toHaveLength(0);
+    expect(remindInput.value).toBe("2026-12-14T09:00");
+
+    // 4. Typed valid date waits for Enter/blur before sending PATCH (does not save mid-typing)
+    act(() => {
+      dateInput.focus();
+      dateInput.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true }));
+      setControlValue(dateInput, "2026-12-22");
+    });
+    await settle();
+    expect(patches).toHaveLength(0);
+    act(() => {
+      dateInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(patches).toHaveLength(1);
+    expect(patches[0]).toEqual({ due_at: new Date(2026, 11, 22, 14, 30, 0).toISOString() });
+    // Blurring right after Enter does not duplicate the PATCH
+    act(() => dateInput.blur());
+    await settle();
+    expect(patches).toHaveLength(1);
+
+    // 5. Picker selection (no prior keydown) saves immediately on complete value
+    act(() => {
+      dateInput.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      setControlValue(dateInput, "2026-12-24");
+    });
+    await settle();
+    expect(patches).toHaveLength(2);
+    expect(patches[1]).toEqual({ due_at: new Date(2026, 11, 24, 14, 30, 0).toISOString() });
+
+    // 6. Explicit Clear buttons still clear due date and reminder
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-due-clear"]')!.click());
+    await settle();
+    expect(patches.at(-1)).toEqual({ due_date: null });
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-remind-clear"]')!.click());
+    await settle();
+    expect(patches.at(-1)).toEqual({ remind_at: null });
   });
 });

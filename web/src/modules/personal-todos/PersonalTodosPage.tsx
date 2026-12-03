@@ -164,6 +164,8 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
     setFetchedSelected((cur) => (cur?.id === updated.id ? updated : cur));
   }, []);
 
+  const currentScopeGen = scopeGen.current;
+
   const selectedItem = useMemo(() => {
     if (!selectedId) return null;
     return items.find((x) => x.id === selectedId) ?? (fetchedSelected?.id === selectedId ? fetchedSelected : null);
@@ -681,6 +683,7 @@ export function PersonalTodosPage({ path, onToggleSidebar }: ModulePageProps) {
             focusHandoffSeq={focusHandoffSeq}
             onClose={closeDrawer}
             onItemChange={(updated, opts) => {
+              if (scopeGen.current !== currentScopeGen) return;
               upsertItem(updated);
               if (opts?.refreshCalendar) bumpRefresh();
             }}
@@ -748,7 +751,8 @@ function PersonalTodoRow({
   const handoffs = item.handoffs ?? [];
   const primaryTask = linkedTasks[0];
   const primaryTaskRoute = primaryTask ? delegatedTaskRoute(primaryTask.id, manager) : null;
-  const latestHandoff = handoffs[0];
+  // Hub appends new hand-offs at the end (oldest first, newest last).
+  const latestHandoff = handoffs[handoffs.length - 1];
 
   const menuItems: MenuItem[] = [
     { key: "edit", label: t("personal-todos.edit"), icon: "pencil", onSelect: onOpenDetails },
@@ -923,15 +927,19 @@ function PersonalTodoRow({
                 <button
                   type="button"
                   data-testid="personal-todo-handoff-badge"
+                  title={handoffs.length > 1 ? t("personal-todos.handoff_badge_other", { count: handoffs.length }) : undefined}
                   onClick={onOpenDetails}
                   className="personal-todo-chip-cap inline-flex items-center gap-1 rounded-chip bg-ai-tint px-1.5 py-0.5 font-medium text-ai transition-opacity hover:opacity-85"
                 >
                   <Icon name="spark" size={10} className="shrink-0" />
                   <span className="min-w-0 truncate">
-                    {handoffs.length === 1
-                      ? t("personal-todos.handoff_badge_one", { target: handoffRecordLabel(latestHandoff) })
-                      : t("personal-todos.handoff_badge_other", { count: handoffs.length })}
+                    {t("personal-todos.handoff_badge_one", { target: handoffRecordLabel(latestHandoff) })}
                   </span>
+                  {handoffs.length > 1 && (
+                    <span className="shrink-0 opacity-75">
+                      {t("personal-todos.linked_tasks_more", { count: handoffs.length - 1 })}
+                    </span>
+                  )}
                 </button>
               )}
             </div>
