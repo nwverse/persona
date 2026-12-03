@@ -25,6 +25,20 @@ func (e codexQueueEntry) text() string {
 	return out
 }
 
+// textOnly reports whether every decoded input item is text. A submission that also carries an
+// image, skill mention or another typed item is not safe to steer as text and then delete whole.
+func (e codexQueueEntry) textOnly() bool {
+	if len(e.Input) == 0 {
+		return false
+	}
+	for _, in := range e.Input {
+		if in.Type != "text" {
+			return false
+		}
+	}
+	return true
+}
+
 // planCodexQueuedNow decides which persistent Codex queue entry a Send-now for `want`
 // (the first message Persona shows as queued) must steer into the running turn.
 //
@@ -46,6 +60,12 @@ func planCodexQueuedNow(want string, entries []codexQueueEntry) (codexQueueEntry
 			continue
 		}
 		if codexQueueTextMatches(want, e.text()) {
+			// Deleting the submission removes ALL of its input, while the steer only carries
+			// its text. An entry with an image, skill or other non-text item cannot be reconciled
+			// without dropping that input, so refuse it even when its text is the unique match.
+			if !e.textOnly() {
+				return codexQueueEntry{}, refusal("send_now_unsupported", "The queued Codex entry carries an attachment or non-text input, so Persona cannot safely send only its text and remove it.", nil)
+			}
 			matches = append(matches, e)
 		}
 	}
