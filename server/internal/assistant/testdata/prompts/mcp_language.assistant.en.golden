@@ -2891,7 +2891,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Plan multi-step work. Check machines_list, KB, agents_list and preferences. Main/lead, readonly, user_requested and preapproved tasks start now. Others and owner_step need 开始. Queued means dispatched. Reuse Agents via agent_send. Keep reminders and events apart.\n\nOmit machine for auto placement. Leads own tasks and escalate needs_user to main. Main picks leads (agent_transfer persists). Use supervision_policy for incompatible leads. For overlap use task_scope then agent_send (restarts user_check). distinct_from needs separate scope/independent validation, not deployed/new requirements. Use todo_id for unassigned tasks.\n\nWritable tasks need done_when; read-only ones need goal. Set completion_mode for draft or review-ready delivery. Use continues and continues_why to carry work on, task_retry for failed starts and task_scope with scope_revision for scope changes.\n\nEdits need readonly=false and write permission. With readonly, Claude/agy uses bypassPermissions, Codex uses plan unless assistant.readonly_mode=prompt, and pi/cursor refuse. A leader can plan and review direct workers.\n\nUse repository tools when needed. An explicit repository URL or path takes precedence. Set machine and cwd separately from bindings. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Only the owner can close terminals on acceptance.\n\nPass todo_id with a saved backend or container operation_id. Repositories for a new container must be ready.\n\nWorkspace new isolates and can name a branch (default task/\u003ctodo id\u003e). Existing needs a clean, unused checkout. Queue waits FIFO if requested or the owner waits. Scratch uses a managed isolated dir (omit cwd). None creates nothing. Omit for none on readonly or the writable default (new if busy). Engine setup failure stops dispatch. Acceptance keeps workspaces. Respect org read-only refusals.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. It records known input and session ids and never answers questions, accepts tasks, resends or cancels work. Normal supervision and `task_review` apply. Older nodes may time out instead of an unrelated reply. Only an immediately dispatchable single task waits.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Plan multi-step work. Main/lead, readonly, user_requested and preapproved tasks start now; others and owner_step wait for 开始. Queued = dispatched, not started. Reuse live Agents via agent_send; reminders/events aren't tasks. Writable tasks need done_when; read-only ones need goal. Edits need readonly=false + write permission. Respect org read-only refusals; only the owner closes terminals on acceptance. An explicit repository URL or path takes precedence. Non-repository tasks need no lookup (not a mandatory dispatch preflight). Use task_retry for failed starts. Field rules (placement, leads, overlap, continues, workspace, readonly launchers): persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50 seconds after dispatch. Inline observation: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`. It records known input and session ids and never answers questions, accepts tasks, resends or cancels work. Normal supervision and `task_review` apply. Older nodes may time out instead of an unrelated reply. Only an immediately dispatchable single task waits.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2905,7 +2905,7 @@
         },
         "supervisor": {
           "type": "string",
-          "description": "optional leader id (assistant.leaders), selected by main; omitted: planning lead or main"
+          "description": "leader id; omit: planner"
         },
         "tasks": {
           "type": "array",
@@ -2928,11 +2928,11 @@
               },
               "context": {
                 "type": "string",
-                "description": "extra facts; no project background"
+                "description": "extra facts"
               },
               "prompt": {
                 "type": "string",
-                "description": "goal, bounds and facts; manager adds context, criteria and rules"
+                "description": "goal, bounds, facts"
               },
               "skip_project_memory": {
                 "type": "boolean",
@@ -2940,11 +2940,11 @@
               },
               "pool": {
                 "type": "string",
-                "description": "pool id or alias; it picks the computer"
+                "description": "pool id/alias"
               },
               "machine": {
                 "type": "string",
-                "description": "Machine id."
+                "description": "machine id"
               },
               "machine_policy": {
                 "type": "string",
@@ -2952,12 +2952,12 @@
                   "fixed",
                   "flexible"
                 ],
-                "description": "fixed (default) or flexible (health-based moves for portable work)"
+                "description": "default fixed"
               },
               "placement_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Auto-placement constraints when machine is omitted.",
+                "description": "when machine omitted",
                 "properties": {
                   "os": {
                     "type": "string",
@@ -2976,7 +2976,7 @@
                   },
                   "require_hub": {
                     "type": "boolean",
-                    "description": "default false (excludes hub)"
+                    "description": "default false"
                   },
                   "workload": {
                     "type": "string",
@@ -2997,14 +2997,14 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "Abs or ~/ dir; omit for scratch/backend/container."
+                "description": "abs or ~/ dir"
               },
               "workspace": {
                 "type": [
                   "string",
                   "object"
                 ],
-                "description": "policy; existing: path/id",
+                "description": "new/none/scratch or object",
                 "oneOf": [
                   {
                     "type": "string",
@@ -3107,19 +3107,19 @@
               },
               "launcher": {
                 "type": "string",
-                "description": "listed launcher; omit for Coding default"
+                "description": "listed launcher"
               },
               "host": {
                 "type": "string",
-                "description": "agy (companion) or enabled engine"
+                "description": "agy or engine"
               },
               "model": {
                 "type": "string",
-                "description": "model id/alias; empty: launcher default"
+                "description": "model id/alias"
               },
               "model_aliases": {
                 "type": "object",
-                "description": "Claude Code IDs: sonnet_model, haiku_model, opus_model, fable_model, subagent_model.",
+                "description": "Claude Code ids",
                 "additionalProperties": {
                   "type": "string"
                 }
@@ -3133,7 +3133,7 @@
                   "auto",
                   "bypassPermissions"
                 ],
-                "description": "mode; empty: writable default; TRAE/omp take none"
+                "description": "empty: default"
               },
               "role": {
                 "type": "string",
@@ -3141,19 +3141,19 @@
                   "worker",
                   "leader"
                 ],
-                "description": "worker or leader (starts/reviews direct workers)"
+                "description": "leader starts/reviews workers"
               },
               "ultracode": {
                 "type": "boolean",
-                "description": "large tasks only (Claude Code 2.1.284+ multi-agent); small: false; never in prompt/title"
+                "description": "large tasks only; never in prompt/title"
               },
               "multi_issue_report": {
                 "type": "boolean",
-                "description": "Only for a report investigating several issues; requires a findings list before park or close."
+                "description": "several-issue report; needs findings"
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true only for read-only tasks; false for authorized edits. Adds「本任务只读：不改项目文件、不提交、不对外写入」when true"
+                "description": "true: no edits, commits or outward writes"
               },
               "work_mode": {
                 "type": "string",
@@ -3162,7 +3162,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "New task only. Defaults to research for readonly and execute otherwise."
+                "description": "new task; default by readonly"
               },
               "completion_mode": {
                 "type": "string",
@@ -3173,11 +3173,11 @@
                   "landed",
                   "verified"
                 ],
-                "description": "New task. Inherit uses assistant settings. Draft is a draft artifact, ready is for review, landed is merged or published, verified is confirmed live."
+                "description": "new task; inherit: settings"
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "True only if user's latest message asked for it."
+                "description": "only if the latest user message asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3186,11 +3186,11 @@
                   "outward",
                   "irreversible"
                 ],
-                "description": "money, outward speech, or unagreed irreversible step"
+                "description": "needs owner Start"
               },
               "why": {
                 "type": "string",
-                "description": "One-line reason in English for the machine, directory and model."
+                "description": "One-line reason in English for machine, directory and model."
               },
               "done_when": {
                 "type": "array",
@@ -3198,11 +3198,11 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable acceptance results in English, one per entry, shared with the Agent. Nonempty for writable tasks; ignored with continues."
+                "description": "Checkable results in English; required for writable tasks."
               },
               "goal": {
                 "type": "string",
-                "description": "Owner's one-line outcome in English. Required for read-only tasks; writable tasks default to the title."
+                "description": "One-line outcome in English; required for read-only tasks."
               },
               "out_of_bounds": {
                 "type": "array",
@@ -3210,23 +3210,23 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Optional forbidden actions or areas in English, one per entry."
+                "description": "Forbidden actions or areas, in English."
               },
               "due": {
                 "type": "string",
-                "description": "date/RFC3339 or 2h/3d; omit: kept/auto"
+                "description": "date, RFC3339 or 2h/3d"
               },
               "continues": {
                 "type": "string",
-                "description": "Original todo id (needs continues_why); reuses todo/brief, stops prior Agents, reopens if closed."
+                "description": "original todo id; needs continues_why"
               },
               "scope_revision": {
                 "type": "string",
-                "description": "With continues after scope change: exact task_scope scope_revision."
+                "description": "exact task_scope revision"
               },
               "continues_why": {
                 "type": "string",
-                "description": "With continues: one-line replacement reason."
+                "description": "one-line reason"
               },
               "distinct_from": {
                 "type": "array",
@@ -3247,11 +3247,11 @@
                     }
                   }
                 },
-                "description": "new tasks only: explain each conflicting open todo. Reasons stay in the brief"
+                "description": "why each open todo differs"
               },
               "started_why": {
                 "type": "string",
-                "description": "Non-owner-requested start reason saved in brief."
+                "description": "why start unrequested"
               },
               "attachments": {
                 "type": "array",
@@ -3259,16 +3259,16 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Abs paths of chat files (Claude/app); copied with updated mentions."
+                "description": "abs file paths"
               },
               "expect_minutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Optional minutes override (0/omit: auto or 60m)."
+                "description": "0: auto"
               },
               "project": {
                 "type": "string",
-                "description": "Existing kb_list projects slug/name; no near-duplicates."
+                "description": "existing kb project"
               },
               "audience": {
                 "type": "string",
@@ -3276,34 +3276,34 @@
                   "human",
                   "autonomous"
                 ],
-                "description": "Optional to-do audience."
+                "description": "to-do audience"
               },
               "direction_id": {
                 "type": "string",
-                "description": "Direction id."
+                "description": "direction id"
               },
               "part_of": {
                 "type": "string",
-                "description": "Request todo this is a piece of."
+                "description": "parent request todo"
               },
               "after": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 },
-                "description": "With part_of: prerequisite pieces."
+                "description": "prerequisite pieces"
               },
               "todo_id": {
                 "type": "string",
-                "description": "Caller's open/failed-start todo with no live Agent; equals continues if both set."
+                "description": "own todo without live Agent"
               },
               "inbox_item": {
                 "type": "string",
-                "description": "Inbox ID or 'none' to skip. Omit for strong-match inference outside continuations. Never files or replies."
+                "description": "Inbox id or none"
               },
               "tier": {
                 "type": "string",
-                "description": "Agent preset from 模型档位; explicit launcher/model/effort/speed override."
+                "description": "preset from 模型档位; launcher/model/effort/speed override it"
               },
               "speed": {
                 "type": "string",
@@ -3312,11 +3312,11 @@
                   "fast",
                   "ultrafast"
                 ],
-                "description": "new-start speed; standard/omitted: default; Codex: fast/ultrafast; Claude Code: fast"
+                "description": "new-start speed; standard default; Codex fast/ultrafast, Claude Code fast"
               },
               "effort": {
                 "type": "string",
-                "description": "Explicit effort; omit for tier/purpose default."
+                "description": "omit: default"
               }
             }
           }
@@ -3350,7 +3350,7 @@
   },
   {
     "name": "task_review",
-    "description": "accepted closes after delivery_gate (default merged: park verified open PRs/issues). user_check keeps task/Agent open for owner Pass; needs_user never releases it. Start may enable idle-tab cleanup after accepted done except user_check; report closed/skipped/pending, never close tabs. Replace stopped Agents via agent_start.\n\naccepted outcome=done, check each done_when once (met=true with evidence or artifacts). uncovered scope or Closeout Missing/Waiting: needs_user or deferred_scope + linked follow_up_todo_id. Confirm findings (verdict=findings) before acceptance/user_check.\n\nRead-only acceptance: visible reply after latest Agent turn, or result in reason/note in original chat. Hub passes verification unless user_check. Reversible needs_user takes recommend at its deadline; recheck at 24h. Clarify owner replies without repeating or acting irreversibly/externally.\n\nOther supervisors' non-main reviewers: accept/cancel only; send gaps via agent_send. A leader's needs_user reaches main too. Cancel duplicates/unwanted tasks. Viewing alone permits untouched cancellation.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Record a supervision verdict. accepted closes after the delivery gate; user_check holds it open until the owner's Pass. For accepted (outcome=done) list each done_when once in checks with evidence or artifacts. For uncovered scope use needs_user or deferred_scope + open linked follow_up_todo_id. Confirm findings via verdict=findings before acceptance. needs_user needs headline, recommend, why_owner, options and cost_of_waiting; parked needs reason, waiting_on and evidence. Non-main reviewers of another supervisor's task may only accept/cancel. Field rules per verdict: persona-work references/task-review.md.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3360,7 +3360,7 @@
       "properties": {
         "todo_id": {
           "type": "string",
-          "description": "todo_… ID from 督办 message/context"
+          "description": "task todo id"
         },
         "verdict": {
           "type": "string",
@@ -3375,11 +3375,11 @@
         },
         "owner_cancel_decision_id": {
           "type": "string",
-          "description": "cancelled only: decision ID of the owner's current answer cancelling this investigation follow-up; needs note and your supervision of its source findings; recorded as abandonment, not completion"
+          "description": "cancelled: owner decision id; needs note"
         },
         "findings_review": {
           "type": "object",
-          "description": "verdict=findings: omit to read; version confirms dispositions without state change",
+          "description": "omit to read; version confirms",
           "required": [
             "version"
           ],
@@ -3401,30 +3401,30 @@
                   },
                   "follow_up_todo_id": {
                     "type": "string",
-                    "description": "Single supervised to-do with next action in done_when (legacy)"
+                    "description": "legacy single follow-up"
                   },
                   "follow_up_todo_ids": {
                     "type": "array",
                     "items": {
                       "type": "string"
                     },
-                    "description": "Split next-action to-dos (part_of/done_when/title/notes ref); not with follow_up_todo_id"
+                    "description": "next-action to-dos"
                   },
                   "needs_user_todo_id": {
                     "type": "string",
-                    "description": "Child to-do whose needs_user headline/reason is the exact next action"
+                    "description": "child to-do in needs_user"
                   },
                   "wait_target": {
                     "type": "string",
-                    "description": "Matches one park evidence target"
+                    "description": "park evidence target"
                   },
                   "done_evidence": {
                     "type": "string",
-                    "description": "Resolution proof (done_when or completed bound follow-up); becomes supervisor check"
+                    "description": "resolution proof"
                   },
                   "owner_drop_decision_id": {
                     "type": "string",
-                    "description": "Owner manual 'Drop investigation finding {id}?' decision + reason"
+                    "description": "owner drop decision id"
                   }
                 }
               }
@@ -3439,7 +3439,7 @@
             "repeated_error",
             "low_roi_edge"
           ],
-          "description": "rework: external_input (review/conflict/owner; no stall cap), substantive_new (prior fixed, new defect; resets stall cap), repeated_error/low_roi_edge (default; cap 2 stalled); 10 total"
+          "description": "rework only; default repeated_error"
         },
         "checks": {
           "type": "array",
@@ -3452,14 +3452,14 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "done_when criterion (or goal if none)"
+                "description": "done_when entry"
               },
               "met": {
                 "type": "boolean"
               },
               "evidence": {
                 "type": "string",
-                "description": "proof met (link, output) or gap"
+                "description": "proof or gap"
               },
               "artifacts": {
                 "type": "array",
@@ -3504,11 +3504,11 @@
               }
             }
           },
-          "description": "criteria with evidence/gap; omitted keep progress"
+          "description": "per-criterion evidence"
         },
         "note": {
           "type": "string",
-          "description": "rework: concrete agent instructions (English); needs_user: decision note; parked: extra record; cancelled: why; accepted: one-line result"
+          "description": "rework: Agent instructions (English); else note"
         },
         "outcome": {
           "type": "string",
@@ -3516,21 +3516,21 @@
             "done",
             "cannot"
           ],
-          "description": "accepted: cannot = proved impossible; default done"
+          "description": "default done"
         },
         "headline": {
           "type": "string",
           "maxLength": 120,
-          "description": "needs_user preferred: first-screen question"
+          "description": "needs_user core question"
         },
         "reason": {
           "type": "string",
-          "description": "One sentence, user language: accepted why (default note line 1); needs_user legacy headline (over 120 chars collapses); parked requires wait cause + PR link"
+          "description": "one sentence, owner's language"
         },
         "evidence_detail": {
           "type": "string",
           "maxLength": 2000,
-          "description": "needs_user optional: collapsed rationale, metrics or raw URLs"
+          "description": "collapsed detail"
         },
         "waiting_on": {
           "type": "string",
@@ -3539,19 +3539,19 @@
             "external_event",
             "date"
           ],
-          "description": "parked (req). Owner decisions use needs_user"
+          "description": "parked (req)"
         },
         "until": {
           "type": "string",
-          "description": "parked: duration (36h) or RFC 3339 (date requires it), 1m–30d; default 24h"
+          "description": "duration or RFC 3339; default 24h"
         },
         "link": {
           "type": "string",
-          "description": "accepted/needs_user: direct PR/MR/doc URL; default: task PR/MR, note/checks URL, or chat"
+          "description": "direct URL"
         },
         "recommend": {
           "type": "string",
-          "description": "needs_user required: first option label; owner OK sends it to Agent"
+          "description": "recommended option label"
         },
         "why_owner": {
           "type": "string",
@@ -3562,7 +3562,7 @@
             "acceptance",
             "only_owner_knows"
           ],
-          "description": "needs_user required: irreversible (delete/prod/spend), visible_to_others (external), priority, acceptance (visual), only_owner_knows (private fact); else decide yourself"
+          "description": "why only the owner can decide"
         },
         "options": {
           "type": "array",
@@ -3577,12 +3577,12 @@
             "properties": {
               "label": {
                 "type": "string",
-                "description": "short button label"
+                "description": "button label"
               },
               "leads_to": {
                 "type": "string",
                 "maxLength": 80,
-                "description": "delta only; no boilerplate"
+                "description": "effect"
               },
               "follow_up_message": {
                 "type": "object",
@@ -3612,28 +3612,28 @@
                     "type": "string"
                   }
                 },
-                "description": "optional 1-shot bot oc_ group send pre-approved on owner pick"
+                "description": "bot send on pick"
               }
             }
           },
-          "description": "needs_user required; recommended first"
+          "description": "recommended first"
         },
         "cost_of_waiting": {
           "type": "string",
           "maxLength": 80,
-          "description": "needs_user required: waiting cost"
+          "description": "cost of waiting"
         },
         "question_quote": {
           "type": "string",
-          "description": "needs_user: verbatim Agent question when paraphrased (checks existing reply)"
+          "description": "verbatim Agent question"
         },
         "can_wait": {
           "type": "boolean",
-          "description": "needs_user: defer to next briefing (cheap, nobody blocked today, no deadline \u003c12h); ignored if reversible=false or no briefing in window"
+          "description": "defer to briefing"
         },
         "deadline": {
           "type": "string",
-          "description": "needs_user: duration (4h) or RFC 3339, 1m–30d; reversible only (default 24h)"
+          "description": "needs reversible"
         },
         "also_done": {
           "type": "array",
@@ -3641,28 +3641,28 @@
           "items": {
             "type": "string"
           },
-          "description": "accepted: beyond brief; one line each"
+          "description": "extra work"
         },
         "withdraw_needs_user": {
           "type": "boolean",
-          "description": "accepted only, task in needs_user: withdraw and close silently (no card/push)"
+          "description": "close silently"
         },
         "user_check": {
           "type": "boolean",
-          "description": "accepted only: owner verifies result or active-work closure (\"Please verify\" until \"Pass\")"
+          "description": "owner Pass required"
         },
         "deferred_scope": {
           "type": "string",
           "maxLength": 600,
-          "description": "accepted: Closeout text quote or deferred scope in owner's language"
+          "description": "deferred scope"
         },
         "follow_up_todo_id": {
           "type": "string",
-          "description": "Open follow-up for deferred_scope (part_of or after)"
+          "description": "follow-up for deferred_scope"
         },
         "reversible": {
           "type": "boolean",
-          "description": "deadline: recommend undoable? false for irreversible/visible_to_others; never auto-taken then"
+          "description": "recommend undoable"
         },
         "evidence": {
           "type": "object",
@@ -3682,17 +3682,17 @@
                 "date",
                 "watch"
               ],
-              "description": "External wait kind"
+              "description": "wait kind"
             },
             "target": {
               "type": "string",
               "maxLength": 200,
-              "description": "Person or external object"
+              "description": "wait target"
             },
             "wake": {
               "type": "string",
               "maxLength": 600,
-              "description": "Observable change ending wait"
+              "description": "change ending wait"
             },
             "next_actor": {
               "type": "string",
@@ -3700,17 +3700,17 @@
                 "external",
                 "owner"
               ],
-              "description": "external: third party/system/time, no prior owner step; owner: use needs_user"
+              "description": "owner: use needs_user"
             },
             "url": {
               "type": "string",
               "maxLength": 2000,
-              "description": "merge_review ready PR/MR; external_event unless deploy_contains"
+              "description": "PR/MR or event URL"
             },
             "interaction_id": {
               "type": "string",
               "maxLength": 200,
-              "description": "external_event: worker pending request ID (agents_list)"
+              "description": "pending request id"
             },
             "pr_event": {
               "type": "string",
@@ -3719,7 +3719,7 @@
                 "terminal",
                 "terminal_or_review"
               ],
-              "description": "GitHub PR: merged, or external_event terminal/terminal_or_review"
+              "description": "PR wake"
             },
             "watch": {
               "type": "object",
@@ -3771,7 +3771,7 @@
             },
             "deploy_contains": {
               "type": "object",
-              "description": "external_event: replaces url; serving build contains commit",
+              "description": "wake on deploy",
               "required": [
                 "environment",
                 "repository",
@@ -3814,7 +3814,7 @@
                 "url": {
                   "type": "string",
                   "maxLength": 2000,
-                  "description": "sent-message/receipt URL, not channel homepage"
+                  "description": "sent-message URL"
                 },
                 "sender": {
                   "type": "string",
@@ -3823,7 +3823,7 @@
                 "sent_at": {
                   "type": "string",
                   "format": "date-time",
-                  "description": "actual sent time, not future"
+                  "description": "sent time"
                 },
                 "request": {
                   "type": "string",
@@ -3836,14 +3836,14 @@
                   ]
                 }
               },
-              "description": "Sent request; req for person_reply/merge_review"
+              "description": "sent request"
             },
             "ready": {
               "type": "boolean",
               "enum": [
                 true
               ],
-              "description": "merge_review only: PR/MR ready"
+              "description": "PR ready"
             },
             "reply": {
               "type": "object",
@@ -3879,23 +3879,23 @@
                 },
                 "person_open_id": {
                   "type": "string",
-                  "description": "expected human OpenID in this app, not self"
+                  "description": "expected person"
                 },
                 "chat_id": {
                   "type": "string"
                 },
                 "thread_id": {
                   "type": "string",
-                  "description": "provider topic ID, not root-message ID"
+                  "description": "topic id"
                 },
                 "request_message_id": {
                   "type": "string"
                 }
               },
-              "description": "person_reply: exact configured lark-cli reader IDs, not names; contact.url = topic AppLink. A verified reply asks supervisor review, not Agent delivery"
+              "description": "exact lark-cli ids"
             }
           },
-          "description": "parked required; inspect source. recorded_by output-only; missing legacy evidence unverified"
+          "description": "parked (req)"
         }
       }
     },

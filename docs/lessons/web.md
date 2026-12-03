@@ -1900,3 +1900,12 @@ A quick snapshot read is not a refresh-after-write barrier. Keep ordinary pollin
 fresh discovery after a workspace mutation or a user's refresh. An already-running poll can have captured the host
 before the mutation: finish it, then read again within the same deadline. Mark timeout fallback stale, and never
 mutate a shared flight's response map to annotate one caller.
+
+## Assistant background rounds need their own composer presentation (#21177)
+
+Runtime background flags describe commands, workflows and subagents after a foreground turn ends. An Assistant
+supervision round is itself a model turn, so those flags can remain absent while the transcript correctly folds it
+as background activity. Reuse its supervision source and `backgroundSource` for the latest input-bearing segment
+when presenting Send/Stop, including streamed background output. A new owner input must restore foreground controls. Test both empty and
+typed drafts, sending, and the transition back to an interruptible owner turn. Include generic session routes:
+the session's Assistant identity is authoritative even when the page does not pass the `assistant` prop.
