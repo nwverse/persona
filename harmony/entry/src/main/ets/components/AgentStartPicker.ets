@@ -109,7 +109,14 @@ export struct AgentStartPicker {
       if (this.kind !== 'model') SymbolGlyph(folder || this.kind === 'workspace' ? Symbols.folder : this.kind === 'launcher' ? Symbols.agent : Symbols.apps)
         .fontSize('18vp').fontColor([folder && o.detail !== 'Git' ? Colors.secondary : Colors.link])
       Column({space:this.kind === 'model' ? 2 : 3}) {
-        Text(o.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).minFontScale(Tokens.typeMinScale('cardTitle')).fontWeight(folder ? FontWeight.Normal : FontWeight.Medium).fontColor(folder ? Colors.link : Colors.ink).maxLines(2)
+        Row({space:6}) {
+          Text(o.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).minFontScale(Tokens.typeMinScale('cardTitle')).fontWeight(folder ? FontWeight.Normal : FontWeight.Medium).fontColor(folder ? Colors.link : Colors.ink).maxLines(2)
+          if (this.kind === 'model' && o.isDefault && o.id) Text(tr('admin_default'))
+            .fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontColor(Colors.link).padding({left:6,right:6,top:2,bottom:2})
+            .backgroundColor(Colors.selection).borderRadius(Tokens.radiusCapsule)
+            .id('agent.model.default_badge')
+        }.width('100%')
         if (o.detail || this.kind === 'model' && !o.id && this.choices.defaultModelName()) Text(o.detail || this.choices.defaultModelName()).fontFamily(this.kind === 'model' ? 'monospace' : 'sans-serif')
           .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
         if (!folder && o.description) Text(o.description).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})

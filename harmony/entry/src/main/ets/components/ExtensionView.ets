@@ -1,3 +1,4 @@
+import { parseExtensionComposeLink, parseExtensionOpenTarget } from '../core/ExtensionLinks';
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
@@ -360,7 +361,11 @@ export struct ExtensionView {
   }
   private rootKey(): string { return this.model.getSnapshot()?.root_key || '@root'; }
   private sectionItems(section: ExtensionViewRecord): ExtensionViewRecord[] { return records(section['items']); }
-  private link(address: string): void { if (safeHTTPS(address)) this.onLink(address); }
+  private link(address: string): void {
+    if (safeHTTPS(address) || !!parseExtensionComposeLink(address) || !!parseExtensionOpenTarget(address)) {
+      this.onLink(address);
+    }
+  }
   private runAction(action: ExtensionViewRecord, key: string, event: string = 'press', values: ExtensionViewRecord = {}, role: string = '', title: string = ''): void {
     const id = Wire.text(action, 'id');
     if (!id || !this.model.canInteract()) return;
