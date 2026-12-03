@@ -528,7 +528,7 @@ items:
     priority: P2
     kind: feature
     client_changes:
-      - Read the optional `text_lang` the hub sets on assistant text items ("zh", "ja" or "en"; absent when it cannot tell and from older hubs).
+      - Read the optional `text_lang` on assistant text items ("zh", "ja" or "en"; set by the node, forwarded by the hub; absent when it cannot tell and from older nodes).
       - Hide the reply's Translate button when `text_lang` is in the interface language's family (zh-Hans and zh-Hant are both zh); offer Translate in the reply's long-press / overflow menu instead, and bring the button back while a translation runs or shows.
       - Replay `spec/fixtures/reply-language/cases.json` for the button decision in every interface language.
     impact: Without it, a client keeps a Translate button under replies already in the reader's language, which only answers "already in your language".
@@ -536,7 +536,7 @@ items:
     clients:
       server:
         status: shipped
-        note: "`server/internal/textlang` reads a reply's language off its words; the hub sets `text_lang` on assistant text items on every path to the apps (`hub/text_lang.go`)."
+        note: "`server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/text_lang.go`)."
       web:
         status: shipped
         note: "`offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/chat/MessageActions.tsx`)."
@@ -554,7 +554,7 @@ items:
       issues: [21695, 21713]
       paths:
         - server/internal/textlang/textlang.go
-        - server/internal/hub/text_lang.go
+        - server/internal/node/text_lang.go
         - web/src/lib/reply-translation.ts
         - apple/Persona/Views/Chat/ReplyUsage.swift
         - spec/fixtures/reply-language/cases.json
