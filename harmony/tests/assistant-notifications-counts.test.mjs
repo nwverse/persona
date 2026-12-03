@@ -23,7 +23,8 @@ registerHooks({
         './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules',
         '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit',
         '../core/PhoneInterfaceStyle', '../core/ChatForwardWire', '../core/Markdown',
-        '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings'
+        '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings',
+        '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };

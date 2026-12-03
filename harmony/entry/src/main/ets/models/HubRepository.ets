@@ -259,13 +259,15 @@ export class HubRepository {
     const path = '/api/v1/machines/' + segment(machine) + '/launchers/' + segment(launcher) + '/models';
     return new SessionModelCatalog(await this.call(path + (refresh ? '?refresh=1' : '')));
   }
-  async createAgent(prompt: string, machine: ResourceRow, cwd: string, launcher: string, op: string, todoId: string = '', admit?: () => boolean, workspaceId: string = '', host: string = '', model: string = '', effort: string = '', tabName: string = '', agent: string = ''): Promise<ResourceRow> {
+  async createAgent(prompt: string, machine: ResourceRow, cwd: string, launcher: string, op: string, todoId: string = '', admit?: () => boolean, workspaceId: string = '', host: string = '', model: string = '', effort: string = '', tabName: string = '', agent: string = '', permissionMode: string = ''): Promise<ResourceRow> {
     if (!machine.id || machine.manager && machine.manager !== this.owner || Wire.text(machine.data(), 'trust') === 'pending' ||
       !Wire.bool(machine.data(), 'online', true) || Wire.bool(machine.data(), 'pending_confirm') || Wire.bool(machine.data(), 'pending')) throw new Error('permission_denied');
     const body = Wire.payload(['machine_id', 'cwd', 'launcher', 'prompt'], [machine.id, cwd, launcher, prompt]);
     if (launcher && agent) body['agent_type'] = agent;
     if (model) body['model'] = model;
     if (effort) body['effort'] = effort;
+    const perm = permissionMode.trim();
+    if (perm) body['permission_mode'] = perm;
     const name = tabName.trim();
     if (name) body['tab_name'] = name;
     if (workspaceId && host) { body['workspace_id'] = workspaceId; body['host'] = host; }

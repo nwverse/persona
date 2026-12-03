@@ -291,12 +291,18 @@ WEB = {
         "chunk_when_on": [],  # nothing of it loads without an Office file, so it is not required while on
     },
 }
-# Console lines that are not the app's errors. The test hub has no computer, so the assistant's memory (kept on the
-# assistant's computer) answers 409; the mock hub answers 404 for what it does not script. Chrome cancels loads in
-# flight with ERR_NETWORK_CHANGED when the machine's interfaces change (another Docker container starting or stopping);
-# the page checks around it still have to pass.
+# Console lines that are not the app's errors. The test hub has no computer, so computer-bound assistant resources
+# answer 409: the assistant's memory (kept on the assistant's computer) and GET /api/v1/skills (the Skills inventory
+# asks the assistant's machine; serveSkills answers 409 hub-skills.no_assistant_machine, pinned by skills_test.go).
+# The web renders both refusals as an in-page state (the memory panel and SkillsGroup's failed row with Retry), so the
+# browser's "Failed to load resource" line is the only noise. The desktop Settings long page (SettingsOverview,
+# #21206) mounts the Assistant profile's Skills section while the gate visits Settings, so the skills 409 is logged
+# on the voice flow's /settings?tab=extensions even though the voice module itself is fine. The mock hub answers 404
+# for what it does not script. Chrome cancels loads in flight with ERR_NETWORK_CHANGED when the machine's interfaces
+# change (another Docker container starting or stopping); the page checks around it still have to pass.
 NETWORK_CHANGED = r"net::ERR_NETWORK_CHANGED"
-IGNORE_CONSOLE = {"test": [r"status of 409 .*/api/v1/assistant/memory", NETWORK_CHANGED],
+IGNORE_CONSOLE = {"test": [r"status of 409 .*/api/v1/assistant/memory",
+                           r"status of 409 .*/api/v1/skills", NETWORK_CHANGED],
                   "mock": [r"status of 404", r"status of 501", NETWORK_CHANGED]}
 
 PROGRAMS = smoke.PROGRAMS

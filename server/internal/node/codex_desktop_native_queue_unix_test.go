@@ -395,8 +395,11 @@ func TestCodexAppNativeQueueFailurePreservesCreatedSession(t *testing.T) {
 	cli := fakeCodexQueueFallbackCLI(t, home, list, "", codexThreadQueueHelp, 1, "queue storage unavailable")
 	withBundledCodexQueues(t, cli)
 	withCodexQueueWriter(t, home, "")
-	oldSeed := seedCodexAppChat
-	t.Cleanup(func() { seedCodexAppChat = oldSeed })
+	// The chat is created with this fake, never a codex the machine running the test may or may not have: TestMain
+	// blanks bundledCodexCLI, so the bundled list above does not reach codexAppCLI.
+	oldSeed, oldAppCLI := seedCodexAppChat, codexAppCLI
+	t.Cleanup(func() { seedCodexAppChat, codexAppCLI = oldSeed, oldAppCLI })
+	codexAppCLI = func() (string, error) { return cli, nil }
 	seeded := 0
 	seedCodexAppChat = func(context.Context, string, string, string, string) (string, error) {
 		seeded++

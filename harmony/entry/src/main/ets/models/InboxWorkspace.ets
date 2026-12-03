@@ -466,8 +466,8 @@ export class InboxWorkspace {
     const chosen = this.statusFilter;
     for (const key of INBOX_TIERS) {
       const section = buckets.get(key)!;
-      if (key === 'action' || key !== 'noise' && (section.rows.length || chosen === key ||
-        key === 'done' && this.haveDoneDays && !query && !this.kindFilter && this.sourceFilter === 'all' && this.accountFilter === 'all')) {
+      if (key === 'action' || section.rows.length || chosen === key ||
+        key === 'done' && this.haveDoneDays && !query && !this.kindFilter && this.sourceFilter === 'all' && this.accountFilter === 'all') {
         result.choices.push(new InboxQuickFilter(key,section.rows.length));
       }
       if (chosen === 'all' || chosen === key || chosen === 'open' && key !== 'done') {
