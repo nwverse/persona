@@ -126,7 +126,7 @@ export function ComposerSource({ session, assistant }: { session: Session; assis
   const info = useMenu();
   if (!parts.length) return <span />;
   return (
-    <span data-composer-source className="flex min-w-0 items-center gap-1 text-[12px] text-ink-3">
+    <span data-composer-source className="flex min-w-0 items-center gap-1 text-xs text-ink-3">
       <span className="flex min-w-0 items-center gap-1 max-sm:hidden" title={[sourceSubtitle(session), session.cwd].filter(Boolean).join(" · ")}>
         {!assistant && session.cwd && <Icon name="folder" size={12} className="shrink-0" />}
         <span className="min-w-0 truncate">{parts.join(" · ")}</span>
