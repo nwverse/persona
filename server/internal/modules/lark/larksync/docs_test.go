@@ -940,8 +940,9 @@ func TestSkipWikiSpace(t *testing.T) {
 
 // readWiki skips full-tree and incremental walks of all team wiki spaces (space_type=="team", whether visibility is
 // public, private, or omitted) across paginated space listings without touching their nodes or advancing pre-existing
-// cursors, while still walking personal ("person", "my_library") and legacy omitted-field spaces, and still syncing
-// team wiki pages explicitly linked in messages via readLinkedDocs.
+// cursors, while still walking personal ("person", "my_library") and legacy omitted-field spaces. Team wiki pages that
+// the owner edited/opened or created still enter through time-windowed document search (open_time + creator_ids) and
+// team wiki pages linked in messages still enter via readLinkedDocs.
 func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 	clk := &fakeClock{t: testNow}
 	f := newFakeOpen(t, clk)
@@ -957,6 +958,34 @@ func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 		textMsg("om_1", "oc_1", "ou_peer", "Please read https://tenant.feishu.cn/wiki/wikPubLinked and https://tenant.feishu.cn/wiki/wikPrivLinked", testNow.Add(-10*time.Minute)),
 	}})
 	emptySearch(f)
+	// Time-windowed doc_wiki/search returns team wiki documents the owner edited (via open_time) and created (via
+	// creator_ids + create_time, covering docs created without a client open where last_open_time == 0), without
+	// walking the skipped team spaces' /nodes trees.
+	w0Start := testNow.Add(-docSearchWindow).Unix()
+	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("search body: %v", err)
+		}
+		ws, we, mode := docSearchRange(t, body)
+		inRecentWindow := (ws == w0Start && we == testNow.Unix()) || (we > testNow.Unix() && ws >= testNow.Add(-2*time.Hour).Unix())
+		if !inRecentWindow {
+			writeData(w, map[string]any{"res_units": []any{}})
+			return
+		}
+		switch mode {
+		case "open_time":
+			writeData(w, map[string]any{"res_units": []any{
+				searchUnitOf("WIKI", "wikTeamEdited", "DOCX", "https://tenant.feishu.cn/wiki/wikTeamEdited", testNow.Add(-15*time.Minute)),
+			}})
+		case "creator":
+			writeData(w, map[string]any{"res_units": []any{
+				searchUnitOf("WIKI", "wikTeamCreated", "DOCX", "https://tenant.feishu.cn/wiki/wikTeamCreated", testNow.Add(-15*time.Minute)),
+			}})
+		default:
+			writeData(w, map[string]any{"res_units": []any{}})
+		}
+	})
 	f.data("/open-apis/drive/v1/files", map[string]any{"files": []any{}})
 
 	// Three pages of wiki spaces, including a middle page with ONLY skipped team spaces to verify pagination continues
@@ -1023,7 +1052,7 @@ func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 		registerDocx(ks.docToken, ks.title, ks.body)
 	}
 
-	// Explicitly linked pages belonging to skipped public and private team spaces.
+	// Explicitly linked and search-discovered pages belonging to skipped public and private team spaces.
 	f.handle("/open-apis/wiki/v2/spaces/get_node", func(w http.ResponseWriter, r *http.Request) {
 		switch tok := r.URL.Query().Get("token"); tok {
 		case "wikPubLinked":
@@ -1036,12 +1065,24 @@ func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 				"space_id": "sp_priv", "node_token": "wikPrivLinked", "obj_token": "doxPrivLinked",
 				"obj_type": "docx", "title": "Linked Private Wiki Page", "obj_edit_time": edited,
 			}})
+		case "wikTeamEdited":
+			writeData(w, map[string]any{"node": map[string]any{
+				"space_id": "sp_priv", "node_token": "wikTeamEdited", "obj_token": "doxTeamEdited",
+				"obj_type": "docx", "title": "Owner Edited Team Wiki Doc", "obj_edit_time": edited,
+			}})
+		case "wikTeamCreated":
+			writeData(w, map[string]any{"node": map[string]any{
+				"space_id": "sp_pub1", "node_token": "wikTeamCreated", "obj_token": "doxTeamCreated",
+				"obj_type": "docx", "title": "Owner Created Team Wiki Doc", "obj_edit_time": edited,
+			}})
 		default:
 			t.Errorf("unexpected get_node token = %q", tok)
 		}
 	})
 	registerDocx("doxPubLinked", "Linked Public Wiki Page", "linked public wiki body")
 	registerDocx("doxPrivLinked", "Linked Private Wiki Page", "linked private wiki body")
+	registerDocx("doxTeamEdited", "Owner Edited Team Wiki Doc", "owner edited team wiki body")
+	registerDocx("doxTeamCreated", "Owner Created Team Wiki Doc", "owner created team wiki body")
 
 	skippedSpaces := []string{"sp_pub1", "sp_pub_case", "sp_priv", "sp_pub2", "sp_team_novis"}
 	res, err := s.Run(t.Context(), b, staticToken("tok"), nil, idx)
@@ -1081,6 +1122,15 @@ func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 		linked, ok := docByKey(res.Docs, larksyncwire.KeyDoc+tok)
 		if !ok || linked.Body != body || !slices.Equal(entries(linked.Sources), []string{b.Key + "/message_link"}) {
 			t.Fatalf("explicitly linked team wiki doc %s = %+v (ok=%v)", tok, linked, ok)
+		}
+	}
+	for _, want := range []struct{ tok, alias, body string }{
+		{"doxTeamEdited", "wikTeamEdited", "owner edited team wiki body"},
+		{"doxTeamCreated", "wikTeamCreated", "owner created team wiki body"},
+	} {
+		found, ok := docByKey(res.Docs, larksyncwire.KeyDoc+want.tok)
+		if !ok || found.Body != want.body || !slices.Equal(found.Aliases, []string{want.alias}) || !slices.Equal(entries(found.Sources), []string{b.Key + "/doc_search"}) {
+			t.Fatalf("search-discovered team wiki doc %s = %+v (ok=%v)", want.tok, found, ok)
 		}
 	}
 

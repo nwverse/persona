@@ -31,14 +31,20 @@ const (
 	searchProgressV2 = 2 // time-windowed search progress schema version
 )
 
-// docSearchProgress is the docs_search cursor: how far the time-windowed first complete pass got (WindowEnd, Page)
-// and, once it is Done, the open_time watermark (Since) and newest edit seen, plus diagnostic counters from the last
-// pass so 0-hit passes never disappear silently.
+// docSearchProgress is the docs_search cursor: how far the time-windowed first complete pass got (WindowEnd, Phase,
+// Page) and, once it is Done, the watermark (Since) and newest edit seen, plus diagnostic counters from the last pass
+// so 0-hit passes never disappear silently.
+//
+// Phases within each bounded time window (applied to both doc_filter and wiki_filter):
+//   - 0: open_time in [start, end] (documents and team wiki pages the owner opened, edited, or commented on)
+//   - 1: creator_ids=[owner] + create_time in [start, end] (documents and wiki pages created by the owner whose
+//     last_open_time may still be 0, e.g. created via API/tools without opening in the client)
 type docSearchProgress struct {
 	Version        int    `json:"v,omitempty"`
 	Done           bool   `json:"done,omitempty"`
 	WindowEnd      int64  `json:"window_end,omitempty"`
 	Floor          int64  `json:"floor,omitempty"`
+	Phase          int    `json:"phase,omitempty"`
 	Page           string `json:"page,omitempty"`
 	EmptyWindows   int    `json:"empty_windows,omitempty"`
 	WindowHits     int    `json:"window_hits,omitempty"`
@@ -98,6 +104,10 @@ func (r *run) readDocSearch(ctx context.Context) error {
 			ZeroRuns: prog.ZeroRuns,
 		}
 	}
+	phaseCount := 1
+	if r.owner != "" {
+		phaseCount = 2
+	}
 	if !prog.Done {
 		next := prog
 		if next.Started == 0 {
@@ -110,38 +120,41 @@ func (r *run) readDocSearch(ctx context.Context) error {
 			next.Floor = time.Unix(next.Started, 0).Add(-docSearchMaxLookback).Unix()
 		}
 		for pages := 0; next.WindowEnd > next.Floor && next.EmptyWindows < docSearchEmptyStop; {
-			if r.overBudget() || pages >= docSearchPagesMost {
-				r.partial = true
-				next.LastRunAt = r.start.Unix()
-				save(next)
-				return nil
-			}
 			windowSec := int64(docSearchWindow / time.Second)
 			if next.EmptyWindows > 0 {
 				windowSec = int64(docSearchEmptyWindow / time.Second)
 			}
 			winStart := max(next.WindowEnd-windowSec, next.Floor)
-			units, more, tok, err := r.searchDocsWindow(ctx, winStart, next.WindowEnd, next.Page)
-			if err != nil {
-				return r.settle(ctx, resource, err)
-			}
-			pages++
-			newest, err := r.searchHits(ctx, units)
-			if err != nil {
-				return r.settle(ctx, resource, err)
-			}
-			if r.overBudget() {
-				r.partial = true // this page is read again next run: what it read already costs nothing then
-				next.LastRunAt = r.start.Unix()
-				save(next)
-				return nil
-			}
-			next.WindowHits += len(units)
-			next.PassHits += len(units)
-			next.Newest = max(next.Newest, newest)
-			if more && tok != "" {
-				next.Page = tok
-				continue
+			for next.Phase < phaseCount {
+				if r.overBudget() || pages >= docSearchPagesMost {
+					r.partial = true
+					next.LastRunAt = r.start.Unix()
+					save(next)
+					return nil
+				}
+				units, more, tok, err := r.searchDocsWindow(ctx, next.Phase, winStart, next.WindowEnd, next.Page)
+				if err != nil {
+					return r.settle(ctx, resource, err)
+				}
+				pages++
+				newest, err := r.searchHits(ctx, units)
+				if err != nil {
+					return r.settle(ctx, resource, err)
+				}
+				if r.overBudget() {
+					r.partial = true // this page is read again next run: what it read already costs nothing then
+					next.LastRunAt = r.start.Unix()
+					save(next)
+					return nil
+				}
+				next.WindowHits += len(units)
+				next.PassHits += len(units)
+				next.Newest = max(next.Newest, newest)
+				if more && tok != "" {
+					next.Page = tok
+					continue
+				}
+				next.Phase, next.Page = next.Phase+1, ""
 			}
 			next.PassWindows++
 			if next.WindowHits == 0 {
@@ -150,6 +163,7 @@ func (r *run) readDocSearch(ctx context.Context) error {
 				next.EmptyWindows = 0
 			}
 			next.WindowEnd = winStart
+			next.Phase = 0
 			next.Page = ""
 			next.WindowHits = 0
 		}
@@ -178,30 +192,34 @@ func (r *run) readDocSearch(ctx context.Context) error {
 	if winEnd < winStart {
 		winEnd = winStart
 	}
-	newest, hits, page := prog.Newest, 0, ""
-	for range docSearchIncPages {
-		if r.overBudget() {
-			r.partial = true
-			return nil // the cursor stays: the next pass reads the incremental window again
+	newest, hits, pages := prog.Newest, 0, 0
+	for phase := 0; phase < phaseCount; phase++ {
+		page := ""
+		for pages < docSearchIncPages {
+			if r.overBudget() {
+				r.partial = true
+				return nil // the cursor stays: the next pass reads the incremental window again
+			}
+			units, more, tok, err := r.searchDocsWindow(ctx, phase, winStart, winEnd, page)
+			if err != nil {
+				return r.settle(ctx, resource, err)
+			}
+			pages++
+			seen, err := r.searchHits(ctx, units)
+			if err != nil {
+				return r.settle(ctx, resource, err)
+			}
+			if r.overBudget() {
+				r.partial = true
+				return nil // this page stopped part way: the cursor stays so the next pass reads it again
+			}
+			hits += len(units)
+			newest = max(newest, seen)
+			if !more || tok == "" {
+				break
+			}
+			page = tok
 		}
-		units, more, tok, err := r.searchDocsWindow(ctx, winStart, winEnd, page)
-		if err != nil {
-			return r.settle(ctx, resource, err)
-		}
-		seen, err := r.searchHits(ctx, units)
-		if err != nil {
-			return r.settle(ctx, resource, err)
-		}
-		if r.overBudget() {
-			r.partial = true
-			return nil // this page stopped part way: the cursor stays so the next pass reads it again
-		}
-		hits += len(units)
-		newest = max(newest, seen)
-		if !more || tok == "" {
-			break
-		}
-		page = tok
 	}
 	zeroRuns := 0
 	if hits == 0 {
@@ -220,15 +238,29 @@ func (r *run) readDocSearch(ctx context.Context) error {
 	return nil
 }
 
-// searchDocsWindow asks for one page of documents and wiki pages opened within [start, end] (Unix seconds), ordered
-// newest edits first.
-func (r *run) searchDocsWindow(ctx context.Context, start, end int64, pageTok string) ([]searchUnit, bool, string, error) {
-	openRange := map[string]int64{"start": start, "end": end}
+// searchDocsWindow asks for one page of documents and wiki pages in [start, end] (Unix seconds), ordered newest edits
+// first. Phase 0 filters by open_time (items the owner opened, edited, or commented on); phase 1 filters by
+// creator_ids=[owner] + create_time (items created by the owner whose last_open_time may still be 0).
+func (r *run) searchDocsWindow(ctx context.Context, phase int, start, end int64, pageTok string) ([]searchUnit, bool, string, error) {
+	timeRange := map[string]int64{"start": start, "end": end}
+	makeFilter := func() map[string]any {
+		if phase == 1 {
+			return map[string]any{
+				"sort_type":   "EDIT_TIME",
+				"creator_ids": []string{r.owner},
+				"create_time": timeRange,
+			}
+		}
+		return map[string]any{
+			"sort_type": "EDIT_TIME",
+			"open_time": timeRange,
+		}
+	}
 	body := map[string]any{
 		"query":       "",
 		"page_size":   docSearchPageSize,
-		"doc_filter":  map[string]any{"sort_type": "EDIT_TIME", "open_time": openRange},
-		"wiki_filter": map[string]any{"sort_type": "EDIT_TIME", "open_time": openRange},
+		"doc_filter":  makeFilter(),
+		"wiki_filter": makeFilter(),
 	}
 	if pageTok != "" {
 		body["page_token"] = pageTok

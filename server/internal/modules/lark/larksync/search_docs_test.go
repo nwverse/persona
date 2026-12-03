@@ -45,26 +45,44 @@ func docxDoc(f *fakeOpen, tok string, rev int, text string) {
 	}})
 }
 
-func openTimeRange(t *testing.T, body map[string]any) (int64, int64) {
+// docSearchRange validates that a doc_wiki/search body carries either bounded open_time on both doc_filter and
+// wiki_filter (mode="open_time") or creator_ids + bounded create_time on both filters (mode="creator").
+func docSearchRange(t *testing.T, body map[string]any) (int64, int64, string) {
 	t.Helper()
 	df, _ := body["doc_filter"].(map[string]any)
 	wf, _ := body["wiki_filter"].(map[string]any)
 	if df == nil || wf == nil {
 		t.Fatalf("search body missing doc_filter or wiki_filter: %v", body)
 	}
-	dot, _ := df["open_time"].(map[string]any)
-	wot, _ := wf["open_time"].(map[string]any)
-	if dot == nil || wot == nil {
-		t.Fatalf("search body missing open_time filter: %v", body)
+	readPair := func(key string) (int64, int64, bool) {
+		r1, _ := df[key].(map[string]any)
+		r2, _ := wf[key].(map[string]any)
+		if r1 == nil && r2 == nil {
+			return 0, 0, false
+		}
+		if r1 == nil || r2 == nil {
+			t.Fatalf("asymmetric %s filter doc=%v wiki=%v", key, df, wf)
+		}
+		s1, _ := r1["start"].(float64)
+		e1, _ := r1["end"].(float64)
+		s2, _ := r2["start"].(float64)
+		e2, _ := r2["end"].(float64)
+		if s1 != s2 || e1 != e2 || s1 <= 0 || e1 < s1 {
+			t.Fatalf("invalid %s range doc=%v wiki=%v", key, r1, r2)
+		}
+		return int64(s1), int64(e1), true
 	}
-	s1, _ := dot["start"].(float64)
-	e1, _ := dot["end"].(float64)
-	s2, _ := wot["start"].(float64)
-	e2, _ := wot["end"].(float64)
-	if s1 != s2 || e1 != e2 || s1 <= 0 || e1 < s1 {
-		t.Fatalf("invalid open_time range doc=%v wiki=%v", dot, wot)
+	if s, e, ok := readPair("open_time"); ok {
+		return s, e, "open_time"
 	}
-	return int64(s1), int64(e1)
+	if s, e, ok := readPair("create_time"); ok {
+		if df["creator_ids"] == nil || wf["creator_ids"] == nil {
+			t.Fatalf("create_time search without creator_ids: %v", body)
+		}
+		return s, e, "creator"
+	}
+	t.Fatalf("search body missing open_time or creator_ids+create_time filter: %v", body)
+	return 0, 0, ""
 }
 
 func newSearchPlatform(t *testing.T, clk *fakeClock) *searchPlatform {
@@ -94,12 +112,16 @@ func newSearchPlatform(t *testing.T, clk *fakeClock) *searchPlatform {
 		p.mu.Lock()
 		p.bodies = append(p.bodies, body)
 		p.mu.Unlock()
-		ws, we := openTimeRange(t, body)
+		ws, we, mode := docSearchRange(t, body)
 		page, _ := body["page_token"].(string)
 		if p.onPage != nil {
 			p.onPage(ws, we, page)
 		}
 		if p.fail != nil && p.fail(w, ws, we, page) {
+			return
+		}
+		if mode == "creator" {
+			writeData(w, map[string]any{"res_units": []any{}})
 			return
 		}
 		switch {
@@ -201,12 +223,12 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 	if prog.Version != searchProgressV2 || !prog.Done || prog.Since != testNow.Unix() || prog.Newest != searchEdited.Unix() || prog.LastHits != 5 || prog.WindowsChecked == 0 || prog.ZeroRuns != 0 {
 		t.Errorf("cursor = %+v", prog)
 	}
-	var sawActive, sawWidened bool
+	var sawActive, sawWidened, sawOpenMode, sawCreatorMode bool
 	for _, body := range p.seen() {
 		if body["query"] != "" || body["page_size"] != float64(docSearchPageSize) {
 			t.Errorf("body = %v", body)
 		}
-		ws, we := openTimeRange(t, body)
+		ws, we, mode := docSearchRange(t, body)
 		span := we - ws
 		if span > int64(docSearchEmptyWindow/time.Second) {
 			t.Errorf("window wider than docSearchEmptyWindow: [%d, %d]", ws, we)
@@ -217,12 +239,18 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 		if span == int64(docSearchEmptyWindow/time.Second) {
 			sawWidened = true
 		}
+		if mode == "open_time" {
+			sawOpenMode = true
+		}
+		if mode == "creator" {
+			sawCreatorMode = true
+		}
 	}
-	if !sawActive || !sawWidened {
-		t.Errorf("expected both active (30d) and widened (180d) windows, sawActive=%v sawWidened=%v", sawActive, sawWidened)
+	if !sawActive || !sawWidened || !sawOpenMode || !sawCreatorMode {
+		t.Errorf("expected active/widened windows and open_time/creator phases, got active=%v widened=%v open=%v creator=%v", sawActive, sawWidened, sawOpenMode, sawCreatorMode)
 	}
 
-	// The later pass: incremental open_time window [Since - editOverlap, now], without re-reading unchanged docs.
+	// The later pass: incremental window [Since - editOverlap, now] across open_time + creator phases, without re-reading unchanged docs.
 	n := len(p.seen())
 	blocks := p.count("/open-apis/docx/v1/documents/doxS/blocks")
 	res, err = s.Run(t.Context(), b, staticToken("tok"), res.Cursors, idx)
@@ -236,12 +264,14 @@ func TestDocSearchFindsSharedDocumentsAndDedupsLinkedOnes(t *testing.T) {
 		t.Error("an unchanged shared document was read again")
 	}
 	later := p.seen()[n:]
-	if len(later) != 1 {
-		t.Fatalf("second pass made %d searches, want 1", len(later))
+	if len(later) != 2 {
+		t.Fatalf("second pass made %d searches, want 2 (open_time + creator_ids)", len(later))
 	}
-	ws, we := openTimeRange(t, later[0])
-	if ws != testNow.Add(-editOverlap).Unix() || we != testNow.Unix() {
-		t.Errorf("incremental open_time = [%d, %d], want [%d, %d]", ws, we, testNow.Add(-editOverlap).Unix(), testNow.Unix())
+	for i, wantMode := range []string{"open_time", "creator"} {
+		ws, we, mode := docSearchRange(t, later[i])
+		if mode != wantMode || ws != testNow.Add(-editOverlap).Unix() || we != testNow.Unix() {
+			t.Errorf("incremental[%d] = (%s [%d, %d]), want (%s [%d, %d])", i, mode, ws, we, wantMode, testNow.Add(-editOverlap).Unix(), testNow.Unix())
+		}
 	}
 }
 
@@ -357,7 +387,11 @@ func TestDocSearchIncrementalMidPageBudgetKeepsCursorAndMarksPartial(t *testing.
 	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		openTimeRange(t, body)
+		_, _, mode := docSearchRange(t, body)
+		if mode != "open_time" {
+			writeData(w, map[string]any{"res_units": []any{}})
+			return
+		}
 		writeData(w, map[string]any{"res_units": []any{
 			searchUnitOf("DOC", "doxNew1", "DOCX", "https://tenant.feishu.cn/docx/doxNew1", new1Edited),
 			searchUnitOf("DOC", "doxNew2", "DOCX", "https://tenant.feishu.cn/docx/doxNew2", new2Edited),
@@ -430,7 +464,11 @@ func TestDocSearchIncrementalContinuesPastTimestampLessPage(t *testing.T) {
 	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		openTimeRange(t, body)
+		_, _, mode := docSearchRange(t, body)
+		if mode != "open_time" {
+			writeData(w, map[string]any{"res_units": []any{}})
+			return
+		}
 		page, _ := body["page_token"].(string)
 		switch page {
 		case "":
@@ -657,8 +695,8 @@ func TestWikiBudgetCapPreventsStarvingSearchAndLinkedDocs(t *testing.T) {
 	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		ws, we := openTimeRange(t, body)
-		if we >= testNow.Unix() && ws == testNow.Add(-docSearchWindow).Unix() {
+		ws, we, mode := docSearchRange(t, body)
+		if mode == "open_time" && we >= testNow.Unix() && ws == testNow.Add(-docSearchWindow).Unix() {
 			writeData(w, map[string]any{"res_units": []any{
 				searchUnitOf("DOC", "doxAfterWiki", "DOCX", "https://tenant.feishu.cn/docx/doxAfterWiki", searchEdited),
 			}})
