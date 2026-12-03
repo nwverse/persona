@@ -17,6 +17,7 @@ class AgentSpaceTest {
 
         val mac = Machine("mac", online = true, home = "/Users/sample")
         val pc = Machine("pc", online = true, home = "C:\\Users\\Sample")
+        val windowsPath = "C:\\Users\\Sample\\code\\api"
         val rows = listOf(
             row("a", mac.id, "desk", "site", "/tmp/site", "/Users/sample/Desktop/site"),
             row("b", mac.id, "desk", "site", "/Users/sample/Desktop/site"),
@@ -28,6 +29,7 @@ class AgentSpaceTest {
             row("h", mac.id, null, null, "/Users/sample/tmp/site"),
             AgentSession(row("i", mac.id, null, "Workspace", "/Users/sample/fixtures/workspace").session.copy(workspaceId = "workspace")),
             row("j", mac.id, null, null, ""),
+            row("k", pc.id, null, null, windowsPath),
         )
         val groups = buildAgentList(rows, listOf(mac, pc), settings = MachineSpaceTree).groups.associateBy { it.id }
         assertEquals(AgentProjectFolder(mac.id, "/Users/sample/Desktop/site", "~/Desktop"), groups["mac/desk"]?.projectFolder)
@@ -37,6 +39,9 @@ class AgentSpaceTest {
         val folder = groups.getValue("mac/-//Users/sample/tmp/site")
         assertEquals("site", folder.title.shown)
         assertEquals(AgentProjectFolder(mac.id, "/Users/sample/tmp/site", "~/tmp"), folder.projectFolder)
+        val windowsFolder = groups.getValue("pc/-/$windowsPath")
+        assertEquals("api", windowsFolder.title.shown)
+        assertEquals(windowsPath, windowsFolder.projectFolder?.path)
         assertNull(groups.getValue("mac/-").projectFolder)
         assertEquals("/Users/sample/fixtures/workspace", groups.getValue("mac/workspace").projectFolder?.path)
     }

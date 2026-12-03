@@ -78,7 +78,7 @@ fun agentSpaces(sessions: List<AgentSession>, byProject: Boolean = false): List<
     val groups = if (byProject) projectMembers(rows) else rows.groupBy { "${it.session.machineId}/${it.session.spaceId ?: "-"}" }
     return groups.map { (id, members) ->
         val first = members.first().session
-        val name = first.spaceName ?: if (byProject) first.cwd.trimEnd('/').substringAfterLast('/') else first.folderName
+        val name = first.spaceName ?: first.folderName
         val looseFolder = first.cwd.takeIf { byProject && it.isNotEmpty() && first.projectGroupId() == null }
         // The tabs in order, a tab's agents by their place in it (#2320: the initiator first).
         val sorted = members.sortedWith(compareBy<AgentSession> { it.session.slotIndex ?: 0 }
