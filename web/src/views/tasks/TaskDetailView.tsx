@@ -1234,7 +1234,7 @@ export function TaskDetailView({
       >
         {/* Sticky v2-aligned top action bar: clean breadcrumb on left, primary CTA + ⋯ menu on right */}
         <header className="tasks-core-detail-bar" data-testid="task-detail-sticky-bar">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2">
+          <div className="flex min-w-0 flex-1 items-center gap-x-2 overflow-hidden text-label text-ink-2">
             {onToggleSidebar && !onBack && (
               <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
             )}
@@ -1312,7 +1312,7 @@ export function TaskDetailView({
             )}
           </div>
 
-          <div data-testid="task-detail-sticky-actions" className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+          <div data-testid="task-detail-sticky-actions" className="ml-auto flex shrink-0 items-center gap-1.5">
             {!terminal && primaryActiveAgent ? (
               <>
                 <Button

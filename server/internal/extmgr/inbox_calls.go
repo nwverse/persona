@@ -139,6 +139,11 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 			}
 			out = res
 		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxMessageChat:
+		var a assistantwire.InboxMessageChatParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.outboundMessageChat(ctx, a)
+		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxThreadPage:
 		var a assistantwire.InboxThreadPageParams
 		if err = json.Unmarshal(p.Params, &a); err == nil {

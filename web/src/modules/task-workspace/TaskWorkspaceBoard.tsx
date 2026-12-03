@@ -38,10 +38,15 @@ import {
   type WorkspaceRepositoryItem,
   type WorkspaceWriteConflict,
 } from "./api";
+import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
 import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
 import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
-import { WorkspaceScopeContext, type WorkspaceScopeContextValue } from "./WorkspaceScopeContext";
+import {
+  usePublishWorkspaceScope,
+  WorkspaceScopeContext,
+  type WorkspaceScopeContextValue,
+} from "./WorkspaceScopeContext";
 import {
   buildDirectionSections,
   buildDoneDirectionBuckets,
@@ -218,9 +223,10 @@ export function TaskWorkspaceBoard({
   const [cancelledOpen, setCancelledOpen] = useState(false);
   const [doneDirectionFilter, setDoneDirectionFilter] = useState<string | null>(null);
 
-  // Right-pane workspace canvas tab & narrow-viewport canvas drawer flag
+  // Right-pane workspace canvas tab, desktop rail collapse & narrow-viewport canvas drawer flag
   const [canvasTab, setCanvasTab] = useState<WorkspaceCanvasTab>("overview");
   const [narrowCanvasOpen, setNarrowCanvasOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const [writeConflicts, setWriteConflicts] = useState<WorkspaceWriteConflict[]>([]);
   const [conflictsLoading, setConflictsLoading] = useState(false);
   const [conflictsError, setConflictsError] = useState<unknown>(null);
@@ -257,6 +263,7 @@ export function TaskWorkspaceBoard({
     setDoneDirectionFilter(null);
     setCanvasTab("overview");
     setNarrowCanvasOpen(false);
+    setRailCollapsed(false);
     setWriteConflicts([]);
     setConflictsError(null);
     setLiveDecisionCount(null);
@@ -269,10 +276,18 @@ export function TaskWorkspaceBoard({
     setLiveMergeTrainCount(null);
   }, [activeDirectionId]);
 
-  // Close narrow workspace canvas whenever a specific task is opened.
+  // Close narrow workspace canvas and restore desktop left rail whenever a specific task is opened.
   useEffect(() => {
-    if (selectedId) setNarrowCanvasOpen(false);
+    if (selectedId) {
+      setNarrowCanvasOpen(false);
+      setRailCollapsed(false);
+    }
   }, [selectedId]);
+
+  // Reset desktop rail collapse on narrow single-pane viewports.
+  useEffect(() => {
+    if (narrow) setRailCollapsed(false);
+  }, [narrow]);
 
   // Dismiss filter popover on outside click or Escape.
   useEffect(() => {
@@ -669,6 +684,7 @@ export function TaskWorkspaceBoard({
     }),
     [activeDirectionId, openWorkspaceScope],
   );
+  usePublishWorkspaceScope(scopeContextValue);
 
   const chooseGrouping = useCallback((next: WorkspaceGrouping) => {
     setGrouping(next);
@@ -940,8 +956,10 @@ export function TaskWorkspaceBoard({
   const shownDoneExpectedCount = activeDoneBucket ? activeDoneBucket.count : totalDoneCount;
   const foldedDoneRemainder = Math.max(0, shownDoneExpectedCount - shownDoneTasks.length);
 
+  const hostRendersDetail = Boolean(selectedId && detailPane === null);
   const showBoardPane = !narrow || (!selectedId && !narrowCanvasOpen);
-  const showRightPane = !narrow || Boolean(selectedId) || narrowCanvasOpen;
+  const showRightPane = !hostRendersDetail && (!narrow || Boolean(selectedId) || narrowCanvasOpen);
+  const isRailCollapsed = !narrow && !selectedId && railCollapsed;
 
   const rightPaneElement = selectedId ? (
     <WorkspaceScopeContext.Provider value={scopeContextValue}>
@@ -984,45 +1002,43 @@ export function TaskWorkspaceBoard({
         onMergeTrainCountChange={setLiveMergeTrainCount}
         onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
         onNewTask={canWrite ? onNewTask : undefined}
+        railCollapsed={isRailCollapsed}
+        onToggleRail={!narrow ? () => setRailCollapsed((v) => !v) : undefined}
       />
     </WorkspaceScopeContext.Provider>
   );
 
   return (
-    <div className="tw-shell @container" data-testid="task-workspace-board">
+    <div
+      className={cx("tw-shell", !hostRendersDetail && "@container")}
+      data-testid="task-workspace-board"
+      data-host-detail={hostRendersDetail ? "true" : "false"}
+    >
       <div className="tw-body">
         {showBoardPane && (
-          <section className="tw-board-pane" aria-label={t("task-workspace.title")}>
+          <section
+            className="tw-board-pane"
+            data-collapsed={isRailCollapsed ? "true" : "false"}
+            aria-hidden={isRailCollapsed || undefined}
+            inert={isRailCollapsed || undefined}
+            aria-label={t("task-workspace.title")}
+          >
             <header className="tw-header">
               <div className="flex min-w-0 items-center gap-2">
                 {onToggleSidebar && (
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
                 )}
-                <div className="min-w-0">
-                  <h1 className="truncate text-base font-semibold text-ink">{t("task-workspace.title")}</h1>
-                  {board && !unavailable && (
-                    <p className="truncate text-submeta text-ink-3 tabular-nums" data-testid="tw-counts-summary">
-                      {t("task-workspace.subtitle_counts", {
-                        open: board.counts.open_total,
-                        needs_you: board.counts.needs_you,
-                        done: board.counts.done,
-                      })}
-                    </p>
-                  )}
-                </div>
+                <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-ink">
+                  {t("task-workspace.title")}
+                </h1>
               </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  tone="quiet"
-                  size="sm"
-                  icon="menu"
-                  aria-label={t("task-workspace.view_basic")}
-                  title={t("task-workspace.view_basic")}
-                  testId="tw-switch-basic"
-                  onClick={onSwitchToBasic}
-                >
-                  <span className="tw-basic-label">{t("task-workspace.view_basic")}</span>
-                </Button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <TasksViewSwitcher
+                  mode="workspace"
+                  onChange={(next) => {
+                    if (next === "basic") onSwitchToBasic();
+                  }}
+                />
                 <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={handleRefresh} />
                 {canWrite && onNewTask && !unavailable && (
                   <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
@@ -1032,7 +1048,8 @@ export function TaskWorkspaceBoard({
               </div>
             </header>
 
-            {composerSlot}
+            <div className="tw-pane-enter tw-pane-body">
+              {composerSlot}
 
             {/* Clean single-row toolbar: Search + Grouping switch + Compact Filter popover */}
             {!unavailable && (
@@ -1709,6 +1726,7 @@ export function TaskWorkspaceBoard({
                   )}
                 </div>
               )}
+            </div>
             </div>
           </section>
         )}
