@@ -45,7 +45,7 @@ func UnescapeContextBody(s string) string {
 func QuoteUntrusted(s string) string {
 	var b strings.Builder
 	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false) // '&' stays itself; '<' and '>' are written below
+	enc.SetEscapeHTML(false)              // '&' stays itself; '<' and '>' are written below
 	if err := enc.Encode(s); err != nil { // a string always encodes: a fallback only for the impossible
 		return `""`
 	}
