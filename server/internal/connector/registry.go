@@ -496,6 +496,9 @@ func (p *PreparedAction) Summary() string { return p.summary }
 // Input returns the exact JSON arguments approved by the card.
 func (p *PreparedAction) Input() json.RawMessage { return p.input }
 
+// ThroughSummary returns the gate summary recorded in the sent ledger on apply.
+func (p *PreparedAction) ThroughSummary() string { return p.through.Summary }
+
 // Detach releases any concurrent calls waiting on an open batch card while keeping the card
 // eligible to grant the batch once the owner later approves it.
 func (p *PreparedAction) Detach() {
@@ -579,6 +582,55 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 	done, err := Write(ctx, a, p.action, p.input)
 	if err == nil {
 		p.r.recordSent(ctx, c.ID(), p.action, p.input, done, p.through)
+	}
+	return result(done.Text, err), err
+}
+
+// ApplyApproved executes a previously prepared connector action after a manager
+// restart from its persisted descriptor. It re-verifies connector presence,
+// enabled state, status, action availability and Deny gate rules before running
+// Write and recording the sent ledger entry.
+func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string, args json.RawMessage, through LetThrough) (proto.ToolResult, error) {
+	if r == nil {
+		return proto.TextResult("connector registry is unavailable", true), ErrPrecheckFailed
+	}
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	c := r.Owner(action)
+	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) {
+		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", action), 0)
+		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, connectorID)
+	}
+	if st := StatusOf(ctx, c); st.State != StateOK {
+		why := st.Error
+		if why == "" {
+			why = st.State
+		}
+		kind := proto.ToolErrorUnavailable
+		if st.State == StateRateLimited {
+			kind = proto.ToolErrorRateLimited
+		}
+		res := proto.ErrorResult(kind, fmt.Sprintf("%s is not available: %s", c.Name(), why), 0)
+		return res, fmt.Errorf("%w: %s is not available: %s", ErrPrecheckFailed, c.Name(), why)
+	}
+	a, ok := As[Actions](c)
+	if !ok || !has(a.Actions(), action) {
+		res := proto.TextResult("unknown tool "+action, true)
+		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, action)
+	}
+	if d, rule, _ := decide(r.gateRules(), c.Manifest(), c.ID(), action, args, false); d == Deny {
+		text := "The hub's rules (connector_gate) do not allow " + action + "."
+		if rule == nil {
+			field, _ := repeatedField(args)
+			text = repeatedText(action, field)
+		}
+		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
+		return res, fmt.Errorf("%w: %s", ErrPrecheckFailed, text)
+	}
+	done, err := Write(ctx, a, action, args)
+	if err == nil {
+		r.recordSent(ctx, c.ID(), action, args, done, through)
 	}
 	return result(done.Text, err), err
 }

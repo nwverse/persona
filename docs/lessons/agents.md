@@ -1,5 +1,18 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A conversation a terminal ran and left is not done, it is offline (#21257)
+
+The Antigravity companion lists every recent conversation in agy's data directory, also those an agy CLI in a terminal
+ran. When that CLI exited, nothing said the conversation had stopped: it stayed `done` or `idle`, and By Project made a
+project of each one's folder, where a closed Claude Code pane is `offline`. A row's status has to say whether the
+conversation still runs somewhere, not only how its last turn ended.
+
+The lock file agy leaves after it exits says only that a CLI once had the conversation open; whether a process still
+holds it says whether one has it now. Read that, never take it (#14561). The companion cannot see who ran a
+conversation it did not start, so it says which rows Persona neither started nor continued (`agy_native`) and the
+node, which reads the lock, decides. A conversation Persona sends a message to is Persona's from then on, recorded
+on disk so a restart does not forget it.
+
 ## `caps.remote_agent` belongs to a connection, and it only latches
 
 The node marks every session a `remote_agent` connection lists as remote and never clears the mark (it is OR-persisted
@@ -8,6 +21,16 @@ in the node's session table). Declaring it on a runtime id that also serves loca
 gate, no Inbox. Run a remote agent as its own instance with its own runtime id, launcher, session prefix and agy
 config directory (the latch is keyed by session id, and a shared directory lists the same conversations in both), and
 let it fail closed before hello when the CLI cannot reach the remote backend (`docs/integrations/runtimes.md`, "Antigravity remote agents").
+
+## Mark a launcher's mode on its row, not in its name
+
+`agy-remote-cli` is no program, and the first version decided "is this the remote launcher" from the name in several
+places. A managed launcher, a Claude function or a script of that name then gained `--remote-agent`, and the usage
+poller ran `'agy-remote-cli' acp …` in a login shell. Discovery now records the fact once (`proto.Launcher.RemoteAgent`,
+set from the wrapper's or alias's own words, or on the built-in row). The built-in row is recognized by its full
+signature (`isAgyRemoteCLIRow`), never by its name alone. Every path that runs agy outside a pane (model requests, the
+usage probe) reads the mark. Only the pane start and herdr resume turn the built-in row into `agy --remote-agent`
+(`agyPaneLauncherQ`); model lists and sign-in checks run plain `agy`.
 
 ## Delivery receipts do not prove every client showed a question (#21083)
 
@@ -461,6 +484,9 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - User-started claude (launchers, profile directories) lacks Persona hooks; AskUserQuestion can only be answered through screen-reading cards. These must recognize 2.1.316 multiple selection: `[ ]` / `[✔]` are state, not text. Digits toggle but don't submit; move to Submit, press enter, then press 1 on the confirmation page. A digit on the free-answer row types text; a digit on Submit does nothing. Sending several keys together loses some; send one at a time (`docs/integrations/claude-integration.md` ("Screen cards for multiselect questions")).
 - With preview-bearing AskUserQuestion options, digits only move the cursor; enter is needed to select. A digit-only screen card appears answered but has no effect. After keys, check the screen to confirm the question actually advanced (`docs/integrations/claude-integration.md` ("Questions with previews")).
 - When a screen card is withdrawn because the Agent is no longer blocked, also mark it ended (cancelled) in the database, or history stays pending until hub restarts.
+- A Codex thread can have a live pane and an app-server write lease (#21618). After checking the lease epoch, send
+  terminal keys and close to the session's verified pane. If a screen answer returns `codex_read_only`, record the
+  failed delivery and suppress the same dialog as a hand-back to the computer.
 - Screen dialog recognition must first anchor the dialog's starting row (`screen.dialogTop`: the final separator below the conversation, or the row after a selection panel's `▔` edge), then find numbers below it. Searching the whole screen mistakes the Agent's "1. … 2. …" answer for options—
   a notice dismissible with Enter becomes a question, `dismiss_notice` refuses to dismiss it, and the phone's screen card lists answer text as buttons (#2872). This anchor, `DialogHead`, was already used; both readers now share it.
   On a TRAE CLI pane, stop at the idle `❯` prompt, even when it is empty. A Markdown `> 1.` is not a cursor without independent dialog evidence.
@@ -2123,6 +2149,35 @@ timing out must remove that queued admission so it cannot start late. A caller j
 only its own wait and must not cancel the owner. Test both no late start after capacity is released and a later check
 passing once capacity is available.
 
+## Busy Codex questions need the native question pane (#19397)
+
+- Waiting for idle avoids typing answer envelopes into an active composer, but also delays answers that the native
+  queued-question pane can safely accept. Match the single open question and all fixed options before navigating;
+  never infer keyboard ownership from a running turn or a question footer alone.
+- Codex 0.172 displays `shift+← to answer`, while 0.163 uses `⇧← to answer`. Its final Other option is an inline editor:
+  select it, paste, verify the exact visible answer, then submit. Enter on an empty Other row is not a submission.
+- Narrow panes wrap the submit/skip/main-prompt footer. Join only the known footer rows before matching; arbitrary
+  trailing editor text still refuses delivery. A last-row-only match silently forces the idle fallback.
+- Retain first-answer ownership and exact rollout receipts. Only preflight refusals may retry; a write without a
+  matching receipt stays uncertain and must never be replayed automatically.
+
+- When a preflight draft or dialog refusal parks an interrupt attempt, a newly queued answer gets a new interrupt
+  channel and a cleared request flag. Otherwise the replacement delivery silently loses its recovery action.
+
+- Keep the delivery phase and accepted-at time in one closed value. Preserve legacy flat JSON through an adapter;
+  old undated queued records stay undated, and unknown phases must never reopen an uncertain answer.
+
+### In-turn delivery must cover app-server sessions as well as terminals (#19397)
+
+A terminal-only native-question test missed joined Codex sessions: their async cards still entered the idle guard
+before the protocol reply branch. Their generic send also tried `thread/queue/add`, so removing only the guard would
+still enqueue a new turn. Test the advertised capability, current-turn protocol method, canonical reply receipt and
+absence of queue/start/interrupt calls together. A disappearing card is not evidence of a delivered answer.
+
+For Claude Code, distinguish the peer inbox's priority `now` (aborts the turn) from the TUI's Send now hint. Native
+Send now can background a foreground command and absorb queued input mid-turn. Reuse the existing hint parser,
+qualify the exact message and queue before pressing a key, and require its `absorbed_mid_turn` receipt. Verify that
+the original command actually continues and that the model consumes the message; a queued transcript echo is insufficient.
 ## Session revisions do not date request context (#19461)
 
 A native revision can advance for tool output or status changes without a new model request. Conversely, two
@@ -2172,6 +2227,7 @@ When one of several quota-limited models recovers, publish the availability chan
 
 An ordinary collector refresh may only return a runtime's cached sample. Keep explicit native quota queries separate from automatic health checks, require an acknowledgement, and do not claim an older health-only runtime refreshed quota. A new manual action needs its own route so an old server cannot interpret an unknown flag as a broad legacy health sweep. Share debounce on the server across UI surfaces; do not duplicate the readings refresh after one successful action. Since reset dates are estimates, a newer actual check may replace them with an earlier time.
 
+
 ## Fork delivery association (#19603)
 
 An explicit delivery PR URL must reach the node ownership lookup unchanged. Resolving the local branch again with
@@ -2208,3 +2264,14 @@ A digest that restores a revalidation-only signal because its recipient has queu
 at an observed idle boundary before returning. Replacing a queued digest needs the same progress path. Waiting
 only for a later sweep can leave repeated signal checks making no progress; an idle recheck must also refresh the
 owner-turn gate. Test real digest attempts across busy/idle transitions, not only queue selection or a manual sweep.
+
+## Every Codex home reader must go through `codexHomeIndex`
+
+A remembered `CODEX_HOME` can sit on an offline mount or inside a macOS privacy-protected folder (`~/Documents`,
+`~/Desktop`) where `open()` blocks indefinitely while `stat()` succeeds. `codexHomeIndex` isolates those opens
+inside bounded workers, but any secondary reader that iterates `codexInventory().Homes` directly (`linkCodexSides`,
+`desktopWorkspaces`, `collectUsageWindows`, `oldCodexTranscript`, `codexHistory`, or `botmux`) bypasses the guard
+and permanently deadlocks `sessionList` / `listPush`, `workspaces.list`, `usage.windows`, or `session.items`.
+Always check `codexHomeStatus` / `codexHomeReadable` (or a bounded `probe` when read-only lookups must not mutate
+the thread registry) and read cached App thread rows (`cachedCodexAppThreads`) inside list passes instead of
+re-opening discovered homes on the caller goroutine.

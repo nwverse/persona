@@ -313,6 +313,9 @@ data class Todo(
         is TodoDue.At -> copy(dueAt = due.at.toString(), dueDate = null)
         is TodoDue.Day -> copy(dueAt = null, dueDate = due.day.toString())
     }
+
+    /** The to-do with both `due_at` and `due_date` cleared, matching `PATCH /api/v1/todos/{id}` `{due_at: null}`. */
+    fun withoutDue(): Todo = copy(dueAt = null, dueDate = null)
 }
 
 /** A to-do's due date as `PATCH /api/v1/todos/{id}` sets it: a moment (`due_at`) or a day in the user's time zone (`due_date`). */

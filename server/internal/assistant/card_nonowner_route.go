@@ -279,8 +279,8 @@ func managerOwnedQuestion(ix proto.Interaction) bool {
 // unroutedInternalAgentCard reports whether ix is a non-six-class Agent card that must not fall back to an owner push
 // after its supervisor route is unavailable. Six-class plans reuse the same owner-only checks as other decision cards.
 func (s *Service) unroutedInternalAgentCard(ix proto.Interaction) bool {
-	if managerOwnedQuestion(ix) {
-		return false
+	if managerOwnedQuestion(ix) || ownerAuthLinkQuestion(ix) {
+		return false // an external sign-in link is the owner's to open, so it goes to the owner (ask_route.go)
 	}
 	source := s.inputCardSource(ix, false)
 	switch source {

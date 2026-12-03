@@ -58,22 +58,32 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	s.todos.mu.RLock()
-	var list []listedTodo
+	b := &s.todos
+	b.mu.RLock()
+	list := b.copyTodoReadRowsLocked(ids)
+	b.mu.RUnlock()
+	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, ids, loc)
+}
+
+// copyTodoReadRowsLocked snapshots the selected rows while the to-do book lock is held.
+func (b *todoBook) copyTodoReadRowsLocked(ids map[string]bool) []listedTodo {
 	if ids == nil {
-		list = make([]listedTodo, 0, len(s.todos.todos))
-		for _, t := range s.todos.todos {
+		list := make([]listedTodo, 0, len(b.todos))
+		for _, t := range b.todos {
 			list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
 		}
-	} else {
-		list = make([]listedTodo, 0, len(ids))
-		for id := range ids {
-			if t := s.todos.todos[id]; t != nil {
-				list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
-			}
+		return list
+	}
+	list := make([]listedTodo, 0, len(ids))
+	for id := range ids {
+		if t := b.todos[id]; t != nil {
+			list = append(list, listedTodo{Todo: formatTodo(copyTodoLocked(t))})
 		}
 	}
-	s.todos.mu.RUnlock()
+	return list
+}
+
+func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
 	if err := s.listDecisionReviews(ctx, list); err != nil {
 		return nil, err
 	}
@@ -319,13 +329,7 @@ func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string
 	if t == nil {
 		return nil, nil
 	}
-	ids := map[string]bool{id: true}
-	for child := range b.childrenByTodo[id] {
-		ids[child] = true
-	}
-	if t.PartOf != "" && t.PartOf != id && b.todos[t.PartOf] != nil {
-		ids[t.PartOf] = true
-	}
+	ids := b.todoNeighborIDsLocked(t)
 	if !directions {
 		return ids, nil
 	}

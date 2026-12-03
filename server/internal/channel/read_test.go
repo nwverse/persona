@@ -126,6 +126,20 @@ func TestReadTurnAnswerKeepsTheReportBeforeATool(t *testing.T) {
 	}
 }
 
+func TestReadTurnOmitsLongProgressBeforeCompleteReply(t *testing.T) {
+	const first = "I found the report builder in `internal/example/status_report_builder.go`. I'll compare `BuildStatusReport` with the output from the last run."
+	// This update fits the rune limit and exceeds it in UTF-8 bytes.
+	const second = "我已经拿到了两次发布检查的原始输出，确认构建和上传记录都写入了 `reports/fixtures/example/expected_release_status.md`。接下来我会逐项核对报告中的汇总与原始记录是否一致，并检查每项结果的时间顺序和对应的构建编号，再说明哪些后续动作还需要人工确认。"
+	const final = "Both release checks passed.\n\n- The report includes both results.\n- No follow-up is required."
+	src := &pagedSource{page: 2, items: numbered(
+		userSays("lark-1", "Check the report."), agentSays(first), toolUse, toolResult,
+		agentSays(second), toolUse, toolResult, agentSays(final))}
+	rd, err := ReadTurn(t.Context(), src, &Run{MsgIDs: []string{"lark-1"}})
+	if err != nil || !rd.Found || rd.Answer != final {
+		t.Fatalf("ReadTurn = %+v, %v, want answer %q", rd, err, final)
+	}
+}
+
 // The answer's cut items are read whole (/full); a message found by its probe may be cut before what the user wrote.
 func TestReadTurnReadsCutItemsWhole(t *testing.T) {
 	long := agentSays("The answer, cut…")

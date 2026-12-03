@@ -5,11 +5,6 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Optional PICO OS 6 perception permissions when opting into Full Stage spatial sensors: -->
-    <!-- <uses-permission android:name="com.picovr.permission.SPATIAL_DATA" /> -->
-    <!-- <uses-permission android:name="com.picovr.permission.HAND_TRACKING" /> -->
-    <!-- <uses-permission android:name="com.picovr.permission.EYE_TRACKING" /> -->
-
     <uses-feature
         android:name="android.hardware.vr.headtracking"
         android:required="false"
@@ -24,12 +19,15 @@
     <application
         android:name=".platform.PersonaSpatialApplication"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:extractNativeLibs="false"
+        android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_spatial_launcher"
         android:label="${spaceproAppLabel}"
         android:networkSecurityConfig="@xml/network_security"
         android:roundIcon="@mipmap/ic_spatial_launcher"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:theme="@style/Theme.PersonaSpacePro">
 
         <!-- Required since PICO Spatial SDK 6.3.4 when opting into experimental spatial APIs. -->
         <meta-data
@@ -48,7 +46,9 @@
             android:name=".platform.LaunchActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode|locale|layoutDirection"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PersonaSpacePro">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

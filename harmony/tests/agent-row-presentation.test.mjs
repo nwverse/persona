@@ -307,8 +307,9 @@ test('phase section headers replace repeated status words, while machine and spa
 
 test('phone search starts folded, reveals only from a downward top pull, and a saved query survives leaving',()=>{
  const TouchType={Down:0,Move:1,Up:2};
- const Search=new Function('TouchType','return '+stripTypeScriptTypes('class Search {'+
-   ['searchVisible','setSearchEditing','resetSearchReveal','trackPull','refreshAgents'].map(methodCode).join('\n')+'}'))(TouchType);
+ const Motion={layout:()=>undefined,run:(_ui,_p,fn)=>fn()};
+ const Search=new Function('TouchType','Motion','return '+stripTypeScriptTypes('class Search {'+
+   ['searchVisible','setSearchEditing','resetSearchReveal','trackPull','refreshAgents'].map(methodCode).join('\n')+'}'))(TouchType,Motion);
  const page=new Search(); page.refreshGroupingSupport=()=>{};page.reloadDecisions=()=>{};page.refreshPersonalAgents=()=>Promise.resolve();
  let top=0,refreshes=0;
  page.workspace={search:'',setReadingDetail(){},refresh(){refreshes++;return Promise.resolve();},isBoundTo(){return true;}};
@@ -544,8 +545,9 @@ test('Interrupt, Mark all as read and Collapse / Expand all sit where iOS puts t
   assert.ok(sheet.includes('this.environment.fontScale >= 1.5'), 'stacked with large text');
   assert.ok(source.includes('.enabled(this.workspace.canFoldAll(fold, this.taskSections))'));
   const haptics = readFileSync(new URL('../entry/src/main/ets/platform/Haptics.ets', import.meta.url), 'utf8');
-  assert.ok(haptics.includes("EFFECT_SOFT, 'touch'"), 'the phone touch-vibration setting governs it');
-  assert.ok(haptics.includes('EFFECT_NOTICE_SUCCESS'));
+  const tiers = readFileSync(new URL('../entry/src/main/ets/core/HapticTiers.ts', import.meta.url), 'utf8');
+  assert.ok(haptics.includes('HapticTiers') && tiers.includes("haptic.effect.soft") && tiers.includes("usage: 'touch'"), 'the phone touch-vibration setting governs it');
+  assert.ok(tiers.includes('haptic.notice.success'));
   const module = readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8');
   assert.ok(module.includes('"ohos.permission.VIBRATE"'));
 });
@@ -579,7 +581,9 @@ test('choosing an Agents filter fades its fill and reveals the actual chip by th
 
   const render = block(source.indexOf('  @Builder filters('), 'filters');
   const chips = render.slice(render.indexOf('ForEach(this.shownQuickFilters'), render.indexOf(".id('agents.quick')"));
-  assert.doesNotMatch(chips, /Motion\.run|animateTo|\.scale\(|FontWeight\.Bold/);
+  assert.doesNotMatch(chips, /animateTo|\.scale\(|FontWeight\.Bold/);
+  assert.match(chips, /Motion\.geometryId\('agents\.quick', 'active'/);
+  assert.match(chips, /Motion\.run\(/);
   assert.equal((chips.match(/\.animation\(/g) || []).length, 1, 'only the selection fill animates');
   assert.match(chips, /\.backgroundColor\(this\.workspace\.quickFilter === key \? Colors\.selection : this\.compactRoot \? Colors\.surface : Colors\.control\)/);
   assert.match(chips, /\.animation\(this\.workspace\.quickFilter === key \? Motion\.press\(this\.environment\.reduceMotion\) : undefined\)/);

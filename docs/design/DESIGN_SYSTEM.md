@@ -1580,6 +1580,7 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 - System `.sheet` with detents for most things (43 detent sites). Settings is a near-full sheet with a close button.
 - The composer's + panel on the iPhone (`AttachSheet`) is a system sheet with detents medium and large and the drag indicator, like the system's photo picker; its bar sits in `safeAreaInset(edge: .bottom)` so the keyboard pushes it up (#4312).
 - Link card: detents 0.6 and large, background stays interactive down to 0.6 (`apple/Persona/Views/Link/LinkSheet.swift:142-146`).
+- A day's card on a phone's to-dos calendar (#21698, `TodoCalendarDayCard`): detents medium and large with the drag indicator, the month behind it interactive up through medium (another day tapped changes the card, the picked day marked, its week scrolled above the card), a to-do's page pushed inside it at large; ✕ at `.cancellationAction`, Show Day at `.primaryAction`.
 - **Bar buttons of a presented page** (`apple/Persona/DesignSystem/SheetActions.swift`, #9653): `SheetClose` is the ✕ at `.cancellationAction`: a close-role button with the style's ✕ (`ThemedIcon(Theme.Icon.close)`) in the primary ink, named Close for VoiceOver, closed by Esc from a keyboard, identifier `sheet-close` unless the page gives its own. The system's own ✕ (`Button(role: .close)` without a label) takes the app's tint, which read 2–3:1 on the bar's glass in dark. `SheetConfirm` is an edit sheet's ✓, the system's confirm button (`Button(role: .confirm)`, a white tick on the accent, at least 3.5:1 by `PersonaPalette`) at `.confirmationAction`; a verb that says more stays the page's own item there. Edit sheets reach `SheetClose` through `sheetCancel(unsaved:)`, which asks to discard on Mac only; on iOS it leaves at once. A page that only shows things and is also pushed elsewhere takes `sheetDone`: the ✕ as a sheet, nothing when `detailPresentation` pushed it into a column (a to-do's details). A self-drawn header (the link card, a hosted chat, the terminal's grab bar, the image viewer) puts its ✕ first, before its title. Pages never write their own close or put one at the trailing edge; `SheetCloseTests` counts both. Before iOS 26 (no close or confirm roles) the ✕ is a plain button with the same icon, and the ✓ is the word it stands for (its name, or Done), as iOS 18's own sheets have it: a ✓ there read like the selection ticks of the form under it.
 - A word on a sheet's bar that only closes draws in the primary ink, `sheetBarLabel()` (`apple/Persona/DesignSystem/SheetActions.swift`, #9460): on the bar's glass, which turns lighter in a dark sheet over a light page, the accent read 2.1:1 (Send To) and 3.1:1 (Forward To), and 2–3:1 across the app's 54 bar Cancels (#9634). `SheetClose`'s ✕ replaced those words; a confirming button keeps the accent.
 - Busy sheets disable interactive dismissal. Detents and drag indicators are inconsistent (DS-22).
@@ -2774,8 +2775,10 @@ selected or typed answer is resolved only after delivery and its outcome are con
 returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
 or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
 
-A terminal Codex question shows **The answer is queued** in the existing pending-card status line while the Agent
-is busy. Its choices are disabled while delivery is pending. A confirmed answer closes the card, and an unconfirmed
+A terminal Codex question remains answerable during a running turn. When its native queued-question pane can be
+identified safely, the answer is delivered there without stopping the turn (#19397). Otherwise it shows **The answer
+is queued** in the existing pending-card status line until idle delivery is safe. Choices are disabled only after an
+answer has been accepted and delivery is pending. A confirmed answer closes the card, and an unconfirmed
 answer keeps the question visible for checking in the terminal. If the question or Agent goes away before delivery,
 the app explains why the answer could not be delivered.
 
@@ -3659,7 +3662,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 - [ ] Checkable: each item above marked done carries its evidence (screenshot, test name, command output) in the PR (principle 6).
 - [ ] Fast, local-first and stateful: local Sending is immediate, hub receipt shows Processing, failure recovers; before/after feedback and execution timings are separate (principle 7).
 - [ ] Other platforms: done / issue #N / not applicable (reason)
-- [ ] Parity list row updated
+- [ ] Cross-client tracking updated (`spec/cross-client-tracking.yaml` + regenerated `docs/cross-client-tracking.md`), or `n/a` for UI-only or single-client changes
 
 **Rules**
 
@@ -5548,6 +5551,14 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
     `spec/fixtures/rewind-edit/eligibility.json` and `spec/fixtures/rewind-edit/branch_view.json`.
   - On Web, the inline edit bubble, branch history viewer, and new localization strings load lazily off the first screen
     so `FIRST_SCREEN_BUDGET` adds zero bytes.
+
+### Waiting answer recovery (#19397)
+
+Audience: people answering an Agent's question in Web. An accepted but undelivered answer keeps its card and answer
+controls disabled, preserving the first accepted answer. The status uses the manager's wait reason and accepted-at
+time to show the cause and elapsed seconds. The localized **Interrupt and deliver** button sits outside the disabled
+answer controls only when the manager advertises that action. One click disables the button while its existing
+worker handles it; it does not resubmit the answer. Unconfirmed delivery offers no automatic resend or interrupt.
 
 ## Delivery PR association feedback (#19603)
 

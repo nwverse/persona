@@ -15,6 +15,7 @@ import persona.spacepro.state.SpatialAppController
 import persona.spacepro.ui.DetachedAgentWindow
 import persona.spacepro.ui.MainCockpitWindow
 import persona.spacepro.ui.RemoteScreenWindow
+import persona.spacepro.ui.spatialWindowColors
 import persona.spacepro.ui.VoiceOrbVolumeWindow
 
 const val MAIN_WINDOW_ID = "persona_main_window"
@@ -29,7 +30,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
     val controller = SpatialAppController.shared
 
     DefaultWindowContainer {
-        PicoTheme {
+        PicoTheme(colorScheme = spatialWindowColors) {
             MainCockpitWindow(
                 controller = controller,
                 modifier = Modifier.windowConstraints(minWidth = 1080.dp, minHeight = 680.dp),
@@ -47,7 +48,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
     ) {
         val windowMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)
         val windowSessionId = bundle?.getString(PicoOsHooks.EXTRA_SESSION_ID)
-        PicoTheme {
+        PicoTheme(colorScheme = spatialWindowColors) {
             DetachedAgentWindow(
                 controller = controller,
                 bundleMachineId = windowMachineId,
@@ -66,7 +67,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         enableMaterialBackground = true,
     ) {
         val boundMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)?.takeIf(String::isNotBlank)
-        PicoTheme {
+        PicoTheme(colorScheme = spatialWindowColors) {
             RemoteScreenWindow(
                 controller = controller,
                 boundMachineId = boundMachineId,
@@ -78,15 +79,15 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
     WindowContainer(
         id = VOICE_ORB_WINDOW_ID,
         resizeType = ContainerResizeType.ContentSize,
-        defaultSize = WindowContainerSize(width = 520.dp, height = 420.dp, depth = 360.dp),
+        defaultSize = WindowContainerSize(width = 540.dp, height = 520.dp, depth = 360.dp),
         form = Form.Volumetric,
         worldScale = WorldScale.Fixed,
         enableMaterialBackground = false,
     ) {
-        PicoTheme {
+        PicoTheme(colorScheme = spatialWindowColors) {
             VoiceOrbVolumeWindow(
                 controller = controller,
-                modifier = Modifier.windowConstraints(width = 520.dp, height = 420.dp, depth = 360.dp),
+                modifier = Modifier.windowConstraints(width = 540.dp, height = 520.dp, depth = 360.dp),
             )
         }
     }

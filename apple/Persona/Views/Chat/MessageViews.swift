@@ -854,8 +854,9 @@ struct AssistantText: View, Equatable {
     /// The answer's words, in their box when there is one (also what a long press lifts).
     private func answer(_ d: AssistantRowText) -> some View {
         let key = RowMemo.key(memoScope, item.id)
+        let translation = ReplyTranslations.shared.row(key)
         // Its translation in its place, or under its blocks, while one shows (#20662).
-        return ReplyTranslationSwitch(row: ReplyTranslations.shared.row(key), text: item.text ?? "") { entry in
+        return ReplyTranslationSwitch(row: translation, text: item.text ?? "") { entry in
             ReplyTranslationWords(entry: entry, itemID: item.id, memoKey: key)
         } original: {
             AssistantRichMarkdown(text: item.text ?? "", itemID: item.id, memo: d, memoKey: key)
@@ -865,7 +866,7 @@ struct AssistantText: View, Equatable {
             .markdownTheme(.persona)
             .readingContent()
             .environment(\.replyKey, RowMemo.key(memoScope, item.id)) // its quotes' folds, the lifted copy's too
-            .selectableInLift(item.text ?? "", as: .reply(quiet: quiet)) // #603
+            .selectableInLift(item.text ?? "", as: .reply(quiet: quiet), translation: translation) // #603; what shows, #21598
             .frame(maxWidth: .infinity, alignment: .leading)
             .chatBoxed(Theme.ChatBox.persona, on: boxed)
     }

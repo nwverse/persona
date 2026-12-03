@@ -46,7 +46,7 @@ func (h *Hub) notifyHealthWater(owner string, n assistantwire.Notification) (*pu
 	build := func(i18n.Lang) map[string]any { return healthWaterPayload(n) }
 	// Match /notify: input preferences, muted managers and phone/desktop presence; no quiet hours.
 	wants := alertWanted((pushWants{Kind: "input"}).fn(), h.desktopOnline())
-	policy := pushPolicy{level: assistantwire.LevelP1, manager: owner, notificationID: n.ID, title: n.Title, body: n.Body}
+	policy := pushPolicy{level: assistantwire.LevelP1, manager: owner, notificationID: n.ID, title: n.Title, body: n.Body, gateClass: assistantwire.PushGateSubscribed}
 	selected, reachable, held, tracker := h.push.sendFromPolicyTracked(owner, policy, build, healthWaterCollapse, wants, quietNone, nil, nil, true, h.pushZeroAccepted)
 	var ws wsReach
 	if held == "" {
