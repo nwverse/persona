@@ -24,7 +24,9 @@ import (
 //   - run_steps in the one app the card names: the batch's app is that bundle id, and no step, check or the batch
 //     names another app, window, process or element token, or a point on the screen (a later step inherits an
 //     earlier step's window, so one stray step would carry the value elsewhere). Steps name targets by role and name.
-//   - a password only into a password field (fillRoles), a one-time code or other text into a text field.
+//   - a password only into a field that proves to be a password field: a probe character typed into the step's
+//     target must not read back, and the field must say it holds secure text (run); only then does the password go
+//     into that element, which is read once more. A one-time code or other text into a text field (fillRoles).
 //   - clicks, typing, setting a value and single keys without modifiers: no shortcuts (copy, paste, select all),
 //     drags or pointer moves, and no check that reads a field's value (value, value_contains), which would answer
 //     what the field holds.
@@ -55,19 +57,15 @@ var (
 	fillBatchKeys = []string{"steps", "app", "observe", "delay_ms", "delivery_mode", "foreground_fallback", "session"}
 )
 
-// fillRoles are the roles a step that fills a value of kind (or a one-time code) may name, lower-cased: a password
-// only a password field (AXSecureTextField, the subrole macOS gives NSSecureTextField); other text a text field.
-func fillRoles(kind proto.SecretKind, otp bool) []string {
-	secure := []string{"axsecuretextfield", "securetextfield"}
-	if otp || kind == proto.SecretKindText {
-		return append([]string{"textfield", "axtextfield", "searchfield", "axsearchfield", "combobox", "axcombobox"}, secure...)
-	}
-	return secure
-}
+// fillRoles are the roles a step that fills may name, lower-cased: text fields. Cua Driver's role filter does not tell a
+// password field (subrole AXSecureTextField) from another text field, so a password's field is probed and checked by
+// what it lets be read back (run), not by the role a step names.
+var fillRoles = []string{"textfield", "axtextfield", "securetextfield", "axsecuretextfield", "searchfield", "axsearchfield", "combobox", "axcombobox"}
 
 // computerFill is one call's fills: the values in the order of their items.
 type computerFill struct {
 	sec    proto.ComputerSecretFill
+	nonce  string // the placeholders' (fillPlaceholder), set by run
 	values [][]byte
 	// used are the values handed to steps, the one-time codes among them: hidden in what the call returns.
 	used [][]byte
@@ -79,9 +77,17 @@ func fillPlaceholder(nonce string, i int) string {
 	return fmt.Sprintf("@@persona-fill-%s-%d@@", nonce, i)
 }
 
+// fillStep is a step the node puts a value into: its place in the steps, its placeholder's number, the value, and
+// whether it is a password (probed first and checked after, run).
+type fillStep struct {
+	at, ph    int
+	value     []byte
+	concealed bool
+}
+
 // steps checks run_steps' args (session label added) against the rules above and puts placeholders where values go:
 // an error for the model, never a value, when a step breaks one.
-func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (map[int][]byte, error) {
+func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) ([]fillStep, error) {
 	for _, k := range slices.Sorted(maps.Keys(args)) {
 		if !slices.Contains(fillBatchKeys, k) {
 			return nil, fmt.Errorf("a call that fills a secret runs steps in the one app approved: %q is not allowed (name targets by role and name)", k)
@@ -94,7 +100,7 @@ func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (
 	if !ok || len(steps) == 0 {
 		return nil, errors.New("steps: a list of steps")
 	}
-	fills := map[int][]byte{}
+	var fills []fillStep
 	for i, raw := range steps {
 		step, ok := raw.(map[string]any)
 		if !ok {
@@ -125,7 +131,7 @@ func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (
 			}
 			continue
 		}
-		v, err := f.value(i, tool, a, ref, now)
+		v, concealed, err := f.value(i, tool, a, ref, now)
 		if err != nil {
 			return nil, err
 		}
@@ -133,7 +139,7 @@ func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (
 		delete(a, "secret")
 		delete(a, "otp")
 		a[key] = fillPlaceholder(nonce, len(fills))
-		fills[len(fills)] = v
+		fills = append(fills, fillStep{at: i, ph: len(fills), value: v, concealed: concealed})
 	}
 	if len(fills) == 0 {
 		return nil, errors.New(`no step fills a secret: give {"secret": "op://…"} in a type_text or set_value step`)
@@ -141,43 +147,40 @@ func (f *computerFill) steps(args map[string]any, nonce string, now time.Time) (
 	return fills, nil
 }
 
-// value is the value step i (a tool's args a) fills: its item's, or the current one-time code of it.
-func (f *computerFill) value(i int, tool string, a map[string]any, ref any, now time.Time) ([]byte, error) {
+// value is the value step i (a tool's args a) fills: its item's, or the current one-time code of it; concealed for a
+// password, which run probes its field for.
+func (f *computerFill) value(i int, tool string, a map[string]any, ref any, now time.Time) ([]byte, bool, error) {
 	if tool != "type_text" && tool != "set_value" {
-		return nil, fmt.Errorf("step %d (%s): only type_text and set_value take a secret", i+1, tool)
+		return nil, false, fmt.Errorf("step %d (%s): only type_text and set_value take a secret", i+1, tool)
 	}
 	if _, ok := a[map[string]string{"type_text": "text", "set_value": "value"}[tool]]; ok {
-		return nil, fmt.Errorf("step %d (%s): give secret or text, not both", i+1, tool)
+		return nil, false, fmt.Errorf("step %d (%s): give secret or text, not both", i+1, tool)
 	}
 	s, _ := ref.(string)
 	at := slices.IndexFunc(f.sec.Items, func(it proto.BrowserSecretItem) bool { return it.Ref == s })
 	if at < 0 {
-		return nil, fmt.Errorf("step %d (%s): this reference was not approved for this call", i+1, tool)
+		return nil, false, fmt.Errorf("step %d (%s): this reference was not approved for this call", i+1, tool)
 	}
 	otpArg, isBool := a["otp"].(bool)
 	if _, given := a["otp"]; given && !isBool {
-		return nil, fmt.Errorf("step %d (%s): otp is true or false", i+1, tool)
+		return nil, false, fmt.Errorf("step %d (%s): otp is true or false", i+1, tool)
 	}
 	kind := f.sec.Items[at].Kind
 	otp := otpArg || kind == proto.SecretKindOTP // a one-time password's secret is never filled as it is
 	role, _ := a["role"].(string)
-	if roles := fillRoles(kind, otp); !slices.Contains(roles, strings.ToLower(strings.TrimSpace(role))) {
-		what := "a password goes only into a password field: name it with role AXSecureTextField"
-		if otp || kind == proto.SecretKindText {
-			what = "this value goes only into a text field: name it with role textfield (or AXSecureTextField)"
-		}
-		return nil, fmt.Errorf("step %d (%s): %s", i+1, tool, what)
+	if !slices.Contains(fillRoles, strings.ToLower(strings.TrimSpace(role))) {
+		return nil, false, fmt.Errorf("step %d (%s): a secret goes only into a text field: name it with role textfield", i+1, tool)
 	}
 	if !otp {
-		return f.values[at], nil
+		return f.values[at], kind != proto.SecretKindText, nil
 	}
 	code, err := currentCode(f.values[at], now)
 	if err != nil {
-		return nil, fmt.Errorf("step %d (%s): %v", i+1, tool, err)
+		return nil, false, fmt.Errorf("step %d (%s): %v", i+1, tool, err)
 	}
 	b := []byte(code)
 	f.used = append(f.used, b)
-	return b, nil
+	return b, false, nil
 }
 
 // fillStepOf is a step's tool and its args: {tool, args} or {<tool>: args}; "" for a step that only checks.
@@ -270,6 +273,21 @@ func fillInput(args map[string]any, nonce string, fills map[int][]byte) ([]byte,
 	return out, nil
 }
 
+// fillForms are v and how JSON writes it inside a string, as this node does and as Go's encoder does (which also
+// escapes < > &), when they differ from v.
+func fillForms(v []byte) [][]byte {
+	forms := [][]byte{v}
+	quoted := fillJSONString(v)
+	goQuoted, _ := json.Marshal(string(v))
+	for _, q := range [][]byte{quoted, goQuoted} {
+		inner := q[1 : len(q)-1]
+		if !slices.ContainsFunc(forms, func(f []byte) bool { return bytes.Equal(f, inner) }) {
+			forms = append(forms, inner)
+		}
+	}
+	return forms
+}
+
 // fillJSONString is v (valid UTF-8 without NUL) as a JSON string, written without making it a Go string.
 func fillJSONString(v []byte) []byte {
 	out := make([]byte, 0, len(v)+2)
@@ -335,4 +353,256 @@ func scrubComputer(scrub *secretScrubber, res *proto.ComputerResult) {
 		}
 	}
 	res.Text = scrubText(scrub, res.Text)
+}
+
+// ---- running a call that fills ----
+
+// fillProbe is what a password's field is probed with: one harmless character typed into it and read back, then
+// deleted. Only a field that hides it (a password field) gets the password.
+const fillProbe = "x"
+
+// errFillStopped is a call that stopped at a password's field: what it says is for the model, never a value.
+type errFillStopped struct{ why string }
+
+func (e *errFillStopped) Error() string { return e.why }
+
+// fillElement is one element of a window as Cua Driver reads it (get_window_state, elements).
+type fillElement struct {
+	Index       int    `json:"element_index"`
+	Token       string `json:"element_token"`
+	Role        string `json:"role"`
+	Value       string `json:"value"`
+	Description string `json:"value_description"`
+}
+
+// hides: the element is a field that does not let v be read back and says it holds secure text (a password field).
+func (e fillElement) hides(v []byte) bool {
+	return strings.Contains(strings.ToLower(e.Description), "secure") && !strings.Contains(e.Value, string(v))
+}
+
+// run carries out a call's steps (fills, as steps placed them): the steps between passwords in one run_steps each, and
+// each password alone, after its field is probed: fillProbe is typed into the step's target and read back; a field
+// that shows it (or does not say it holds secure text) has it deleted and the call stops, the password never sent.
+// Else the probe is deleted and the password goes into that element (by its token, not looked up again), which is
+// read once more; a field that shows the password is emptied and the call stops. observe goes with the last run.
+func (f *computerFill) run(invoke func(tool string, input []byte) (*proto.ComputerResult, error), args map[string]any, nonce string,
+	fills []fillStep) (*proto.ComputerResult, error) {
+	f.nonce = nonce
+	steps, _ := args["steps"].([]any)
+	base := map[string]any{}
+	for k, v := range args {
+		if k != "steps" && k != "observe" {
+			base[k] = v
+		}
+	}
+	byStep := map[int]fillStep{}
+	for _, fs := range fills {
+		byStep[fs.at] = fs
+	}
+	var outs []json.RawMessage
+	var last *proto.ComputerResult
+	call := func(tool string, a map[string]any, values map[int][]byte) (*proto.ComputerResult, error) {
+		in, err := fillInput(a, nonce, values)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(in)
+		return invoke(tool, in)
+	}
+	runSteps := func(list []any, observe bool, values map[int][]byte) (*proto.ComputerResult, error) {
+		a := maps.Clone(base)
+		a["steps"] = list
+		if o, ok := args["observe"]; ok && observe {
+			a["observe"] = o
+		}
+		res, err := call("run_steps", a, values)
+		if err != nil {
+			return nil, err
+		}
+		if !fillRunOK(res) {
+			return res, &errFillStopped{why: "a step failed"}
+		}
+		return res, nil
+	}
+	var pending []any
+	pendingValues := map[int][]byte{}
+	flush := func(final bool) error {
+		if len(pending) == 0 {
+			return nil
+		}
+		res, err := runSteps(pending, final, pendingValues)
+		if res != nil {
+			outs, last = append(outs, res.Output), res
+		}
+		pending, pendingValues = nil, map[int][]byte{}
+		return err
+	}
+	for i, s := range steps {
+		fs, fill := byStep[i]
+		if !fill || !fs.concealed {
+			pending = append(pending, s)
+			if fill {
+				pendingValues[fs.ph] = fs.value
+			}
+			continue
+		}
+		if err := flush(false); err != nil {
+			return f.stopped(outs, last, err)
+		}
+		res, err := f.password(s.(map[string]any), fs, runSteps, call, base)
+		if res != nil {
+			outs, last = append(outs, res.Output), res
+		}
+		if err != nil {
+			return f.stopped(outs, last, err)
+		}
+	}
+	if err := flush(true); err != nil {
+		return f.stopped(outs, last, err)
+	}
+	return fillResult(outs, last), nil
+}
+
+// password fills one password step s: probe, read, delete the probe, fill by token, read again.
+func (f *computerFill) password(s map[string]any, fs fillStep, runSteps func([]any, bool, map[int][]byte) (*proto.ComputerResult, error),
+	call func(string, map[string]any, map[int][]byte) (*proto.ComputerResult, error), base map[string]any) (*proto.ComputerResult, error) {
+	tool, a, _ := fillStepOf(s)
+	target := map[string]any{"text": fillProbe}
+	for _, k := range []string{"role", "name", "nth", "delivery_mode"} {
+		if v, ok := a[k]; ok {
+			target[k] = v
+		}
+	}
+	probe := map[string]any{"type_text": target}
+	for _, k := range []string{"wait_for", "timeout_ms"} {
+		if v, ok := s[k]; ok {
+			probe[k] = v
+		}
+	}
+	res, err := runSteps([]any{probe}, false, nil)
+	if err != nil {
+		return res, err
+	}
+	pid, window, index, ok := fillTarget(res)
+	if !ok {
+		return nil, &errFillStopped{why: "Persona could not tell which field the password's step names, so it did not type the password"}
+	}
+	read := func() (fillElement, error) {
+		out, err := call("get_window_state", map[string]any{"session": base["session"], "pid": pid, "window_id": window,
+			"tree_format": "elements", "include_screenshot": false}, nil)
+		if err != nil {
+			return fillElement{}, err
+		}
+		return fillElementAt(out, index)
+	}
+	el, readErr := read()
+	if el.Token != "" { // the probe goes, whatever the field is
+		_, _ = runSteps([]any{map[string]any{"press_key": map[string]any{"element_token": el.Token, "key": "delete"}}}, false, nil)
+	}
+	switch {
+	case readErr != nil || el.Token == "":
+		return nil, &errFillStopped{why: "Persona could not read back the password's field, so it did not type the password (a test character \"" + fillProbe + "\" may be left in that field)"}
+	case !el.hides([]byte(fillProbe)):
+		return nil, &errFillStopped{why: "the password's field is not a password field (a test character typed into it could be read back, and was deleted), so the password was not typed: name the app's password field"}
+	}
+	key := map[string]string{"type_text": "text", "set_value": "value"}[tool]
+	put := map[string]any{"element_token": el.Token, key: fillPlaceholder(f.nonce, fs.ph)}
+	for _, k := range []string{"delivery_mode", "delay_ms"} {
+		if v, ok := a[k]; ok {
+			put[k] = v
+		}
+	}
+	step := map[string]any{tool: put}
+	if v, ok := s["expect"]; ok {
+		step["expect"] = v
+	}
+	filled, err := runSteps([]any{step}, false, map[int][]byte{fs.ph: fs.value})
+	after, readErr := read()
+	if readErr != nil || !after.hides(fs.value) {
+		if after.Token != "" {
+			_, _ = runSteps([]any{map[string]any{"set_value": map[string]any{"element_token": after.Token, "value": ""}}}, false, nil)
+		}
+		return filled, &errFillStopped{why: "the password did not stay hidden in its field (it could be read back or not checked), so Persona emptied the field and stopped"}
+	}
+	return filled, err
+}
+
+// stopped is a call that stopped: what ran before it, and why, as an error (Cua Driver's own, or Persona's words).
+func (f *computerFill) stopped(outs []json.RawMessage, last *proto.ComputerResult, err error) (*proto.ComputerResult, error) {
+	var why *errFillStopped
+	if !errors.As(err, &why) {
+		return nil, err
+	}
+	if why.why == "a step failed" { // Cua Driver said which: its answer goes back as it is
+		return fillResult(outs, last), nil
+	}
+	ran := ""
+	if len(outs) > 0 {
+		done, _ := json.Marshal(outs)
+		ran = " Before it: " + clipText(string(done), 4000)
+	}
+	return nil, errors.New("Stopped at a password: " + why.why + "; nothing after it ran." + ran)
+}
+
+// fillResult is the answer of a call that ran in several run_steps: each one's JSON in order (one: itself), the last
+// screenshot.
+func fillResult(outs []json.RawMessage, last *proto.ComputerResult) *proto.ComputerResult {
+	res := &proto.ComputerResult{}
+	if last != nil {
+		res.Image = last.Image
+	}
+	switch len(outs) {
+	case 0:
+	case 1:
+		res.Output = outs[0]
+	default:
+		res.Output, _ = json.Marshal(map[string]any{"ok": true, "runs": outs})
+	}
+	return res
+}
+
+// fillRunOK: run_steps answered and every step ran.
+func fillRunOK(res *proto.ComputerResult) bool {
+	var r struct {
+		OK         *bool `json:"ok"`
+		FailedStep any   `json:"failed_step"`
+	}
+	return res != nil && json.Unmarshal(res.Output, &r) == nil && r.OK != nil && *r.OK && r.FailedStep == nil
+}
+
+// fillTarget is where run_steps' last step acted: its window and the element's index in it ("[2] AXTextField …").
+func fillTarget(res *proto.ComputerResult) (pid, window, index int, ok bool) {
+	var r struct {
+		Steps []struct {
+			Target struct {
+				Element string `json:"element"`
+				Window  struct {
+					PID      int `json:"pid"`
+					WindowID int `json:"window_id"`
+				} `json:"window"`
+			} `json:"target"`
+		} `json:"steps"`
+	}
+	if res == nil || json.Unmarshal(res.Output, &r) != nil || len(r.Steps) == 0 {
+		return 0, 0, 0, false
+	}
+	t := r.Steps[len(r.Steps)-1].Target
+	n, err := fmt.Sscanf(t.Element, "[%d]", &index)
+	return t.Window.PID, t.Window.WindowID, index, err == nil && n == 1 && t.Window.PID > 0 && t.Window.WindowID > 0
+}
+
+// fillElementAt is element index of a get_window_state read.
+func fillElementAt(res *proto.ComputerResult, index int) (fillElement, error) {
+	var r struct {
+		Elements []fillElement `json:"elements"`
+	}
+	if res == nil || json.Unmarshal(res.Output, &r) != nil {
+		return fillElement{}, errors.New("unreadable window")
+	}
+	for _, e := range r.Elements {
+		if e.Index == index {
+			return e, nil
+		}
+	}
+	return fillElement{}, errors.New("no such element")
 }

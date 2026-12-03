@@ -220,7 +220,7 @@ never holds the values either (#20352). Code: `server/internal/extmgr/computer_s
 ```json
 {"machine": "studio", "app": "Example Sign In", "steps": [
   {"type_text": {"role": "textfield", "name": "Username", "secret": "op://Personal/Example Login/username"}},
-  {"set_value": {"role": "AXSecureTextField", "name": "Password", "secret": "op://Personal/Example Login/password"}},
+  {"set_value": {"role": "textfield", "name": "Password", "secret": "op://Personal/Example Login/password"}},
   {"type_text": {"role": "textfield", "name": "Code", "secret": "op://Personal/Example Login/one-time password", "otp": true}},
   {"click": {"role": "button", "name": "Sign In"}}]}
 ```
@@ -244,14 +244,23 @@ never holds the values either (#20352). Code: `server/internal/extmgr/computer_s
 - **On the node** the steps are held to the approved app before any value is touched: the batch's `app` is its bundle
   id; no step, check or the batch names another app, window, process, element token or a point on the screen (a later
   step inherits an earlier step's window); steps are clicks, `type_text`, `set_value` and `press_key` without modifiers
-  (no hotkeys, drags or pointer moves); `wait_for` and `expect` never check `value` or `value_contains`. A password goes
-  only into a step whose role is a password field (`AXSecureTextField`); a code or other text into a text field. Each
-  value goes into its step only in the input Cua Driver reads on stdin, never an argument or a log.
+  (no hotkeys, drags or pointer moves); `wait_for` and `expect` never check `value` or `value_contains`. Steps that fill
+  name a text field's role (`textfield`). Each value goes into its step only in the input Cua Driver reads on stdin, never
+  an argument or a log.
+- **A password only into a password field**: Cua Driver's role filter does not tell a password field from another text
+  field (it matches `AXSecureTextField` to any `AXTextField`), so the node proves the field first. The steps before a
+  password run, then a probe character is typed into the password step's target and the window read back: a field that
+  shows it, or does not say it holds secure text (`value_description`), has the probe deleted and the call stops, the
+  password never sent. Otherwise the probe is deleted, the password goes into that very element (its token from the
+  read, not looked up again) and the field is read once more; a field that shows the password is emptied and the call
+  stops. Nothing after a stop runs, so a sign-in is not submitted. A code or other text goes into a text field as it is.
 - **Hidden in what comes back**: the result, Cua Driver's errors and the conversation's computer results for 30 minutes
   after have the values (and the codes) replaced with `***`, in JSON's escaped form too.
 
 **What it does not stop.** Cua Driver acts through macOS accessibility, so the app and anything else that reads the
-accessibility tree can read a text field (a user name); a password field does not show its value. A screenshot shows a
+accessibility tree can read a text field (a user name); a password field does not show its value. The probe character
+shows for a moment in a field that turns out not to be a password field before it is deleted. A password field that does
+not tell accessibility it holds secure text (custom-drawn, some web views) is refused, never filled. A screenshot shows a
 text field as it is. An app that is not what its name and bundle id say gets the value: the user approves the app on the
 card. Cua Driver's own records of a call (its history and recordings, when turned on) may keep the text it typed.
 

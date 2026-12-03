@@ -28,8 +28,8 @@ import (
 //
 // Then each value is resolved (purpose fill, recorded on its provider), staged on the Mac's node as a browser fill's
 // are (stageFill), and run_steps carries the ticket alone. The node holds the steps to the rules of node/computer_fill.go
-// (targets by role and name in that app only, a password only into a password field, no shortcuts, drags or value
-// checks), puts the values in, and hides them in what comes back.
+// (targets by role and name in that app only, a password only into a field its probe proved to be a password field,
+// no shortcuts, drags or value checks), puts the values in, and hides them in what comes back.
 
 // computerFillApp is how an Always rule and the provider's record name an app: app://<bundle id>.
 func computerFillApp(bundleID string) string { return "app://" + strings.ToLower(bundleID) }
