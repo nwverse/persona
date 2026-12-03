@@ -1011,16 +1011,10 @@ existing overview list style.
 
 ### 3.4 Lists and rows
 
-**Prose-only Assistant questions (#21083).** Everyday users see a recognized direct decision request in the existing
-Needs you question surface as **Waiting for your reply in the conversation**, with the full question paragraph (and
-attached options when present), the originating conversation in the card header, a **View in Chat** entry back to the
-originating conversation, and no invented choices. Relays, status reports, declarative summaries, bare list titles, and
-turns that already sent a formal question card do not produce a fallback. Reply in the conversation or send a
-replacement structured question to clear it. This inferred entry never authorizes work or supplies a default. Reuse the
-current question layout, navigation and count; there is no additional setting or visual style. The existing
-per-interaction request-home fields also surface a direction's fallback in Main; answering still targets the original
-direction. The assistant's next context asks it to repair a still-open question.
-
+**Prose-only Assistant questions (#21623).** Ordinary prose does not create a Needs you entry, card, count or push.
+The assistant alone receives optional guidance in its next live context to read the reply and use a structured
+question tool if a decision is still needed. This never prevents ending a turn. Legacy inferred cards are retired
+on upgrade; existing shared structured-question components and explicit decision behavior remain in place.
 
 - **Android Agents seen rows** (#12584): reading a visible Unread or Just finished row keeps it in place as Seen for the
   current visit. Fresh work takes its usual position and only unread work contributes to the Unread count. By state offers

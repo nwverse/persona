@@ -31,6 +31,7 @@ import (
 //
 //	running ─┬─ clean     no blocking findings: pending_review
 //	         ├─ blocking  blocking findings: rework round, or pending_review once the rounds are used
+//	         ├─ skipped   non-code task with no Git repository found: pending_review without a failure banner
 //	         ├─ failed    no copy, no reviewer, no answer, past its deadline: pending_review as without a review
 //	         └─ cancelled the agent worked again, or the supervisor decided, meanwhile: nothing follows from it
 //
@@ -44,6 +45,7 @@ const (
 	autoRunning   = "running"
 	autoClean     = "clean"
 	autoBlocking  = "blocking"
+	autoSkipped   = "skipped"
 	autoFailed    = "failed"
 	autoCancelled = "cancelled"
 )
@@ -63,13 +65,16 @@ type AutoReview struct {
 	Work   string `json:"work"`
 	Round  int    `json:"round"`
 	Judged string `json:"judged,omitempty"`
-	// MachineID and Cwd are the working agent's computer and directory; SessionID the reviewer there, Worktree its copy.
-	MachineID string     `json:"machine_id"`
-	Cwd       string     `json:"cwd"`
-	SessionID string     `json:"session_id,omitempty"`
-	Worktree  string     `json:"worktree,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	EndedAt   *time.Time `json:"ended_at,omitempty"`
+	// MachineID and Cwd are the working agent's computer and directory; RepoRoot is the resolved Git repository root
+	// when Cwd is a non-git parent directory; SessionID the reviewer there, Worktree its copy.
+	MachineID  string     `json:"machine_id"`
+	Cwd        string     `json:"cwd"`
+	RepoRoot   string     `json:"repo_root,omitempty"`
+	OtherRepos []string   `json:"other_repos,omitempty"`
+	SessionID  string     `json:"session_id,omitempty"`
+	Worktree   string     `json:"worktree,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	EndedAt    *time.Time `json:"ended_at,omitempty"`
 	// What it found: the report as the reviewer wrote it (the count line taken out), how many findings, how many of
 	// them blocking (P0, P1); Error why it failed or was cancelled.
 	Findings string `json:"findings,omitempty"`
@@ -140,7 +145,7 @@ func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, r
 	if a := t.Supervision.AutoReview; a != nil && (a.Work == key || a.State == autoRunning) {
 		return true, ""
 	}
-	c, skip := s.autoReviewTarget(ctx, t)
+	c, targetDir, skip := s.autoReviewTarget(ctx, t)
 	if skip != "" {
 		return false, skip
 	}
@@ -148,7 +153,7 @@ func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, r
 		s.cleanAutoReview(ctx, *prev) // the run it replaces on the ledger: its leftovers go first
 	}
 	run := AutoReview{ID: "rv_" + randomHex(6), State: autoRunning, Work: key, Judged: clip(oneLine(reason), 300),
-		MachineID: c.MachineID, Cwd: c.Worktree, StartedAt: time.Now().UTC(), workerSessionID: c.SessionID}
+		MachineID: c.MachineID, Cwd: targetDir, StartedAt: time.Now().UTC(), workerSessionID: c.SessionID}
 	began, taken := false, false
 	_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		if cur.Supervision.state(cur) == reviewParked {
@@ -183,22 +188,55 @@ func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, r
 
 // runAutoReview gets run's change, its copy and its reviewer; what fails on the way fails the run.
 func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoReview) {
-	t, ok := s.readyAutoReview(ctx, todoID, run)
+	t, worker, list, ok := s.readyAutoReviewState(ctx, todoID, run)
 	if !ok {
 		return
 	}
+	key := s.taskDirKey(ctx, run.MachineID)
+	repoRoot := run.Cwd
+	var otherRepos []string
 	rev, scope, err := s.reviewChange(ctx, run.MachineID, run.Cwd)
 	if err != nil {
-		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoDiff + err.Error()})
-		return
-	}
-	if len(rev.Files) == 0 && !rev.Truncated {
-		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoChange})
-		return
-	}
-	if proto.NodeKey(rev.Root) != proto.NodeKey(run.Cwd) {
-		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMoved})
-		return
+		if !isNotGitRepoErr(err) {
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoDiff + err.Error()})
+			return
+		}
+		resolved, derr := s.resolveAutoReviewRepo(ctx, t, run, worker, list)
+		if derr != nil {
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoDiff + derr.Error()})
+			return
+		}
+		switch {
+		case resolved.noRepo:
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{skipped: true})
+			return
+		case resolved.noChange:
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoChange})
+			return
+		case resolved.mainCheckout:
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMain})
+			return
+		case resolved.unverified:
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewUnknown})
+			return
+		case resolved.occupied:
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewShared})
+			return
+		}
+		rev, scope, repoRoot, otherRepos = resolved.rev, resolved.scope, resolved.root, resolved.otherRepos
+		if key(repoRoot) != key(run.Cwd) {
+			run.RepoRoot = repoRoot
+		}
+		run.OtherRepos = otherRepos
+	} else {
+		if len(rev.Files) == 0 && !rev.Truncated {
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoChange})
+			return
+		}
+		if key(rev.Root) != key(run.Cwd) {
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMoved})
+			return
+		}
 	}
 	if _, ok := s.readyAutoReview(ctx, todoID, run); !ok {
 		return
@@ -207,19 +245,27 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 
 	var snap proto.WorktreeSnapshot
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	err = s.call(qctx, run.MachineID, "worktree.snapshot", map[string]any{"cwd": run.Cwd, "name_hint": t.Title}, &snap)
+	err = s.call(qctx, run.MachineID, "worktree.snapshot", map[string]any{"cwd": repoRoot, "name_hint": t.Title}, &snap)
 	cancel()
 	if err != nil || snap.Path == "" {
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoCopy + errText(err)})
 		return
 	}
-	if proto.NodeKey(snap.Root) != proto.NodeKey(run.Cwd) {
+	if key(snap.Root) != key(repoRoot) {
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMoved})
 		run.State, run.Worktree = autoFailed, snap.Path
 		s.cleanAutoReview(ctx, run)
 		return
 	}
-	if !s.updateAutoReview(ctx, todoID, run.ID, func(a *AutoReview) { a.Worktree = snap.Path }) {
+	if !s.updateAutoReview(ctx, todoID, run.ID, func(a *AutoReview) {
+		a.Worktree = snap.Path
+		if run.RepoRoot != "" {
+			a.RepoRoot = run.RepoRoot
+		}
+		if len(otherRepos) > 0 {
+			a.OtherRepos = append([]string(nil), otherRepos...)
+		}
+	}) {
 		run.State, run.Worktree = autoCancelled, snap.Path
 		s.cleanAutoReview(ctx, run) // ended meanwhile
 		return
@@ -277,16 +323,22 @@ func (s *Service) runningAutoReview(todoID, id string) (Todo, bool) {
 
 // Each node call may outlive the evidence used to authorize it.
 func (s *Service) readyAutoReview(ctx context.Context, todoID string, run AutoReview) (Todo, bool) {
+	t, _, _, ok := s.readyAutoReviewState(ctx, todoID, run)
+	return t, ok
+}
+
+func (s *Service) readyAutoReviewState(ctx context.Context, todoID string, run AutoReview) (Todo, proto.Session, []proto.Session, bool) {
 	t, ok := s.runningAutoReview(todoID, run.ID)
 	if !ok || t.DoneAt != nil {
-		return Todo{}, false
+		return Todo{}, proto.Session{}, nil, false
 	}
-	if _, skip := s.autoReviewSource(ctx, t, run); skip != "" {
+	worker, list, skip := s.autoReviewSource(ctx, t, run)
+	if skip != "" {
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: skip})
-		return Todo{}, false
+		return Todo{}, proto.Session{}, nil, false
 	}
 	t, ok = s.runningAutoReview(todoID, run.ID)
-	return t, ok && t.DoneAt == nil
+	return t, worker, list, ok && t.DoneAt == nil
 }
 
 func errText(err error) string {
@@ -344,7 +396,11 @@ func (s *Service) linkReviewer(ctx context.Context, todoID, mid, sid, cwd, agent
 // reviewChange is the change at cwd: the branch against the default branch, uncommitted when there is no base to
 // compare with; and the one line naming what it is compared with.
 func (s *Service) reviewChange(ctx context.Context, machine, cwd string) (*proto.GitReview, string, error) {
-	qctx, cancel := context.WithTimeout(ctx, reviewGitTimeout)
+	return s.reviewChangeWithTimeout(ctx, machine, cwd, reviewGitTimeout)
+}
+
+func (s *Service) reviewChangeWithTimeout(ctx context.Context, machine, cwd string, timeout time.Duration) (*proto.GitReview, string, error) {
+	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var out proto.GitReview
 	call := func(scope string) error {
@@ -486,10 +542,11 @@ func parseReviewFindings(text string) (findings string, count, blocking int, ok 
 
 // ---- ending ----
 
-// reviewEnd is how a run ends: the reviewer's reply, or why it failed or was cancelled.
+// reviewEnd is how a run ends: the reviewer's reply, a clean skip for non-code work, or why it failed or was cancelled.
 type reviewEnd struct {
 	reply             string
 	failed, cancelled string
+	skipped           bool
 }
 
 // endAutoReview ends run id of todo id as e says, once (see above), and does what follows: the rework goes to the
@@ -506,9 +563,9 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 	var beforeRework Supervision
 	rework, pending := false, false
 	reworkCap := s.maxReworkRounds(ctx)
-	if marked && blocking > 0 && e.failed == "" && e.cancelled == "" && cur.DoneAt == nil &&
+	if marked && blocking > 0 && !e.skipped && e.failed == "" && e.cancelled == "" && cur.DoneAt == nil &&
 		cur.Supervision.stalledReworkRounds() < reworkCap && cur.Supervision.Round < maxTotalReworkRounds {
-		worker, reworkSkip = s.autoReviewSource(ctx, cur, *cur.Supervision.AutoReview)
+		worker, _, reworkSkip = s.autoReviewSource(ctx, cur, *cur.Supervision.AutoReview)
 	}
 	v, changed, err := s.updateSupervisionGuarded(ctx, todoID, func(current Todo) bool {
 		cur = current
@@ -523,6 +580,8 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		switch {
 		case e.cancelled != "":
 			a.State, a.Error = autoCancelled, e.cancelled
+		case e.skipped:
+			a.State, a.Error = autoSkipped, ""
 		case e.failed != "":
 			a.State, a.Error = autoFailed, e.failed
 		default:
@@ -533,6 +592,8 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 			}
 			if !marked {
 				a.State, a.Error = autoFailed, whyNoMarker
+			} else if len(a.OtherRepos) > 0 {
+				a.Findings = appendOtherReposNote(a.Findings, a.OtherRepos)
 			}
 		}
 		st := v.state(cur)
@@ -607,7 +668,7 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 		if !ok || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
 			return db.ErrTodoSupervisionChanged
 		}
-		_, skip = s.autoReviewSource(ctx, current, run)
+		_, _, skip = s.autoReviewSource(ctx, current, run)
 		current, ok = s.todoNow(t.ID)
 		if !ok || current.DoneAt != nil || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
 			skip = ""

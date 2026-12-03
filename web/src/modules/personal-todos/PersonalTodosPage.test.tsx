@@ -10,6 +10,7 @@ import { machineID, sessionID } from "../../lib/ids-wire";
 import { chooseManager, MANAGER_HEADER } from "../../lib/manager-choice";
 import { href } from "../../lib/router";
 import { reset as resetStore } from "../../lib/store";
+import { Toasts } from "../../ui/atoms";
 import {
   delegatedTaskRoute,
   parseRemindersImportInput,
@@ -21,6 +22,7 @@ import {
 import { personalTodoHandOffs, resetPersonalTodoHandoffsForTests } from "./handoff";
 import { personalTodos } from "./module";
 import { PersonalTodosPage } from "./PersonalTodosPage";
+import { runeCount, validateSectionName } from "./sections";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1211,5 +1213,396 @@ describe("PersonalTodosPage", () => {
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-remind-clear"]')!.click());
     await settle();
     expect(patches.at(-1)).toEqual({ remind_at: null });
+  });
+
+  it("switches smoothly across List | Board | Calendar views, persists preference, and groups list items by section with inline quick-add", async () => {
+    const store: PersonalTodo[] = [
+      makeItem({ id: "todo_def", title: "Buy coffee" }),
+      makeItem({ id: "todo_trv", title: "Book flights", section: "Travel" }),
+    ];
+    const posts: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: store });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        posts.push(body);
+        const created = makeItem({
+          id: `todo_new_${posts.length}`,
+          title: String(body.title ?? ""),
+          section: typeof body.section === "string" ? body.section : undefined,
+        });
+        store.unshift(created);
+        return Response.json({ item: created }, { status: 201 });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/calendar") {
+        return Response.json({ time_zone: "UTC", entries: [] });
+      }
+      return Response.json({});
+    });
+
+    act(() => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+
+    // Top bar has List | Board | Calendar
+    const viewGroup = host.querySelector<HTMLElement>(`header [role="radiogroup"][aria-label="${t("personal-todos.view_mode")}"]`)!;
+    const viewButtons = [...viewGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(viewButtons.map((b) => b.textContent)).toEqual([
+      t("personal-todos.view_list"),
+      t("personal-todos.view_board"),
+      t("personal-todos.view_calendar"),
+    ]);
+
+    // List view groups items by Default + Travel when custom sections exist, and supports per-section inline Enter create
+    const listSections = [...host.querySelectorAll<HTMLElement>('[data-testid="personal-todos-list-section"]')];
+    expect(listSections.map((el) => el.getAttribute("data-section"))).toEqual(["", "Travel"]);
+
+    const travelAddBtn = host.querySelector<HTMLButtonElement>('[data-testid="list-section-add-btn"][data-section="Travel"]')!;
+    act(() => travelAddBtn.click());
+    await settle();
+    const travelInput = host.querySelector<HTMLInputElement>('[data-testid="list-section-add-input"][data-section="Travel"]')!;
+    act(() => {
+      setControlValue(travelInput, "Pack adapter");
+      travelInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(posts).toEqual([{ title: "Pack adapter", section: "Travel" }]);
+    expect(host.textContent).toContain("Pack adapter");
+
+    // Switch to Board -> renders board with Default first, then Travel
+    act(() => viewButtons[1]!.click());
+    await settle();
+    expect(host.querySelector('[data-testid="personal-todos-board"]')).not.toBeNull();
+    const cols = [...host.querySelectorAll<HTMLElement>('[data-testid="personal-todo-board-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-section"))).toEqual(["", "Travel"]);
+
+    // Switch to Calendar -> renders calendar
+    act(() => viewButtons[2]!.click());
+    await settle();
+    expect(host.querySelector('[data-testid="personal-calendar"]')).not.toBeNull();
+
+    // Switch back to Board and remount with empty path -> restores saved Board preference
+    act(() => viewButtons[1]!.click());
+    await settle();
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+    expect(host.querySelector('[data-testid="personal-todos-board"]')).not.toBeNull();
+  });
+
+  it("supports creating, validating (empty/duplicate/64 runes), renaming (with failure rollback), and deleting empty sections on the Board", async () => {
+    const store: PersonalTodo[] = [
+      makeItem({ id: "todo_b1", title: "Buy sunscreen", section: "Trip" }),
+      makeItem({ id: "todo_b2", title: "Reserve car", section: "Trip" }),
+    ];
+    let failRename = false;
+    const patches: Array<{ id: string; body: Record<string, unknown> }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: store });
+      }
+      if (url.pathname.startsWith("/api/v1/modules/personal-todos/items/") && method === "PATCH") {
+        const id = url.pathname.split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push({ id, body });
+        if (failRename) return new Response("Server unavailable", { status: 500 });
+        const idx = store.findIndex((x) => x.id === id);
+        if (idx >= 0) {
+          store[idx] = { ...store[idx]!, section: typeof body.section === "string" ? body.section || undefined : store[idx]!.section };
+          return Response.json({ item: store[idx] });
+        }
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    // Pure rune-count & validation unit checks (emoji counts as 1 rune, 65 fails)
+    expect(runeCount("🚀".repeat(64))).toBe(64);
+    expect(validateSectionName("🚀".repeat(64), []).ok).toBe(true);
+    expect(validateSectionName("🚀".repeat(65), [])).toEqual({ ok: false, error: "too_long" });
+
+    act(() => root.render(<PersonalTodosPage path={["board"]} />));
+    await settle();
+
+    // 1. Open "+ New section", test empty, duplicate, and >64 rune validation, then create "Errands"
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="board-new-section-btn"]')!.click());
+    await settle();
+    const newSecInput = host.querySelector<HTMLInputElement>('[data-testid="board-new-section-input"]')!;
+
+    // Empty rejected
+    act(() => newSecInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await settle();
+    expect(host.querySelector('[data-testid="board-new-section-error"]')?.textContent).toContain(t("personal-todos.section_error_empty"));
+
+    // Duplicate "Trip" rejected
+    act(() => {
+      setControlValue(newSecInput, "Trip");
+      newSecInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(host.querySelector('[data-testid="board-new-section-error"]')?.textContent).toContain(t("personal-todos.section_error_duplicate"));
+
+    // Over 64 runes rejected
+    act(() => {
+      setControlValue(newSecInput, "x".repeat(65));
+      newSecInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(host.querySelector('[data-testid="board-new-section-error"]')?.textContent).toContain("64");
+
+    // Valid name "Errands" creates new empty column
+    act(() => {
+      setControlValue(newSecInput, "Errands");
+      newSecInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    const colSections = () =>
+      [...host.querySelectorAll<HTMLElement>('[data-testid="personal-todo-board-column"]')].map((c) => c.getAttribute("data-section"));
+    expect(colSections()).toEqual(["", "Trip", "Errands"]);
+
+    // 2. Delete empty section "Errands" via column menu; non-empty "Trip" does NOT show remove
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="board-section-menu-btn"][data-section="Trip"]')!.click());
+    await settle();
+    expect([...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].some((b) => b.textContent?.includes(t("personal-todos.section_delete_empty")))).toBe(false);
+    // Close menu via Escape
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await settle();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="board-section-menu-btn"][data-section="Errands"]')!.click());
+    await settle();
+    const delEmpty = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((b) =>
+      b.textContent?.includes(t("personal-todos.section_delete_empty")),
+    )!;
+    act(() => delEmpty.click());
+    await settle();
+    expect(colSections()).toEqual(["", "Trip"]);
+
+    // 3. Rename "Trip" -> "Holiday" concurrently updates both items
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="board-section-title-btn"][data-section="Trip"]')!.click());
+    await settle();
+    const renameInput = host.querySelector<HTMLInputElement>('[data-testid="board-section-rename-input"]')!;
+    act(() => {
+      setControlValue(renameInput, "Holiday");
+      renameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(colSections()).toEqual(["", "Holiday"]);
+    expect(patches).toEqual([
+      { id: "todo_b1", body: { section: "Holiday" } },
+      { id: "todo_b2", body: { section: "Holiday" } },
+    ]);
+
+    // 4. Failing rename rolls back section name and items cleanly
+    failRename = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="board-section-title-btn"][data-section="Holiday"]')!.click());
+    await settle();
+    const renameInput2 = host.querySelector<HTMLInputElement>('[data-testid="board-section-rename-input"]')!;
+    act(() => {
+      setControlValue(renameInput2, "BrokenName");
+      renameInput2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(colSections()).toEqual(["", "Holiday"]);
+    expect(host.querySelectorAll('[data-testid="personal-todo-board-column"][data-section="Holiday"] [data-testid="personal-todo-board-card"]')).toHaveLength(2);
+  });
+
+  it("moves cards across columns via drag-and-drop and accessible menu, rolls back on error, shows latest handoff, and opens drawer without unmounting board", async () => {
+    const store: PersonalTodo[] = [
+      makeItem({
+        id: "todo_m1",
+        title: "Prepare slides",
+        section: "Work",
+        priority: "high",
+        checklist: [
+          { id: "c1", title: "Outline", done: true },
+          { id: "c2", title: "Charts", done: false },
+        ],
+        linked_tasks: [{ id: "task_99", title: "Review deck", phase: "working" }],
+        handoffs: [
+          { machine_id: "m1", session_id: "main-1", kind: "main", at: "2026-12-03T08:00:00Z" },
+          { machine_id: "m1", session_id: "agent-1", kind: "agent", title: "Slide helper", at: "2026-12-03T11:00:00Z" },
+        ],
+      }),
+      makeItem({ id: "todo_m2", title: "Water fern", section: "Home" }),
+    ];
+    let failMove = false;
+    const patches: Array<{ id: string; body: Record<string, unknown> }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: store });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_m1/handoff" && method === "GET") {
+        return Response.json(makeOffers());
+      }
+      if (url.pathname.startsWith("/api/v1/modules/personal-todos/items/") && method === "PATCH") {
+        const id = url.pathname.split("/").pop()!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patches.push({ id, body });
+        if (failMove) return new Response("Patch failed", { status: 500 });
+        const idx = store.findIndex((x) => x.id === id);
+        if (idx >= 0) {
+          store[idx] = { ...store[idx]!, section: typeof body.section === "string" ? body.section || undefined : store[idx]!.section };
+          return Response.json({ item: store[idx] });
+        }
+      }
+      return Response.json({});
+    });
+
+    act(() => root.render(<PersonalTodosPage path={["board"]} />));
+    await settle();
+
+    // Card shows checklist progress 1/2, linked task, and latest handoff (Slide helper +1)
+    const card1 = host.querySelector<HTMLElement>('[data-testid="personal-todo-board-card"][data-item-id="todo_m1"]')!;
+    expect(card1.querySelector('[data-testid="board-card-checklist-badge"]')?.textContent).toContain("1/2");
+    expect(card1.querySelector('[data-testid="board-card-linked-task"]')?.textContent).toContain("Review deck");
+    expect(card1.querySelector('[data-testid="board-card-handoff-badge"]')?.textContent).toContain("Slide helper");
+    expect(card1.querySelector('[data-testid="board-card-handoff-badge"]')?.textContent).toContain("+1");
+
+    // 1. Click card -> opens PersonalTodoDrawer side-by-side without unmounting board
+    act(() => card1.click());
+    await settle();
+    expect(host.querySelector('[data-testid="personal-todos-board"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="personal-todo-drawer"]')).not.toBeNull();
+    expect(card1.getAttribute("data-selected")).toBe("true");
+    act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("personal-todos.drawer_close")}"]`)!.click());
+    await settle();
+
+    // 2. Drag todo_m1 from "Work" to Default ("") -> sends PATCH { section: "" }
+    const defaultCol = host.querySelector<HTMLElement>('[data-testid="personal-todo-board-column"][data-section=""]')!;
+    act(() => {
+      card1.dispatchEvent(new Event("dragstart", { bubbles: true }));
+      defaultCol.dispatchEvent(new Event("dragover", { bubbles: true, cancelable: true }));
+      defaultCol.dispatchEvent(new Event("drop", { bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(patches.at(-1)).toEqual({ id: "todo_m1", body: { section: "" } });
+    expect(defaultCol.querySelector('[data-item-id="todo_m1"]')).not.toBeNull();
+
+    // 3. Accessible menu "Move to section" -> move todo_m1 to "Home"
+    act(() => defaultCol.querySelector<HTMLButtonElement>('[data-item-id="todo_m1"] [data-testid="board-card-menu-btn"]')!.click());
+    await settle();
+    const homeChoice = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((b) =>
+      b.textContent?.includes("Home"),
+    )!;
+    act(() => homeChoice.click());
+    await settle();
+    expect(patches.at(-1)).toEqual({ id: "todo_m1", body: { section: "Home" } });
+    const homeCol = host.querySelector<HTMLElement>('[data-testid="personal-todo-board-column"][data-section="Home"]')!;
+    expect(homeCol.querySelector('[data-item-id="todo_m1"]')).not.toBeNull();
+
+    // 4. Failed drag rolls card back to "Home"
+    failMove = true;
+    const movedCard1 = homeCol.querySelector<HTMLElement>('[data-item-id="todo_m1"]')!;
+    const workCol = host.querySelector<HTMLElement>('[data-testid="personal-todo-board-column"][data-section="Work"]')!;
+    act(() => {
+      movedCard1.dispatchEvent(new Event("dragstart", { bubbles: true }));
+      workCol.dispatchEvent(new Event("drop", { bubbles: true, cancelable: true }));
+    });
+    await settle();
+    expect(homeCol.querySelector('[data-item-id="todo_m1"]')).not.toBeNull();
+    expect(workCol.querySelector('[data-item-id="todo_m1"]')).toBeNull();
+  });
+
+  it("supports continuous Enter quick-create in board columns, guards IME composition, and opens drawer from the created toast", async () => {
+    const store: PersonalTodo[] = [
+      makeItem({ id: "todo_seed", title: "Existing item", section: "Inbox" }),
+    ];
+    const posts: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        return Response.json({ items: store });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        posts.push(body);
+        const created = makeItem({
+          id: `todo_qc_${posts.length}`,
+          title: String(body.title ?? ""),
+          section: typeof body.section === "string" ? body.section : undefined,
+        });
+        store.unshift(created);
+        return Response.json({ item: created }, { status: 201 });
+      }
+      if (url.pathname.endsWith("/handoff") && method === "GET") {
+        return Response.json(makeOffers());
+      }
+      return Response.json({});
+    });
+
+    act(() =>
+      root.render(
+        <>
+          <PersonalTodosPage path={["board"]} />
+          <Toasts />
+        </>,
+      ),
+    );
+    await settle();
+
+    // Open inline quick-add in "Inbox" column
+    const addBtn = host.querySelector<HTMLButtonElement>('[data-testid="board-col-add-btn"][data-section="Inbox"]')!;
+    act(() => addBtn.click());
+    await settle();
+    const input = host.querySelector<HTMLInputElement>('[data-testid="board-col-add-input"][data-section="Inbox"]')!;
+
+    // IME composition Enter is ignored (must not submit)
+    act(() => {
+      setControlValue(input, "ni hao");
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }));
+    });
+    await settle();
+    expect(posts).toHaveLength(0);
+    expect(input.value).toBe("ni hao");
+
+    // Real Enter submits first item into "Inbox", clears input, keeps box open for consecutive entry
+    act(() => {
+      setControlValue(input, "First quick item");
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(posts).toEqual([{ title: "First quick item", section: "Inbox" }]);
+    expect(input.value).toBe("");
+    expect(host.querySelector('[data-testid="board-col-add-input"][data-section="Inbox"]')).not.toBeNull();
+
+    // Immediate second Enter submits another item into the same column
+    act(() => {
+      setControlValue(input, "Second quick item");
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(posts).toEqual([
+      { title: "First quick item", section: "Inbox" },
+      { title: "Second quick item", section: "Inbox" },
+    ]);
+    const inboxCol = host.querySelector<HTMLElement>('[data-testid="personal-todo-board-column"][data-section="Inbox"]')!;
+    expect(inboxCol.textContent).toContain("First quick item");
+    expect(inboxCol.textContent).toContain("Second quick item");
+
+    // Click "View details" action on the latest created toast -> opens drawer for Second quick item
+    const viewDetailsButtons = [...document.querySelectorAll<HTMLButtonElement>("button")].filter(
+      (b) => b.textContent === t("personal-todos.board_view_details"),
+    );
+    expect(viewDetailsButtons.length).toBeGreaterThanOrEqual(2);
+    act(() => viewDetailsButtons.at(-1)!.click());
+    await settle();
+    expect(host.querySelector('[data-testid="personal-todo-drawer"]')?.getAttribute("data-item-id")).toBe("todo_qc_2");
+
+    // Escape closes inline quick-add cleanly
+    act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await settle();
+    expect(host.querySelector('[data-testid="board-col-add-input"][data-section="Inbox"]')).toBeNull();
   });
 });

@@ -528,9 +528,18 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if rs.LegacyBackground == nil {
 		rs.LegacyBackground = map[string]bool{}
 	}
-	if rs.SupervisePending == nil {
-		rs.SupervisePending = map[string]superviseSignal{}
+	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
+	// unrelated error cannot join a retractable condition; the existing dedup fingerprint stays unchanged.
+	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
+	for id, g := range rs.SupervisePending {
+		if g.Kind == sigReport && (g.DeliveryAssociationPR != "" || strings.HasPrefix(g.Key, "missing-delivery-pr:")) {
+			id = g.id()
+		}
+		if previous, found := pending[id]; !found || g.At.After(previous.At) {
+			pending[id] = g
+		}
 	}
+	rs.SupervisePending = pending
 	for to, q := range rs.Queue {
 		for i := range q {
 			if q[i].Continuation && q[i].OnceID == "" {
@@ -1582,6 +1591,15 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			// reported blocked (#4332): ask the task once more right before it would interrupt. A node that cannot
 			// be reached is not an answer, so its notice stays queued for a later drain.
 			stale, keep := msg.Withdrawn || s.chatReplyStale(ctx, msg), false
+			if !stale && msg.Tool == noticeTool && msg.Signals != "" {
+				// A resolved association retires its notice even when a previous send is in doubt.
+				// Unresolved notices retain their normal reconciliation and retry identity.
+				if signals, valid := decodeDigestSignals(msg.Signals); valid && len(signals) == 1 && signals[0].DeliveryAssociationPR != "" {
+					if task, found, err := s.todo(ctx, signals[0].Todo); err == nil && found {
+						stale = s.deliveryAssociationResolved(ctx, task, signals[0].DeliveryAssociationPR)
+					}
+				}
+			}
 			if !stale && msg.standalonePermission() {
 				// A restored card gets a fresh route. An old wake must leave before its
 				// transcript lookup can delay the current wake behind it.

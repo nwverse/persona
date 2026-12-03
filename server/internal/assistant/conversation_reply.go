@@ -8,11 +8,8 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const (
@@ -34,7 +31,7 @@ type replyBlock struct {
 }
 
 // conversationReplyQuestion extracts complete question blocks only when the reply
-// directly waits on the user's decision. Relays, status reports, declarative summaries,
+// directly waits on the user's decision for optional assistant guidance. Relays, status reports, declarative summaries,
 // standalone headings, self-directed plans, and bare truncated list headers are ignored.
 func conversationReplyQuestion(reply string) string {
 	blocks := parseReplyBlocks(reply)
@@ -117,7 +114,7 @@ func parseReplyBlocks(reply string) []replyBlock {
 			flush(true)
 			continue
 		}
-		if strings.HasPrefix(trimmed, ">") || isMarkdownHeading(trimmed) || isHorizontalRule(trimmed) || isMarkdownTableRow(trimmed) {
+		if strings.HasPrefix(trimmed, ">") || strings.HasPrefix(trimmed, "#") || isStandaloneEmphasisHeading(trimmed) || isMarkdownHeading(trimmed) || isHorizontalRule(trimmed) || isMarkdownTableRow(trimmed) {
 			flush(false)
 			continue
 		}
@@ -447,29 +444,9 @@ func clipFallbackLines(text string, maxRunes int) string {
 	return cut + "…"
 }
 
-func conversationReplySource(c proto.Session) string {
-	if title := strings.TrimSpace(transcript.Title(c.Title)); title != "" && title != "Claude Code" && title != "." {
-		return title
-	}
-	if c.Assistant {
-		return "Persona"
-	}
-	if label := strings.TrimSpace(agentLabel(c)); label != "" && label != "." {
-		return label
-	}
-	return "Persona"
-}
-
-func conversationReplyHeader(lang i18n.Lang, source string) string {
-	if source != "" {
-		return workT(lang, "conversation_reply_from", i18n.Args{"source": source})
-	}
-	return workT(lang, "conversation_reply")
-}
-
 // decisionCardInTurn checks successful tool results across canonical, legacy, and
 // single-underscore MCP tool names as well as native question tools. A rejected tool
-// call cannot make an otherwise invisible question safe.
+// call still leaves optional guidance useful.
 func decisionCardInTurn(items []proto.Item) bool {
 	calls := map[string]bool{}
 	for _, it := range items {
@@ -521,66 +498,42 @@ func taskReviewInputNeedsUser(raw json.RawMessage) bool {
 		strings.Contains(s, `\"verdict\": \"`+reviewNeedsUser+`\"`)
 }
 
-// conversationReplySettled uses the completed transcript, then rechecks the turn
-// under the work generation lock so a late read cannot resurrect a replied ask.
+// conversationReplySettled remembers optional guidance only. It never creates
+// work, interactions, notifications, or a turn-completion requirement.
 func (s *Service) conversationReplySettled(ctx context.Context, machine, sid string) {
 	c, ok := s.session(ctx, machine, sid)
 	if !ok || !c.Assistant || c.Archived || c.Starting || c.TurnError != "" ||
-		c.Status != proto.StatusDone && c.Status != proto.StatusIdle || !s.loadWork(ctx) {
+		c.Status != proto.StatusDone && c.Status != proto.StatusIdle {
 		return
 	}
-	k := [2]string{machine, sid}
 	s.work.mu.Lock()
 	s.work.init()
-	generation := s.work.generation[k]
-	old := s.work.entries[k]
-	done := old != nil && sameTurn(c, old.TurnAt) && old.Work.By == conversationReplyBy
-	formalInTurn := s.hasFormalAskLocked(machine, sid, c)
+	formal := s.hasFormalAskLocked(machine, sid, c)
 	s.work.mu.Unlock()
-	if done || formalInTurn || s.hasActiveFormalQuestion(machine, sid) {
+	if formal || s.hasActiveFormalQuestion(machine, sid) {
+		s.conversationReplies.Delete([2]string{machine, sid})
 		return
 	}
 	_, reply, items, err := s.lastTurnRead(ctx, machine, sid)
-	if err != nil || reply == "" || decisionCardInTurn(items) {
-		return
-	}
-	question := conversationReplyQuestion(reply)
-	if question == "" {
+	if err != nil {
 		return
 	}
 	now, ok := s.session(ctx, machine, sid)
-	if !ok || now.Starting || now.Status != proto.StatusDone && now.Status != proto.StatusIdle || !sameTurn(now, c.UpdatedAt) || now.PendingInteractions > 0 || len(now.Queued) > 0 {
+	if !ok || now.Starting || now.Status != proto.StatusDone && now.Status != proto.StatusIdle || !sameTurn(now, c.UpdatedAt) {
 		return
 	}
-	if s.hasActiveFormalQuestion(machine, sid) {
+	key := [2]string{machine, sid}
+	if conversationReplyQuestion(reply) == "" || decisionCardInTurn(items) {
+		s.conversationReplies.Delete(key)
 		return
 	}
-	lang := s.lang(ctx)
-	source := conversationReplySource(c)
-	w := proto.WorkState{
-		Phase: proto.WorkBlocked, On: proto.WaitUser, By: conversationReplyBy,
-		TurnAt: c.UpdatedAt, At: time.Now().UTC(), Line: workT(lang, "conversation_reply"),
-		Questions: []proto.Question{{
-			Header:   conversationReplyHeader(lang, source),
-			Question: workT(lang, "conversation_reply_question", i18n.Args{"question": question}),
-		}},
-	}
-	ix := workCard(machine, c, w, workCardPrefix+randomHex(6))
-	w.InteractionID = ix.ID
-	e := db.SessionWork{MachineID: machine, SessionID: sid, TurnAt: c.UpdatedAt, Work: w, InteractionID: ix.ID, UpdatedAt: w.At}
 	s.work.mu.Lock()
-	if s.work.generation[k] != generation || s.hasFormalAskLocked(machine, sid, c) {
-		s.work.mu.Unlock()
+	defer s.work.mu.Unlock()
+	if s.hasFormalAskLocked(machine, sid, now) {
+		s.conversationReplies.Delete(key)
 		return
 	}
-	if current := s.work.entries[k]; current != nil && (current.InteractionID != "" || current.TurnAt.After(e.TurnAt) || current.Work.By == conversationReplyBy && sameTurn(c, current.TurnAt)) {
-		s.work.mu.Unlock()
-		return
-	}
-	s.work.entries[k], s.work.cards[ix.ID] = &e, ix
-	s.work.mu.Unlock()
-	s.saveWork(e)
-	s.publishSoon()
+	s.conversationReplies.Store(key, time.Now())
 }
 
 func (s *Service) hasFormalAskLocked(machine, sid string, c proto.Session) bool {
@@ -635,10 +588,9 @@ func (s *Service) hasActiveFormalQuestion(machine, sid string) bool {
 	return false
 }
 
-// noteFormalAsk withdraws any prior prose fallback and records that the current turn
-// already issued a formal ask_user or task_review needs_user card so after-settle
-// fallback detection will not create a duplicate card for the same turn.
-func (s *Service) noteFormalAsk(ctx context.Context, machine, sid string) {
+// noteFormalAsk records successful manager-side question delivery even when
+// transcript tool results are absent, and clears only optional prose guidance.
+func (s *Service) noteFormalAsk(_ context.Context, machine, sid string) {
 	if sid == "" {
 		return
 	}
@@ -650,60 +602,12 @@ func (s *Service) noteFormalAsk(ctx context.Context, machine, sid string) {
 		s.work.formalAsk[[2]string{"", sid}] = formalAskEntry{at: now}
 	}
 	s.work.mu.Unlock()
-	s.clearConversationReplyKeepFormal(ctx, machine, sid)
-}
-
-// clearConversationReply is only a withdrawal of the inferred fallback. It never
-// records an answer or authorizes the operation described in the conversation.
-// Called when the user speaks in the conversation, so it also resets the turn's
-// formal-ask suppression marker for the upcoming turn.
-func (s *Service) clearConversationReply(ctx context.Context, machine, sid string) {
-	s.work.mu.Lock()
-	s.work.init()
-	if machine != "" {
-		delete(s.work.formalAsk, [2]string{machine, sid})
-	}
-	delete(s.work.formalAsk, [2]string{"", sid})
-	for k := range s.work.formalAsk {
-		if k[1] == sid && (machine == "" || k[0] == machine) {
-			delete(s.work.formalAsk, k)
+	s.conversationReplies.Range(func(key, _ any) bool {
+		if k := key.([2]string); k[1] == sid && (machine == "" || k[0] == machine) {
+			s.conversationReplies.Delete(key)
 		}
-	}
-	s.work.mu.Unlock()
-	s.clearConversationReplyKeepFormal(ctx, machine, sid)
-}
-
-func (s *Service) clearConversationReplyKeepFormal(ctx context.Context, machine, sid string) {
-	if !s.loadWork(ctx) {
-		return
-	}
-	var changed []db.SessionWork
-	s.work.mu.Lock()
-	s.work.init()
-	if machine != "" {
-		s.work.generation[[2]string{machine, sid}]++
-	}
-	for k, current := range s.work.entries {
-		if k[1] != sid || machine != "" && k[0] != machine {
-			continue
-		}
-		s.work.generation[k]++ // invalidate a transcript read already in flight
-		if current.Work.By != conversationReplyBy || current.InteractionID == "" {
-			continue
-		}
-		delete(s.work.cards, current.InteractionID)
-		current.InteractionID, current.Work.InteractionID = "", ""
-		current.Work.Deferred = true
-		current.UpdatedAt = time.Now().UTC()
-		changed = append(changed, *current)
-	}
-	s.work.mu.Unlock()
-	for _, e := range changed {
-		s.saveWork(e)
-	}
-	if len(changed) > 0 {
-		s.publishSoon()
-	}
+		return true
+	})
 }
 
 // conversationReplyUnquoted drops examples while retaining an offer outside the
@@ -738,9 +642,16 @@ func conversationReplyUnquoted(line string) string {
 	return out.String()
 }
 
+// Guidance is transient: losing it on restart is harmless, unlike restoring an
+// inferred user obligation. A later settled reply replaces or clears it.
 func (s *Service) conversationReplyReminder(machine, sid, language string) string {
-	e, ok := s.workEntry([2]string{machine, sid})
-	if !ok || e.Work.By != conversationReplyBy || e.InteractionID == "" || e.Work.Deferred {
+	key := [2]string{machine, sid}
+	at, ok := s.conversationReplies.Load(key)
+	if !ok {
+		return ""
+	}
+	if time.Since(at.(time.Time)) > workCardTTL {
+		s.conversationReplies.Delete(key)
 		return ""
 	}
 	return prompts.RenderConversationReplyReminder(language)

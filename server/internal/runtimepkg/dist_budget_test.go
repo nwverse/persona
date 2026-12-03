@@ -184,7 +184,8 @@ func TestDistBudget(t *testing.T) {
 	// The previous budget had 3 B of headroom, so increase it by 1,641 B.
 	// An explicit switch for the Antigravity Assistant Bash command gate in Full access adds 57 B in the merged
 	// build (388,364 B).
-	const budget = 388_364
+	// Single-use origin_token consumption in Antigravity companion (openSession/runTurn/modes) and inbox-scoped in-flight client_msg_id origin_token refresh with settle-time params release in runtime-sdk add 144 B (388,364 B -> 388,508 B).
+	const budget = 388_508
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
