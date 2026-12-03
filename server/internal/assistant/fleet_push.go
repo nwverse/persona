@@ -648,9 +648,18 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 		p.pushed = true
 	}
 	s.fleet.mu.Unlock()
+	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
+	if level == "" {
+		level = cardPushLevel(ix)
+		if ix.ToolName != cardAskUser {
+			// The owner-turn source is Service ask state, not part of proto.Interaction. Keep such six-class cards P0.
+			if cat := cardCategoryOf(src); cat >= cardCatDirection && cat <= cardCatInPerson {
+				level = assistantwire.LevelP0
+			}
+		}
+	}
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return

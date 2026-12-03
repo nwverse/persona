@@ -209,7 +209,6 @@ type Node struct {
 	watches         map[string]*watch
 	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
 	agyRevisions    *lru[string, agyRevision]
-	agyFullCache    *lru[string, agyFullExport]
 	agyMetas        *lru[string, agyMetaEntry]
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
@@ -272,8 +271,9 @@ type Node struct {
 	hostSig             map[string]*watcherSignals        // change signals of the registered watcher hosts, by host kind (herdrevents.go)
 	cdirs               *claudeDirs                       // Claude Code config directories in use (claudedirs.go)
 	cfiles              claudeFiles                       // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
-	agyParses           *lru[string, *agyParsed]          // agy transcripts as far as agyRead parsed them (agyParse, agypane.go)
-	agyReadLocks        [32]sync.Mutex                    // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
+	agySnapshots        *lru[string, *agyPaneSnapshot]
+	agySnapshotBytes    int64
+	agyReadLocks        [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
 	ttft                turnTTFTTracker
 	toolViews           toolViewTracker
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
@@ -1140,6 +1140,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		TaskInput        bool                          `json:"task_input"`
 		TaskExecution    bool                          `json:"task_execution"`
 		ResumeOnly       bool                          `json:"resume_only"`
+		CompactOrigin    string                        `json:"compact_origin,omitempty"`
 		OnlyRunning      bool                          `json:"only_running"` // assistant.compact: refuse not_running rather than start the process
 		IsMain           bool                          `json:"is_main"`
 		MainCompact      int                           `json:"main_compact_window"` // assistant.send, session.send, assistant.warm: the main or a leader conversation's (model_config.go)
@@ -2494,7 +2495,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return answer, nil
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
-		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning))
+		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
 		return n.assistantHandoff(ctx, p.SessionID)
 	case "assistant.warm":
