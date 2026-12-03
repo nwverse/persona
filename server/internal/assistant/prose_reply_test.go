@@ -1,0 +1,103 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// A card that asks the user only comes from a structured ask: ask_user, an Agent's own question (AskUserQuestion, a
+// terminal dialog), or a permission or approval request. Nothing reads a reply's prose into one (workByModel). These
+// are an assistant conversation the user opened themselves, as a morning briefing is, not the main one.
+
+func proseReplyRig(t *testing.T, reply string) (*Service, *fakeHub) {
+	t.Helper()
+	s, f := workService(t)
+	c := stopped("brief", reply)
+	c.Assistant, c.UpdatedAt = true, time.Now().UTC()
+	f.sessions["box"] = []proto.Session{c}
+	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
+		return map[string]any{"items": []proto.Item{
+			{Role: "user", Kind: proto.KindText, Text: "Prepare the notes for today's meeting."},
+			{Role: "assistant", Kind: proto.KindText, Text: reply},
+		}}, nil
+	})
+	return s, f
+}
+
+func TestAssistantProseReplyNeverAsks(t *testing.T) {
+	for _, reply := range []string{
+		"So whether to resend the list is settled. The point worth raising is whether old marks should refresh on a rerun, or every rerun repeats the work.",
+		"Shall I publish the update?",
+		"Do you want me to push it to beta now? Option A: now. Option B: tomorrow.",
+		"Please confirm which environment to use.",
+		"The update is deployed.",
+	} {
+		t.Run(reply, func(t *testing.T) {
+			s, f := proseReplyRig(t, reply)
+			ctx := context.Background()
+			s.TurnEnded(ctx, SessionRef{MachineID: "box", SessionID: "brief"})
+			time.Sleep(300 * time.Millisecond) // every settled-turn hook has had its chance
+			if cards := s.workCards(); len(cards) != 0 {
+				t.Fatalf("a reply's prose became a card: %+v", cards)
+			}
+			if asks := s.pendingQuestions(); len(asks) != 0 {
+				t.Fatalf("a reply's prose became a question: %+v", asks)
+			}
+			if snap := s.snapshot(ctx); len(snap.Interactions) != 0 {
+				t.Fatalf("a reply's prose reached the snapshot: %+v", snap.Interactions)
+			}
+			if report := s.workReport(ctx); len(report.Sessions) != 0 {
+				t.Fatalf("a reply's prose became pending work: %+v", report.Sessions)
+			}
+			if got := f.pushed(); len(got) != 0 {
+				t.Fatalf("a reply's prose was pushed: %v", got)
+			}
+			if got := f.sentToAgents(); len(got) != 0 {
+				t.Fatalf("a reply's prose woke the conversation: %v", got)
+			}
+			// Nor does the next round's context nudge the assistant to turn its own prose into a card.
+			out := s.contextResult(ctx, ContextParams{MachineID: "box", SessionID: "brief"}, "Live snapshot", "", true)
+			if strings.Contains(out.Text, "ask_user") {
+				t.Fatalf("the next context was told to ask: %s", out.Text)
+			}
+		})
+	}
+}
+
+func TestAssistantStructuredAskStillReachesTheUser(t *testing.T) {
+	s, _ := proseReplyRig(t, "Here is what I found.")
+	ctx := context.Background()
+	if _, err := s.toolAskUser(ctx, "box", "brief", json.RawMessage(`{"questions":[{"question":"Publish the update?"}],"why_owner":"irreversible","wait":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	asks := s.pendingQuestions()
+	if len(asks) != 1 || asks[0].SessionID != "brief" || asks[0].ToolName != "ask_user" {
+		t.Fatalf("ask_user did not reach the user: %+v", asks)
+	}
+	if len(s.workCards()) != 0 {
+		t.Fatal("a structured ask became an inferred card too")
+	}
+}
+
+func TestAgentStructuredQuestionAndPermissionStillReachTheUser(t *testing.T) {
+	s, _ := proseReplyRig(t, "Here is what I found.")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, ix := range []proto.Interaction{
+		{ID: "agent-question", MachineID: "box", SessionID: "brief", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
+			Questions: []proto.Question{{Question: "Which build?", Options: []proto.QuestionOption{{Label: "A"}, {Label: "B"}}}}, ExpiresAt: time.Now().Add(time.Minute)},
+		{ID: "agent-permission", MachineID: "box", SessionID: "brief", Kind: proto.IxPermission, Summary: "Run the deploy script",
+			ExpiresAt: time.Now().Add(time.Minute)},
+	} {
+		go func() { _, _ = s.waitInteraction(ctx, ix) }()
+		waitFor(t, ix.ID, func() bool { _, ok := s.pendingIx(ix.ID); return ok })
+	}
+	if len(s.workCards()) != 0 {
+		t.Fatal("a structured ask became an inferred card too")
+	}
+}

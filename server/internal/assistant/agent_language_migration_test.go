@@ -174,7 +174,7 @@ func TestAgentLanguageJudgeBoundaries(t *testing.T) {
 		out := map[string]any{"phase": "blocked", "on": "user", "line": "Choose", "questions": []map[string]any{{"question": "Invented question?", "header": "Choice", "options": []map[string]string{{"label": "A"}, {"label": "B"}}}}}
 		raw, _ := json.Marshal(out)
 		m = &cannedJSON{answer: string(raw)}
-		w, _, err := judgeTriageWith(context.Background(), m, triageJudgeInput{System: prompts.AgentTriage{Language: lang}, Input: prompts.AgentTriageInput{Language: "wrong", Reply: reply, Answered: []prompts.AgentAnswerItem{{Question: "Original question 原文", Answer: "Original answer 原文"}}}, Reply: reply})
+		w, _, err := judgeTriageWith(context.Background(), m, triageJudgeInput{System: prompts.AgentTriage{Language: lang}, Input: prompts.AgentTriageInput{Language: "wrong", Reply: reply, Answered: []prompts.AgentAnswerItem{{Question: "Original question 原文", Answer: "Original answer 原文"}}}})
 		if err != nil || w == nil || len(w.Questions) != 0 {
 			t.Fatalf("invented question survived: %+v %v", w, err)
 		}

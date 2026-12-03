@@ -525,14 +525,10 @@ func TestTriageWorkSanitizes(t *testing.T) {
 	if w := triageWork(out, others, now, ""); w.Link == nil || w.Link.ExpiresAt == nil || w.Link.ExpiresAt.Sub(now) < 9*time.Minute {
 		t.Fatalf("link: %+v", w.Link)
 	}
-	var qs []proto.Question
-	for i := 0; i < 6; i++ {
-		qs = append(qs, proto.Question{Question: strings.Repeat("问", i+1), Options: []proto.QuestionOption{{Label: "a"}, {Label: "b"}, {Label: "c"}, {Label: "d"}, {Label: "e"}}})
-	}
-	qs[0].Options = qs[0].Options[:1]
-	got := cardQuestions(qs, "")
-	if len(got) != 4 || len(got[1].Options) != 4 || len(got[0].Options) != 2 || got[0].Options[1].Label != answerSkip {
-		t.Fatalf("cardQuestions %+v", got)
+	out = triageOut{}
+	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"选一个","questions":[{"question":"用 A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`), &out)
+	if w := triageWork(out, others, now, ""); len(w.Questions) != 0 {
+		t.Fatalf("the model's questions were kept: %+v", w.Questions) // a reply's prose is never a card (workByModel)
 	}
 }
 
