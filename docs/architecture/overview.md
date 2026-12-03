@@ -16,46 +16,48 @@ Paths in diagrams are repository paths. Every diagram uses ASCII and fits within
 
 <!-- diagram:overview -->
 ```text
-+--------------------------------------------------------------------+
-| Clients: apple/ | android/ | harmony/ | web/ | desktop/              |
-+---------------------------------+----------------------------------+
-                                  | authenticated HTTP / WebSocket
-                                  v
-+--------------------------------------------------------------------+
-| server/internal/hub/                                               |
-| pairing, connections, routing, event fan-out, push delivery          |
-+---------------------------------+----------------------------------+
-                                  | typed manager contracts
-                                  v
-+--------------------------------------------------------------------+
-| server/internal/assistant/ | server/internal/devices/               |
-| server/internal/extmgr/: conversations, tasks, tools, grants          |
-+---------------+--------------------------------------+-------------+
-                |                                      |
-                | nodeclient / RPC                     | stores
-                v                                      v
-+--------------------------------------+ +---------------------------+
-| server/internal/node/                | | server/internal/db/       |
-| local processes, sessions, gates     | | PostgreSQL migrations     |
-+----+----------------+----------------+ | server/internal/kb/ files |
-     |                |                  +---------------------------+
-     v                v
-+----------------------------+ +-----------------------------------------+
-| server/internal/host/      | | server/internal/node/assistant.go       |
-| server/internal/transcript/ | | server/internal/node/assistant_codex.go |
-| Terminal Agent sessions    | | server/internal/node/runtimehost.go     |
-|                            | | integrations/                           |
-|                            | | Headless Agents and runtime.sock        |
-+----------------------------+ +-----------------------------------------+
-          +---------------------+-----------+
-                                |
-                 +--------------v-----------------------------------+
-                 | server/internal/node/hooks.go                    |
-                 | server/internal/mcpserver/                       |
-                 | questions, permissions, scoped tool calls        |
-                 +----------------------+---------------------------+
-                                        |
-                      back through managers/hub to clients or tools
++--------------------------------------------------------------------------+
+| Clients: apple/ | android/ | harmony/ | web/ | desktop/                  |
++--------------------------------------------------------------------------+
+                                     | authenticated HTTP / WebSocket
+                                     v
++--------------------------------------------------------------------------+
+| server/internal/hub/                                                     |
+| pairing, connections, routing, event fan-out, push delivery              |
++--------------------------------------------------------------------------+
+                                     | typed manager contracts
+                                     v
++--------------------------------------------------------------------------+
+| server/internal/assistant/ | server/internal/devices/                    |
+| server/internal/extmgr/: conversations, tasks, tools, grants             |
++--------------------------------------------------------------------------+
+                   |                                    |
+                   | nodeclient / RPC                  | stores
+                   v                                    v
++--------------------------------------+ +---------------------------------+
+| server/internal/node/                | | server/internal/db/             |
+| local processes, sessions, gates     | | PostgreSQL migrations           |
+|                                      | | server/internal/kb/ files       |
++--------------------------------------+ +---------------------------------+
+         |
+         +---------------------------+
+         v                           v
++-----------------------------+ +------------------------------------------+
+| server/internal/host/       | | server/internal/node/assistant.go        |
+| server/internal/transcript/ | | server/internal/node/assistant_codex.go  |
+| Terminal Agent sessions     | | server/internal/node/runtimehost.go      |
+|                             | | integrations/                            |
+|                             | | Headless Agents and runtime.sock         |
++-----------------------------+ +------------------------------------------+
+              +----------------------+-----------+
+                                     |
++--------------------------------------------------------------------------+
+| server/internal/node/hooks.go                                            |
+| server/internal/mcpserver/                                               |
+| questions, permissions, scoped tool calls                                |
++--------------------------------------------------------------------------+
+                                     |
+        back through managers/hub to clients or tools
 ```
 <!-- /diagram:overview -->
 
