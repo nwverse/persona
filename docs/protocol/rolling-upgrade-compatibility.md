@@ -476,15 +476,16 @@ changes in it, and polling needs no new route, capability or event.
 
 ### A reply's language (#21695)
 
-`text_lang` is a new optional field of assistant text items, set by the hub on every path to the apps (pages, full
-items, live pushes); nothing else changes.
+`text_lang` is a new optional field of assistant text items. The node reads it off the reply on every path that hands
+items to the hub (pages, full items, windows, live pushes, a runtime's batches), and the hub forwards it to the apps;
+the hub's program does not link the language reader (depguard). Nothing else changes.
 
 | Pair | What happens |
 | --- | --- |
-| New hub, new client | A reply already in the client's interface language has no Translate button, only Translate in its menus. |
-| Older hub, new client | No `text_lang`: the button shows under every finished reply, as before. Items cached from an older hub are the same. |
-| New hub, older client | The field is ignored: the button shows as before. |
-| Any node | Unchanged: the hub reads the language off the text. |
+| New node, new client | A reply already in the client's interface language has no Translate button, only Translate in its menus. |
+| Older node, new client | No `text_lang`: the button shows under every finished reply, as before. Items cached from it are the same. |
+| Any node, older client | The field is ignored: the button shows as before. |
+| Any hub | Forwards the field as it comes; a hub from before it moved to the node set it itself. |
 
 ## Start-defaults field convergence (#11719)
 
