@@ -3,6 +3,7 @@ package node
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -19,27 +20,36 @@ func (n *Node) codexHomeHasActiveTurn(home string) bool {
 	sources := map[string]codexSource{}
 	live := map[string]bool{}
 	r.mu.Lock()
+	checked := r.checked
 	for _, c := range r.remotes {
-		if canonicalCodexHome(c.spec.Home, n.home) == home {
+		if c.spec.Home == home {
 			remotes = append(remotes, c)
 		}
 	}
 	for id, src := range r.threads {
-		if canonicalCodexHome(src.home, n.home) == home {
+		if src.home == home {
 			sources[id] = src
 			live[id] = r.liveRollouts[id] != ""
 		}
 	}
 	r.mu.Unlock()
+	verified := false
 	for _, c := range remotes {
 		c.mu.Lock()
-		active := false
+		active := len(c.asks) != 0
+		idle := c.ready && c.wire != nil && len(c.slow) == 0
+		for id, seen := range c.seen {
+			_, known := c.threads[id]
+			idle = idle && (seen.ephemeral || known && !seen.cut.After(seen.read))
+		}
 		for _, t := range c.threads {
+			idle = idle && (t.status == proto.StatusIdle || t.status == proto.StatusDone)
 			if t.turn != "" || t.status == proto.StatusWorking || t.status == proto.StatusBlocked || t.startingPersonaTurn {
 				active = true
 				break
 			}
 		}
+		verified = verified || idle && !active
 		c.mu.Unlock()
 		if active {
 			return true
@@ -57,6 +67,25 @@ func (n *Node) codexHomeHasActiveTurn(home string) bool {
 		}
 	}
 	n.mu.Unlock()
+	if !verified {
+		if checked == nil {
+			return true
+		}
+		// Discovery may be using an earlier process snapshot.
+		procSnapshot.Lock()
+		procSnapshot.at = time.Time{}
+		procSnapshot.Unlock()
+		procs, listed := checked()
+		writers, read := scanOpenRollouts(procs)
+		if !listed || !read {
+			return true
+		}
+		for _, paths := range writers {
+			if slices.ContainsFunc(paths, func(path string) bool { return pathWithin(realPath(path), home) }) {
+				return true
+			}
+		}
+	}
 	for id, src := range sources {
 		path := src.path
 		if path == "" {
@@ -107,5 +136,5 @@ func (hook codexHookState) activeTurn() bool {
 	active := hook.status == proto.StatusWorking || hook.status == proto.StatusBlocked || hook.subagent &&
 		(hook.Event == codexHookSubagentStart || hook.Event == codexHookPrompt || hook.Event == codexHookPreTool || hook.Event == codexHookPostTool)
 	// Long-running tools can be quiet for minutes; elapsed time alone never proves their turn ended.
-	return active && (hook.fresh() || hook.ParentPID == 0 || osproc.AliveMine(hook.ParentPID))
+	return active && (hook.fresh() || hook.Event != codexHookStop && (hook.ParentPID == 0 || osproc.AliveMine(hook.ParentPID)))
 }

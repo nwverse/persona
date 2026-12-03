@@ -31,14 +31,15 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 		{name: "modified", trust: "modified", want: DoctorWarn},
 		{name: "load errors", trust: "trusted", loadError: true, want: DoctorWarn},
 		{name: "warnings", trust: "trusted", warning: true, want: DoctorWarn},
-		{name: "foreign untrusted", trust: "untrusted", foreign: true, want: DoctorOK},
+		{name: "foreign untrusted", trust: "untrusted", foreign: true, want: DoctorWarn},
+		{name: "disabled hooks", want: DoctorWarn},
 		{name: "older server", code: -32601, want: DoctorOK},
 		{name: "rpc failure", code: -32000, want: DoctorWarn},
 		{name: "malformed response", missingData: true, want: DoctorWarn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := remoteTestNode(t)
-			home := n.codexHome()
+			home := realPath(n.codexHome())
 			path := filepath.Join(home, "hooks.json")
 			if err := os.MkdirAll(home, 0o700); err != nil {
 				t.Fatal(err)
@@ -59,6 +60,9 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 				}
 				if tc.missingData {
 					return map[string]any{}, true
+				}
+				if tc.name == "disabled hooks" {
+					return map[string]any{"data": []any{}}, true
 				}
 				command := "personad codex-hook"
 				if tc.foreign {
@@ -87,6 +91,9 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 				e.opts.Lang = lang
 				rep := RunDoctor(context.Background(), e.opts)
 				c := wantStatus(t, rep, "codex-hooks", tc.want, "")
+				if (tc.foreign || tc.name == "disabled hooks") && (len(c.Items) != 1 || c.Items[0] != i18n.T(lang, "node-doctor.codex_hooks_not_loaded", i18n.Args{"path": path})) {
+					t.Fatalf("missing hook loading warning: %+v", c)
+				}
 				if c.Detail == "" || strings.Contains(c.Detail, "node-doctor.") || tc.want == DoctorWarn && (c.Hint == "" || len(c.Items) == 0) {
 					t.Fatalf("unlocalized or unactionable check: %+v", c)
 				}
@@ -180,7 +187,7 @@ func TestCodexHooksTrustRejectsUnsafeMetadata(t *testing.T) {
 			}
 			raw, _ = json.Marshal(hook)
 			entries := []codexHooksListEntry{{Hooks: []json.RawMessage{raw}}}
-			if issues := codexHooksTrustIssues(entries, t.TempDir(), "en"); len(issues) == 0 {
+			if issues := codexHooksTrustIssues(entries, t.TempDir(), "en", true); len(issues) == 0 {
 				t.Fatalf("unsafe metadata was accepted: %s", raw)
 			}
 		})
@@ -190,7 +197,7 @@ func TestCodexHooksTrustRejectsUnsafeMetadata(t *testing.T) {
 func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	n := remoteTestNode(t)
-	other := t.TempDir()
+	other := realPath(t.TempDir())
 	n.configureCodex(proto.CodexConfig{Homes: []string{other}})
 	if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
 		t.Fatal(err)
@@ -207,6 +214,15 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	}
 	if c, ok := n.codexHooksCheckIn(context.Background(), "en"); !ok || c.Status != DoctorOK {
 		t.Fatalf("installed homes: %+v", c)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	codexHookHomes.probe(other, time.Now(), func() []string { <-release; return nil })
+	n.bin = "personad"
+	n.ensureCodexHooks([]string{other, realPath(n.codexHome())})
+	installed, _ := os.ReadFile(filepath.Join(n.codexHome(), "hooks.json"))
+	if c, _ := n.codexHooksCheckIn(context.Background(), "en"); !strings.Contains(string(installed), "--persona-home") || len(c.Items) != 1 || !strings.Contains(c.Items[0], other) {
+		t.Fatalf("blocked home affected the healthy home: %+v", c)
 	}
 	noCodex, home := testNode(t)
 	if _, ok := noCodex.codexHooksCheckIn(context.Background(), "en"); ok {
@@ -310,6 +326,10 @@ func TestCodexHookInstallKeepsUserHooks(t *testing.T) {
 		t.Fatalf("stale Persona event remains: %s", body)
 	}
 	for event, groups := range file.Hooks {
+		timeout := 5
+		if event == codexHookInterrupt {
+			timeout = 3
+		}
 		managed := 0
 		for _, group := range groups {
 			for _, raw := range group.Hooks {
@@ -323,7 +343,7 @@ func TestCodexHookInstallKeepsUserHooks(t *testing.T) {
 					Timeout       int
 				}
 				if json.Unmarshal(raw, &handler) != nil || handler.Type != "command" ||
-					handler.Command != command || !handler.Async || handler.Timeout != 5 {
+					handler.Command != command || !handler.Async || handler.Timeout != timeout {
 					t.Fatalf("unexpected %s handler: %s", event, raw)
 				}
 				if strings.HasSuffix(event, "ToolUse") && group.Matcher != "request_user_input" {
@@ -342,7 +362,7 @@ func TestCodexHookInstallKeepsUserHooks(t *testing.T) {
 
 func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	n := remoteTestNode(t)
-	home := filepath.Join(t.TempDir(), "codex-profile")
+	home := filepath.Join(realPath(t.TempDir()), "codex-profile")
 	path := filepath.Join(home, "sessions", "2026", "01", "01", "rollout-"+remoteRaw+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -367,7 +387,7 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	report.TurnID, report.Tool, report.ToolUseID = "turn-1", "request_user_input", "call-1"
 	for _, step := range []struct{ event, status string }{
 		{"UserPromptSubmit", proto.StatusWorking}, {"PreToolUse", proto.StatusBlocked}, {"PostToolUse", proto.StatusWorking},
-		{"PreToolUse", proto.StatusWorking}, {"Interrupt", proto.StatusDone}, {"PostToolUse", proto.StatusDone},
+		{"PreToolUse", proto.StatusWorking}, {"Stop", proto.StatusWorking}, {"Interrupt", proto.StatusDone}, {"PostToolUse", proto.StatusDone},
 	} {
 		send(step.event)
 		var row proto.Session
@@ -381,6 +401,17 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	send("SubagentStop")
 	if got := n.codexHookPane(a); got != id || n.codexHook(id).status != proto.StatusDone {
 		t.Fatalf("subagent changed parent pane or turn: %q", got)
+	}
+	n.codices.byPane = map[string]string{pane: home}
+	writeFile(t, filepath.Join(home, "session_index.jsonl"), `{"id":"`+remoteOther+`","thread_name":"Resumed"}`+"\n")
+	for _, current := range []host.Agent{
+		{PaneID: pane, ForegroundPID: 42, AgentSession: &host.AgentSession{Kind: "id", Value: remoteOther}},
+		{PaneID: pane, ForegroundPID: 42, Title: "Resumed | Work"},
+	} {
+		match, ok := n.codexPaneIdentity(current, id, false, nil, time.Now().Add(time.Second))
+		if !ok || match.id != n.codexPublicID(home, remoteOther) {
+			t.Fatalf("current pane lost to cached hook: %+v", match)
+		}
 	}
 	a.ForegroundPID++
 	if got := n.codexHookPane(a); got != "" {

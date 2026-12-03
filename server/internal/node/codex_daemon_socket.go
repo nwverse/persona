@@ -53,7 +53,7 @@ func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
 	r.daemonRestarts[home] = time.Now()
 	r.mu.Unlock()
 	// Recheck after reserving: a hook or daemon notification may have arrived during the first scan.
-	if n.codexHomeHasActiveTurn(home) {
+	if n.codexHomeHasActiveTurn(home) || ctx.Err() != nil {
 		return gone
 	}
 	restart := n.codexDaemonRestart
@@ -83,7 +83,6 @@ func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
 	for _, c := range remotes {
 		c.close()
 	}
-	n.discoverCodex()
 	select {
 	case r.reconnect <- struct{}{}:
 	default:

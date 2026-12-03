@@ -7,6 +7,7 @@
   "codex_hooks_unsafe": "{path}: Persona hooks must be enabled async command observers with a timeout of at most 5 seconds; PermissionRequest hooks are forbidden",
   "codex_hooks_trust": "{path}: Persona hook trust is {status}; review and trust the hook in Codex",
   "codex_hooks_load_error": "{path}: Codex reported hook loading errors or warnings; inspect hooks/list in Codex",
+  "codex_hooks_not_loaded": "{path}: Codex did not load the installed Persona hooks. Check whether hooks are enabled in Codex.",
   "codex_hooks_unanswered": "{path}: hooks/list could not be verified; retry when Codex is available",
   "check_line": "{label} | {name}: {detail}",
   "check_line_hint": "{label} | {name}: {detail}; {hint}",

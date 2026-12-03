@@ -6,12 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-func codexHooksFileIssues(home string, lang i18n.Lang) []string {
+func codexHooksFileIssues(home string, lang i18n.Lang, installed *bool) []string {
 	path := filepath.Join(home, "hooks.json")
 	issue := func(key string) []string { return []string{i18n.T(lang, key, i18n.Args{"path": path})} }
 	body, err := os.ReadFile(path)
@@ -35,6 +36,7 @@ func codexHooksFileIssues(home string, lang i18n.Lang) []string {
 				if !personaCodexHook(raw) {
 					continue
 				}
+				*installed = true
 				var hook struct {
 					Type    string
 					Async   bool
@@ -59,11 +61,6 @@ func codexHooksFileIssues(home string, lang i18n.Lang) []string {
 // The check is optional only when no Codex home is discovered. Doctor never installs or trusts hooks.
 func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorCheck, bool) {
 	homes := n.codexInventory().Homes
-	if home := n.codexHome(); !slices.Contains(homes, home) {
-		if st, err := os.Stat(home); err == nil && st.IsDir() {
-			homes = append(homes, home)
-		}
-	}
 	var remotes []*codexRemote
 	if r := n.codices; r != nil {
 		r.mu.Lock()
@@ -76,12 +73,31 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 		r.mu.Unlock()
 	}
 	c := DoctorCheck{Name: "codex-hooks", Status: DoctorOK, Items: []string{}}
-	if len(homes) == 0 {
-		return c, false
+	localOnly := len(homes) == 0
+	if localOnly {
+		homes = []string{n.codexHome()}
 	}
+	installed := map[string]bool{}
 	slices.Sort(homes)
 	for _, home := range homes {
-		c.Items = append(c.Items, codexHooksFileIssues(home, lang)...)
+		present, hasHooks := true, false
+		issues, ok := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {
+			if localOnly {
+				if st, err := os.Stat(home); os.IsNotExist(err) || err == nil && !st.IsDir() {
+					present = false
+					return nil
+				}
+			}
+			return codexHooksFileIssues(home, lang, &hasHooks)
+		})
+		if !ok {
+			issues = []string{i18n.T(lang, "node-doctor.codex_hooks_missing", i18n.Args{"path": filepath.Join(home, "hooks.json")})}
+		} else if !present {
+			return c, false
+		} else {
+			installed[home] = hasHooks
+		}
+		c.Items = append(c.Items, issues...)
 	}
 	ctx, cancel := context.WithTimeout(ctx, doctorDialTimeout)
 	defer cancel()
@@ -89,8 +105,12 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 		entries, err := remote.codexHooksTrust(ctx)
 		if err != nil {
 			c.Items = append(c.Items, i18n.T(lang, "node-doctor.codex_hooks_unanswered", i18n.Args{"path": filepath.Join(remote.spec.Home, "hooks.json")}))
-		} else {
-			c.Items = append(c.Items, codexHooksTrustIssues(entries, remote.spec.Home, lang)...)
+		} else if entries != nil {
+			home := remote.spec.Home
+			issues, _ := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {
+				return codexHooksTrustIssues(entries, home, lang, installed[home])
+			})
+			c.Items = append(c.Items, issues...)
 		}
 	}
 	c.Detail = i18n.T(lang, "node-doctor.codex_hooks_ok")

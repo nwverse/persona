@@ -602,6 +602,7 @@ func (n *Node) runCodex(ctx context.Context) {
 			return
 		case <-tick.C:
 		case <-n.codices.reconnect:
+			scanAt = time.Time{}
 		}
 	}
 }

@@ -29,6 +29,7 @@ const (
 
 var codexHookEvents = [...]string{codexHookStart, codexHookPrompt, codexHookStop, codexHookInterrupt,
 	codexHookSubagentStart, codexHookSubagentStop, codexHookPreTool, codexHookPostTool}
+var codexHookHomes codexHomeIndex
 
 func codexHookBinary(path string) bool {
 	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
@@ -57,7 +58,7 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		prefix = ""
 	}
 	command := prefix + quote(bin) + " " + CodexHookCommand + " " + nodeclient.HomeFlag + " " + quote(n.dir)
-	for _, home := range homes {
+	install := func(home string) []string {
 		path := filepath.Join(home, "hooks.json")
 		if real, err := filepath.EvalSymlinks(path); err == nil {
 			path = real
@@ -69,6 +70,10 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		if err != nil {
 			n.logf("codex hooks (%s): %v", path, err)
 		}
+		return nil
+	}
+	for _, home := range homes {
+		codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string { return install(home) })
 	}
 }
 
@@ -105,7 +110,11 @@ func installCodexHooks(path, command string) (bool, error) {
 		if event == codexHookPreTool || event == codexHookPostTool {
 			group.set("matcher", codexHookQuestion)
 		}
-		group.set("hooks", []map[string]any{{"type": "command", "command": command, "async": true, "timeout": 5}})
+		timeout := 5
+		if event == codexHookInterrupt {
+			timeout = 3
+		}
+		group.set("hooks", []map[string]any{{"type": "command", "command": command, "async": true, "timeout": timeout}})
 		wanted[event], _ = marshalPlain(group)
 	}
 	return editSettings(path, true, func(top *jsonObject) (bool, error) {
@@ -238,7 +247,9 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 			if next.status == "" {
 				next.status = proto.StatusIdle
 			}
-		case codexHookStop, codexHookInterrupt:
+		case codexHookStop:
+			// A user Stop hook can continue the turn.
+		case codexHookInterrupt:
 			next.status = proto.StatusDone
 		case codexHookPrompt, codexHookPostTool:
 			next.status = proto.StatusWorking

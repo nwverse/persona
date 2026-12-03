@@ -85,7 +85,7 @@ func danglingCodexNode(t *testing.T) (*Node, string) {
 	t.Setenv("CODEX_HOME", "")
 	n := remoteTestNode(t)
 	codexDaemonHome(t, n.home)
-	home := n.codexHome()
+	home := realPath(n.codexHome())
 	writeFile(t, filepath.Join(home, "app-server-daemon", "daemon.pid"), fmt.Sprintf(`{"pid":%d}`, os.Getpid()))
 	return n, home
 }
@@ -94,6 +94,7 @@ func TestCodexDaemonIdleHealingAndReconnect(t *testing.T) {
 	n, home := danglingCodexNode(t)
 	f, old := connectRemoteFixture(t, n, home, "daemon", remoteRaw)
 	n.configureCodex(proto.CodexConfig{Servers: []proto.CodexServer{old.spec}})
+	n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
 	calls, scans := 0, 0
 	n.codices.scan = func() []codexProcess { scans++; return nil }
 	n.codexDaemonRestart = func(ctx context.Context, got string) error {
@@ -111,7 +112,7 @@ func TestCodexDaemonIdleHealingAndReconnect(t *testing.T) {
 	if err := n.healCodexDaemonSocket(context.Background(), home); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || scans == 0 {
+	if calls != 1 || scans != 0 {
 		t.Fatalf("restarts=%d discoveries=%d", calls, scans)
 	}
 	select {
@@ -155,7 +156,7 @@ func TestCodexDaemonIdleHealingAndReconnect(t *testing.T) {
 }
 
 func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
-	for _, kind := range []string{"turn id", "working", "starting", "blocked hook", "working hook", "quiet live hook", "closed hook", "subagent", "live rollout", "unindexed rollout", "rollout metadata", "closed rollout", "other home"} {
+	for _, kind := range []string{"quiet unverified rollout", "turn id", "working", "starting", "pending ask", "blocked hook", "working hook", "quiet live hook", "closed hook", "subagent", "live rollout", "unindexed rollout", "rollout metadata", "closed rollout", "other home"} {
 		t.Run(kind, func(t *testing.T) {
 			n, home := danglingCodexNode(t)
 			activeHome := home
@@ -166,6 +167,12 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 			calls := 0
 			n.codexDaemonRestart = func(context.Context, string) error { calls++; return errors.New("fixture failure") }
 			switch kind {
+			case "quiet unverified rollout":
+				n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
+				at := time.Now().Add(-2 * codexFreshWorking)
+				writeRollout(t, n.home, remoteRaw, n.home, at, at, activeRolloutEvent(at, "task_started"))
+			case "pending ask":
+				n.codices.remotes["active"] = &codexRemote{spec: proto.CodexServer{Home: home}, asks: map[string]*remoteAsk{"ask": {}}}
 			case "turn id", "working", "starting", "other home":
 				thread := remoteThread{id: remoteRaw}
 				if kind == "working" {

@@ -45,8 +45,9 @@ func (c *codexRemote) codexHooksTrust(ctx context.Context) ([]codexHooksListEntr
 	return *reply.Data, nil
 }
 
-func codexHooksTrustIssues(entries []codexHooksListEntry, home string, lang i18n.Lang) []string {
+func codexHooksTrustIssues(entries []codexHooksListEntry, home string, lang i18n.Lang, installed bool) []string {
 	var issues []string
+	found := false
 	path := filepath.Join(home, "hooks.json")
 	for _, entry := range entries {
 		persona := false
@@ -54,7 +55,7 @@ func codexHooksTrustIssues(entries []codexHooksListEntry, home string, lang i18n
 			if !personaCodexHook(raw) {
 				continue
 			}
-			persona = true
+			persona, found = true, true
 			var hook struct {
 				EventName, TrustStatus, HandlerType string
 				Async, Enabled                      bool
@@ -81,6 +82,9 @@ func codexHooksTrustIssues(entries []codexHooksListEntry, home string, lang i18n
 		if persona && len(entry.Warnings) > 0 {
 			issues = append(issues, i18n.T(lang, "node-doctor.codex_hooks_load_error", i18n.Args{"path": path}))
 		}
+	}
+	if installed && !found {
+		issues = append(issues, i18n.T(lang, "node-doctor.codex_hooks_not_loaded", i18n.Args{"path": path}))
 	}
 	return issues
 }
