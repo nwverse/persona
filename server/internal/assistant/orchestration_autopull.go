@@ -428,19 +428,16 @@ func (s *Service) autopullIdleDirectionsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.runAutopullTickSafely(ctx)
+			s.runAutopullTick(ctx)
 		}
 	}
 }
 
-func (s *Service) runAutopullTickSafely(ctx context.Context) {
+// runAutopullTick runs one tick within autopullTickTimeout. A panic in it is a defect and is not recovered here, as in the
+// other loops the schedule starts (archguard's recover-site rule); endAutopullTick still clears the running flag.
+func (s *Service) runAutopullTick(ctx context.Context) {
 	tickCtx, cancel := context.WithTimeout(ctx, autopullTickTimeout)
 	defer cancel()
-	defer func() {
-		if r := recover(); r != nil {
-			s.logf("autopull: tick panic recovered: %v", r)
-		}
-	}()
 	s.autopullIdleDirectionsTick(tickCtx)
 }
 
