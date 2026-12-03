@@ -480,7 +480,14 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	// Claude Code's own rule that keeps tool search off there, so a gateway gets false (every tool up front), and a
 	// start that cannot tell where its requests go gets nothing: Claude Code decides, as before #7371. A value the
 	// node inherited never reaches claude.
+	procOrigin := execution.Origin
+	if procOrigin == "" && !execution.OriginKnown && id != "" {
+		procOrigin = n.assistantOrigin(id)
+	}
 	startEnv := []string{"PERSONA_ASSISTANT=1"}
+	if procOrigin == originInbox {
+		startEnv = append(startEnv, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
+	}
 	if toolSearch.env != "" {
 		startEnv = append(startEnv, toolSearchEnv+"="+toolSearch.env)
 	}
@@ -614,7 +621,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	// receive its ACK before the user's first input, just as for live changes.
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
 		stderrDone: make(chan struct{}), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: n.processKey(launcher, processExecution),
-		instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, origin: execution.Origin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
+		instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		round: round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote,
 		pidStart: assistantPIDStart(cmd)}
 	startedCacheProxy = true
